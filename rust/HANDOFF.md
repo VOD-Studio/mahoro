@@ -83,6 +83,7 @@
 - [`direct-nameserver` 实机对照](app-cases/direct-dns-parity.py) 覆盖 `DIRECT` 及通过选择组直连的 TCP/UDP，核对独立缓存、缓存清理、`direct-nameserver-follow-policy`、FakeIP 反查、配置重载和 `-t`。UDP 由实际选定的出站解析目的地，同一会话可继续访问不同域名。
 - [`proxy-server-nameserver` 实机对照](app-cases/proxy-server-dns-parity.py) 覆盖 SOCKS5 TCP/UDP 和 Shadowsocks UDP 的代理地址解析。专用策略支持多域名、GeoSite 和动态规则集。实机验证独立缓存、控制面清空、GeoSite 下载、配置重载和 `-t`，Front Door 实机回退日志为空。
 - [`respect-rules` 实机对照](app-cases/dns-routing-parity.py) 覆盖主上游及 fallback 的 UDP 选路、`nameserver-policy` 的 TCP 选路、显式 `#DIRECT` 和 `#relay` 覆盖、配置重载。代理服务器仍通过专用 DNS 解析。DoT 和 DoH 通过共用的上游拨号路径完成 TLS 握手及查询，已有回环单元用例覆盖。
+- DNS 的主解析器、引导解析器、直连解析器和代理服务器解析器共用隧道的出站套接字设置。Linux 隔离网络实测普通 UDP 和截断后的 TCP 重试在私有单播上使用当前全局 `routing-mark`，回环连接使用零标记，回环 DoQ 和 DoH3 的新连接使用全局标记。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **12/12** 项，覆盖启动时的有符号标记、完整重载后切换标记、热态 QUIC 复用和重载后重连。[DNS 路由标记对照](app-cases/dns-routing-mark-parity.py)
 - [上游截断实机对照](app-cases/dns-truncated-upstream-parity.py) 验证收到带 TC 标记的 UDP 应答后，对同一上游发起 TCP 查询。TCP 拨号重新按网络类型选路，完整答复进入缓存。覆盖引导解析、记录中途截断和 TCP 不可用时的控制面错误响应。
 - [TCP 上游远端解析实机对照](app-cases/dns-remote-bootstrap-parity.py) 验证显式选择远端代理时保留原始 DNS 上游域名，由代理解析。选择组切换到 `DIRECT` 后使用 `default-nameserver` 引导。DoT 和 DoH 回环用例也验证了连接时保留域名及 TLS 校验。
 - TCP DNS 上游通过最终节点的 L3 属性确定解析位置。选择组、URLTest、Fallback 和 LoadBalance 都委托到当前成员，识别过程不会推进轮询。L3 路由使用引导解析得到的 IP 再拨号，一致性哈希组会据此重新选节点。[实机对照](app-cases/dns-group-l3-parity.py) 验证嵌套组、命名直连 provider、空组回退、SOCKS5 收到域名或 IP、多地址引导和接口路由。

@@ -12,7 +12,7 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use hickory_proto::op::{Edns, Header, Message, MessageType, OpCode, Query, ResponseCode};
@@ -672,6 +672,7 @@ impl DnsResolver {
             servers: std::mem::take(&mut config.default_nameservers),
             ipv6: global_ipv6,
             prefer_h3: config.prefer_h3,
+            dial_options: RwLock::new(std::mem::take(&mut config.dial_options)),
             dhcp: DhcpPool::default(),
             doq: DoqPool::default(),
             dot: DotPool::default(),
@@ -712,6 +713,15 @@ impl DnsResolver {
         self.bootstrap.dot.reset();
         self.bootstrap.doh3.reset();
         self.bootstrap.doh_tcp.reset();
+    }
+
+    /// Updates the socket policy for new upstream connections across linked resolvers.
+    pub fn set_dial_options(&self, options: DialOptions) {
+        *self
+            .bootstrap
+            .dial_options
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = options;
     }
 
     /// Uses the process-wide system resolver when the configured DNS service is disabled.
@@ -774,7 +784,6 @@ impl DnsResolver {
                 cache_max_size: config.cache_max_size,
                 cache_algorithm: config.cache_algorithm,
                 timeout: config.timeout,
-                dial_options: config.dial_options.clone(),
                 tls_options: config.tls_options.clone(),
                 ..Default::default()
             },
@@ -1419,10 +1428,16 @@ impl DnsResolver {
     }
 
     fn upstream_options(&self) -> UpstreamOptions {
+        let dial_options = self
+            .bootstrap
+            .dial_options
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         UpstreamOptions {
             bootstrap_query: false,
             timeout: self.config.timeout,
-            dialer: Dialer::new(self.config.dial_options.clone())
+            dialer: Dialer::new(dial_options)
                 .with_tcp_concurrent(self.tcp_concurrent.load(Ordering::Relaxed)),
             tls: self.config.tls_options.clone(),
             bootstrap: self.bootstrap.clone(),
@@ -1696,6 +1711,7 @@ struct BootstrapResolver {
     servers: Vec<NameServer>,
     ipv6: Arc<AtomicBool>,
     prefer_h3: bool,
+    dial_options: RwLock<DialOptions>,
     cache: Arc<WireCache>,
     dhcp: DhcpPool,
     doq: DoqPool,

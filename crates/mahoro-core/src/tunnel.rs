@@ -405,6 +405,7 @@ impl Tunnel {
         if proxy_nameservers.is_empty() && !raw.dns.proxy_server_nameserver_policy.is_empty() {
             return Err("disallow empty `proxy-server-nameserver` when `proxy-server-nameserver-policy` is set".into());
         }
+        let dialer = Self::dialer_for(raw);
         let dns = ResolverConfig {
             mode: dns_mode,
             ipv6: raw.ipv6 && (!raw.dns.enable || raw.dns.ipv6),
@@ -433,6 +434,7 @@ impl Tunnel {
                 _ => CacheAlgorithm::Lru,
             },
             tls_options: crate::dns_config::tls_options(raw),
+            dial_options: dialer.default_options().clone(),
             ..Default::default()
         };
         let resolver = if raw.dns.enable {
@@ -443,7 +445,7 @@ impl Tunnel {
             DnsResolver::new_system_default(dns)
         };
         let resolver = Arc::new(resolver);
-        let mut tunnel = Self::new(mode, resolver, Self::dialer_for(raw), stats, cache.clone());
+        let mut tunnel = Self::new(mode, resolver, dialer, stats, cache.clone());
         tunnel
             .proxy_dialer
             .unified_delay
@@ -641,10 +643,13 @@ impl Tunnel {
             .set_ipv6(raw.ipv6 && (!raw.dns.enable || raw.dns.ipv6));
         self.resolver.set_bootstrap_ipv6(raw.ipv6);
         self.resolver.set_tcp_concurrent(raw.tcp_concurrent);
+        let dialer = Self::dialer_for(raw);
+        self.resolver
+            .set_dial_options(dialer.default_options().clone());
         *self
             .dialer
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Self::dialer_for(raw);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = dialer;
     }
 
     #[must_use]
