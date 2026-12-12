@@ -53,16 +53,22 @@ async fn async_udp_control_retransmits_the_initial_reset_and_first_tls_packet() 
 async fn async_client_negotiates_keys_and_exchanges_interleaved_data() {
     let peer = std::env::var_os("OPENVPN_TCP_TLS_GO_PEER").unwrap();
     let [_, _, (crypt, tcp_protection), (crypt_v2, udp_protection)] = protection_cases();
-    let (mut go_tcp, mut tcp_output, address, tcp_tls) =
+    let (mut go_tcp, mut tcp_output, address, tcp_config) =
         spawn_peer(&peer, &[crypt, "13", "async-negotiate"]);
     let socket = TcpStream::connect(address).await.unwrap();
     let state = ClientControl::new(LOCAL, tcp_protection, 1_700_000_000).unwrap();
     let tcp = AsyncTcpControl::establish(socket, state).await.unwrap();
-    let _tcp_client =
-        negotiate_and_exchange(tcp, tcp_tls, Transport::Tcp, DataCipher::Aes192Gcm, "").await;
+    let _tcp_client = negotiate_and_exchange(
+        tcp,
+        fixture_tls(tcp_config),
+        Transport::Tcp,
+        DataCipher::Aes192Gcm,
+        "",
+    )
+    .await;
     finish_peer(&mut go_tcp, &mut tcp_output);
 
-    let (mut go_udp, mut udp_output, address, udp_tls) =
+    let (mut go_udp, mut udp_output, address, udp_config) =
         spawn_peer(&peer, &[crypt_v2, "12", "udp-async-negotiate", "SHA512"]);
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     socket.connect(address).await.unwrap();
@@ -70,13 +76,162 @@ async fn async_client_negotiates_keys_and_exchanges_interleaved_data() {
     let udp = AsyncUdpControl::establish(socket, state).await.unwrap();
     let _udp_client = negotiate_and_exchange(
         udp,
-        udp_tls,
+        fixture_tls(udp_config),
         Transport::Udp,
         DataCipher::Aes192Cbc,
         "SHA512",
     )
     .await;
     finish_peer(&mut go_udp, &mut udp_output);
+}
+
+#[tokio::test]
+#[ignore = "set OPENVPN_TCP_TLS_GO_PEER to the pinned control and TLS peer"]
+async fn async_client_rekeys_the_established_tunnel_on_tcp_and_udp() {
+    let peer = std::env::var_os("OPENVPN_TCP_TLS_GO_PEER").unwrap();
+    let [_, (auth_mode, tcp_protection), (crypt, udp_protection), _] = protection_cases();
+    let (mut go_tcp, mut tcp_output, address, config) =
+        spawn_peer(&peer, &[auth_mode, "13", "async-client-rekey"]);
+    let socket = TcpStream::connect(address).await.unwrap();
+    let state = ClientControl::new(LOCAL, tcp_protection, 1_700_000_000).unwrap();
+    let tcp = AsyncTcpControl::establish(socket, state).await.unwrap();
+    let mut tcp = negotiate_and_exchange(
+        tcp,
+        fixture_tls(config.clone()),
+        Transport::Tcp,
+        DataCipher::Aes192Gcm,
+        "",
+    )
+    .await;
+    exchange_rekey(
+        &mut tcp,
+        fixture_tls(config),
+        Transport::Tcp,
+        DataCipher::Aes192Gcm,
+        "",
+    )
+    .await;
+    finish_peer(&mut go_tcp, &mut tcp_output);
+
+    let (mut go_udp, mut udp_output, address, config) =
+        spawn_peer(&peer, &[crypt, "12", "udp-async-client-rekey", "SHA512"]);
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.connect(address).await.unwrap();
+    let state = ClientControl::new(LOCAL, udp_protection, 1_700_000_000).unwrap();
+    let udp = AsyncUdpControl::establish(socket, state).await.unwrap();
+    let mut udp = negotiate_and_exchange(
+        udp,
+        fixture_tls(config.clone()),
+        Transport::Udp,
+        DataCipher::Aes192Cbc,
+        "SHA512",
+    )
+    .await;
+    exchange_rekey(
+        &mut udp,
+        fixture_tls(config),
+        Transport::Udp,
+        DataCipher::Aes192Cbc,
+        "SHA512",
+    )
+    .await;
+    finish_peer(&mut go_udp, &mut udp_output);
+}
+
+async fn exchange_rekey<C: SessionCarrier>(
+    client: &mut AsyncClient<C>,
+    fresh: ClientConnection,
+    transport: Transport,
+    expected: DataCipher,
+    auth: &str,
+) {
+    assert_eq!(
+        client.negotiated.push.auth_token(),
+        Some((&b"cached-user"[..], "old-token"))
+    );
+    let mut retiring_tls = Vec::new();
+    loop {
+        let raw = client.next_carrier_event().await.unwrap().unwrap();
+        match client.handle_carrier_event(raw).await.unwrap() {
+            Some(ClientEvent::Control(plaintext)) => retiring_tls.extend(plaintext),
+            Some(ClientEvent::PeerReset(reset)) => {
+                assert_eq!(reset.key_id, 1);
+                break;
+            }
+            None => (),
+            _ => panic!("unexpected record before rekey"),
+        }
+    }
+    assert_eq!(retiring_tls, b"retiring TLS payload");
+    let policy = CipherPolicy {
+        primary: DataCipher::Aes128Gcm,
+        preferred: &[DataCipher::Aes128Gcm, expected],
+        fallback: None,
+    };
+    let options = install_options(transport, policy.primary, auth, false).unwrap();
+    let info = install_peer_info(policy.primary, policy.preferred, false, &BTreeMap::new());
+    let record = ClientRecord {
+        pre_master: &[0x6a; 48],
+        random: &RandomPair {
+            first: [0x18; 32],
+            second: [0x75; 32],
+        },
+        options: options.as_bytes(),
+        username: b"original",
+        password: b"original",
+        peer_info: info.as_bytes(),
+    };
+    let start = Instant::now();
+    client
+        .renegotiate(
+            fresh,
+            &record,
+            &policy,
+            auth,
+            start + Duration::from_secs(8),
+        )
+        .await
+        .unwrap();
+    assert_eq!(client.negotiated.cipher, expected);
+    assert_eq!(client.negotiated.push.peer_id, 42);
+    assert_eq!(client.negotiated.push.prefixes.len(), 2);
+    assert_eq!(
+        client.negotiated.auth_pending_timeout,
+        Some(Duration::from_secs(75))
+    );
+    let expected_token = match transport {
+        Transport::Tcp => (&b"rotated-user"[..], "new-token"),
+        Transport::Udp => {
+            assert!(start.elapsed() >= Duration::from_millis(850));
+            (&b"cached-user"[..], "old-token")
+        }
+    };
+    assert_eq!(client.negotiated.push.auth_token(), Some(expected_token));
+    client.send_ip(b"client before activation").await.unwrap();
+    for expected in [b"server epoch 0", b"server epoch 1"] {
+        loop {
+            let raw = client.next_carrier_event().await.unwrap().unwrap();
+            match client.handle_carrier_event(raw).await.unwrap() {
+                Some(ClientEvent::Data(DataPayload::Ip(bytes))) => {
+                    assert_eq!(bytes, expected);
+                    break;
+                }
+                None => (),
+                _ => panic!("unexpected record during rekey activation"),
+            }
+        }
+    }
+    client.send_ip(b"client after activation").await.unwrap();
+    client.write_control(&[0x93; 4096]).await.unwrap();
+    let mut seen = Vec::new();
+    while seen.len() < 4096 {
+        let raw = client.next_carrier_event().await.unwrap().unwrap();
+        if let Some(ClientEvent::Control(bytes)) = client.handle_carrier_event(raw).await.unwrap() {
+            seen.extend(bytes);
+        }
+    }
+    assert_eq!(seen, [0x8e; 4096]);
+    client.write_control(&[0x7f]).await.unwrap();
 }
 
 async fn negotiate_and_exchange<C: SessionCarrier>(
@@ -201,7 +356,8 @@ async fn exchange_tls(peer: &OsStr, mode: &str, version: &str, protection: Prote
     } else {
         &[mode, version][..]
     };
-    let (mut go, mut output, address, mut tls) = spawn_peer(peer, args);
+    let (mut go, mut output, address, config) = spawn_peer(peer, args);
+    let mut tls = fixture_tls(config);
     let state = ClientControl::new(LOCAL, protection, 1_700_000_000).unwrap();
     let start = Instant::now();
     let mut carrier = if udp {
@@ -251,7 +407,7 @@ async fn exchange_tls(peer: &OsStr, mode: &str, version: &str, protection: Prote
 fn spawn_peer(
     peer: &OsStr,
     args: &[&str],
-) -> (Child, BufReader<ChildStdout>, String, ClientConnection) {
+) -> (Child, BufReader<ChildStdout>, String, Arc<ClientConfig>) {
     let mut command = Command::new(peer);
     command.args(args);
     let mut go = command.stdout(Stdio::piped()).spawn().unwrap();
@@ -263,15 +419,19 @@ fn spawn_peer(
     roots
         .add(CertificateDer::from(hex::decode(root).unwrap()))
         .unwrap();
-    let config = ClientConfig::builder()
+    let mut config = ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let tls = ClientConnection::new(
-        Arc::new(config),
+    config.resumption = rustls::client::Resumption::disabled();
+    (go, output, address.to_owned(), Arc::new(config))
+}
+
+fn fixture_tls(config: Arc<ClientConfig>) -> ClientConnection {
+    ClientConnection::new(
+        config,
         ServerName::try_from("openvpn.fixture.test").unwrap(),
     )
-    .unwrap();
-    (go, output, address.to_owned(), tls)
+    .unwrap()
 }
 
 async fn flush_tls(carrier: &mut Carrier, tls: &mut ClientConnection) {

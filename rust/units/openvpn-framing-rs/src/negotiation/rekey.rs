@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::cipher_policy::{CipherPolicy, DataCipher};
 use crate::data_channel::DataChannel;
-use crate::key_method::{ClientRecord, SessionKeys, derive_client_keys};
+use crate::key_method::{ClientRecord, RandomPair, SessionKeys, derive_client_keys};
 use crate::push::{PushReply, PushStream};
 use crate::{KEY_ID_MASK, SessionId, invalid};
 
@@ -36,7 +36,22 @@ pub fn begin_rekey<'a>(
     client_session: SessionId,
     server_session: SessionId,
 ) -> io::Result<RekeyExchange<'a>> {
-    let effective = match previous.auth_token() {
+    let effective = rekey_record(record, previous);
+    let (server_random, control) = exchange_key_method(tls, &effective)?;
+    rekey_exchange(
+        &effective,
+        previous,
+        server_random,
+        &control,
+        (client_session, server_session),
+    )
+}
+
+pub(crate) fn rekey_record<'a>(
+    record: &ClientRecord<'a>,
+    previous: &'a PushReply,
+) -> ClientRecord<'a> {
+    match previous.auth_token() {
         Some((user, token)) => ClientRecord {
             username: if user.is_empty() {
                 record.username
@@ -47,8 +62,16 @@ pub fn begin_rekey<'a>(
             ..*record
         },
         None => *record,
-    };
-    let (server_random, control) = exchange_key_method(tls, &effective)?;
+    }
+}
+
+pub(crate) fn rekey_exchange<'a>(
+    effective: &ClientRecord<'_>,
+    previous: &'a PushReply,
+    server_random: RandomPair,
+    control: &[u8],
+    (client_session, server_session): (SessionId, SessionId),
+) -> io::Result<RekeyExchange<'a>> {
     let keys = derive_client_keys(
         effective.pre_master,
         effective.random,
@@ -64,7 +87,7 @@ pub fn begin_rekey<'a>(
         update: None,
         failed: false,
     };
-    exchange.input_control(&control)?;
+    exchange.input_control(control)?;
     Ok(exchange)
 }
 

@@ -10,7 +10,7 @@ use tokio::time::{Instant, sleep_until};
 use crate::SessionId;
 pub use crate::async_control::CarrierEvent as UdpEvent;
 use crate::async_control::{ControlEvents, input_control};
-use crate::client_control::{ClientControl, Event};
+use crate::client_control::{ClientControl, Event, PeerReset};
 use crate::data_epoch::is_data_packet;
 use crate::udp_control::RETRANSMIT_INTERVAL;
 
@@ -78,6 +78,10 @@ impl<D: ConnectedDatagrams> AsyncUdpControl<D> {
 
     pub fn local_session(&self) -> SessionId {
         self.events.client.local_session()
+    }
+
+    pub fn pending_peer_reset(&self) -> Option<PeerReset> {
+        self.events.client.pending_peer_reset()
     }
 
     pub fn remote_session(&self) -> SessionId {

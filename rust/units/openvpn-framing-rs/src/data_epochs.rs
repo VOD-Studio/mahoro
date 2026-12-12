@@ -45,6 +45,10 @@ impl DataEpochs {
         }
     }
 
+    pub(crate) fn set_transition_window(&mut self, window: Duration) {
+        self.transition_window = window;
+    }
+
     /// Starts both deadlines when the peer's authenticated soft reset is accepted.
     pub fn prepare_rekey(&mut self, accepted_at: Instant) -> io::Result<()> {
         if self.pending.is_none() {

@@ -1,22 +1,26 @@
 //! TLS negotiation and packet exchange on an asynchronous OpenVPN carrier.
 
 mod carrier;
+mod rekey;
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+use std::time::Duration;
 
 use bytes::Bytes;
 use rustls::ClientConnection;
+use tokio::time::Instant;
 
 pub use carrier::{Carrier, CarrierEvent};
 
-use crate::cipher_policy::CipherPolicy;
+use crate::cipher_policy::{CipherPolicy, DataCipher};
 use crate::client_control::{MAX_CONTROL_PAYLOAD, PeerReset};
-use crate::data_payload::DataPayload;
+use crate::data_epochs::{DEFAULT_TRANSITION_WINDOW, DataEpochs};
+use crate::data_payload::{DataPayload, PING_PACKET, PayloadCodec};
 use crate::invalid;
 use crate::key_method::{ClientRecord, RandomPair, ServerRecord};
 use crate::negotiation::{MAX_CONTROL_BUFFER, Negotiated, NegotiationOptions, finish_initial};
-use crate::push::PushStream;
+use crate::push::{PushReply, PushStream};
 
 const MAX_QUEUED_DATA: usize = 256;
 
@@ -24,7 +28,16 @@ pub struct AsyncClient<C> {
     carrier: C,
     tls: ClientConnection,
     queued_data: VecDeque<Bytes>,
-    pub negotiated: Negotiated,
+    epochs: DataEpochs,
+    payload: PayloadCodec,
+    pub negotiated: SessionOptions,
+}
+
+pub struct SessionOptions {
+    pub push: PushReply,
+    pub cipher: DataCipher,
+    pub auth_pending_timeout: Option<Duration>,
+    pub control_remainder: Vec<u8>,
 }
 
 pub enum ClientEvent {
@@ -60,22 +73,44 @@ impl<C: Carrier> AsyncClient<C> {
             reply = pushes.input(&chunk[..count])?;
         }
         let push = reply.expect("the loop waits for a complete push");
-        let negotiated = finish_initial(record, server, policy, options, sessions, push, pushes)?;
+        let Negotiated {
+            push,
+            cipher,
+            data,
+            auth_pending_timeout,
+            control_remainder,
+            payload,
+        } = finish_initial(record, server, policy, options, sessions, push, pushes)?;
         Ok(Self {
             carrier,
             tls,
             queued_data,
-            negotiated,
+            epochs: DataEpochs::new(data, DEFAULT_TRANSITION_WINDOW),
+            payload,
+            negotiated: SessionOptions {
+                push,
+                cipher,
+                auth_pending_timeout,
+                control_remainder,
+            },
         })
     }
 
+    pub fn set_transition_window(&mut self, window: Duration) {
+        self.epochs.set_transition_window(window);
+    }
+
     pub async fn send_ip(&mut self, packet: &[u8]) -> io::Result<()> {
-        let encrypted = self.negotiated.encrypt_packet(packet)?;
+        let encrypted = self
+            .epochs
+            .encrypt(&self.payload.encode(packet), Instant::now().into_std())?;
         self.carrier.send_data(encrypted.into()).await
     }
 
     pub async fn send_ping(&mut self) -> io::Result<()> {
-        let encrypted = self.negotiated.encrypt_ping()?;
+        let encrypted = self
+            .epochs
+            .encrypt(&PING_PACKET, Instant::now().into_std())?;
         self.carrier.send_data(encrypted.into()).await
     }
 
@@ -94,11 +129,17 @@ impl<C: Carrier> AsyncClient<C> {
         event: CarrierEvent,
     ) -> io::Result<Option<ClientEvent>> {
         match event {
-            CarrierEvent::Data(packet) => match self.negotiated.decrypt_packet(&packet) {
-                Ok(payload) => Ok(Some(ClientEvent::Data(payload))),
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(None),
-                Err(error) => Err(error),
-            },
+            CarrierEvent::Data(packet) => {
+                match self.epochs.decrypt(&packet, Instant::now().into_std()) {
+                    Ok(payload) => self
+                        .payload
+                        .decode(payload)
+                        .map(ClientEvent::Data)
+                        .map(Some),
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(None),
+                    Err(error) => Err(error),
+                }
+            }
             CarrierEvent::Control(bytes) => {
                 feed_tls(&mut self.tls, &bytes)?;
                 self.carrier.send_pending_ack().await?;

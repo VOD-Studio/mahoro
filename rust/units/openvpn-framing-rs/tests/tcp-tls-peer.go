@@ -128,6 +128,7 @@ func main() {
 	}
 	negotiating := mode != "" && mode != "udp-stream"
 	rekey := negotiating && (os.Args[3] == "tcp-rekey" || os.Args[3] == "udp-rekey")
+	fullRekey := mode == "async-client-rekey" || mode == "udp-async-client-rekey"
 	dataCipher, dataAuth := openvpn.CipherAES192GCM, openvpn.AuthSHA256
 	if len(os.Args) == 5 {
 		dataCipher, dataAuth = openvpn.CipherAES192CBC, os.Args[4]
@@ -149,7 +150,7 @@ func main() {
 	var lostResetAt time.Time
 	var packetIO openvpn.PacketIO
 	transport := openvpn.ProtoTCP
-	if mode == "udp-negotiate" || mode == "udp-lzo" || mode == "udp-rekey" || mode == "udp-stream" || mode == "udp-async-negotiate" {
+	if mode == "udp-negotiate" || mode == "udp-lzo" || mode == "udp-rekey" || mode == "udp-stream" || mode == "udp-async-negotiate" || mode == "udp-async-client-rekey" {
 		transport = openvpn.ProtoUDP
 		socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
@@ -166,7 +167,7 @@ func main() {
 			panic("expected first UDP packet to be a client reset")
 		}
 		lostResetAt = time.Now()
-		packetIO = &loopbackUDP{socket: socket, peer: client, dropRekey: rekey}
+		packetIO = &loopbackUDP{socket: socket, peer: client, dropRekey: rekey || fullRekey}
 	} else {
 		listener, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
@@ -228,15 +229,23 @@ func main() {
 	}
 	if rekey {
 		if err := serveTLSRekey(ctx, stream, tlsConfig, mux, channel, crypt, client, server, func(fresh *tls.Conn) error {
-			return serveRekeyData(fresh, mux, client, server, transport, dataCipher, dataAuth)
+			return serveRekeyData(fresh, mux, client, server, transport, dataCipher, dataAuth, nil)
 		}); err != nil {
 			panic(err)
 		}
 		return
 	}
 	if negotiating {
-		earlyData := mode == "async-negotiate" || mode == "udp-async-negotiate"
-		if err := serveNegotiation(stream, mux, client, server, transport, dataCipher, dataAuth, compLZO, earlyData); err != nil {
+		earlyData := mode == "async-negotiate" || mode == "udp-async-negotiate" || fullRekey
+		var after func(*openvpn.DataChannel) error
+		if fullRekey {
+			after = func(old *openvpn.DataChannel) error {
+				return serveTLSRekey(ctx, stream, tlsConfig, mux, channel, crypt, client, server, func(fresh *tls.Conn) error {
+					return serveRekeyData(fresh, mux, client, server, transport, dataCipher, dataAuth, old)
+				})
+			}
+		}
+		if err := serveNegotiation(stream, mux, client, server, transport, dataCipher, dataAuth, compLZO, earlyData, after); err != nil {
 			panic(err)
 		}
 		return
@@ -329,9 +338,15 @@ func prepareKeyMethodReply(tlsStream *tls.Conn, expectedFields ...string) (openv
 	return sources, reply, nil
 }
 
-func serveRekeyData(fresh *tls.Conn, mux *openvpn.PacketMux, clientID, serverID openvpn.SessionID, transport, dataCipher, auth string) error {
-	options := openvpn.InstallScriptOptionsString(transport, dataCipher, auth, "")
-	peerInfo := openvpn.InstallScriptPeerInfo(dataCipher, nil, "", nil)
+func serveRekeyData(fresh *tls.Conn, mux *openvpn.PacketMux, clientID, serverID openvpn.SessionID, transport, dataCipher, auth string, oldData *openvpn.DataChannel) error {
+	primary := dataCipher
+	var preferred []string
+	if oldData != nil {
+		primary = openvpn.CipherAES128GCM
+		preferred = []string{primary, dataCipher}
+	}
+	options := openvpn.InstallScriptOptionsString(transport, primary, auth, "")
+	peerInfo := openvpn.InstallScriptPeerInfo(primary, preferred, "", nil)
 	sources, reply, err := prepareKeyMethodReply(fresh, options, "cached-user", "old-token", peerInfo)
 	if err != nil {
 		return err
@@ -361,12 +376,14 @@ func serveRekeyData(fresh *tls.Conn, mux *openvpn.PacketMux, clientID, serverID 
 	if err != nil {
 		return err
 	}
-	oldData, err := openvpn.NewDataChannel(&openvpn.KeyMaterial{
-		SendCipherKey: bytes.Repeat([]byte{0x2e}, keySize), SendHMACKey: bytes.Repeat([]byte{0x3e}, 64),
-		RecvCipherKey: bytes.Repeat([]byte{0x1e}, keySize), RecvHMACKey: bytes.Repeat([]byte{0x4e}, 64),
-	}, dataCipher, auth, peerID, 0)
-	if err != nil {
-		return err
+	if oldData == nil {
+		oldData, err = openvpn.NewDataChannel(&openvpn.KeyMaterial{
+			SendCipherKey: bytes.Repeat([]byte{0x2e}, keySize), SendHMACKey: bytes.Repeat([]byte{0x3e}, 64),
+			RecvCipherKey: bytes.Repeat([]byte{0x1e}, keySize), RecvHMACKey: bytes.Repeat([]byte{0x4e}, 64),
+		}, dataCipher, auth, peerID, 0)
+		if err != nil {
+			return err
+		}
 	}
 	ctx := context.Background()
 	read := func(channel *openvpn.DataChannel, keyID uint8, name string) error {
@@ -408,7 +425,7 @@ func serveRekeyData(fresh *tls.Conn, mux *openvpn.PacketMux, clientID, serverID 
 	return confirmExchange(fresh)
 }
 
-func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, serverID openvpn.SessionID, transport, dataCipher, dataAuth, compLZO string, earlyData bool) error {
+func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, serverID openvpn.SessionID, transport, dataCipher, dataAuth, compLZO string, earlyData bool, after func(*openvpn.DataChannel) error) error {
 	const primary = openvpn.CipherAES128GCM
 	options := openvpn.InstallScriptOptionsString(transport, primary, dataAuth, compLZO)
 	peerInfo := openvpn.InstallScriptPeerInfo(primary, []string{primary, dataCipher}, compLZO, nil)
@@ -446,7 +463,11 @@ func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, ser
 			return err
 		}
 	}
-	if _, err := tlsStream.Write([]byte("PUSH_REPLY,ifconfig-ipv6 fd42::17/64," +
+	update := ""
+	if after != nil {
+		update = "auth-token old-token,auth-token-user Y2FjaGVkLXVzZXI=,"
+	}
+	if _, err := tlsStream.Write([]byte("PUSH_REPLY,ifconfig-ipv6 fd42::17/64," + update +
 		"data-ciphers " + dataCipher + ":AES-128-GCM,push-continuation 1\x00INFO")); err != nil {
 		return err
 	}
@@ -500,10 +521,24 @@ func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, ser
 	if err := mux.WriteDataPacket(context.Background(), response); err != nil {
 		return err
 	}
+	if after != nil {
+		if err := readConfirmation(tlsStream); err != nil {
+			return err
+		}
+		return after(channel)
+	}
 	return confirmExchange(tlsStream)
 }
 
 func confirmExchange(stream *tls.Conn) error {
+	if err := readConfirmation(stream); err != nil {
+		return err
+	}
+	fmt.Println("confirmed")
+	return nil
+}
+
+func readConfirmation(stream *tls.Conn) error {
 	var received [1]byte
 	if _, err := io.ReadFull(stream, received[:]); err != nil {
 		return err
@@ -511,7 +546,6 @@ func confirmExchange(stream *tls.Conn) error {
 	if received[0] != 0x7f {
 		return fmt.Errorf("unexpected final client byte: %x", received[0])
 	}
-	fmt.Println("confirmed")
 	return nil
 }
 

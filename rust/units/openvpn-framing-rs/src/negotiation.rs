@@ -12,6 +12,7 @@ use crate::key_method::{ClientRecord, RandomPair, ServerRecord, derive_client_ke
 use crate::push::{PushReply, PushStream};
 use crate::{SessionId, invalid};
 pub use rekey::{RekeyExchange, Rekeyed, begin_rekey};
+pub(crate) use rekey::{rekey_exchange, rekey_record};
 
 pub(crate) const MAX_CONTROL_BUFFER: usize = 1 << 20;
 
@@ -21,7 +22,7 @@ pub struct Negotiated {
     pub data: DataChannel,
     pub auth_pending_timeout: Option<Duration>,
     pub control_remainder: Vec<u8>,
-    payload: PayloadCodec,
+    pub(crate) payload: PayloadCodec,
 }
 
 impl Negotiated {
