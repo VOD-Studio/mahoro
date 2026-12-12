@@ -19,9 +19,8 @@ use crate::adapter::{
 };
 
 use super::{
-    ClientKeyFiles, StreamNetwork, StreamTls, TlsLayer, ech, metadata_to_socks_addr,
-    parse_proxy_jls, parse_restls, parse_shadow_tls, parse_tls_opts, resolve_target_addrs,
-    wrap_server_tls,
+    ClientKeyFiles, StreamTls, TlsLayer, ech, metadata_to_socks_addr, parse_proxy_jls,
+    parse_restls, parse_shadow_tls, parse_tls_opts, resolve_target_addrs, wrap_server_tls,
 };
 
 pub(super) struct AnyTlsAdapter {
@@ -99,9 +98,7 @@ impl AnyTlsAdapter {
             TlsLayer::ShadowTls(layer)
         } else if let Some(layer) = parse_restls(&fields, true)? {
             TlsLayer::Restls(layer.with_browser_profile(&tls)?)
-        } else if let Some(layer) =
-            parse_proxy_jls(&fields, &server, &StreamNetwork::Tcp, ProxyType::AnyTls)?
-        {
+        } else if let Some(layer) = parse_proxy_jls(&fields, &server, None, ProxyType::AnyTls)? {
             layer
         } else {
             tls.ech = ech;

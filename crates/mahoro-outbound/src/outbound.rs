@@ -2901,7 +2901,12 @@ impl VmessAdapter {
             (TlsLayer::ShadowTls(shadow), "ShadowTLS", "shadow-tls-opts")
         } else if let Some(restls) = parse_restls(fields, true)? {
             (TlsLayer::Restls(restls), "Restls", "restls-opts")
-        } else if let Some(jls) = parse_v2ray_jls(fields, host, &self.network, ProxyType::Vmess)? {
+        } else if let Some(jls) = parse_v2ray_jls(
+            fields,
+            host,
+            stream_alpn(&self.network, true),
+            ProxyType::Vmess,
+        )? {
             (jls, "JLS", "jls-opts")
         } else if let Some(reality) = parse_reality(fields)? {
             (TlsLayer::Reality(reality), "REALITY", "reality-opts")
@@ -3495,7 +3500,7 @@ fn parse_shadow_tls_plugin(
 fn parse_proxy_jls(
     fields: &StructureDecoder<'_>,
     server: &str,
-    network: &StreamNetwork,
+    carrier_alpn: Option<&str>,
     proxy_type: ProxyType,
 ) -> Result<Option<TlsLayer>, String> {
     let options = match fields.get("jls-opts") {
@@ -3527,7 +3532,7 @@ fn parse_proxy_jls(
     let configured_alpn = fields
         .get_string_slice_opt("alpn")
         .map_err(|error| error.to_string())?;
-    let alpn = stream_alpn(network, true)
+    let alpn = carrier_alpn
         .map(|protocol| vec![protocol.to_owned()])
         .or(configured_alpn)
         .or_else(|| {
@@ -3573,7 +3578,7 @@ fn v2ray_tls_host<'a>(network: &'a StreamNetwork, server: &'a str) -> &'a str {
 fn parse_v2ray_jls(
     fields: &StructureDecoder<'_>,
     host: &str,
-    network: &StreamNetwork,
+    carrier_alpn: Option<&str>,
     proxy_type: ProxyType,
 ) -> Result<Option<TlsLayer>, String> {
     if let Some(DynValue::Map(options)) = fields.get("jls-opts") {
@@ -3586,7 +3591,7 @@ fn parse_v2ray_jls(
             return Err(format!("'jls-opts' has unset fields: {}", unset.join(", ")));
         }
     }
-    parse_proxy_jls(fields, host, network, proxy_type)
+    parse_proxy_jls(fields, host, carrier_alpn, proxy_type)
 }
 
 fn parse_jls_plugin(
@@ -4516,7 +4521,7 @@ fn parse_base_proxy(
             } else if let Some(jls) = parse_proxy_jls(
                 &fields,
                 &adapter.server,
-                &adapter.network,
+                stream_alpn(&adapter.network, true),
                 ProxyType::Trojan,
             )? {
                 adapter.tls_layer = jls;
@@ -4566,7 +4571,15 @@ fn parse_base_proxy(
             let gun = matches!(network, StreamNetwork::Grpc { .. });
             // The XHTTP network is attached after the TLS layer is configured.
             let xhttp = get_str(map, "network").as_deref() == Some("xhttp");
-            let jls = parse_v2ray_jls(&fields, host, &network, ProxyType::Vless)?;
+            let xhttp_version = xhttp.then(|| {
+                mahoro_transport::xhttp::HttpVersion::from_alpn(&get_str_list(map, "alpn"))
+            });
+            let jls_alpn = if xhttp_version == Some(mahoro_transport::xhttp::HttpVersion::Http2) {
+                Some("h2")
+            } else {
+                stream_alpn(&network, true)
+            };
+            let jls = parse_v2ray_jls(&fields, host, jls_alpn, ProxyType::Vless)?;
             let reality = parse_reality(&fields)?;
             let flow = get_str(map, "flow");
             let encryption = fields
@@ -4584,9 +4597,6 @@ fn parse_base_proxy(
                 )?;
                 if tls.is_none() {
                     return Err("JLS requires TLS".to_owned());
-                }
-                if get_str(map, "network").as_deref() == Some("xhttp") {
-                    return Err("VLESS JLS over XHTTP is unavailable".to_owned());
                 }
             } else if reality.is_some() {
                 reject_conflicting_tls_options(
@@ -4639,8 +4649,7 @@ fn parse_base_proxy(
                         .or(Some(carrier_host));
                     tls.ech = None;
                 }
-                let restls = if xhttp {
-                    let version = mahoro_transport::xhttp::HttpVersion::from_alpn(&tls.alpn);
+                let restls = if let Some(version) = xhttp_version {
                     restls.with_browser_profile(&xhttp::version_tls(tls.clone(), version))?
                 } else {
                     restls_for_carrier(restls, tls, &adapter.network)?
