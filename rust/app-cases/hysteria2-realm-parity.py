@@ -20,6 +20,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from urllib.parse import quote, urlencode
 
 
 CASES = Path(__file__).resolve().parent
@@ -438,6 +439,26 @@ def exercise_inbound_lifecycle(binary, env, *, expect_deregister):
           flush=True)
 
 
+def wait_for_realm_stream(flows, mixed, destination):
+    deadline = time.monotonic() + 6
+    while True:
+        with ExitStack() as attempt:
+            try:
+                stream = attempt.enter_context(hysteria["tcp_client"](mixed, LOOPBACK, destination))
+                stream.sendall(b"R")
+                echoed = stream.recv(1)
+                if not echoed:
+                    raise ConnectionError("Realm closed before forwarding")
+            except (OSError, AssertionError):
+                if time.monotonic() >= deadline:
+                    raise
+            else:
+                assert echoed == b"R", echoed
+                flows.enter_context(attempt.pop_all())
+                return stream
+        time.sleep(0.05)
+
+
 def exercise_real_endpoints(binary, original, env, *, client_binary=None, server_binary=None, scenario="plain"):
     ctl, mixed, realm_port, server_ctl, server_mixed, server_port, client_ctl, client_mixed, unused, hop_ctl, hop_mixed = free_ports(11)
     client_binary = client_binary or original
@@ -465,6 +486,23 @@ def exercise_real_endpoints(binary, original, env, *, client_binary=None, server
             observed_stun.append(stun6)
             port = stack.enter_context(controller["serving"](stun6))
             realm["stun-servers"].append(f"[::1]:{port}")
+        if scenario == "subscription":
+            stun2 = socketserver.ThreadingUDPServer((LOOPBACK, 0), StunEcho)
+            stun2.observed_ports = set()
+            observed_stun.append(stun2)
+            port = stack.enter_context(controller["serving"](stun2))
+            control_cert, control_key = stack.enter_context(hysteria["providers"]["loopback_certificate"]())
+            realm_listener["listeners"][0].update(
+                token="fixture:realm/token", certificate=control_cert.read_text(),
+                **{"private-key": control_key.read_text()},
+            )
+            realm.update({
+                "server-url": f"https://{authority}:{realm_port}",
+                "token": "fixture:realm/token",
+                "realm-id": "fixture_uri",
+                "stun-servers": [f"{authority}:{stun_port}", f"{authority}:{port}"],
+            })
+            env = {**env, "SSL_CERT_FILE": str(control_cert)}
         if scenario == "redirect":
             redirector = http.server.ThreadingHTTPServer((LOOPBACK, 0), Redirect)
             redirector.origin = realm["server-url"]
@@ -493,6 +531,8 @@ def exercise_real_endpoints(binary, original, env, *, client_binary=None, server
             proxy.update(obfs="salamander", **{"obfs-password": "realm-salamander"})
         proxies = [proxy]
         server_config = {"mixed-port": server_mixed, "ipv6": True, "listeners": [listener]}
+        if scenario == "subscription":
+            server_config["tls"] = {"custom-certifactes": [control_cert.read_text()]}
         if scenario == "socks":
             stack.enter_context(daemon(original, json.dumps({"mixed-port": hop_mixed, "mode": "direct"}),
                                        hop_ctl, hop_mixed, env=env))
@@ -505,21 +545,57 @@ def exercise_real_endpoints(binary, original, env, *, client_binary=None, server
                 proxy["dialer-proxy"] = "HOP"
         stack.enter_context(daemon(binary, json.dumps(realm_listener), ctl, mixed, env=env))
         stack.enter_context(daemon(server_binary, json.dumps(server_config), server_ctl, server_mixed, env=env))
-        stack.enter_context(daemon(client_binary, json.dumps({
+        client_config = {
             "mixed-port": client_mixed, "mode": "rule", "ipv6": True, "proxies": proxies, "rules": ["MATCH,HY2"],
-        }), client_ctl, client_mixed, env=env))
-        stream = stack.enter_context(hysteria["tcp_client"](client_mixed, LOOPBACK, tcp))
-        hysteria["tcp_echo"](stream, bytes(range(256)) * 512)
-        client = hysteria["socks"]["start_client"](stack)
-        hysteria["exchange"](client, client_mixed, hysteria["target"](LOOPBACK, udp), b"Realm UDP")
-        entries = control(server_ctl, "GET", "/connections")[2]["connections"]
-        sources = {int(entry["metadata"]["sourcePort"]) for entry in entries
-                   if entry["metadata"]["inboundName"] == "HY2" and entry["metadata"]["network"] == "tcp"}
-        mapped = set().union(*(probe.observed_ports for probe in observed_stun))
-        assert sources and sources.issubset(mapped), (sources, mapped)
-        assert server_port in mapped, (server_port, mapped)
-        if scenario == "dual":
-            assert all(len(probe.observed_ports) >= 2 for probe in observed_stun), mapped
+        }
+        files = {}
+        node_names = []
+        if scenario == "subscription":
+            query = urlencode({"auth": TOKEN, "sni": "localhost", "insecure": "true",
+                               "stun": realm["stun-servers"]}, doseq=True)
+            token = quote(realm["token"], safe="")
+            links = []
+            for scheme in ("hysteria2+realm", "hy2+realm"):
+                node_names.append(scheme)
+                links.append(f"{scheme}://{token}@{authority}:{realm_port}/fixture%5Furi?{query}#{scheme}")
+            files["nodes.txt"] = ("\n".join(links) + "\n").encode()
+            client_config.update({
+                "tls": {"custom-certifactes": [control_cert.read_text()]},
+                "proxies": [],
+                "proxy-providers": {"RealmNodes": {"type": "file", "path": "nodes.txt"}},
+                "proxy-groups": [{"name": "RealmChoice", "type": "select", "use": ["RealmNodes"]}],
+                "rules": ["MATCH,RealmChoice"],
+            })
+        stack.enter_context(daemon(client_binary, json.dumps(client_config), client_ctl, client_mixed,
+                                   fixtures=files, env=env))
+        if node_names:
+            _, _, listed = hysteria["providers"]["wait_until"](
+                lambda: control(client_ctl, "GET", "/providers/proxies/RealmNodes"),
+                lambda reply: reply[0] == 200 and len(reply[2]["proxies"]) == len(node_names),
+                "Realm subscription did not load",
+            )
+            assert [node["name"] for node in listed["proxies"]] == node_names, listed
+            assert all(node["type"] == "Hysteria2" and node["udp"] for node in listed["proxies"]), listed
+        for name in node_names or [None]:
+            if name:
+                assert control(client_ctl, "PUT", "/proxies/RealmChoice", {"name": name})[0] == 204
+            with ExitStack() as flows:
+                stream = wait_for_realm_stream(flows, client_mixed, tcp)
+                hysteria["tcp_echo"](stream, bytes(range(256)) * 512)
+                client = hysteria["socks"]["start_client"](flows)
+                hysteria["exchange"](client, client_mixed, hysteria["target"](LOOPBACK, udp), b"Realm UDP")
+                if name:
+                    client_entries = control(client_ctl, "GET", "/connections")[2]["connections"]
+                    assert any(name in entry["chains"] and entry["metadata"]["network"] == "tcp"
+                               for entry in client_entries), (name, client_entries)
+                entries = control(server_ctl, "GET", "/connections")[2]["connections"]
+                sources = {int(entry["metadata"]["sourcePort"]) for entry in entries
+                           if entry["metadata"]["inboundName"] == "HY2" and entry["metadata"]["network"] == "tcp"}
+                mapped = set().union(*(probe.observed_ports for probe in observed_stun))
+                assert sources and sources.issubset(mapped), (name, sources, mapped)
+                assert server_port in mapped, (server_port, mapped)
+                if scenario in ("dual", "subscription"):
+                    assert all(len(probe.observed_ports) >= 2 for probe in observed_stun), mapped
         if scenario == "socks" and testing_inbound:
             hop_entries = control(hop_ctl, "GET", "/connections")[2]["connections"]
             assert any(int(entry["metadata"]["destinationPort"]) == realm_port for entry in hop_entries), hop_entries
@@ -607,6 +683,7 @@ def main():
     parser.add_argument("--ech-probe")
     parser.add_argument("--expiry", action="store_true")
     parser.add_argument("--outbound", action="store_true")
+    parser.add_argument("--subscription", action="store_true")
     parser.add_argument("--inbound", action="store_true")
     parser.add_argument("binaries", nargs="*")
     args = parser.parse_args()
@@ -621,7 +698,9 @@ def main():
             per_binary.mkdir()
             fallback = per_binary / "fallback.log"
             env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback), "SKIP_SYSTEM_IPV6_CHECK": "true"}
-            if args.outbound:
+            if args.subscription:
+                exercise_real_endpoints(args.original, args.original, env, client_binary=binary, scenario="subscription")
+            elif args.outbound:
                 exercise_outbound_configuration(binary, per_binary, env)
                 for scenario in ("plain", "ipv6", "dual", "socks", "redirect", "https"):
                     exercise_real_endpoints(args.original, args.original, env, client_binary=binary, scenario=scenario)
