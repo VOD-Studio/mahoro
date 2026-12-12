@@ -82,7 +82,11 @@ impl Client {
                 "TLSMirror client fingerprint is unavailable",
             ));
         }
-        let options = ech::resolve(options, server, ctx).await?;
+        let mut options = ech::resolve(options, server, ctx).await?;
+        let roots = ctx.custom_trust_certificates();
+        if !roots.is_empty() {
+            options.to_mut().custom_ca_pems.extend_from_slice(roots);
+        }
         let stream = transport::dial_with_traffic(
             stream,
             &options,
