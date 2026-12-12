@@ -30,6 +30,8 @@ func main() {
 		MinVersion:   version, MaxVersion: version,
 		CurvePreferences: []tls.CurveID{tls.X25519},
 		NextProtos:       []string{"http/1.1"},
+		// The carrier replay checks full ClientHellos on each traffic attempt.
+		SessionTicketsDisabled: true,
 	})
 	if err != nil {
 		log.Fatal(err)

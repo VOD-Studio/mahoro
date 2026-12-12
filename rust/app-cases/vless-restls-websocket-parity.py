@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare VLESS Restls WebSocket and HTTPUpgrade ClientHellos and live traffic."""
+"""Compare VLESS Restls ClientHellos and live TCP and UDP on loopback."""
 
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -25,7 +25,7 @@ OUTER = "vless-restls-websocket-fixture"
 PATH = "/restls-vless"
 MESSAGE = bytes(range(256)) * 70
 PROFILES = ("", "chrome", "firefox", "safari", "ios", "chrome120")
-CARRIERS = ("websocket", "httpupgrade")
+CARRIERS = ("websocket", "httpupgrade", "tcp")
 
 
 @contextmanager
@@ -52,15 +52,17 @@ def tls_cover(executable, identity, hint):
 
 
 def listener(network, port, cover_port):
-    return {
+    inbound = {
         "type": "vless", "name": network, "port": port, "listen": LOOPBACK,
         "users": [{"username": "verified-vless", "uuid": UUID}],
-        "ws-path": PATH,
         "res-tls": {
             "enable": True, "proxy": "DIRECT", "dest": f"{LOOPBACK}:{cover_port}",
             "password": OUTER, "restls-script": gun["restls"]["SCRIPT"],
         },
     }
+    if network != "tcp":
+        inbound["ws-path"] = PATH
+    return inbound
 
 
 def config_node(network, port, hint, profile, pin):
@@ -68,17 +70,20 @@ def config_node(network, port, hint, profile, pin):
         "type": "vless", "server": LOOPBACK, "port": port, "network": "ws",
         "uuid": UUID, "tls": True, "udp": True, "fingerprint": pin,
         "alpn": ["ignored-by-carrier"],
-        "packet-encoding": "xudp" if network == "httpupgrade" else "packetaddr",
+        "packet-encoding": "packetaddr" if network == "websocket" else "xudp",
         "restls-opts": {"password": OUTER, "version-hint": hint, "restls-script": gun["restls"]["SCRIPT"]},
-        "ws-opts": {"path": PATH, "v2ray-http-upgrade": network == "httpupgrade"},
     }
+    if network == "tcp":
+        node.update({"network": "tcp", "servername": "localhost"})
+    else:
+        node["ws-opts"] = {"path": PATH, "v2ray-http-upgrade": network == "httpupgrade"}
     if network == "httpupgrade":
         # The explicit SNI wins over the HTTP Host.
         node["servername"] = "localhost"
         node["ws-opts"]["headers"] = {"Host": "upgrade.fixture"}
         node["ws-opts"]["max-early-data"] = 8
         node["ws-opts"]["early-data-header-name"] = "Sec-WebSocket-Protocol"
-    else:
+    elif network == "websocket":
         node["ws-opts"]["headers"] = {"Host": "localhost"}
     if profile:
         node["client-fingerprint"] = profile
@@ -88,23 +93,34 @@ def config_node(network, port, hint, profile, pin):
 def exercise(binary, backend, cover_sessions, certificate, target, echo, network, hint, profiles):
     ctl, mixed = free_ports(2)
     with ExitStack() as stack:
-        home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-vless-restls-ws-")))
+        home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-vless-restls-")))
         fallback = home / "fallback.log"
         cert = certificate.read_text()
         pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert)).hexdigest()
         captures, nodes = {}, []
-        cases = [(profile, False) for profile in profiles] + [("", True)]
-        for profile, trusted_cover in cases:
+        cases = [(profile, profile or "default") for profile in profiles] + [("", "trusted-cover")]
+        if network == "tcp":
+            cases.append(("", "cert-name"))
+        for profile, case in cases:
             parsed = gun["RESTLS_PROFILE"].get(profile, "chrome_psk_shuffle")
             for kind in ("tcp", "udp"):
                 # A separate proxy gets a fresh TLS 1.2 ticket cache for each initial hello.
-                name = f"{'trusted-cover' if trusted_cover else profile or 'default'}-{kind}"
+                name = f"{case}-{kind}"
                 capture, port = tls["capture_client_hello"](stack, backend, parsed)
                 captures[name] = capture
                 node = config_node(network, port, hint, profile, pin) | {"name": name}
-                if trusted_cover:
+                if case in ("trusted-cover", "cert-name"):
                     del node["fingerprint"]
+                if case == "trusted-cover" and network == "tcp":
+                    del node["network"], node["servername"]
+                    node.update({"server": "localhost", "packet-encoding": "packetaddr"})
+                if case == "cert-name":
+                    node.update({"servername": "restls.fixture.test", "name-cert-verify": "localhost"})
                 nodes.append(node)
+        if network == "tcp":
+            capture, port = tls["capture_client_hello"](stack, backend, "chrome_psk_shuffle")
+            captures["wrong-pin"] = capture
+            nodes.append(config_node(network, port, hint, "", "00" * 32) | {"name": "wrong-pin"})
         settings = {
             "mixed-port": mixed, "mode": "rule", "log-level": "warning",
             "tls": {"custom-certifactes": [cert]},
@@ -118,6 +134,14 @@ def exercise(binary, backend, cover_sessions, certificate, target, echo, network
         observed = {}
         for name, capture in captures.items():
             assert request(ctl, "PUT", "/proxies/Route", {"name": name})[0] == 204
+            if name == "wrong-pin":
+                with proxy_client(mixed, target, "socks5") as stream:
+                    stream.sendall(MESSAGE)
+                    gun["require_closed"](stream)
+                hello, _ = capture.hellos.get(timeout=5)
+                assert hello == observed["trusted-cover-tcp"], (network, hint, name)
+                observed[name] = hello
+                continue
             # The pinned inbound can close a Restls stream during its transition
             # from the cover handshake to application data. Any retry still
             # requires a valid ClientHello and a completed cover handshake.
@@ -142,8 +166,9 @@ def exercise(binary, backend, cover_sessions, certificate, target, echo, network
                 hello, _ = capture.hellos.get(timeout=5)
                 observed.setdefault(name, hello)
                 extensions = dict(hello[-1])
-                assert bytes.fromhex(extensions[0]).endswith(b"localhost"), extensions[0]
-                # Restls retains both offers even though VLESS supplies http/1.1.
+                sni = b"restls.fixture.test" if name.startswith("cert-name-") else b"localhost"
+                assert bytes.fromhex(extensions[0]).endswith(sni), extensions[0]
+                # The Restls preset retains both ALPN offers.
                 assert extensions[16] == "000c02683208687474702f312e31", (name, extensions[16])
                 selected = cover_sessions.get(timeout=5)
                 assert selected == f"{'303' if hint == 'tls12' else '304'} http/1.1", selected
