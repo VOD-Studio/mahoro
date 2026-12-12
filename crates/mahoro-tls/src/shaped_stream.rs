@@ -175,31 +175,47 @@ fn synchronous<T>(poll: Poll<io::Result<T>>) -> io::Result<T> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use super::*;
-    use crate::ca::build_server_config;
+    use crate::ca::{default_crypto_provider, parse_pem_keypair};
     use crate::client::TlsClientOptions;
     use crate::client_hello::shaped_client_config;
 
     #[tokio::test]
     async fn sends_the_fatal_alert_after_queued_compatibility_ccs() {
         let authority = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-        let config = build_server_config(
+        let (certificates, key) = parse_pem_keypair(
             authority.cert.pem().as_bytes(),
             authority.signing_key.serialize_pem().as_bytes(),
-            Vec::new(),
         )
         .unwrap();
-        let mut server = rustls::ServerConnection::new(config).unwrap();
+        // This fixture collects one server flight. Share X25519 in the initial
+        // hello so the server sends its certificate in that flight.
+        let mut server_provider = (*default_crypto_provider()).clone();
+        server_provider
+            .kx_groups
+            .retain(|group| group.name() == rustls::NamedGroup::X25519);
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(server_provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certificates, key)
+            .unwrap();
+        let mut server = rustls::ServerConnection::new(Arc::new(config)).unwrap();
         let options = TlsClientOptions {
             fingerprint: Some("00".repeat(32)),
             ..Default::default()
         };
+        let mut client_provider = rustls_shaped::crypto::ring::default_provider();
+        client_provider
+            .kx_groups
+            .retain(|group| group.name() == rustls_shaped::NamedGroup::X25519);
         let config = shaped_client_config(
             &options,
-            Arc::new(rustls_shaped::crypto::ring::default_provider()),
+            Arc::new(client_provider),
             &[&rustls_shaped::version::TLS13],
         )
         .unwrap();
@@ -248,6 +264,10 @@ mod tests {
                 rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure),
             );
         };
-        tokio::join!(client, server);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(client, server);
+        })
+        .await
+        .expect("the TLS peer did not receive the pin rejection");
     }
 }
