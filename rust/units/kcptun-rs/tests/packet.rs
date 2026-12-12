@@ -43,6 +43,10 @@ fn envelopes_match_pinned_go_packets_and_mtu() {
     let mut generated_nonces = HashSet::new();
     for case in vectors {
         let envelope = PacketEnvelope::from_crypt(&case.mode, PASSPHRASE).unwrap();
+        assert_eq!(
+            PacketEnvelope::kcp_mtu_for_crypt(&case.mode, case.udp_mtu),
+            envelope.kcp_mtu(case.udp_mtu),
+        );
         let payload = decode_hex(&case.payload);
         let maximum_payload = usize::from(envelope.kcp_mtu(case.udp_mtu).unwrap()) - HEADER_LEN;
         assert_eq!(case.packets.len(), payload.len().div_ceil(maximum_payload));

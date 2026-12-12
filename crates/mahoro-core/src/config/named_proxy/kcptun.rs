@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use kcptun_rs::Config;
 use kcptun_rs::fec::DATA_OVERHEAD;
-use kcptun_rs::packet::PlaintextEnvelope;
+use kcptun_rs::packet::PacketEnvelope;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_transport::smux::{KeepAlive, ReceiveBufferLimit, SessionOptions, Version};
 
@@ -120,8 +120,10 @@ impl NamedKcptun {
             "none" => "none",
             "aes-128" => "aes-128",
             "aes-192" => "aes-192",
-            "tea" | "xor" | "blowfish" | "twofish" | "cast5" | "3des" | "xtea" | "salsa20"
-            | "aes-128-gcm" => return Err(unavailable("cipher")),
+            "aes-128-gcm" => "aes-128-gcm",
+            "tea" | "xor" | "blowfish" | "twofish" | "cast5" | "3des" | "xtea" | "salsa20" => {
+                return Err(unavailable("cipher"));
+            }
             _ => "aes",
         };
         let key = self
@@ -138,11 +140,8 @@ impl NamedKcptun {
             None
         };
         let mtu = u16::try_from(config.mtu.min(1500)).map_err(|_| unavailable("MTU"))?;
-        let overhead = PlaintextEnvelope::from_crypt(crypt).unwrap_or(PlaintextEnvelope::None);
         let fec_overhead = if fec.is_some() { DATA_OVERHEAD } else { 0 };
-        if overhead
-            .kcp_mtu(mtu)
-            .is_none_or(|size| size < 50 + fec_overhead)
+        if PacketEnvelope::kcp_mtu_for_crypt(crypt, mtu).is_none_or(|size| size < 50 + fec_overhead)
         {
             return Err(unavailable("MTU"));
         }

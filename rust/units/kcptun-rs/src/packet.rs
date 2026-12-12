@@ -145,6 +145,16 @@ impl PacketEnvelope {
         kcp_mtu(udp_mtu, self.overhead())
     }
 
+    /// Validate the MTU for a supported selector without deriving a packet key.
+    pub fn kcp_mtu_for_crypt(crypt: &str, udp_mtu: u16) -> Option<u16> {
+        let overhead = match crypt {
+            "aes" | "aes-128" | "aes-192" => CHECKSUM_OVERHEAD,
+            "aes-128-gcm" => GCM_OVERHEAD,
+            _ => PlaintextEnvelope::from_crypt(crypt)?.overhead(),
+        };
+        kcp_mtu(udp_mtu, overhead)
+    }
+
     /// Append one UDP payload, generating a new nonce for `none` and the AES modes.
     pub fn encode(&self, datagram: &[u8], output: &mut Vec<u8>) -> io::Result<()> {
         match &self.0 {

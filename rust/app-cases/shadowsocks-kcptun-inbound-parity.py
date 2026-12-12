@@ -29,9 +29,14 @@ PASSTHROUGH = {"crypt": "null", "nocomp": True, "datashard": -1, "parityshard": 
                "keepalive": 1, "mode": "fast3", "acknodelay": True}
 V2_OPTIONS = {"key": KEY, **outbound["V2_OPTIONS"]}
 RATE_OPTIONS = {"key": KEY, "ratelimit": outbound["RATE_LIMIT"]}
-AES_CFB_PROFILES = tuple(
+AES_GCM_OPTIONS = {"key": KEY, "crypt": outbound["AES_GCM_MODE"]}
+AES_PROFILES = tuple(
     ({"key": KEY, "crypt": crypt}, version)
     for version, crypt in enumerate(outbound["AES_CFB_MODES"], start=1)
+) + (
+    (AES_GCM_OPTIONS, 1),
+    (AES_GCM_OPTIONS, 2),
+    (AES_GCM_OPTIONS | {"crypt": outbound["AES_GCM_MODE"].upper()}, 2),
 )
 
 
@@ -172,21 +177,24 @@ def verify_reload(server, client, endpoints, options):
 
 
 def verify_unsupported(binary):
-    cases = [("crypt", "aes-128-gcm", "Shadowsocks kcp-tun cipher is unavailable"),
-             ("smuxver", -1, "Shadowsocks kcp-tun SMUX version is unavailable"),
-             ("smuxbuf", -1, "max receive buffer must be positive"),
-             ("smuxbuf", 2147483648, "max receive buffer cannot be larger than 2147483647"),
-             ("smuxbuf", 1024, "max stream buffer must not be larger than max receive buffer"),
-             ("streambuf", -1, "max stream buffer must be positive")]
+    cases = [({"crypt": "salsa20"}, "Shadowsocks kcp-tun cipher is unavailable"),
+             (AES_GCM_OPTIONS | {"mtu": 85}, "Shadowsocks kcp-tun MTU is unavailable"),
+             (AES_GCM_OPTIONS | {"mtu": 77, "datashard": -1, "parityshard": -1},
+              "Shadowsocks kcp-tun MTU is unavailable"),
+             ({"smuxver": -1}, "Shadowsocks kcp-tun SMUX version is unavailable"),
+             ({"smuxbuf": -1}, "max receive buffer must be positive"),
+             ({"smuxbuf": 2147483648}, "max receive buffer cannot be larger than 2147483647"),
+             ({"smuxbuf": 1024}, "max stream buffer must not be larger than max receive buffer"),
+             ({"streambuf": -1}, "max stream buffer must be positive")]
     with tempfile.TemporaryDirectory(prefix="mahoro-kcptun-unsupported-") as directory:
         path = Path(directory, "config.yaml")
         port, = free_ports(1)
-        for key, value, expected in cases:
-            config = {"mode": "direct", "listeners": [listener(port, {key: value})]}
+        for options, expected in cases:
+            config = {"mode": "direct", "listeners": [listener(port, options)]}
             path.write_text(json.dumps(config))
             result = subprocess.run([binary, "-d", directory, "-f", str(path)],
                                     capture_output=True, text=True, timeout=5)
-            assert result.returncode != 0 and result.stderr.rstrip().endswith(expected), (key, result)
+            assert result.returncode != 0 and result.stderr.rstrip().endswith(expected), (options, result)
     print(f"{Path(binary).name}: {len(cases)} unsupported listener settings reported explicitly", flush=True)
 
 
@@ -213,11 +221,11 @@ def main():
             verify_profile(server, original, endpoints, V2_OPTIONS, 2)
             verify_reload(server, original, endpoints, V2_OPTIONS)
             verify_profile(server, original, endpoints, RATE_OPTIONS, 2)
-            for options, version in AES_CFB_PROFILES:
+            for options, version in AES_PROFILES:
                 verify_profile(server, original, endpoints, options, version)
         for client in native:
             verify_profile(original, client, endpoints, V2_OPTIONS, 2)
-            for options, version in AES_CFB_PROFILES:
+            for options, version in AES_PROFILES:
                 verify_profile(original, client, endpoints, options, version)
         if native:
             verify_profile(original, native[0], endpoints, {"key": KEY}, 1)
@@ -225,7 +233,7 @@ def main():
         if args.build:
             verify_profile(native[0], native[0], endpoints, {"key": KEY}, 2)
             verify_profile(native[0], native[0], endpoints, V2_OPTIONS, 2)
-            for options, version in AES_CFB_PROFILES:
+            for options, version in AES_PROFILES:
                 verify_profile(native[0], native[0], endpoints, options, version)
             verify_unsupported(native[0])
 

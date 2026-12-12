@@ -38,6 +38,7 @@ LEAN_OPTIONS = {
 V2_OPTIONS = {"smuxver": 2, "streambuf": 8192}
 RATE_LIMIT = 192_000
 AES_CFB_MODES = ("aes-128", "aes-192")
+AES_GCM_MODE = "aes-128-gcm"
 
 
 class TcpEcho(socketserver.BaseRequestHandler):
@@ -95,7 +96,8 @@ def kcp_peer(executable, listener, options, log):
                 child.wait(timeout=5)
 
 
-def verify(binary, original, fixture, work, endpoints, label, routed, expires=False, *, options=None):
+def verify(binary, original, fixture, work, endpoints, label, routed, expires=False, *,
+           options=None, uot_version=None):
     ctl, mixed, relay_ctl, relay_mixed, listener, hop_ctl, hop_port = free_ports(7)
     tcp, udp, health = endpoints
     carriers = 2 if routed or expires else 1
@@ -120,6 +122,8 @@ def verify(binary, original, fixture, work, endpoints, label, routed, expires=Fa
                     "plugin": "kcptun", "udp-over-tcp": False}]
         if options:
             proxies[0]["plugin-opts"] = options
+        if uot_version is not None:
+            proxies[0]["udp-over-tcp-version"] = uot_version
         if expires:
             proxies[0]["plugin-opts"] = {"autoexpire": 1, "scavengettl": 1}
         if routed:
@@ -195,7 +199,13 @@ def config_dispatch(binary, work, flavor):
              (V2_OPTIONS, ""), ({"smuxver": 3}, ""),
              ({"smuxver": -1}, "Shadowsocks kcptun SMUX version is unavailable"),
              *(({"crypt": crypt}, "") for crypt in AES_CFB_MODES),
-             ({"crypt": "aes-128-gcm"}, "Shadowsocks kcptun cipher is unavailable"),
+             ({"crypt": AES_GCM_MODE.upper()}, ""),
+             ({"crypt": AES_GCM_MODE, "mtu": 85}, "Shadowsocks kcptun MTU is unavailable"),
+             ({"crypt": AES_GCM_MODE, "mtu": 86}, ""),
+             ({"crypt": AES_GCM_MODE, "mtu": 77, "datashard": -1, "parityshard": -1},
+              "Shadowsocks kcptun MTU is unavailable"),
+             ({"crypt": AES_GCM_MODE, "mtu": 78, "datashard": -1, "parityshard": -1}, ""),
+             ({"crypt": "salsa20"}, "Shadowsocks kcptun cipher is unavailable"),
              ({"ratelimit": RATE_LIMIT}, ""),
              ({"smuxbuf": -1}, "max receive buffer must be positive"),
              ({"smuxbuf": 2147483648}, "max receive buffer cannot be larger than 2147483647"),
@@ -250,6 +260,12 @@ def main():
             for crypt in AES_CFB_MODES:
                 verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-{crypt}", False,
                        options={"crypt": crypt})
+            for version in (1, 2):
+                verify(binary, original, fixture, work, (tcp, udp, health),
+                       f"{name}-{AES_GCM_MODE}-uot{version}", False,
+                       options={"crypt": AES_GCM_MODE}, uot_version=version)
+            verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-uppercase", False,
+                   options={"crypt": AES_GCM_MODE.upper()})
             verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-paced", False,
                    options={"ratelimit": RATE_LIMIT})
             verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-expiry", False, expires=True)
