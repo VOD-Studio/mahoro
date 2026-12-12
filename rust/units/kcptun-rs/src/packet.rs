@@ -5,12 +5,17 @@ use std::io;
 use aes::{Aes128, Aes192, Aes256};
 use aes_gcm::{AeadInOut, Aes128Gcm};
 use cfb_mode::cipher::{BlockCipherEncrypt, BlockSizeUser, InnerIvInit, KeyInit, consts::U16};
+use salsa20::{
+    Salsa20,
+    cipher::{KeyIvInit, StreamCipher},
+};
 use sha1::Sha1;
 use zeroize::Zeroizing;
 
 const NONCE_LEN: usize = 16;
 const CRC_LEN: usize = 4;
 const CHECKSUM_OVERHEAD: usize = NONCE_LEN + CRC_LEN;
+const SALSA20_NONCE_LEN: usize = 8;
 const GCM_NONCE_LEN: usize = 12;
 const GCM_TAG_LEN: usize = 16;
 const GCM_OVERHEAD: usize = GCM_NONCE_LEN + GCM_TAG_LEN;
@@ -19,8 +24,8 @@ pub(crate) const MIN_KCP_MTU: u16 = 50;
 const AES_IV: [u8; 16] = [
     167, 115, 79, 156, 18, 172, 27, 1, 164, 21, 242, 193, 252, 120, 230, 107,
 ];
-const AES_SALT: &[u8] = b"kcp-go";
-const AES_ROUNDS: u32 = 4096;
+const KEY_SALT: &[u8] = b"kcp-go";
+const KEY_ROUNDS: u32 = 4096;
 
 /// The reference's `crypt` modes that carry a plaintext KCP datagram.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,7 +76,7 @@ impl PlaintextEnvelope {
     }
 }
 
-/// Packet protection for Kcptun's plaintext, AES-CFB, and AES-GCM modes.
+/// Packet envelopes for Kcptun's plaintext, AES-CFB, AES-GCM, and Salsa20 modes.
 #[derive(Clone)]
 pub struct PacketEnvelope(EnvelopeKind);
 
@@ -80,6 +85,7 @@ enum EnvelopeKind {
     Plaintext(PlaintextEnvelope),
     Aes(AesCipher),
     AesGcm(Box<Aes128Gcm>),
+    Salsa20(Box<Zeroizing<[u8; 32]>>),
 }
 
 #[derive(Clone)]
@@ -90,10 +96,7 @@ enum AesCipher {
 }
 
 impl AesCipher {
-    fn encrypt(&self, nonce: &[u8; NONCE_LEN], datagram: &[u8], output: &mut Vec<u8>) {
-        let start = output.len();
-        encode_checksum(nonce, datagram, output);
-        let packet = &mut output[start..];
+    fn encrypt(&self, packet: &mut [u8]) {
         match self {
             Self::Bits128(cipher) => encrypt_aes(&**cipher, packet),
             Self::Bits192(cipher) => encrypt_aes(&**cipher, packet),
@@ -127,6 +130,7 @@ impl PacketEnvelope {
             "aes-192" => EnvelopeKind::Aes(AesCipher::Bits192(Box::new(derive_aes(passphrase)))),
             "aes" => EnvelopeKind::Aes(AesCipher::Bits256(Box::new(derive_aes(passphrase)))),
             "aes-128-gcm" => EnvelopeKind::AesGcm(Box::new(derive_aes(passphrase))),
+            "salsa20" => EnvelopeKind::Salsa20(Box::new(derive_key(passphrase))),
             _ => return None,
         };
         Some(Self(envelope))
@@ -135,7 +139,7 @@ impl PacketEnvelope {
     pub fn overhead(&self) -> usize {
         match self.0 {
             EnvelopeKind::Plaintext(envelope) => envelope.overhead(),
-            EnvelopeKind::Aes(_) => CHECKSUM_OVERHEAD,
+            EnvelopeKind::Aes(_) | EnvelopeKind::Salsa20(_) => CHECKSUM_OVERHEAD,
             EnvelopeKind::AesGcm(_) => GCM_OVERHEAD,
         }
     }
@@ -150,32 +154,37 @@ impl PacketEnvelope {
         kcp_mtu(udp_mtu, overhead_for_crypt(crypt)?)
     }
 
-    /// Append one UDP payload, generating a new nonce for `none` and the AES modes.
+    /// Append one UDP payload, generating a new nonce for every mode except `null`.
     pub fn encode(&self, datagram: &[u8], output: &mut Vec<u8>) -> io::Result<()> {
         match &self.0 {
             EnvelopeKind::Plaintext(envelope) => envelope.encode(datagram, output),
             EnvelopeKind::Aes(cipher) => {
-                cipher.encrypt(&random_nonce()?, datagram, output);
+                encode_with_checksum(&random_nonce()?, datagram, output, |packet| {
+                    cipher.encrypt(packet);
+                });
                 Ok(())
             }
             EnvelopeKind::AesGcm(cipher) => encode_gcm(cipher, &random_nonce()?, datagram, output),
+            EnvelopeKind::Salsa20(key) => {
+                encode_with_checksum(&random_nonce()?, datagram, output, |packet| {
+                    apply_salsa20(key, packet);
+                });
+                Ok(())
+            }
         }
     }
 
-    /// Borrow the verified datagram from the packet or the AES decode buffer.
+    /// Borrow the verified datagram from the packet or the decrypted buffer.
     pub fn decode<'a>(&self, packet: &'a [u8], buffer: &'a mut Vec<u8>) -> Option<&'a [u8]> {
         match &self.0 {
             EnvelopeKind::Plaintext(envelope) => envelope.decode(packet),
-            EnvelopeKind::Aes(cipher) => {
-                if packet.len() < CHECKSUM_OVERHEAD {
-                    return None;
-                }
-                buffer.clear();
-                buffer.extend_from_slice(packet);
-                cipher.decrypt(buffer);
-                decode_checksum(buffer)
-            }
+            EnvelopeKind::Aes(cipher) => decode_with_checksum(packet, buffer, |packet| {
+                cipher.decrypt(packet);
+            }),
             EnvelopeKind::AesGcm(cipher) => decode_gcm(cipher, packet, buffer),
+            EnvelopeKind::Salsa20(key) => decode_with_checksum(packet, buffer, |packet| {
+                apply_salsa20(key, packet);
+            }),
         }
     }
 
@@ -191,7 +200,7 @@ impl PacketEnvelope {
 
 pub(crate) fn overhead_for_crypt(crypt: &str) -> Option<usize> {
     Some(match crypt {
-        "aes" | "aes-128" | "aes-192" => CHECKSUM_OVERHEAD,
+        "aes" | "aes-128" | "aes-192" | "salsa20" => CHECKSUM_OVERHEAD,
         "aes-128-gcm" => GCM_OVERHEAD,
         _ => PlaintextEnvelope::from_crypt(crypt)?.overhead(),
     })
@@ -220,12 +229,48 @@ fn decode_checksum(packet: &[u8]) -> Option<&[u8]> {
     (u32::from_le_bytes(*checksum) == crc32fast::hash(datagram)).then_some(datagram)
 }
 
+fn encode_with_checksum(
+    nonce: &[u8; NONCE_LEN],
+    datagram: &[u8],
+    output: &mut Vec<u8>,
+    encrypt: impl FnOnce(&mut [u8]),
+) {
+    let start = output.len();
+    encode_checksum(nonce, datagram, output);
+    encrypt(&mut output[start..]);
+}
+
+fn decode_with_checksum<'a>(
+    packet: &[u8],
+    buffer: &'a mut Vec<u8>,
+    decrypt: impl FnOnce(&mut [u8]),
+) -> Option<&'a [u8]> {
+    if packet.len() < CHECKSUM_OVERHEAD {
+        return None;
+    }
+    buffer.clear();
+    buffer.extend_from_slice(packet);
+    decrypt(buffer);
+    decode_checksum(buffer)
+}
+
+fn derive_key(passphrase: &[u8]) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(pbkdf2::pbkdf2_hmac_array::<Sha1, 32>(
+        passphrase, KEY_SALT, KEY_ROUNDS,
+    ))
+}
+
 fn derive_aes<C: KeyInit>(passphrase: &[u8]) -> C {
     // The pinned selectors take prefixes of one 32-byte derivation.
-    let key = Zeroizing::new(pbkdf2::pbkdf2_hmac_array::<Sha1, 32>(
-        passphrase, AES_SALT, AES_ROUNDS,
-    ));
+    let key = derive_key(passphrase);
     C::new_from_slice(&key[..C::key_size()]).expect("fixed-size Kcptun AES key")
+}
+
+fn apply_salsa20(key: &[u8; 32], packet: &mut [u8]) {
+    let (nonce, payload) = packet.split_at_mut(SALSA20_NONCE_LEN);
+    Salsa20::new_from_slices(key, nonce)
+        .expect("fixed-size Kcptun Salsa20 key and nonce")
+        .apply_keystream(payload);
 }
 
 fn encrypt_aes<C: BlockCipherEncrypt + BlockSizeUser<BlockSize = U16> + Clone>(
@@ -317,7 +362,9 @@ mod tests {
             };
             let prefix = [1, 2, 3];
             let mut wire = prefix.to_vec();
-            cipher.encrypt(&captured_nonce, &datagram, &mut wire);
+            encode_with_checksum(&captured_nonce, &datagram, &mut wire, |packet| {
+                cipher.encrypt(packet);
+            });
             assert_eq!(wire[..prefix.len()], prefix, "{mode}");
             assert_eq!(wire[prefix.len()..], packet, "{mode}");
         }
@@ -354,5 +401,41 @@ mod tests {
             }
         }
         assert_eq!(nonce_start, 0xc8, "six captured UDP payloads");
+    }
+
+    #[test]
+    fn salsa20_opens_and_reproduces_each_fixed_nonce_pinned_go_packet() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/packet-vectors.json")).unwrap();
+        let envelope = PacketEnvelope::from_crypt("salsa20", b"packet-fixture").unwrap();
+        let EnvelopeKind::Salsa20(key) = &envelope.0 else {
+            unreachable!();
+        };
+        let mut decoded = Vec::new();
+        let mut nonce_start = 0xc8u8;
+        for case in cases
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|case| case["mode"] == "salsa20")
+        {
+            for hex in case["packets"].as_array().unwrap() {
+                let packet = decode_hex(hex);
+                let datagram = envelope.decode(&packet, &mut decoded).unwrap();
+                let nonce = std::array::from_fn(|i| nonce_start.wrapping_add(i as u8));
+                assert_eq!(packet[..SALSA20_NONCE_LEN], nonce[..SALSA20_NONCE_LEN]);
+
+                let prefix = [1, 2, 3];
+                let mut wire = prefix.to_vec();
+                encode_with_checksum(&nonce, datagram, &mut wire, |packet| {
+                    apply_salsa20(key, packet);
+                });
+                assert_eq!(wire[..prefix.len()], prefix);
+                assert_eq!(wire[prefix.len()..], packet);
+                assert_eq!(decoded[..NONCE_LEN], nonce);
+                nonce_start = nonce_start.wrapping_add(NONCE_LEN as u8);
+            }
+        }
+        assert_eq!(nonce_start, 0x28, "six captured UDP payloads");
     }
 }

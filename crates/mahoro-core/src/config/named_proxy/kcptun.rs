@@ -120,7 +120,8 @@ impl NamedKcptun {
             "aes-128" => "aes-128",
             "aes-192" => "aes-192",
             "aes-128-gcm" => "aes-128-gcm",
-            "tea" | "xor" | "blowfish" | "twofish" | "cast5" | "3des" | "xtea" | "salsa20" => {
+            "salsa20" => "salsa20",
+            "tea" | "xor" | "blowfish" | "twofish" | "cast5" | "3des" | "xtea" => {
                 return Err(unavailable("cipher"));
             }
             _ => "aes",

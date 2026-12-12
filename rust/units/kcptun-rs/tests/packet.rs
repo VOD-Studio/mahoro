@@ -28,6 +28,7 @@ fn configured_udp_mtu_retains_the_constructor_limit_for_rejected_requests() {
         ("aes-128", 20),
         ("aes-192", 20),
         ("aes-128-gcm", 28),
+        ("salsa20", 20),
     ] {
         for fec in [false, true] {
             let minimum = 50 + overhead + if fec { 8 } else { 0 };
@@ -76,7 +77,7 @@ fn envelopes_match_pinned_go_packets_and_mtu() {
         |path| fs::read_to_string(path).expect("read live pinned Go packet vectors"),
     );
     let vectors: Vec<PacketCase> = serde_json::from_str(&vectors).unwrap();
-    assert_eq!(vectors.len(), 18);
+    assert_eq!(vectors.len(), 21);
     let mut generated_nonces = HashSet::new();
     for case in vectors {
         let envelope = PacketEnvelope::from_crypt(&case.mode, PASSPHRASE).unwrap();
@@ -124,6 +125,10 @@ fn envelopes_match_pinned_go_packets_and_mtu() {
                 "aes-128-gcm" => {
                     assert_eq!(envelope.overhead(), 28);
                     assert!(generated_nonces.insert(encoded[..12].to_vec()));
+                }
+                "salsa20" => {
+                    assert_eq!(encoded[..8], rust_buffer[..8]);
+                    assert!(generated_nonces.insert(encoded[..8].to_vec()));
                 }
                 "none" => {
                     let nonce = <[u8; 16]>::try_from(&encoded[..16]).unwrap();
@@ -355,6 +360,8 @@ fn pinned_go_packet_pipeline_covers_all_envelopes_and_optional_fec() {
         ("aes-192", Some((10, 3)), false),
         ("aes-128-gcm", None, false),
         ("aes-128-gcm", Some((10, 3)), false),
+        ("salsa20", None, false),
+        ("salsa20", Some((10, 3)), false),
     ] {
         let envelope = PacketEnvelope::from_crypt(mode, PASSPHRASE).unwrap();
         let default_fec = fec == Some((10, 3));

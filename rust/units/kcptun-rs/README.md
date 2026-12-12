@@ -65,6 +65,12 @@ The pinned Go fixture captures six sealed payloads across a small write, segment
 
 Named Kcptun uses a 1350-byte configured default and caps oversized UDP payload limits at 1500 bytes. A rejected configured size retains the pinned carrier's 1400-byte constructor limit. The minimum includes 50 bytes of KCP capacity and the selected envelope and FEC headers. For AES-128-GCM it is 86 bytes with FEC and 78 bytes without FEC. The named loopback relay measures both peers' actual datagram sizes alongside exact TCP and UDP-over-TCP traffic. Standalone `PacketSession::new` validates the MTU passed directly by its caller.
 
+## Salsa20 UDP envelope
+
+The `salsa20` selector uses all 32 bytes of the same PBKDF2 derivation. Each packet carries an 8-byte clear nonce and encrypts the remaining 8-byte random prefix, the little-endian IEEE CRC32, and the KCP or FEC datagram. The envelope reserves 20 bytes of UDP MTU and uses the CRC to check decoded data.
+
+Rust reproduces all six captured Go payloads using their fixture nonces. The live packet gate exchanges 497 bytes per direction without FEC and 2,393 bytes per direction with 10+3 FEC, including parity sent by both peers.
+
 ```sh
 scratch_parent="$PWD/target/mahoro-parity-tmp"
 mkdir -p "$scratch_parent"
@@ -108,9 +114,9 @@ KCPTUN_GO_FEC_VECTORS="$scratch/fec-vectors.json" KCPTUN_GO_FEC_PEER="$scratch/f
 
 ## Standalone packet stream
 
-`carrier::PacketSession` combines the standard KCP session, a packet envelope, and an optional fixed FEC ratio. It accepts the existing `PlaintextEnvelope` directly. For AES, derive a `PacketEnvelope` from the default-filled Kcptun config's `crypt` and `key`. The carrier caps the UDP MTU at 1500 bytes and reserves both outer headers before allocating KCP segment space. The caller supplies one monotonic millisecond clock to `input` and `flush`, sends the returned packets in order, and calls `write` and `read` to exchange stream bytes. For each incoming packet, the session flushes output from the original KCP datagram before processing any datagrams recovered from the same FEC group.
+`carrier::PacketSession` combines the standard KCP session, a packet envelope, and an optional fixed FEC ratio. It accepts the existing `PlaintextEnvelope` directly. Derive a `PacketEnvelope` from the default-filled Kcptun config's `crypt` and `key`. The carrier caps the UDP MTU at 1500 bytes and reserves both outer headers before allocating KCP segment space. The caller supplies one monotonic millisecond clock to `input` and `flush`, sends the returned packets in order, and calls `write` and `read` to exchange stream bytes. For each incoming packet, the session flushes output from the original KCP datagram before processing any datagrams recovered from the same FEC group.
 
-The packet gate also checks the combined full-size MTU, exact output ordering for an original ACK followed by a recovered ACK and parity, and thirteen local pinned Go transfers. Those cover `null`, `none`, all three AES-CFB key sizes, and AES-128-GCM with FEC both disabled and enabled, plus one missing data shard in each direction under `none` with FEC. The Go counter and Rust echo verify the loss case.
+The packet gate also checks the combined full-size MTU, exact output ordering for an original ACK followed by a recovered ACK and parity, and fifteen local pinned Go transfers. Those cover `null`, `none`, all three AES-CFB key sizes, AES-128-GCM, and Salsa20 with FEC both disabled and enabled, plus one missing data shard in each direction under `none` with FEC. The Go counter and Rust echo verify the loss case.
 
 ## Connected UDP byte stream
 
