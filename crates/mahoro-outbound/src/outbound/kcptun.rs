@@ -56,7 +56,7 @@ struct Profile {
     interval_ms: u32,
     send_rate_bytes_per_second: u32,
     sock_buf: c_int,
-    dscp: u8,
+    dscp: c_int,
     no_comp: bool,
     mux: SessionOptions,
     connections: NonZeroU16,
@@ -354,7 +354,7 @@ impl Profile {
             interval_ms,
             send_rate_bytes_per_second: config.rate_limit as u32,
             sock_buf: config.sock_buf as c_int,
-            dscp: config.dscp as u8,
+            dscp: config.dscp as c_int,
             no_comp: config.no_comp,
             mux: SessionOptions {
                 version,
@@ -434,14 +434,14 @@ impl RoutedDatagrams for DatagramRelay {
     }
 }
 
-fn configure_socket(socket: &UdpSocket, peer: SocketAddr, buffer: c_int, dscp: u8) {
+fn configure_socket(socket: &UdpSocket, peer: SocketAddr, buffer: c_int, dscp: c_int) {
     let socket = SockRef::from(socket);
     // socket2 casts the argument back to c_int for SO_RCVBUF and SO_SNDBUF.
     let buffer = buffer as usize;
     let _ = socket.set_recv_buffer_size(buffer);
     let _ = socket.set_send_buffer_size(buffer);
     if peer.is_ipv4() {
-        let _ = socket.set_tos_v4(u32::from(dscp) << 2);
+        let _ = socket.set_tos_v4(dscp.wrapping_shl(2) as u32);
     }
     #[cfg(any(
         target_os = "android",
@@ -455,6 +455,6 @@ fn configure_socket(socket: &UdpSocket, peer: SocketAddr, buffer: c_int, dscp: u
         target_os = "illumos"
     ))]
     if peer.is_ipv6() {
-        let _ = socket.set_tclass_v6(u32::from(dscp));
+        let _ = socket.set_tclass_v6(dscp as u32);
     }
 }

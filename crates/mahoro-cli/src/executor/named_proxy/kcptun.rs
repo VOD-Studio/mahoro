@@ -47,7 +47,7 @@ pub(super) fn spawn(
         no_comp,
         smux,
     } = options;
-    configure_socket(&socket, sock_buf, dscp)?;
+    configure_socket(&socket, sock_buf, dscp);
     let envelope = PacketEnvelope::from_crypt(crypt, &key)
         .ok_or_else(|| io::Error::other("Shadowsocks kcp-tun cipher is unavailable"))?;
     let listener = KcpListener::start(
@@ -146,16 +146,14 @@ async fn serve_carrier(
     .await;
 }
 
-fn configure_socket(socket: &UdpSocket, buffer: c_int, dscp: u8) -> io::Result<()> {
-    let ipv4 = socket.local_addr()?.is_ipv4();
+fn configure_socket(socket: &UdpSocket, buffer: c_int, dscp: c_int) {
     let socket = SockRef::from(socket);
     // socket2 casts the argument back to c_int for SO_RCVBUF and SO_SNDBUF.
     let buffer = buffer as usize;
     let _ = socket.set_recv_buffer_size(buffer);
     let _ = socket.set_send_buffer_size(buffer);
-    if ipv4 {
-        let _ = socket.set_tos_v4(u32::from(dscp) << 2);
-    }
+    // IPv6 listeners also send IPv4 packets to mapped peers.
+    let _ = socket.set_tos_v4(dscp.wrapping_shl(2) as u32);
     #[cfg(any(
         target_os = "android",
         target_os = "dragonfly",
@@ -167,8 +165,5 @@ fn configure_socket(socket: &UdpSocket, buffer: c_int, dscp: u8) -> io::Result<(
         target_os = "openbsd",
         target_os = "illumos"
     ))]
-    if !ipv4 {
-        let _ = socket.set_tclass_v6(u32::from(dscp));
-    }
-    Ok(())
+    let _ = socket.set_tclass_v6(dscp as u32);
 }

@@ -41,7 +41,7 @@ pub struct KcptunServerOptions {
     pub interval_ms: u32,
     pub send_rate_bytes_per_second: u32,
     pub sock_buf: c_int,
-    pub dscp: u8,
+    pub dscp: c_int,
     pub no_comp: bool,
     pub smux: SessionOptions,
 }
@@ -193,7 +193,7 @@ impl NamedKcptun {
             interval_ms,
             send_rate_bytes_per_second: config.rate_limit as u32,
             sock_buf: config.sock_buf as c_int,
-            dscp: config.dscp as u8,
+            dscp: config.dscp as c_int,
             no_comp: config.no_comp,
             smux: SessionOptions {
                 version,

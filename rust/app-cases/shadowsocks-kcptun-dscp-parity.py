@@ -61,11 +61,12 @@ def relay(address, host, family, outgoing):
                 assert not thread.is_alive()
 
 
-def verify(binary, original, endpoints, family, host, configured, expected, outgoing):
+def verify(binary, original, endpoints, family, host, configured, expected, outgoing, *, listen=None):
     echo, health = endpoints
     server_ctl, server_mixed, client_ctl, client_mixed = named["free_ports"](4)
-    listener_host = LOOPBACK if outgoing else host
-    listener_family = socket.AF_INET if outgoing else family
+    backend = LOOPBACK if outgoing else host
+    listener_host = listen or backend
+    listener_family = socket.AF_INET6 if ":" in listener_host else socket.AF_INET
     with socket.socket(listener_family, socket.SOCK_DGRAM) as reserved:
         reserved.bind((listener_host, 0))
         port = reserved.getsockname()[1]
@@ -80,7 +81,7 @@ def verify(binary, original, endpoints, family, host, configured, expected, outg
         stack.enter_context(named["daemon"](server_binary, json.dumps(server), server_ctl, server_mixed,
                                            env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
         named["ready"](server_mixed, health)
-        relay_port, observed = stack.enter_context(relay((listener_host, port), host, family, outgoing))
+        relay_port, observed = stack.enter_context(relay((backend, port), host, family, outgoing))
         proxy = named["node"]("Kcptun", relay_port, marked if outgoing else options)
         proxy["server"] = host if outgoing else LOOPBACK
         client = {"ipv6": True, "mixed-port": client_mixed, "mode": "rule", "proxies": [proxy],
@@ -96,7 +97,8 @@ def verify(binary, original, endpoints, family, host, configured, expected, outg
             values.append(observed.get_nowait())
         assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
         role = "outbound" if outgoing else "inbound"
-        print(f"{Path(binary).name} {role} {host!r}, dscp {configured}, Traffic Class {values[0]}",
+        endpoint = host if outgoing else listener_host
+        print(f"{Path(binary).name} {role} {endpoint!r}, dscp {configured}, Traffic Class {values[0]}",
               flush=True)
         assert set(values) == {expected}, (binary, host, configured, expected, values)
 
@@ -109,6 +111,10 @@ def main():
     args = parser.parse_args()
     original = str(args.original.resolve())
     os.environ.setdefault("RUST_ANYTHING_ORIGINAL", original)
+    profiles = (
+        (socket.AF_INET, LOOPBACK, ((None, 0), (13, 52), (-1, 252), (255, 252), (269, 52))),
+        (socket.AF_INET6, "::1", ((None, 0), (13, 13), (-1, 0), (255, 255), (269, 0))),
+    )
     with ExitStack() as stack:
         endpoints = tuple(
             stack.enter_context(named["serving"](
@@ -119,9 +125,12 @@ def main():
             if executable:
                 binary = str(executable.resolve())
                 for outgoing in (False, True):
-                    for family, host, marked in ((socket.AF_INET, LOOPBACK, 52), (socket.AF_INET6, "::1", 13)):
-                        verify(binary, original, endpoints, family, host, None, 0, outgoing)
-                        verify(binary, original, endpoints, family, host, 13, marked, outgoing)
+                    for family, host, cases in profiles:
+                        for configured, expected in cases:
+                            verify(binary, original, endpoints, family, host, configured, expected, outgoing)
+                for configured, expected in ((None, 0), (13, 52)):
+                    verify(binary, original, endpoints, socket.AF_INET, LOOPBACK, configured, expected,
+                           False, listen="::ffff:127.0.0.1")
 
 
 if __name__ == "__main__":
