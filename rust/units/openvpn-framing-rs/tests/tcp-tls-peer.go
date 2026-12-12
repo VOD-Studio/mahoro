@@ -229,9 +229,8 @@ func main() {
 	if _, err := stream.Write(bytes.Repeat([]byte{0x78, 0x9a, 0xbc}, 4096)); err != nil {
 		panic(err)
 	}
-	final := make([]byte, 1)
-	if _, err := io.ReadFull(stream, final); err != nil || final[0] != 0x7f {
-		panic(fmt.Sprintf("read final client byte: %v", err))
+	if err := confirmExchange(stream); err != nil {
+		panic(err)
 	}
 }
 
@@ -346,9 +345,19 @@ func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, ser
 	if err := mux.WriteDataPacket(context.Background(), response); err != nil {
 		return err
 	}
-	var confirmed [1]byte
-	_, err = io.ReadFull(tlsStream, confirmed[:])
-	return err
+	return confirmExchange(tlsStream)
+}
+
+func confirmExchange(stream *tls.Conn) error {
+	var received [1]byte
+	if _, err := io.ReadFull(stream, received[:]); err != nil {
+		return err
+	}
+	if received[0] != 0x7f {
+		return fmt.Errorf("unexpected final client byte: %x", received[0])
+	}
+	fmt.Println("confirmed")
+	return nil
 }
 
 func readFrame(reader io.Reader) ([]byte, error) {

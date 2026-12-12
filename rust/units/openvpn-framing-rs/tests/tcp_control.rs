@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, UdpSocket};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,16 +32,15 @@ fn carries_a_verified_tls_stream_over_tcp_in_each_control_mode() {
         ("13", ProtocolVersion::TLSv1_3),
     ] {
         for (mode, protection) in protection_cases() {
-            let (mut go, mut stream) = connect(&peer, &[mode, version], protection);
+            let (go, mut stream) = connect(&peer, &[mode, version], protection);
             stream.write_all(&[0x12, 0x34, 0x56].repeat(4096)).unwrap();
             stream.flush().unwrap();
             assert_eq!(stream.conn.protocol_version(), Some(protocol), "{mode}");
             let mut output = vec![0; 3 * 4096];
             stream.read_exact(&mut output).unwrap();
             assert_eq!(output, [0x78, 0x9a, 0xbc].repeat(4096), "{mode}");
-            stream.write_all(&[0x7f]).unwrap();
-            stream.flush().unwrap();
-            assert!(go.wait().unwrap().success(), "{mode} TLS {version}");
+            confirm_exchange(&mut stream);
+            assert!(go.finished(), "{mode} TLS {version}");
         }
     }
 }
@@ -52,9 +51,9 @@ fn negotiates_openvpn_and_exchanges_interleaved_tcp_control_and_data() {
     let peer = std::env::var_os("OPENVPN_TCP_TLS_GO_PEER").unwrap();
     for version in ["12", "13"] {
         for (mode, protection) in protection_cases() {
-            let (mut go, stream) = connect(&peer, &[mode, version, "negotiate"], protection);
+            let (go, mut stream) = connect(&peer, &[mode, version, "negotiate"], protection);
             exercise_exchange(
-                stream,
+                &mut stream,
                 Transport::Tcp,
                 DataCipher::Aes192Gcm,
                 "",
@@ -62,7 +61,7 @@ fn negotiates_openvpn_and_exchanges_interleaved_tcp_control_and_data() {
                 TcpControl::write_data,
                 read_tcp_data,
             );
-            assert!(go.wait().unwrap().success(), "{mode} TLS {version}");
+            assert!(go.finished(), "{mode} TLS {version}");
         }
     }
 }
@@ -74,9 +73,9 @@ fn retries_udp_reset_and_tls_control_packets_over_a_real_socket() {
     for (index, (mode, protection)) in protection_cases().into_iter().enumerate() {
         let version = if index % 2 == 0 { "12" } else { "13" };
         let start = Instant::now();
-        let (mut go, stream) = connect_udp(&peer, &[mode, version, "udp-negotiate"], protection);
+        let (go, mut stream) = connect_udp(&peer, &[mode, version, "udp-negotiate"], protection);
         exercise_exchange(
-            stream,
+            &mut stream,
             Transport::Udp,
             DataCipher::Aes192Gcm,
             "",
@@ -85,7 +84,7 @@ fn retries_udp_reset_and_tls_control_packets_over_a_real_socket() {
             UdpControl::read_data,
         );
         assert!(start.elapsed() >= Duration::from_millis(1800), "{mode}");
-        assert!(go.wait().unwrap().success(), "{mode} TLS {version}");
+        assert!(go.finished(), "{mode} TLS {version}");
     }
 }
 
@@ -95,9 +94,9 @@ fn negotiates_openvpn_cbc_and_exchanges_tcp_and_udp_data() {
     let peer = std::env::var_os("OPENVPN_TCP_TLS_GO_PEER").unwrap();
     for (version, auth) in [("12", ""), ("13", "SHA512")] {
         for (mode, protection) in protection_cases() {
-            let (mut go, stream) = connect(&peer, &[mode, version, "negotiate", auth], protection);
+            let (go, mut stream) = connect(&peer, &[mode, version, "negotiate", auth], protection);
             exercise_exchange(
-                stream,
+                &mut stream,
                 Transport::Tcp,
                 DataCipher::Aes192Cbc,
                 auth,
@@ -105,7 +104,7 @@ fn negotiates_openvpn_cbc_and_exchanges_tcp_and_udp_data() {
                 TcpControl::write_data,
                 read_tcp_data,
             );
-            assert!(go.wait().unwrap().success(), "CBC {mode} TLS {version}");
+            assert!(go.finished(), "CBC {mode} TLS {version}");
         }
     }
     for (index, (mode, protection)) in protection_cases().into_iter().enumerate() {
@@ -114,10 +113,10 @@ fn negotiates_openvpn_cbc_and_exchanges_tcp_and_udp_data() {
         } else {
             ("13", "SHA512")
         };
-        let (mut go, stream) =
+        let (go, mut stream) =
             connect_udp(&peer, &[mode, version, "udp-negotiate", auth], protection);
         exercise_exchange(
-            stream,
+            &mut stream,
             Transport::Udp,
             DataCipher::Aes192Cbc,
             auth,
@@ -125,7 +124,7 @@ fn negotiates_openvpn_cbc_and_exchanges_tcp_and_udp_data() {
             UdpControl::write_data,
             UdpControl::read_data,
         );
-        assert!(go.wait().unwrap().success(), "CBC {mode} UDP TLS {version}");
+        assert!(go.finished(), "CBC {mode} UDP TLS {version}");
     }
 }
 
@@ -133,9 +132,9 @@ fn negotiates_openvpn_cbc_and_exchanges_tcp_and_udp_data() {
 #[ignore = "set OPENVPN_TCP_TLS_GO_PEER to the pinned control and TLS peer"]
 fn exchanges_comp_lzo_packets_and_unframed_pings() {
     let peer = std::env::var_os("OPENVPN_TCP_TLS_GO_PEER").unwrap();
-    let (mut tcp, stream) = connect(&peer, &["plain", "13", "tcp-lzo"], Protection::Plain);
+    let (tcp, mut stream) = connect(&peer, &["plain", "13", "tcp-lzo"], Protection::Plain);
     exercise_exchange(
-        stream,
+        &mut stream,
         Transport::Tcp,
         DataCipher::Aes192Gcm,
         "",
@@ -143,8 +142,8 @@ fn exchanges_comp_lzo_packets_and_unframed_pings() {
         TcpControl::write_data,
         read_tcp_data,
     );
-    assert!(tcp.wait().unwrap().success());
-    let (mut udp, stream) = connect_udp(
+    assert!(tcp.finished());
+    let (udp, mut stream) = connect_udp(
         &peer,
         &["crypt", "12", "udp-lzo", "SHA1"],
         Protection::Crypt(TlsCrypt::new(
@@ -153,7 +152,7 @@ fn exchanges_comp_lzo_packets_and_unframed_pings() {
         )),
     );
     exercise_exchange(
-        stream,
+        &mut stream,
         Transport::Udp,
         DataCipher::Aes192Cbc,
         "SHA1",
@@ -161,7 +160,7 @@ fn exchanges_comp_lzo_packets_and_unframed_pings() {
         UdpControl::write_data,
         UdpControl::read_data,
     );
-    assert!(udp.wait().unwrap().success());
+    assert!(udp.finished());
 }
 
 fn read_tcp_data(sock: &mut TcpControl<ShortIo>) -> io::Result<Vec<u8>> {
@@ -169,7 +168,7 @@ fn read_tcp_data(sock: &mut TcpControl<ShortIo>) -> io::Result<Vec<u8>> {
 }
 
 fn exercise_exchange<T: Read + Write>(
-    mut stream: StreamOwned<ClientConnection, T>,
+    stream: &mut StreamOwned<ClientConnection, T>,
     transport: Transport,
     expected_cipher: DataCipher,
     auth: &str,
@@ -202,7 +201,7 @@ fn exercise_exchange<T: Read + Write>(
     let server = [8, 7, 6, 5, 4, 3, 2, 1];
     let mut negotiated = if comp_lzo {
         negotiate_initial_with_options(
-            &mut stream,
+            stream,
             &record,
             &policy,
             NegotiationOptions { auth, comp_lzo },
@@ -210,9 +209,9 @@ fn exercise_exchange<T: Read + Write>(
             server,
         )
     } else if auth.is_empty() {
-        negotiate_initial(&mut stream, &record, &policy, client, server)
+        negotiate_initial(stream, &record, &policy, client, server)
     } else {
-        negotiate_initial_with_auth(&mut stream, &record, &policy, auth, client, server)
+        negotiate_initial_with_auth(stream, &record, &policy, auth, client, server)
     }
     .unwrap();
     assert_eq!(negotiated.cipher, expected_cipher, "{mode}");
@@ -252,6 +251,10 @@ fn exercise_exchange<T: Read + Write>(
     let mut remaining_text = [0; 11];
     stream.read_exact(&mut remaining_text).unwrap();
     assert_eq!(&remaining_text, b"_continued\0", "{mode}");
+    confirm_exchange(stream);
+}
+
+fn confirm_exchange(stream: &mut (impl Read + Write)) {
     stream.write_all(&[0x7f]).unwrap();
     stream.flush().unwrap();
 }
@@ -282,7 +285,7 @@ fn connect(
     peer: &OsStr,
     args: &[&str],
     protection: Protection,
-) -> (Child, StreamOwned<ClientConnection, TcpControl<ShortIo>>) {
+) -> (GoPeer, StreamOwned<ClientConnection, TcpControl<ShortIo>>) {
     let (go, connection, socket) = spawn_peer(peer, args);
     let socket = TcpStream::connect(socket).unwrap();
     socket.set_nodelay(true).unwrap();
@@ -295,16 +298,28 @@ fn connect(
     (go, StreamOwned::new(connection, carrier))
 }
 
-fn spawn_peer(peer: &OsStr, args: &[&str]) -> (Child, ClientConnection, String) {
+struct GoPeer {
+    process: Child,
+    output: BufReader<ChildStdout>,
+}
+
+impl GoPeer {
+    fn finished(mut self) -> bool {
+        let mut line = String::new();
+        self.output.read_line(&mut line).unwrap();
+        self.process.wait().unwrap().success() && line.trim_end() == "confirmed"
+    }
+}
+
+fn spawn_peer(peer: &OsStr, args: &[&str]) -> (GoPeer, ClientConnection, String) {
     let mut go = Command::new(peer)
         .args(args)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let mut startup = String::new();
-    BufReader::new(go.stdout.take().unwrap())
-        .read_line(&mut startup)
-        .unwrap();
+    let mut output = BufReader::new(go.stdout.take().unwrap());
+    output.read_line(&mut startup).unwrap();
     let (socket, root) = startup.trim_end().split_once('\t').unwrap();
     let mut roots = RootCertStore::empty();
     roots
@@ -318,14 +333,21 @@ fn spawn_peer(peer: &OsStr, args: &[&str]) -> (Child, ClientConnection, String) 
         ServerName::try_from("openvpn.fixture.test").unwrap(),
     )
     .unwrap();
-    (go, connection, socket.to_owned())
+    (
+        GoPeer {
+            process: go,
+            output,
+        },
+        connection,
+        socket.to_owned(),
+    )
 }
 
 fn connect_udp(
     peer: &OsStr,
     args: &[&str],
     protection: Protection,
-) -> (Child, StreamOwned<ClientConnection, UdpControl>) {
+) -> (GoPeer, StreamOwned<ClientConnection, UdpControl>) {
     let (go, connection, addr) = spawn_peer(peer, args);
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     socket.connect(addr).unwrap();
