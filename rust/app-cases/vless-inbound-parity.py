@@ -94,6 +94,8 @@ def exercise(binary, tcp, eof, greeting, udp, alternate, ipv6, cert, key):
         fallback = Path(directory, "fallback.log")
         with daemon(binary, json.dumps(config), control, mixed, files,
                     env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+            # The pinned controller can start responding before forwarding is enabled.
+            assert request(control, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
             with trojan["connect"](plain) as wire:
                 handshake(wire, UUID, TCP, address(LOOPBACK, tcp))
                 reply = Reply(wire)
