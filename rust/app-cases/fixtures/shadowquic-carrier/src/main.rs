@@ -586,7 +586,18 @@ async fn early_listener(version: u32, scenario: &str) -> Result<()> {
     }
 }
 
-async fn cover_listener(version: u32, certificate: &str, reject_proxy_traffic: bool) -> Result<()> {
+fn cover_idle_transport() -> Result<Arc<TransportConfig>> {
+    let mut transport = TransportConfig::default();
+    transport.max_idle_timeout(Some(Duration::from_secs(90).try_into()?));
+    Ok(Arc::new(transport))
+}
+
+async fn cover_listener(
+    version: u32,
+    certificate: &str,
+    reject_proxy_traffic: bool,
+    long_idle: bool,
+) -> Result<()> {
     let identity = rcgen::generate_simple_self_signed(vec![SNI.to_owned()])?;
     let cert = identity.cert.der().clone();
     std::fs::write(certificate, &cert)?;
@@ -598,7 +609,10 @@ async fn cover_listener(version: u32, certificate: &str, reject_proxy_traffic: b
     if reject_proxy_traffic {
         tls.max_early_data_size = u32::MAX;
     }
-    let server = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+    let mut server = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+    if long_idle {
+        server.transport_config(cover_idle_transport()?);
+    }
     let endpoint = endpoint(version, Some(server))?;
     println!("{}", endpoint.local_addr()?.port());
     if reject_proxy_traffic {
@@ -639,6 +653,7 @@ async fn cover_client(
     password: Option<String>,
     fragmented: bool,
     migrate: bool,
+    long_idle: bool,
 ) -> Result<()> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(std::fs::read(certificate)?.into())?;
@@ -654,6 +669,9 @@ async fn cover_client(
     }
     let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     config.version(version);
+    if long_idle {
+        config.transport_config(cover_idle_transport()?);
+    }
     let endpoint = endpoint(version, None)?;
     // Keep the old sockets reserved so each rebind uses a distinct client port.
     let mut sockets = Vec::new();
@@ -665,6 +683,28 @@ async fn cover_client(
     let connection = endpoint.connect_with(config, peer, SNI)?.await?;
     assert_ne!(connection.is_jls(), Some(true));
     let (mut send, mut receive) = connection.open_bi().await?;
+    if long_idle {
+        connection.handshake_confirmed().await?;
+        send.write_all(MESSAGE).await?;
+        let mut echoed = [0; MESSAGE.len()];
+        receive.read_exact(&mut echoed).await?;
+        assert_eq!(&echoed, MESSAGE);
+        println!("ready");
+
+        let command = tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            std::io::Result::Ok(line)
+        })
+        .await??;
+        assert_eq!(command.trim(), "resume");
+        let payload = b"same QUIC stream after tunnel idle";
+        send.write_all(payload).await?;
+        send.finish()?;
+        assert_eq!(receive.read_to_end(payload.len()).await?, payload);
+        println!("resumed");
+        return Ok(());
+    }
     if migrate {
         let mut local = endpoint.local_addr()?;
         let mut echoed = [0; MESSAGE.len()];
@@ -779,11 +819,12 @@ async fn main() -> Result<()> {
         )
         .await;
     }
-    if mode == "cover-listener" {
+    if matches!(mode.as_str(), "cover-listener" | "cover-idle-listener") {
         return cover_listener(
             version,
             &args.next().ok_or("missing certificate path")?,
             args.next().as_deref() == Some("no-proxy-traffic"),
+            mode == "cover-idle-listener",
         )
         .await;
     }
@@ -837,7 +878,10 @@ async fn main() -> Result<()> {
                 )
                 .await
             }
-            "cover-client" | "fragmented-cover-client" | "migrate-cover-client" => {
+            "cover-client"
+            | "fragmented-cover-client"
+            | "migrate-cover-client"
+            | "cover-idle-client" => {
                 cover_client(
                     version,
                     args.next().ok_or("missing peer")?.parse()?,
@@ -845,6 +889,7 @@ async fn main() -> Result<()> {
                     args.next(),
                     mode == "fragmented-cover-client",
                     mode == "migrate-cover-client",
+                    mode == "cover-idle-client",
                 )
                 .await
             }
@@ -860,5 +905,6 @@ async fn main() -> Result<()> {
             _ => Err("expected a client, listener, or parity probe mode".into()),
         }
     };
-    tokio::time::timeout(Duration::from_secs(4), run).await?
+    let timeout = if mode == "cover-idle-client" { 80 } else { 4 };
+    tokio::time::timeout(Duration::from_secs(timeout), run).await?
 }

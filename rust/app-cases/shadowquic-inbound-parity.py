@@ -2,6 +2,7 @@
 """Compare ShadowQUIC listener statistics, fallback routing and reload with pinned mihomo."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack, suppress
 import json
 from pathlib import Path
@@ -23,8 +24,9 @@ request, snapshot = (carrier["socks"][name] for name in ("request", "snapshot"))
 
 
 @contextmanager
-def cover_listener(probe, version, certificate, *options):
-    with subprocess.Popen([probe, "cover-listener", version, certificate, *options],
+def cover_listener(probe, version, certificate, *options, long_idle=False):
+    mode = "cover-idle-listener" if long_idle else "cover-listener"
+    with subprocess.Popen([probe, mode, version, certificate, *options],
                           stdout=subprocess.PIPE, text=True) as process:
         try:
             assert select.select([process.stdout], [], [], 5)[0], "cover listener is not ready"
@@ -57,7 +59,17 @@ def verify(probe, binary, original, version, target):
                                    env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}))
         command = [probe, "client", version, peer, str(target)]
         cover_command = [probe, "cover-client", version, peer, certificate]
-        subprocess.run([probe, "stats", version, peer, str(target), PASSWORD], check=True, timeout=6)
+        stats_command = [probe, "stats", version, peer, str(target), PASSWORD]
+        deadline = time.monotonic() + 6
+        while True:
+            stats = subprocess.run(stats_command, capture_output=True, text=True, timeout=6)
+            if stats.returncode == 0:
+                print(stats.stdout, end="", flush=True)
+                break
+            if time.monotonic() >= deadline:
+                print(stats.stdout + stats.stderr, end="", flush=True)
+                stats.check_returncode()
+            time.sleep(0.025)
         subprocess.run(cover_command, check=True, timeout=6)
         upstream = [row for row in snapshot(ctl)["connections"] or []
                     if row["metadata"]["destinationPort"] == str(cover)]
@@ -433,6 +445,97 @@ def verify_path_migration(probe, binary, original, version, via_socks):
     print(f"{binary}: {version} same stream across two UDP port changes via {route} passed", flush=True)
 
 
+def verify_upstream_idle(probe, binary, version):
+    with tempfile.TemporaryDirectory(prefix="shadowquic-idle-") as directory, ExitStack() as stack:
+        certificate = str(Path(directory, "cover.der"))
+        cover = stack.enter_context(cover_listener(probe, version, certificate, long_idle=True))
+        upstream = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        upstream.bind((LOOPBACK, 0))
+        port = upstream.getsockname()[1]
+        cover_route = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        cover_route.connect((LOOPBACK, cover))
+        ctl, mixed, inbound = free_ports(3)
+        listener = {"name": "Relay", "type": "shadowquic", "listen": LOOPBACK, "port": inbound,
+                    "quic-versions": [version], "users": [{"username": USER, "password": PASSWORD}],
+                    "jls-upstream": {"addr": f"{LOOPBACK}:{port}", "sni": "localhost"}}
+        config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning", "listeners": [listener],
+                  "rules": [f"DST-PORT,{port},DIRECT", "MATCH,REJECT"]}
+        log = Path(directory, "fallback.log")
+        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
+                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}))
+        assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
+
+        def associations():
+            return [row for row in snapshot(ctl)["connections"] or []
+                    if row["metadata"]["type"] == "Inner"
+                    and row["metadata"]["destinationPort"] == str(port)]
+
+        command = [probe, "cover-idle-client", version, f"{LOOPBACK}:{inbound}", certificate]
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as client:
+            source = first_packet = last_packet = last_reply = None
+
+            def pump(timeout):
+                nonlocal source, first_packet, last_packet, last_reply
+                ready, _, _ = select.select([upstream, cover_route, client.stdout], [], [], timeout)
+                if upstream in ready:
+                    data, source = upstream.recvfrom(65535)
+                    last_packet = time.monotonic()
+                    if first_packet is None:
+                        first_packet = last_packet
+                    # The cover server sees one path even if the tunnel reopens its UDP socket.
+                    cover_route.send(data)
+                if cover_route in ready:
+                    data = cover_route.recv(65535)
+                    assert source is not None
+                    upstream.sendto(data, source)
+                    last_reply = last_packet = time.monotonic()
+                return client.stdout.readline().strip() if client.stdout in ready else None
+
+            def wait_for(event):
+                deadline = time.monotonic() + 6
+                while time.monotonic() < deadline:
+                    seen = pump(0.1)
+                    if seen is not None:
+                        assert seen == event, (binary, version, event, seen)
+                        return
+                raise AssertionError((binary, version, "client event timed out", event))
+
+            try:
+                wait_for("ready")
+                assert first_packet is not None and last_reply is not None
+                initial, = associations()
+                assert initial["chains"] == ["DIRECT"] and initial["download"] > 0, initial
+                identifier = initial["id"]
+                expired = False
+                deadline = time.monotonic() + 69
+                while time.monotonic() < deadline:
+                    assert pump(0.1) is None, (binary, version, "client exited while idle")
+                    idle = time.monotonic() - last_packet
+                    if idle >= 58:
+                        expired = all(row["id"] != identifier for row in associations())
+                        if expired or idle >= 63:
+                            break
+                assert 59.5 <= idle <= 64, (binary, version, "idle observation", idle)
+                reply_time = last_reply - first_packet
+
+                client.stdin.write("resume\n")
+                client.stdin.flush()
+                wait_for("resumed")
+                assert client.wait(timeout=3) == 0, command
+                resumed, = associations()
+                assert (resumed["id"] != identifier) == expired, (initial, resumed)
+                assert resumed["download"] > 0, resumed
+                assert not log.exists() or not log.read_bytes(), log
+            finally:
+                if client.poll() is None:
+                    client.kill()
+
+    state = "expired" if expired else "still active"
+    print(f"{binary}: {version} Inner UDP {state} after {idle:.2f}s idle, "
+          f"last reply {reply_time:.3f}s after start, same QUIC stream echoed after idle", flush=True)
+    return expired
+
+
 def verify_native_migration(probe, binary, version, target, marker, controller):
     ctl, mixed, inbound = free_ports(3)
     listener = {"name": "Migrating", "type": "shadowquic", "listen": LOOPBACK, "port": inbound,
@@ -658,11 +761,19 @@ def main():
     test_mode.add_argument("--fragmented-initials", action="store_true", help="verify ClientHello across several datagrams")
     test_mode.add_argument("--path-migration", action="store_true", help="verify two UDP path changes on a live stream")
     test_mode.add_argument("--native-migration", action="store_true", help="verify native authenticated address and port changes")
+    test_mode.add_argument("--upstream-idle", action="store_true", help="verify the inner UDP idle timer with a live QUIC stream")
     parser.add_argument("--dialer-proxy", action="store_true", help="run outbound negotiation through SOCKS5 UDP")
     args = parser.parse_args()
     binaries = [str(Path(path).resolve()) for path in (args.original, args.build, args.front_door) if path]
     probe = str(Path(args.probe).resolve())
     original = binaries[0]
+    if args.upstream_idle:
+        with ThreadPoolExecutor() as tasks:
+            checks = [tasks.submit(verify_upstream_idle, probe, binary, version)
+                      for binary in binaries for version in ("v1", "v2")]
+            results = [check.result() for check in checks]
+        assert all(results), f"{sum(results)}/{len(results)} Inner UDP associations expired after 60s idle"
+        return
     with ExitStack() as stack:
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer(
             (LOOPBACK, 0), carrier["http"]["shared"]["TcpEcho"])))

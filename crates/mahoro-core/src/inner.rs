@@ -3,7 +3,6 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
 
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_dns::resolver::DnsResolver;
@@ -122,11 +121,10 @@ impl<R> Drop for DatagramReceiver<R> {
     }
 }
 
-/// Opens an internal UDP association routed from its first packet.
+/// Opens an internal datagram pipe. Each packet can start a fresh routed association.
 pub fn connect_udp<R: Clone + Send + 'static>(
     tunnel: &Arc<Tunnel>,
     proxy: &str,
-    idle_timeout: Duration,
     on_upload: fn(&R),
 ) -> (DatagramSender<R>, DatagramReceiver<R>) {
     let (packets, mut inbound) = mpsc::channel::<UdpPacket<R>>(UDP_QUEUE_CAPACITY);
@@ -137,37 +135,36 @@ pub fn connect_udp<R: Clone + Send + 'static>(
     let tunnel = tunnel.clone();
     let proxy = proxy.to_owned();
     let worker = tokio::spawn(async move {
-        let Some(first) = inbound.recv().await else {
-            return;
-        };
-        let metadata = match &first.target {
-            SocksAddr::Domain(host, port) => metadata(Network::Udp, host, *port, &proxy),
-            address => {
-                let address = address.to_socket_addr().expect("IP UDP target");
-                Metadata {
-                    dst_ip: Some(address.ip().to_canonical()),
-                    ..metadata(Network::Udp, "", address.port(), &proxy)
+        while let Some(first) = inbound.recv().await {
+            let metadata = match &first.target {
+                SocksAddr::Domain(host, port) => metadata(Network::Udp, host, *port, &proxy),
+                address => {
+                    let address = address.to_socket_addr().expect("IP UDP target");
+                    Metadata {
+                        dst_ip: Some(address.ip().to_canonical()),
+                        ..metadata(Network::Udp, "", address.port(), &proxy)
+                    }
                 }
-            }
-        };
-        let _ = tunnel
-            .handle_udp(
-                metadata,
-                first,
-                inbound,
-                UdpSessionLifetime::IngressWithIdleTimeout(idle_timeout),
-                on_upload,
-                |reply, source, data| {
-                    let result = match write_back.try_send((reply, source, data)) {
-                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            Err(io::ErrorKind::BrokenPipe.into())
-                        }
-                    };
-                    std::future::ready(result)
-                },
-            )
-            .await;
+            };
+            let _ = tunnel
+                .handle_udp(
+                    metadata,
+                    first,
+                    &mut inbound,
+                    UdpSessionLifetime::Ingress,
+                    on_upload,
+                    |reply, source, data| {
+                        let result = match write_back.try_send((reply, source, data)) {
+                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                Err(io::ErrorKind::BrokenPipe.into())
+                            }
+                        };
+                        std::future::ready(result)
+                    },
+                )
+                .await;
+        }
     });
     (
         DatagramSender {
@@ -184,6 +181,7 @@ pub fn connect_udp<R: Clone + Send + 'static>(
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
+    use std::time::Duration;
 
     use tokio::net::UdpSocket;
     use tokio::time::timeout;
@@ -200,7 +198,7 @@ mod tests {
         let tunnel = Tunnel::from_raw_config(&config, None).expect("direct rules");
         let first = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let second = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let (send, mut receive) = connect_udp(&tunnel, "", Duration::from_secs(2), |_: &u8| {});
+        let (send, mut receive) = connect_udp(&tunnel, "", |_: &u8| {});
         let mut association = None;
         for (index, origin) in [(1, first), (2, second)] {
             let local = origin.local_addr().unwrap();
@@ -223,6 +221,26 @@ mod tests {
                 Some((index, local, vec![index + 16])),
             );
         }
+        let first_id = tunnel.stats().snapshot().connections[0].id;
+        assert!(tunnel.stats().close_connection(&first_id.to_string()));
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let local = peer.local_addr().unwrap();
+        send.send(&SocksAddr::from_socket_addr(local), vec![3], 3)
+            .unwrap();
+        let mut buffer = [0; 1];
+        let (len, remote) = timeout(Duration::from_secs(2), peer.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((len, buffer), (1, [3]));
+        peer.send_to(&[19], remote).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(2), receive.recv())
+                .await
+                .unwrap(),
+            Some((3, local, vec![19])),
+        );
+        assert_ne!(tunnel.stats().snapshot().connections[0].id, first_id);
         drop(receive);
         timeout(Duration::from_secs(2), send.packets.closed())
             .await

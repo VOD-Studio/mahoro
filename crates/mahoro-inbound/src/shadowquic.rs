@@ -11,7 +11,8 @@ use mahoro_transport::shadowquic::{
 };
 use mahoro_transport::sing_mux::MuxOptions;
 use mahoro_transport::socks5::SocksAddr;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
+use tokio::time::timeout;
 
 use crate::socks::socks_addr_to_metadata;
 use crate::trojan::{DatagramInput, relay_sing_tcp, route_datagrams};
@@ -83,15 +84,12 @@ pub async fn forward_fallback(
     tunnel: Arc<Tunnel>,
 ) -> io::Result<()> {
     let expected_upstream = target.to_socket_addr().map(crate::canonical_socket_addr);
-    let (outgoing, mut replies) = inner::connect_udp(
-        &tunnel,
-        proxy,
-        FALLBACK_IDLE_TIMEOUT,
-        FallbackReply::uploaded,
-    );
+    let (outgoing, mut replies) = inner::connect_udp(&tunnel, proxy, FallbackReply::uploaded);
+    let activity = Notify::new();
     let upload = async {
         while let Some((payload, reply)) = flow.recv().await {
             outgoing.send(&target, payload, reply)?;
+            activity.notify_one();
         }
         Ok(())
     };
@@ -99,13 +97,22 @@ pub async fn forward_fallback(
         while let Some((reply, from, payload)) = replies.recv().await {
             if expected_upstream.is_none_or(|address| address == crate::canonical_socket_addr(from))
             {
+                activity.notify_one();
                 reply.send(payload).await?;
             }
         }
         Ok(())
     };
+    let idle = async {
+        while timeout(FALLBACK_IDLE_TIMEOUT, activity.notified())
+            .await
+            .is_ok()
+        {}
+        Ok(())
+    };
     tokio::select! {
         result = upload => result,
         result = download => result,
+        result = idle => result,
     }
 }

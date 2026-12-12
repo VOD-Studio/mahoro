@@ -37,7 +37,6 @@ pub struct UdpPacket<R> {
 #[derive(Clone, Copy)]
 pub enum UdpSessionLifetime {
     Ingress,
-    IngressWithIdleTimeout(Duration),
     IdleTimeout,
 }
 
@@ -105,7 +104,7 @@ impl Tunnel {
         &self,
         mut metadata: Metadata,
         first: UdpPacket<R>,
-        mut packets: mpsc::Receiver<UdpPacket<R>>,
+        packets: &mut mpsc::Receiver<UdpPacket<R>>,
         lifetime: UdpSessionLifetime,
         on_upload: fn(&R),
         write_back: impl Fn(R, SocketAddr, Vec<u8>) -> F + Send,
@@ -113,9 +112,7 @@ impl Tunnel {
         if !self.accepts_udp_target(&first.target) {
             return Err(io::Error::other("invalid UDP destination"));
         }
-        let buffered = self
-            .sniff_udp(&mut metadata, &first.payload, &mut packets)
-            .await;
+        let buffered = self.sniff_udp(&mut metadata, &first.payload, packets).await;
         Self::apply_dns_mapping(self.resolver(), &mut metadata);
         let matched = self.match_inbound(&mut metadata).await?;
         let mut ctx = self.dial_context();
@@ -203,14 +200,10 @@ impl Tunnel {
             }
             Ok(())
         };
-        let idle_timeout = match lifetime {
-            UdpSessionLifetime::IngressWithIdleTimeout(timeout) => timeout,
-            _ => IDLE_TIMEOUT,
-        };
         let download = async {
             let mut buffer = PooledBuffer::new(u16::MAX as usize);
             loop {
-                let received = timeout(idle_timeout, async {
+                let received = timeout(IDLE_TIMEOUT, async {
                     tokio::select! {
                         packet = socket.recv_from(&mut buffer) => Some(packet),
                         () = activity.notified() => None,

@@ -347,7 +347,7 @@ impl UdpSessions {
             packet
         };
         let metadata = metadata(&packet.target);
-        let (sender, packets) = mpsc::channel(UDP_QUEUE_CAPACITY);
+        let (sender, mut packets) = mpsc::channel(UDP_QUEUE_CAPACITY);
         let write_back = WriteBack {
             packets: sender.downgrade(),
             tunnel: tunnel.clone(),
@@ -374,7 +374,7 @@ impl UdpSessions {
                 .handle_udp(
                     metadata,
                     packet,
-                    packets,
+                    &mut packets,
                     lifetime,
                     |_| {},
                     |reply, origin, payload| {
@@ -382,6 +382,7 @@ impl UdpSessions {
                     },
                 )
                 .await;
+            drop(packets);
             if let Some(sessions) = sessions.upgrade() {
                 sessions.remove_if(&key, |_, sender| sender.is_closed());
             }
