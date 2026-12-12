@@ -843,9 +843,16 @@ async fn serve(
     config: Arc<NamedProxyConfig>,
     auth: Authentication,
     live: watch::Receiver<Arc<Live>>,
-    tls: Option<tls::Acceptor>,
+    mut tls: Option<tls::Acceptor>,
     mut stop: Option<oneshot::Receiver<()>>,
 ) {
+    let _jls_listener = if let Some(tls::Acceptor::Jls { shutdown, .. }) = &mut tls {
+        let (listener, closed) = watch::channel(());
+        *shutdown = Some(closed);
+        Some(listener)
+    } else {
+        None
+    };
     let listener_config = live.borrow().running.raw.clone();
     let managed = stop.is_some();
     let mut connections = JoinSet::new();
@@ -1036,9 +1043,9 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     handle_carrier(stream, connection, config, auth, current, "", sessions).await;
             }
         }
-        Some(tls::Acceptor::Jls(acceptor)) => {
-            if let Ok(Some((stream, user))) = acceptor
-                .accept(stream, current.running.tunnel.clone())
+        Some(tls::Acceptor::Jls { service, shutdown }) => {
+            if let Ok(Some((stream, user))) = service
+                .accept(stream, current.running.tunnel.clone(), shutdown)
                 .await
             {
                 let _ = handle_carrier(stream, connection, config, auth, current, &user, sessions)

@@ -4,10 +4,12 @@ use std::io;
 use std::sync::Arc;
 
 use mahoro_core::config::{JlsListener, split_tunnel_address};
-use mahoro_core::inner::connect_tcp_address;
+use mahoro_core::inner::connect_tcp_address_scoped;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_tls::jls::{Accepted, JlsServer, TlsStream};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 use crate::PrefixedStream;
 use crate::tunnel::relay_fallback;
@@ -56,15 +58,33 @@ impl JlsService {
         &self,
         stream: IO,
         tunnel: Arc<Tunnel>,
+        listener_shutdown: Option<watch::Receiver<()>>,
     ) -> io::Result<Option<(Box<TlsStream<IO>>, String)>> {
-        match self.tls.accept(stream).await? {
-            Accepted::Authenticated { stream, user } => Ok(Some((stream, user))),
-            Accepted::Fallback { stream, prefix } => {
-                let inbound = PrefixedStream::new(prefix, stream);
-                let upstream = connect_tcp_address(&tunnel, &self.destination, &self.proxy)?;
-                relay_fallback(inbound, upstream, self.rate_limit).await?;
-                Ok(None)
+        let handshake = async {
+            match self.tls.accept(stream).await? {
+                Accepted::Authenticated { stream, user } => Ok(Some((stream, user))),
+                Accepted::Fallback { stream, prefix } => {
+                    let inbound = PrefixedStream::new(prefix, stream);
+                    let mut tasks = JoinSet::new();
+                    let upstream = connect_tcp_address_scoped(
+                        &tunnel,
+                        &self.destination,
+                        &self.proxy,
+                        &mut tasks,
+                    )?;
+                    relay_fallback(inbound, upstream, self.rate_limit).await?;
+                    Ok(None)
+                }
             }
+        };
+        if let Some(mut shutdown) = listener_shutdown {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => Ok(None),
+                result = handshake => result,
+            }
+        } else {
+            handshake.await
         }
     }
 }

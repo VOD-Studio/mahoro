@@ -1,5 +1,6 @@
 //! Routes daemon-owned streams and datagrams through the active tunnel.
 
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use mahoro_dns::resolver::DnsResolver;
 use mahoro_transport::socks5::SocksAddr;
 use tokio::io::DuplexStream;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::config::split_tunnel_address;
 use crate::tunnel::{ForwardingStatus, Tunnel};
@@ -41,14 +42,30 @@ pub fn connect_tcp_address(
     address: &str,
     proxy: &str,
 ) -> io::Result<DuplexStream> {
+    Ok(relay_tcp(tunnel, tcp_address_metadata(address, proxy)?))
+}
+
+/// Routes an internal TCP connection for the lifetime of the caller's task set.
+pub fn connect_tcp_address_scoped(
+    tunnel: &Arc<Tunnel>,
+    address: &str,
+    proxy: &str,
+    tasks: &mut JoinSet<()>,
+) -> io::Result<DuplexStream> {
+    let (client, relay) = tcp_relay(tunnel.clone(), tcp_address_metadata(address, proxy)?);
+    tasks.spawn(relay);
+    Ok(client)
+}
+
+fn tcp_address_metadata(address: &str, proxy: &str) -> io::Result<Metadata> {
     let (host, port) = split_tunnel_address(address).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid internal TCP destination",
         )
     })?;
-    Ok(connect_tcp(
-        tunnel,
+    Ok(metadata(
+        Network::Tcp,
         host,
         port.parse().unwrap_or_default(),
         proxy,
@@ -57,12 +74,17 @@ pub fn connect_tcp_address(
 
 /// Routes one end of a pipe with metadata supplied by the caller.
 pub fn relay_tcp(tunnel: &Arc<Tunnel>, metadata: Metadata) -> DuplexStream {
-    let tunnel = tunnel.clone();
-    let (client, inbound) = tokio::io::duplex(32 * 1024);
-    tokio::spawn(async move {
-        let _ = tunnel.handle_tcp(inbound, metadata).await;
-    });
+    let (client, relay) = tcp_relay(tunnel.clone(), metadata);
+    tokio::spawn(relay);
     client
+}
+
+fn tcp_relay(tunnel: Arc<Tunnel>, metadata: Metadata) -> (DuplexStream, impl Future<Output = ()>) {
+    let (client, inbound) = tokio::io::duplex(32 * 1024);
+    let relay = async move {
+        let _ = tunnel.handle_tcp(inbound, metadata).await;
+    };
+    (client, relay)
 }
 
 pub struct DatagramSender<R> {
