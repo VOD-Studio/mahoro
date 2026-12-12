@@ -111,6 +111,18 @@ OPENVPN_CONTROL_GO_PEER="$scratch/control-peer" \
     --test client_control -- --include-ignored
 ```
 
+## TCP control stream and TLS
+
+`tcp_control::TcpControl` exposes the initial control session as a blocking byte stream over an existing TCP connection. It retains incomplete frames across reads and segments TLS writes at 1,100 bytes. The pinned Go packet mux and control connection carry TLS 1.2 and TLS 1.3 for all four control modes. Each run verifies a private CA and DNS name, then compares 12 KiB in each direction while Rust uses short TCP reads and writes. The test runs three times for 24 verified connections.
+
+```sh
+GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
+  build -mod=readonly -o "$scratch/tcp-tls-peer" "$unit/tests/tcp-tls-peer.go"
+OPENVPN_TCP_TLS_GO_PEER="$scratch/tcp-tls-peer" \
+  cargo test --offline --manifest-path "$unit/Cargo.toml" --target-dir "$scratch/rust-target" \
+    --test tcp_control -- --include-ignored
+```
+
 ## Pushed configuration
 
 `push::PushReply` parses address assignment and routes, DNS, negotiated cipher lists, peer IDs, credential updates and continuation markers. It retains host addresses in the assigned prefixes and treats a net30 or point-to-point peer address as a host prefix. Subnet masks that cannot describe a route are skipped, as in the pinned parser. A continuation segment can omit addresses pending assembly.

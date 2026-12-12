@@ -5,6 +5,7 @@ pub mod client_control;
 pub mod push;
 pub mod receive_window;
 pub mod replay;
+pub mod tcp_control;
 pub mod tls_auth;
 pub mod tls_crypt;
 pub mod tls_crypt_v2;
