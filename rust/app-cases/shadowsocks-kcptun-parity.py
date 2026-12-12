@@ -49,6 +49,9 @@ PACKET_CIPHER_PROFILES = (
     ("3des", {"crypt": "3des"}, 2),
     ("3des-no-fec", {"crypt": "3des", "datashard": -1, "parityshard": -1,
                     "nocomp": True}, 1),
+    ("cast5", {"crypt": "cast5"}, 2),
+    ("cast5-no-fec", {"crypt": "cast5", "datashard": -1, "parityshard": -1,
+                     "nocomp": True}, 1),
 )
 
 
@@ -218,6 +221,7 @@ def config_dispatch(binary, work, flavor):
              ({"crypt": "salsa20"}, ""),
              ({"crypt": "twofish"}, ""),
              ({"crypt": "3des"}, ""),
+             ({"crypt": "cast5"}, ""),
              ({"crypt": "tea"}, "Shadowsocks kcptun cipher is unavailable"),
              ({"ratelimit": RATE_LIMIT}, ""),
              ({"smuxbuf": -1}, "max receive buffer must be positive"),

@@ -4,6 +4,7 @@ use std::io;
 
 use aes::{Aes128, Aes192, Aes256};
 use aes_gcm::{AeadInOut, Aes128Gcm};
+use cast5::Cast5;
 use cfb_mode::cipher::{Block, BlockCipherEncrypt, BlockSizeUser, InnerIvInit, KeyInit};
 use des::TdesEde3;
 use salsa20::{
@@ -97,6 +98,7 @@ enum CfbCipher {
     Aes256(Box<Aes256>),
     Twofish(Box<Twofish>),
     TripleDes(Box<TdesEde3>),
+    Cast5(Box<Cast5>),
 }
 
 impl CfbCipher {
@@ -107,6 +109,7 @@ impl CfbCipher {
             Self::Aes256(cipher) => encrypt_cfb(&**cipher, packet),
             Self::Twofish(cipher) => encrypt_cfb(&**cipher, packet),
             Self::TripleDes(cipher) => encrypt_cfb(&**cipher, packet),
+            Self::Cast5(cipher) => encrypt_cfb(&**cipher, packet),
         }
     }
 
@@ -117,6 +120,7 @@ impl CfbCipher {
             Self::Aes256(cipher) => decrypt_cfb(&**cipher, packet),
             Self::Twofish(cipher) => decrypt_cfb(&**cipher, packet),
             Self::TripleDes(cipher) => decrypt_cfb(&**cipher, packet),
+            Self::Cast5(cipher) => decrypt_cfb(&**cipher, packet),
         }
     }
 }
@@ -141,6 +145,7 @@ impl PacketEnvelope {
             "salsa20" => EnvelopeKind::Salsa20(Box::new(derive_key(passphrase))),
             "twofish" => EnvelopeKind::Cfb(CfbCipher::Twofish(Box::new(derive_cipher(passphrase)))),
             "3des" => EnvelopeKind::Cfb(CfbCipher::TripleDes(Box::new(derive_cipher(passphrase)))),
+            "cast5" => EnvelopeKind::Cfb(CfbCipher::Cast5(Box::new(derive_cipher(passphrase)))),
             _ => return None,
         };
         Some(Self(envelope))
@@ -210,7 +215,9 @@ impl PacketEnvelope {
 
 pub(crate) fn overhead_for_crypt(crypt: &str) -> Option<usize> {
     Some(match crypt {
-        "aes" | "aes-128" | "aes-192" | "salsa20" | "twofish" | "3des" => CHECKSUM_OVERHEAD,
+        "aes" | "aes-128" | "aes-192" | "salsa20" | "twofish" | "3des" | "cast5" => {
+            CHECKSUM_OVERHEAD
+        }
         "aes-128-gcm" => GCM_OVERHEAD,
         _ => PlaintextEnvelope::from_crypt(crypt)?.overhead(),
     })
@@ -355,6 +362,7 @@ mod tests {
             ("aes-192", 0x20),
             ("twofish", 0x28),
             ("3des", 0x88),
+            ("cast5", 0xe8),
         ] {
             let envelope = PacketEnvelope::from_crypt(mode, b"packet-fixture").unwrap();
             let EnvelopeKind::Cfb(cipher) = &envelope.0 else {

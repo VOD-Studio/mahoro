@@ -61,6 +61,8 @@ The `twofish` selector uses the full 32-byte derived key and shares the CFB128 f
 
 The `3des` selector uses a 24-byte EDE3 key and the first eight bytes of the same IV for CFB64. It shares the checksum and 20-byte overhead. The same capture and transfer profiles pass with pinned Go.
 
+The `cast5` selector uses the first 16 bytes of the derived key with the same CFB64 IV, checksum, and overhead. Six pinned Go payloads and the two live transfer profiles pass.
+
 ## AES-128-GCM UDP envelope
 
 The `aes-128-gcm` selector uses the first 16 bytes of the same PBKDF2 derivation as the CFB modes. Each UDP payload begins with a random 12-byte nonce followed by the sealed KCP or FEC data and a 16-byte authentication tag. The envelope reserves 28 bytes of UDP MTU. The GCM operation uses empty associated data and the receiver authenticates each packet before handing it to KCP or FEC.
@@ -120,7 +122,7 @@ KCPTUN_GO_FEC_VECTORS="$scratch/fec-vectors.json" KCPTUN_GO_FEC_PEER="$scratch/f
 
 `carrier::PacketSession` combines the standard KCP session, a packet envelope, and an optional fixed FEC ratio. It accepts the existing `PlaintextEnvelope` directly. Derive a `PacketEnvelope` from the default-filled Kcptun config's `crypt` and `key`. The carrier caps the UDP MTU at 1500 bytes and reserves both outer headers before allocating KCP segment space. The caller supplies one monotonic millisecond clock to `input` and `flush`, sends the returned packets in order, and calls `write` and `read` to exchange stream bytes. For each incoming packet, the session flushes output from the original KCP datagram before processing any datagrams recovered from the same FEC group.
 
-The packet gate also checks the combined full-size MTU, exact output ordering for an original ACK followed by a recovered ACK and parity, and nineteen local pinned Go transfers. Those cover `null`, `none`, all three AES-CFB key sizes, AES-128-GCM, Salsa20, Twofish, and 3DES with FEC both disabled and enabled, plus one missing data shard in each direction under `none` with FEC. The Go counter and Rust echo verify the loss case.
+The packet gate also checks the combined full-size MTU, exact output ordering for an original ACK followed by a recovered ACK and parity, and twenty-one local pinned Go transfers. Those cover `null`, `none`, all three AES-CFB key sizes, AES-128-GCM, Salsa20, Twofish, 3DES, and CAST5 with FEC both disabled and enabled, plus one missing data shard in each direction under `none` with FEC. The Go counter and Rust echo verify the loss case.
 
 ## Connected UDP byte stream
 
