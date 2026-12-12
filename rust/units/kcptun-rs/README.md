@@ -142,7 +142,7 @@ An AES-128-GCM UDP loopback captures two complete 254+3 groups each with 128-byt
 
 A wide `PacketSession` starts receive ratio detection at 1+1 when the first FEC datagram arrives, matching the pinned Go receiver. The original KCP datagrams still reach the application's byte stream. Both peers exchange 52,118 exact bytes through the real UDP listener and connected stream in each endpoint role. Both emit parity and the pinned receiver reports zero wide parity recovery. The asymmetric regression also checks a wide sender receiving a 3+2 stream with one missing original. Its receiver recovers the same bytes as pinned Go while its outgoing acknowledgments stay wrapped as wide-profile data shards.
 
-The named Shadowsocks inbound and outbound profiles accept the same 1024-shard sender limit. The named replay compares 254+3 at UDP MTUs 162 and 163, checks transmitted or reserved parity slots in both directions, and verifies exact TCP and UDP-over-TCP with both application entry points. [Named replay](../../app-cases/shadowsocks-kcptun-wide-fec-parity.py)
+Named Shadowsocks inbound and outbound profiles use the same effective-MTU budget. Named replays compare 254+3 at MTUs 162 and 163, and 1022+3 and 2045+3 at MTUs 98 and 99. Both application entry points verify transmitted or reserved parity slots and exact TCP and UDP-over-TCP. Both native roles report an explicit diagnostic when 2045+3 exceeds the budget at MTU 1500 or after a too-small request falls back to MTU 1400. [Named replay](../../app-cases/shadowsocks-kcptun-wide-fec-parity.py)
 
 Run with the pinned Go dependencies cached.
 

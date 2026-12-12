@@ -34,6 +34,10 @@ func main() {
 		log.Fatal(err)
 	}
 	defer socket.Close()
+	// Match the carrier's default receive buffer while observing small datagrams.
+	if err := socket.SetReadBuffer(4 << 20); err != nil {
+		log.Fatal(err)
+	}
 	if err := socket.SetReadDeadline(time.Now().Add(12 * time.Second)); err != nil {
 		log.Fatal(err)
 	}

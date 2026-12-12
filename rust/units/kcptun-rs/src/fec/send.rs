@@ -46,21 +46,7 @@ impl Sender {
         parity_shards: usize,
         datagram_limit: usize,
     ) -> io::Result<Self> {
-        if !(crate::wire::HEADER_LEN..=MAX_DATA_DATAGRAM).contains(&datagram_limit) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid KCP FEC datagram limit",
-            ));
-        }
-        let total = data_shards.saturating_add(parity_shards);
-        if total > MAX_SEND_SHARDS
-            && !WideEncoder::within_budget(data_shards, parity_shards, datagram_limit)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid wide KCP FEC shard counts",
-            ));
-        }
+        let total = Self::validate_datagram_limit(data_shards, parity_shards, datagram_limit)?;
         let encoder = if total > MAX_SHARDS {
             ParityEncoder::Wide(Box::new(WideEncoder::new(data_shards, parity_shards)?))
         } else {
@@ -77,6 +63,29 @@ impl Sender {
             pending: Vec::with_capacity(data_shards),
             previous_at: None,
         })
+    }
+
+    pub(crate) fn validate_datagram_limit(
+        data_shards: usize,
+        parity_shards: usize,
+        datagram_limit: usize,
+    ) -> io::Result<usize> {
+        if !(crate::wire::HEADER_LEN..=MAX_DATA_DATAGRAM).contains(&datagram_limit) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid KCP FEC datagram limit",
+            ));
+        }
+        let total = data_shards.saturating_add(parity_shards);
+        if total > MAX_SEND_SHARDS
+            && !WideEncoder::within_budget(data_shards, parity_shards, datagram_limit)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid wide KCP FEC shard counts",
+            ));
+        }
+        Ok(total)
     }
 
     pub(crate) fn is_wide(&self) -> bool {

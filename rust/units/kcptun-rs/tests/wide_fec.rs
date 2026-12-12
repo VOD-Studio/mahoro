@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use kcptun_rs::carrier::PacketSession;
+use kcptun_rs::carrier::{PacketSession, effective_fec_shards, effective_udp_mtu};
 use kcptun_rs::fec::{Packet, Sender, Shard};
 use kcptun_rs::packet::PacketEnvelope;
 use kcptun_rs::udp::{KcpListener, KcpStream, UdpStreamOptions};
@@ -276,4 +276,39 @@ fn larger_groups_share_the_previous_sender_work_budgets() {
     let fec = Some((2045, 3));
     assert!(PacketSession::new(0x862c_0150, 98, 1024, 1024, envelope.clone(), fec).is_ok());
     assert!(PacketSession::new(0x862c_0150, 1500, 1024, 1024, envelope, fec).is_err());
+}
+
+#[test]
+fn configured_fec_sizes_follow_the_effective_mtu_and_sender_budget() {
+    let crypt = "aes-128-gcm";
+    let envelope = PacketEnvelope::from_crypt(crypt, KEY).unwrap();
+    assert_eq!(effective_fec_shards(crypt, 85, 10, 3), None);
+    for (requested_mtu, expected_mtu, data, parity, supported) in [
+        (1350, 1350, 10, 3, true),
+        (98, 98, 1022, 3, true),
+        (99, 99, 1022, 3, true),
+        (98, 98, 2045, 3, true),
+        (99, 99, 2045, 3, true),
+        (1500, 1500, 2045, 3, false),
+        (85, 1400, 2045, 3, false),
+        (98, 98, 3, 1024, false),
+    ] {
+        let udp_mtu = effective_udp_mtu(crypt, requested_mtu, true).unwrap();
+        assert_eq!(udp_mtu, expected_mtu);
+        let ratio = effective_fec_shards(crypt, udp_mtu, data, parity);
+        let configured = (data as usize, parity as usize);
+        assert_eq!(ratio, supported.then_some(configured));
+        assert_eq!(
+            PacketSession::new(
+                CONVERSATION,
+                udp_mtu,
+                32,
+                32,
+                envelope.clone(),
+                Some(configured)
+            )
+            .is_ok(),
+            supported
+        );
+    }
 }

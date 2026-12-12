@@ -33,6 +33,29 @@ pub fn effective_udp_mtu(crypt: &str, configured_mtu: i64, fec: bool) -> Option<
     )
 }
 
+/// Validate an enabled FEC ratio for the effective UDP MTU and chosen packet envelope.
+pub fn effective_fec_shards(
+    crypt: &str,
+    udp_mtu: u16,
+    data_shards: i64,
+    parity_shards: i64,
+) -> Option<(usize, usize)> {
+    let data = usize::try_from(data_shards)
+        .ok()
+        .filter(|&count| count != 0)?;
+    let parity = usize::try_from(parity_shards)
+        .ok()
+        .filter(|&count| count != 0)?;
+    let datagram_limit = kcp_datagram_mtu(PacketEnvelope::kcp_mtu_for_crypt(crypt, udp_mtu), true)
+        .filter(|&mtu| mtu >= MIN_KCP_MTU)?;
+    Sender::validate_datagram_limit(data, parity, usize::from(datagram_limit)).ok()?;
+    Some((data, parity))
+}
+
+fn kcp_datagram_mtu(envelope_mtu: Option<u16>, fec: bool) -> Option<u16> {
+    envelope_mtu?.checked_sub(if fec { DATA_OVERHEAD } else { 0 })
+}
+
 pub struct PacketSession {
     session: Session,
     outbound: OutboundPackets,
@@ -77,10 +100,7 @@ impl PacketSession {
         fec: Option<(usize, usize)>,
     ) -> io::Result<Self> {
         let envelope = envelope.into();
-        let fec_overhead = if fec.is_some() { DATA_OVERHEAD } else { 0 };
-        let kcp_mtu = envelope
-            .kcp_mtu(udp_mtu)
-            .and_then(|mtu| mtu.checked_sub(fec_overhead))
+        let kcp_mtu = kcp_datagram_mtu(envelope.kcp_mtu(udp_mtu), fec.is_some())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid KCP UDP MTU"))?;
         let session =
             Session::new_with_receive_window(conversation, kcp_mtu, send_window, receive_window)?;

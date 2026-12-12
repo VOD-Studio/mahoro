@@ -4,8 +4,9 @@ use std::num::NonZeroU16;
 use std::time::Duration;
 
 use kcptun_rs::Config;
-use kcptun_rs::carrier::{effective_receive_window, effective_send_window, effective_udp_mtu};
-use kcptun_rs::fec::MAX_SEND_SHARDS;
+use kcptun_rs::carrier::{
+    effective_fec_shards, effective_receive_window, effective_send_window, effective_udp_mtu,
+};
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_transport::smux::{KeepAlive, ReceiveBufferLimit, SessionOptions, Version};
 
@@ -137,16 +138,17 @@ impl NamedKcptun {
             .clone()
             .filter(|key| !key.is_empty())
             .unwrap_or_else(|| config.key.into_bytes());
-        let fec = if config.data_shard > 0 && config.parity_shard > 0 {
-            if config.data_shard.saturating_add(config.parity_shard) > MAX_SEND_SHARDS as i64 {
-                return Err(unavailable("FEC shard count"));
-            }
-            Some((config.data_shard as usize, config.parity_shard as usize))
+        let fec_enabled = config.data_shard > 0 && config.parity_shard > 0;
+        let mtu = effective_udp_mtu(crypt, config.mtu, fec_enabled)
+            .ok_or_else(|| unavailable("cipher"))?;
+        let fec = if fec_enabled {
+            Some(
+                effective_fec_shards(crypt, mtu, config.data_shard, config.parity_shard)
+                    .ok_or_else(|| unavailable("FEC shard count"))?,
+            )
         } else {
             None
         };
-        let mtu = effective_udp_mtu(crypt, config.mtu, fec.is_some())
-            .ok_or_else(|| unavailable("cipher"))?;
         let interval_ms = if config.interval < 0 {
             100
         } else {
