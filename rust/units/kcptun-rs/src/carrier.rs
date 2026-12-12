@@ -57,6 +57,10 @@ impl PacketSession {
         self.session.set_ack_no_delay(enabled);
     }
 
+    pub fn set_congestion_control(&mut self, enabled: bool) {
+        self.session.set_congestion_control(enabled);
+    }
+
     /// Configure the KCP delay mode, interval, and fast ACK threshold.
     pub fn tune_retransmission(&mut self, no_delay: bool, interval_ms: u32, fast_resend: u32) {
         self.session

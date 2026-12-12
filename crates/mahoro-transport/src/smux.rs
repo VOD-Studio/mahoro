@@ -2,7 +2,7 @@
 
 mod client;
 
-pub(crate) use client::ClientSession;
+pub use client::{ClientSession, ClientStream};
 
 /// Opens one SMUX v1 stream and keeps its dedicated session alive until the stream is dropped.
 pub async fn open_single(

@@ -15,7 +15,7 @@ workspace = true
 default = ["proto-wireguard", "proto-faketcp", "proto-masque"]
 low-memory = ["mahoro-common/low-memory"]
 proto-wireguard = ["dep:blake2", "dep:boringtun-awg", "dep:chacha20", "dep:gotatun", "dep:hex", "dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
-proto-easytier = ["dep:anyhow", "dep:async-trait", "dep:easytier-core", "dep:easytier-proto", "dep:socket2", "dep:url"]
+proto-easytier = ["dep:anyhow", "dep:async-trait", "dep:easytier-core", "dep:easytier-proto", "dep:url"]
 proto-masque = ["dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
 proto-openvpn = []
 proto-tailscale = []
@@ -46,6 +46,8 @@ hyper = { version = "=1.13.1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 indexmap = "2"
 ipnet = { version = "2", optional = true }
+kcptun-rs = { path = "../../rust/units/kcptun-rs" }
+kcptun-snappy-rs = { path = "../../rust/units/kcptun-snappy-rs" }
 lru.workspace = true
 mahoro-common.workspace = true
 mahoro-dns.workspace = true
@@ -59,7 +61,7 @@ quinn-jls.workspace = true
 rand = "0.10"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
-socket2 = { version = "0.6", features = ["all"], optional = true }
+socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util = "0.7"
 tower-service = "0.3"

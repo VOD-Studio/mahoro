@@ -35,6 +35,14 @@ pub struct UdpStreamOptions {
     pub receive_idle_timeout: Option<Duration>,
 }
 
+/// A packet carrier associated with one remote peer. Received packets must come from that peer.
+pub trait RoutedDatagrams: Send + Sync + 'static {
+    fn send<'a>(&'a self, packet: &'a [u8]) -> PacketFuture<'a>;
+    fn recv<'a>(&'a self, buffer: &'a mut [u8]) -> PacketFuture<'a>;
+}
+
+pub type PacketFuture<'a> = Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>>;
+
 impl Default for UdpStreamOptions {
     fn default() -> Self {
         Self {
@@ -151,6 +159,22 @@ impl KcpStream {
         Handle::try_current().map_err(io::Error::other)?;
         Ok(Self::attach(
             PacketIo::Connected(socket),
+            session,
+            options,
+            None,
+        ))
+    }
+
+    /// Drive a session over an already associated packet carrier, such as a SOCKS relay.
+    pub fn start_routed(
+        endpoint: impl RoutedDatagrams,
+        session: PacketSession,
+        options: UdpStreamOptions,
+    ) -> io::Result<Self> {
+        options.validate()?;
+        Handle::try_current().map_err(io::Error::other)?;
+        Ok(Self::attach(
+            PacketIo::Routed(Box::new(endpoint)),
             session,
             options,
             None,
@@ -275,6 +299,7 @@ impl AsyncWrite for KcpStream {
 
 enum PacketIo {
     Connected(UdpSocket),
+    Routed(Box<dyn RoutedDatagrams>),
     Accepted {
         socket: Arc<UdpSocket>,
         peer: SocketAddr,
@@ -291,6 +316,7 @@ impl PacketIo {
     async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<PacketInput> {
         match self {
             Self::Connected(socket) => socket.recv(buffer).await.map(PacketInput::UdpPayload),
+            Self::Routed(endpoint) => endpoint.recv(buffer).await.map(PacketInput::UdpPayload),
             Self::Accepted { datagrams, .. } => datagrams
                 .recv()
                 .await
@@ -302,6 +328,7 @@ impl PacketIo {
     async fn send(&self, packet: &[u8]) -> io::Result<usize> {
         match self {
             Self::Connected(socket) => socket.send(packet).await,
+            Self::Routed(endpoint) => endpoint.send(packet).await,
             Self::Accepted { socket, peer, .. } => socket.send_to(packet, *peer).await,
         }
     }

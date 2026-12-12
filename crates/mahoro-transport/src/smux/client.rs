@@ -11,16 +11,19 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
 use super::{Outgoing, Peers, SessionOptions, SmuxStream, drive_session, open_stream};
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(crate) struct ClientSession {
+/// A reusable SMUX v1 client carrier.
+pub struct ClientSession {
     peers: Peers,
     outgoing: mpsc::Sender<Outgoing>,
     next_id: Mutex<u32>,
     max_frame_size: NonZeroU16,
+    closed: CancellationToken,
     _driver: JoinSet<()>,
 }
 
@@ -42,7 +45,7 @@ impl ClientSession {
         )
     }
 
-    pub(crate) fn start_with_options(
+    pub fn start_with_options(
         io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         options: SessionOptions,
     ) -> Arc<Self> {
@@ -50,21 +53,40 @@ impl ClientSession {
         let (outgoing, frames) = mpsc::channel(128);
         let mut driver = JoinSet::new();
         let active_peers = peers.clone();
+        let closed = CancellationToken::new();
+        let driver_closed = closed.clone();
         driver.spawn(async move {
             // sing-mux opens all application streams from the client.
-            let _ = drive_session(io, frames, &active_peers, options.keep_alive, |_| {}).await;
+            tokio::select! {
+                () = driver_closed.cancelled() => active_peers.lock().unwrap().clear(),
+                _ = drive_session(io, frames, &active_peers, options.keep_alive, |_| {}) => (),
+            }
         });
         Arc::new(Self {
             peers,
             outgoing,
             next_id: Mutex::new(1),
             max_frame_size: options.max_frame_size,
+            closed,
             _driver: driver,
         })
     }
 
-    pub(crate) fn accepts_new_streams(&self) -> bool {
-        !self.outgoing.is_closed() && *self.next_id.lock().unwrap() < u32::MAX
+    pub fn accepts_new_streams(&self) -> bool {
+        !self.closed.is_cancelled()
+            && !self.outgoing.is_closed()
+            && *self.next_id.lock().unwrap() < u32::MAX
+    }
+
+    pub async fn open_stream(self: &Arc<Self>) -> io::Result<ClientStream> {
+        if self.closed.is_cancelled() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.reserve()?.open().await
+    }
+
+    pub fn close(&self) {
+        self.closed.cancel();
     }
 
     pub(crate) fn active_streams(&self) -> usize {
@@ -101,7 +123,8 @@ impl ClientSession {
     }
 }
 
-pub(crate) struct ClientStream {
+/// An open SMUX v1 child stream.
+pub struct ClientStream {
     stream: Option<SmuxStream>,
     session: Arc<ClientSession>,
     opened: bool,

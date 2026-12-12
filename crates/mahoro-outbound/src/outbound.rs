@@ -91,6 +91,7 @@ mod hysteria;
 mod hysteria2;
 #[cfg(any(feature = "proto-wireguard", feature = "proto-masque"))]
 mod ip_stack_config;
+mod kcptun;
 #[cfg(feature = "proto-masque")]
 mod masque;
 mod mekya;
@@ -1542,6 +1543,7 @@ enum ShadowsocksPlugin {
     SsrTlsTicket(Arc<SsrTlsTicket>),
     Jls(JlsTransport),
     Tls(Box<TlsPlugin>),
+    Kcptun(Box<kcptun::Client>),
 }
 
 #[derive(Debug)]
@@ -1630,7 +1632,6 @@ impl SimpleObfsOptions {
 enum ShadowsocksUdpTransport {
     Datagram,
     Stream(UotVersion),
-    Kcp,
 }
 
 impl ShadowsocksAdapter {
@@ -1877,6 +1878,9 @@ impl ShadowsocksAdapter {
             Some(ShadowsocksPlugin::Tls(plugin)) => {
                 plugin.dial(&self.server, self.port, ctx).await?
             }
+            Some(ShadowsocksPlugin::Kcptun(plugin)) => {
+                plugin.open(&self.server, self.port, ctx).await?
+            }
             _ => dial_server_transport(&self.server, self.port, None, false, ctx).await?,
         };
         let mut stream: BoxedStream = match &self.plugin {
@@ -2080,12 +2084,6 @@ impl ProxyAdapter for ShadowsocksAdapter {
         Box::pin(async move {
             let target = resolve_udp_target(&ctx.resolver, metadata).await?;
             let socket: Box<dyn DatagramSocket> = match self.udp_transport {
-                ShadowsocksUdpTransport::Kcp => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "Shadowsocks kcptun is unavailable",
-                    ));
-                }
                 ShadowsocksUdpTransport::Stream(version) => {
                     let stream = self.connect_stream(&version.destination(), ctx).await?;
                     Box::new(UotClient::connect(stream, version, target).await?)
@@ -4260,6 +4258,9 @@ fn parse_base_proxy(
                 Some("obfs") => Some(ShadowsocksPlugin::SimpleObfs(SimpleObfsOptions::parse(
                     map.get("plugin-opts"),
                 )?)),
+                Some("kcptun") => Some(ShadowsocksPlugin::Kcptun(Box::new(kcptun::Client::parse(
+                    map.get("plugin-opts"), &decoder, &adapter.server, port,
+                )?))),
                 Some("jls") => {
                     let empty = IndexMap::new();
                     let options = match map.get("plugin-opts") {
@@ -4308,9 +4309,9 @@ fn parse_base_proxy(
                 2 => UotVersion::V2,
                 _ => return Err(format!("unknown udp over tcp protocol version: {version}")),
             };
-            adapter.udp_transport = if plugin.as_deref() == Some("kcptun") {
-                ShadowsocksUdpTransport::Kcp
-            } else if get_bool(map, "udp-over-tcp", false) {
+            adapter.udp_transport = if plugin.as_deref() == Some("kcptun")
+                || get_bool(map, "udp-over-tcp", false)
+            {
                 ShadowsocksUdpTransport::Stream(version)
             } else {
                 ShadowsocksUdpTransport::Datagram
