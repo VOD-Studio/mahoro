@@ -151,6 +151,18 @@ def check_tcp(mixed, service):
             assert read(stream, len(data)) == data
 
 
+def wait_for_tcp(mixed, service):
+    deadline = time.monotonic() + 7
+    while True:
+        try:
+            check_tcp(mixed, service)
+            return
+        except (OSError, AssertionError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.025)
+
+
 def check_udp(mixed, services):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         client.settimeout(7)
@@ -463,7 +475,7 @@ def verify_reserved_roaming(binary, fixture, fallback_log):
         stack.enter_context(daemon(str(binary), json.dumps(body), controller_port, mixed,
                                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}))
         v4, v6 = first["echo"][0], second["echo"][1]
-        check_tcp(mixed, v4)
+        wait_for_tcp(mixed, v4)
         check_tcp(mixed, v6)
         check_udp(mixed, [v4, v6])
         assert configured.reserved == {override}, configured.reserved
@@ -694,13 +706,7 @@ def verify_literal_endpoints(binary, fixture, fallback_log):
                                           env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}))
                 if reachable:
                     # The controller can be ready while Mihomo still starts its ingress.
-                    for attempt in range(3):
-                        try:
-                            check_tcp(mixed, services[0])
-                            break
-                        except (OSError, AssertionError):
-                            if attempt == 2:
-                                raise
+                    wait_for_tcp(mixed, services[0])
                     for service in services[1:]:
                         check_tcp(mixed, service)
                     check_udp(mixed, services)
@@ -757,7 +763,7 @@ def verify_remote_dns(binary, fixture, fallback_log, protocol):
         v4, v6 = first["echo"]
         service_v4 = dict(v4, ip="ipv4.wg.test", answer=v4["ip"])
         service_v6 = dict(v6, ip="ipv6.wg.test", answer=v6["ip"])
-        check_tcp(mixed, v4)
+        wait_for_tcp(mixed, v4)
         assert not peer_log.read_text(), "IP destination triggered remote DNS"
         if protocol == "tcp":
             check_tcp(mixed, service_v4)
