@@ -27,6 +27,7 @@ import urllib.request
 CASES = Path(__file__).resolve().parent
 LOCAL_IP = "10.84.50.1"
 DOMAIN = "peers.mahoro.test"
+SPLIT_DOMAIN = "split.mahoro.test"
 
 
 def port(bind=LOCAL_IP):
@@ -68,7 +69,7 @@ def dns_query(port, name, qtype, expected=None, rcode=0):
         client.sendto(wire, ("127.0.0.1", port))
         response, _ = client.recvfrom(4096)
     dns_id, flags, _, answers, _, _ = struct.unpack("!HHHHHH", response[:12])
-    assert (dns_id, flags & 0xF) == (0x6A14, rcode), (name, qtype, response.hex())
+    assert (dns_id, flags & 0x20F) == (0x6A14, rcode), (name, qtype, response.hex())
     if expected is None:
         assert answers == 0, response.hex()
     else:
@@ -86,7 +87,7 @@ def stop(process):
 
 
 @contextlib.contextmanager
-def local_headscale(work, headscale, marker, socket_path):
+def local_headscale(work, headscale, marker, socket_path, split=None):
     directory = Path(tempfile.mkdtemp(prefix="headscale-", dir=work))
     print(f"Headscale runtime files at {directory}", flush=True)
     listen = port()
@@ -135,7 +136,7 @@ def local_headscale(work, headscale, marker, socket_path):
         },
         "prefixes": {"v4": "100.66.77.0/24", "v6": "fd7a:115c:a1e0:84::/64"},
         "dns": {"magic_dns": True, "base_domain": DOMAIN, "override_local_dns": True,
-                "nameservers": {"global": [LOCAL_IP], "split": {}},
+                "nameservers": {"global": [LOCAL_IP], "split": split or {}},
                 "extra_records": [
                     {"name": f"{'static' if marker.endswith('.250') else 'second'}.{DOMAIN}",
                      "type": "A", "value": marker},
@@ -227,7 +228,7 @@ def config_checks(label, binary, app_home, config, env):
     print(f"{label}: validation accepts the private profile and rejects {len(invalid_settings)} unsupported profiles", flush=True)
 
 
-def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, provider_dns):
+def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, provider_dns, split_logs):
     controller = runpy.run_path(str(CASES / "controller-parity.py"))
     vision = runpy.run_path(str(CASES / "vless-vision-parity.py"))
     socks = runpy.run_path(str(CASES / "socks-udp-parity.py"))
@@ -262,6 +263,12 @@ def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, pr
     port_udp = int(identity["udp"].rsplit(":", 1)[1])
     seed_name = f"seed.{DOMAIN}"
     with contextlib.ExitStack() as stack:
+        if split_logs and label != "original":
+            host_dns = tuple(stack.enter_context(socket.socket(socket.AF_INET, kind))
+                             for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM))
+            for listener in host_dns:
+                listener.bind((LOCAL_IP, 53))
+            host_dns[1].listen()
         host_udp = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         host_udp.bind(("127.0.0.1", bootstrap))
         stack.enter_context(controller["daemon"](str(binary), document, control, mixed, home=app_home, env=environment))
@@ -304,6 +311,9 @@ def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, pr
             assert client.recvfrom(8192)[0] == expected, (label, index)
         print(f"{label}: concurrent local peer UDP associations passed", flush=True)
 
+        if split_logs:
+            exercise_split(label, dns, split_logs)
+
         if lifecycle:
             with vision["socks_tcp"](mixed, seed_name, port_tcp) as old:
                 payload = b"tailnet TCP remains active during reload"
@@ -326,12 +336,45 @@ def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, pr
 
         if label != "original":
             dns_query(dns, "ordinary.outside.test", 1, rcode=2)
+            if split_logs:
+                before = [log.read_text() for log in split_logs]
+                for name in [
+                    "forward.notsplit.mahoro.test",
+                    f"forward.outside.{SPLIT_DOMAIN}",
+                    f"forward.encrypted.{SPLIT_DOMAIN}",
+                    f"forward.invalid.{SPLIT_DOMAIN}",
+                ]:
+                    dns_query(dns, name, 1, rcode=2)
+                assert [log.read_text() for log in split_logs] == before, "wrong tailnet resolver contacted"
+                assert not select.select(host_dns, [], [], 0.1)[0], "host split/global DNS was contacted"
             assert not select.select([host_udp], [], [], 0.1)[0], "host bootstrap DNS was contacted"
             print(f"{label}: off-authority DNS failed without looping through host bootstrap", flush=True)
     assert not fallback.exists() or not fallback.read_text().strip(), (label, fallback.read_text())
 
 
-def exercise_openvpn(label, binary, work, first, environment, peer_binary, transport):
+def exercise_split(label, dns, logs):
+    for prefix, result, peers in [
+        ("forward", "100.66.77.240", {0}),
+        ("truncate", "100.66.77.241", {0}),
+        ("forward.deep", "100.66.77.242", {1}),
+        ("forward.raced", "100.66.77.244", {0, 1}),
+        ("missing", None, {0}),
+    ]:
+        name = f"{prefix}.{SPLIT_DOMAIN}"
+        offsets = [log.stat().st_size for log in logs]
+        address = socket.inet_aton(result) if result else None
+        wait_until(lambda: dns_query(dns, name, 1, address, 0 if result else 3),
+                   f"{label}: split DNS {name}", timeout=10)
+        for index, (log, offset) in enumerate(zip(logs, offsets)):
+            traces = {line for line in log.read_bytes()[offset:].decode().splitlines()
+                      if line.startswith("split DNS ")}
+            expected = {f"split DNS {transport} {name}." for transport in ("udp", "tcp")} if index in peers else set()
+            assert traces == expected, (log, traces, expected)
+    print(f"{label}: split DNS used TCP and UDP, recovered truncation, selected the deeper route, "
+          "raced two resolvers, and preserved NXDOMAIN", flush=True)
+
+
+def exercise_openvpn(label, binary, work, first, environment, peer_binary, transport, split):
     vpn = runpy.run_path(str(CASES / "openvpn-outbound-parity.py"))
     wg = runpy.run_path(str(CASES / "wireguard-parity.py"))
     ctl, mixed, bootstrap = vpn["free_ports"](3)
@@ -364,9 +407,9 @@ def exercise_openvpn(label, binary, work, first, environment, peer_binary, trans
 
         echo(target["ip"])
         assert vpn["line"](process) == "authenticated"
-        name = f"vpn.{DOMAIN}"
-        wait_until(lambda: echo(name), f"{label} OpenVPN {transport} Tailscale DNS")
-        wg["check_udp"](mixed, [dict(target, ip=name, answer=target["ip"])])
+        for name in [f"vpn.{DOMAIN}", *([f"vpn.{SPLIT_DOMAIN}"] if split else [])]:
+            wait_until(lambda: echo(name), f"{label} OpenVPN {transport} Tailscale DNS")
+            wg["check_udp"](mixed, [dict(target, ip=name, answer=target["ip"])])
         peer_log = scratch / f"peer-{transport}.log"
         assert not any(line.startswith("dns ") for line in peer_log.read_text().splitlines())
         assert not select.select([host_udp], [], [], 0.1)[0], "host bootstrap DNS was contacted"
@@ -514,15 +557,38 @@ def run_in_namespace(args):
     with contextlib.ExitStack() as stack:
         socket_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-tail-", dir="/tmp")))
         contexts = [
-            stack.enter_context(local_headscale(work, args.headscale, marker, socket_dir / f"headscale-{index}.sock"))
+            stack.enter_context(local_headscale(
+                work, args.headscale, marker, socket_dir / f"headscale-{index}.sock",
+                {
+                    SPLIT_DOMAIN: ["100.66.77.1"],
+                    f"deep.{SPLIT_DOMAIN}": ["100.66.77.2"],
+                    f"raced.{SPLIT_DOMAIN}": ["100.66.77.1", "100.66.77.2"],
+                    f"outside.{SPLIT_DOMAIN}": [LOCAL_IP],
+                    f"encrypted.{SPLIT_DOMAIN}": ["https://100.66.77.1/dns-query"],
+                    f"invalid.{SPLIT_DOMAIN}": ["100.66.77.247"],
+                } if args.split_dns and index == 0 else None,
+            ))
             for index, marker in enumerate(["100.66.77.250", "100.66.77.251"])
         ]
         first = contexts[0]
-        log = stack.enter_context((work / "peer.log").open("wb"))
-        child = subprocess.Popen([args.peer, first[0] / "seed-state", first[1], "seed", first[2]],
-                                 env=first[3], stdout=subprocess.PIPE, stderr=log, text=True)
-        stack.callback(stop, child)
-        seed = read_text_from(child, 40)
+
+        def start_seed(name):
+            path = work / f"{name}.log"
+            log = stack.enter_context(path.open("wb"))
+            child = subprocess.Popen(
+                [args.peer, first[0] / f"{name}-state", first[1], name, first[2]],
+                env=first[3] | ({"MAHORO_TAIL_SPLIT_DNS": "1"} if args.split_dns else {}),
+                stdout=subprocess.PIPE, stderr=log, text=True,
+            )
+            stack.callback(stop, child)
+            return read_text_from(child, 40), path
+
+        seed, seed_log = start_seed("seed")
+        split_logs = None
+        if args.split_dns:
+            deep, deep_log = start_seed("seed-deep")
+            assert (seed["ipv4"], deep["ipv4"]) == ("100.66.77.1", "100.66.77.2"), (seed, deep)
+            split_logs = [seed_log, deep_log]
         ca = work / "private-control-ca-bundle.pem"
         ca.write_bytes(b"".join(Path(context[3]["SSL_CERT_FILE"]).read_bytes() for context in contexts))
         env = {"SSL_CERT_FILE": str(ca), "TS_RS_EXTRA_CA_PEM": str(ca),
@@ -532,12 +598,13 @@ def run_in_namespace(args):
             binary = getattr(args, label)
             if binary:
                 exercise(label, binary, work, contexts, seed, dict(os.environ) | env,
-                         args.lifecycle, args.provider_dns)
+                         args.lifecycle, args.provider_dns, split_logs)
                 if args.lifecycle and label != "original":
                     exercise_directory_ownership(label, binary, work, first, seed, dict(os.environ) | env)
                 if args.openvpn_peer:
                     for transport in ("tcp", "udp"):
-                        exercise_openvpn(label, binary, work, first, env, args.openvpn_peer, transport)
+                        exercise_openvpn(label, binary, work, first, env, args.openvpn_peer, transport,
+                                         args.split_dns)
 
 
 def main():
@@ -550,6 +617,8 @@ def main():
     parser.add_argument("--lifecycle", action="store_true")
     parser.add_argument("--provider-dns", action="store_true",
                         help="Select the second private instance from an inline provider.")
+    parser.add_argument("--split-dns", action="store_true",
+                        help="Exercise explicit split DNS over authenticated tailnet peers.")
     parser.add_argument("--in-namespace", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     for key in ["original", "native", "front", "headscale", "peer", "openvpn_peer", "work"]:

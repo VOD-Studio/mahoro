@@ -28,6 +28,8 @@ use crate::adapter::{
     ProxyType, TrackedDatagram, with_remote_ip,
 };
 
+mod split_dns;
+
 const FIRST_EPHEMERAL_PORT: u16 = 49152;
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -306,6 +308,20 @@ impl RunningDevice {
         &self.node.as_ref().expect("running device owns its state").0
     }
 
+    async fn open_udp(&self) -> io::Result<LeasedUdp> {
+        let local = self.device().ipv4_addr().await.map_err(io::Error::other)?;
+        let port = PortLease::acquire(&self.ports)?;
+        let socket = self
+            .device()
+            .udp_bind((local, port.value).into())
+            .await
+            .map_err(io::Error::other)?;
+        Ok(LeasedUdp {
+            socket,
+            _port: port,
+        })
+    }
+
     async fn target(&self, metadata: &Metadata) -> io::Result<SocketAddr> {
         let address = if metadata.host.is_empty() {
             match metadata.dst_ip.map(|address| address.to_canonical()) {
@@ -328,7 +344,7 @@ impl RunningDevice {
         Ok((address, metadata.dst_port).into())
     }
 
-    async fn exchange_dns(&self, request: &Message) -> io::Result<Message> {
+    async fn exchange_dns(self: &Arc<Self>, request: &Message) -> io::Result<Message> {
         let question = request
             .queries
             .first()
@@ -360,9 +376,7 @@ impl RunningDevice {
         });
         let peer_ptr = kind == RecordType::PTR && ipv4_ptr(&host).is_some_and(tailnet_ipv4);
         if !tailnet_name && !peer_ptr {
-            return Err(unsupported(
-                "Tailscale DNS forwarding is outside the private IPv4 profile",
-            ));
+            return self.exchange_split_dns(&config, request, question).await;
         }
         let raw = device
             .query_dns(&fqdn, u16::from(kind))
@@ -450,21 +464,9 @@ impl ProxyAdapter for Tailscale {
             }
             let runtime = self.running(ctx).await?;
             let destination = runtime.target(metadata).await?;
-            let local = runtime
-                .device()
-                .ipv4_addr()
-                .await
-                .map_err(io::Error::other)?;
-            let port = PortLease::acquire(&runtime.ports)?;
-            let socket = runtime
-                .device()
-                .udp_bind((local, port.value).into())
-                .await
-                .map_err(io::Error::other)?;
             Ok(TrackedDatagram {
                 socket: Box::new(TailnetDatagram {
-                    socket,
-                    _port: port,
+                    transport: runtime.open_udp().await?,
                     runtime: runtime.clone(),
                 }),
                 destination,
@@ -522,9 +524,13 @@ impl AsyncWrite for TailnetStream {
     }
 }
 
-struct TailnetDatagram {
+struct LeasedUdp {
     socket: UdpSocket,
     _port: PortLease,
+}
+
+struct TailnetDatagram {
+    transport: LeasedUdp,
     runtime: Arc<RunningDevice>,
 }
 
@@ -547,7 +553,8 @@ impl DatagramSocket for TailnetDatagram {
             if !matches!(target.ip(), IpAddr::V4(address) if tailnet_ipv4(address)) {
                 return Err(unsupported("Tailscale UDP requires an IPv4 tailnet peer"));
             }
-            self.socket
+            self.transport
+                .socket
                 .send_to(target, payload)
                 .await
                 .map_err(io::Error::other)?;
@@ -561,6 +568,7 @@ impl DatagramSocket for TailnetDatagram {
     ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
         Box::pin(async move {
             let (source, count) = self
+                .transport
                 .socket
                 .recv_from(buffer)
                 .await

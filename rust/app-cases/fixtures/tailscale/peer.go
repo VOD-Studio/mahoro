@@ -13,6 +13,7 @@ import (
 
 	"github.com/metacubex/tailscale/envknob"
 	"github.com/metacubex/tailscale/tsnet"
+	"github.com/miekg/dns"
 )
 
 func main() {
@@ -46,6 +47,13 @@ func main() {
 		log.Fatal(err)
 	}
 	defer udp.Close()
+	if os.Getenv("MAHORO_TAIL_SPLIT_DNS") == "1" {
+		stop, err := serveDNS(server, v4.String(), os.Args[3] == "seed-deep")
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer stop()
+	}
 	result := map[string]string{
 		"host": os.Args[3], "ipv4": v4.String(), "ipv6": v6.String(),
 		"tcp": tcp.Addr().String(), "udp": udp.LocalAddr().String(),
@@ -77,4 +85,70 @@ func main() {
 			log.Fatal(err)
 		}
 	}
+}
+
+func serveDNS(server *tsnet.Server, ip string, deep bool) (func(), error) {
+	address := net.JoinHostPort(ip, "53")
+	udp, err := server.ListenPacket("udp", address)
+	if err != nil {
+		return nil, err
+	}
+	tcp, err := server.Listen("tcp", address)
+	if err != nil {
+		udp.Close()
+		return nil, err
+	}
+	handler := dns.HandlerFunc(func(writer dns.ResponseWriter, request *dns.Msg) {
+		response := new(dns.Msg).SetReply(request)
+		response.RecursionAvailable = true
+		if len(request.Question) != 1 {
+			return
+		}
+		question := request.Question[0]
+		transport := writer.RemoteAddr().Network()
+		fmt.Fprintf(os.Stderr, "split DNS %s %s\n", transport, question.Name)
+		var answer net.IP
+		switch question.Name {
+		case "forward.split.mahoro.test.":
+			answer = net.IPv4(100, 66, 77, 240)
+		case "truncate.split.mahoro.test.":
+			answer = net.IPv4(100, 66, 77, 241)
+			response.Truncated = transport == "udp"
+		case "forward.deep.split.mahoro.test.":
+			if deep {
+				answer = net.IPv4(100, 66, 77, 242)
+			} else {
+				answer = net.IPv4(100, 66, 77, 243)
+			}
+		case "forward.raced.split.mahoro.test.":
+			if deep {
+				answer = net.IPv4(100, 66, 77, 244)
+			} else {
+				response.Rcode = dns.RcodeServerFailure
+			}
+		case "vpn.split.mahoro.test.":
+			answer = net.IPv4(10, 42, 9, 1)
+		default:
+			response.Rcode = dns.RcodeNameError
+		}
+		if answer != nil && !response.Truncated && question.Qtype == dns.TypeA {
+			response.Answer = []dns.RR{&dns.A{
+				Hdr: dns.RR_Header{Name: question.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 13},
+				A:   answer,
+			}}
+		}
+		// A normal UDP response wins, with time for the parallel TCP request to arrive.
+		if transport == "tcp" {
+			time.Sleep(350 * time.Millisecond)
+		} else {
+			time.Sleep(150 * time.Millisecond)
+		}
+		_ = writer.WriteMsg(response)
+	})
+	go func() { _ = (&dns.Server{PacketConn: udp, Handler: handler}).ActivateAndServe() }()
+	go func() { _ = (&dns.Server{Listener: tcp, Handler: handler}).ActivateAndServe() }()
+	return func() {
+		tcp.Close()
+		udp.Close()
+	}, nil
 }

@@ -18,8 +18,9 @@ pub trait DnsStream: AsyncRead + AsyncWrite + Send + Unpin {}
 
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> DnsStream for T {}
 
+/// A single length-prefixed DNS request over an established stream.
 #[derive(Clone, Copy)]
-pub(crate) struct FramedDnsQuery<'a> {
+pub struct FramedDnsQuery<'a> {
     wire: &'a [u8],
     size: [u8; 2],
 }
