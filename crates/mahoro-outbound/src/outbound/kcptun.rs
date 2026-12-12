@@ -266,9 +266,9 @@ impl Profile {
             _ => return Err(unavailable("SMUX version")),
         };
         let crypt = match config.crypt.as_str() {
-            "aes" | "none" | "null" => config.crypt.as_str(),
-            "tea" | "xor" | "aes-128" | "aes-192" | "blowfish" | "twofish" | "cast5" | "3des"
-            | "xtea" | "salsa20" | "aes-128-gcm" => return Err(unavailable("cipher")),
+            "aes" | "aes-128" | "aes-192" | "none" | "null" => config.crypt.as_str(),
+            "tea" | "xor" | "blowfish" | "twofish" | "cast5" | "3des" | "xtea" | "salsa20"
+            | "aes-128-gcm" => return Err(unavailable("cipher")),
             _ => "aes",
         };
         let passphrase = raw_key

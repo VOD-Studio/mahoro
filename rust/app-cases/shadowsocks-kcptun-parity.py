@@ -37,6 +37,7 @@ LEAN_OPTIONS = {
 }
 V2_OPTIONS = {"smuxver": 2, "streambuf": 8192}
 RATE_LIMIT = 192_000
+AES_CFB_MODES = ("aes-128", "aes-192")
 
 
 class TcpEcho(socketserver.BaseRequestHandler):
@@ -193,6 +194,7 @@ def config_dispatch(binary, work, flavor):
              ({"smuxbuf": 1025, "streambuf": 257}, ""),
              (V2_OPTIONS, ""), ({"smuxver": 3}, ""),
              ({"smuxver": -1}, "Shadowsocks kcptun SMUX version is unavailable"),
+             *(({"crypt": crypt}, "") for crypt in AES_CFB_MODES),
              ({"crypt": "aes-128-gcm"}, "Shadowsocks kcptun cipher is unavailable"),
              ({"ratelimit": RATE_LIMIT}, ""),
              ({"smuxbuf": -1}, "max receive buffer must be positive"),
@@ -245,6 +247,9 @@ def main():
             verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-lean-routed", True)
             verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-v2", False,
                    options=V2_OPTIONS)
+            for crypt in AES_CFB_MODES:
+                verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-{crypt}", False,
+                       options={"crypt": crypt})
             verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-paced", False,
                    options={"ratelimit": RATE_LIMIT})
             verify(binary, original, fixture, work, (tcp, udp, health), f"{name}-expiry", False, expires=True)

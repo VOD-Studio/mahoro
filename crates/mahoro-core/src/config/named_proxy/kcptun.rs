@@ -118,8 +118,10 @@ impl NamedKcptun {
         let crypt = match config.crypt.as_str() {
             "null" => "null",
             "none" => "none",
-            "tea" | "xor" | "aes-128" | "aes-192" | "blowfish" | "twofish" | "cast5" | "3des"
-            | "xtea" | "salsa20" | "aes-128-gcm" => return Err(unavailable("cipher")),
+            "aes-128" => "aes-128",
+            "aes-192" => "aes-192",
+            "tea" | "xor" | "blowfish" | "twofish" | "cast5" | "3des" | "xtea" | "salsa20"
+            | "aes-128-gcm" => return Err(unavailable("cipher")),
             _ => "aes",
         };
         let key = self

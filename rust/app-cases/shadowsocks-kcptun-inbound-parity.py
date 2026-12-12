@@ -29,6 +29,10 @@ PASSTHROUGH = {"crypt": "null", "nocomp": True, "datashard": -1, "parityshard": 
                "keepalive": 1, "mode": "fast3", "acknodelay": True}
 V2_OPTIONS = {"key": KEY, **outbound["V2_OPTIONS"]}
 RATE_OPTIONS = {"key": KEY, "ratelimit": outbound["RATE_LIMIT"]}
+AES_CFB_PROFILES = tuple(
+    ({"key": KEY, "crypt": crypt}, version)
+    for version, crypt in enumerate(outbound["AES_CFB_MODES"], start=1)
+)
 
 
 def listener(port, options, password=PASSWORD):
@@ -138,7 +142,8 @@ def verify_profile(server, client, endpoints, options, version):
             exchange(next_stream, b"subsequent TCP child")
     smux_version = options.get("smuxver", 1)
     pacing = f", rate {rate} B/s" if rate else ""
-    print(f"{Path(server).name} <- {Path(client).name}: SMUX v{smux_version}{pacing}, "
+    crypt = options.get("crypt", "aes")
+    print(f"{Path(server).name} <- {Path(client).name}: SMUX v{smux_version}, crypt {crypt}{pacing}, "
           f"TCP, UoT v{version}, UDP-only binding and child close passed", flush=True)
 
 
@@ -167,7 +172,7 @@ def verify_reload(server, client, endpoints, options):
 
 
 def verify_unsupported(binary):
-    cases = [("crypt", "aes-128", "Shadowsocks kcp-tun cipher is unavailable"),
+    cases = [("crypt", "aes-128-gcm", "Shadowsocks kcp-tun cipher is unavailable"),
              ("smuxver", -1, "Shadowsocks kcp-tun SMUX version is unavailable"),
              ("smuxbuf", -1, "max receive buffer must be positive"),
              ("smuxbuf", 2147483648, "max receive buffer cannot be larger than 2147483647"),
@@ -208,14 +213,20 @@ def main():
             verify_profile(server, original, endpoints, V2_OPTIONS, 2)
             verify_reload(server, original, endpoints, V2_OPTIONS)
             verify_profile(server, original, endpoints, RATE_OPTIONS, 2)
+            for options, version in AES_CFB_PROFILES:
+                verify_profile(server, original, endpoints, options, version)
         for client in native:
             verify_profile(original, client, endpoints, V2_OPTIONS, 2)
+            for options, version in AES_CFB_PROFILES:
+                verify_profile(original, client, endpoints, options, version)
         if native:
             verify_profile(original, native[0], endpoints, {"key": KEY}, 1)
             verify_profile(original, native[0], endpoints, PASSTHROUGH, 2)
         if args.build:
             verify_profile(native[0], native[0], endpoints, {"key": KEY}, 2)
             verify_profile(native[0], native[0], endpoints, V2_OPTIONS, 2)
+            for options, version in AES_CFB_PROFILES:
+                verify_profile(native[0], native[0], endpoints, options, version)
             verify_unsupported(native[0])
 
 
