@@ -254,6 +254,7 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
     with ExitStack() as stack:
         stack.enter_context(daemon(server_binary or original, json.dumps(server), server_ctl, server_mixed,
                                    fixtures=server_fixtures, env=env))
+        assert request(server_ctl, "PUT", "/configs", {"payload": json.dumps(server)})[0] == 204
         if case.startswith("hop-"):
             ports, paths = stack.enter_context(hop_relay(peer_ip, server_port, 8, keep_source=True))
             delimiter = "/" if case == "hop-v6" else ","
@@ -267,6 +268,7 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
                 "type": "socks5", "name": "SOCKS", "server": LOOPBACK, "port": hop_mixed, "udp": True,
             })
         stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed, fixtures=fixtures, env=env))
+        assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
         status, _, info = request(ctl, "GET", "/proxies/HY")
         assert (status, info["type"], info["udp"]) == (200, "Hysteria2", True), info
         if "dialer-proxy" in proxy:
