@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/transport/openvpn"
@@ -33,6 +34,9 @@ type loopbackUDP struct {
 	peer           *net.UDPAddr
 	droppedControl bool
 	dropRekey      bool
+	writeMu        sync.Mutex
+	reorderReset   bool
+	delayedControl []byte
 }
 
 func (p *loopbackUDP) ReadPacket() ([]byte, error) {
@@ -59,6 +63,30 @@ func (p *loopbackUDP) ReadPacket() ([]byte, error) {
 }
 
 func (p *loopbackUDP) WritePacket(raw []byte) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	if p.reorderReset {
+		switch openvpn.Opcode(raw[0] >> openvpn.OpcodeShift) {
+		case openvpn.PControlV1:
+			if p.delayedControl == nil {
+				p.delayedControl = bytes.Clone(raw)
+				return nil
+			}
+		case openvpn.PControlSoftResetV1:
+			if p.delayedControl == nil {
+				return fmt.Errorf("reset before the last TLS control packet was written")
+			}
+			p.reorderReset = false
+			if err := p.send(raw); err != nil {
+				return err
+			}
+			raw, p.delayedControl = p.delayedControl, nil
+		}
+	}
+	return p.send(raw)
+}
+
+func (p *loopbackUDP) send(raw []byte) error {
 	count, err := p.socket.WriteToUDP(raw, p.peer)
 	if err == nil && count != len(raw) {
 		return io.ErrShortWrite
@@ -129,6 +157,7 @@ func main() {
 	negotiating := mode != "" && mode != "udp-stream"
 	rekey := negotiating && (os.Args[3] == "tcp-rekey" || os.Args[3] == "udp-rekey")
 	fullRekey := mode == "async-client-rekey" || mode == "udp-async-client-rekey"
+	pendingReset := mode == "udp-push-reordered"
 	terminalControl := mode == "async-auth-close"
 	dataCipher, dataAuth := openvpn.CipherAES192GCM, openvpn.AuthSHA256
 	if len(os.Args) == 5 {
@@ -150,8 +179,9 @@ func main() {
 	}
 	var lostResetAt time.Time
 	var packetIO openvpn.PacketIO
+	var delayedPush *loopbackUDP
 	transport := openvpn.ProtoTCP
-	if mode == "udp-negotiate" || mode == "udp-lzo" || mode == "udp-rekey" || mode == "udp-stream" || mode == "udp-async-negotiate" || mode == "udp-async-client-rekey" {
+	if mode == "udp-negotiate" || mode == "udp-lzo" || mode == "udp-rekey" || mode == "udp-stream" || mode == "udp-async-negotiate" || mode == "udp-async-client-rekey" || pendingReset {
 		transport = openvpn.ProtoUDP
 		socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
@@ -168,7 +198,11 @@ func main() {
 			panic("expected first UDP packet to be a client reset")
 		}
 		lostResetAt = time.Now()
-		packetIO = &loopbackUDP{socket: socket, peer: client, dropRekey: rekey || fullRekey}
+		link := &loopbackUDP{socket: socket, peer: client, dropRekey: rekey || fullRekey || pendingReset}
+		packetIO = link
+		if pendingReset {
+			delayedPush = link
+		}
 	} else {
 		listener, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
@@ -237,11 +271,15 @@ func main() {
 		return
 	}
 	if negotiating {
-		earlyData := mode == "async-negotiate" || mode == "udp-async-negotiate" || fullRekey || terminalControl
+		earlyData := mode == "async-negotiate" || mode == "udp-async-negotiate" || fullRekey || terminalControl || pendingReset
 		var after func(*openvpn.DataChannel) error
-		if fullRekey {
+		if fullRekey || pendingReset {
+			oldStream := stream
+			if pendingReset {
+				oldStream = nil
+			}
 			after = func(old *openvpn.DataChannel) error {
-				return serveTLSRekey(ctx, stream, tlsConfig, mux, channel, crypt, client, server, func(fresh *tls.Conn) error {
+				return serveTLSRekey(ctx, oldStream, tlsConfig, mux, channel, crypt, client, server, func(fresh *tls.Conn) error {
 					return serveRekeyData(fresh, mux, client, server, transport, dataCipher, dataAuth, old)
 				})
 			}
@@ -261,7 +299,7 @@ func main() {
 				return nil
 			}
 		}
-		if err := serveNegotiation(stream, mux, client, server, transport, dataCipher, dataAuth, compLZO, earlyData, after); err != nil {
+		if err := serveNegotiation(stream, mux, client, server, transport, dataCipher, dataAuth, compLZO, earlyData, delayedPush, after); err != nil {
 			panic(err)
 		}
 		return
@@ -280,8 +318,10 @@ func main() {
 }
 
 func serveTLSRekey(ctx context.Context, old *tls.Conn, tlsConfig *tls.Config, mux *openvpn.PacketMux, channel *openvpn.ControlChannel, crypt openvpn.ControlCryptor, clientID, serverID openvpn.SessionID, transfer func(*tls.Conn) error) error {
-	if _, err := old.Write([]byte("retiring TLS payload")); err != nil {
-		return err
+	if old != nil {
+		if _, err := old.Write([]byte("retiring TLS payload")); err != nil {
+			return err
+		}
 	}
 	const epoch = 1
 	channel.AdoptKeyID(epoch)
@@ -443,7 +483,7 @@ func serveRekeyData(fresh *tls.Conn, mux *openvpn.PacketMux, clientID, serverID 
 	return confirmExchange(fresh)
 }
 
-func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, serverID openvpn.SessionID, transport, dataCipher, dataAuth, compLZO string, earlyData bool, after func(*openvpn.DataChannel) error) error {
+func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, serverID openvpn.SessionID, transport, dataCipher, dataAuth, compLZO string, earlyData bool, delayedPush *loopbackUDP, after func(*openvpn.DataChannel) error) error {
 	const primary = openvpn.CipherAES128GCM
 	options := openvpn.InstallScriptOptionsString(transport, primary, dataAuth, compLZO)
 	peerInfo := openvpn.InstallScriptPeerInfo(primary, []string{primary, dataCipher}, compLZO, nil)
@@ -485,9 +525,21 @@ func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, ser
 	if after != nil {
 		update = "auth-token old-token,auth-token-user Y2FjaGVkLXVzZXI=,"
 	}
+	if delayedPush != nil {
+		update = "auth-token late-token,auth-token-user Y2FjaGVkLXVzZXI=,"
+		delayedPush.writeMu.Lock()
+		delayedPush.reorderReset = true
+		delayedPush.writeMu.Unlock()
+	}
 	if _, err := tlsStream.Write([]byte("PUSH_REPLY,ifconfig-ipv6 fd42::17/64," + update +
 		"data-ciphers " + dataCipher + ":AES-128-GCM,push-continuation 1\x00INFO")); err != nil {
 		return err
+	}
+	if delayedPush != nil {
+		if _, err := tlsStream.Write([]byte("_continued\x00")); err != nil {
+			return err
+		}
+		return after(channel)
 	}
 	var ping []byte
 	if compLZO != "" {

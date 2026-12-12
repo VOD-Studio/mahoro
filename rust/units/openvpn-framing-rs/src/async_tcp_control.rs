@@ -66,7 +66,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncTcpControl<T> {
     /// A caller can select on this read while staying responsive to local I/O.
     /// Send pending acknowledgments after observing control progress.
     pub async fn next_event(&mut self) -> io::Result<Option<TcpEvent>> {
-        if let Some(event) = self.events.pop_control() {
+        if let Some(event) = self.pop_control() {
             return Ok(Some(event));
         }
         let Some(packet) = self.io.next().await.transpose()? else {
@@ -79,6 +79,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncTcpControl<T> {
             return Ok(Some(TcpEvent::Data(packet.freeze())));
         }
         self.events.receive(&packet, Instant::now()).map(Some)
+    }
+
+    pub(crate) fn pop_control(&mut self) -> Option<TcpEvent> {
+        self.events.pop_control()
     }
 
     pub async fn send_pending_ack(&mut self) -> io::Result<()> {

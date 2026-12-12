@@ -91,7 +91,7 @@ impl<D: ConnectedDatagrams> AsyncUdpControl<D> {
     /// Drives receive I/O and any due reliable retransmissions.
     /// Send pending acknowledgments after observing control progress.
     pub async fn next_event(&mut self) -> io::Result<UdpEvent> {
-        if let Some(event) = self.events.pop_control() {
+        if let Some(event) = self.pop_control() {
             return Ok(event);
         }
         let size = self.receive().await?;
@@ -102,6 +102,10 @@ impl<D: ConnectedDatagrams> AsyncUdpControl<D> {
         let event = self.events.receive(packet, Instant::now().into_std())?;
         self.clear_retry();
         Ok(event)
+    }
+
+    pub(crate) fn pop_control(&mut self) -> Option<UdpEvent> {
+        self.events.pop_control()
     }
 
     pub async fn send_pending_ack(&mut self) -> io::Result<()> {

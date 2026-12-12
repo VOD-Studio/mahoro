@@ -70,6 +70,7 @@ impl<C: Carrier> AsyncClient<C> {
             let mut active_pushes = PushStream::default();
             active_pushes.input(&new.control_remainder)?;
             self.epochs.install(new.data, Instant::now().into_std())?;
+            self.queued_reset = self.carrier.pending_peer_reset();
             self.active_pushes = active_pushes;
             self.negotiated = SessionOptions {
                 push: new.push,

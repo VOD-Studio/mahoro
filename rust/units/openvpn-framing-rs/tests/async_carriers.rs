@@ -176,6 +176,54 @@ async fn async_client_reports_fragmented_late_authentication_failure() {
     finish_peer(&mut go, &mut output);
 }
 
+#[tokio::test]
+#[ignore = "set OPENVPN_TCP_TLS_GO_PEER to the pinned control and TLS peer"]
+async fn negotiation_keeps_a_soft_reset_received_before_final_udp_push() {
+    let peer = std::env::var_os("OPENVPN_TCP_TLS_GO_PEER").unwrap();
+    let [_, _, (crypt, protection), _] = protection_cases();
+    let (mut go, mut output, address, config) =
+        spawn_peer(&peer, &[crypt, "12", "udp-push-reordered", "SHA512"]);
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.connect(address).await.unwrap();
+    let state = ClientControl::new(LOCAL, protection, 1_700_000_000).unwrap();
+    let carrier = AsyncUdpControl::establish(socket, state).await.unwrap();
+    let mut client = negotiate_client(
+        carrier,
+        fixture_tls(config.clone()),
+        Transport::Udp,
+        DataCipher::Aes192Cbc,
+        "SHA512",
+    )
+    .await;
+    take_early_data(&mut client).await;
+    let raw = client.next_carrier_event().await.unwrap().unwrap();
+    let Some(ClientEvent::Control(plaintext)) = client.handle_carrier_event(raw).await.unwrap()
+    else {
+        panic!("expected the earlier control text before the saved reset");
+    };
+    assert_eq!(plaintext, b"_continued\0");
+    client.input_control(&plaintext).unwrap();
+    let raw = client.next_carrier_event().await.unwrap().unwrap();
+    let Some(ClientEvent::PeerReset(reset)) = client.handle_carrier_event(raw).await.unwrap()
+    else {
+        panic!("expected the saved peer reset after negotiation");
+    };
+    assert_eq!(reset.key_id, 1);
+    assert_eq!(
+        client.negotiated.push.auth_token(),
+        Some((&b"cached-user"[..], "late-token"))
+    );
+    complete_rekey(
+        &mut client,
+        fixture_tls(config),
+        Transport::Udp,
+        DataCipher::Aes192Cbc,
+        "SHA512",
+    )
+    .await;
+    finish_peer(&mut go, &mut output);
+}
+
 async fn exchange_rekey<C: SessionCarrier>(
     client: &mut AsyncClient<C>,
     fresh: ClientConnection,
@@ -211,6 +259,16 @@ async fn exchange_rekey<C: SessionCarrier>(
         client.negotiated.push.auth_token(),
         Some((&b"cached-user"[..], "late-token"))
     );
+    complete_rekey(client, fresh, transport, expected, auth).await;
+}
+
+async fn complete_rekey<C: SessionCarrier>(
+    client: &mut AsyncClient<C>,
+    fresh: ClientConnection,
+    transport: Transport,
+    expected: DataCipher,
+    auth: &str,
+) {
     let policy = CipherPolicy {
         primary: DataCipher::Aes128Gcm,
         preferred: &[DataCipher::Aes128Gcm, expected],
@@ -278,7 +336,7 @@ async fn exchange_rekey<C: SessionCarrier>(
     client.write_control(&[0x7f]).await.unwrap();
 }
 
-async fn negotiate_and_exchange<C: SessionCarrier>(
+async fn negotiate_client<C: SessionCarrier>(
     carrier: C,
     tls: ClientConnection,
     transport: Transport,
@@ -299,7 +357,7 @@ async fn negotiate_and_exchange<C: SessionCarrier>(
         b"fixture",
         b"fixture-password",
     );
-    let mut client = AsyncClient::negotiate(
+    let client = AsyncClient::negotiate(
         carrier,
         tls,
         &record,
@@ -322,6 +380,10 @@ async fn negotiate_and_exchange<C: SessionCarrier>(
         Some(Duration::from_secs(75))
     );
     assert_eq!(client.negotiated.control_remainder, b"INFO");
+    client
+}
+
+async fn take_early_data<C: SessionCarrier>(client: &mut AsyncClient<C>) {
     let queued = client.next_carrier_event().await.unwrap().unwrap();
     let Some(ClientEvent::Data(DataPayload::Ip(queued))) =
         client.handle_carrier_event(queued).await.unwrap()
@@ -329,6 +391,17 @@ async fn negotiate_and_exchange<C: SessionCarrier>(
         panic!("expected data before final push")
     };
     assert_eq!(queued, b"queued before push");
+}
+
+async fn negotiate_and_exchange<C: SessionCarrier>(
+    carrier: C,
+    tls: ClientConnection,
+    transport: Transport,
+    expected: DataCipher,
+    auth: &str,
+) -> AsyncClient<C> {
+    let mut client = negotiate_client(carrier, tls, transport, expected, auth).await;
+    take_early_data(&mut client).await;
     client.write_control(b"client-control\0").await.unwrap();
     client.send_ip(b"client data key").await.unwrap();
     let mut control = Vec::new();

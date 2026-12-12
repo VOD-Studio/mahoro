@@ -28,6 +28,7 @@ pub struct AsyncClient<C> {
     carrier: C,
     tls: ClientConnection,
     queued_data: VecDeque<Bytes>,
+    queued_reset: Option<PeerReset>,
     epochs: DataEpochs,
     payload: PayloadCodec,
     active_pushes: PushStream,
@@ -84,10 +85,12 @@ impl<C: Carrier> AsyncClient<C> {
         } = finish_initial(record, server, policy, options, sessions, push, pushes)?;
         let mut active_pushes = PushStream::default();
         active_pushes.input(&control_remainder)?;
+        let queued_reset = carrier.pending_peer_reset();
         Ok(Self {
             carrier,
             tls,
             queued_data,
+            queued_reset,
             epochs: DataEpochs::new(data, DEFAULT_TRANSITION_WINDOW),
             payload,
             active_pushes,
@@ -134,6 +137,12 @@ impl<C: Carrier> AsyncClient<C> {
     pub async fn next_carrier_event(&mut self) -> io::Result<Option<CarrierEvent>> {
         if let Some(packet) = self.queued_data.pop_front() {
             return Ok(Some(CarrierEvent::Data(packet)));
+        }
+        if self.queued_reset.is_some() {
+            return Ok(self
+                .carrier
+                .take_control()
+                .or_else(|| self.queued_reset.take().map(CarrierEvent::PeerReset)));
         }
         self.carrier.next_event().await
     }
@@ -245,10 +254,8 @@ impl<C: Carrier> InitialTls<'_, C> {
                 }
                 self.queued_data.push_back(packet);
             }
-            Some(CarrierEvent::ControlProgress) => (),
-            Some(CarrierEvent::PeerReset(_)) => {
-                return Err(invalid("OpenVPN peer reset during initial TLS exchange"));
-            }
+            // The carrier saves a future reset until this TLS exchange completes.
+            Some(CarrierEvent::ControlProgress | CarrierEvent::PeerReset(_)) => (),
             None => return Err(io::ErrorKind::UnexpectedEof.into()),
         }
         self.carrier.send_pending_ack().await

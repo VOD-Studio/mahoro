@@ -13,6 +13,10 @@ use crate::client_control::PeerReset;
 pub trait Carrier: Send {
     fn session_ids(&self) -> (SessionId, SessionId);
     fn pending_peer_reset(&self) -> Option<PeerReset>;
+    /// Takes a buffered control payload without reading the carrier.
+    fn take_control(&mut self) -> Option<CarrierEvent> {
+        None
+    }
     fn respond_to_peer_reset(&mut self) -> impl Future<Output = io::Result<()>> + Send;
     fn next_event(&mut self) -> impl Future<Output = io::Result<Option<CarrierEvent>>> + Send;
     fn send_pending_ack(&mut self) -> impl Future<Output = io::Result<()>> + Send;
@@ -27,6 +31,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Carrier for AsyncTcpControl<T> {
 
     fn pending_peer_reset(&self) -> Option<PeerReset> {
         AsyncTcpControl::pending_peer_reset(self)
+    }
+
+    fn take_control(&mut self) -> Option<CarrierEvent> {
+        self.pop_control()
     }
 
     async fn respond_to_peer_reset(&mut self) -> io::Result<()> {
@@ -57,6 +65,10 @@ impl<D: ConnectedDatagrams> Carrier for AsyncUdpControl<D> {
 
     fn pending_peer_reset(&self) -> Option<PeerReset> {
         AsyncUdpControl::pending_peer_reset(self)
+    }
+
+    fn take_control(&mut self) -> Option<CarrierEvent> {
+        self.pop_control()
     }
 
     async fn respond_to_peer_reset(&mut self) -> io::Result<()> {

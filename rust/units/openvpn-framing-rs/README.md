@@ -258,6 +258,8 @@ cmp "$unit/tests/go-client-options.json" "$scratch/go-client-options.json"
 
 `AsyncClient::input_control` assembles authenticated TLS text received after negotiation. The live rekey case sends a split token update on the previous TLS stream, then requires the updated token in the next key-method record. Terminal control errors propagate through the same parser as the initial push exchange.
 
+The async client saves a validated next-epoch reset that arrives during TLS negotiation. A pinned Go UDP fixture delays the final PUSH until after the reset and sends a following TLS record ahead of the delayed packet. Rust completes the initial PUSH, delivers queued data and control text, then rekeys on the same socket and exchanges packets under both data epochs.
+
 ## Data channel compression framing and ping
 
 `NegotiationOptions::comp_lzo` enables the `comp-lzo` data framing. `Negotiated::encrypt_packet` sends `0xfa` with the original IP bytes. `Negotiated::decrypt_packet` authenticates the record before removing the header or decoding a `0x66` LZO1X block. The decoder caps output at the maximum ordinary IPv6 packet length and reuses its scratch buffer. [Rust LZO decoder](https://docs.rs/lzo/0.1.4/lzo/fn.decompress_into.html)
