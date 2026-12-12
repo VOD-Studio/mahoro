@@ -127,9 +127,7 @@ impl NamedKcptun {
             "blowfish" => "blowfish",
             "xtea" => "xtea",
             "tea" => "tea",
-            "xor" => {
-                return Err(unavailable("cipher"));
-            }
+            "xor" => "xor",
             _ => "aes",
         };
         let key = self

@@ -83,6 +83,10 @@ The `salsa20` selector uses all 32 bytes of the same PBKDF2 derivation. Each pac
 
 Rust reproduces all six captured Go payloads using their fixture nonces. The live packet gate exchanges 497 bytes per direction without FEC and 2,393 bytes per direction with 10+3 FEC, including parity sent by both peers.
 
+## XOR UDP envelope
+
+The explicit `xor` selector derives a 1500-byte mask with a second PBKDF2-HMAC-SHA1 pass over the Kcptun key. It applies the mask to the whole UDP payload, including the nonce and CRC32. The envelope reserves the same 20 bytes. Rust reproduces six pinned Go datagrams and exchanges the same streams with and without 10+3 FEC.
+
 ```sh
 scratch_parent="$PWD/target/mahoro-parity-tmp"
 mkdir -p "$scratch_parent"
@@ -128,7 +132,7 @@ KCPTUN_GO_FEC_VECTORS="$scratch/fec-vectors.json" KCPTUN_GO_FEC_PEER="$scratch/f
 
 `carrier::PacketSession` combines the standard KCP session, a packet envelope, and an optional fixed FEC ratio. It accepts the existing `PlaintextEnvelope` directly. Derive a `PacketEnvelope` from the default-filled Kcptun config's `crypt` and `key`. The carrier caps the UDP MTU at 1500 bytes and reserves both outer headers before allocating KCP segment space. The caller supplies one monotonic millisecond clock to `input` and `flush`, sends the returned packets in order, and calls `write` and `read` to exchange stream bytes. For each incoming packet, the session flushes output from the original KCP datagram before processing any datagrams recovered from the same FEC group.
 
-The packet gate also checks the combined full-size MTU, exact output ordering for an original ACK followed by a recovered ACK and parity, and twenty-seven local pinned Go transfers. Those cover `null`, `none`, all three AES-CFB key sizes, AES-128-GCM, Salsa20, Twofish, 3DES, CAST5, Blowfish, XTEA, and TEA with FEC both disabled and enabled, plus one missing data shard in each direction under `none` with FEC. The Go counter and Rust echo verify the loss case.
+The packet gate also checks the combined full-size MTU, exact output ordering for an original ACK followed by a recovered ACK and parity, and twenty-nine local pinned Go transfers. They cover every selector in the pinned Kcptun config with FEC both disabled and enabled, plus one missing data shard in each direction under `none` with FEC. The Go counter and Rust echo verify the loss case.
 
 ## Connected UDP byte stream
 
@@ -170,4 +174,4 @@ TMPDIR="$scratch" CARGO_TARGET_DIR="$scratch/rust-target" \
   cargo test --offline --manifest-path rust/units/kcptun-rs/Cargo.toml --test listener
 ```
 
-Future transport work includes out-of-band packets, the Go GF(2¹⁶) mode and other packet ciphers.
+Future transport work includes out-of-band packets and the Go GF(2¹⁶) transmit mode.

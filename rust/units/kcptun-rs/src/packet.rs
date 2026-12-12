@@ -26,6 +26,9 @@ const NONCE_LEN: usize = 16;
 const CRC_LEN: usize = 4;
 const CHECKSUM_OVERHEAD: usize = NONCE_LEN + CRC_LEN;
 const SALSA20_NONCE_LEN: usize = 8;
+const XOR_MASK_LEN: usize = MAX_UDP_MTU as usize;
+const XOR_SALT: &[u8] = b"sH3CIVoF#rWLtJo6";
+const XOR_ROUNDS: u32 = 32;
 const GCM_NONCE_LEN: usize = 12;
 const GCM_TAG_LEN: usize = 16;
 const GCM_OVERHEAD: usize = GCM_NONCE_LEN + GCM_TAG_LEN;
@@ -86,7 +89,7 @@ impl PlaintextEnvelope {
     }
 }
 
-/// Packet envelopes for Kcptun's plaintext, CFB, AES-GCM, and Salsa20 modes.
+/// Packet envelopes for Kcptun's plaintext and configured cipher modes.
 #[derive(Clone)]
 pub struct PacketEnvelope(EnvelopeKind);
 
@@ -96,6 +99,7 @@ enum EnvelopeKind {
     Cfb(CfbCipher),
     AesGcm(Box<Aes128Gcm>),
     Salsa20(Box<Zeroizing<[u8; 32]>>),
+    Xor(Arc<Zeroizing<[u8; XOR_MASK_LEN]>>),
 }
 
 #[derive(Clone)]
@@ -170,6 +174,7 @@ impl PacketEnvelope {
             }
             "xtea" => EnvelopeKind::Cfb(CfbCipher::Xtea(Arc::new(derive_cipher(passphrase)))),
             "tea" => EnvelopeKind::Cfb(CfbCipher::Tea(Box::new(derive_cipher(passphrase)))),
+            "xor" => EnvelopeKind::Xor(Arc::new(derive_xor_mask(passphrase))),
             _ => return None,
         };
         Some(Self(envelope))
@@ -178,7 +183,9 @@ impl PacketEnvelope {
     pub fn overhead(&self) -> usize {
         match self.0 {
             EnvelopeKind::Plaintext(envelope) => envelope.overhead(),
-            EnvelopeKind::Cfb(_) | EnvelopeKind::Salsa20(_) => CHECKSUM_OVERHEAD,
+            EnvelopeKind::Cfb(_) | EnvelopeKind::Salsa20(_) | EnvelopeKind::Xor(_) => {
+                CHECKSUM_OVERHEAD
+            }
             EnvelopeKind::AesGcm(_) => GCM_OVERHEAD,
         }
     }
@@ -210,6 +217,18 @@ impl PacketEnvelope {
                 });
                 Ok(())
             }
+            EnvelopeKind::Xor(mask) => {
+                if datagram.len() > XOR_MASK_LEN - CHECKSUM_OVERHEAD {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Kcptun XOR datagram exceeds the UDP MTU",
+                    ));
+                }
+                encode_with_checksum(&random_nonce()?, datagram, output, |packet| {
+                    apply_xor(mask, packet);
+                });
+                Ok(())
+            }
         }
     }
 
@@ -224,6 +243,14 @@ impl PacketEnvelope {
             EnvelopeKind::Salsa20(key) => decode_with_checksum(packet, buffer, |packet| {
                 apply_salsa20(key, packet);
             }),
+            EnvelopeKind::Xor(mask) => {
+                if packet.len() > XOR_MASK_LEN {
+                    return None;
+                }
+                decode_with_checksum(packet, buffer, |packet| {
+                    apply_xor(mask, packet);
+                })
+            }
         }
     }
 
@@ -240,7 +267,7 @@ impl PacketEnvelope {
 pub(crate) fn overhead_for_crypt(crypt: &str) -> Option<usize> {
     Some(match crypt {
         "aes" | "aes-128" | "aes-192" | "salsa20" | "twofish" | "3des" | "cast5" | "blowfish"
-        | "xtea" | "tea" => CHECKSUM_OVERHEAD,
+        | "xtea" | "tea" | "xor" => CHECKSUM_OVERHEAD,
         "aes-128-gcm" => GCM_OVERHEAD,
         _ => PlaintextEnvelope::from_crypt(crypt)?.overhead(),
     })
@@ -304,6 +331,22 @@ fn derive_cipher<C: KeyInit>(passphrase: &[u8]) -> C {
     // The pinned selectors take prefixes of one 32-byte derivation.
     let key = derive_key(passphrase);
     C::new_from_slice(&key[..C::key_size()]).expect("fixed-size Kcptun cipher key")
+}
+
+fn derive_xor_mask(passphrase: &[u8]) -> Zeroizing<[u8; XOR_MASK_LEN]> {
+    let key = derive_key(passphrase);
+    Zeroizing::new(pbkdf2::pbkdf2_hmac_array::<Sha1, XOR_MASK_LEN>(
+        &key[..],
+        XOR_SALT,
+        XOR_ROUNDS,
+    ))
+}
+
+fn apply_xor(mask: &[u8; XOR_MASK_LEN], packet: &mut [u8]) {
+    let mask = &mask[..packet.len()];
+    for (byte, mask_byte) in packet.iter_mut().zip(mask) {
+        *byte ^= mask_byte;
+    }
 }
 
 fn apply_salsa20(key: &[u8; 32], packet: &mut [u8]) {
@@ -455,6 +498,60 @@ mod tests {
             }
         }
         assert_eq!(nonce_start, 0xc8, "six captured UDP payloads");
+    }
+
+    #[test]
+    fn xor_opens_and_reproduces_each_fixed_nonce_pinned_go_packet() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/packet-vectors.json")).unwrap();
+        let envelope = PacketEnvelope::from_crypt("xor", b"packet-fixture").unwrap();
+        let EnvelopeKind::Xor(mask) = &envelope.0 else {
+            unreachable!();
+        };
+        let mut decoded = Vec::new();
+        let mut nonce_start = 0x68u8;
+        for hex in cases
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|case| case["mode"] == "xor")
+            .flat_map(|case| case["packets"].as_array().unwrap())
+        {
+            let packet = decode_hex(hex);
+            let datagram = envelope.decode(&packet, &mut decoded).unwrap();
+            let nonce = std::array::from_fn(|i| nonce_start.wrapping_add(i as u8));
+            let mut wire = Vec::new();
+            encode_with_checksum(&nonce, datagram, &mut wire, |packet| {
+                apply_xor(mask, packet);
+            });
+            assert_eq!(wire, packet);
+            assert_eq!(decoded[..NONCE_LEN], nonce);
+            nonce_start = nonce_start.wrapping_add(NONCE_LEN as u8);
+        }
+        assert_eq!(nonce_start, 0xc8, "six captured UDP payloads");
+    }
+
+    #[test]
+    fn xor_appends_only_datagrams_that_fit_the_pinned_udp_mtu() {
+        let envelope = PacketEnvelope::from_crypt("xor", b"packet-fixture").unwrap();
+        let largest = vec![42; XOR_MASK_LEN - CHECKSUM_OVERHEAD];
+        let mut wire = vec![1, 2, 3];
+        envelope.encode(&largest, &mut wire).unwrap();
+        assert_eq!(&wire[..3], &[1, 2, 3]);
+        assert_eq!(wire.len() - 3, XOR_MASK_LEN);
+        let mut decoded = Vec::new();
+        assert_eq!(
+            envelope.decode(&wire[3..], &mut decoded),
+            Some(&largest[..])
+        );
+        let mut too_large = largest;
+        too_large.push(42);
+        let previous = wire.clone();
+        assert_eq!(
+            envelope.encode(&too_large, &mut wire).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+        );
+        assert_eq!(wire, previous);
     }
 
     #[test]
