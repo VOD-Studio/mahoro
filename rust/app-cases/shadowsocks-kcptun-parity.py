@@ -46,6 +46,9 @@ PACKET_CIPHER_PROFILES = (
     ("twofish", {"crypt": "twofish"}, 2),
     ("twofish-no-fec", {"crypt": "twofish", "datashard": -1, "parityshard": -1,
                         "nocomp": True}, 1),
+    ("3des", {"crypt": "3des"}, 2),
+    ("3des-no-fec", {"crypt": "3des", "datashard": -1, "parityshard": -1,
+                    "nocomp": True}, 1),
 )
 
 
@@ -214,6 +217,7 @@ def config_dispatch(binary, work, flavor):
              ({"crypt": AES_GCM_MODE, "mtu": 78, "datashard": -1, "parityshard": -1}, ""),
              ({"crypt": "salsa20"}, ""),
              ({"crypt": "twofish"}, ""),
+             ({"crypt": "3des"}, ""),
              ({"crypt": "tea"}, "Shadowsocks kcptun cipher is unavailable"),
              ({"ratelimit": RATE_LIMIT}, ""),
              ({"smuxbuf": -1}, "max receive buffer must be positive"),

@@ -4,7 +4,8 @@ use std::io;
 
 use aes::{Aes128, Aes192, Aes256};
 use aes_gcm::{AeadInOut, Aes128Gcm};
-use cfb_mode::cipher::{BlockCipherEncrypt, BlockSizeUser, InnerIvInit, KeyInit, consts::U16};
+use cfb_mode::cipher::{Block, BlockCipherEncrypt, BlockSizeUser, InnerIvInit, KeyInit};
+use des::TdesEde3;
 use salsa20::{
     Salsa20,
     cipher::{KeyIvInit, StreamCipher},
@@ -77,7 +78,7 @@ impl PlaintextEnvelope {
     }
 }
 
-/// Packet envelopes for Kcptun's plaintext, CFB128, AES-GCM, and Salsa20 modes.
+/// Packet envelopes for Kcptun's plaintext, CFB, AES-GCM, and Salsa20 modes.
 #[derive(Clone)]
 pub struct PacketEnvelope(EnvelopeKind);
 
@@ -95,6 +96,7 @@ enum CfbCipher {
     Aes192(Box<Aes192>),
     Aes256(Box<Aes256>),
     Twofish(Box<Twofish>),
+    TripleDes(Box<TdesEde3>),
 }
 
 impl CfbCipher {
@@ -104,6 +106,7 @@ impl CfbCipher {
             Self::Aes192(cipher) => encrypt_cfb(&**cipher, packet),
             Self::Aes256(cipher) => encrypt_cfb(&**cipher, packet),
             Self::Twofish(cipher) => encrypt_cfb(&**cipher, packet),
+            Self::TripleDes(cipher) => encrypt_cfb(&**cipher, packet),
         }
     }
 
@@ -113,6 +116,7 @@ impl CfbCipher {
             Self::Aes192(cipher) => decrypt_cfb(&**cipher, packet),
             Self::Aes256(cipher) => decrypt_cfb(&**cipher, packet),
             Self::Twofish(cipher) => decrypt_cfb(&**cipher, packet),
+            Self::TripleDes(cipher) => decrypt_cfb(&**cipher, packet),
         }
     }
 }
@@ -136,6 +140,7 @@ impl PacketEnvelope {
             "aes-128-gcm" => EnvelopeKind::AesGcm(Box::new(derive_cipher(passphrase))),
             "salsa20" => EnvelopeKind::Salsa20(Box::new(derive_key(passphrase))),
             "twofish" => EnvelopeKind::Cfb(CfbCipher::Twofish(Box::new(derive_cipher(passphrase)))),
+            "3des" => EnvelopeKind::Cfb(CfbCipher::TripleDes(Box::new(derive_cipher(passphrase)))),
             _ => return None,
         };
         Some(Self(envelope))
@@ -205,7 +210,7 @@ impl PacketEnvelope {
 
 pub(crate) fn overhead_for_crypt(crypt: &str) -> Option<usize> {
     Some(match crypt {
-        "aes" | "aes-128" | "aes-192" | "salsa20" | "twofish" => CHECKSUM_OVERHEAD,
+        "aes" | "aes-128" | "aes-192" | "salsa20" | "twofish" | "3des" => CHECKSUM_OVERHEAD,
         "aes-128-gcm" => GCM_OVERHEAD,
         _ => PlaintextEnvelope::from_crypt(crypt)?.overhead(),
     })
@@ -278,18 +283,16 @@ fn apply_salsa20(key: &[u8; 32], packet: &mut [u8]) {
         .apply_keystream(payload);
 }
 
-fn encrypt_cfb<C: BlockCipherEncrypt + BlockSizeUser<BlockSize = U16> + Clone>(
-    cipher: &C,
-    packet: &mut [u8],
-) {
-    cfb_mode::Encryptor::<C>::inner_iv_init(cipher.clone(), &CFB_IV.into()).encrypt(packet);
+fn cfb_iv<C: BlockSizeUser>() -> Block<C> {
+    Block::<C>::try_from(&CFB_IV[..C::block_size()]).expect("fixed-size Kcptun CFB IV")
 }
 
-fn decrypt_cfb<C: BlockCipherEncrypt + BlockSizeUser<BlockSize = U16> + Clone>(
-    cipher: &C,
-    packet: &mut [u8],
-) {
-    cfb_mode::Decryptor::<C>::inner_iv_init(cipher.clone(), &CFB_IV.into()).decrypt(packet);
+fn encrypt_cfb<C: BlockCipherEncrypt + Clone>(cipher: &C, packet: &mut [u8]) {
+    cfb_mode::Encryptor::<C>::inner_iv_init(cipher.clone(), &cfb_iv::<C>()).encrypt(packet);
+}
+
+fn decrypt_cfb<C: BlockCipherEncrypt + Clone>(cipher: &C, packet: &mut [u8]) {
+    cfb_mode::Decryptor::<C>::inner_iv_init(cipher.clone(), &cfb_iv::<C>()).decrypt(packet);
 }
 
 fn encode_gcm(
@@ -343,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn aes_and_twofish_cfb_reproduce_each_fixed_nonce_pinned_go_packet() {
+    fn cfb_modes_reproduce_each_fixed_nonce_pinned_go_packet() {
         let cases: serde_json::Value =
             serde_json::from_str(include_str!("../tests/packet-vectors.json")).unwrap();
         for (mode, nonce_start) in [
@@ -351,6 +354,7 @@ mod tests {
             ("aes-128", 0xc0),
             ("aes-192", 0x20),
             ("twofish", 0x28),
+            ("3des", 0x88),
         ] {
             let envelope = PacketEnvelope::from_crypt(mode, b"packet-fixture").unwrap();
             let EnvelopeKind::Cfb(cipher) = &envelope.0 else {
