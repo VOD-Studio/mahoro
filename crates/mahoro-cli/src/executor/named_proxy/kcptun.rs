@@ -167,7 +167,7 @@ fn configure_socket(socket: &UdpSocket, buffer: usize, dscp: u8) -> io::Result<(
         target_os = "illumos"
     ))]
     if !ipv4 {
-        let _ = socket.set_tclass_v6(u32::from(dscp) << 2);
+        let _ = socket.set_tclass_v6(u32::from(dscp));
     }
     Ok(())
 }
