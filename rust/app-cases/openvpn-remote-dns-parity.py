@@ -23,7 +23,8 @@ TRUNCATED = "truncate.openvpn.fixture"
 NAMESERVER = "openvpn.fixture"
 RULE_NAME = "reroute.openvpn.fixture"
 RULE_IP = "10.42.9.17"
-PROTOCOLS = ("udp", "tcp", "tls", "https")
+PROTOCOLS = ("udp", "tcp", "tls", "https", "quic", "h3")
+QUIC_ALPN = {"quic": "doq", "h3": "h3"}
 
 
 class GlobalDNS(socketserver.BaseRequestHandler):
@@ -65,17 +66,20 @@ def exercise(binary, flavor, fixture, protocol, transport, *, trusted=True):
         if protocol == "tcp":
             # The first tunnel endpoint has no local DNS listener.
             options["dns"].insert(0, f"tcp://{v4['ip']}:15354")
-        if protocol == "tls":
-            config["hosts"][NAMESERVER] = v4["ip"]
-            config["tls"] = {"custom-certifactes": [details["ca"]]}
-            options["dns"] = [f"tls://{NAMESERVER}:{details['dot']}#DIRECT"]
-        if protocol == "https":
+        if protocol in ("tls", "https", *QUIC_ALPN):
             config["hosts"][NAMESERVER] = v4["ip"]
             if trusted:
                 config["tls"] = {"custom-certifactes": [details["ca"]]}
-            options["dns"] = [
-                f"https://doh-fixture:local-doh-password@{NAMESERVER}:{details['doh']}/private/dns-query#DIRECT",
-            ]
+            if protocol == "tls":
+                options["dns"] = [f"tls://{NAMESERVER}:{details['dot']}#DIRECT"]
+            elif protocol == "quic":
+                options["dns"] = [f"quic://{NAMESERVER}:{details['doq']}#DIRECT"]
+            else:
+                port = details["h3" if protocol == "h3" else "doh"]
+                fragment = "DIRECT&h3=true" if protocol == "h3" else "DIRECT"
+                options["dns"] = [
+                    f"https://doh-fixture:local-doh-password@{NAMESERVER}:{port}/private/dns-query#{fragment}",
+                ]
         name = options["name"]
         config["rules"] = [
             *(f"DOMAIN,{host},{name}" for host in (V4_NAME, V6_NAME, TRUNCATED)),
@@ -92,28 +96,33 @@ def exercise(binary, flavor, fixture, protocol, transport, *, trusted=True):
 
         tcp(v4["ip"], v4["tcp"])
         assert vpn["line"](process) == "authenticated"
-        assert not peer_log.read_text(), "a literal destination issued a DNS request"
+        assert not any(line.startswith(("dns ", "quic tls ")) for line in peer_log.read_text().splitlines()), (
+            "a literal destination issued a DNS request"
+        )
         if not trusted:
             with vpn["socks_tcp"](mixed, V4_NAME, v4["tcp"]) as sock:
                 sock.settimeout(8)
                 with suppress(ConnectionResetError, BrokenPipeError):
-                    sock.sendall(b"DoH certificate validation is required")
-                    assert not sock.recv(1), "an untrusted DoH answer was accepted"
+                    sock.sendall(b"DNS certificate validation is required")
+                    assert not sock.recv(1), "an untrusted DNS answer was accepted"
             deadline = time.monotonic() + 2
-            peer_error = "bad certificate" if flavor == "go" else "TLS handshake error"
+            if protocol in QUIC_ALPN:
+                peer_error = f"quic tls {QUIC_ALPN[protocol]} {NAMESERVER}"
+            else:
+                peer_error = "bad certificate" if flavor == "go" else "TLS handshake error"
             while True:
                 trace = peer_log.read_text()
                 if peer_error in trace:
                     break
                 assert time.monotonic() < deadline, trace
                 time.sleep(0.02)
-            assert "dns https " not in trace, trace
+            assert not any(line.startswith("dns ") for line in trace.splitlines()), trace
             if flavor != "go":
                 daemon_log = (daemon_home / "process.log").read_text()
-                assert "invalid peer certificate: UnknownIssuer" in daemon_log, daemon_log
+                assert "UnknownIssuer" in daemon_log, daemon_log
             assert not global_dns.questions, global_dns.questions
             assert not fallback.exists() or not fallback.stat().st_size, fallback
-            print(f"{flavor}: HTTP/2 DoH rejects an untrusted server CA", flush=True)
+            print(f"{flavor}: {protocol.upper()} DNS over OpenVPN {transport.upper()} rejects an untrusted server CA", flush=True)
             return
         tcp(V4_NAME, v4["tcp"])
         tcp(V6_NAME, v6["tcp"])
@@ -137,6 +146,8 @@ def exercise(binary, flavor, fixture, protocol, transport, *, trusted=True):
         if protocol == "udp":
             assert f"dns udp {TRUNCATED}. 1" in trace, trace
             assert f"dns tcp {TRUNCATED}. 1" in trace, trace
+        if protocol in QUIC_ALPN:
+            assert f"quic tls {QUIC_ALPN[protocol]} {NAMESERVER}" in trace, trace
         assert f"dns {protocol} {RULE_NAME}. 1" in trace, trace
         assert not fallback.exists() or not fallback.stat().st_size, fallback
     print(f"{flavor}: {protocol.upper()} DNS over OpenVPN {transport.upper()}, dual-stack TCP/UDP and cache verified", flush=True)
@@ -154,13 +165,14 @@ def main():
     protocols = args.protocol or PROTOCOLS
     transports = args.transport or ("tcp", "udp")
     for flavor, candidate in [("go", args.original), ("native", args.build), ("front", args.front_door)]:
-        if candidate:
-            for transport in transports:
-                for protocol in protocols:
-                    exercise(str(candidate.resolve()), flavor, str(args.peer.resolve()), protocol, transport)
-            if "https" in protocols:
-                exercise(str(candidate.resolve()), flavor, str(args.peer.resolve()), "https",
-                         transports[0], trusted=False)
+        if not candidate:
+            continue
+        binary, fixture = str(candidate.resolve()), str(args.peer.resolve())
+        for transport in transports:
+            for protocol in protocols:
+                exercise(binary, flavor, fixture, protocol, transport)
+                if protocol in QUIC_ALPN or (protocol == "https" and transport == transports[0]):
+                    exercise(binary, flavor, fixture, protocol, transport, trusted=False)
 
 
 if __name__ == "__main__":

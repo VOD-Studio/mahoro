@@ -150,13 +150,16 @@ impl Config {
             }
             let server = NameServer::parse(value)
                 .map_err(|error| format!("DNS NameServer[{index}] format error: {error}"))?;
-            if !matches!(
-                server.protocol,
+            let supported = match server.protocol {
                 NameServerProtocol::Udp
-                    | NameServerProtocol::Tcp
-                    | NameServerProtocol::Tls
-                    | NameServerProtocol::Https
-            ) {
+                | NameServerProtocol::Tcp
+                | NameServerProtocol::Tls
+                | NameServerProtocol::Https
+                | NameServerProtocol::Quic => true,
+                NameServerProtocol::Http3 => value.trim_start().starts_with("https://"),
+                _ => false,
+            };
+            if !supported {
                 return Err(format!(
                     "OpenVPN {:?} nameserver is unavailable",
                     server.protocol

@@ -20,21 +20,24 @@ import (
 	"log"
 	"math/big"
 	"net"
-	"net/http"
 	"net/netip"
 	"os"
 	"time"
 
+	"github.com/metacubex/http"
 	"github.com/metacubex/mihomo/transport/openvpn"
 	"github.com/metacubex/mipstack"
+	"github.com/metacubex/quic-go"
+	"github.com/metacubex/quic-go/http3"
+	mtls "github.com/metacubex/tls"
 	"github.com/miekg/dns"
-	"golang.org/x/net/http2"
 )
 
 const (
 	user     = "local-openvpn-fixture"
 	password = "local-fixture-password"
 	peerID   = 42
+	dnsHost  = "openvpn.fixture"
 )
 
 type echo struct {
@@ -62,16 +65,19 @@ func main() {
 	check(stack.Start())
 	targets := []echo{serveEcho(ctx, stack, v4.Addr()), serveEcho(ctx, stack, v6.Addr())}
 	cert, ca := certificate()
-	var resolver, dot, doh int
+	var resolver, dot, doh, doq, h3 int
 	if len(os.Args) == 3 {
 		resolver, dot = serveDNS(ctx, stack, v4.Addr(), v6.Addr(), cert)
-		doh = serveDoH(ctx, stack, v4.Addr(), v6.Addr(), cert)
+		dnsCert := mtls.Certificate{Certificate: cert.Certificate, PrivateKey: cert.PrivateKey}
+		doh = serveDoH(ctx, stack, v4.Addr(), v6.Addr(), dnsCert)
+		doq = serveDoQ(ctx, stack, v4.Addr(), v6.Addr(), dnsCert)
+		h3 = serveDoH3(ctx, stack, v4.Addr(), v6.Addr(), dnsCert)
 	}
 	var packets openvpn.PacketIO
 	publish := func(port int) {
 		check(json.NewEncoder(os.Stdout).Encode(map[string]any{
 			"port": port, "ca": string(ca), "targets": targets, "cipher": cipher,
-			"dns": resolver, "dot": dot, "doh": doh,
+			"dns": resolver, "dot": dot, "doh": doh, "doq": doq, "h3": h3,
 		}))
 	}
 	if transport == "tcp" {
@@ -203,47 +209,126 @@ func serveDNS(ctx context.Context, stack *mipstack.Stack, v4, v6 netip.Addr, cer
 	return port, plainTLS.Addr().(*net.TCPAddr).Port
 }
 
-func serveDoH(ctx context.Context, stack *mipstack.Stack, v4, v6 netip.Addr, cert tls.Certificate) int {
+func serveDoH(ctx context.Context, stack *mipstack.Stack, v4, v6 netip.Addr, cert mtls.Certificate) int {
 	listener, err := stack.ListenTCP(ctx, "tcp4", netip.AddrPortFrom(v4, 0))
 	check(err)
 	port := listener.Addr().(*net.TCPAddr).Port
-	const hostname = "openvpn.fixture"
+	var protocols http.Protocols
+	protocols.SetHTTP2(true)
 	server := &http.Server{
-		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
+		TLSConfig:         &mtls.Config{Certificates: []mtls.Certificate{cert}, MinVersion: mtls.VersionTLS12},
 		ReadHeaderTimeout: 3 * time.Second,
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.TLS == nil || r.ProtoMajor != 2 || r.TLS.NegotiatedProtocol != "h2" ||
-				r.TLS.ServerName != hostname || r.Host != fmt.Sprintf("%s:%d", hostname, port) ||
-				r.Method != http.MethodGet || r.URL.Path != "/private/dns-query" ||
-				r.Header.Get("Accept") != "application/dns-message" || len(r.URL.Query()) != 1 {
-				http.Error(w, "unexpected DoH request", http.StatusBadRequest)
-				return
-			}
-			user, password, ok := r.BasicAuth()
-			if !ok || user != "doh-fixture" || password != "local-doh-password" {
-				w.WriteHeader(http.StatusUnauthorized)
-				return
-			}
-			wire, err := base64.RawURLEncoding.DecodeString(r.URL.Query().Get("dns"))
-			if err != nil || len(wire) < 12 || binary.BigEndian.Uint16(wire) != 0 {
-				http.Error(w, "invalid DoH query", http.StatusBadRequest)
-				return
-			}
-			reply := dnsReply(wire, "https", v4, v6)
-			if reply == nil {
-				http.Error(w, "invalid DoH question", http.StatusBadRequest)
-				return
-			}
-			w.Header().Set("Content-Type", "application/dns-message")
-			_, _ = w.Write(reply)
-		}),
+		Protocols:         &protocols,
+		Handler:           dohHandler(2, "h2", "https", port, v4, v6),
 	}
-	check(http2.ConfigureServer(server, &http2.Server{}))
-	server.TLSConfig.NextProtos = []string{"h2"}
-	go func() {
-		_ = server.Serve(tls.NewListener(listener, server.TLSConfig))
-	}()
+	go func() { check(server.ServeTLS(listener, "", "")) }()
 	return port
+}
+
+func serveDoH3(ctx context.Context, stack *mipstack.Stack, v4, v6 netip.Addr, cert mtls.Certificate) int {
+	socket, err := stack.ListenUDP(ctx, "udp4", netip.AddrPortFrom(v4, 0))
+	check(err)
+	port := socket.LocalAddr().(*net.UDPAddr).Port
+	server := &http3.Server{
+		TLSConfig: dnsQUICConfig(cert, "h3"),
+		Handler:   dohHandler(3, "h3", "h3", port, v4, v6),
+	}
+	go func() { check(server.Serve(socket)) }()
+	return port
+}
+
+func dohHandler(version int, alpn, protocol string, port int, v4, v6 netip.Addr) http.HandlerFunc {
+	authority := fmt.Sprintf("%s:%d", dnsHost, port)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || r.ProtoMajor != version || r.TLS.NegotiatedProtocol != alpn ||
+			r.TLS.ServerName != dnsHost || r.Host != authority ||
+			r.Method != http.MethodGet || r.URL.Path != "/private/dns-query" ||
+			r.Header.Get("Accept") != "application/dns-message" || len(r.URL.Query()) != 1 {
+			http.Error(w, "unexpected DoH request", http.StatusBadRequest)
+			return
+		}
+		user, password, ok := r.BasicAuth()
+		if !ok || user != "doh-fixture" || password != "local-doh-password" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		wire, err := base64.RawURLEncoding.DecodeString(r.URL.Query().Get("dns"))
+		if err != nil || len(wire) < 12 || binary.BigEndian.Uint16(wire) != 0 {
+			http.Error(w, "invalid DoH query", http.StatusBadRequest)
+			return
+		}
+		reply := dnsReply(wire, protocol, v4, v6)
+		if reply == nil {
+			http.Error(w, "invalid DoH question", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(reply)
+	}
+}
+
+func dnsQUICConfig(cert mtls.Certificate, alpn string) *mtls.Config {
+	return &mtls.Config{
+		Certificates: []mtls.Certificate{cert},
+		NextProtos:   []string{alpn},
+		GetConfigForClient: func(hello *mtls.ClientHelloInfo) (*mtls.Config, error) {
+			fmt.Fprintf(os.Stderr, "quic tls %s %s\n", alpn, hello.ServerName)
+			return nil, nil
+		},
+	}
+}
+
+func serveDoQ(ctx context.Context, stack *mipstack.Stack, v4, v6 netip.Addr, cert mtls.Certificate) int {
+	socket, err := stack.ListenUDP(ctx, "udp4", netip.AddrPortFrom(v4, 0))
+	check(err)
+	listener, err := quic.Listen(socket, dnsQUICConfig(cert, "doq"), nil)
+	check(err)
+	go func() {
+		for {
+			conn, err := listener.Accept(ctx)
+			if err != nil {
+				return
+			}
+			go serveDoQConnection(ctx, conn, v4, v6)
+		}
+	}()
+	return socket.LocalAddr().(*net.UDPAddr).Port
+}
+
+func serveDoQConnection(ctx context.Context, conn *quic.Conn, v4, v6 netip.Addr) {
+	tls := conn.ConnectionState().TLS
+	if tls.ServerName != dnsHost || tls.NegotiatedProtocol != "doq" {
+		_ = conn.CloseWithError(0, "unexpected DoQ connection")
+		return
+	}
+	for {
+		stream, err := conn.AcceptStream(ctx)
+		if err != nil {
+			return
+		}
+		go answerDoQ(stream, v4, v6)
+	}
+}
+
+func answerDoQ(stream *quic.Stream, v4, v6 netip.Addr) {
+	defer stream.Close()
+	_ = stream.SetDeadline(time.Now().Add(4 * time.Second))
+	var length uint16
+	if err := binary.Read(stream, binary.BigEndian, &length); err != nil {
+		return
+	}
+	wire := make([]byte, length)
+	if _, err := io.ReadFull(stream, wire); err != nil || len(wire) < 12 || binary.BigEndian.Uint16(wire) != 0 {
+		return
+	}
+	var extra [1]byte
+	if n, err := stream.Read(extra[:]); n != 0 || err != io.EOF {
+		return
+	}
+	if reply := dnsReply(wire, "quic", v4, v6); reply != nil {
+		length := binary.BigEndian.AppendUint16(nil, uint16(len(reply)))
+		_, _ = stream.Write(append(length, reply...))
+	}
 }
 
 func exchangeDNSStream(stream net.Conn, network string, v4, v6 netip.Addr) {
@@ -388,8 +473,8 @@ func certificate() (tls.Certificate, []byte) {
 		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
 	}
 	leaf := &x509.Certificate{
-		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "openvpn.fixture"},
-		NotBefore: root.NotBefore, NotAfter: root.NotAfter, DNSNames: []string{"openvpn.fixture"},
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: dnsHost},
+		NotBefore: root.NotBefore, NotAfter: root.NotAfter, DNSNames: []string{dnsHost},
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	rootDER, err := x509.CreateCertificate(rand.Reader, root, root, &rootKey.PublicKey, rootKey)
