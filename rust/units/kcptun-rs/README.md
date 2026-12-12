@@ -18,7 +18,9 @@ KCPTUN_GO_VECTORS="$scratch/vectors.json" TMPDIR="$scratch" CARGO_TARGET_DIR="$s
 
 ## Plain KCP stream milestone
 
-The native session exchanges ordered bytes through standard KCP, with an MTU, bounded send and receive windows, cumulative and selective acknowledgments, and retransmission from the initial 200 ms timeout. The local pinned Go `UDPSession` transfers 5,918 bytes in each direction with a 128-byte MTU, both normally and with the first Rust datagram withheld. It uses `ServeConn(nil, 0, 0, ...)` on loopback, below the Mihomo config defaults that supply FEC shard counts. The in-memory Rust tests also exercise out-of-order delivery, partial reads, duplicate suppression, closed receive windows, and window reopening.
+The native session exchanges ordered bytes through standard KCP with MTU packing, bounded windows, and cumulative and selective acknowledgments. `Session::input` and `Session::flush` use the same monotonic millisecond clock. Incoming ACKs update the smoothed RTT and retransmission timeout. A later ACK can trigger fast retransmission at the configured threshold or an early resend on a flush with no new data. The caller drives periodic flushes and can use the input result to trigger an immediate flush.
+
+The local pinned Go `UDPSession` transfers 5,918 bytes in each direction with a 128-byte MTU under five profiles. They cover clean delivery, the initial 200 ms timeout, fast retransmission after two distinct later ACKs, and adaptive timeouts after both an immediate Go ACK and a Go ACK held for 45 ms before delivery to Rust. The Go peer uses `ServeConn(nil, 0, 0, ...)` on loopback, below the Mihomo config defaults that supply FEC shard counts. In-memory tests pin RTT smoothing, no-delay backoff, early resend, out-of-order delivery, partial reads, duplicate suppression, and window reopening. The retransmission estimator follows the pinned Go source. [MIT notice](LICENSE-kcp-go)
 
 ```sh
 scratch_parent="$PWD/target/mahoro-parity-tmp"
@@ -37,4 +39,4 @@ KCPTUN_GO_SESSION_PEER="$scratch/session-peer" TMPDIR="$scratch" CARGO_TARGET_DI
 
 Reusing a crate could reduce protocol maintenance, with timing and window behavior requiring pinned-reference verification. The native session uses the existing wire codec and needs no additional dependencies. Maintaining it in this repository requires extending the state-machine differential alongside the supported behavior.
 
-Future transport work includes RTT estimation, fast retransmit, a timer for zero-window probes, congestion control and pacing, config diagnostics, UDP packet encryption and FEC, SMUX sessions, pooling, and runtime integration, including the standalone Snappy codec.
+Future transport work includes active zero-window probes, dead-link detection, congestion control and pacing, config diagnostics, UDP packet encryption and FEC, SMUX sessions, pooling, and runtime integration, including the standalone Snappy codec.

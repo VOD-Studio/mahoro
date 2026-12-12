@@ -6,6 +6,7 @@ use std::io;
 use crate::wire::{Command, HEADER_LEN, Segment};
 
 const INITIAL_RTO: u32 = 200;
+const MAX_RTO: u32 = 60_000;
 const INITIAL_REMOTE_WINDOW: u16 = 32;
 
 pub struct Session {
@@ -23,13 +24,51 @@ pub struct Session {
     read_offset: usize,
     acks: Vec<(u32, u32)>,
     advertise_window: bool,
+    retransmission: Retransmission,
 }
 
 struct Outgoing {
     sequence: u32,
-    data: Vec<u8>,
-    resend_at: Option<u32>,
+    data: Option<Vec<u8>>,
+    sent_at: Option<u32>,
+    resend_at: u32,
     resend_delay: u32,
+    fast_acks: Option<u32>,
+}
+
+// The estimator follows the pinned kcp-go implementation. See LICENSE-kcp-go.
+struct Retransmission {
+    smoothed_rtt: i64,
+    variation: i64,
+    rto: u32,
+    no_delay: bool,
+    interval: u32,
+    fast_resend: u32,
+}
+
+impl Retransmission {
+    fn record_ack(&mut self, now: u32, timestamp: u32) {
+        if before(now, timestamp) {
+            return;
+        }
+        let sample = i64::from(now.wrapping_sub(timestamp));
+        if self.smoothed_rtt == 0 {
+            self.smoothed_rtt = sample;
+            self.variation = sample >> 1;
+        } else {
+            let delta = sample - self.smoothed_rtt;
+            self.smoothed_rtt += delta >> 3;
+            let weight = if sample < self.smoothed_rtt - self.variation {
+                5
+            } else {
+                2
+            };
+            self.variation += (delta.abs() - self.variation) >> weight;
+        }
+        let minimum = if self.no_delay { 30 } else { 100 };
+        let estimate = self.smoothed_rtt + i64::from(self.interval).max(self.variation * 4);
+        self.rto = estimate.clamp(minimum, i64::from(MAX_RTO)) as u32;
+    }
 }
 
 impl Session {
@@ -60,7 +99,22 @@ impl Session {
             read_offset: 0,
             acks: Vec::new(),
             advertise_window: false,
+            retransmission: Retransmission {
+                smoothed_rtt: 0,
+                variation: 0,
+                rto: INITIAL_RTO,
+                no_delay: false,
+                interval: 100,
+                fast_resend: 0,
+            },
         })
+    }
+
+    /// Configure the delay mode, update interval in milliseconds, and fast ACK threshold.
+    pub fn tune_retransmission(&mut self, no_delay: bool, interval: u32, fast_resend: u32) {
+        self.retransmission.no_delay = no_delay;
+        self.retransmission.interval = interval.clamp(10, 5000);
+        self.retransmission.fast_resend = fast_resend;
     }
 
     /// Queue up to one local send window of bytes. Returns progress for backpressure.
@@ -106,11 +160,14 @@ impl Session {
         written
     }
 
-    /// Process an incoming datagram. Use `flush` to send any resulting acknowledgments.
-    pub fn input(&mut self, mut packet: &[u8]) -> io::Result<()> {
+    /// Process a datagram using the same monotonic milliseconds as `flush`.
+    /// Returns true when ACK processing calls for an immediate full flush.
+    pub fn input(&mut self, now: u32, mut packet: &[u8]) -> io::Result<bool> {
         if packet.len() < HEADER_LEN {
             return Err(invalid_packet());
         }
+        let mut last_ack = None;
+        let mut flush_now = false;
         while packet.len() >= HEADER_LEN {
             let segment = Segment::decode(&mut packet).ok_or_else(invalid_packet)?;
             if segment.conversation != self.conversation {
@@ -118,19 +175,53 @@ impl Session {
             }
             self.remote_window = segment.receiving_window;
             if !before(self.next_send, segment.unacknowledged) {
-                self.in_flight
-                    .retain(|sent| !before(sent.sequence, segment.unacknowledged));
+                while self
+                    .in_flight
+                    .front()
+                    .is_some_and(|sent| before(sent.sequence, segment.unacknowledged))
+                {
+                    self.in_flight.pop_front();
+                    flush_now = true;
+                }
             }
             match segment.command {
                 Command::Push => self.input_data(segment),
-                Command::Ack => self
-                    .in_flight
-                    .retain(|sent| sent.sequence != segment.sequence),
+                Command::Ack => {
+                    flush_now |= self.input_ack(segment.sequence, segment.timestamp);
+                    last_ack = Some(segment.timestamp);
+                }
                 Command::WindowAsk => self.advertise_window = true,
                 Command::WindowTell => (),
             }
         }
-        Ok(())
+        if let Some(timestamp) = last_ack {
+            self.retransmission.record_ack(now, timestamp);
+        }
+        Ok(flush_now)
+    }
+
+    fn input_ack(&mut self, sequence: u32, timestamp: u32) -> bool {
+        if !before(sequence, self.next_send) {
+            return false;
+        }
+        let mut flush_now = false;
+        for sent in &mut self.in_flight {
+            if before(sequence, sent.sequence) {
+                break;
+            }
+            if sequence == sent.sequence {
+                // Keep the position in the send window until UNA advances past it.
+                sent.data = None;
+                break;
+            }
+            if let (Some(sent_at), Some(count)) = (sent.sent_at, &mut sent.fast_acks)
+                && !before(timestamp, sent_at)
+            {
+                *count = count.saturating_add(1);
+                flush_now |= *count >= self.retransmission.fast_resend;
+            }
+        }
+        flush_now
     }
 
     fn input_data(&mut self, segment: Segment<'_>) {
@@ -157,7 +248,7 @@ impl Session {
         }
     }
 
-    /// Emit available sends, ACKs, window updates, and expired retransmissions.
+    /// Emit available sends, ACKs, window updates, and due retransmissions.
     pub fn flush(&mut self, now: u32) -> Vec<Vec<u8>> {
         let mut packets = Vec::new();
         let mut control = Segment {
@@ -190,26 +281,48 @@ impl Session {
             .in_flight
             .front()
             .map_or(self.next_send, |outgoing| outgoing.sequence);
+        let first_new_sequence = self.next_send;
         while before(self.next_send, oldest.wrapping_add(window)) {
             let Some(data) = self.queued.pop_front() else {
                 break;
             };
             self.in_flight.push_back(Outgoing {
                 sequence: self.next_send,
-                data,
-                resend_at: None,
-                resend_delay: INITIAL_RTO,
+                data: Some(data),
+                sent_at: None,
+                resend_at: 0,
+                resend_delay: self.retransmission.rto,
+                fast_acks: Some(0),
             });
             self.next_send = self.next_send.wrapping_add(1);
         }
+        let sent_new = self.next_send != first_new_sequence;
         for outgoing in &mut self.in_flight {
-            if let Some(deadline) = outgoing.resend_at {
-                if before(now, deadline) {
+            let Some(payload) = outgoing.data.as_deref() else {
+                continue;
+            };
+            if outgoing.sent_at.is_some() {
+                let fast_resend = self.retransmission.fast_resend;
+                let hinted = outgoing.fast_acks.is_some_and(|count| {
+                    (fast_resend != 0 && count >= fast_resend) || (count > 0 && !sent_new)
+                });
+                if hinted {
+                    outgoing.fast_acks = None;
+                    outgoing.resend_delay = self.retransmission.rto;
+                } else if !before(now, outgoing.resend_at) {
+                    outgoing.fast_acks = Some(0);
+                    let backoff = if self.retransmission.no_delay {
+                        self.retransmission.rto / 2
+                    } else {
+                        self.retransmission.rto
+                    };
+                    outgoing.resend_delay = outgoing.resend_delay.saturating_add(backoff);
+                } else {
                     continue;
                 }
-                outgoing.resend_delay = (outgoing.resend_delay + INITIAL_RTO).min(60_000);
             }
-            outgoing.resend_at = Some(now.wrapping_add(outgoing.resend_delay));
+            outgoing.sent_at = Some(now);
+            outgoing.resend_at = now.wrapping_add(outgoing.resend_delay);
             append(
                 &mut packets,
                 self.mtu,
@@ -217,7 +330,7 @@ impl Session {
                     command: Command::Push,
                     timestamp: now,
                     sequence: outgoing.sequence,
-                    payload: &outgoing.data,
+                    payload,
                     ..control
                 },
             );

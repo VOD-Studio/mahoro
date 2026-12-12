@@ -10,7 +10,7 @@ use kcptun_rs::wire::{Command as SegmentCommand, Segment};
 const CONVERSATION: u32 = 0xf382_a163;
 
 #[test]
-fn fills_the_window_and_retransmits_missing_data_in_order() {
+fn fills_the_window_and_retransmits_at_initial_timeout_without_ack_feedback() {
     let mut sender = Session::new(CONVERSATION, 64, 2, 2).unwrap();
     let mut receiver = Session::new(CONVERSATION, 64, 2, 2).unwrap();
     let mut plain = [0; 80];
@@ -22,22 +22,21 @@ fn fills_the_window_and_retransmits_missing_data_in_order() {
     assert_eq!(sender.write(b"next"), 0);
     let first = sender.flush(0);
     assert_eq!(first.len(), 2);
-    receiver.input(&first[1]).unwrap();
+    receiver.input(5, &first[1]).unwrap();
     let mut received = [0; 80];
     assert_eq!(receiver.read(&mut received), 0);
-    for ack in receiver.flush(5) {
-        sender.input(&ack).unwrap();
-    }
-    assert_eq!(sender.pending_segments(), 1);
+    assert_eq!(sender.pending_segments(), 2);
     assert!(sender.flush(199).is_empty());
     let retry = sender.flush(200);
-    assert_eq!(retry.len(), 1);
-    receiver.input(&retry[0]).unwrap();
+    assert_eq!(retry.len(), 2);
+    for packet in retry {
+        receiver.input(205, &packet).unwrap();
+    }
     assert_eq!(receiver.read(&mut received[..17]), 17);
     assert_eq!(receiver.read(&mut received[17..]), 63);
     assert_eq!(received, plain);
     for ack in receiver.flush(205) {
-        sender.input(&ack).unwrap();
+        sender.input(210, &ack).unwrap();
     }
     assert_eq!(sender.pending_segments(), 0);
 }
@@ -48,11 +47,11 @@ fn advertises_window_reopening_after_a_partial_read_and_discards_duplicates() {
     let mut receiver = Session::new(CONVERSATION, 64, 1, 1).unwrap();
     assert_eq!(sender.write(b"one"), 3);
     let initial = sender.flush(0);
-    receiver.input(&initial[0]).unwrap();
+    receiver.input(1, &initial[0]).unwrap();
     let close_window = receiver.flush(1);
     let mut packet = close_window[0].as_slice();
     assert_eq!(Segment::decode(&mut packet).unwrap().receiving_window, 0);
-    sender.input(&close_window[0]).unwrap();
+    sender.input(2, &close_window[0]).unwrap();
     assert_eq!(sender.write(b"two"), 3);
     assert!(sender.flush(2).is_empty());
 
@@ -66,14 +65,97 @@ fn advertises_window_reopening_after_a_partial_read_and_discards_duplicates() {
     let advertisement = Segment::decode(&mut packet).unwrap();
     assert_eq!(advertisement.command, SegmentCommand::WindowTell);
     assert_eq!(advertisement.receiving_window, 1);
-    sender.input(&open_window[0]).unwrap();
+    sender.input(5, &open_window[0]).unwrap();
 
-    receiver.input(&initial[0]).unwrap();
+    receiver.input(5, &initial[0]).unwrap();
     assert_eq!(receiver.read(&mut received), 0);
     let next = sender.flush(5);
-    receiver.input(&next[0]).unwrap();
+    receiver.input(6, &next[0]).unwrap();
     assert_eq!(receiver.read(&mut received), 3);
     assert_eq!(&received, b"two");
+}
+
+#[test]
+fn ack_samples_smooth_the_timeout_and_no_delay_halves_timeout_backoff() {
+    let mut sender = Session::new(CONVERSATION, 64, 2, 2).unwrap();
+    let mut receiver = Session::new(CONVERSATION, 64, 2, 2).unwrap();
+    sender.tune_retransmission(true, 20, 2);
+    for (sent_at, sample) in [(100, 40), (200, 8), (300, 80)] {
+        assert_eq!(sender.write(b"ack"), 3);
+        receiver.input(sent_at, &sender.flush(sent_at)[0]).unwrap();
+        let mut payload = [0; 3];
+        assert_eq!(receiver.read(&mut payload), 3);
+        sender
+            .input(sent_at + sample, &receiver.flush(sent_at)[0])
+            .unwrap();
+        assert_eq!(sender.pending_segments(), 0);
+    }
+    // The samples yield SRTT 41 ms and variance 26 ms, for a 145 ms RTO.
+    assert_eq!(sender.write(b"timeout"), 7);
+    assert_eq!(sender.flush(400).len(), 1);
+    assert!(sender.flush(544).is_empty());
+    assert_eq!(sender.flush(545).len(), 1);
+    assert!(sender.flush(761).is_empty());
+    assert_eq!(sender.flush(762).len(), 1);
+}
+
+#[test]
+fn reordered_acks_trigger_fast_retransmit_once_before_the_timeout() {
+    let mut sender = Session::new(CONVERSATION, 64, 4, 4).unwrap();
+    let mut receiver = Session::new(CONVERSATION, 64, 4, 4).unwrap();
+    sender.tune_retransmission(false, 30, 2);
+    let mut plain = [0; 120];
+    for (index, byte) in plain.iter_mut().enumerate() {
+        *byte = index as u8;
+    }
+    assert_eq!(sender.write(&plain), plain.len());
+    let first = sender.flush(0);
+    assert_eq!(first.len(), 3);
+    receiver.input(10, &first[1]).unwrap();
+    let first_ack = receiver.flush(10);
+    assert!(!sender.input(10, &first_ack[0]).unwrap());
+    receiver.input(20, &first[2]).unwrap();
+    let second_ack = receiver.flush(20);
+    assert!(sender.input(20, &second_ack[0]).unwrap());
+    assert_eq!(sender.write(&[0; 40]), 40);
+    let retransmission = sender.flush(20);
+    // The fast threshold resends the missing segment even when this flush sends new data.
+    assert_eq!(retransmission.len(), 2);
+    let mut packet = retransmission[0].as_slice();
+    assert_eq!(Segment::decode(&mut packet).unwrap().sequence, 0);
+    let mut packet = retransmission[1].as_slice();
+    assert_eq!(Segment::decode(&mut packet).unwrap().sequence, 3);
+
+    sender.input(21, &first_ack[0]).unwrap();
+    sender.input(22, &second_ack[0]).unwrap();
+    assert!(sender.flush(22).is_empty());
+    receiver.input(23, &retransmission[0]).unwrap();
+    let mut output = [0; 120];
+    assert_eq!(receiver.read(&mut output), output.len());
+    assert_eq!(output, plain);
+    sender.input(24, &receiver.flush(23)[0]).unwrap();
+    assert_eq!(sender.pending_segments(), 1);
+    receiver.input(25, &retransmission[1]).unwrap();
+    assert_eq!(receiver.read(&mut output), 40);
+    assert_eq!(&output[..40], &[0; 40]);
+    sender.input(26, &receiver.flush(25)[0]).unwrap();
+    assert_eq!(sender.pending_segments(), 0);
+}
+
+#[test]
+fn a_periodic_flush_resends_early_below_the_fast_threshold() {
+    let mut sender = Session::new(CONVERSATION, 64, 2, 2).unwrap();
+    let mut receiver = Session::new(CONVERSATION, 64, 2, 2).unwrap();
+    sender.tune_retransmission(false, 30, 2);
+    assert_eq!(sender.write(&[7; 80]), 80);
+    let sent = sender.flush(0);
+    receiver.input(10, &sent[1]).unwrap();
+    assert!(!sender.input(12, &receiver.flush(10)[0]).unwrap());
+    let early = sender.flush(30);
+    assert_eq!(early.len(), 1);
+    let mut packet = early[0].as_slice();
+    assert_eq!(Segment::decode(&mut packet).unwrap().sequence, 0);
+    assert!(sender.flush(31).is_empty());
 }
 
 struct GoPeer {
@@ -113,7 +195,40 @@ impl Drop for GoPeer {
     }
 }
 
-fn echo_with_pinned_go(executable: &std::ffi::OsStr, drop_first: bool) {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Transfer {
+    Clean,
+    InitialTimeout,
+    FastFeedback,
+    AdaptiveTimeout,
+    DelayedAdaptiveTimeout,
+}
+
+impl Transfer {
+    fn withheld_sequence(self) -> Option<u32> {
+        match self {
+            Self::Clean => None,
+            Self::InitialTimeout | Self::FastFeedback => Some(0),
+            Self::AdaptiveTimeout | Self::DelayedAdaptiveTimeout => Some(1),
+        }
+    }
+
+    fn send_limit(self, length: usize, warm_ack: Option<u32>, retry: Option<u32>) -> usize {
+        const MAX_PAYLOAD: usize = 104;
+        match self {
+            Self::InitialTimeout if retry.is_none() => MAX_PAYLOAD,
+            Self::AdaptiveTimeout | Self::DelayedAdaptiveTimeout if warm_ack.is_none() => {
+                MAX_PAYLOAD
+            }
+            Self::AdaptiveTimeout | Self::DelayedAdaptiveTimeout if retry.is_none() => {
+                2 * MAX_PAYLOAD
+            }
+            _ => length,
+        }
+    }
+}
+
+fn echo_with_pinned_go(executable: &std::ffi::OsStr, transfer: Transfer) {
     let plain: Vec<_> = (0usize..5918)
         .map(|index| (index * 73 + index / 16) as u8)
         .collect();
@@ -127,34 +242,48 @@ fn echo_with_pinned_go(executable: &std::ffi::OsStr, drop_first: bool) {
         .unwrap();
 
     let mut session = Session::new(CONVERSATION, 128, 4, 4).unwrap();
+    session.tune_retransmission(false, 30, 2);
     let mut sent = 0;
     let mut received = Vec::new();
     let mut packet_buffer = [0; 1500];
     let mut receive_buffer = [0; 117];
     let started = Instant::now();
-    let mut dropped = false;
+    let mut withheld_at = None;
     let mut sent_later_sequence = false;
-    let mut retry_time = None;
+    let mut retry_at = None;
+    let mut warm_ack = None;
+    let mut fast_feedback = false;
+    let mut higher_acks = Vec::new();
     while started.elapsed() < Duration::from_secs(5) {
-        sent += session.write(&plain[sent..]);
+        let limit = transfer.send_limit(plain.len(), warm_ack, retry_at);
+        sent += session.write(&plain[sent..limit]);
         let now = started.elapsed().as_millis() as u32;
-        for packet in session.flush(now) {
+        let wait_for_fast_feedback = transfer == Transfer::FastFeedback
+            && withheld_at.is_some()
+            && retry_at.is_none()
+            && !fast_feedback;
+        let packets = if wait_for_fast_feedback {
+            Vec::new()
+        } else {
+            session.flush(now)
+        };
+        for packet in packets {
             let mut remaining = packet.as_slice();
-            let mut contains_first = false;
+            let mut contains_withheld = false;
             while let Some(segment) = Segment::decode(&mut remaining) {
                 if segment.command == SegmentCommand::Push {
-                    contains_first |= segment.sequence == 0;
-                    if dropped && retry_time.is_none() && segment.sequence > 0 {
+                    contains_withheld |= Some(segment.sequence) == transfer.withheld_sequence();
+                    if withheld_at.is_some() && retry_at.is_none() && segment.sequence > 0 {
                         sent_later_sequence = true;
                     }
                 }
             }
-            if drop_first && contains_first && !dropped {
-                dropped = true;
-                continue;
-            }
-            if dropped && contains_first {
-                retry_time.get_or_insert(now);
+            if contains_withheld {
+                if withheld_at.is_none() {
+                    withheld_at = Some(now);
+                    continue;
+                }
+                retry_at.get_or_insert(now);
             }
             assert_eq!(socket.send(&packet).unwrap(), packet.len());
         }
@@ -162,7 +291,39 @@ fn echo_with_pinned_go(executable: &std::ffi::OsStr, drop_first: bool) {
             break;
         }
         match socket.recv(&mut packet_buffer) {
-            Ok(size) => session.input(&packet_buffer[..size]).unwrap(),
+            Ok(size) => {
+                let packet = &packet_buffer[..size];
+                let mut remaining = packet;
+                let mut warm_timestamp = None;
+                while let Some(segment) = Segment::decode(&mut remaining) {
+                    if segment.command == SegmentCommand::Ack {
+                        if segment.sequence == 0 && withheld_at.is_none() {
+                            warm_timestamp = Some(segment.timestamp);
+                        }
+                        if segment.sequence > 0
+                            && transfer == Transfer::FastFeedback
+                            && retry_at.is_none()
+                            && !higher_acks.contains(&segment.sequence)
+                        {
+                            higher_acks.push(segment.sequence);
+                        }
+                    }
+                }
+                if warm_timestamp.is_some()
+                    && warm_ack.is_none()
+                    && transfer == Transfer::DelayedAdaptiveTimeout
+                {
+                    std::thread::sleep(Duration::from_millis(45));
+                }
+                let arrival = started.elapsed().as_millis() as u32;
+                if let Some(timestamp) = warm_timestamp {
+                    warm_ack = Some(arrival - timestamp);
+                }
+                let flush_now = session.input(arrival, packet).unwrap();
+                if withheld_at.is_some() && retry_at.is_none() {
+                    fast_feedback |= flush_now;
+                }
+            }
             Err(error)
                 if matches!(
                     error.kind(),
@@ -179,16 +340,47 @@ fn echo_with_pinned_go(executable: &std::ffi::OsStr, drop_first: bool) {
     assert_eq!(session.pending_segments(), 0);
     assert_eq!(peer.next_line(), "echoed");
     peer.finish();
-    if drop_first {
-        assert!(dropped && sent_later_sequence);
-        assert!(retry_time.is_some_and(|when| when >= 200));
+    if let Some(withheld_at) = withheld_at {
+        let elapsed = retry_at.expect("withheld payload retransmitted") - withheld_at;
+        match transfer {
+            Transfer::FastFeedback => {
+                assert!(sent_later_sequence && higher_acks.len() >= 2 && fast_feedback);
+                assert!(elapsed < 200, "fast retransmission waited {elapsed} ms");
+            }
+            Transfer::AdaptiveTimeout | Transfer::DelayedAdaptiveTimeout => {
+                let sample = warm_ack.expect("actual Go ACK for the initial send");
+                let rto = (sample + 30.max((sample / 2) * 4)).clamp(100, 60_000);
+                if transfer == Transfer::DelayedAdaptiveTimeout {
+                    assert!(rto > 100, "delay must raise the RTO above its floor");
+                }
+                assert!(
+                    (rto..rto + 100).contains(&elapsed),
+                    "{sample} ms RTT gives {rto} ms RTO, retried after {elapsed} ms"
+                );
+            }
+            Transfer::InitialTimeout => assert!((200..300).contains(&elapsed)),
+            Transfer::Clean => unreachable!(),
+        }
+        eprintln!(
+            "{transfer:?}: retransmitted after {elapsed} ms, warm RTT {warm_ack:?}, {} higher ACKs",
+            higher_acks.len()
+        );
+    } else {
+        assert_eq!(transfer, Transfer::Clean);
     }
 }
 
 #[test]
 #[ignore = "requires the pinned Go peer; see README.md"]
-fn pinned_go_stream_echo_survives_lost_first_datagram() {
+fn pinned_go_stream_echo_drives_adaptive_and_fast_resends() {
     let executable = env::var_os("KCPTUN_GO_SESSION_PEER").expect("set KCPTUN_GO_SESSION_PEER");
-    echo_with_pinned_go(&executable, false);
-    echo_with_pinned_go(&executable, true);
+    for transfer in [
+        Transfer::Clean,
+        Transfer::InitialTimeout,
+        Transfer::FastFeedback,
+        Transfer::AdaptiveTimeout,
+        Transfer::DelayedAdaptiveTimeout,
+    ] {
+        echo_with_pinned_go(&executable, transfer);
+    }
 }
