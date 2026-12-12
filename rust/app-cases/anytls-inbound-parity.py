@@ -112,6 +112,9 @@ def exercise(binary, tcp_port, udp_port):
         fallback = Path(directory, "fallback.log")
         with daemon(binary, json.dumps(config), controller, mixed,
                     env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+            # The controller can listen before the initial forwarding config is active.
+            status, _, result = request(controller, "PUT", "/configs", {"payload": json.dumps(config)})
+            assert status == 204, result
             expect_rejected(inbound, "wrong", tcp_target)
             with connect(inbound) as wire:
                 open_stream(wire, 1, tcp_target, b"TCP before reload", password="before")

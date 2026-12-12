@@ -76,6 +76,10 @@ def tls_cases(stack, original, identity, include_restls):
     shadow = runpy.run_path(str(CASES / "trojan-shadowtls-v1-parity.py"))
     cover = shadow["handshake_server"](stack, identity, handler=Cover)
     destination = f"{LOOPBACK}:{cover.server_address[1]}"
+    cover_v2 = shadow["handshake_server"](stack, identity, handler=Cover)
+    # The pinned v2 client can deliver late TLS 1.3 tickets as inner data.
+    cover_v2.context.num_tickets = 0
+    destination_v2 = f"{LOOPBACK}:{cover_v2.server_address[1]}"
     outer_password = "anytls-outer-fixture"
     user = {"username": "outer", "password": outer_password}
     ech_config, ech_key = ech["ech_key"](original)
@@ -84,7 +88,8 @@ def tls_cases(stack, original, identity, include_restls):
     modes = [
         (f"ShadowTLS{version}", {
             "shadow-tls": {"enable": True, "version": version, "password": outer_password,
-                           "handshake": {"dest": destination}, "strict-mode": version == 3}
+                           "handshake": {"dest": destination_v2 if version == 2 else destination},
+                           "strict-mode": version == 3}
                           | ({"users": [{"name": "outer", "password": outer_password}]} if version == 3 else {}),
         }, {"shadow-tls-opts": {"version": version, "password": outer_password}})
         for version in (1, 2, 3)
@@ -218,13 +223,6 @@ def main():
         if not args.base_only:
             fingerprint_modes = [case for case in security[0]
                                  if case[0] in ("ShadowTLS2", "ShadowTLS3", "JLS") or case[0].startswith("Restls")]
-            shadow = runpy.run_path(str(CASES / "trojan-shadowtls-v1-parity.py"))
-            cover = shadow["handshake_server"](stack, (cert, key), handler=Cover)
-            # Go can deliver late TLS 1.3 tickets as inner data after its handoff.
-            cover.context.num_tickets = 0
-            name, server, client = fingerprint_modes[0]
-            handshake = {"dest": f"{LOOPBACK}:{cover.server_address[1]}"}
-            fingerprint_modes[0] = (name, {"shadow-tls": server["shadow-tls"] | {"handshake": handshake}}, client)
         if not args.fingerprints_only:
             security[0].extend(
                 (f"{name}Chrome", server, client | {"client-fingerprint": "chrome"})
@@ -367,6 +365,9 @@ def verify_fingerprint(binary, original, cert, key, target, echo, tls, profile, 
                                    {"cert.pem": cert.read_bytes(), "key.pem": key.read_bytes()}))
         flows.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
                                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        for controller, settings in ((relay_ctl, relay), (ctl, config)):
+            status, _, result = request(controller, "PUT", "/configs", {"payload": json.dumps(settings)})
+            assert status == 204, result
         if profile in tls["PSK_PRESETS"] or capture.reject_before_hello:
             tls["vmess"]["brutal"]["failed_tunnel"](mixed, target)
             sock = udp["start_client"](flows, seconds=0.6)

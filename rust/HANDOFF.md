@@ -52,7 +52,7 @@
 - DNS 上游并行请求选取第一个有效应答，取消其余请求。全部失败时报告第一个错误。固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 **6/6**。见 [DNS 上游选择对照](app-cases/dns-picker-parity.py)。
 - 代理延迟历史支持并发写入、独立的探测 URL 和按顺序淘汰。固定版 Mihomo 与独立 Mahoro 通过 **5/5** 实机用例，原生并发快照测试通过。见 [延迟历史对照](app-cases/delay-history-parity.py)。
 - AnyTLS DATA 帧在接收端读完或关闭读侧后才释放承载连接。固定版 Go 和 Rust 实测部分读取阻塞、超时后恢复读取以及关闭读侧释放承载。原生会话集成测试 **6/6** 并含 Go 双向互通。见 [AnyTLS 实机对照](app-cases/anytls-session-parity.py)。
-- ShadowTLS v2 的组合测试在覆盖站启用 TLS 1.3 票据时偶发首包超时，固定版 Mihomo 客户端和服务端之间也复现。三种二进制都通过了无票据对照，之后使用默认覆盖站配置重跑完整 AnyTLS 入站矩阵也通过。见 [AnyTLS 入站对照](app-cases/anytls-inbound-parity.py)。
+- ShadowTLS v2 的组合测试在覆盖站启用 TLS 1.3 票据时偶发首包超时，固定版 Mihomo 客户端和服务端之间也复现。AnyTLS 对照使用单独的 v2 覆盖站并关闭票据，待控制面应用配置后再发首包。三种二进制各通过两轮完整入站对照，以及 19 种 v2 浏览器配置对照。[AnyTLS 入站对照](app-cases/anytls-inbound-parity.py) · [AnyTLS 出站对照](app-cases/anytls-outbound-parity.py)
 - 网卡查询复用快照，支持按名称、精确地址和最长前缀查找，并在配置重载后刷新。Linux 私有网络命名空间对照固定版 Go **32/32**。独立 Mahoro 和 Front Door 的 DHCP 与回环检查通过，Windows GNU 和 Android x86_64 严格 Clippy 通过。见 [网卡对照](app-cases/interface-parity.py)。
 - 共用的 LRU 按参考实现使用秒级过期，接入粘性会话、嗅探失败记录和 TUIC 分片。FakeIP 正查与反查均刷新两个索引。固定版 Go 的 LRU 和 FakeIP 包测试通过，三种二进制各通过 **22/22** TCP 嗅探用例。见 [负载均衡对照](app-cases/load-balance-parity.py)。
 - TUIC v5 分片和重组的固定版线格式用例通过。完整 TUIC 出站对照中，独立 Mahoro 通过，Front Door 有连接数差异，另一次运行在固定版 Mihomo 的 TCP 用例中遇到 EOF。见 [TUIC 出站对照](app-cases/tuic-outbound-parity.py)。
