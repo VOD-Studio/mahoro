@@ -50,7 +50,7 @@ cargo test --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scra
 
 ## Encrypted TCP carrier
 
-`tcp_carrier` encodes and incrementally decodes ordinary encrypted TCP records for one configured account. The directions keep independent nonces, and the server response uses the authenticated initial key across epoch changes. The codec uses the authenticated lengths to read variable padding and optional payloads. Production carrier admission still needs shared initial-record replay protection and account selection. Logical session transitions, multiplexing and daemon integration are separate.
+`tcp_carrier` encodes and incrementally decodes ordinary encrypted TCP records for one configured account. The directions keep independent nonces, and the server response uses the authenticated initial key across epoch changes. The codec uses the authenticated lengths to read variable padding and optional payloads. Its caller owns replay admission and logical session transitions.
 
 Seven fixed-clock transcripts from pinned Go cover the three adjacent key epochs just before and at rollover, the reply using the earlier key, exact lengths, and every split point in the recorded records. The live loopback test uses Go’s `StreamUnderlay` in both protocol roles and all three key epochs. Each carrier exchanges a CONNECT request and success reply, 21 KiB of binary data in each direction, and close records. These are carrier records with ordinary application payloads. The separate Go session test above covers the reference session layer.
 
@@ -72,4 +72,25 @@ cmp "$unit_root/go-tcp-carrier.txt" "$scratch/go-tcp-carrier.txt"
 cargo fmt --manifest-path "$unit_root/Cargo.toml" -- --check
 cargo clippy --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scratch/target" --all-targets -- -D warnings
 cargo test --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scratch/target"
+```
+
+## One authenticated TCP CONNECT session
+
+`tcp_session::SingleSessionListener` accepts one ordinary CONNECT per TCP carrier for a configured account. Share the listener across accepted TCP streams. Admission remembers the authenticated initial record's 16-byte prefix for six minutes, before sending the logical open response. The 65,536-entry cap rejects new admissions while the window is full, preserving existing unexpired entries.
+
+The session keeps independent sequence counters, reads the CONNECT address, and hands the authenticated username and target to the caller. It sends Mihomo's application success response with the synthetic bound address `0.0.0.0:0`, then invokes the supplied connector and relays both ways. The two peers can initiate orderly logical closure. When the upstream closes, the Rust side allows bounded time for the logical exchange before closing the TCP carrier.
+
+The pinned Go `apis/client` regression uses STANDARD with multiplexing off. It connects through the Rust listener to an IPv4 loopback echo server, observes the authenticated username and target in Rust, and verifies a server-first greeting and 128 KiB byte-for-byte in each direction. One carrier closes at the client's request and the next at the upstream's EOF. The Rust-only tests cover replay store capacity and expiry, the exact open and application reply records, and split IPv6 and domain-name CONNECT decoding with trailing application bytes. Native outbound sessions, multiple accounts, multiplexing, UDP ASSOCIATE, and daemon integration remain separate.
+
+Use the scratch module setup above, then run:
+
+```sh
+chmod u+w "$scratch/reference/apis/client"
+cp "$unit_root/tests/reference_session_test.go" "$scratch/reference/apis/client/mahoro_reference_session_test.go"
+cargo build --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scratch/target" --example session_listener
+export MAHORO_MIERU_SESSION_PEER="$scratch/target/debug/examples/session_listener"
+(cd reference/mihomo &&
+    go test -mod=readonly -modfile "$scratch/mihomo.mod" -count=1 -timeout 25s -v \
+      -run '^TestMahoroMieruConnectSession$' github.com/enfein/mieru/v3/apis/client) \
+    > "$scratch/session-interop.log"
 ```

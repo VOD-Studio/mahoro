@@ -2,6 +2,7 @@
 
 pub mod tcp_carrier;
 pub mod tcp_metadata;
+pub mod tcp_session;
 
 use std::io;
 
