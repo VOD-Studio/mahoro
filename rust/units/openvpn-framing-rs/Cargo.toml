@@ -15,7 +15,10 @@ ctr = "0.10"
 hex = "0.4"
 hmac = { version = "0.13", features = ["zeroize"] }
 ipnet = "2"
+md-5 = "0.11"
+sha1 = "0.11"
 sha2 = "0.11"
+subtle = "2"
 zeroize = "1"
 
 [dev-dependencies]

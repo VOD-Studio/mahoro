@@ -11,11 +11,11 @@ use zeroize::Zeroizing;
 
 use crate::{ControlPacket, invalid};
 
-const HEADER_LEN: usize = 9;
+pub(crate) const HEADER_LEN: usize = 9;
+pub(crate) const STATIC_KEY_LEN: usize = 256;
 const AUTHENTICATED_HEADER_LEN: usize = HEADER_LEN + 8;
 const TAG_LEN: usize = 32;
 const OVERHEAD: usize = AUTHENTICATED_HEADER_LEN + TAG_LEN - HEADER_LEN;
-const STATIC_KEY_LEN: usize = 256;
 
 type Aes256Ctr = Ctr128BE<Aes256>;
 type PacketMac = Hmac<Sha256>;
@@ -144,12 +144,8 @@ impl TlsCrypt {
             .mac(header, body)
             .verify_slice(tag)
             .map_err(|_| invalid("tls-crypt authentication failed"))?;
-        let (packet_id, unix_time) = header[HEADER_LEN..].split_at(4);
-        Ok(OpenedControl {
-            packet_id: u32::from_be_bytes(packet_id.try_into().expect("4-byte packet ID")),
-            unix_time: u32::from_be_bytes(unix_time.try_into().expect("4-byte timestamp")),
-            plain,
-        })
+        let ids = header.last_chunk::<8>().expect("packet ID and timestamp");
+        Ok(OpenedControl::new(ids, plain))
     }
 }
 
@@ -160,6 +156,15 @@ pub struct OpenedControl {
 }
 
 impl OpenedControl {
+    pub(crate) fn new(ids: &[u8; 8], plain: Zeroizing<Vec<u8>>) -> Self {
+        let (packet_id, unix_time) = ids.split_at(4);
+        Self {
+            packet_id: u32::from_be_bytes(packet_id.try_into().expect("4-byte packet ID")),
+            unix_time: u32::from_be_bytes(unix_time.try_into().expect("4-byte timestamp")),
+            plain,
+        }
+    }
+
     pub fn packet(&self) -> io::Result<ControlPacket<'_>> {
         ControlPacket::decode(&self.plain)
     }
