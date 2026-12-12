@@ -3,6 +3,7 @@
 //!
 //! Ported from `reference/mihomo/dns/` and `component/resolver/`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
@@ -24,6 +25,7 @@ use hyper::header::HeaderValue;
 use ipnet::IpNet;
 use lru::LruCache;
 use mahoro_common::constant::DnsMode;
+use mahoro_common::http_path::escape_path;
 use mahoro_common::metadata::ScopedIpv6;
 use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_net::interfaces::{canonical_socket_address, scoped_ipv6_socket};
@@ -300,10 +302,12 @@ impl NameServer {
                 Some(host) => host.to_string(),
                 None => return Err(DnsError::InvalidNameServer(raw.to_owned())),
             };
+            // Mihomo rebuilds the URL using its decoded path, without RawPath.
+            let path: Cow<'_, [u8]> = percent_decode_str(url.path()).into();
             (
                 host,
                 url.port().unwrap_or(default_port),
-                Some(url.path().to_owned()),
+                Some(escape_path(&path).to_string()),
                 basic_authorization(&url),
             )
         } else {
@@ -2465,6 +2469,27 @@ mod tests {
                 NameServer::parse(&format!("{endpoint}#Link")).unwrap(),
                 "{endpoint}",
             );
+        }
+    }
+
+    #[test]
+    fn doh_paths_reescape_decoded_bytes() {
+        for (url, path) in [
+            ("http://dns.local/private/dns%2Dquery", "/private/dns-query"),
+            (
+                "https://dns.local/private%2Fdns%2dquery?ignored=yes",
+                "/private/dns-query",
+            ),
+            (
+                "https://dns.local/private/dns%252Fquery#h3=true",
+                "/private/dns%252Fquery",
+            ),
+            (
+                "http://dns.local/private/dns%3fquery%23v2",
+                "/private/dns%3Fquery%23v2",
+            ),
+        ] {
+            assert_eq!(NameServer::parse(url).unwrap().path.as_deref(), Some(path));
         }
     }
 

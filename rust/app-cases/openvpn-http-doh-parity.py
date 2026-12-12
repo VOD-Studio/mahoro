@@ -17,7 +17,7 @@ CASES = Path(__file__).resolve().parent
 ISOLATION = runpy.run_path(str((CASES / "openvpn-system-dns-parity.py").resolve()))
 WG = runpy.run_path(str((CASES / "wireguard-parity.py").resolve()))
 VPN = ISOLATION["VPN"]
-PROFILES = ("default-port-and-path", "explicit-port-and-path")
+PROFILES = ("default-port-and-path", "explicit-port-and-path", "encoded-path")
 NAME = "openvpn.fixture"
 HOSTS = ("ipv4.openvpn.fixture", "reroute.openvpn.fixture")
 AFTER_CLOSE = "truncate.openvpn.fixture"
@@ -83,7 +83,8 @@ def config_url(kind, details):
     authority = f"http://doh%2Dfixture:local-doh-password@{NAME}"
     if kind == "default-port-and-path":
         return authority
-    return f"{authority}:{details['plain_doh']}/private/dns-query?discard=1#DIRECT&h3=true"
+    path = "/private%2Fdns%2Dquery" if kind == "encoded-path" else "/private/dns-query"
+    return f"{authority}:{details['plain_doh']}{path}?discard=1#DIRECT&h3=true"
 
 
 def main():

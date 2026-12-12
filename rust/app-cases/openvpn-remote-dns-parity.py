@@ -79,7 +79,7 @@ def exercise(binary, flavor, fixture, protocol, transport, *, trusted=True, uppe
                 port = details["h3" if protocol == "h3" else "doh"]
                 fragment = "DIRECT&h3=true" if protocol == "h3" else "DIRECT"
                 options["dns"] = [
-                    f"https://doh-fixture:local-doh-password@{NAMESERVER}:{port}/private/dns-query#{fragment}",
+                    f"https://doh-fixture:local-doh-password@{NAMESERVER}:{port}/private%2Fdns%2Dquery#{fragment}",
                 ]
         if uppercase_schemes:
             options["dns"] = [

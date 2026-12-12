@@ -337,8 +337,13 @@ func dohHandler(version int, alpn, protocol, path string, port int, v4, v6 netip
 				r.Header.Get("User-Agent") == "" && r.Header.Get("Accept-Encoding") == "" &&
 				r.Header.Get("Connection") == ""
 		}
+		if r.URL.Path != path || r.URL.EscapedPath() != path {
+			log.Printf("%s DoH request path %q, expected %q", protocol, r.URL.EscapedPath(), path)
+			http.Error(w, "unexpected DoH request path", http.StatusBadRequest)
+			return
+		}
 		if !transportOK || r.ProtoMajor != version || r.Host != authority ||
-			r.Method != http.MethodGet || r.URL.Path != path ||
+			r.Method != http.MethodGet ||
 			r.Header.Get("Accept") != "application/dns-message" || len(r.URL.Query()) != 1 {
 			http.Error(w, "unexpected DoH request", http.StatusBadRequest)
 			return

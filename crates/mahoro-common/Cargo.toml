@@ -20,6 +20,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 granit-parser = "3"
 indexmap = { version = "2", features = ["serde"] }
 lru.workspace = true
+percent-encoding = "2"
 rand = "0.10"
 serde = { version = "1", features = ["derive"] }
 # Keep the parser version aligned with the ordered DNS policy patch.
