@@ -274,7 +274,7 @@ where
             request = connection.accept() => request,
             _ = streams.join_next(), if !streams.is_empty() => continue,
             () = sleep(Duration::from_secs(30)), if streams.is_empty() => {
-                connection.graceful_shutdown();
+                connection.notify_shutdown();
                 let _ = timeout(
                     Duration::from_secs(1),
                     std::future::poll_fn(|cx| connection.poll_closed(cx)),
