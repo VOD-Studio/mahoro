@@ -12,6 +12,12 @@ const INITIAL_PROBE_WAIT: u32 = 500;
 const MAX_PROBE_WAIT: u32 = 120_000;
 const DEAD_LINK_TRANSMISSIONS: u32 = 20;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlushMode {
+    AckOnly,
+    Full,
+}
+
 pub struct Session {
     conversation: u32,
     mtu: usize,
@@ -26,6 +32,7 @@ pub struct Session {
     readable: VecDeque<Vec<u8>>,
     read_offset: usize,
     acks: Vec<(u32, u32)>,
+    ack_no_delay: bool,
     advertise_window: bool,
     window_probe: Option<WindowProbe>,
     dead_link: bool,
@@ -109,6 +116,7 @@ impl Session {
             readable: VecDeque::new(),
             read_offset: 0,
             acks: Vec::new(),
+            ack_no_delay: false,
             advertise_window: false,
             window_probe: None,
             dead_link: false,
@@ -128,6 +136,11 @@ impl Session {
         self.retransmission.no_delay = no_delay;
         self.retransmission.interval = interval.clamp(10, 5000);
         self.retransmission.fast_resend = fast_resend;
+    }
+
+    /// Request an ACK flush whenever an incoming packet queues an acknowledgment.
+    pub fn set_ack_no_delay(&mut self, enabled: bool) {
+        self.ack_no_delay = enabled;
     }
 
     /// Queue up to one local send window of bytes. Returns progress for backpressure.
@@ -179,8 +192,8 @@ impl Session {
     }
 
     /// Process a datagram using the same monotonic milliseconds as `flush`.
-    /// Returns true when ACK processing calls for an immediate full flush.
-    pub fn input(&mut self, now: u32, mut packet: &[u8]) -> io::Result<bool> {
+    /// Returns the immediate flush requested by this input, if any.
+    pub fn input(&mut self, now: u32, mut packet: &[u8]) -> io::Result<Option<FlushMode>> {
         if packet.len() < HEADER_LEN {
             return Err(invalid_packet());
         }
@@ -215,7 +228,16 @@ impl Session {
         if let Some(timestamp) = last_ack {
             self.retransmission.record_ack(now, timestamp);
         }
-        Ok(flush_now)
+        let mode = if flush_now {
+            Some(FlushMode::Full)
+        } else if self.acks.len() >= self.mtu / HEADER_LEN
+            || (self.ack_no_delay && !self.acks.is_empty())
+        {
+            Some(FlushMode::AckOnly)
+        } else {
+            None
+        };
+        Ok(mode)
     }
 
     fn input_ack(&mut self, sequence: u32, timestamp: u32) -> bool {
@@ -288,6 +310,11 @@ impl Session {
 
     /// Emit available sends, ACKs, window control, and due retransmissions.
     pub fn flush(&mut self, now: u32) -> Vec<Vec<u8>> {
+        self.flush_with_mode(now, FlushMode::Full)
+    }
+
+    /// An ACK-only flush runs window control and stages sends for a later full flush.
+    pub fn flush_with_mode(&mut self, now: u32, mode: FlushMode) -> Vec<Vec<u8>> {
         let mut packets = Vec::new();
         let mut control = Segment {
             conversation: self.conversation,
@@ -333,11 +360,14 @@ impl Session {
                 data: Some(data),
                 sent_at: None,
                 resend_at: 0,
-                resend_delay: self.retransmission.rto,
+                resend_delay: 0,
                 fast_acks: Some(0),
                 transmissions: 0,
             });
             self.next_send = self.next_send.wrapping_add(1);
+        }
+        if mode == FlushMode::AckOnly {
+            return packets;
         }
         let sent_new = self.next_send != first_new_sequence;
         for outgoing in &mut self.in_flight {
@@ -363,6 +393,8 @@ impl Session {
                 } else {
                     continue;
                 }
+            } else {
+                outgoing.resend_delay = self.retransmission.rto;
             }
             outgoing.sent_at = Some(now);
             outgoing.resend_at = now.wrapping_add(outgoing.resend_delay);

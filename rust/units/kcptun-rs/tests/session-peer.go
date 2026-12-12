@@ -20,6 +20,7 @@ func main() {
 		return
 	}
 	windowProbe := os.Args[1] == "window"
+	ackClocking := os.Args[1] == "ack"
 	packetConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		panic(err)
@@ -54,6 +55,10 @@ func main() {
 		checkWindowProbe(stream)
 		return
 	}
+	if ackClocking {
+		checkAckClocking(stream)
+		return
+	}
 	length, err := strconv.ParseInt(os.Args[1], 10, 32)
 	if err != nil {
 		panic(err)
@@ -68,23 +73,44 @@ func main() {
 	}
 }
 
-func checkWindowProbe(stream *kcp.UDPSession) {
-	expect := func(text string) {
-		data := make([]byte, len(text))
-		if _, err := io.ReadFull(stream, data); err != nil || string(data) != text {
-			panic(fmt.Sprintf("Go window peer got %q, expected %q: %v", data, text, err))
-		}
+func expectData(stream *kcp.UDPSession, text string) {
+	data := make([]byte, len(text))
+	if _, err := io.ReadFull(stream, data); err != nil || string(data) != text {
+		panic(fmt.Sprintf("Go peer got %q, expected %q: %v", data, text, err))
 	}
-	expect("warm")
+}
+
+func checkWindowProbe(stream *kcp.UDPSession) {
+	expectData(stream, "warm")
 	fmt.Println("ready")
 	commands := bufio.NewReader(os.Stdin)
 	if line, err := commands.ReadString('\n'); err != nil || line != "drain\n" {
 		panic("expected the window probe fixture to release the Go reader")
 	}
-	expect("one")
+	expectData(stream, "one")
 	fmt.Println("drained")
-	expect("two")
+	expectData(stream, "two")
 	if _, err := stream.Write([]byte("onetwo")); err != nil {
+		panic(err)
+	}
+	fmt.Println("echoed")
+	if _, err := io.Copy(io.Discard, commands); err != nil {
+		panic(err)
+	}
+}
+
+func checkAckClocking(stream *kcp.UDPSession) {
+	expectData(stream, "warm")
+	fmt.Println("ready")
+	commands := bufio.NewReader(os.Stdin)
+	if line, err := commands.ReadString('\n'); err != nil || line != "send\n" {
+		panic("expected the ACK fixture to release the Go writer")
+	}
+	if _, err := stream.Write([]byte("peer-first")); err != nil {
+		panic(err)
+	}
+	expectData(stream, "queued")
+	if _, err := stream.Write([]byte("queued")); err != nil {
 		panic(err)
 	}
 	fmt.Println("echoed")

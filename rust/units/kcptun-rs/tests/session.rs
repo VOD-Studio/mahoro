@@ -4,7 +4,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use kcptun_rs::session::Session;
+use kcptun_rs::session::{FlushMode, Session};
 use kcptun_rs::wire::{Command as SegmentCommand, Segment};
 
 const CONVERSATION: u32 = 0xf382_a163;
@@ -113,10 +113,13 @@ fn reordered_acks_trigger_fast_retransmit_once_before_the_timeout() {
     assert_eq!(first.len(), 3);
     receiver.input(10, &first[1]).unwrap();
     let first_ack = receiver.flush(10);
-    assert!(!sender.input(10, &first_ack[0]).unwrap());
+    assert_eq!(sender.input(10, &first_ack[0]).unwrap(), None);
     receiver.input(20, &first[2]).unwrap();
     let second_ack = receiver.flush(20);
-    assert!(sender.input(20, &second_ack[0]).unwrap());
+    assert_eq!(
+        sender.input(20, &second_ack[0]).unwrap(),
+        Some(FlushMode::Full)
+    );
     assert_eq!(sender.write(&[0; 40]), 40);
     let retransmission = sender.flush(20);
     // The fast threshold resends the missing segment even when this flush sends new data.
@@ -150,7 +153,7 @@ fn a_periodic_flush_resends_early_below_the_fast_threshold() {
     assert_eq!(sender.write(&[7; 80]), 80);
     let sent = sender.flush(0);
     receiver.input(10, &sent[1]).unwrap();
-    assert!(!sender.input(12, &receiver.flush(10)[0]).unwrap());
+    assert_eq!(sender.input(12, &receiver.flush(10)[0]).unwrap(), None);
     let early = sender.flush(30);
     assert_eq!(early.len(), 1);
     let mut packet = early[0].as_slice();
@@ -175,7 +178,7 @@ fn zero_window_probes_back_off_across_clock_wrap_and_reset_when_the_window_reope
     ] {
         now = now.wrapping_add(wait);
         assert!(sender.flush(now.wrapping_sub(1)).is_empty());
-        let probe = sender.flush(now);
+        let probe = sender.flush_with_mode(now, FlushMode::AckOnly);
         assert_eq!(probe.len(), 1);
         let mut packet = probe[0].as_slice();
         assert_eq!(
@@ -239,6 +242,60 @@ fn dead_link_latches_after_twenty_sends_and_leaves_data_processing_active() {
     receiver.input(now + 1, &sender.flush(now + 1)[0]).unwrap();
     assert_eq!(receiver.read(&mut received), 4);
     assert_eq!(&received, b"next");
+}
+
+#[test]
+fn ack_only_clocks_at_the_mtu_threshold_and_stages_data_without_starting_its_timer() {
+    let mut sender = Session::new(CONVERSATION, 64, 4, 4).unwrap();
+    let mut receiver = Session::new(CONVERSATION, 64, 4, 4).unwrap();
+    assert_eq!(sender.write(&[7; 80]), 80);
+    let packets = sender.flush(0);
+    assert_eq!(packets.len(), 2);
+    assert_eq!(receiver.write(b"queued"), 6);
+    assert_eq!(receiver.input(5, &packets[0]).unwrap(), None);
+    let mode = receiver.input(7, &packets[1]).unwrap();
+    assert_eq!(mode, Some(FlushMode::AckOnly));
+    let acknowledgments = receiver.flush_with_mode(7, mode.unwrap());
+    let mut packet = acknowledgments[0].as_slice();
+    let ack = Segment::decode(&mut packet).unwrap();
+    assert_eq!(ack.command, SegmentCommand::Ack);
+    assert_eq!(ack.sequence, 1);
+    assert_eq!(ack.unacknowledged, 2);
+    assert!(packet.is_empty());
+
+    assert_eq!(receiver.write(b"later"), 5);
+    assert!(receiver.flush_with_mode(200, FlushMode::AckOnly).is_empty());
+    let full = receiver.flush(201);
+    assert_eq!(full.len(), 1);
+    let mut packet = full[0].as_slice();
+    for (index, expected) in [b"queued".as_slice(), b"later"].into_iter().enumerate() {
+        let push = Segment::decode(&mut packet).unwrap();
+        assert_eq!(push.command, SegmentCommand::Push);
+        assert_eq!(push.sequence, index as u32);
+        assert_eq!(push.timestamp, 201);
+        assert_eq!(push.payload, expected);
+    }
+    assert!(packet.is_empty());
+    assert!(receiver.flush(400).is_empty());
+    assert!(receiver.flush_with_mode(401, FlushMode::AckOnly).is_empty());
+    assert_eq!(receiver.flush(401).len(), 1);
+}
+
+#[test]
+fn cumulative_ack_progress_requests_full_flush_over_ack_no_delay() {
+    let mut left = Session::new(CONVERSATION, 64, 4, 4).unwrap();
+    let mut right = Session::new(CONVERSATION, 64, 4, 4).unwrap();
+    left.set_ack_no_delay(true);
+    assert_eq!(left.write(b"first"), 5);
+    right.input(2, &left.flush(0)[0]).unwrap();
+    assert_eq!(right.write(b"reply"), 5);
+    let reply = right.flush(3);
+    assert_eq!(reply.len(), 1);
+    assert_eq!(left.input(4, &reply[0]).unwrap(), Some(FlushMode::Full));
+    assert_eq!(left.pending_segments(), 0);
+    let mut received = [0; 5];
+    assert_eq!(left.read(&mut received), 5);
+    assert_eq!(&received, b"reply");
 }
 
 struct GoPeer {
@@ -403,6 +460,66 @@ fn pinned_go_dead_link_marks_the_twentieth_send_and_allows_follow_up_data() {
     );
 }
 
+#[test]
+#[ignore = "requires the pinned Go peer; see README.md"]
+fn pinned_go_push_clocks_an_ack_before_rust_sends_its_queued_data() {
+    let executable = env::var_os("KCPTUN_GO_SESSION_PEER").expect("set KCPTUN_GO_SESSION_PEER");
+    let mut peer = GoPeer::start(&executable, "ack");
+    let target: SocketAddr = peer.next_line().parse().expect("Go loopback UDP address");
+    assert!(target.ip().is_loopback());
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.connect(target).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(10)))
+        .unwrap();
+    let mut session = Session::new(CONVERSATION, 128, 4, 4).unwrap();
+    session.set_ack_no_delay(true);
+
+    assert_eq!(session.write(b"warm"), 4);
+    socket.send(&session.flush(0)[0]).unwrap();
+    assert_eq!(peer.next_line(), "ready");
+    let warm = receive_matching(&socket, |segment| segment.unacknowledged == 1);
+    assert_eq!(session.input(10, &warm).unwrap(), Some(FlushMode::Full));
+    assert_eq!(session.pending_segments(), 0);
+
+    assert_eq!(session.write(b"queued"), 6);
+    peer.write_command(b"send\n");
+    let first = receive_matching(&socket, |segment| {
+        segment.command == SegmentCommand::Push && segment.payload == b"peer-first"
+    });
+    let mode = session.input(20, &first).unwrap();
+    assert_eq!(mode, Some(FlushMode::AckOnly));
+    let ack = session.flush_with_mode(20, mode.unwrap());
+    assert_eq!(ack.len(), 1);
+    let mut packet = ack[0].as_slice();
+    assert_eq!(
+        Segment::decode(&mut packet).unwrap().command,
+        SegmentCommand::Ack
+    );
+    assert!(packet.is_empty());
+    socket.send(&ack[0]).unwrap();
+    let mut incoming = [0; 10];
+    assert_eq!(session.read(&mut incoming), 10);
+    assert_eq!(&incoming, b"peer-first");
+
+    let full = session.flush(21);
+    assert_eq!(full.len(), 1);
+    socket.send(&full[0]).unwrap();
+    let reply = receive_matching(&socket, |segment| {
+        segment.command == SegmentCommand::Push && segment.payload == b"queued"
+    });
+    session.input(22, &reply).unwrap();
+    assert_eq!(session.pending_segments(), 0);
+    let mut echoed = [0; 6];
+    assert_eq!(session.read(&mut echoed), 6);
+    assert_eq!(&echoed, b"queued");
+    for packet in session.flush(22) {
+        socket.send(&packet).unwrap();
+    }
+    assert_eq!(peer.next_line(), "echoed");
+    peer.finish();
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Transfer {
     Clean,
@@ -527,7 +644,7 @@ fn echo_with_pinned_go(executable: &std::ffi::OsStr, transfer: Transfer) {
                 if let Some(timestamp) = warm_timestamp {
                     warm_ack = Some(arrival - timestamp);
                 }
-                let flush_now = session.input(arrival, packet).unwrap();
+                let flush_now = session.input(arrival, packet).unwrap() == Some(FlushMode::Full);
                 if withheld_at.is_some() && retry_at.is_none() {
                     fast_feedback |= flush_now;
                 }
