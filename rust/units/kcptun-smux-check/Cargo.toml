@@ -1,0 +1,26 @@
+[package]
+name = "kcptun-smux-check"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+license = "GPL-3.0-only"
+description = "Pinned Go differential for Mahoro's native SMUX v1 over Kcptun"
+
+[workspace]
+
+[dev-dependencies]
+bytes = "1.12.2"
+kcptun-rs = { path = "../kcptun-rs" }
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+
+[[test]]
+name = "loopback"
+path = "tests/loopback.rs"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
