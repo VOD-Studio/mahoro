@@ -57,6 +57,14 @@ impl PacketSession {
         self.session.set_ack_no_delay(enabled);
     }
 
+    /// Observe a peer's FEC ratio when this carrier already has FEC enabled.
+    /// Select this before delivering incoming datagrams.
+    pub fn enable_receive_fec_adaptation(&mut self) {
+        if let Some(receiver) = &mut self.receive_fec {
+            receiver.enable_ratio_detection();
+        }
+    }
+
     pub fn set_congestion_control(&mut self, enabled: bool) {
         self.session.set_congestion_control(enabled);
     }

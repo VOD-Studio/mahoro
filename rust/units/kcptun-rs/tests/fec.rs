@@ -5,7 +5,9 @@ use std::net::{SocketAddr, UdpSocket};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use kcptun_rs::carrier::PacketSession;
 use kcptun_rs::fec::{DATA_OVERHEAD, GroupCodec, Packet, Receiver, Recovered, Sender, Shard};
+use kcptun_rs::packet::PacketEnvelope;
 use kcptun_rs::session::{FlushMode, Session};
 use kcptun_rs::wire::{Command as SegmentCommand, Segment};
 use serde::Deserialize;
@@ -120,6 +122,33 @@ fn original(packet: &[u8]) -> &[u8] {
         panic!("expected original FEC shard");
     };
     datagram
+}
+
+#[test]
+fn adaptive_receive_delivers_originals_during_detection_and_discards_the_deciding_group() {
+    let packets = recorded_packets();
+    let mut receiver = Receiver::new(10, 3).unwrap();
+    receiver.enable_ratio_detection();
+    let mut originals = Vec::new();
+    for (index, wire) in packets[..9].iter().enumerate() {
+        let result = receiver
+            .input(wire, |datagram| originals.push(datagram.to_vec()))
+            .unwrap();
+        assert!(result.is_empty());
+        if index == 0 {
+            assert_eq!(receiver.pending_groups(), 1);
+            assert_eq!(originals, [original(wire)]);
+        }
+    }
+    assert_eq!(originals.len(), 6);
+    assert_eq!(receiver.pending_groups(), 0);
+    assert!(
+        receiver
+            .input(&packets[9], |_| unreachable!())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(receiver.pending_groups(), 1);
 }
 
 #[test]
@@ -384,6 +413,76 @@ impl Drop for GoPeer {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[test]
+#[ignore = "requires the pinned Go FEC peer; see README.md"]
+fn pinned_go_and_rust_recover_authenticated_groups_after_learning_an_asymmetric_ratio() {
+    #[derive(Deserialize)]
+    struct AdaptiveCase {
+        #[serde(flatten)]
+        trace: FecCase,
+        withheld_sequence: u32,
+        go_recoveries: u64,
+    }
+
+    let executable = env::var_os("KCPTUN_GO_FEC_PEER").expect("set KCPTUN_GO_FEC_PEER");
+    let output = Command::new(executable).arg("adaptive").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let witness: AdaptiveCase = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        (witness.trace.data_shards, witness.trace.parity_shards),
+        (3, 2)
+    );
+    assert_eq!(witness.trace.udp_mtu, 128);
+    assert_eq!(witness.withheld_sequence, 11);
+    assert_eq!(witness.go_recoveries, 1);
+    assert_eq!(witness.trace.packets.len(), 20);
+
+    let envelope = PacketEnvelope::from_crypt("aes-128-gcm", b"local-fec-ratio-fixture").unwrap();
+    let mut fixed =
+        PacketSession::new(CONVERSATION, 128, 32, 32, envelope.clone(), Some((10, 3))).unwrap();
+    let mut adaptive =
+        PacketSession::new(CONVERSATION, 128, 32, 32, envelope.clone(), Some((10, 3))).unwrap();
+    adaptive.enable_receive_fec_adaptation();
+
+    let expected = decode_hex(&witness.trace.payload);
+    assert_eq!(expected.len(), 765);
+    let mut decoded = Vec::new();
+    let mut fixed_bytes = vec![0; expected.len()];
+    let mut adaptive_bytes = vec![0; expected.len()];
+    let mut fixed_read = 0;
+    let mut adaptive_read = 0;
+    for (index, encoded) in witness.trace.packets.iter().enumerate() {
+        let wire = decode_hex(encoded);
+        let shard = Packet::decode(envelope.decode(&wire, &mut decoded).unwrap()).unwrap();
+        assert_eq!(shard.sequence as usize, index);
+        assert_eq!(matches!(shard.shard, Shard::Data(_)), index % 5 < 3);
+        if shard.sequence == witness.withheld_sequence {
+            continue;
+        }
+        fixed.input(index as u64, &wire).unwrap();
+        adaptive.input(index as u64, &wire).unwrap();
+        fixed_read += fixed.read(&mut fixed_bytes[fixed_read..]);
+        adaptive_read += adaptive.read(&mut adaptive_bytes[adaptive_read..]);
+        if index == 0 {
+            assert_eq!(adaptive_read, 68);
+            assert_eq!(&adaptive_bytes[..68], &expected[..68]);
+        }
+        if index == 12 {
+            assert_eq!(adaptive_read, 476);
+        }
+        if index == 13 {
+            assert_eq!(adaptive_read, 612);
+        }
+    }
+    assert_eq!(&fixed_bytes[..fixed_read], &expected[..476]);
+    assert_eq!(adaptive_read, expected.len());
+    assert_eq!(adaptive_bytes, expected);
 }
 
 #[test]

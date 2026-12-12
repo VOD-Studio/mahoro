@@ -6,6 +6,7 @@ use reed_solomon_erasure::galois_8::ReedSolomon;
 
 use crate::wire;
 
+mod autotune;
 mod receive;
 mod send;
 pub use receive::Receiver;

@@ -47,20 +47,20 @@ func tune(stream *kcp.UDPSession, mtu int) {
 	}
 }
 
-func capture(config kcptun.Config, mtu, groups int) fecCase {
+func capture(config kcptun.Config, mtu, groups int, block kcp.BlockCrypt, overhead int) fecCase {
 	config.FillDefaults()
 	receiver := localSocket()
 	defer receiver.Close()
 	receiver.SetReadDeadline(time.Now().Add(2 * time.Second))
 	sender := localSocket()
 	defer sender.Close()
-	stream, err := kcp.NewConn4(conversation, receiver.LocalAddr(), nil, config.DataShard, config.ParityShard, false, sender)
+	stream, err := kcp.NewConn4(conversation, receiver.LocalAddr(), block, config.DataShard, config.ParityShard, false, sender)
 	if err != nil {
 		panic(err)
 	}
 	defer stream.Close()
 	tune(stream, mtu)
-	maximum := mtu - 8 - kcp.IKCP_OVERHEAD
+	maximum := mtu - overhead - 8 - kcp.IKCP_OVERHEAD
 	length := (config.DataShard*groups-1)*maximum + 17
 	payload := make([]byte, length)
 	for index := range payload {
@@ -85,13 +85,65 @@ func capture(config kcptun.Config, mtu, groups int) fecCase {
 
 func record() {
 	profiles := []fecCase{
-		capture(kcptun.Config{DataShard: 3, ParityShard: 2}, 128, 2),
-		capture(kcptun.Config{}, 128, 1),
-		capture(kcptun.Config{DataShard: 3, ParityShard: 2}, 1500, 1),
+		capture(kcptun.Config{DataShard: 3, ParityShard: 2}, 128, 2, nil, 0),
+		capture(kcptun.Config{}, 128, 1, nil, 0),
+		capture(kcptun.Config{DataShard: 3, ParityShard: 2}, 1500, 1, nil, 0),
 	}
 	encoder := json.NewEncoder(os.Stdout)
 	encoder.SetIndent("", "  ")
 	if err := encoder.Encode(profiles); err != nil {
+		panic(err)
+	}
+}
+
+func checkAdaptive() {
+	const withheld = 11
+	config := kcptun.Config{Key: "local-fec-ratio-fixture", Crypt: "aes-128-gcm", DataShard: 3, ParityShard: 2}
+	trace := capture(config, 128, 4, config.NewBlock(), 28)
+
+	receiver := localSocket()
+	defer receiver.Close()
+	listener, err := kcp.ServeConn(config.NewBlock(), 10, 3, receiver)
+	if err != nil {
+		panic(err)
+	}
+	defer listener.Close()
+	listener.SetDeadline(time.Now().Add(5 * time.Second))
+	sender := localSocket()
+	defer sender.Close()
+	before := kcp.DefaultSnmp.Copy().FECRecovered
+	for sequence, encoded := range trace.Packets {
+		// Keep the rest of the sender's original authenticated sequence intact.
+		if sequence == withheld {
+			continue
+		}
+		wire, err := hex.DecodeString(encoded)
+		if err != nil {
+			panic(err)
+		}
+		if _, err := sender.WriteTo(wire, receiver.LocalAddr()); err != nil {
+			panic(err)
+		}
+	}
+	stream, err := listener.AcceptKCP()
+	if err != nil {
+		panic(err)
+	}
+	defer stream.Close()
+	stream.SetReadDeadline(time.Now().Add(5 * time.Second))
+	plaintext := make([]byte, len(trace.Payload)/2)
+	if _, err := io.ReadFull(stream, plaintext); err != nil || hex.EncodeToString(plaintext) != trace.Payload {
+		panic(fmt.Sprintf("adaptive Go stream did not recover its exact payload: %v", err))
+	}
+	recovered := kcp.DefaultSnmp.Copy().FECRecovered - before
+	if recovered != 1 {
+		panic(fmt.Sprintf("expected one recovered Go datagram, got %d", recovered))
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(struct {
+		fecCase
+		WithheldSequence int    `json:"withheld_sequence"`
+		GoRecoveries     uint64 `json:"go_recoveries"`
+	}{trace, withheld, recovered}); err != nil {
 		panic(err)
 	}
 }
@@ -231,6 +283,10 @@ func main() {
 	}
 	if len(os.Args) == 2 && os.Args[1] == "input" {
 		checkRecoveredInput()
+		return
+	}
+	if len(os.Args) == 2 && os.Args[1] == "adaptive" {
+		checkAdaptive()
 		return
 	}
 	if len(os.Args) != 3 || os.Args[1] != "echo" {
