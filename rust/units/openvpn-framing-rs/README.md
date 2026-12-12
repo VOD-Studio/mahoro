@@ -256,6 +256,8 @@ cmp "$unit/tests/go-client-options.json" "$scratch/go-client-options.json"
 
 `AsyncClient::renegotiate` installs new data keys after a peer reset on the established carrier. The Go loopback starts with actual negotiated keys, preserves a final control payload from the old TLS stream, then verifies authenticated data before and after outbound promotion. TCP exercises a split token rotation. UDP drops the first soft-reset response and uses the cached token when the peer sends standalone deferred-auth metadata.
 
+`AsyncClient::input_control` assembles authenticated TLS text received after negotiation. The live rekey case sends a split token update on the previous TLS stream, then requires the updated token in the next key-method record. Terminal control errors propagate through the same parser as the initial push exchange.
+
 ## Data channel compression framing and ping
 
 `NegotiationOptions::comp_lzo` enables the `comp-lzo` data framing. `Negotiated::encrypt_packet` sends `0xfa` with the original IP bytes. `Negotiated::decrypt_packet` authenticates the record before removing the header or decoding a `0x66` LZO1X block. The decoder caps output at the maximum ordinary IPv6 packet length and reuses its scratch buffer. [Rust LZO decoder](https://docs.rs/lzo/0.1.4/lzo/fn.decompress_into.html)

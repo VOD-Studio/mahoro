@@ -30,6 +30,7 @@ pub struct AsyncClient<C> {
     queued_data: VecDeque<Bytes>,
     epochs: DataEpochs,
     payload: PayloadCodec,
+    active_pushes: PushStream,
     pub negotiated: SessionOptions,
 }
 
@@ -81,12 +82,15 @@ impl<C: Carrier> AsyncClient<C> {
             control_remainder,
             payload,
         } = finish_initial(record, server, policy, options, sessions, push, pushes)?;
+        let mut active_pushes = PushStream::default();
+        active_pushes.input(&control_remainder)?;
         Ok(Self {
             carrier,
             tls,
             queued_data,
             epochs: DataEpochs::new(data, DEFAULT_TRANSITION_WINDOW),
             payload,
+            active_pushes,
             negotiated: SessionOptions {
                 push,
                 cipher,
@@ -98,6 +102,17 @@ impl<C: Carrier> AsyncClient<C> {
 
     pub fn set_transition_window(&mut self, window: Duration) {
         self.epochs.set_transition_window(window);
+    }
+
+    /// Applies late TLS control text, including token updates for the next rekey.
+    pub fn input_control(&mut self, plaintext: &[u8]) -> io::Result<()> {
+        if let Some(update) = self.active_pushes.input(plaintext)? {
+            self.negotiated.push.merge_segment(update);
+        }
+        if let Some(timeout) = self.active_pushes.auth_pending_timeout() {
+            self.negotiated.auth_pending_timeout = Some(timeout);
+        }
+        Ok(())
     }
 
     pub async fn send_ip(&mut self, packet: &[u8]) -> io::Result<()> {

@@ -340,14 +340,16 @@ func prepareKeyMethodReply(tlsStream *tls.Conn, expectedFields ...string) (openv
 
 func serveRekeyData(fresh *tls.Conn, mux *openvpn.PacketMux, clientID, serverID openvpn.SessionID, transport, dataCipher, auth string, oldData *openvpn.DataChannel) error {
 	primary := dataCipher
+	acceptedToken := "old-token"
 	var preferred []string
 	if oldData != nil {
 		primary = openvpn.CipherAES128GCM
 		preferred = []string{primary, dataCipher}
+		acceptedToken = "late-token"
 	}
 	options := openvpn.InstallScriptOptionsString(transport, primary, auth, "")
 	peerInfo := openvpn.InstallScriptPeerInfo(primary, preferred, "", nil)
-	sources, reply, err := prepareKeyMethodReply(fresh, options, "cached-user", "old-token", peerInfo)
+	sources, reply, err := prepareKeyMethodReply(fresh, options, "cached-user", acceptedToken, peerInfo)
 	if err != nil {
 		return err
 	}
@@ -524,6 +526,11 @@ func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, ser
 	if after != nil {
 		if err := readConfirmation(tlsStream); err != nil {
 			return err
+		}
+		for _, part := range []string{"PUSH_REPLY,auth-token ", "late-token\x00"} {
+			if _, err := tlsStream.Write([]byte(part)); err != nil {
+				return err
+			}
 		}
 		return after(channel)
 	}

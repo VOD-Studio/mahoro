@@ -153,7 +153,10 @@ async fn exchange_rekey<C: SessionCarrier>(
     loop {
         let raw = client.next_carrier_event().await.unwrap().unwrap();
         match client.handle_carrier_event(raw).await.unwrap() {
-            Some(ClientEvent::Control(plaintext)) => retiring_tls.extend(plaintext),
+            Some(ClientEvent::Control(plaintext)) => {
+                client.input_control(&plaintext).unwrap();
+                retiring_tls.extend(plaintext);
+            }
             Some(ClientEvent::PeerReset(reset)) => {
                 assert_eq!(reset.key_id, 1);
                 break;
@@ -162,7 +165,14 @@ async fn exchange_rekey<C: SessionCarrier>(
             _ => panic!("unexpected record before rekey"),
         }
     }
-    assert_eq!(retiring_tls, b"retiring TLS payload");
+    assert_eq!(
+        retiring_tls,
+        b"PUSH_REPLY,auth-token late-token\0retiring TLS payload"
+    );
+    assert_eq!(
+        client.negotiated.push.auth_token(),
+        Some((&b"cached-user"[..], "late-token"))
+    );
     let policy = CipherPolicy {
         primary: DataCipher::Aes128Gcm,
         preferred: &[DataCipher::Aes128Gcm, expected],
@@ -199,7 +209,7 @@ async fn exchange_rekey<C: SessionCarrier>(
         Transport::Tcp => (&b"rotated-user"[..], "new-token"),
         Transport::Udp => {
             assert!(start.elapsed() >= Duration::from_millis(850));
-            (&b"cached-user"[..], "old-token")
+            (&b"cached-user"[..], "late-token")
         }
     };
     assert_eq!(client.negotiated.push.auth_token(), Some(expected_token));
@@ -289,7 +299,10 @@ async fn negotiate_and_exchange<C: SessionCarrier>(
         let event = client.next_carrier_event().await.unwrap().unwrap();
         match client.handle_carrier_event(event).await.unwrap() {
             Some(ClientEvent::Data(DataPayload::Ip(packet))) => data = Some(packet),
-            Some(ClientEvent::Control(bytes)) => control.extend(bytes),
+            Some(ClientEvent::Control(bytes)) => {
+                client.input_control(&bytes).unwrap();
+                control.extend(bytes);
+            }
             None => (),
             _ => panic!("unexpected event during application traffic"),
         }

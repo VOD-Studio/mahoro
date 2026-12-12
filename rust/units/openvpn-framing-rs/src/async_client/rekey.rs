@@ -7,6 +7,7 @@ use tokio::time::{Instant, timeout_at};
 use crate::cipher_policy::CipherPolicy;
 use crate::key_method::ClientRecord;
 use crate::negotiation::{rekey_exchange, rekey_record};
+use crate::push::PushStream;
 
 use super::{AsyncClient, Carrier, InitialTls, SessionOptions};
 
@@ -66,7 +67,10 @@ impl<C: Carrier> AsyncClient<C> {
                 }
             }
             let new = exchange.finish(policy, auth, reset.key_id)?;
+            let mut active_pushes = PushStream::default();
+            active_pushes.input(&new.control_remainder)?;
             self.epochs.install(new.data, Instant::now().into_std())?;
+            self.active_pushes = active_pushes;
             self.negotiated = SessionOptions {
                 push: new.push,
                 cipher: new.cipher,
