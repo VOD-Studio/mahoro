@@ -101,7 +101,7 @@ def http_and_socks(binary):
     ):
         credential = base64.b64encode(b"alice:secret").decode()
         lines = [
-            f"socks5://{LOOPBACK}:{socks}#Echo%20Primary  ",
+            f"socks5://{LOOPBACK}:{socks}?metadata=%GG#Echo%20Primary  ",
             f"socks://{credential}@{LOOPBACK}:{auth}#Echo%20Primary",
             f"http://alice:secret@{LOOPBACK}:{http}#Basic+HTTP",
             "https://[::1]:443#TLS",
@@ -358,7 +358,7 @@ listeners:
 rules: ["MATCH,DIRECT"]
 """
     feed = f"""trojan://fixture%3Asecret@{LOOPBACK}:{plain}?allowInsecure=true&sni=localhost#TLS
-trojan://fixture%3Asecret@{LOOPBACK}:{websocket}?allowInsecure=1&type=ws&path=%2Fbridge&alpn=http%2F1.1#WebSocket
+trojan://fixture%3Asecret@{LOOPBACK}:{websocket}?allowInsecure=1&type=ws&path=%GG&path=%2Fbridge&alpn=http%2F1.1#WebSocket
 trojan://fixture%3Asecret@{LOOPBACK}:{websocket}?allowInsecure=True&type=httpupgrade&path=%2Fbridge&alpn=http%2F1.1#HTTPUpgrade
 """
     config = f"""
@@ -417,7 +417,7 @@ rules: ["MATCH,DIRECT"]
     obfuscated_host = base64.b64encode(f"{LOOPBACK}:{vless_port}".encode()).decode().rstrip("=")
     feed = f"""vless://{uuid}@{LOOPBACK}:{vless_port}?security=none&encryption=none#VLESS%20TCP
 vless://{uuid}@{obfuscated_host}?packetEncoding=packet#Encoded%20Endpoint
-vless://{uuid}@{LOOPBACK}:{vless_ws}?type=ws&path=%2Fbridge&host=proxy.test#VLESS%20WS
+vless://{uuid}@{LOOPBACK}:{vless_ws}?type=ws;extra=local&type=ws&path=%2Fbridge&host=proxy.test#VLESS%20WS
 vmess://{uuid}@{LOOPBACK}:{vmess_port}?encryption=aes-128-gcm#VMess%20AEAD
 vless://{uuid}@invalid.test#Missing%20Port
 """
@@ -469,7 +469,7 @@ def anytls(original, binary):
     ):
         pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
         feed = "\n".join([
-            f"ANYTLS://fixture%3A%40%2B@{authority}/?sni=localhost&hpkp={pin}#AnyTLS%20Node",
+            f"ANYTLS://fixture%3A%40%2B@{authority}/?sni=localhost&hpkp=%GG&hpkp={pin}#AnyTLS%20Node",
             f"anytls://user:fixture%3A%40%2B@{authority}?insecure=1&insecure=0#AnyTLS%20Node",
             f"anytls://user:@{octal_authority}?insecure=1",
             f"anytls://fixture%3A%40%2B@{authority}?hpkp={'00' * 32}#WrongPin",

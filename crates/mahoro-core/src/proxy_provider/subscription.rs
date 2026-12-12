@@ -129,7 +129,11 @@ fn valid_url_escapes(body: &str) -> bool {
 }
 
 fn parse_uri(body: &str) -> Option<Url> {
-    if !valid_url_escapes(body) {
+    let (address, fragment) = body.split_once('#').unwrap_or((body, ""));
+    let endpoint = address
+        .split_once('?')
+        .map_or(address, |(endpoint, _)| endpoint);
+    if !valid_url_escapes(endpoint) || !valid_url_escapes(fragment) {
         return None;
     }
     // A non-special URL scheme preserves explicit default ports and host casing.
@@ -757,7 +761,13 @@ fn proxy_definition(kind: &str, name: String, server: &str, port: u16) -> Defini
 type QueryValues<'a> = HashMap<Cow<'a, str>, Cow<'a, str>>;
 
 fn query_values(link: &Url) -> QueryValues<'_> {
-    first_values(link.query_pairs())
+    // Go parses RawQuery separately, skipping an invalid field and reading the rest.
+    let fields = link
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|field| !field.contains(';') && valid_url_escapes(field));
+    first_values(fields.flat_map(|field| url::form_urlencoded::parse(field.as_bytes())))
 }
 
 fn first_values<'a>(
@@ -786,6 +796,21 @@ fn text(value: &str) -> DynValue {
 mod tests {
     use super::*;
     use base64::engine::general_purpose::STANDARD;
+
+    #[test]
+    fn subscription_urls_skip_invalid_query_fields_only() {
+        let url = parse_uri(
+            "node.test:443/?path=%GG&path=%2Fbridge&path=%2Fignored&type=ws;note=x&type=ws&data=a%3Bb#Node",
+        )
+        .unwrap();
+        let query = query_values(&url);
+        assert_eq!(query_text(&query, "path"), "/bridge");
+        assert_eq!(query_text(&query, "type"), "ws");
+        assert_eq!(query_text(&query, "data"), "a;b");
+        assert_eq!(url.fragment(), Some("Node"));
+        assert!(parse_uri("node.test:443/%GG?path=ok#Node").is_none());
+        assert!(parse_uri("node.test:443/?path=ok#%GG").is_none());
+    }
 
     #[test]
     fn hysteria_subscription_matches_go_url_fields() {
