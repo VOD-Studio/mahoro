@@ -684,6 +684,16 @@ where
         self.inner.streams.next_incoming()
     }
 
+    pub fn notify_shutdown(&mut self) {
+        if self.inner.go_away.is_going_away() {
+            return;
+        }
+        let mut inner = self.inner.as_dyn();
+        let id = inner.streams.last_processed_id();
+        inner.go_away(id, Reason::NO_ERROR);
+        inner.go_away.wait_for_close();
+    }
+
     // Graceful shutdown only makes sense for server peers.
     pub fn go_away_gracefully(&mut self) {
         if self.inner.go_away.is_going_away() {

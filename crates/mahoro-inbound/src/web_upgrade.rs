@@ -23,11 +23,11 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use mahoro_transport::grpc::{self, GrpcStream, H2_PREFACE};
+use mahoro_transport::grpc::{self, GrpcStream};
 use mahoro_transport::sing_mux::MuxStream;
 use mahoro_transport::ws::{WsStream, compute_mihomo_ws_accept};
 use percent_encoding::percent_decode_str;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::timeout;
 
 use crate::PrefixedStream;
@@ -128,7 +128,7 @@ where
     } else if options.grpc_service.is_empty() {
         (false, Vec::new())
     } else {
-        timeout(Duration::from_secs(30), peek_protocol(&mut io)).await??
+        timeout(Duration::from_secs(30), grpc::peek_http2(&mut io)).await??
     };
     let stream = PrefixedStream::new(prefix, io);
     if h2 {
@@ -138,24 +138,6 @@ where
             .await
             .map(|upgrade| upgrade.map(ProxyHttp::Upgrade))
     }
-}
-
-pub(crate) async fn peek_protocol(
-    io: &mut (impl AsyncRead + Unpin),
-) -> io::Result<(bool, Vec<u8>)> {
-    let mut prefix = [0; H2_PREFACE.len()];
-    let mut count = 0;
-    while count < prefix.len() {
-        let read = io.read(&mut prefix[count..]).await?;
-        if read == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        count += read;
-        if !H2_PREFACE.starts_with(&prefix[..count]) {
-            return Ok((false, prefix[..count].to_vec()));
-        }
-    }
-    Ok((true, prefix.to_vec()))
 }
 
 async fn serve(io: impl MuxStream + 'static, pattern: &str) -> io::Result<Option<ProxyUpgrade>> {

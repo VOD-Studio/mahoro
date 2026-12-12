@@ -536,6 +536,14 @@ where
         self.connection.go_away_from_user(reason);
     }
 
+    /// Sends a NO_ERROR GOAWAY with the highest processed stream ID.
+    ///
+    /// Keep polling the connection until the peer closes or the caller
+    /// completes shutdown with [`Self::abrupt_shutdown`].
+    pub fn notify_shutdown(&mut self) {
+        self.connection.notify_shutdown();
+    }
+
     /// Starts a [graceful shutdown][1] process.
     ///
     /// Must continue being polled to close connection.

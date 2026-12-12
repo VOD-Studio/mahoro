@@ -222,6 +222,15 @@ impl<E> Builder<E> {
         self
     }
 
+    /// Closes idle HTTP/2 connections with a NO_ERROR GOAWAY.
+    ///
+    /// HTTP/2 traffic outside a request, including PING, does not extend the
+    /// timeout. Set a timer with [`Builder::timer`] when using this option.
+    pub fn idle_timeout(&mut self, timeout: impl Into<Option<Duration>>) -> &mut Self {
+        self.h2_builder.idle_timeout = timeout.into();
+        self
+    }
+
     /// Sets an interval for HTTP2 Ping frames should be sent to keep a
     /// connection alive.
     ///

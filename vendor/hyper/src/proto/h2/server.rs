@@ -21,7 +21,7 @@ use crate::headers;
 use crate::proto::h2::ping::Recorder;
 use crate::proto::Dispatched;
 use crate::rt::bounds::{Http2ServerConnExec, Http2UpgradedExec};
-use crate::rt::{Read, Write};
+use crate::rt::{Read, Sleep, Write};
 use crate::service::HttpService;
 
 use crate::upgrade::{OnUpgrade, Pending, Upgraded};
@@ -50,6 +50,7 @@ pub(crate) struct Config {
     pub(crate) max_concurrent_streams: Option<u32>,
     pub(crate) max_pending_accept_reset_streams: Option<usize>,
     pub(crate) max_local_error_reset_streams: Option<usize>,
+    pub(crate) idle_timeout: Option<Duration>,
     pub(crate) keep_alive_interval: Option<Duration>,
     pub(crate) keep_alive_timeout: Duration,
     pub(crate) max_send_buffer_size: usize,
@@ -70,6 +71,7 @@ impl Default for Config {
             max_pending_accept_reset_streams: None,
             max_local_error_reset_streams: Some(DEFAULT_MAX_LOCAL_ERROR_RESET_STREAMS),
             header_table_size: None,
+            idle_timeout: None,
             keep_alive_interval: None,
             keep_alive_timeout: Duration::from_secs(20),
             max_send_buffer_size: DEFAULT_MAX_SEND_BUF_SIZE,
@@ -90,6 +92,7 @@ pin_project! {
         service: S,
         state: State<T, B>,
         date_header: bool,
+        idle_timeout: Option<Duration>,
         close_pending: bool
     }
 }
@@ -115,6 +118,15 @@ where
     conn: Connection<Compat<T>, SendBuf<B::Data>>,
     closing: Option<crate::Error>,
     date_header: bool,
+    idle: Option<Idle>,
+}
+
+enum Idle {
+    Waiting {
+        timeout: Duration,
+        sleep: Option<Pin<Box<dyn Sleep>>>,
+    },
+    Draining(Pin<Box<dyn Sleep>>),
 }
 
 impl<T, S, B, E> Server<T, S, B, E>
@@ -178,6 +190,7 @@ where
             },
             service,
             date_header: config.date_header,
+            idle_timeout: config.idle_timeout,
             close_pending: false,
         }
     }
@@ -227,6 +240,10 @@ where
                         conn,
                         closing: None,
                         date_header: me.date_header,
+                        idle: me.idle_timeout.map(|timeout| Idle::Waiting {
+                            timeout,
+                            sleep: None,
+                        }),
                     })
                 }
                 State::Serving(srv) => {
@@ -234,7 +251,7 @@ where
                     if me.close_pending && srv.closing.is_none() {
                         srv.conn.graceful_shutdown();
                     }
-                    ready!(srv.poll_server(cx, &mut me.service, &mut me.exec))?;
+                    ready!(srv.poll_server(cx, &mut me.service, &mut me.exec, &me.timer))?;
                     return Poll::Ready(Ok(Dispatched::Shutdown));
                 }
             };
@@ -253,6 +270,7 @@ where
         cx: &mut Context<'_>,
         service: &mut S,
         exec: &mut E,
+        timer: &Time,
     ) -> Poll<crate::Result<()>>
     where
         S: HttpService<IncomingBody, ResBody = B>,
@@ -261,10 +279,22 @@ where
     {
         if self.closing.is_none() {
             loop {
+                if let Some(Idle::Draining(sleep)) = &mut self.idle {
+                    if let Poll::Ready(result) = self.conn.poll_closed(cx) {
+                        return Poll::Ready(result.map_err(crate::Error::new_h2));
+                    }
+                    ready!(sleep.as_mut().poll(cx));
+                    self.idle = None;
+                    self.conn.abrupt_shutdown(Reason::NO_ERROR);
+                    return self.conn.poll_closed(cx).map_err(crate::Error::new_h2);
+                }
                 self.poll_ping(cx);
 
-                match ready!(self.conn.poll_accept(cx)) {
-                    Some(Ok((req, mut respond))) => {
+                match self.conn.poll_accept(cx) {
+                    Poll::Ready(Some(Ok((req, mut respond)))) => {
+                        if let Some(Idle::Waiting { sleep, .. }) = &mut self.idle {
+                            *sleep = None;
+                        }
                         trace!("incoming request");
                         let content_length = headers::content_length_parse_all(req.headers());
                         let ping = self
@@ -318,10 +348,16 @@ where
 
                         exec.execute_h2stream(fut);
                     }
-                    Some(Err(e)) => {
+                    Poll::Pending => {
+                        if self.start_idle_shutdown(cx, timer) {
+                            continue;
+                        }
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Some(Err(e))) => {
                         return Poll::Ready(Err(crate::Error::new_h2(e)));
                     }
-                    None => {
+                    Poll::Ready(None) => {
                         // no more incoming streams...
                         if let Some((ping, _)) = &self.ping {
                             ping.ensure_not_timed_out()?;
@@ -342,6 +378,29 @@ where
         ready!(self.conn.poll_closed(cx).map_err(crate::Error::new_h2))?;
 
         Poll::Ready(Err(self.closing.take().expect("polled after error")))
+    }
+
+    fn start_idle_shutdown(&mut self, cx: &mut Context<'_>, timer: &Time) -> bool {
+        let (timeout, sleep) = match &mut self.idle {
+            Some(Idle::Waiting { timeout, sleep }) => (*timeout, sleep),
+            _ => return false,
+        };
+        if self.conn.has_streams() {
+            *sleep = None;
+            return false;
+        }
+        if sleep
+            .get_or_insert_with(|| timer.sleep(timeout))
+            .as_mut()
+            .poll(cx)
+            .is_pending()
+        {
+            return false;
+        }
+        self.conn.notify_shutdown();
+        // Give the peer time to receive GOAWAY before closing the socket.
+        self.idle = Some(Idle::Draining(timer.sleep(Duration::from_secs(1))));
+        true
     }
 
     fn poll_ping(&mut self, cx: &mut Context<'_>) {

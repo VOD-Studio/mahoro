@@ -199,6 +199,23 @@ pub fn service_path(service: &str) -> String {
 
 pub const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
+/// Reads enough bytes to distinguish an H2 preface from HTTP/1 and returns those bytes.
+pub async fn peek_http2(io: &mut (impl AsyncRead + Unpin)) -> io::Result<(bool, Vec<u8>)> {
+    let mut prefix = [0; H2_PREFACE.len()];
+    let mut count = 0;
+    while count < prefix.len() {
+        let read = io.read(&mut prefix[count..]).await?;
+        if read == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        count += read;
+        if !H2_PREFACE.starts_with(&prefix[..count]) {
+            return Ok((false, prefix[..count].to_vec()));
+        }
+    }
+    Ok((true, prefix.to_vec()))
+}
+
 async fn read_h2_preface(io: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
     let mut preface = [0; H2_PREFACE.len()];
     let mut read = 0;

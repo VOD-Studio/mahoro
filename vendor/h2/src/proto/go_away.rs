@@ -11,6 +11,8 @@ use tokio::io::AsyncWrite;
 pub(super) struct GoAway {
     /// Whether the connection should close now, or wait until idle.
     close_now: bool,
+    /// Wait for the caller to close after flushing GOAWAY.
+    wait_for_close: bool,
     /// Records if we've sent any GOAWAY before.
     going_away: Option<GoingAway>,
     /// Whether the user started the GOAWAY by calling `abrupt_shutdown`.
@@ -41,6 +43,7 @@ impl GoAway {
     pub fn new() -> Self {
         GoAway {
             close_now: false,
+            wait_for_close: false,
             going_away: None,
             is_user_initiated: false,
             pending: None,
@@ -85,6 +88,10 @@ impl GoAway {
         self.go_away_now(f);
     }
 
+    pub fn wait_for_close(&mut self) {
+        self.wait_for_close = true;
+    }
+
     /// Return if a GOAWAY has ever been scheduled.
     pub fn is_going_away(&self) -> bool {
         self.going_away.is_some()
@@ -107,6 +114,7 @@ impl GoAway {
     /// Returns if the connection should be closed when idle.
     pub fn should_close_on_idle(&self) -> bool {
         !self.close_now
+            && !self.wait_for_close
             && self
                 .going_away
                 .as_ref()

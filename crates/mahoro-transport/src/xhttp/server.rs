@@ -25,12 +25,13 @@ use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use hyper_util::server::conn::auto;
 use percent_encoding::percent_decode_str;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::sleep;
 use tokio_util::sync::{CancellationToken, PollSender};
+
+use crate::grpc;
 
 use super::client::RequestBody;
 use super::padding::{generate_padding, padding_is_valid};
@@ -39,6 +40,7 @@ use super::{
     PLACEMENT_QUERY, PLACEMENT_QUERY_IN_HEADER, Range,
 };
 
+const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const ORPHAN_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 /// Go's `http.DefaultMaxHeaderBytes`, which also bounds uplink data carried in headers.
 const MAX_HEADER_BYTES: usize = 1 << 20;
@@ -271,13 +273,14 @@ impl Server {
         let mut builder = http2::Builder::new(TokioExecutor::new());
         builder
             .max_header_list_size(MAX_HEADER_LIST_SIZE)
-            .max_concurrent_streams(250);
+            .timer(TokioTimer::new())
+            .idle_timeout(HTTP_IDLE_TIMEOUT);
         builder
     }
 
     /// Serves HTTP/1.1 and HTTP/2 (with or without TLS) on one accepted connection. Each tunnel
     /// stream goes to `handler`.
-    pub async fn serve<IO, F, Fut>(&self, io: IO, handler: F) -> io::Result<()>
+    pub async fn serve<IO, F, Fut>(&self, mut io: IO, handler: F) -> io::Result<()>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         F: Fn(ServerStream) -> Fut + Clone + Send + Sync + 'static,
@@ -289,20 +292,15 @@ impl Server {
             let handler = handler.clone();
             async move { Ok::<_, Infallible>(inner.handle(request, &handler).await) }
         });
-        let mut builder = auto::Builder::new(TokioExecutor::new());
-        builder
-            .http1()
-            .timer(TokioTimer::new())
-            .header_read_timeout(Duration::from_secs(30))
-            .max_buf_size(MAX_HEADER_BYTES + 64 * 1024);
-        if let Some(count) = self.inner.max_headers {
-            builder.http1().max_headers(count);
+        let (h2, prefix) = grpc::peek_http2(&mut io).await?;
+        let (reader, writer) = tokio::io::split(io);
+        let io = TokioIo::new(tokio::io::join(prefix.as_slice().chain(reader), writer));
+        if h2 {
+            self.http2_builder().serve_connection(io, service).await
+        } else {
+            self.http1_builder().serve_connection(io, service).await
         }
-        builder.http2().max_header_list_size(MAX_HEADER_LIST_SIZE);
-        builder
-            .serve_connection(TokioIo::new(io), service)
-            .await
-            .map_err(io::Error::other)
+        .map_err(io::Error::other)
     }
 }
 
