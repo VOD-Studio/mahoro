@@ -117,7 +117,7 @@ func main() {
 	defer deadline.Stop()
 	name, tlsVersion := os.Args[1], tls.VersionTLS13
 	negotiating := len(os.Args) >= 4
-	dataCipher, dataAuth := openvpn.CipherAES192GCM, ""
+	dataCipher, dataAuth := openvpn.CipherAES192GCM, openvpn.AuthSHA256
 	if len(os.Args) == 5 {
 		dataCipher, dataAuth = openvpn.CipherAES192CBC, os.Args[4]
 		if dataAuth == "" {
@@ -133,7 +133,9 @@ func main() {
 	}
 	var lostResetAt time.Time
 	var packetIO openvpn.PacketIO
+	transport := openvpn.ProtoTCP
 	if negotiating && os.Args[3] == "udp-negotiate" {
+		transport = openvpn.ProtoUDP
 		socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
 			panic(err)
@@ -209,7 +211,7 @@ func main() {
 		panic(err)
 	}
 	if negotiating {
-		if err := serveNegotiation(stream, mux, client, server, dataCipher, dataAuth); err != nil {
+		if err := serveNegotiation(stream, mux, client, server, transport, dataCipher, dataAuth); err != nil {
 			panic(err)
 		}
 		return
@@ -228,7 +230,7 @@ func main() {
 	}
 }
 
-func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, serverID openvpn.SessionID, dataCipher, dataAuth string) error {
+func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, serverID openvpn.SessionID, transport, dataCipher, dataAuth string) error {
 	var sources openvpn.KeySource2
 	var header [5]byte
 	if _, err := io.ReadFull(tlsStream, header[:]); err != nil {
@@ -244,9 +246,10 @@ func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, ser
 			return err
 		}
 	}
-	for _, expected := range []string{
-		"V4,dev-type tun,tls-client", "fixture", "fixture-password", "IV_PROTO=22\n",
-	} {
+	const primary = openvpn.CipherAES128GCM
+	options := openvpn.InstallScriptOptionsString(transport, primary, dataAuth, "")
+	peerInfo := openvpn.InstallScriptPeerInfo(primary, []string{primary, dataCipher}, "", nil)
+	for _, expected := range []string{options, "fixture", "fixture-password", peerInfo} {
 		text, err := readFrame(tlsStream)
 		if err != nil || !bytes.Equal(text, []byte(expected+"\x00")) {
 			return fmt.Errorf("unexpected key method field: %v", err)

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, UdpSocket};
@@ -7,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use openvpn_framing_rs::cipher_policy::{CipherPolicy, DataCipher};
 use openvpn_framing_rs::client_control::{ClientControl, Protection};
+use openvpn_framing_rs::client_options::{Transport, install_options, install_peer_info};
 use openvpn_framing_rs::key_method::{ClientRecord, RandomPair};
 use openvpn_framing_rs::negotiation::{negotiate_initial, negotiate_initial_with_auth};
 use openvpn_framing_rs::tcp_control::TcpControl;
@@ -50,6 +52,7 @@ fn negotiates_openvpn_and_exchanges_interleaved_tcp_control_and_data() {
             exercise_exchange(
                 stream,
                 mode,
+                Transport::Tcp,
                 DataCipher::Aes192Gcm,
                 "",
                 TcpControl::write_data,
@@ -71,6 +74,7 @@ fn retries_udp_reset_and_tls_control_packets_over_a_real_socket() {
         exercise_exchange(
             stream,
             mode,
+            Transport::Udp,
             DataCipher::Aes192Gcm,
             "",
             UdpControl::write_data,
@@ -91,6 +95,7 @@ fn negotiates_openvpn_cbc_and_exchanges_tcp_and_udp_data() {
             exercise_exchange(
                 stream,
                 mode,
+                Transport::Tcp,
                 DataCipher::Aes192Cbc,
                 auth,
                 TcpControl::write_data,
@@ -110,6 +115,7 @@ fn negotiates_openvpn_cbc_and_exchanges_tcp_and_udp_data() {
         exercise_exchange(
             stream,
             mode,
+            Transport::Udp,
             DataCipher::Aes192Cbc,
             auth,
             UdpControl::write_data,
@@ -126,6 +132,7 @@ fn read_tcp_data(sock: &mut TcpControl<ShortIo>) -> io::Result<Vec<u8>> {
 fn exercise_exchange<T: Read + Write>(
     mut stream: StreamOwned<ClientConnection, T>,
     mode: &str,
+    transport: Transport,
     expected_cipher: DataCipher,
     auth: &str,
     write_packet: impl FnOnce(&mut T, &[u8]) -> io::Result<()>,
@@ -136,18 +143,20 @@ fn exercise_exchange<T: Read + Write>(
         first: [0x11; 32],
         second: [0x37; 32],
     };
-    let record = ClientRecord {
-        pre_master: &secret,
-        random: &random,
-        options: b"V4,dev-type tun,tls-client",
-        username: b"fixture",
-        password: b"fixture-password",
-        peer_info: b"IV_PROTO=22\n",
-    };
     let policy = CipherPolicy {
         primary: DataCipher::Aes128Gcm,
         preferred: &[DataCipher::Aes128Gcm, expected_cipher],
         fallback: None,
+    };
+    let options = install_options(transport, policy.primary, auth, false).unwrap();
+    let peer_info = install_peer_info(policy.primary, policy.preferred, false, &BTreeMap::new());
+    let record = ClientRecord {
+        pre_master: &secret,
+        random: &random,
+        options: options.as_bytes(),
+        username: b"fixture",
+        password: b"fixture-password",
+        peer_info: peer_info.as_bytes(),
     };
     let client = [1, 2, 3, 4, 5, 6, 7, 8];
     let server = [8, 7, 6, 5, 4, 3, 2, 1];

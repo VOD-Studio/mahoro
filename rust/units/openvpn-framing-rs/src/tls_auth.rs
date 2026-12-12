@@ -47,6 +47,16 @@ impl Digest {
         }
     }
 
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::Md5 => "MD5",
+            Self::Sha1 => "SHA1",
+            Self::Sha256 => "SHA256",
+            Self::Sha384 => "SHA384",
+            Self::Sha512 => "SHA512",
+        }
+    }
+
     pub(crate) fn sign(&self, key: &[u8], parts: &[&[u8]], output: &mut [u8]) {
         match self {
             Self::Md5 => sign::<Hmac<Md5>>(key, parts, output),

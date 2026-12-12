@@ -210,6 +210,17 @@ cmp "$unit/tests/go-cipher-policy.tsv" "$scratch/go-cipher-policy.tsv"
 
 ## Initial TLS negotiation
 
+`client_options` formats the install profile's key-method options and peer metadata. Seven pinned Go fixtures cover TCP and UDP, all seven ciphers, digest normalization, the compression advertisement, sorted custom fields and built-in field precedence. The TLS loopback verifies this text in the actual key-method record for both AEAD and CBC.
+
+```sh
+unit="$PWD/rust/units/openvpn-framing-rs"
+mkdir -p "$PWD/target/mahoro-parity-tmp"
+scratch=$(mktemp -d "$PWD/target/mahoro-parity-tmp/openvpn-client-options.XXXXXX")
+TMPDIR="$scratch" GOTMPDIR="$scratch" GOPROXY=off go -C reference/mihomo \
+  run -mod=readonly "$unit/tests/client-options-reference.go" > "$scratch/go-client-options.json"
+cmp "$unit/tests/go-client-options.json" "$scratch/go-client-options.json"
+```
+
 `negotiation::negotiate_initial` exchanges the key-method record and PUSH_REQUEST on an authenticated TLS stream, merges the assigned addresses, selects the peer's cipher and derives the initial AEAD or CBC channel. CBC uses HMAC-SHA256 by default. `negotiate_initial_with_auth` accepts a configured digest. Eight TCP and four UDP pinned loopbacks negotiate AES-192-CBC, exchange data in both directions and cover default SHA256 and explicit SHA512. The pinned Go TLS fixture verifies AES-192-GCM in both directions after segmented IPv4/IPv6 configuration and a coalesced deferred-auth notice. The same `tcp_control` test command covers both TLS versions and all four outer protection modes. The negotiated keys protect real data frames on the same TCP connection as TLS control. The pinned Go packet mux receives Rust's data frame, while Rust routes a server data frame and preserves the interleaved TLS control bytes for the next read.
 
 ## UDP control and data
