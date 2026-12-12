@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::cipher_policy::{CipherPolicy, DataCipher};
 use crate::data_channel::DataChannel;
+use crate::data_payload::{DataPayload, PING_PACKET, PayloadCodec};
 use crate::key_method::{ClientRecord, ServerRecord, derive_client_keys};
 use crate::push::{PushReply, PushStream};
 use crate::{SessionId, invalid};
@@ -17,6 +18,27 @@ pub struct Negotiated {
     pub data: DataChannel,
     pub auth_pending_timeout: Option<Duration>,
     pub control_remainder: Vec<u8>,
+    payload: PayloadCodec,
+}
+
+impl Negotiated {
+    pub fn encrypt_packet(&mut self, packet: &[u8]) -> io::Result<Vec<u8>> {
+        self.data.encrypt(&self.payload.encode(packet))
+    }
+
+    pub fn encrypt_ping(&mut self) -> io::Result<Vec<u8>> {
+        self.data.encrypt(&PING_PACKET)
+    }
+
+    pub fn decrypt_packet(&mut self, packet: &[u8]) -> io::Result<DataPayload> {
+        self.payload.decode(self.data.decrypt(packet)?)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NegotiationOptions<'a> {
+    pub auth: &'a str,
+    pub comp_lzo: bool,
 }
 
 /// Exchanges the initial key-method record and PUSH_REQUEST over an authenticated TLS stream.
@@ -37,6 +59,28 @@ pub fn negotiate_initial_with_auth(
     record: &ClientRecord<'_>,
     policy: &CipherPolicy<'_>,
     auth: &str,
+    client_session: SessionId,
+    server_session: SessionId,
+) -> io::Result<Negotiated> {
+    negotiate_initial_with_options(
+        tls,
+        record,
+        policy,
+        NegotiationOptions {
+            auth,
+            ..NegotiationOptions::default()
+        },
+        client_session,
+        server_session,
+    )
+}
+
+/// Exchanges initial keys and configures data payload framing.
+pub fn negotiate_initial_with_options(
+    tls: &mut (impl Read + Write),
+    record: &ClientRecord<'_>,
+    policy: &CipherPolicy<'_>,
+    options: NegotiationOptions<'_>,
     client_session: SessionId,
     server_session: SessionId,
 ) -> io::Result<Negotiated> {
@@ -78,7 +122,7 @@ pub fn negotiate_initial_with_auth(
         server_session,
         cipher.key_length(),
     )?;
-    let data = DataChannel::new(&keys, cipher, auth, Some(push.peer_id), 0)?;
+    let data = DataChannel::new(&keys, cipher, options.auth, Some(push.peer_id), 0)?;
     let auth_pending_timeout = pushes.auth_pending_timeout();
     Ok(Negotiated {
         push,
@@ -86,6 +130,7 @@ pub fn negotiate_initial_with_auth(
         data,
         auth_pending_timeout,
         control_remainder: pushes.into_remainder(),
+        payload: PayloadCodec::new(options.comp_lzo),
     })
 }
 

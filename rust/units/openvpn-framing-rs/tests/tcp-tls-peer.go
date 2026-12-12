@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/transport/openvpn"
+	"github.com/rasky/go-lzo"
 )
 
 const serverName = "openvpn.fixture.test"
@@ -124,6 +125,10 @@ func main() {
 			dataAuth = openvpn.AuthSHA256
 		}
 	}
+	compLZO := ""
+	if negotiating && (os.Args[3] == "tcp-lzo" || os.Args[3] == "udp-lzo") {
+		compLZO = openvpn.CompLzoYes
+	}
 	if os.Args[2] == "12" {
 		tlsVersion = tls.VersionTLS12
 	}
@@ -134,7 +139,7 @@ func main() {
 	var lostResetAt time.Time
 	var packetIO openvpn.PacketIO
 	transport := openvpn.ProtoTCP
-	if negotiating && os.Args[3] == "udp-negotiate" {
+	if negotiating && (os.Args[3] == "udp-negotiate" || os.Args[3] == "udp-lzo") {
 		transport = openvpn.ProtoUDP
 		socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
@@ -211,7 +216,7 @@ func main() {
 		panic(err)
 	}
 	if negotiating {
-		if err := serveNegotiation(stream, mux, client, server, transport, dataCipher, dataAuth); err != nil {
+		if err := serveNegotiation(stream, mux, client, server, transport, dataCipher, dataAuth, compLZO); err != nil {
 			panic(err)
 		}
 		return
@@ -230,7 +235,7 @@ func main() {
 	}
 }
 
-func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, serverID openvpn.SessionID, transport, dataCipher, dataAuth string) error {
+func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, serverID openvpn.SessionID, transport, dataCipher, dataAuth, compLZO string) error {
 	var sources openvpn.KeySource2
 	var header [5]byte
 	if _, err := io.ReadFull(tlsStream, header[:]); err != nil {
@@ -247,8 +252,8 @@ func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, ser
 		}
 	}
 	const primary = openvpn.CipherAES128GCM
-	options := openvpn.InstallScriptOptionsString(transport, primary, dataAuth, "")
-	peerInfo := openvpn.InstallScriptPeerInfo(primary, []string{primary, dataCipher}, "", nil)
+	options := openvpn.InstallScriptOptionsString(transport, primary, dataAuth, compLZO)
+	peerInfo := openvpn.InstallScriptPeerInfo(primary, []string{primary, dataCipher}, compLZO, nil)
 	for _, expected := range []string{options, "fixture", "fixture-password", peerInfo} {
 		text, err := readFrame(tlsStream)
 		if err != nil || !bytes.Equal(text, []byte(expected+"\x00")) {
@@ -291,15 +296,43 @@ func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, ser
 	if err != nil {
 		return err
 	}
+	var ping []byte
+	if compLZO != "" {
+		wire, err := mux.ReadDataPacket(context.Background())
+		if err != nil {
+			return err
+		}
+		ping, err = channel.Decrypt(wire)
+		if err != nil || !openvpn.IsPingPacket(ping) {
+			return fmt.Errorf("expected OpenVPN data-channel ping: %v", err)
+		}
+	}
 	wire, err := mux.ReadDataPacket(context.Background())
 	if err != nil {
 		return err
 	}
 	plain, err := channel.Decrypt(wire)
-	if err != nil || !bytes.Equal(plain, []byte("client data key")) {
+	clientPayload, serverPayload := []byte("client data key"), []byte("server data key")
+	if compLZO != "" {
+		clientPayload = append([]byte{0xfa}, clientPayload...)
+		serverPayload = append([]byte{0x66}, lzo.Compress1X(bytes.Repeat(serverPayload, 60))...)
+		if len(serverPayload) >= 60*len("server data key") {
+			return fmt.Errorf("Go LZO fixture did not compress the packet")
+		}
+	}
+	if err != nil || !bytes.Equal(plain, clientPayload) {
 		return fmt.Errorf("client derived data key: %v", err)
 	}
-	response, err := channel.Encrypt([]byte("server data key"))
+	if len(ping) != 0 {
+		wire, err := channel.Encrypt(ping)
+		if err != nil {
+			return err
+		}
+		if err := mux.WriteDataPacket(context.Background(), wire); err != nil {
+			return err
+		}
+	}
+	response, err := channel.Encrypt(serverPayload)
 	if err != nil {
 		return err
 	}

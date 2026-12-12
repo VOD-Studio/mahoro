@@ -18,7 +18,7 @@ cmp "$unit/tests/go-wire.tsv" "$scratch/go-wire.tsv"
 cargo test --offline --manifest-path "$unit/Cargo.toml" --target-dir "$scratch/rust-target"
 ```
 
-Reliable delivery, TLS sessions, the data channel and the outbound adapter are separate work.
+The following sections cover reliable delivery, TLS sessions and the data channel. The daemon outbound adapter is pending.
 
 ## tls-crypt control protection
 
@@ -226,3 +226,9 @@ cmp "$unit/tests/go-client-options.json" "$scratch/go-client-options.json"
 ## UDP control and data
 
 `udp_control::UdpControl` drives the initial session on a connected UDP socket. It retransmits unacknowledged control messages at the pinned one-second interval and routes data packets alongside TLS control. The same control-stream test command covers four pinned UDP protection modes with TLS 1.2 or TLS 1.3. The loopback peer drops the first reset and first TLS control packet. Each run completes the push exchange and receives and authenticates data in both directions.
+
+## Data channel compression framing and ping
+
+`NegotiationOptions::comp_lzo` enables the `comp-lzo` data framing. `Negotiated::encrypt_packet` sends `0xfa` with the original IP bytes. `Negotiated::decrypt_packet` authenticates the record before removing the header or decoding a `0x66` LZO1X block. The decoder caps output at the maximum ordinary IPv6 packet length and reuses its scratch buffer. [Rust LZO decoder](https://docs.rs/lzo/0.1.4/lzo/fn.decompress_into.html)
+
+`Negotiated::encrypt_ping` sends an unframed ping. The receive path recognizes it before processing compression flags. The pinned Go TLS fixture verifies pings in both directions, an uncompressed Rust packet, and a compressed 900-byte Go payload over AEAD/TCP and CBC/UDP. The `tcp_control` command above runs both cases.

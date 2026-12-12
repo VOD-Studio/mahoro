@@ -9,8 +9,12 @@ use std::time::{Duration, Instant};
 use openvpn_framing_rs::cipher_policy::{CipherPolicy, DataCipher};
 use openvpn_framing_rs::client_control::{ClientControl, Protection};
 use openvpn_framing_rs::client_options::{Transport, install_options, install_peer_info};
+use openvpn_framing_rs::data_payload::DataPayload;
 use openvpn_framing_rs::key_method::{ClientRecord, RandomPair};
-use openvpn_framing_rs::negotiation::{negotiate_initial, negotiate_initial_with_auth};
+use openvpn_framing_rs::negotiation::{
+    NegotiationOptions, negotiate_initial, negotiate_initial_with_auth,
+    negotiate_initial_with_options,
+};
 use openvpn_framing_rs::tcp_control::TcpControl;
 use openvpn_framing_rs::tls_auth::TlsAuth;
 use openvpn_framing_rs::tls_crypt::{Role, TlsCrypt};
@@ -51,10 +55,10 @@ fn negotiates_openvpn_and_exchanges_interleaved_tcp_control_and_data() {
             let (mut go, stream) = connect(&peer, &[mode, version, "negotiate"], protection);
             exercise_exchange(
                 stream,
-                mode,
                 Transport::Tcp,
                 DataCipher::Aes192Gcm,
                 "",
+                false,
                 TcpControl::write_data,
                 read_tcp_data,
             );
@@ -73,10 +77,10 @@ fn retries_udp_reset_and_tls_control_packets_over_a_real_socket() {
         let (mut go, stream) = connect_udp(&peer, &[mode, version, "udp-negotiate"], protection);
         exercise_exchange(
             stream,
-            mode,
             Transport::Udp,
             DataCipher::Aes192Gcm,
             "",
+            false,
             UdpControl::write_data,
             UdpControl::read_data,
         );
@@ -94,10 +98,10 @@ fn negotiates_openvpn_cbc_and_exchanges_tcp_and_udp_data() {
             let (mut go, stream) = connect(&peer, &[mode, version, "negotiate", auth], protection);
             exercise_exchange(
                 stream,
-                mode,
                 Transport::Tcp,
                 DataCipher::Aes192Cbc,
                 auth,
+                false,
                 TcpControl::write_data,
                 read_tcp_data,
             );
@@ -114,15 +118,50 @@ fn negotiates_openvpn_cbc_and_exchanges_tcp_and_udp_data() {
             connect_udp(&peer, &[mode, version, "udp-negotiate", auth], protection);
         exercise_exchange(
             stream,
-            mode,
             Transport::Udp,
             DataCipher::Aes192Cbc,
             auth,
+            false,
             UdpControl::write_data,
             UdpControl::read_data,
         );
         assert!(go.wait().unwrap().success(), "CBC {mode} UDP TLS {version}");
     }
+}
+
+#[test]
+#[ignore = "set OPENVPN_TCP_TLS_GO_PEER to the pinned control and TLS peer"]
+fn exchanges_comp_lzo_packets_and_unframed_pings() {
+    let peer = std::env::var_os("OPENVPN_TCP_TLS_GO_PEER").unwrap();
+    let (mut tcp, stream) = connect(&peer, &["plain", "13", "tcp-lzo"], Protection::Plain);
+    exercise_exchange(
+        stream,
+        Transport::Tcp,
+        DataCipher::Aes192Gcm,
+        "",
+        true,
+        TcpControl::write_data,
+        read_tcp_data,
+    );
+    assert!(tcp.wait().unwrap().success());
+    let (mut udp, stream) = connect_udp(
+        &peer,
+        &["crypt", "12", "udp-lzo", "SHA1"],
+        Protection::Crypt(TlsCrypt::new(
+            &std::array::from_fn(|i| i as u8),
+            Role::Client,
+        )),
+    );
+    exercise_exchange(
+        stream,
+        Transport::Udp,
+        DataCipher::Aes192Cbc,
+        "SHA1",
+        true,
+        UdpControl::write_data,
+        UdpControl::read_data,
+    );
+    assert!(udp.wait().unwrap().success());
 }
 
 fn read_tcp_data(sock: &mut TcpControl<ShortIo>) -> io::Result<Vec<u8>> {
@@ -131,13 +170,14 @@ fn read_tcp_data(sock: &mut TcpControl<ShortIo>) -> io::Result<Vec<u8>> {
 
 fn exercise_exchange<T: Read + Write>(
     mut stream: StreamOwned<ClientConnection, T>,
-    mode: &str,
     transport: Transport,
     expected_cipher: DataCipher,
     auth: &str,
-    write_packet: impl FnOnce(&mut T, &[u8]) -> io::Result<()>,
-    read_packet: impl FnOnce(&mut T) -> io::Result<Vec<u8>>,
+    comp_lzo: bool,
+    write_packet: impl Fn(&mut T, &[u8]) -> io::Result<()>,
+    read_packet: impl Fn(&mut T) -> io::Result<Vec<u8>>,
 ) {
+    let mode = format!("{transport:?} {expected_cipher:?}");
     let secret = std::array::from_fn(|index| index as u8 + 1);
     let random = RandomPair {
         first: [0x11; 32],
@@ -148,8 +188,8 @@ fn exercise_exchange<T: Read + Write>(
         preferred: &[DataCipher::Aes128Gcm, expected_cipher],
         fallback: None,
     };
-    let options = install_options(transport, policy.primary, auth, false).unwrap();
-    let peer_info = install_peer_info(policy.primary, policy.preferred, false, &BTreeMap::new());
+    let options = install_options(transport, policy.primary, auth, comp_lzo).unwrap();
+    let peer_info = install_peer_info(policy.primary, policy.preferred, comp_lzo, &BTreeMap::new());
     let record = ClientRecord {
         pre_master: &secret,
         random: &random,
@@ -160,7 +200,16 @@ fn exercise_exchange<T: Read + Write>(
     };
     let client = [1, 2, 3, 4, 5, 6, 7, 8];
     let server = [8, 7, 6, 5, 4, 3, 2, 1];
-    let mut negotiated = if auth.is_empty() {
+    let mut negotiated = if comp_lzo {
+        negotiate_initial_with_options(
+            &mut stream,
+            &record,
+            &policy,
+            NegotiationOptions { auth, comp_lzo },
+            client,
+            server,
+        )
+    } else if auth.is_empty() {
         negotiate_initial(&mut stream, &record, &policy, client, server)
     } else {
         negotiate_initial_with_auth(&mut stream, &record, &policy, auth, client, server)
@@ -180,14 +229,24 @@ fn exercise_exchange<T: Read + Write>(
     );
     assert_eq!(negotiated.control_remainder, b"INFO", "{mode}");
 
-    let wire = negotiated.data.encrypt(b"client data key").unwrap();
+    if comp_lzo {
+        write_packet(&mut stream.sock, &negotiated.encrypt_ping().unwrap()).unwrap();
+    }
+    let wire = negotiated.encrypt_packet(b"client data key").unwrap();
     stream.write_all(b"client-control\0").unwrap();
     stream.flush().unwrap();
     write_packet(&mut stream.sock, &wire).unwrap();
+    let server_body = if comp_lzo {
+        let ping = read_packet(&mut stream.sock).unwrap();
+        assert_eq!(negotiated.decrypt_packet(&ping).unwrap(), DataPayload::Ping);
+        b"server data key".repeat(60)
+    } else {
+        b"server data key".to_vec()
+    };
     let payload = read_packet(&mut stream.sock).unwrap();
     assert_eq!(
-        negotiated.data.decrypt(&payload).unwrap(),
-        b"server data key",
+        negotiated.decrypt_packet(&payload).unwrap(),
+        DataPayload::Ip(server_body),
         "{mode}"
     );
     let mut remaining_text = [0; 11];
