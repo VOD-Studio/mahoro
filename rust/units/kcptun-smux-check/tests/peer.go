@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -14,15 +15,15 @@ import (
 	"github.com/metacubex/smux"
 )
 
-func config() kcptun.Config {
-	return kcptun.Config{Crypt: "null", MTU: 128, NoComp: true, AckNodelay: true}
+func config(compressed bool) kcptun.Config {
+	return kcptun.Config{Crypt: "null", MTU: 128, NoComp: !compressed, AckNodelay: true}
 }
 
 func localSocket() (net.PacketConn, error) {
 	return net.ListenPacket("udp4", "127.0.0.1:0")
 }
 
-func server() {
+func server(compressed bool) {
 	socket, err := localSocket()
 	if err != nil {
 		panic(err)
@@ -30,7 +31,7 @@ func server() {
 	fmt.Println(socket.LocalAddr())
 	done := make(chan error, 1)
 	go func() {
-		done <- kcptun.NewServer(config()).Serve(socket, func(conn net.Conn) {
+		done <- kcptun.NewServer(config(compressed)).Serve(socket, func(conn net.Conn) {
 			defer conn.Close()
 			conn.SetDeadline(time.Now().Add(8 * time.Second))
 			fmt.Printf("opened %d\n", conn.(*smux.Stream).ID())
@@ -48,7 +49,6 @@ func server() {
 }
 
 func exchange(stream *smux.Stream, length int, marker byte) error {
-	defer stream.Close()
 	stream.SetDeadline(time.Now().Add(8 * time.Second))
 	payload := make([]byte, length)
 	for index := range payload {
@@ -64,12 +64,12 @@ func exchange(stream *smux.Stream, length int, marker byte) error {
 	return nil
 }
 
-func client(target string) {
+func client(target string, compressed bool) {
 	address, err := net.ResolveUDPAddr("udp4", target)
 	if err != nil || !address.IP.IsLoopback() {
 		panic("the fixture requires a loopback UDP address")
 	}
-	client := kcptun.NewClient(config())
+	client := kcptun.NewClient(config(compressed))
 	defer client.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
@@ -93,15 +93,33 @@ func client(target string) {
 			panic(err)
 		}
 	}
+	if err := first.Close(); err != nil {
+		panic(err)
+	}
+	fmt.Printf("closed %d\n", first.ID())
+	commands := bufio.NewReader(os.Stdin)
+	if command, err := commands.ReadString('\n'); err != nil || command != "continue\n" {
+		panic("expected Rust to confirm the first stream closed")
+	}
+	if err := exchange(second, 117, 209); err != nil {
+		panic(err)
+	}
+	if err := second.Close(); err != nil {
+		panic(err)
+	}
 	fmt.Printf("echoed %d %d\n", first.ID(), second.ID())
+	if _, err := io.Copy(io.Discard, commands); err != nil {
+		panic(err)
+	}
 }
 
 func main() {
+	compressed := os.Args[2] == "snappy"
 	switch os.Args[1] {
 	case "server":
-		server()
+		server(compressed)
 	case "client":
-		client(os.Args[2])
+		client(os.Args[3], compressed)
 	default:
 		panic("expected server or client")
 	}

@@ -13,10 +13,16 @@ use tokio::io::{
 };
 use tokio::net::UdpSocket;
 use tokio::process::Command;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{interval, timeout};
 
 include!(concat!(env!("OUT_DIR"), "/smux_fixture.rs"));
+
+#[path = "support/snappy.rs"]
+mod snappy;
+
+use snappy::SnappyIo;
 
 const CONVERSATION: u32 = 0xf172_a93c;
 const TEST_TIMEOUT: Duration = Duration::from_secs(8);
@@ -109,10 +115,13 @@ fn start_carrier(
     Ok((stream, tokio::spawn(drive_carrier(socket, route, driver))))
 }
 
-fn go_peer(mode: &str) -> Command {
+fn go_peer(mode: &str, compressed: bool) -> Command {
     let program = env::var_os("KCPTUN_GO_SMUX_PEER").expect("set KCPTUN_GO_SMUX_PEER");
     let mut command = Command::new(program);
-    command.arg(mode).kill_on_drop(true).stdout(Stdio::piped());
+    command
+        .args([mode, if compressed { "snappy" } else { "raw" }])
+        .kill_on_drop(true)
+        .stdout(Stdio::piped());
     command
 }
 
@@ -132,17 +141,22 @@ async fn echo(
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires the pinned Go Kcptun peer; see README.md"]
-async fn native_smux_opens_two_streams_on_the_pinned_kcptun_server() {
+async fn rust_client(compressed: bool) {
     timeout(TEST_TIMEOUT, async {
-        let mut peer = go_peer("server").stdin(Stdio::piped()).spawn().unwrap();
+        let mut peer = go_peer("server", compressed)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
         let mut lines = BufReader::new(peer.stdout.take().unwrap()).lines();
         let target: SocketAddr = lines.next_line().await.unwrap().unwrap().parse().unwrap();
         assert!(target.ip().is_loopback());
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let (stream, carrier) = start_carrier(socket, Some(target)).unwrap();
-        let session = smux::ClientSession::start(stream);
+        let session = if compressed {
+            smux::ClientSession::start(SnappyIo::new(stream))
+        } else {
+            smux::ClientSession::start(stream)
+        };
         let mut first = session.reserve().unwrap().open().await.unwrap();
         let mut second = session.reserve().unwrap().open().await.unwrap();
         tokio::try_join!(echo(&mut first, 497, 17), echo(&mut second, 5719, 103)).unwrap();
@@ -166,35 +180,70 @@ async fn native_smux_opens_two_streams_on_the_pinned_kcptun_server() {
     .expect("Rust SMUX client or pinned Kcptun server stalled");
 }
 
-#[tokio::test]
-#[ignore = "requires the pinned Go Kcptun peer; see README.md"]
-async fn pinned_kcptun_client_opens_two_streams_on_the_native_smux_server() {
+async fn go_client(compressed: bool) {
     timeout(TEST_TIMEOUT, async {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = socket.local_addr().unwrap();
         let (stream, carrier) = start_carrier(socket, None).unwrap();
-        let server = tokio::spawn(smux::serve(stream, |stream| async {
-            let (mut read, mut write) = tokio::io::split(stream);
-            tokio::io::copy(&mut read, &mut write).await.unwrap();
-        }));
-        let output = go_peer("client")
+        let (send_closed, mut closed) = mpsc::channel(2);
+        let handle = move |stream| {
+            let send_closed = send_closed.clone();
+            async move {
+                let (mut read, mut write) = tokio::io::split(stream);
+                let size = tokio::io::copy(&mut read, &mut write).await.unwrap();
+                send_closed.send(size).await.unwrap();
+            }
+        };
+        let server = if compressed {
+            tokio::spawn(smux::serve(SnappyIo::new(stream), handle))
+        } else {
+            tokio::spawn(smux::serve(stream, handle))
+        };
+        let mut peer = go_peer("client", compressed)
             .arg(target.to_string())
-            .stderr(Stdio::piped())
-            .output()
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(peer.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), "closed 3");
+        assert_eq!(closed.recv().await.unwrap(), 497);
+        peer.stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"continue\n")
             .await
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            String::from_utf8(output.stdout).unwrap().trim(),
-            "echoed 3 5"
-        );
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), "echoed 3 5");
+        assert_eq!(closed.recv().await.unwrap(), 5719 + 117);
+        drop(peer.stdin.take());
+        assert!(peer.wait().await.unwrap().success());
         server.abort();
         carrier.abort();
     })
     .await
     .expect("pinned Kcptun client or Rust SMUX server stalled");
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Go Kcptun peer; see README.md"]
+async fn native_smux_opens_two_streams_on_the_pinned_kcptun_server() {
+    rust_client(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Go Kcptun peer; see README.md"]
+async fn pinned_kcptun_client_opens_two_streams_on_the_native_smux_server() {
+    go_client(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Go Kcptun peer; see README.md"]
+async fn native_smux_over_snappy_interoperates_with_the_default_kcptun_server() {
+    rust_client(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Go Kcptun peer; see README.md"]
+async fn default_kcptun_client_interoperates_with_native_snappy_and_smux() {
+    go_client(true).await;
 }

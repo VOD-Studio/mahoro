@@ -12,6 +12,7 @@ description = "Pinned Go differential for Mahoro's native SMUX v1 over Kcptun"
 [dev-dependencies]
 bytes = "1.12.2"
 kcptun-rs = { path = "../kcptun-rs" }
+kcptun-snappy-rs = { path = "../kcptun-snappy-rs" }
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 
