@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
 
 use crate::socks::socks_addr_to_metadata;
-use crate::trojan::{DatagramInput, relay_sing_tcp_with_routes, route_datagrams};
+use crate::trojan::{DatagramInput, relay_sing_tcp_with_routes, route_datagrams_current};
 use crate::{CurrentTunnel, ProxyConnection, ProxyRoute};
 
 pub async fn handle_request(
@@ -40,7 +41,6 @@ pub async fn handle_request(
         metadata.raw_src_addr = Some(crate::canonical_socket_addr(connection.peer));
         metadata
     };
-    let tunnel = current_tunnel();
     match request {
         Request::Connect(target, mut stream) => {
             relay_sing_tcp_with_routes(
@@ -48,7 +48,7 @@ pub async fn handle_request(
                 metadata(&target),
                 mux,
                 connection,
-                tunnel,
+                current_tunnel(),
                 Some(current_tunnel),
             )
             .await
@@ -66,7 +66,9 @@ pub async fn handle_request(
             };
             tokio::select! {
                 result = write_back => result,
-                result = route_datagrams(ShadowQuicInput(&datagrams), metadata, tunnel, replies) => result,
+                result = route_datagrams_current(
+                    ShadowQuicInput(&datagrams), metadata, || Cow::Owned(current_tunnel()), replies,
+                ) => result,
             }
         }
     }
