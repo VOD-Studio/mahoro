@@ -222,6 +222,7 @@ where
                     return;
                 };
                 set_target(&mut metadata, target);
+                let tunnel = mux.child_tunnel(tunnel);
                 let _ = relay_request(child, metadata, command, mux, tunnel).await;
             }
         })
@@ -276,7 +277,10 @@ where
     } else {
         metadata.network = Network::Udp;
         metadata.host.clear();
-        relay_datagrams(stream, metadata, tunnel, DatagramFormat::Trojan).await
+        relay_datagrams_current(stream, metadata, DatagramFormat::Trojan, || {
+            mux.datagram_tunnel(&tunnel)
+        })
+        .await
     }
 }
 
