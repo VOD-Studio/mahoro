@@ -2,10 +2,12 @@
 """Compare weakly typed proxy-group options, controller views, and live routing."""
 
 import argparse
+from contextlib import ExitStack
 from pathlib import Path
 import runpy
 import socketserver
 import tempfile
+import time
 
 
 ctl = runpy.run_path(str(Path(__file__).with_name("proxy-provider-parity.py")))
@@ -102,10 +104,21 @@ rules: ["MATCH,Included"]
             if diagnostic:
                 assert diagnostic in body["message"], (diagnostic, body)
 
-        with ctl["proxy_client"](mixed, target, "socks5") as stream:
-            stream.sendall(b"ping")
-            with stream.makefile("rb") as data:
-                assert data.read(4) == b"pong"
+        deadline = time.monotonic() + 5
+        with ExitStack() as routed:
+            while True:
+                try:
+                    with ExitStack() as opening:
+                        stream = opening.enter_context(ctl["proxy_client"](mixed, target, "socks5"))
+                        stream.sendall(b"ping")
+                        with stream.makefile("rb") as data:
+                            assert data.read(4) == b"pong"
+                        routed.enter_context(opening.pop_all())
+                    break
+                except (OSError, AssertionError):
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.025)
             connections = request("GET", "/connections")[2]["connections"]
             port = str(stream.getsockname()[1])
             tracked = next(conn for conn in connections if conn["metadata"]["sourcePort"] == port)
