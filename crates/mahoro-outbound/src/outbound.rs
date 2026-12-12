@@ -2897,10 +2897,9 @@ impl VmessAdapter {
     ) -> Result<(), String> {
         let mirror = tlsmirror::Client::decode(fields)?;
         let host = v2ray_tls_host(&self.network, &self.server);
-        let gun = matches!(self.network, StreamNetwork::Grpc { .. });
         let (mut layer, name, key) = if let Some(shadow) = parse_shadow_tls(fields)? {
             (TlsLayer::ShadowTls(shadow), "ShadowTLS", "shadow-tls-opts")
-        } else if let Some(restls) = parse_restls(fields, gun)? {
+        } else if let Some(restls) = parse_restls(fields, true)? {
             (TlsLayer::Restls(restls), "Restls", "restls-opts")
         } else if let Some(jls) = parse_v2ray_jls(fields, host, &self.network, ProxyType::Vmess)? {
             (jls, "JLS", "jls-opts")
@@ -2961,7 +2960,8 @@ impl VmessAdapter {
                 name,
             )?;
         }
-        if gun && let TlsLayer::Restls(restls) = layer {
+        if let TlsLayer::Restls(restls) = layer {
+            tls.ech = None;
             layer = TlsLayer::Restls(restls_for_carrier(restls, tls, &self.network)?);
         }
         self.tls_layer = Arc::new(layer);

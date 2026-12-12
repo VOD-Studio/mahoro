@@ -127,7 +127,7 @@ def exercise(binary, backend, cover_sessions, certificate, target, echo, network
                 if case == "trusted-cover" and network == "tcp":
                     del node["network"], node["servername"]
                     node.update({"server": "localhost", "packet-encoding": "packetaddr"})
-                if case == "trusted-cover" and node["network"] in ("http", "h2", "xhttp"):
+                if case == "trusted-cover" and node.get("network") in ("http", "h2", "xhttp"):
                     node["packet-encoding"] = "packetaddr"
                 if case == "cert-name":
                     node.update({"servername": "restls.fixture.test", "name-cert-verify": "localhost"})
@@ -135,7 +135,8 @@ def exercise(binary, backend, cover_sessions, certificate, target, echo, network
         if network == "tcp":
             capture, port = tls["capture_client_hello"](stack, backend, "chrome_psk_shuffle")
             captures["wrong-pin"] = capture
-            nodes.append(config_node(network, port, hint, "", "00" * 32) | {"name": "wrong-pin"})
+            nodes.append(node_factory(network, port, hint, "", "00" * 32) | {"name": "wrong-pin"})
+        protocol = nodes[0]["type"].upper()
         settings = {
             "mixed-port": mixed, "mode": "rule", "log-level": "warning",
             "tls": {"custom-certifactes": [cert]},
@@ -175,7 +176,8 @@ def exercise(binary, backend, cover_sessions, certificate, target, echo, network
                     with ExitStack() as association:
                         sock = udp["start_client"](association, seconds=3)
                         try:
-                            udp["exchange"](sock, mixed, udp["target"](LOOPBACK, echo), b"verified VLESS UDP")
+                            udp["exchange"](sock, mixed, udp["target"](LOOPBACK, echo),
+                                            f"verified {protocol} UDP".encode())
                         except TimeoutError as error:
                             failure = error
                 hello, _ = capture.hellos.get(timeout=5)
@@ -195,7 +197,7 @@ def exercise(binary, backend, cover_sessions, certificate, target, echo, network
                     raise AssertionError((binary, network, hint, name, "traffic failed")) from failure
                 print(f"{binary}: {network}/{hint}/{name} retry after a completed TLS handshake", flush=True)
         assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
-    print(f"{binary}: VLESS Restls {network}/{hint} passed {len(observed)} wire and traffic cases", flush=True)
+    print(f"{binary}: {protocol} Restls {network}/{hint} passed {len(observed)} wire and traffic cases", flush=True)
     return observed
 
 
