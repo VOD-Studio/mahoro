@@ -33,6 +33,8 @@ pub struct Session {
     remote_window: u16,
     next_send: u32,
     next_receive: u32,
+    written_bytes: u64,
+    transmitted_bytes: u64,
     queued: VecDeque<Vec<u8>>,
     in_flight: VecDeque<Outgoing>,
     reordered: HashMap<u32, Vec<u8>>,
@@ -180,6 +182,8 @@ impl Session {
             remote_window: INITIAL_REMOTE_WINDOW,
             next_send: 0,
             next_receive: 0,
+            written_bytes: 0,
+            transmitted_bytes: 0,
             queued: VecDeque::new(),
             in_flight: VecDeque::new(),
             reordered: HashMap::new(),
@@ -237,7 +241,12 @@ impl Session {
             written += chunk.len();
             self.queued.push_back(chunk.to_vec());
         }
+        self.written_bytes = self.written_bytes.wrapping_add(written as u64);
         written
+    }
+
+    pub(crate) fn send_offsets(&self) -> (u64, u64) {
+        (self.written_bytes, self.transmitted_bytes)
     }
 
     pub fn pending_segments(&self) -> usize {
@@ -511,6 +520,7 @@ impl Session {
                 }
             } else {
                 outgoing.resend_delay = self.retransmission.rto;
+                self.transmitted_bytes = self.transmitted_bytes.wrapping_add(payload.len() as u64);
             }
             outgoing.sent_at = Some(now);
             outgoing.resend_at = now.wrapping_add(outgoing.resend_delay);

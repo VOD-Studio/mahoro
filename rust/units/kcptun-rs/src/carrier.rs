@@ -57,6 +57,12 @@ impl PacketSession {
         self.session.set_ack_no_delay(enabled);
     }
 
+    /// Configure the KCP delay mode, interval, and fast ACK threshold.
+    pub fn tune_retransmission(&mut self, no_delay: bool, interval_ms: u32, fast_resend: u32) {
+        self.session
+            .tune_retransmission(no_delay, interval_ms, fast_resend);
+    }
+
     pub fn write(&mut self, input: &[u8]) -> usize {
         self.session.write(input)
     }
@@ -67,6 +73,10 @@ impl PacketSession {
 
     pub fn pending_segments(&self) -> usize {
         self.session.pending_segments()
+    }
+
+    pub(crate) fn send_offsets(&self) -> (u64, u64) {
+        self.session.send_offsets()
     }
 
     /// Process one UDP datagram and return the immediate outgoing packets in wire order.

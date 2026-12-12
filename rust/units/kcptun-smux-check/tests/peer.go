@@ -23,7 +23,7 @@ func localSocket() (net.PacketConn, error) {
 	return net.ListenPacket("udp4", "127.0.0.1:0")
 }
 
-func server(compressed bool, streamTimeout time.Duration) {
+func server(configuration kcptun.Config, streamTimeout time.Duration) {
 	socket, err := localSocket()
 	if err != nil {
 		panic(err)
@@ -31,7 +31,7 @@ func server(compressed bool, streamTimeout time.Duration) {
 	fmt.Println(socket.LocalAddr())
 	done := make(chan error, 1)
 	go func() {
-		done <- kcptun.NewServer(config(compressed)).Serve(socket, func(conn net.Conn) {
+		done <- kcptun.NewServer(configuration).Serve(socket, func(conn net.Conn) {
 			defer conn.Close()
 			conn.SetDeadline(time.Now().Add(streamTimeout))
 			fmt.Printf("opened %d\n", conn.(*smux.Stream).ID())
@@ -128,9 +128,15 @@ func main() {
 	compressed := os.Args[2] == "snappy"
 	switch os.Args[1] {
 	case "server":
-		server(compressed, 8*time.Second)
+		server(config(compressed), 8*time.Second)
 	case "keepalive-server":
-		server(compressed, 24*time.Second)
+		server(config(compressed), 24*time.Second)
+	case "connected-aes-server":
+		server(kcptun.Config{Key: "async-kcptun-fixture", NoComp: !compressed}, 8*time.Second)
+	case "connected-aes-no-fec-server":
+		server(kcptun.Config{
+			Key: "async-kcptun-fixture", NoComp: !compressed, DataShard: -1, ParityShard: -1,
+		}, 8*time.Second)
 	case "client":
 		client(os.Args[3], compressed, false)
 	case "large-client":

@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use kcptun_rs::carrier::PacketSession;
 use kcptun_rs::fec::{Packet, Shard};
-use kcptun_rs::packet::PlaintextEnvelope;
+use kcptun_rs::packet::{PacketEnvelope, PlaintextEnvelope};
+use kcptun_rs::udp::{KcpStream, UdpStreamOptions};
 use kcptun_rs::wire::Segment;
 use kcptun_snappy_rs::Decoder;
 use tokio::io::{
@@ -33,6 +34,7 @@ const KCPTUN_FRAME_SIZE: NonZeroU16 = NonZeroU16::new(8192).unwrap();
 const PING_INTERVAL: Duration = Duration::from_secs(10);
 const IDLE_INTERVAL: Duration = Duration::from_secs(30);
 const NOP_HEADER: [u8; 8] = [1, 3, 0, 0, 0, 0, 0, 0];
+const UDP_FIXTURE_KEY: &[u8] = b"async-kcptun-fixture";
 
 #[derive(Default)]
 struct WireTrace {
@@ -168,10 +170,15 @@ async fn echo(
     let payload: Vec<_> = (0..length)
         .map(|index| marker.wrapping_add((index * 73 + index / 16) as u8))
         .collect();
-    stream.write_all(&payload).await?;
-    stream.flush().await?;
     let mut returned = vec![0; length];
-    stream.read_exact(&mut returned).await?;
+    let (mut read, mut write) = tokio::io::split(stream);
+    tokio::try_join!(
+        async {
+            write.write_all(&payload).await?;
+            write.flush().await
+        },
+        read.read_exact(&mut returned),
+    )?;
     assert_eq!(returned, payload);
     Ok(())
 }
@@ -186,7 +193,13 @@ async fn rust_client(compressed: bool) {
         let target: SocketAddr = lines.next_line().await.unwrap().unwrap().parse().unwrap();
         assert!(target.ip().is_loopback());
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let (stream, carrier) = start_carrier(socket, Some(target), None).unwrap();
+        socket.connect(target).await.unwrap();
+        let stream = KcpStream::start(
+            socket,
+            kcp(CONVERSATION).unwrap(),
+            UdpStreamOptions::default(),
+        )
+        .unwrap();
         let session = if compressed {
             smux::ClientSession::start(SnappyIo::new(stream))
         } else {
@@ -209,7 +222,6 @@ async fn rust_client(compressed: bool) {
         assert_eq!(lines.next_line().await.unwrap().unwrap(), "closed 5");
         drop(peer.stdin.take());
         assert!(peer.wait().await.unwrap().success());
-        carrier.abort();
     })
     .await
     .expect("Rust SMUX client or pinned Kcptun server stalled");
@@ -281,6 +293,64 @@ async fn native_smux_over_snappy_interoperates_with_the_default_kcptun_server() 
 #[ignore = "requires the pinned Go Kcptun peer; see README.md"]
 async fn default_kcptun_client_interoperates_with_native_snappy_and_smux() {
     go_client(true).await;
+}
+
+async fn connected_aes_echo(with_fec: bool) {
+    timeout(TEST_TIMEOUT, async {
+        let mode = if with_fec {
+            "connected-aes-server"
+        } else {
+            "connected-aes-no-fec-server"
+        };
+        let mut peer = go_peer(mode, with_fec)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(peer.stdout.take().unwrap()).lines();
+        let target: SocketAddr = lines.next_line().await.unwrap().unwrap().parse().unwrap();
+        assert!(target.ip().is_loopback());
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(target).await.unwrap();
+        let envelope = PacketEnvelope::from_crypt("aes", UDP_FIXTURE_KEY).unwrap();
+        let mut packet_session = PacketSession::new(
+            CONVERSATION,
+            1350,
+            128,
+            512,
+            envelope,
+            with_fec.then_some((10, 3)),
+        )
+        .unwrap();
+        packet_session.tune_retransmission(false, 30, 2);
+        let stream = KcpStream::start(socket, packet_session, UdpStreamOptions::default()).unwrap();
+        let session = if with_fec {
+            smux::ClientSession::start_with_options(SnappyIo::new(stream), kcptun_options())
+        } else {
+            smux::ClientSession::start_with_options(stream, kcptun_options())
+        };
+        let mut child = session.reserve().unwrap().open().await.unwrap();
+        echo(&mut child, 497, 17).await.unwrap();
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), "opened 3");
+        echo(&mut child, 196_627, 103).await.unwrap();
+        child.shutdown().await.unwrap();
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), "closed 3");
+        drop(peer.stdin.take());
+        assert!(peer.wait().await.unwrap().success());
+    })
+    .await
+    .expect("connected AES carrier or pinned Kcptun server stalled");
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Go Kcptun peer; see README.md"]
+async fn connected_aes_carrier_echoes_through_pinned_kcptun_default_fec_and_snappy() {
+    connected_aes_echo(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Go Kcptun peer; see README.md"]
+async fn connected_aes_carrier_echoes_through_pinned_kcptun_without_fec() {
+    connected_aes_echo(false).await;
 }
 
 fn data_frame_sizes(mut wire: &[u8]) -> Vec<usize> {

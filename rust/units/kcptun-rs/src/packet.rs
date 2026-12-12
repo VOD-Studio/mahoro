@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 const NONCE_LEN: usize = 16;
 const CRC_LEN: usize = 4;
 const CHECKSUM_OVERHEAD: usize = NONCE_LEN + CRC_LEN;
-const MAX_UDP_MTU: u16 = 1500;
+pub(crate) const MAX_UDP_MTU: u16 = 1500;
 const MIN_KCP_MTU: u16 = 50;
 const AES_IV: [u8; 16] = [
     167, 115, 79, 156, 18, 172, 27, 1, 164, 21, 242, 193, 252, 120, 230, 107,

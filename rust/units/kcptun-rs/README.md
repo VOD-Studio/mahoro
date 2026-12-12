@@ -100,4 +100,20 @@ KCPTUN_GO_FEC_VECTORS="$scratch/fec-vectors.json" KCPTUN_GO_FEC_PEER="$scratch/f
 
 The packet gate also checks the combined full-size MTU, exact output ordering for an original ACK followed by a recovered ACK and parity, and seven local pinned Go transfers. Those cover `null`, `none`, and `aes` with FEC both disabled and enabled, plus one missing data shard in each direction under `none` with FEC. The Go counter and Rust echo verify the loss case.
 
-Future transport work includes automatic shard-ratio detection, out-of-band packets, the Go GF(2¹⁶) mode, packet pacing, config diagnostics, other packet ciphers, pooling, and runtime integration with SMUX and Snappy.
+## Connected UDP byte stream
+
+`udp::KcpStream::start` takes ownership of a connected Tokio UDP socket and a configured `PacketSession`. It exposes `AsyncRead` and `AsyncWrite`, with a 64 KiB application buffer and up to 8 KiB of staged data in each direction in addition to KCP's windows. A full application read buffer leaves the UDP input and the KCP timer active. The update interval defaults to 30 ms. The caller can set a receive-idle timeout, renewed by valid peer datagrams. Terminal errors reach pending byte-stream operations and release the socket.
+
+`flush` waits for the first UDP transmission of every written byte. Write shutdown waits for acknowledgment and leaves the receive half open. The KCP packet stream has no FIN. Drop cancels the UDP driver, so callers that need acknowledged delivery use write shutdown before dropping the stream.
+
+The native UDP gate checks a withheld initial datagram and its retransmission, delivery after write shutdown, completion of a flush immediately followed by drop, reverse-direction transfer while the application read buffer is full, the idle error, and socket release. The pinned Go Kcptun server also echoes 497-byte and 196,627-byte payloads through the connected Rust carrier and SMUX v1. One profile uses default AES, 10+3 FEC, and Snappy. A second profile uses AES with FEC and compression disabled. [Pinned Go replay](../kcptun-smux-check/README.md)
+
+```sh
+scratch_parent="$PWD/target/mahoro-parity-tmp"
+mkdir -p "$scratch_parent"
+scratch=$(mktemp -d "$scratch_parent/kcptun-udp.XXXXXX")
+TMPDIR="$scratch" CARGO_TARGET_DIR="$scratch/rust-target" \
+  cargo test --offline --manifest-path rust/units/kcptun-rs/Cargo.toml --test udp
+```
+
+Future transport work includes packet pacing and rate limits, automatic shard-ratio detection, out-of-band packets, the Go GF(2¹⁶) mode, config diagnostics, other packet ciphers, UDP listener ownership, pooling, and daemon integration with SMUX and Snappy.
