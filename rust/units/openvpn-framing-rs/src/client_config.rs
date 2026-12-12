@@ -1,6 +1,7 @@
 //! OpenVPN install-profile settings and inline control keys.
 
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cipher_policy::DataCipher;
@@ -166,6 +167,15 @@ impl<'a> ClientConfig<'a> {
             ping_restart,
             transition_window,
         })
+    }
+}
+
+impl PreparedClient<'_> {
+    pub fn tls_config(
+        &self,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> io::Result<crate::client_tls::ClientTls> {
+        crate::client_tls::ClientTls::new(self.ca, self.identity, provider)
     }
 }
 

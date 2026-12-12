@@ -12,7 +12,7 @@ use openvpn_framing_rs::cipher_policy::{CipherPolicy, DataCipher};
 use openvpn_framing_rs::client_control::{ClientControl, MAX_CONTROL_PAYLOAD, Protection};
 use openvpn_framing_rs::client_options::{Transport, install_options, install_peer_info};
 use openvpn_framing_rs::data_payload::DataPayload;
-use openvpn_framing_rs::key_method::{ClientRecord, RandomPair};
+use openvpn_framing_rs::key_method::ClientRandoms;
 use openvpn_framing_rs::negotiation::NegotiationOptions;
 use openvpn_framing_rs::tls_auth::TlsAuth;
 use openvpn_framing_rs::tls_crypt::{Role, TlsCrypt};
@@ -170,17 +170,13 @@ async fn exchange_rekey<C: SessionCarrier>(
     };
     let options = install_options(transport, policy.primary, auth, false).unwrap();
     let info = install_peer_info(policy.primary, policy.preferred, false, &BTreeMap::new());
-    let record = ClientRecord {
-        pre_master: &[0x6a; 48],
-        random: &RandomPair {
-            first: [0x18; 32],
-            second: [0x75; 32],
-        },
-        options: options.as_bytes(),
-        username: b"original",
-        password: b"original",
-        peer_info: info.as_bytes(),
-    };
+    let randoms = ClientRandoms::generate().unwrap();
+    let record = randoms.record(
+        options.as_bytes(),
+        info.as_bytes(),
+        b"original",
+        b"original",
+    );
     let start = Instant::now();
     client
         .renegotiate(
@@ -248,17 +244,13 @@ async fn negotiate_and_exchange<C: SessionCarrier>(
     };
     let options = install_options(transport, policy.primary, auth, false).unwrap();
     let peer_info = install_peer_info(policy.primary, policy.preferred, false, &BTreeMap::new());
-    let record = ClientRecord {
-        pre_master: &[0x5f; 48],
-        random: &RandomPair {
-            first: [0x28; 32],
-            second: [0x56; 32],
-        },
-        options: options.as_bytes(),
-        username: b"fixture",
-        password: b"fixture-password",
-        peer_info: peer_info.as_bytes(),
-    };
+    let randoms = ClientRandoms::generate().unwrap();
+    let record = randoms.record(
+        options.as_bytes(),
+        peer_info.as_bytes(),
+        b"fixture",
+        b"fixture-password",
+    );
     let mut client = AsyncClient::negotiate(
         carrier,
         tls,

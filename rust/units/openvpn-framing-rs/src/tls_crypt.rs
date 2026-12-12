@@ -60,6 +60,7 @@ pub enum Role {
     Server,
 }
 
+#[derive(Clone)]
 struct DirectionKeys {
     cipher: Zeroizing<[u8; 32]>,
     mac: Zeroizing<[u8; 32]>,
@@ -93,6 +94,7 @@ impl DirectionKeys {
     }
 }
 
+#[derive(Clone)]
 pub struct TlsCrypt {
     send: DirectionKeys,
     receive: DirectionKeys,

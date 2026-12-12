@@ -223,6 +223,10 @@ TMPDIR="$scratch" GOTMPDIR="$scratch" GOPROXY=off go -C reference/mihomo \
 cmp "$unit/tests/go-client-config.json" "$scratch/go-client-config.json"
 ```
 
+`PreparedClient::tls_config` uses the configured inline CA roots and verifies the server's certificate chain and TLS signatures. The pinned install profile leaves SNI disabled and uses full handshakes for new key epochs. When the profile has an identity, rustls presents that certificate and key. Native TLS 1.2 and 1.3 checks verify mutual authentication and rejection of an unrelated root. [Rustls chain verification](https://docs.rs/rustls/latest/rustls/client/fn.verify_server_cert_signed_by_trust_anchor.html)
+
+`ClientRandoms::generate` uses operating-system entropy for fresh key-method records. The live pinned rekey gate now uses those records for both the initial and the replacement epoch.
+
 ## Initial TLS negotiation
 
 `client_options` formats the install profile's key-method options and peer metadata. Seven pinned Go fixtures cover TCP and UDP, all seven ciphers, digest normalization, the compression advertisement, sorted custom fields and built-in field precedence. The TLS loopback verifies this text in the actual key-method record for both AEAD and CBC.

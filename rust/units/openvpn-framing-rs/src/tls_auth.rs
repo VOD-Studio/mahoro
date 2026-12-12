@@ -14,6 +14,7 @@ use crate::{ControlPacket, invalid};
 
 const HMAC_SLOT_LEN: usize = 64;
 
+#[derive(Clone, Copy)]
 pub(crate) enum Digest {
     Md5,
     Sha1,
@@ -76,6 +77,7 @@ fn sign<M: KeyInit + Mac>(key: &[u8], parts: &[&[u8]], output: &mut [u8]) {
     output.copy_from_slice(&mac.finalize().into_bytes());
 }
 
+#[derive(Clone)]
 pub struct TlsAuth {
     digest: Digest,
     send: Zeroizing<[u8; HMAC_SLOT_LEN]>,

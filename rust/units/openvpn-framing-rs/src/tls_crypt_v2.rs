@@ -9,6 +9,7 @@ use crate::{ControlOpcode, ControlPacket, invalid};
 
 const CLIENT_KEY_LABEL: &str = "OpenVPN tls-crypt-v2 client key";
 
+#[derive(Clone)]
 pub struct TlsCryptV2 {
     crypt: TlsCrypt,
     wrapped_key: Zeroizing<Vec<u8>>,

@@ -14,6 +14,7 @@ use crate::{ControlOpcode, ControlPacket, SessionId};
 
 pub const MAX_CONTROL_PAYLOAD: usize = 1100;
 
+#[derive(Clone)]
 pub enum Protection {
     Plain,
     Auth(TlsAuth),

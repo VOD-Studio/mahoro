@@ -9,6 +9,7 @@ pub mod cipher_policy;
 pub mod client_config;
 pub mod client_control;
 pub mod client_options;
+pub mod client_tls;
 pub mod data_aead;
 pub mod data_cbc;
 pub mod data_channel;

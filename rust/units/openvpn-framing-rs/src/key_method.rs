@@ -4,7 +4,7 @@ mod derive;
 
 use std::io;
 
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::invalid;
 pub use derive::{DirectionKeys, SessionKeys, derive_client_keys};
@@ -28,6 +28,55 @@ pub struct ClientRecord<'a> {
     pub username: &'a [u8],
     pub password: &'a [u8],
     pub peer_info: &'a [u8],
+}
+
+pub struct ClientRandoms {
+    pre_master: Zeroizing<[u8; PRE_MASTER_SIZE]>,
+    random: RandomPair,
+}
+
+impl ClientRandoms {
+    pub fn generate() -> io::Result<Self> {
+        let mut material = Self {
+            pre_master: Zeroizing::new([0; PRE_MASTER_SIZE]),
+            random: RandomPair {
+                first: [0; RANDOM_SIZE],
+                second: [0; RANDOM_SIZE],
+            },
+        };
+        for part in [
+            material.pre_master.as_mut_slice(),
+            material.random.first.as_mut_slice(),
+            material.random.second.as_mut_slice(),
+        ] {
+            getrandom::fill(part).map_err(io::Error::other)?;
+        }
+        Ok(material)
+    }
+
+    pub fn record<'a>(
+        &'a self,
+        options: &'a [u8],
+        peer_info: &'a [u8],
+        username: &'a [u8],
+        password: &'a [u8],
+    ) -> ClientRecord<'a> {
+        ClientRecord {
+            pre_master: &self.pre_master,
+            random: &self.random,
+            options,
+            username,
+            password,
+            peer_info,
+        }
+    }
+}
+
+impl Drop for ClientRandoms {
+    fn drop(&mut self) {
+        self.random.first.zeroize();
+        self.random.second.zeroize();
+    }
 }
 
 impl ClientRecord<'_> {
