@@ -242,6 +242,10 @@ cmp "$unit/tests/go-client-options.json" "$scratch/go-client-options.json"
 
 `udp_control::UdpControl` drives the initial session on a connected UDP socket. It retransmits unacknowledged control messages at the pinned one-second interval and routes data packets alongside TLS control. The same control-stream test command covers four pinned UDP protection modes with TLS 1.2 or TLS 1.3. The loopback peer drops the first reset and first TLS control packet. Each run completes the push exchange and receives and authenticates data in both directions.
 
+## Asynchronous TCP carrier
+
+`async_tcp_control::AsyncTcpControl` reports complete control records, data packets and peer reset events from an asynchronous TCP connection. The caller can select on reads while driving application I/O, then service pending acknowledgments. A native check cancels a read after one byte of a length prefix and then receives the full 65,535-byte packet. Eight pinned Go loopbacks use the carrier for verified TLS 1.2 or TLS 1.3 under all four protection modes, with 12 KiB transferred in each direction. Run the `async_tcp_control` target with the same `OPENVPN_TCP_TLS_GO_PEER` binary as `tcp_control`.
+
 ## Data channel compression framing and ping
 
 `NegotiationOptions::comp_lzo` enables the `comp-lzo` data framing. `Negotiated::encrypt_packet` sends `0xfa` with the original IP bytes. `Negotiated::decrypt_packet` authenticates the record before removing the header or decoding a `0x66` LZO1X block. The decoder caps output at the maximum ordinary IPv6 packet length and reuses its scratch buffer. [Rust LZO decoder](https://docs.rs/lzo/0.1.4/lzo/fn.decompress_into.html)
