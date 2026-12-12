@@ -185,12 +185,15 @@ fn pinned_go_wide_groups_match_native_parity_and_skip_unaligned_widths() {
         String::from_utf8_lossy(&result.stderr)
     );
     let probes: Vec<Probe> = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(probes.len(), 3);
-    for (probe, expected_profile) in
-        probes
-            .into_iter()
-            .zip([(254, 3, 162), (254, 3, 163), (252, 5, 98)])
-    {
+    assert_eq!(probes.len(), 6);
+    for (probe, expected_profile) in probes.into_iter().zip([
+        (254, 3, 162),
+        (254, 3, 163),
+        (252, 5, 98),
+        (1022, 3, 98),
+        (1022, 3, 99),
+        (2045, 3, 98),
+    ]) {
         assert_eq!((probe.data, probe.parity, probe.mtu), expected_profile);
         assert_eq!(probe.delivered, 2 * probe.data * (probe.mtu - 60) + 302);
         assert_eq!(probe.fec_recovered, 0);
@@ -201,7 +204,8 @@ fn pinned_go_wide_groups_match_native_parity_and_skip_unaligned_widths() {
             .into_iter()
             .map(|packet| (packet.sequence, packet))
             .collect();
-        let mut sender = Sender::new(probe.data, probe.parity).unwrap();
+        let mut sender =
+            Sender::with_datagram_limit(probe.data, probe.parity, probe.mtu - 36).unwrap();
         let aligned = (probe.mtu - 34).is_multiple_of(64);
         if !aligned {
             assert!(probe.fec_errors >= 2);
@@ -249,4 +253,27 @@ fn pinned_go_wide_groups_match_native_parity_and_skip_unaligned_widths() {
             }
         }
     }
+}
+
+#[test]
+fn larger_groups_share_the_previous_sender_work_budgets() {
+    for (data, parity, datagram_limit, supported) in [
+        (1022, 3, 62, true),
+        (2045, 3, 62, true),
+        (2045, 3, 1492, false),
+        (2045, 3, 61, false),
+        (3, 1024, 62, false),
+        (32_000, 3, 62, false),
+    ] {
+        assert_eq!(
+            Sender::with_datagram_limit(data, parity, datagram_limit).is_ok(),
+            supported,
+            "{data}+{parity} with {datagram_limit} bytes"
+        );
+    }
+
+    let envelope = PacketEnvelope::from_crypt("aes-128-gcm", b"ordinary wide FEC fixture").unwrap();
+    let fec = Some((2045, 3));
+    assert!(PacketSession::new(0x862c_0150, 98, 1024, 1024, envelope.clone(), fec).is_ok());
+    assert!(PacketSession::new(0x862c_0150, 1500, 1024, 1024, envelope, fec).is_err());
 }

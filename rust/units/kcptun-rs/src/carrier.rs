@@ -86,7 +86,7 @@ impl PacketSession {
             Session::new_with_receive_window(conversation, kcp_mtu, send_window, receive_window)?;
         let (send_fec, receive_fec, adaptive_receive_fec) = match fec {
             Some((data, parity)) => {
-                let sender = Sender::new(data, parity)?;
+                let sender = Sender::with_datagram_limit(data, parity, usize::from(kcp_mtu))?;
                 if sender.is_wide() {
                     // The pinned receiver starts at 1+1 on the first shard of a wide profile.
                     (Some(sender), None, true)

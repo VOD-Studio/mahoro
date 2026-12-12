@@ -16,9 +16,10 @@ pub use send::{Encoded, Sender};
 const HEADER_LEN: usize = 6;
 const SIZE_LEN: usize = 2;
 pub const DATA_OVERHEAD: u16 = (HEADER_LEN + SIZE_LEN) as u16;
-/// Maximum combined data and parity count for a configured sender.
+/// Maximum combined count for a sender without an explicit datagram limit.
 pub const MAX_SEND_SHARDS: usize = 1024;
 const MAX_DATAGRAM: usize = 1500;
+const MAX_DATA_DATAGRAM: usize = MAX_DATAGRAM - DATA_OVERHEAD as usize;
 const MAX_SHARDS: usize = 256;
 const DATA: u16 = 0xf1;
 const PARITY: u16 = 0xf2;
@@ -201,7 +202,7 @@ impl GroupCodec {
 }
 
 fn valid_datagram(datagram: &[u8]) -> bool {
-    (wire::HEADER_LEN..=MAX_DATAGRAM - usize::from(DATA_OVERHEAD)).contains(&datagram.len())
+    (wire::HEADER_LEN..=MAX_DATA_DATAGRAM).contains(&datagram.len())
 }
 
 fn packet_header(sequence: u32, kind: u16, body_size: usize) -> Vec<u8> {

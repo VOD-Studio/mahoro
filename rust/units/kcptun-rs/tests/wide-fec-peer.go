@@ -246,5 +246,8 @@ func main() {
 		return
 	}
 	out := json.NewEncoder(os.Stdout)
-	check(out.Encode([]exercise{run(254, 3, 162), run(254, 3, 163), run(252, 5, 98)}))
+	check(out.Encode([]exercise{
+		run(254, 3, 162), run(254, 3, 163), run(252, 5, 98),
+		run(1022, 3, 98), run(1022, 3, 99), run(2045, 3, 98),
+	}))
 }

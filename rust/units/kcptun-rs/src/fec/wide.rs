@@ -1,12 +1,23 @@
 use std::io;
+use std::mem::size_of;
 
 use reed_solomon_simd::{
     engine::DefaultEngine,
     rate::{HighRateEncoder, RateEncoder},
 };
 
-use super::{MAX_SEND_SHARDS, PARITY, SIZE_LEN, packet_header};
+use super::{HEADER_LEN, MAX_DATA_DATAGRAM, MAX_SEND_SHARDS, PARITY, SIZE_LEN, packet_header};
 const SHARD_ALIGNMENT: usize = 64;
+const MAX_SHARD_BODY: usize = aligned_body(MAX_DATA_DATAGRAM);
+const VECTOR_BYTES: usize = size_of::<Vec<u8>>();
+const SLICE_BYTES: usize = size_of::<&[u8]>();
+const STAGED_SHARDS_BUDGET: usize =
+    MAX_SEND_SHARDS * (MAX_DATA_DATAGRAM + VECTOR_BYTES + SLICE_BYTES);
+const CODEC_WORK_BUDGET: usize = (MAX_SEND_SHARDS + 1) * MAX_SHARD_BODY;
+
+const fn aligned_body(datagram_limit: usize) -> usize {
+    (datagram_limit + SIZE_LEN) / SHARD_ALIGNMENT * SHARD_ALIGNMENT
+}
 
 pub(super) struct WideEncoder {
     data_shards: usize,
@@ -16,9 +27,7 @@ pub(super) struct WideEncoder {
 
 impl WideEncoder {
     pub(super) fn new(data_shards: usize, parity_shards: usize) -> io::Result<Self> {
-        if data_shards.saturating_add(parity_shards) > MAX_SEND_SHARDS
-            || !HighRateEncoder::<DefaultEngine>::supports(data_shards, parity_shards)
-        {
+        if !HighRateEncoder::<DefaultEngine>::supports(data_shards, parity_shards) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid wide KCP FEC shard counts",
@@ -29,6 +38,28 @@ impl WideEncoder {
             parity_shards,
             encoder: None,
         })
+    }
+
+    pub(super) fn within_budget(
+        data_shards: usize,
+        parity_shards: usize,
+        datagram_limit: usize,
+    ) -> bool {
+        let body = aligned_body(datagram_limit);
+        if body == 0
+            || parity_shards >= MAX_SEND_SHARDS
+            || !HighRateEncoder::<DefaultEngine>::supports(data_shards, parity_shards)
+        {
+            return false;
+        }
+
+        // The high-rate encoder rounds its work to a multiple of the parity chunk.
+        let chunk = parity_shards.next_power_of_two();
+        let work = data_shards.next_multiple_of(chunk);
+        let scratch = (work + 1) * body;
+        let staged_data = data_shards * (datagram_limit + VECTOR_BYTES + SLICE_BYTES);
+        let staged_parity = parity_shards * (HEADER_LEN + body + VECTOR_BYTES);
+        scratch <= CODEC_WORK_BUDGET && staged_data + staged_parity <= STAGED_SHARDS_BUDGET
     }
 
     pub(super) fn encode_parity(

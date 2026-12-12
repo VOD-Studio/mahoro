@@ -1,6 +1,9 @@
 use std::io;
 
-use super::{GroupCodec, MAX_SHARDS, data_packet, valid_datagram, wide::WideEncoder};
+use super::{
+    GroupCodec, MAX_DATA_DATAGRAM, MAX_SEND_SHARDS, MAX_SHARDS, data_packet, valid_datagram,
+    wide::WideEncoder,
+};
 
 const MAX_ENCODE_LATENCY_MS: u64 = 500;
 
@@ -14,6 +17,7 @@ pub struct Sender {
     encoder: ParityEncoder,
     data_shards: usize,
     parity_shards: u32,
+    datagram_limit: usize,
     sequence_limit: u32,
     next_sequence: u32,
     pending: Vec<Vec<u8>>,
@@ -27,7 +31,36 @@ enum ParityEncoder {
 
 impl Sender {
     pub fn new(data_shards: usize, parity_shards: usize) -> io::Result<Self> {
+        if data_shards.saturating_add(parity_shards) > MAX_SEND_SHARDS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid wide KCP FEC shard counts",
+            ));
+        }
+        Self::with_datagram_limit(data_shards, parity_shards, MAX_DATA_DATAGRAM)
+    }
+
+    /// Limit each outgoing KCP datagram and admit wider groups within the sender's work budgets.
+    pub fn with_datagram_limit(
+        data_shards: usize,
+        parity_shards: usize,
+        datagram_limit: usize,
+    ) -> io::Result<Self> {
+        if !(crate::wire::HEADER_LEN..=MAX_DATA_DATAGRAM).contains(&datagram_limit) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid KCP FEC datagram limit",
+            ));
+        }
         let total = data_shards.saturating_add(parity_shards);
+        if total > MAX_SEND_SHARDS
+            && !WideEncoder::within_budget(data_shards, parity_shards, datagram_limit)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid wide KCP FEC shard counts",
+            ));
+        }
         let encoder = if total > MAX_SHARDS {
             ParityEncoder::Wide(Box::new(WideEncoder::new(data_shards, parity_shards)?))
         } else {
@@ -38,6 +71,7 @@ impl Sender {
             encoder,
             data_shards,
             parity_shards: parity_shards as u32,
+            datagram_limit,
             sequence_limit: u32::MAX / total * total,
             next_sequence: 0,
             pending: Vec::with_capacity(data_shards),
@@ -52,7 +86,7 @@ impl Sender {
     /// Emit a data shard immediately, followed by any parity generated for the completed group.
     /// Use millisecond timestamps from the same clock for all datagrams in this session.
     pub fn push(&mut self, now_ms: u64, datagram: &[u8]) -> io::Result<Encoded> {
-        if !valid_datagram(datagram) {
+        if datagram.len() > self.datagram_limit || !valid_datagram(datagram) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid KCP FEC datagram size",
