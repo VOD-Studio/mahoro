@@ -937,7 +937,7 @@ python3 rust/app-cases/reality-parity.py --ref reference/mihomo/bin/mihomo --mah
 
 - DNS 仍需接入 Tailscale 的代理侧解析器。macOS、FreeBSD 和 Windows 的出站 TFO 与非 Linux 平台的出站接口绑定仍待迁移。Android 的出站 TFO 待实机验证。VLESS XHTTP 还缺 JLS/ShadowTLS/Restls 承载，以及与 WebSocket、gRPC 同端口共存。
 - Mieru 订阅转换已与固定版对照。独立 Rust 包逐字节通过固定版 Mieru v3.39.0 生成的 12 条会话内帧与 7 条 TCP 段头向量，覆盖 IPv4、IPv6、域名、SOCKS 请求与应答、UDP 流的分段读取、TCP 会话开关、双向数据和填充。Go 参考端另以关闭复用的 TCP 连接完成认证与回显。Rust 入出站承载、会话复用和守护进程接入仍待实现。[Mieru 帧对照](units/mieru-framing-rs/README.md)
-- Kcptun 的独立 Rust 包已对照固定版 Go 的 8 组配置默认值及 7 个标准 KCP 数据报，覆盖双向数据、ACK、窗口探测和同包多帧。Snappy 逐次写入的输出在 10 组场景中共 30 次逐字节一致，双向解码均通过，覆盖压缩临界值、CRC32C 和跨 64 KiB 分块。重传引擎、包加密、FEC、SMUX 和代理层接入仍待实现。[Kcptun 配置与分段对照](units/kcptun-rs/README.md) · [Snappy 对照](units/kcptun-snappy-rs/README.md)
+- Kcptun 的独立 Rust 包已对照固定版 Go 的 8 组配置默认值及 7 个标准 KCP 数据报。原生标准 KCP 会话与固定版 Go 在 128 字节 MTU 上双向核对各 5,918 字节，并验证首包超时重传、乱序重组和接收窗口重开。Snappy 逐次写入的输出在 10 组场景中共 30 次逐字节一致，双向解码均通过。自适应重传、主动窗口探测、拥塞控制、包加密、FEC、SMUX 和代理层接入仍待实现。[Kcptun 配置与会话对照](units/kcptun-rs/README.md) · [Snappy 对照](units/kcptun-snappy-rs/README.md)
 - OpenVPN 控制包字段和 TCP 长度前缀逐字节通过固定版 Go 的 10 条向量，另验证了分段读取、连续封包和 65,535 字节的 TCP 包。控制加密与重传、TLS 会话、数据通道和出站接入仍待实现。[OpenVPN 帧对照](units/openvpn-framing-rs/README.md)
 - 内核升级已通过 Linux 本地发布源验证。默认发布源为 [Mahoro Releases](https://github.com/VOD-Studio/mahoro/releases)，正式通道使用 `latest/download/`，Alpha 通道使用 `download/Prerelease-Alpha/`。每个通道需要 `version.txt` 和对应平台的 `mahoro-<平台>-<架构>-<版本>.gz`（Windows 为 `.zip`，包含同平台和架构的 `.exe`）。分发者可在编译时通过 `MAHORO_UPDATE_RELEASE_ROOT` 指定其他发布根地址。正式发行物和 Windows、macOS 实际安装仍待验证。
 - macOS 和 FreeBSD 的 REDIR 原始目的地址查询及其他自定义协议入站仍待迁移。Android 的 REDIR、TPROXY 和入站 TFO 仍待实机验证。日志流覆盖 Rust 守护进程发出的配置事件、面板与 Geo 更新错误、存储错误和 EasyTier 运行事件。
