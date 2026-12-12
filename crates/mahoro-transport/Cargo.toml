@@ -76,7 +76,7 @@ yamux = "0.14.1"
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 network-interface = "2.0.5"
 nix = { version = "0.31", default-features = false, features = ["socket"] }
-socket2 = { version = "0.6", features = ["all"] }
+socket2.workspace = true
 
 [dev-dependencies]
 rcgen = "0.14"

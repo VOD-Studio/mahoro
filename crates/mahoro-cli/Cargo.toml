@@ -55,7 +55,7 @@ notify = "8.2"
 openssl = { version = "0.10.82", optional = true }
 quinn-jls.workspace = true
 serde_json = "1"
-socket2 = { version = "0.6", features = ["all"] }
+socket2.workspace = true
 tokio = { version = "1", features = ["net", "rt-multi-thread", "signal", "macros", "sync", "time", "process"] }
 tokio-openssl = { version = "0.6.5", optional = true }
 tokio-rustls = { version = "0.26", default-features = false }
