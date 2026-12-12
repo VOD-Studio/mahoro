@@ -8,6 +8,7 @@ from pathlib import Path
 import runpy
 import socketserver
 import tempfile
+import time
 
 
 sudoku = runpy.run_path(str(Path(__file__).with_name("sudoku-parity.py")))
@@ -21,6 +22,18 @@ sudoku = runpy.run_path(str(Path(__file__).with_name("sudoku-parity.py")))
 )
 LOOPBACK = sudoku["LOOPBACK"]
 GREETING = sudoku["GREETING"]
+
+
+def wait_for_routed_tcp(mixed, tcp_port):
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            sudoku["connect_tcp"](mixed, tcp_port)
+            return
+        except (OSError, AssertionError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.025)
 
 
 def exercise(listener_binary, original, tcp_port):
@@ -68,6 +81,7 @@ def exercise(listener_binary, original, tcp_port):
         wait_for_listener(relay_port)
         stack.enter_context(daemon(original, json.dumps(hop), hop_ctl, hop_mixed))
         stack.enter_context(daemon(original, json.dumps(client), client_ctl, client_mixed))
+        wait_for_routed_tcp(client_mixed, tcp_port)
         with proxy_client(client_mixed, tcp_port, "socks5") as held:
             assert read(held, len(GREETING)) == GREETING
             carrier = wait_for_carrier(client_ctl, relay_port)
