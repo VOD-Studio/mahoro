@@ -2,6 +2,7 @@
 """Replay provider API and routing cases against two local daemon builds."""
 
 import argparse
+from contextlib import contextmanager
 import gzip
 import hashlib
 import http.server
@@ -15,13 +16,21 @@ import socketserver
 import time
 
 controller = runpy.run_path(str(Path(__file__).with_name("controller-parity.py")))
-daemon = controller["daemon"]
 free_ports = controller["free_ports"]
 proxy_client = controller["proxy_client"]
 request = controller["request"]
 serving = controller["serving"]
 DnsTarget = controller["DnsTarget"]
 LOOPBACK = controller["LOOPBACK"]
+
+
+@contextmanager
+def daemon(binary, config, control, mixed, *args, **kwargs):
+    with controller["daemon"](binary, config, control, mixed, *args, **kwargs) as directory:
+        # The reference can accept controller requests before forwarding is active.
+        status, _, result = request(control, "PUT", "/configs", {"payload": config})
+        assert status == 204, result
+        yield directory
 
 
 def provider_list(port):
