@@ -144,7 +144,7 @@ def exercise(binary, name, mode, routes, endpoints, identities, target, echo):
     return results
 
 
-def exercise_http3(binary, forbidden, ordinary, peer, identities, target):
+def exercise_http3(binary, forbidden, ordinary, peer, identities, target, *, health=True):
     with ExitStack() as stack:
         quic = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         quic.bind((LOOPBACK, 0))
@@ -153,22 +153,24 @@ def exercise_http3(binary, forbidden, ordinary, peer, identities, target):
         upload, download = (h3, secured) if forbidden == "upload" else (secured, h3)
         node = proxy_config("h3", "stream-up", upload, download)
         with client(stack, binary, [node], identities) as (ctl, mixed):
-            if forbidden == "upload":
-                # Force the asynchronous upload error to reach an active writer.
+            if health:
+                query = urlencode({"url": f"http://{LOOPBACK}:{target}/", "timeout": 1500})
+                status, _, body = request(ctl, "GET", f"/proxies/h3/delay?{query}")
+                assert (status, body) == (503, {"message": "An error occurred in the delay test"}), (binary, forbidden, status, body)
+            else:
                 with proxy_client(mixed, target, "socks5") as stream:
                     try:
                         stream.sendall(wire["MESSAGE"] * 24)
                     except (BrokenPipeError, ConnectionResetError):
                         pass
                     wire["gun"]["require_closed"](stream)
+            if forbidden == "upload":
                 hello(ordinary, probe)
             else:
-                query = urlencode({"url": f"http://{LOOPBACK}:{target}/", "timeout": 1500})
-                status, _, body = request(ctl, "GET", f"/proxies/h3/delay?{query}")
-                assert (status, body) == (503, {"message": "An error occurred in the delay test"}), (binary, status, body)
                 assert probe[0].hellos.empty(), (binary, "upload started before rejected download")
             assert not select.select([quic], [], [], 0.1)[0], (binary, forbidden, "attempted a QUIC dial")
-    print(f"{binary}: HTTP/3 {forbidden} blocked with active Restls", flush=True)
+    checked = "delay returned 503" if health else "SOCKS writer closed"
+    print(f"{binary}: HTTP/3 {forbidden} with Restls blocked, {checked}", flush=True)
 
 
 def verify(original, candidates):
@@ -208,6 +210,8 @@ def verify(original, candidates):
                 args = (forbidden, ordinary, peer, identities, target)
                 for binary in (original, *candidates):
                     exercise_http3(binary, *args)
+                    if forbidden == "upload":
+                        exercise_http3(binary, *args, health=False)
 
 
 def main():

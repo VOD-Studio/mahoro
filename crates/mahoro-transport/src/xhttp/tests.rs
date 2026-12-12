@@ -265,6 +265,50 @@ async fn every_mode_echoes_over_http1_and_http2() {
 }
 
 #[tokio::test]
+async fn stream_up_first_write_reports_a_pending_upload_dial_failure() {
+    let config = Config {
+        mode: "stream-up".to_owned(),
+        host: "localhost".to_owned(),
+        ..Config::default()
+    };
+    let (address, _server) = echo_server(config.clone()).await;
+    let client = Client::new(config, false).unwrap();
+    let fail_upload = Arc::new(tokio::sync::Notify::new());
+    let rejected = fail_upload.clone();
+    let upload_dial: DialQuicFn = Arc::new(move || {
+        let rejected = rejected.clone();
+        Box::pin(async move {
+            rejected.notified().await;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "upload refused",
+            ))
+        })
+    });
+    let upload = || Transport::http3(upload_dial.clone());
+    let download = || Transport::new(HttpVersion::Http2, 0, tcp_dial(address));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut stream = client
+            .dial(&client.reuse_set(), &upload, Some(&download))
+            .await
+            .unwrap();
+        let mut writing = std::pin::pin!(stream.write_all(b"first upload"));
+        assert!(
+            std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(writing.as_mut().poll(cx).is_pending())
+            })
+            .await
+        );
+        fail_upload.notify_one();
+        let error = writing.await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+        assert_eq!(error.to_string(), "upload refused");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn dial_waits_for_current_request_and_cancels_a_pending_connection() {
     let config = Config {
         path: "/cancel".to_owned(),

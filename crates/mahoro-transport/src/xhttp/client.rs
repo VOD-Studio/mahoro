@@ -710,6 +710,7 @@ impl Client {
             writer: Writer {
                 sender: PollSender::new(sender),
                 error: ErrorSlot::default(),
+                started: None,
             },
             download: Some(task),
             drained: Some(drained),
@@ -773,11 +774,27 @@ impl Client {
             upload_template,
             RequestBody::Stream(receiver, Some(drained_signal)),
         )?;
-        let response = upload.transport.request(request);
+        let (response, connected) = upload.transport.monitored_request(request);
+        let (started, upload_started) = oneshot::channel();
         let error = ErrorSlot::default();
         let upload_error = error.clone();
         let upload_task = tokio::spawn(async move {
-            let failure = match response.await {
+            let mut response = std::pin::pin!(response);
+            let response = tokio::select! {
+                biased;
+                response = &mut response => {
+                    let result = response.as_ref().map(|_| ()).map_err(|error| {
+                        io::Error::new(error.kind(), error.to_string())
+                    });
+                    let _ = started.send(result);
+                    response
+                }
+                Some(_) = connected.wait() => {
+                    let _ = started.send(Ok(()));
+                    response.await
+                }
+            };
+            let failure = match response {
                 Ok(response) => {
                     let status = response.status();
                     drain(response.into_body()).await;
@@ -801,6 +818,7 @@ impl Client {
             writer: Writer {
                 sender: PollSender::new(sender),
                 error,
+                started: Some(upload_started),
             },
             download: Some(download_task),
             drained: Some(drained),
@@ -846,6 +864,7 @@ impl Client {
             writer: Writer {
                 sender: PollSender::new(sender),
                 error,
+                started: None,
             },
             download: Some(download_task),
             drained: Some(drained),
@@ -1043,6 +1062,7 @@ impl Reader {
 struct Writer {
     sender: PollSender<Bytes>,
     error: ErrorSlot,
+    started: Option<oneshot::Receiver<io::Result<()>>>,
 }
 
 /// One proxied XHTTP connection.
@@ -1086,6 +1106,12 @@ impl AsyncWrite for ClientStream {
         let writer = &mut self.get_mut().writer;
         if data.is_empty() {
             return Poll::Ready(Ok(0));
+        }
+        if let Some(started) = &mut writer.started {
+            // The reference pipe cannot accept the first bytes before the upload starts.
+            let result = ready!(Pin::new(started).poll(cx));
+            writer.started = None;
+            result.unwrap_or_else(|_| Err(slot_error(&writer.error)))?;
         }
         if ready!(writer.sender.poll_reserve(cx)).is_err() {
             return Poll::Ready(Err(slot_error(&writer.error)));
