@@ -26,6 +26,7 @@ PUBLIC_DEFAULTS = SYSTEM["SYSTEM_DEFAULTS"]
 UPSTREAMS = {
     "system": "system",
     "system-url": "system://#ignore-this-name",
+    "system-url-authority": "system://ignored.private/resolver?profile=local#ignore-this-name",
     "dhcp-alias": "dhcp://system",
     "tunneled-udp": None,
     "tunneled-tcp": None,

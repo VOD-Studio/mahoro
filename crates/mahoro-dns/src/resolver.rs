@@ -208,9 +208,14 @@ impl NameServer {
         let disabled_types = disabled_query_types(params);
 
         if base.eq_ignore_ascii_case("system")
-            || base.eq_ignore_ascii_case("system://")
+            || scheme == "system"
             || (scheme == "dhcp" && rest == "system")
         {
+            if scheme == "system" {
+                // An explicit system URL uses the configured system resolver.
+                // Its authority, path, and query do not select another resolver.
+                Url::parse(base).map_err(|_| DnsError::InvalidNameServer(raw.to_owned()))?;
+            }
             return Ok(Self {
                 tag,
                 disabled_types,
@@ -2491,6 +2496,16 @@ mod tests {
         ] {
             assert_eq!(NameServer::parse(url).unwrap().path.as_deref(), Some(path));
         }
+    }
+
+    #[test]
+    fn system_urls_ignore_the_authority_path_and_query() {
+        let annotated = NameServer::parse(
+            "SyStEm://ignored.local:5353/lookup?profile=local#DIRECT&disable-ipv6=true",
+        )
+        .unwrap();
+        let canonical = NameServer::parse("system://#DIRECT&disable-ipv6=true").unwrap();
+        assert_eq!(annotated, canonical);
     }
 
     async fn spawn_mock_udp_dns(reply_ip: Ipv4Addr) -> SocketAddr {
