@@ -314,17 +314,25 @@ def verify_cover_headers(binary, relays, ports, tcp_port):
     ctl, mixed = vmess["free_ports"](2)
     client = f"mixed-port: {mixed}\nmode: rule\nlog-level: warning\nproxies:"
     configured = [
-        ("plain", False, "", None, None),
-        ("plain-custom-ua", False, "headers: {uSeR-aGeNt: fixture-agent}, ", None, "fixture-agent"),
-        ("explicit-host", False, "headers: {Host: explicit.test, User-Agent: fixture-agent}, ",
-         "explicit.test", "fixture-agent"),
-        ("tls", True, "", LOOPBACK, None),
+        ("plain", False, True, "", None, None),
+        ("plain-custom-ua", False, True, "uSeR-aGeNt: fixture-agent", None, "fixture-agent"),
     ]
-    for name, secure, headers, _, _ in configured:
+    for label, framed in (("ws", True), ("upgrade", False)):
+        for secure, host in ((False, "explicit.test"), (True, LOOPBACK)):
+            for suffix, agent_header, expected in (
+                ("default", "", "Go-http-client/1.1"),
+                ("empty", "uSeR-aGeNt: ''", ""),
+                ("custom", "uSeR-aGeNt: fixture-agent", "fixture-agent"),
+            ):
+                headers = ", ".join(filter(None, ("" if secure else f"Host: {host}", agent_header)))
+                name = f"{label}-{'tls' if secure else 'host'}-{suffix}"
+                configured.append((name, secure, framed, headers, host, expected))
+    for name, secure, framed, headers, _, _ in configured:
         transport = "    network: ws\n"
         if secure:
             transport += "    tls: true\n    skip-cert-verify: true\n    servername: tunnel-sni.test\n"
-        transport += f"    ws-opts: {{{headers}path: /headers}}\n"
+        upgrade = "" if framed else ", v2ray-http-upgrade: true"
+        transport += f"    ws-opts: {{path: /headers, headers: {{{headers}}}{upgrade}}}\n"
         client += vless["node"](name, ports["vless", secure], transport)
     subscriptions_cases = [
         ("vless-ws", "vless", False, True, None),
@@ -359,19 +367,19 @@ rules: ["MATCH,Choose"]
             method, path, version, headers, actual_framed, *_ = relays[proto, secure].requests.get(timeout=5)
             assert (method, path.path, version, actual_framed) == ("GET", "/headers", "HTTP/1.1", framed)
             actual_host = headers["host"]
-            actual_agent = headers.get("user-agent", "")
+            actual_agent = headers.get("user-agent")
             if host is None:
                 assert random_host.fullmatch(actual_host), (name, headers)
             elif host == LOOPBACK:
                 assert actual_host in (LOOPBACK, f"{LOOPBACK}:{ports[proto, secure]}"), (name, headers)
             else:
                 assert actual_host == host, (name, headers)
-            if agent is not None:
+            if agent == "":
+                assert actual_agent is None, (name, headers)
+            elif agent is not None:
                 assert actual_agent == agent, (name, headers)
-            elif uri or host is None:
-                assert actual_agent in user_agents, (name, headers)
             else:
-                assert actual_agent not in user_agents, (name, headers)
+                assert actual_agent in user_agents, (name, headers)
             observations.append((actual_host, actual_agent))
         if host is None:
             assert observations[0][0] != observations[1][0], (name, observations)
@@ -383,12 +391,13 @@ rules: ["MATCH,Choose"]
         with daemon(binary, client, ctl, mixed, {"headers.txt": ("\n".join(feed) + "\n").encode()},
                     env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
             subscriptions["provider_state"](ctl, "headers", [name for name, *_ in subscriptions_cases])
-            for name, secure, _, host, agent in configured:
-                expect_requests(name, "vless", secure, True, host, agent, False)
+            for name, secure, framed, _, host, agent in configured:
+                expect_requests(name, "vless", secure, framed, host, agent, False)
             for name, proto, secure, framed, host in subscriptions_cases:
                 expect_requests(name, proto, secure, framed, host, None, True)
         assert not fallback.exists() or not fallback.read_bytes(), binary
-    print(f"{binary}: 16 WebSocket cover header checks passed", flush=True)
+    print(f"{binary}: {(len(configured) + len(subscriptions_cases)) * 2} WebSocket and HTTPUpgrade header checks passed",
+          flush=True)
 
 
 def main():

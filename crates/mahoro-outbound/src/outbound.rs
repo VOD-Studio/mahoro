@@ -4393,8 +4393,27 @@ fn parse_base_proxy(
             } else {
                 ""
             };
-            let network = parse_v2ray_stream_network(map, &server, port, ws_host)?;
+            let mut network = parse_v2ray_stream_network(map, &server, port, ws_host)?;
             let tls = parse_v2ray_tls_opts(map, &server, &network)?;
+            if let StreamNetwork::Ws(ws) | StreamNetwork::HttpUpgrade(ws) = &mut network
+                && (tls.is_some() || !ws.host.is_empty())
+            {
+                // Mihomo's HTTP writer uses its default only when the header is absent.
+                let is_user_agent =
+                    |(name, _): &(String, String)| name.eq_ignore_ascii_case("User-Agent");
+                let user_agent = ws
+                    .headers
+                    .iter()
+                    .find(|header| is_user_agent(header))
+                    .map_or_else(
+                        || "Go-http-client/1.1".to_owned(),
+                        |(_, value)| value.clone(),
+                    );
+                ws.headers.retain(|header| !is_user_agent(header));
+                if !user_agent.is_empty() {
+                    ws.headers.push(("User-Agent".to_owned(), user_agent));
+                }
+            }
             let fields = StructureDecoder::new_proxy_or_inbound(map);
             let host = v2ray_tls_host(&network, &server);
             let shadow_tls_host = host.to_owned();
