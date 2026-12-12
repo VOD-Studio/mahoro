@@ -15,8 +15,12 @@ import (
 	"time"
 
 	"github.com/metacubex/http"
+	jlstls "github.com/metacubex/jls-tls"
+	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/component/ech"
+	tlsC "github.com/metacubex/mihomo/component/tls"
 	"github.com/metacubex/mihomo/transport/gun"
+	"github.com/metacubex/mihomo/transport/jls"
 	"github.com/metacubex/mihomo/transport/vmess"
 	"github.com/metacubex/tls"
 )
@@ -27,6 +31,11 @@ func main() {
 	secure := flag.Bool("tls", false, "use TLS")
 	tlsBridge := flag.Bool("tls-bridge", false, "relay raw HTTP/1.1 over TLS")
 	echConfig := flag.String("ech-config", "", "base64 ECH configuration")
+	rawCarrier := flag.Bool("raw-carrier", false, "bridge raw HTTP/2 over an authenticated carrier")
+	jlsUser := flag.String("jls-user", "", "JLS fixture username")
+	jlsPassword := flag.String("jls-password", "", "JLS fixture password")
+	realityKey := flag.String("reality-key", "", "REALITY fixture public key")
+	realityID := flag.String("reality-id", "", "REALITY fixture short ID")
 	method := flag.String("method", "", "probe one HTTP/2 request and print the response")
 	content := flag.String("content", "application/grpc", "request content type for HTTP/2 probe")
 	flag.Parse()
@@ -52,6 +61,21 @@ func main() {
 			}
 		}
 	}
+	var carrier *vmess.TLSConfig
+	switch {
+	case *jlsUser != "":
+		config, err := jls.NewConfig(*jlsUser, *jlsPassword)
+		if err != nil {
+			log.Fatal(err)
+		}
+		carrier = &vmess.TLSConfig{Host: "localhost", NextProtos: []string{"h2"}, JLS: config}
+	case *realityKey != "":
+		config, err := (outbound.RealityOptions{PublicKey: *realityKey, ShortID: *realityID}).Parse()
+		if err != nil {
+			log.Fatal(err)
+		}
+		carrier = &vmess.TLSConfig{Host: "localhost", ClientFingerprint: "chrome", Reality: config}
+	}
 	if *method != "" {
 		request(*target, *service, *method, *content, tlsConfig)
 		return
@@ -74,13 +98,34 @@ func main() {
 
 	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
 		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", *target)
-		if err == nil {
-			emit(map[string]any{"event": "transport", "port": conn.LocalAddr().(*net.TCPAddr).Port})
+		if err != nil {
+			return nil, err
 		}
-		return conn, err
+		event := map[string]any{"event": "transport", "port": conn.LocalAddr().(*net.TCPAddr).Port}
+		if carrier != nil {
+			authenticated, err := vmess.StreamTLSConn(ctx, conn, carrier)
+			if err != nil {
+				conn.Close()
+				return nil, err
+			}
+			protocol := tlsC.GetTLSConnectionState(authenticated).NegotiatedProtocol
+			if secured, ok := authenticated.(*jlstls.Conn); ok {
+				protocol = secured.ConnectionState().NegotiatedProtocol
+			}
+			event["alpn"] = protocol
+			conn = authenticated
+		}
+		emit(event)
+		return conn, nil
 	}
 	var open func() (net.Conn, error)
-	if *tlsBridge {
+	if *rawCarrier {
+		open = func() (net.Conn, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			return dial(ctx, "", "")
+		}
+	} else if *tlsBridge {
 		open = func() (net.Conn, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -115,7 +160,7 @@ func main() {
 			defer front.Close()
 			back, err := open()
 			if err != nil {
-				if *tlsBridge {
+				if *tlsBridge || carrier != nil {
 					log.Print(err)
 				}
 				return
