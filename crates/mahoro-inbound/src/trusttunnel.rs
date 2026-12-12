@@ -19,8 +19,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
 use crate::socks::socks_addr_to_metadata;
-use crate::trojan::{DatagramInput, relay_sing_tcp, route_datagrams_current};
-use crate::{ProxyConnection, ProxyRoute};
+use crate::trojan::{DatagramInput, relay_sing_tcp_with_routes, route_datagrams_current};
+use crate::{CurrentTunnel, ProxyConnection, ProxyRoute};
 
 pub async fn serve(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -45,23 +45,22 @@ pub fn handler(
         name: route.name.to_owned(),
         rule: route.rule.to_owned(),
         proxy: route.proxy.to_owned(),
-        current_tunnel,
+        current_tunnel: Arc::new(current_tunnel),
     })
 }
 
-struct Router<C, F> {
+struct Router<C> {
     users: Arc<AuthStore>,
     connection: C,
     name: String,
     rule: String,
     proxy: String,
-    current_tunnel: F,
+    current_tunnel: CurrentTunnel,
 }
 
-impl<C, F> Handler for Router<C, F>
+impl<C> Handler for Router<C>
 where
     C: Fn() -> ProxyConnection + Send + Sync + 'static,
-    F: Fn() -> Arc<Tunnel> + Send + Sync + 'static,
 {
     fn verify_user(&self, username: &[u8], password: &[u8]) -> Option<String> {
         let username = std::str::from_utf8(username).ok()?;
@@ -90,12 +89,13 @@ where
                     let destination =
                         SocksAddr::parse_host_port(host, authority.port_u16().unwrap_or(0));
                     let metadata = self.metadata(&destination, user, &connection);
-                    relay_sing_tcp(
+                    relay_sing_tcp_with_routes(
                         stream,
                         metadata,
                         Default::default(),
                         connection,
                         (self.current_tunnel)(),
+                        Some(self.current_tunnel.clone()),
                     )
                     .await
                 }
@@ -110,7 +110,7 @@ where
     }
 }
 
-impl<C, F> Router<C, F> {
+impl<C> Router<C> {
     fn metadata(
         &self,
         destination: &SocksAddr,
@@ -134,7 +134,7 @@ impl<C, F> Router<C, F> {
 async fn relay_udp(
     stream: &mut dyn MuxStream,
     metadata: Metadata,
-    current_tunnel: &(impl Fn() -> Arc<Tunnel> + Send + Sync),
+    current_tunnel: &CurrentTunnel,
 ) -> io::Result<()> {
     let (reader, mut writer) = tokio::io::split(stream);
     let input = UdpInput {
