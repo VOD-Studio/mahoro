@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use mahoro_core::config::{NamedProxyConfig, split_tunnel_address};
-use mahoro_inbound::{ProxyConnection, shadowquic};
+use mahoro_inbound::{CurrentTunnel, ProxyConnection, shadowquic};
 use mahoro_transport::shadowquic::{FallbackFlow, Server, ServerOptions};
 use mahoro_transport::socks5::SocksAddr;
 use tokio::net::UdpSocket;
@@ -56,6 +56,7 @@ async fn serve(
                 let Some(incoming) = incoming else { break };
                 let config = config.clone();
                 let live = live.clone();
+                let current_tunnel: CurrentTunnel = Arc::new(move || live.borrow().running.tunnel.clone());
                 tasks.spawn(async move {
                     let Some((session, user)) = incoming.authenticate().await else { return };
                     let mut streams = JoinSet::new();
@@ -67,17 +68,16 @@ async fn serve(
                                 let peer = session.peer_addr();
                                 let local = SocketAddr::new(session.local_ip().unwrap_or(local.ip()), local.port());
                                 let config = config.clone();
-                                let live = live.clone();
+                                let current_tunnel = current_tunnel.clone();
                                 let session = session.clone();
                                 let user = user.clone();
                                 streams.spawn(async move {
                                     let Some(request) = session.read_request(send, receive).await? else {
                                         return Ok(());
                                     };
-                                    let tunnel = live.borrow().running.tunnel.clone();
                                     shadowquic::handle_request(
                                         request, ProxyConnection::new(peer, local, None), user,
-                                        route(&config), config.mux, tunnel,
+                                        route(&config), config.mux, current_tunnel,
                                     ).await
                                 });
                             }

@@ -15,8 +15,8 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
 
 use crate::socks::socks_addr_to_metadata;
-use crate::trojan::{DatagramInput, relay_sing_tcp, route_datagrams};
-use crate::{ProxyConnection, ProxyRoute};
+use crate::trojan::{DatagramInput, relay_sing_tcp_with_routes, route_datagrams};
+use crate::{CurrentTunnel, ProxyConnection, ProxyRoute};
 
 pub async fn handle_request(
     request: Request,
@@ -24,7 +24,7 @@ pub async fn handle_request(
     user: String,
     route: ProxyRoute<'_>,
     mux: MuxOptions,
-    tunnel: Arc<Tunnel>,
+    current_tunnel: CurrentTunnel,
 ) -> io::Result<()> {
     let metadata = |target| {
         let mut metadata = socks_addr_to_metadata(
@@ -40,9 +40,18 @@ pub async fn handle_request(
         metadata.raw_src_addr = Some(crate::canonical_socket_addr(connection.peer));
         metadata
     };
+    let tunnel = current_tunnel();
     match request {
         Request::Connect(target, mut stream) => {
-            relay_sing_tcp(&mut stream, metadata(&target), mux, connection, tunnel).await
+            relay_sing_tcp_with_routes(
+                &mut stream,
+                metadata(&target),
+                mux,
+                connection,
+                tunnel,
+                Some(current_tunnel),
+            )
+            .await
         }
         Request::Associate(datagrams) => {
             let mut metadata = metadata(&SocksAddr::from_socket_addr(connection.local));
