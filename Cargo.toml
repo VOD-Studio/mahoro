@@ -60,8 +60,8 @@ mahoro-outbound = { path = "crates/mahoro-outbound", default-features = false }
 mahoro-tun = { path = "crates/mahoro-tun", default-features = false }
 mahoro-core = { path = "crates/mahoro-core" }
 quinn-jls = { version = "=0.4.0", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-# socket2 0.6.6 enables Linux IUCV code on Windows GNU targets.
-socket2 = { version = "=0.6.5", features = ["all"] }
+# 0.6.7 is the first release with the Windows GNU IUCV fix.
+socket2 = { version = "0.6.7", features = ["all"] }
 
 [profile.release]
 lto = "thin"
