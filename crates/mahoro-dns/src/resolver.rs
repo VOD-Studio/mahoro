@@ -307,9 +307,10 @@ impl NameServer {
                 basic_authorization(&url),
             )
         } else {
-            let (authority, path) = match rest.split_once('/') {
+            let endpoint = rest.split_once('?').map_or(rest, |(endpoint, _)| endpoint);
+            let (authority, path) = match endpoint.split_once('/') {
                 Some((a, p)) => (a, Some(format!("/{p}"))),
-                None => (rest, None),
+                None => (endpoint, None),
             };
             let (host, port) = parse_host_port(authority, default_port)
                 .ok_or_else(|| DnsError::InvalidNameServer(raw.to_string()))?;
@@ -2446,6 +2447,23 @@ mod tests {
                 NameServer::parse(alternate).unwrap(),
                 NameServer::parse(canonical).unwrap(),
                 "{alternate}",
+            );
+        }
+    }
+
+    #[test]
+    fn ignores_query_annotations_on_non_http_nameserver_urls() {
+        for endpoint in [
+            "192.0.2.1:5353",
+            "udp://192.0.2.1:5353",
+            "tcp://192.0.2.1:5353",
+            "tls://DNS.Local:8853",
+            "quic://DNS.Local:8853",
+        ] {
+            assert_eq!(
+                NameServer::parse(&format!("{endpoint}?profile=local/fallback#Link")).unwrap(),
+                NameServer::parse(&format!("{endpoint}#Link")).unwrap(),
+                "{endpoint}",
             );
         }
     }

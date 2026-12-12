@@ -43,7 +43,8 @@ class GlobalDNS(socketserver.BaseRequestHandler):
         udp.sendto(reply, self.client_address)
 
 
-def exercise(binary, flavor, fixture, protocol, transport, *, trusted=True, uppercase_schemes=False):
+def exercise(binary, flavor, fixture, protocol, transport, *, trusted=True, uppercase_schemes=False,
+             query_annotations=False):
     ctl, mixed = vpn["free_ports"](2)
     with ExitStack() as stack:
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-openvpn-dns-")))
@@ -84,6 +85,11 @@ def exercise(binary, flavor, fixture, protocol, transport, *, trusted=True, uppe
             options["dns"] = [
                 f"{scheme.upper()}://{suffix}"
                 for scheme, suffix in (value.split("://", 1) for value in options["dns"])
+            ]
+        if query_annotations:
+            options["dns"] = [
+                f"{endpoint}?profile=local/fallback#{fragment}"
+                for endpoint, _, fragment in (value.partition("#") for value in options["dns"])
             ]
         name = options["name"]
         config["rules"] = [
@@ -168,8 +174,15 @@ def main():
     parser.add_argument("--transport", choices=("tcp", "udp"), action="append")
     parser.add_argument("--uppercase-schemes", action="store_true",
                         help="check successful lookups with uppercase URL schemes")
+    parser.add_argument("--query-annotations", action="store_true",
+                        help="append an ignored URL query to UDP, TCP, DoT, and DoQ endpoints")
     args = parser.parse_args()
     protocols = args.protocol or PROTOCOLS
+    if args.query_annotations:
+        non_http = tuple(protocol for protocol in PROTOCOLS if protocol not in ("https", "h3"))
+        if args.protocol and any(protocol not in non_http for protocol in args.protocol):
+            parser.error("--query-annotations supports only UDP, TCP, DoT, and DoQ")
+        protocols = args.protocol or non_http
     transports = args.transport or ("tcp", "udp")
     for flavor, candidate in [("go", args.original), ("native", args.build), ("front", args.front_door)]:
         if not candidate:
@@ -177,11 +190,13 @@ def main():
         binary, fixture = str(candidate.resolve()), str(args.peer.resolve())
         for transport in transports:
             for protocol in protocols:
-                exercise(binary, flavor, fixture, protocol, transport, uppercase_schemes=args.uppercase_schemes)
+                variation = dict(uppercase_schemes=args.uppercase_schemes,
+                                 query_annotations=args.query_annotations)
+                exercise(binary, flavor, fixture, protocol, transport, **variation)
                 if not args.uppercase_schemes and (
                     protocol in QUIC_ALPN or (protocol == "https" and transport == transports[0])
                 ):
-                    exercise(binary, flavor, fixture, protocol, transport, trusted=False)
+                    exercise(binary, flavor, fixture, protocol, transport, trusted=False, **variation)
 
 
 if __name__ == "__main__":
