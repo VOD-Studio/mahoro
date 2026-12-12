@@ -3244,6 +3244,27 @@ fn plain_tls_opts(map: &IndexMap<String, DynValue>, server: &str) -> TlsClientOp
 }
 
 fn parse_shadow_tls(fields: &StructureDecoder<'_>) -> Result<Option<ShadowTlsClient>, String> {
+    let client = parse_shadow_tls_options(fields)?;
+    if client.is_some() {
+        reject_conflicting_tls_options(
+            fields,
+            "shadow-tls-opts",
+            &[
+                (
+                    "restls-opts",
+                    &["password", "version-hint", "restls-script"],
+                ),
+                ("jls-opts", &["username", "password"]),
+                ("reality-opts", &["public-key"]),
+            ],
+        )?;
+    }
+    Ok(client)
+}
+
+fn parse_shadow_tls_options(
+    fields: &StructureDecoder<'_>,
+) -> Result<Option<ShadowTlsClient>, String> {
     let options = match fields.get("shadow-tls-opts") {
         None | Some(DynValue::Null) => return Ok(None),
         Some(DynValue::Map(options)) => StructureDecoder::new_proxy_or_inbound(options),
@@ -3260,20 +3281,7 @@ fn parse_shadow_tls(fields: &StructureDecoder<'_>) -> Result<Option<ShadowTlsCli
     if version == 0 && password.is_empty() {
         return Ok(None);
     }
-    let client = ShadowTlsClient::new(if version == 0 { 2 } else { version }, password)?;
-    reject_conflicting_tls_options(
-        fields,
-        "shadow-tls-opts",
-        &[
-            (
-                "restls-opts",
-                &["password", "version-hint", "restls-script"],
-            ),
-            ("jls-opts", &["username", "password"]),
-            ("reality-opts", &["public-key"]),
-        ],
-    )?;
-    Ok(Some(client))
+    ShadowTlsClient::new(if version == 0 { 2 } else { version }, password).map(Some)
 }
 
 fn security_mode_label(layer: &str) -> &str {
@@ -4856,6 +4864,14 @@ mod tests {
                 ("shadow-tls-opts", shadow_tls.clone()),
             ],
             vec![
+                ("network", xhttp.clone()),
+                ("shadow-tls-opts", shadow_tls.clone()),
+                (
+                    "xhttp-opts",
+                    options(&[("download-settings", options(&[]))]),
+                ),
+            ],
+            vec![
                 ("flow", text("xtls-rprx-vision")),
                 ("restls-opts", restls.clone()),
             ],
@@ -4883,13 +4899,16 @@ mod tests {
             (
                 map(&[
                     ("network", xhttp.clone()),
-                    ("shadow-tls-opts", shadow_tls),
+                    ("shadow-tls-opts", options(&[("version", DynValue::Int(1))])),
                     (
                         "xhttp-opts",
-                        options(&[("download-settings", options(&[]))]),
+                        options(&[(
+                            "download-settings",
+                            options(&[("tls", DynValue::Bool(false))]),
+                        )]),
                     ),
                 ]),
-                "VLESS XHTTP download-settings ShadowTLS is unavailable",
+                "xhttp download-settings: ShadowTLS requires TLS",
             ),
             (
                 map(&[

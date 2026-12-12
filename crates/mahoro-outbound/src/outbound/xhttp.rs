@@ -19,9 +19,9 @@ use quinn_jls::ClientConfig;
 use quinn_jls::crypto::rustls::{QuicClientConfig, mihomo_quic_provider};
 
 use super::{
-    ClientKeyFiles, StreamNetwork, StreamTls, TlsLayer, VlessAdapter, dial_server_with_alpn, ech,
-    get_bool, get_str, get_str_list, get_u16, parse_reality, parse_restls, parse_v2ray_jls,
-    parse_v2ray_tls_opts, quic_socket,
+    ClientKeyFiles, StreamNetwork, StreamTls, TlsLayer, VlessAdapter, configure_vless_shadow_tls,
+    dial_server_with_alpn, ech, get_bool, get_str, get_str_list, get_u16, parse_reality,
+    parse_restls, parse_shadow_tls_options, parse_v2ray_jls, parse_v2ray_tls_opts, quic_socket,
 };
 use crate::adapter::{
     BoxedStream, DialContext, DirectIpPreference, PooledDialContext, ProxyType,
@@ -48,9 +48,8 @@ const DOWNLOAD_PROXY_KEYS: [&str; 16] = [
     "client-fingerprint",
 ];
 
-/// Security layers in reference order, each with the keys that enable it.
-const SECURITY_MODES: [(&str, &str, &[&str]); 4] = [
-    ("shadow-tls-opts", "ShadowTLS", &["password"]),
+/// Other security layers in reference order, each with the keys that enable it.
+const SECURITY_MODES: [(&str, &str, &[&str]); 3] = [
     (
         "restls-opts",
         "Restls",
@@ -377,7 +376,12 @@ fn download_route(
             merged.insert(key.to_owned(), value.clone());
         }
     }
+    let fields = StructureDecoder::new_proxy_or_inbound(&merged);
+    let shadow = parse_shadow_tls_options(&fields)?;
     let mut modes = Vec::new();
+    if shadow.is_some() {
+        modes.push("ShadowTLS");
+    }
     for (key, label, enabling) in SECURITY_MODES {
         let Some(options) = options_map(merged.get(key), key)? else {
             continue;
@@ -399,21 +403,14 @@ fn download_route(
             modes.join(", ")
         ));
     }
-    let tls_enabled = get_bool(&merged, "tls", false);
-    if let Some(mode) = modes.first() {
-        if !tls_enabled {
-            return Err(format!("xhttp download-settings: {mode} requires TLS"));
-        }
-        if !matches!(*mode, "Restls" | "JLS" | "REALITY") {
-            return Err(format!(
-                "VLESS XHTTP download-settings {mode} is unavailable"
-            ));
-        }
+    if let Some(mode) = modes.first()
+        && !get_bool(&merged, "tls", false)
+    {
+        return Err(format!("xhttp download-settings: {mode} requires TLS"));
     }
     let version = HttpVersion::from_alpn(&get_str_list(&merged, "alpn"));
     let server = get_str(&merged, "server").unwrap_or_else(|| adapter.server.clone());
     let port = get_u16(&merged, "port").unwrap_or(adapter.port);
-    let fields = StructureDecoder::new_proxy_or_inbound(&merged);
     let mut tls = parse_v2ray_tls_opts(&merged, &server, &StreamNetwork::Tcp)?
         .map(|tls| version_tls(tls, version));
     let mut files = None;
@@ -429,7 +426,15 @@ fn download_route(
         ProxyType::Vless,
     )
     .map_err(|error| error.replacen("'jls-opts'", "'xhttp-opts.download-settings.jls-opts'", 1))?;
-    let layer = if let Some(jls) = jls {
+    let layer = if let Some(shadow) = shadow {
+        let tls = tls
+            .as_mut()
+            .ok_or("xhttp download-settings: ShadowTLS requires TLS")?;
+        tls.ech = None;
+        files = configure_vless_shadow_tls(&fields, home, tls, server.clone())?;
+        *tls = version_tls(std::mem::take(tls), version);
+        Arc::new(TlsLayer::ShadowTls(shadow))
+    } else if let Some(jls) = jls {
         Arc::new(jls)
     } else if let Some(restls) = parse_restls(&fields, true)? {
         let tls = tls

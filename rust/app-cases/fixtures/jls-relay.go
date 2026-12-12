@@ -1,4 +1,4 @@
-// Terminates loopback JLS or TLS before forwarding to a plaintext transport fixture.
+// Terminates loopback JLS, ShadowTLS or TLS before forwarding to a plaintext transport fixture.
 package main
 
 import (
@@ -13,18 +13,21 @@ import (
 
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/transport/jls"
+	"github.com/metacubex/mihomo/transport/shadowtls"
 )
 
 func main() {
-	username := flag.String("username", "outside", "authorized JLS user")
-	password := flag.String("password", "loopback-jls-password", "JLS password")
+	username := flag.String("username", "outside", "authorized user")
+	password := flag.String("password", "loopback-jls-password", "relay password")
 	sni := flag.String("sni", "localhost", "JLS server name")
+	shadowVersion := flag.Int("shadow-version", 0, "ShadowTLS version")
 	cert := flag.String("cert", "", "TLS certificate for a relay without JLS")
 	key := flag.String("key", "", "TLS private key for a relay without JLS")
 	flag.Parse()
 	upstream, cover, alpn := flag.Arg(0), flag.Arg(1), flag.Arg(2)
 	var accept func(context.Context, net.Conn) (net.Conn, error)
-	if *cert != "" {
+	switch {
+	case *cert != "":
 		certificate, err := tls.LoadX509KeyPair(*cert, *key)
 		if err != nil {
 			log.Fatal(err)
@@ -34,7 +37,19 @@ func main() {
 			stream := tls.Server(conn, config)
 			return stream, stream.HandshakeContext(ctx)
 		}
-	} else {
+	case *shadowVersion != 0:
+		var dialer net.Dialer
+		handshake := shadowtls.HandshakeConfig{Server: cover, DialContext: dialer.DialContext}
+		users := []shadowtls.User{{Name: *username, Password: *password}}
+		config, err := shadowtls.NewServerConfig(*shadowVersion, *password, users, handshake, nil,
+			*shadowVersion == 3, shadowtls.WildcardSNIOff)
+		if err != nil {
+			log.Fatal(err)
+		}
+		accept = func(ctx context.Context, conn net.Conn) (net.Conn, error) {
+			return shadowtls.Server(ctx, conn, config)
+		}
+	default:
 		var dialer net.Dialer
 		users := []jls.User{{Username: *username, Password: *password}}
 		config, err := jls.NewServerConfig(*sni, cover, users, []string{alpn}, 0, dialer.DialContext)
