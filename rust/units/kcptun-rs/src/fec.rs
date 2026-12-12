@@ -16,6 +16,8 @@ pub use send::{Encoded, Sender};
 const HEADER_LEN: usize = 6;
 const SIZE_LEN: usize = 2;
 pub const DATA_OVERHEAD: u16 = (HEADER_LEN + SIZE_LEN) as u16;
+/// Maximum combined data and parity count for a configured sender.
+pub const MAX_SEND_SHARDS: usize = 1024;
 const MAX_DATAGRAM: usize = 1500;
 const MAX_SHARDS: usize = 256;
 const DATA: u16 = 0xf1;

@@ -11,6 +11,7 @@ use std::time::Duration;
 use indexmap::IndexMap;
 use kcptun_rs::Config;
 use kcptun_rs::carrier::{PacketSession, effective_udp_mtu};
+use kcptun_rs::fec::MAX_SEND_SHARDS;
 use kcptun_rs::packet::PacketEnvelope;
 use kcptun_rs::udp::{KcpStream, PacketFuture, RoutedDatagrams, UdpStreamOptions};
 use kcptun_snappy_rs::SnappyIo;
@@ -278,7 +279,7 @@ impl Profile {
         let envelope =
             PacketEnvelope::from_crypt(crypt, passphrase).ok_or_else(|| unavailable("cipher"))?;
         let fec = if config.data_shard > 0 && config.parity_shard > 0 {
-            if config.data_shard.saturating_add(config.parity_shard) > 256 {
+            if config.data_shard.saturating_add(config.parity_shard) > MAX_SEND_SHARDS as i64 {
                 return Err(unavailable("FEC shard count"));
             }
             Some((config.data_shard as usize, config.parity_shard as usize))

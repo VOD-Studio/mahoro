@@ -132,9 +132,11 @@ KCPTUN_GO_FEC_VECTORS="$scratch/fec-vectors.json" KCPTUN_GO_FEC_PEER="$scratch/f
 
 `fec::Sender` uses the Go-compatible GF(256) matrix for at most 256 total shards. Larger groups use the Leopard GF(2¹⁶) high-rate encoder from `reed-solomon-simd`, with a 1024-shard limit on saved outgoing datagrams. The sender returns each original immediately. Parity uses the longest size-prefixed body only when that width is a multiple of 64 bytes and the final packet gap is under 500 ms. The sender reserves the parity sequence slots when either condition fails.
 
-An AES-128-GCM UDP loopback captures two complete 254+3 groups each with 128-byte and 129-byte codewords. The pinned Go session emits six parity packets with 128-byte codewords and skips the reserved parity slots with 129-byte codewords. A separate 252+5 replay with 64-byte codewords emits ten parity packets. Rust reproduces every observed parity byte and checks the next data sequence after both groups. The Go peers echo the original bytes and report zero shard recovery for these profiles. The standalone wrap test verifies both outcomes at the sequence limit. Named adapters continue to validate standard groups.
+An AES-128-GCM UDP loopback captures two complete 254+3 groups each with 128-byte and 129-byte codewords. The pinned Go session emits six parity packets with 128-byte codewords and skips the reserved parity slots with 129-byte codewords. A separate 252+5 replay with 64-byte codewords emits ten parity packets. Rust reproduces every observed parity byte and checks the next data sequence after both groups. The Go peers echo the original bytes and report zero shard recovery for these profiles. The standalone wrap test verifies both outcomes at the sequence limit.
 
 A wide `PacketSession` starts receive ratio detection at 1+1 when the first FEC datagram arrives, matching the pinned Go receiver. The original KCP datagrams still reach the application's byte stream. Both peers exchange 52,118 exact bytes through the real UDP listener and connected stream in each endpoint role. Both emit parity and the pinned receiver reports zero wide parity recovery. The asymmetric regression also checks a wide sender receiving a 3+2 stream with one missing original. Its receiver recovers the same bytes as pinned Go while its outgoing acknowledgments stay wrapped as wide-profile data shards.
+
+The named Shadowsocks inbound and outbound profiles accept the same 1024-shard sender limit. The named replay compares 254+3 at UDP MTUs 162 and 163, checks transmitted or reserved parity slots in both directions, and verifies exact TCP and UDP-over-TCP with both application entry points. [Named replay](../../app-cases/shadowsocks-kcptun-wide-fec-parity.py)
 
 Run with the pinned Go dependencies cached.
 
@@ -192,4 +194,4 @@ TMPDIR="$scratch" CARGO_TARGET_DIR="$scratch/rust-target" \
   cargo test --offline --manifest-path rust/units/kcptun-rs/Cargo.toml --test listener
 ```
 
-Future transport work includes named adapter support for wide FEC send profiles and out-of-band packets.
+Future transport work includes send profiles above 1024 shards and out-of-band packets.

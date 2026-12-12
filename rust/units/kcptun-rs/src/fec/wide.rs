@@ -5,10 +5,7 @@ use reed_solomon_simd::{
     rate::{HighRateEncoder, RateEncoder},
 };
 
-use super::{PARITY, SIZE_LEN, packet_header};
-
-// Bound the datagrams saved while waiting for a complete wide group.
-const MAX_WIDE_SHARDS: usize = 1024;
+use super::{MAX_SEND_SHARDS, PARITY, SIZE_LEN, packet_header};
 const SHARD_ALIGNMENT: usize = 64;
 
 pub(super) struct WideEncoder {
@@ -19,7 +16,7 @@ pub(super) struct WideEncoder {
 
 impl WideEncoder {
     pub(super) fn new(data_shards: usize, parity_shards: usize) -> io::Result<Self> {
-        if data_shards.saturating_add(parity_shards) > MAX_WIDE_SHARDS
+        if data_shards.saturating_add(parity_shards) > MAX_SEND_SHARDS
             || !HighRateEncoder::<DefaultEngine>::supports(data_shards, parity_shards)
         {
             return Err(io::Error::new(

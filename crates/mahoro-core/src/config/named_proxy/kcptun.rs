@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use kcptun_rs::Config;
 use kcptun_rs::carrier::effective_udp_mtu;
+use kcptun_rs::fec::MAX_SEND_SHARDS;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_transport::smux::{KeepAlive, ReceiveBufferLimit, SessionOptions, Version};
 
@@ -136,7 +137,7 @@ impl NamedKcptun {
             .filter(|key| !key.is_empty())
             .unwrap_or_else(|| config.key.into_bytes());
         let fec = if config.data_shard > 0 && config.parity_shard > 0 {
-            if config.data_shard.saturating_add(config.parity_shard) > 256 {
+            if config.data_shard.saturating_add(config.parity_shard) > MAX_SEND_SHARDS as i64 {
                 return Err(unavailable("FEC shard count"));
             }
             Some((config.data_shard as usize, config.parity_shard as usize))
