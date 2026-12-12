@@ -8,6 +8,7 @@ pub mod data_aead;
 pub mod data_cbc;
 pub mod data_channel;
 mod data_epoch;
+pub mod data_epochs;
 pub mod data_payload;
 pub mod key_method;
 pub mod negotiation;

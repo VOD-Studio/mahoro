@@ -232,3 +232,28 @@ cmp "$unit/tests/go-client-options.json" "$scratch/go-client-options.json"
 `NegotiationOptions::comp_lzo` enables the `comp-lzo` data framing. `Negotiated::encrypt_packet` sends `0xfa` with the original IP bytes. `Negotiated::decrypt_packet` authenticates the record before removing the header or decoding a `0x66` LZO1X block. The decoder caps output at the maximum ordinary IPv6 packet length and reuses its scratch buffer. [Rust LZO decoder](https://docs.rs/lzo/0.1.4/lzo/fn.decompress_into.html)
 
 `Negotiated::encrypt_ping` sends an unframed ping. The receive path recognizes it before processing compression flags. The pinned Go TLS fixture verifies pings in both directions, an uncompressed Rust packet, and a compressed 900-byte Go payload over AEAD/TCP and CBC/UDP. The `tcp_control` command above runs both cases.
+
+## Data-key transition
+
+`DataEpochs` keeps two data keys during a transition. The retiring key continues encrypting traffic until a packet authenticates on the new key, the 60-second selection window elapses, or retirement takes effect. Both windows begin when the peer's soft reset is accepted. If the retirement deadline passes before the next key is installed, encryption reports `WouldBlock` and incoming packets fail admission. The standalone client still needs to drive the new control-plane handshake.
+
+The pinned Go overlay records 28 observations across AEAD and CBC. It checks a quiet retiring channel, authenticated promotion, deadline-based promotion, dropping a two-epochs-old key and restoring traffic after an expired transition.
+
+```sh
+unit="$PWD/rust/units/openvpn-framing-rs"
+mkdir -p "$PWD/target/mahoro-parity-tmp"
+scratch=$(mktemp -d "$PWD/target/mahoro-parity-tmp/openvpn-epochs.XXXXXX")
+python3 - "$PWD/reference/mihomo/transport/openvpn/mahoro_data_epochs_test.go" \
+  "$unit/tests/data-epochs-reference_test.go" "$scratch/data-epochs-overlay.json" <<'PYCODE'
+import json, sys
+from pathlib import Path
+virtual, fixture, output = sys.argv[1:]
+Path(output).write_text(json.dumps({"Replace": {virtual: fixture}}))
+PYCODE
+TMPDIR="$scratch" GOTMPDIR="$scratch" GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
+  test -mod=readonly -overlay "$scratch/data-epochs-overlay.json" ./transport/openvpn \
+  -run '^TestMahoroDataEpochsReference$' -count=1 -v > "$scratch/data-epochs.log"
+sed -n '/^GO_DATA_EPOCHS_BEGIN$/,/^GO_DATA_EPOCHS_END$/{ /^GO_DATA_EPOCHS_/d; p; }' \
+  "$scratch/data-epochs.log" > "$scratch/go-data-epochs.tsv"
+cmp "$unit/tests/go-data-epochs.tsv" "$scratch/go-data-epochs.tsv"
+```

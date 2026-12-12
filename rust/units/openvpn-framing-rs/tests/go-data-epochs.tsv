@@ -1,0 +1,48 @@
+profile	AES-128-GCM	3600
+install	0
+stage	1
+install	1
+send	0
+receive	0	accepted
+send	0
+receive	1	accepted
+send	1
+receive	0	accepted
+stage	61
+install	2
+send	2
+receive	0	rejected
+receive	1	accepted
+profile	AES-128-GCM	5
+install	0
+stage	6
+send	paused
+receive	0	rejected
+install	1
+send	1
+receive	0	rejected
+receive	1	accepted
+profile	AES-128-CBC	3600
+install	0
+stage	1
+install	1
+send	0
+receive	0	accepted
+send	0
+receive	1	accepted
+send	1
+receive	0	accepted
+stage	61
+install	2
+send	2
+receive	0	rejected
+receive	1	accepted
+profile	AES-128-CBC	5
+install	0
+stage	6
+send	paused
+receive	0	rejected
+install	1
+send	1
+receive	0	rejected
+receive	1	accepted
