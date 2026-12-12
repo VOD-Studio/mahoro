@@ -207,10 +207,7 @@ impl NameServer {
         };
         let disabled_types = disabled_query_types(params);
 
-        if base.eq_ignore_ascii_case("system")
-            || scheme == "system"
-            || (scheme == "dhcp" && rest == "system")
-        {
+        if trimmed == "system" || scheme == "system" || (scheme == "dhcp" && rest == "system") {
             if scheme == "system" {
                 // An explicit system URL uses the configured system resolver.
                 // Its authority, path, and query do not select another resolver.
@@ -2506,6 +2503,20 @@ mod tests {
         .unwrap();
         let canonical = NameServer::parse("system://#DIRECT&disable-ipv6=true").unwrap();
         assert_eq!(annotated, canonical);
+    }
+
+    #[test]
+    fn the_bare_system_alias_matches_the_complete_lowercase_token() {
+        assert_eq!(
+            NameServer::parse("system").unwrap().protocol,
+            NameServerProtocol::System,
+        );
+        for value in ["SYSTEM", "system#DIRECT", "system#"] {
+            let server = NameServer::parse(value).unwrap();
+            assert_eq!(server.protocol, NameServerProtocol::Udp);
+            assert!(server.host.eq_ignore_ascii_case("system"));
+            assert_eq!(server.port, 53);
+        }
     }
 
     async fn spawn_mock_udp_dns(reply_ip: Ipv4Addr) -> SocketAddr {

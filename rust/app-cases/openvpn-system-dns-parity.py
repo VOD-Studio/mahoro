@@ -23,6 +23,10 @@ GLOBAL_GUARD = "127.0.0.2"
 GLOBAL_MARK = 0x367C
 TABLE = "mahoro_openvpn_system"
 PUBLIC_DEFAULTS = SYSTEM["SYSTEM_DEFAULTS"]
+BARE_HOSTS = {
+    "bare-uppercase": "SYSTEM",
+    "bare-fragment": "system#DIRECT",
+}
 UPSTREAMS = {
     "system": "system",
     "system-url": "system://#ignore-this-name",
@@ -30,6 +34,7 @@ UPSTREAMS = {
     "dhcp-alias": "dhcp://system",
     "tunneled-udp": None,
     "tunneled-tcp": None,
+    **BARE_HOSTS,
     "no-system-server": "system",
 }
 
@@ -49,7 +54,9 @@ def observer():
 def exercise(binary, flavor, peer_binary, kind, transport, resolv_conf, system_dns, tcp_dns, global_dns):
     with ExitStack() as stack:
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-openvpn-system-")))
-        process, details = stack.enter_context(VPN["peer"](peer_binary, transport, home, "dns"))
+        bare_host = kind in BARE_HOSTS
+        peer_profile = "dns-default-port" if bare_host else "dns"
+        process, details = stack.enter_context(VPN["peer"](peer_binary, transport, home, peer_profile))
         ctl, mixed = VPN["free_ports"](2)
         v4 = details["targets"][0]
         system_dns.queries.clear()
@@ -58,7 +65,7 @@ def exercise(binary, flavor, peer_binary, kind, transport, resolv_conf, system_d
         global_dns.ip_answer = v4["ip"]
         missing_system = kind == "no-system-server"
         resolv_conf.write_text("" if missing_system else f"nameserver {SYSTEM_IP}\n")
-        direct = UPSTREAMS[kind] is not None
+        direct = UPSTREAMS[kind] is not None and not bare_host
         protocol = "tcp" if kind == "tunneled-tcp" else "udp"
         upstream = UPSTREAMS[kind] or f"{protocol}://{v4['ip']}:{details['dns']}#DIRECT"
         options = {
@@ -66,6 +73,8 @@ def exercise(binary, flavor, peer_binary, kind, transport, resolv_conf, system_d
             "ping": 0, "ping-restart": 0,
         }
         config = VPN["make_config"](mixed, details, transport, None)
+        if bare_host:
+            config["hosts"]["system"] = v4["ip"]
         config["proxies"][0].update(options)
         config["routing-mark"] = GLOBAL_MARK
         config["dns"] = {

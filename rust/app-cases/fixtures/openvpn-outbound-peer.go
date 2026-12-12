@@ -1,6 +1,6 @@
 // A local pinned Go OpenVPN peer with an in-memory dual-stack IP echo target.
-// Run with the client transport (tcp or udp), optionally followed by dns, dns-http,
-// mtu-v4, mtu-dual-stack, or cipher-list and a JSON cipher profile.
+// Run with the client transport (tcp or udp), optionally followed by dns,
+// dns-default-port, dns-http, mtu-v4, mtu-dual-stack, or cipher-list and a JSON cipher profile.
 // The first stdout line is JSON.
 package main
 
@@ -66,7 +66,8 @@ func main() {
 		switch {
 		case len(os.Args) == 4 && profile == "cipher-list":
 			check(json.Unmarshal([]byte(os.Args[3]), &cipherProfile))
-		case len(os.Args) == 3 && (profile == "dns" || profile == "dns-http" || profile == "mtu-v4" || profile == "mtu-dual-stack"):
+		case len(os.Args) == 3 && (profile == "dns" || profile == "dns-default-port" ||
+			profile == "dns-http" || profile == "mtu-v4" || profile == "mtu-dual-stack"):
 		default:
 			log.Fatal("unknown OpenVPN fixture profile")
 		}
@@ -87,8 +88,14 @@ func main() {
 	targets := []echo{serveEcho(ctx, stack, v4.Addr()), serveEcho(ctx, stack, v6.Addr())}
 	cert, ca := certificate()
 	var resolver, dot, doh, doq, h3, plainDoH int
+	if profile == "dns" || profile == "dns-default-port" {
+		port := uint16(15353)
+		if profile == "dns-default-port" {
+			port = 53
+		}
+		resolver, dot = serveDNS(ctx, stack, v4.Addr(), v6.Addr(), cert, port)
+	}
 	if profile == "dns" {
-		resolver, dot = serveDNS(ctx, stack, v4.Addr(), v6.Addr(), cert)
 		dnsCert := mtls.Certificate{Certificate: cert.Certificate, PrivateKey: cert.PrivateKey}
 		doh = serveDoH(ctx, stack, v4.Addr(), v6.Addr(), dnsCert)
 		doq = serveDoQ(ctx, stack, v4.Addr(), v6.Addr(), dnsCert)
@@ -242,8 +249,8 @@ func main() {
 	}
 }
 
-func serveDNS(ctx context.Context, stack *mipstack.Stack, v4, v6 netip.Addr, cert tls.Certificate) (int, int) {
-	bind := netip.AddrPortFrom(v4, 15353)
+func serveDNS(ctx context.Context, stack *mipstack.Stack, v4, v6 netip.Addr, cert tls.Certificate, bindPort uint16) (int, int) {
+	bind := netip.AddrPortFrom(v4, bindPort)
 	tcp, err := stack.ListenTCP(ctx, "tcp4", bind)
 	check(err)
 	port := tcp.Addr().(*net.TCPAddr).Port
