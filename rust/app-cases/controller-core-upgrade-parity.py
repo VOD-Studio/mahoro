@@ -99,7 +99,7 @@ def verify(binary, server, home, asset_base, *, env=None, wine=None, payload_bin
         with gzip.GzipFile(filename=asset_base, fileobj=archive, mode="wb") as stream, payload.open("rb") as source:
             shutil.copyfileobj(source, stream)
     package = archive.getvalue()
-    assert len(package) < LIMIT
+    assert len(package) < LIMIT, (asset_base, len(package), LIMIT)
     package_name = f"{asset_base}-{VERSION}.{'zip' if windows else 'gz'}"
     stable_version = f"{STABLE}/version.txt"
     alpha_version = f"{ALPHA}/version.txt"
@@ -180,15 +180,13 @@ def build_rust(target, release_root, front_door, windows, wine):
         args, name = ["--manifest-path", "rust/app/Cargo.toml"], "mihomo"
     else:
         args, name = ["-p", "mahoro-cli"], "mahoro"
-    cmd = ["cargo", "build", "--target-dir", str(target)]
-    if windows:
-        cmd.append("--release")
+    cmd = ["cargo", "build", "--release", "--target-dir", str(target)]
     artifact_dir = target
     if wine:
         triple = "x86_64-pc-windows-gnu"
         cmd.extend(("--target", triple))
         artifact_dir /= triple
-    artifact_dir /= "release" if windows else "debug"
+    artifact_dir /= "release"
     subprocess.run(
         [*cmd, *args],
         cwd=ROOT, check=True, env={**os.environ, "MAHORO_UPDATE_RELEASE_ROOT": release_root},
@@ -224,7 +222,7 @@ def main():
                 front_door, server, temp / "front-door", mahoro_asset,
                 env={"RUST_ANYTHING_FALLBACK_LOG": wine_path(fallback) if args.wine else str(fallback)},
                 wine=args.wine,
-                payload_binary=native if windows else None,
+                payload_binary=native,
             )
             assert not fallback.read_bytes()
 
