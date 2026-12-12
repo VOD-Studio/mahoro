@@ -13,16 +13,20 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use super::{Outgoing, Peers, SessionOptions, SmuxStream, drive_session, open_stream};
+use super::{
+    FRAME_QUEUE_SIZE, Outgoing, Peers, SessionOptions, SmuxStream, WindowUpdate, drive_session,
+    open_stream, update_channel,
+};
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A reusable SMUX v1 client carrier.
+/// A reusable SMUX client carrier.
 pub struct ClientSession {
     peers: Peers,
     outgoing: mpsc::Sender<Outgoing>,
+    updates: Option<mpsc::Sender<WindowUpdate>>,
     next_id: Mutex<u32>,
-    max_frame_size: NonZeroU16,
+    options: SessionOptions,
     closed: CancellationToken,
     _driver: JoinSet<()>,
 }
@@ -50,7 +54,8 @@ impl ClientSession {
         options: SessionOptions,
     ) -> Arc<Self> {
         let peers = Peers::default();
-        let (outgoing, frames) = mpsc::channel(128);
+        let (outgoing, frames) = mpsc::channel(FRAME_QUEUE_SIZE);
+        let (updates, update_frames) = update_channel(options.version);
         let mut driver = JoinSet::new();
         let active_peers = peers.clone();
         let closed = CancellationToken::new();
@@ -59,14 +64,15 @@ impl ClientSession {
             // sing-mux opens all application streams from the client.
             tokio::select! {
                 () = driver_closed.cancelled() => active_peers.lock().unwrap().clear(),
-                _ = drive_session(io, frames, &active_peers, options, |_| {}) => (),
+                _ = drive_session(io, frames, update_frames, &active_peers, options, |_| {}) => (),
             }
         });
         Arc::new(Self {
             peers,
             outgoing,
+            updates,
             next_id: Mutex::new(1),
-            max_frame_size: options.max_frame_size,
+            options,
             closed,
             _driver: driver,
         })
@@ -101,8 +107,14 @@ impl ClientSession {
                 .ok_or_else(|| io::Error::other("smux stream IDs exhausted"))?;
             *next_id
         };
-        let stream = open_stream(&self.peers, &self.outgoing, id, self.max_frame_size)
-            .ok_or_else(|| io::Error::other("duplicate smux stream ID"))?;
+        let stream = open_stream(
+            &self.peers,
+            &self.outgoing,
+            self.updates.as_ref(),
+            id,
+            self.options,
+        )
+        .ok_or_else(|| io::Error::other("duplicate smux stream ID"))?;
         Ok(ClientStream {
             stream: Some(stream),
             session: self.clone(),
@@ -123,7 +135,7 @@ impl ClientSession {
     }
 }
 
-/// An open SMUX v1 child stream.
+/// An open SMUX child stream.
 pub struct ClientStream {
     stream: Option<SmuxStream>,
     session: Arc<ClientSession>,
@@ -201,7 +213,7 @@ impl AsyncWrite for ClientStream {
             return Poll::Ready(Ok(()));
         };
         let result = ready!(Pin::new(stream).poll_shutdown(cx));
-        // The Go client closes both halves of an smux v1 child.
+        // The Go client closes both halves of a child stream.
         self.close();
         Poll::Ready(result)
     }

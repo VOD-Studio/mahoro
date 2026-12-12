@@ -1,4 +1,4 @@
-# Kcptun SMUX v1 interoperability
+# Kcptun SMUX interoperability
 
 This test package compiles the workspace SMUX implementation from `crates/mahoro-transport/src/smux.rs` and `crates/mahoro-transport/src/smux/client.rs`. Its build script stages those same files in Cargo's build output so their module layout resolves. The harness uses the existing SMUX dependencies and the standalone `kcptun-rs` packet carrier and `kcptun-snappy-rs` codec.
 
@@ -14,7 +14,7 @@ Native clients and servers can enable keepalive with `SessionOptions` and `KeepA
 
 Kcptun applies `smuxbuf` as the session-wide receive limit. When at least one byte of credit remains, the v1 receiver accepts a complete frame and pauses the next header until credit is positive again. `streambuf` is validated against `smuxbuf`. In v1 it leaves the session credit behavior unchanged. Native and pinned Go fixtures use a 10-byte session pool and a 2-byte stream limit, verify a 12-byte frame and a second child waiting through zero available credit, and check that consuming one more byte resumes the second child. The named Shadowsocks replay also exercises receive limits below its configured frame size and changes the limits on a listener reload.
 
-The pinned v2 stream starts with 256 KiB of peer credit and updates it through `UPD` frames. V2 flow control remains a separate feature.
+SMUX v2 is an explicit session option. Each child starts with 256 KiB of peer credit. Its first read and each subsequent half-window of consumed bytes advertise cumulative consumption and the configured stream window in an eight-byte `UPD` payload. The native wire cases check the update fields, the initial send limit, and FIN waking a blocked writer. The AES, 10+3 FEC, and Snappy case runs against the pinned Go Kcptun server with an 8 KiB window. Stream 3 pauses at its credit limit while stream 5 echoes. Stream 3 then resumes and echoes 16,405 bytes. Both streams close independently.
 
 Run from the repository root with the pinned Go dependencies already cached.
 

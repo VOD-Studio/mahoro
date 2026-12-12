@@ -1,4 +1,4 @@
-//! smux v1 sessions shared by the Trojan listener and sing-mux.
+//! SMUX sessions shared by the Trojan listener, sing-mux, and Kcptun.
 
 mod client;
 
@@ -22,7 +22,7 @@ pub async fn open_single_with_max_frame_size(
         .await
 }
 
-/// Opens one SMUX v1 stream with the supplied session settings.
+/// Opens one SMUX stream with the supplied session settings.
 pub async fn open_single_with_options(
     carrier: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     options: SessionOptions,
@@ -41,7 +41,7 @@ use std::num::NonZeroU16;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
@@ -50,7 +50,6 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 use tokio_util::sync::PollSender;
 
-const VERSION: u8 = 1;
 const OPEN: u8 = 0;
 const FIN: u8 = 1;
 const DATA: u8 = 2;
@@ -58,11 +57,24 @@ const NOP: u8 = 3;
 const WINDOW_UPDATE: u8 = 4;
 const DEFAULT_MAX_FRAME_SIZE: NonZeroU16 = NonZeroU16::new(32768).unwrap();
 const RECEIVE_BUFFER: usize = 4194304;
+const DEFAULT_STREAM_BUFFER: u32 = 65536;
+const INITIAL_PEER_WINDOW: u32 = 262144;
+const FRAME_QUEUE_SIZE: usize = 128;
 const MAX_KEEP_ALIVE_INTERVAL: Duration = Duration::from_nanos(i64::MAX as u64);
 
-/// Settings for a SMUX v1 client or server session.
+/// The wire version used by both ends of a session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Version {
+    #[default]
+    V1 = 1,
+    V2 = 2,
+}
+
+/// Settings for a SMUX client or server session.
 #[derive(Clone, Copy, Debug)]
 pub struct SessionOptions {
+    pub version: Version,
     pub max_frame_size: NonZeroU16,
     pub keep_alive: Option<KeepAlive>,
     pub receive_limit: Option<ReceiveBufferLimit>,
@@ -71,6 +83,7 @@ pub struct SessionOptions {
 impl Default for SessionOptions {
     fn default() -> Self {
         Self {
+            version: Version::V1,
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
             keep_alive: None,
             receive_limit: None,
@@ -78,11 +91,11 @@ impl Default for SessionOptions {
     }
 }
 
-/// Limits for the v1 receive pool. The stream limit is validated by both SMUX
-/// versions. V1 consumes session credit and v2 also advertises stream credit.
+/// Session receive capacity and the per-stream window advertised by v2.
 #[derive(Clone, Copy, Debug)]
 pub struct ReceiveBufferLimit {
     total: usize,
+    stream: u32,
 }
 
 impl ReceiveBufferLimit {
@@ -106,6 +119,7 @@ impl ReceiveBufferLimit {
         }
         Ok(Self {
             total: total as usize,
+            stream: stream as u32,
         })
     }
 }
@@ -152,10 +166,12 @@ struct ReceiveBuffer {
 }
 
 impl ReceiveBuffer {
-    fn new(limit: Option<ReceiveBufferLimit>) -> Self {
+    fn new(options: SessionOptions) -> Self {
         Self {
-            limit: limit.map_or(RECEIVE_BUFFER, |limit| limit.total),
-            allow_final_frame: limit.is_some(),
+            limit: options
+                .receive_limit
+                .map_or(RECEIVE_BUFFER, |limit| limit.total),
+            allow_final_frame: options.receive_limit.is_some() || options.version == Version::V2,
             buffered: AtomicUsize::new(0),
             released: Notify::new(),
         }
@@ -194,12 +210,109 @@ enum Outgoing {
     Data(u32, Bytes),
     Fin(u32),
     Nop,
+    Update(WindowUpdate),
     Flush(oneshot::Sender<()>),
+}
+
+struct WindowUpdate {
+    id: u32,
+    consumed: u32,
+    window: u32,
+}
+
+struct PeerWindow {
+    consumed: u32,
+    size: u32,
+    waiter: Option<Waker>,
+}
+
+impl PeerWindow {
+    fn new() -> Self {
+        Self {
+            consumed: 0,
+            size: INITIAL_PEER_WINDOW,
+            waiter: None,
+        }
+    }
+}
+
+struct FlowControl {
+    peer: Arc<Mutex<PeerWindow>>,
+    written: u32,
+    consumed: u32,
+    since_update: u32,
+    window: u32,
+    updates: PollSender<WindowUpdate>,
+}
+
+impl FlowControl {
+    fn poll_credit(&self, cx: &Context<'_>, finished: &AtomicBool) -> Poll<io::Result<usize>> {
+        let mut peer = self.peer.lock().unwrap();
+        if finished.load(Relaxed) {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        let inflight = self.written.wrapping_sub(peer.consumed) as i32;
+        if inflight < 0 {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid smux consumed count",
+            )));
+        }
+        let credit = peer.size.saturating_sub(inflight as u32);
+        if credit == 0 {
+            peer.waiter = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(credit as usize))
+    }
+
+    fn report_read(&mut self, cx: &mut Context<'_>, id: u32, count: u32) -> Poll<()> {
+        let consumed = self.consumed.wrapping_add(count);
+        let since_update = self.since_update + count;
+        if self.consumed == 0 || since_update >= self.window / 2 {
+            // Reserve space before exposing bytes to the application, so a canceled
+            // read never releases credit for bytes it has yet to receive.
+            if consumed != 0 && ready!(self.updates.poll_reserve(cx)).is_ok() {
+                let _ = self.updates.send_item(WindowUpdate {
+                    id,
+                    consumed,
+                    window: self.window,
+                });
+            }
+            self.since_update = 0;
+        } else {
+            self.since_update = since_update;
+        }
+        self.consumed = consumed;
+        Poll::Ready(())
+    }
 }
 
 struct Peer {
     queue: Option<mpsc::UnboundedSender<Chunk>>,
     finished: Arc<AtomicBool>,
+    window: Option<Arc<Mutex<PeerWindow>>>,
+}
+
+impl Peer {
+    fn finish(&mut self) {
+        self.finished.store(true, Relaxed);
+        self.queue = None;
+        if let Some(window) = &self.window {
+            let waiter = window.lock().unwrap().waiter.take();
+            if let Some(waiter) = waiter {
+                waiter.wake();
+            }
+        }
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        if self.window.is_some() {
+            self.finish();
+        }
+    }
 }
 
 type Peers = Arc<Mutex<HashMap<u32, Peer>>>;
@@ -236,7 +349,7 @@ where
     .await
 }
 
-/// Accepts SMUX v1 child streams with the supplied session settings.
+/// Accepts SMUX child streams with the supplied session settings.
 pub async fn serve_with_options<IO, Handle, Task>(
     io: IO,
     options: SessionOptions,
@@ -247,10 +360,11 @@ where
     Handle: Fn(SmuxStream) -> Task,
     Task: Future<Output = ()> + Send + 'static,
 {
-    let (outgoing, frames) = mpsc::channel(128);
+    let (outgoing, frames) = mpsc::channel(FRAME_QUEUE_SIZE);
+    let (updates, update_frames) = update_channel(options.version);
     let peers = Peers::default();
-    drive_session(io, frames, &peers, options, |id| {
-        if let Some(stream) = open_stream(&peers, &outgoing, id, options.max_frame_size) {
+    drive_session(io, frames, update_frames, &peers, options, |id| {
+        if let Some(stream) = open_stream(&peers, &outgoing, updates.as_ref(), id, options) {
             let finished = stream.local_finished.clone();
             let peers = peers.clone();
             let outgoing = outgoing.clone();
@@ -267,20 +381,32 @@ where
     .await
 }
 
+fn update_channel(
+    version: Version,
+) -> (
+    Option<mpsc::Sender<WindowUpdate>>,
+    Option<mpsc::Receiver<WindowUpdate>>,
+) {
+    (version == Version::V2)
+        .then(|| mpsc::channel(FRAME_QUEUE_SIZE))
+        .unzip()
+}
+
 async fn drive_session(
     io: impl AsyncRead + AsyncWrite + Unpin,
     frames: mpsc::Receiver<Outgoing>,
+    updates: Option<mpsc::Receiver<WindowUpdate>>,
     peers: &Peers,
     options: SessionOptions,
     handle_open: impl Fn(u32),
 ) -> io::Result<()> {
     let (read, write) = tokio::io::split(io);
     let keep_alive = options.keep_alive;
-    let buffer_space = Arc::new(ReceiveBuffer::new(options.receive_limit));
+    let buffer_space = Arc::new(ReceiveBuffer::new(options));
     let activity = ReceiveActivity::default();
     let result = tokio::select! {
-        result = read_frames(read, peers, &buffer_space, keep_alive.map(|_| &activity), handle_open) => result,
-        result = write_frames(write, frames, keep_alive.map(|settings| settings.ping_interval)) => result,
+        result = read_frames(read, options.version, peers, &buffer_space, keep_alive.map(|_| &activity), handle_open) => result,
+        result = write_frames(write, options.version, frames, updates, keep_alive.map(|settings| settings.ping_interval)) => result,
         result = check_idle(keep_alive, &activity, &buffer_space), if keep_alive.is_some() => result,
     };
     // Wake all child readers when the session ends so their handlers can clean up.
@@ -321,6 +447,7 @@ async fn check_idle(
 
 async fn read_frames(
     mut read: impl AsyncRead + Unpin,
+    version: Version,
     peers: &Peers,
     buffer_space: &Arc<ReceiveBuffer>,
     activity: Option<&ReceiveActivity>,
@@ -337,10 +464,10 @@ async fn read_frames(
         if let Some(activity) = activity {
             activity.received_header.store(true, Relaxed);
         }
-        let [version, command, low, high, a, b, c, d] = header;
+        let [wire_version, command, low, high, a, b, c, d] = header;
         let length = u16::from_le_bytes([low, high]);
         let id = u32::from_le_bytes([a, b, c, d]);
-        if version != VERSION {
+        if wire_version != version as u8 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unsupported smux version",
@@ -350,8 +477,7 @@ async fn read_frames(
             OPEN if length == 0 => handle_open(id),
             FIN if length == 0 => {
                 if let Some(peer) = peers.lock().unwrap().get_mut(&id) {
-                    peer.finished.store(true, Relaxed);
-                    peer.queue = None;
+                    peer.finish();
                 }
             }
             DATA if length != 0 => {
@@ -382,9 +508,31 @@ async fn read_frames(
             }
             DATA | NOP if length == 0 => {}
             WINDOW_UPDATE if length == 8 => {
-                // The v1 stream uses session backpressure and has no advertised window.
-                let mut ignored = [0; 8];
-                read.read_exact(&mut ignored).await?;
+                let mut payload = [0; 8];
+                read.read_exact(&mut payload).await?;
+                let window = peers
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .and_then(|peer| peer.window.clone());
+                if let Some(window) = window {
+                    let [a, b, c, d, e, f, g, h] = payload;
+                    let size = u32::from_le_bytes([e, f, g, h]);
+                    if size > i32::MAX as u32 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid smux window",
+                        ));
+                    }
+                    let mut peer = window.lock().unwrap();
+                    peer.consumed = u32::from_le_bytes([a, b, c, d]);
+                    peer.size = size;
+                    let waiter = peer.waiter.take();
+                    drop(peer);
+                    if let Some(waiter) = waiter {
+                        waiter.wake();
+                    }
+                }
             }
             _ => {
                 return Err(io::Error::new(
@@ -399,8 +547,9 @@ async fn read_frames(
 fn open_stream(
     peers: &Peers,
     outgoing: &mpsc::Sender<Outgoing>,
+    updates: Option<&mpsc::Sender<WindowUpdate>>,
     id: u32,
-    max_frame_size: NonZeroU16,
+    options: SessionOptions,
 ) -> Option<SmuxStream> {
     let mut peers = peers.lock().unwrap();
     let Entry::Vacant(slot) = peers.entry(id) else {
@@ -408,18 +557,30 @@ fn open_stream(
     };
     let (queue, receiver) = mpsc::unbounded_channel();
     let remote_finished = Arc::new(AtomicBool::new(false));
+    let flow = updates.map(|updates| FlowControl {
+        peer: Arc::new(Mutex::new(PeerWindow::new())),
+        written: 0,
+        consumed: 0,
+        since_update: 0,
+        window: options
+            .receive_limit
+            .map_or(DEFAULT_STREAM_BUFFER, |limit| limit.stream),
+        updates: PollSender::new(updates.clone()),
+    });
     slot.insert(Peer {
         queue: Some(queue),
         finished: remote_finished.clone(),
+        window: flow.as_ref().map(|flow| flow.peer.clone()),
     });
     Some(SmuxStream {
         id,
-        max_frame_size,
+        max_frame_size: options.max_frame_size,
         receiver,
         current: None,
         outgoing: PollSender::new(outgoing.clone()),
         local_finished: Arc::new(AtomicBool::new(false)),
         remote_finished,
+        flow,
         flush: None,
         dirty: false,
     })
@@ -427,40 +588,55 @@ fn open_stream(
 
 async fn write_frames(
     mut write: impl AsyncWrite + Unpin,
+    version: Version,
     mut receiver: mpsc::Receiver<Outgoing>,
+    mut updates: Option<mpsc::Receiver<WindowUpdate>>,
     ping_interval: Option<Duration>,
 ) -> io::Result<()> {
     let mut wire = Vec::with_capacity(8 + usize::from(DEFAULT_MAX_FRAME_SIZE.get()));
     let mut ping = ping_interval.map(periodic_timer);
     loop {
-        let frame = if let Some(ping) = &mut ping {
-            tokio::select! {
-                biased;
-                _ = ping.tick() => Some(Outgoing::Nop),
-                frame = receiver.recv() => frame,
-            }
-        } else {
-            receiver.recv().await
+        let frame = tokio::select! {
+            biased;
+            _ = async {
+                match &mut ping {
+                    Some(ping) => ping.tick().await,
+                    None => std::future::pending().await,
+                }
+            } => Some(Outgoing::Nop),
+            Some(update) = async {
+                match &mut updates {
+                    Some(updates) => updates.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => Some(Outgoing::Update(update)),
+            frame = receiver.recv() => frame,
         };
         let Some(frame) = frame else { break };
+        let mut update_payload = [0; 8];
         let (command, id, data) = match frame {
             Outgoing::Open(id) => (OPEN, id, None),
-            Outgoing::Data(id, data) => (DATA, id, Some(data)),
+            Outgoing::Data(id, ref data) => (DATA, id, Some(data.as_ref())),
             Outgoing::Fin(id) => (FIN, id, None),
             Outgoing::Nop => (NOP, 0, None),
+            Outgoing::Update(update) => {
+                update_payload[..4].copy_from_slice(&update.consumed.to_le_bytes());
+                update_payload[4..].copy_from_slice(&update.window.to_le_bytes());
+                (WINDOW_UPDATE, update.id, Some(update_payload.as_slice()))
+            }
             Outgoing::Flush(complete) => {
                 write.flush().await?;
                 let _ = complete.send(());
                 continue;
             }
         };
-        let length = data.as_ref().map_or(0, Bytes::len) as u16;
+        let length = data.map_or(0, <[u8]>::len) as u16;
         wire.clear();
-        wire.extend_from_slice(&[VERSION, command]);
+        wire.extend_from_slice(&[version as u8, command]);
         wire.extend_from_slice(&length.to_le_bytes());
         wire.extend_from_slice(&id.to_le_bytes());
         if let Some(data) = data {
-            wire.extend_from_slice(&data);
+            wire.extend_from_slice(data);
         }
         write.write_all(&wire).await?;
         write.flush().await?;
@@ -477,6 +653,7 @@ pub struct SmuxStream {
     outgoing: PollSender<Outgoing>,
     local_finished: Arc<AtomicBool>,
     remote_finished: Arc<AtomicBool>,
+    flow: Option<FlowControl>,
     flush: Option<oneshot::Receiver<()>>,
     dirty: bool,
 }
@@ -504,16 +681,20 @@ impl AsyncRead for SmuxStream {
         if output.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        if self.current.is_none() {
-            self.current = ready!(self.receiver.poll_recv(cx));
+        let stream = self.as_mut().get_mut();
+        if stream.current.is_none() {
+            stream.current = ready!(stream.receiver.poll_recv(cx));
         }
-        if let Some(current) = &mut self.current {
+        if let Some(current) = &mut stream.current {
             let count = output.remaining().min(current.payload.len());
+            if let Some(flow) = &mut stream.flow {
+                ready!(flow.report_read(cx, stream.id, count as u32));
+            }
             output.put_slice(&current.payload[..count]);
             current.payload.advance(count);
             current.buffer.release(count);
             if current.payload.is_empty() {
-                self.current = None;
+                stream.current = None;
             }
         }
         Poll::Ready(Ok(()))
@@ -533,11 +714,17 @@ impl AsyncWrite for SmuxStream {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         let id = self.id;
-        let count = input.len().min(usize::from(self.max_frame_size.get()));
+        let mut count = input.len().min(usize::from(self.max_frame_size.get()));
+        if let Some(flow) = &self.flow {
+            count = count.min(ready!(flow.poll_credit(cx, &self.remote_finished))?);
+        }
         ready!(self.send(cx, || Outgoing::Data(
             id,
             Bytes::copy_from_slice(&input[..count])
         )))?;
+        if let Some(flow) = &mut self.flow {
+            flow.written = flow.written.wrapping_add(count as u32);
+        }
         self.dirty = true;
         Poll::Ready(Ok(count))
     }

@@ -23,25 +23,45 @@ func localSocket() (net.PacketConn, error) {
 	return net.ListenPacket("udp4", "127.0.0.1:0")
 }
 
-func server(configuration kcptun.Config, streamTimeout time.Duration) {
+func server(configuration kcptun.Config, streamTimeout time.Duration, pauseFirst bool) {
 	socket, err := localSocket()
 	if err != nil {
 		panic(err)
 	}
 	fmt.Println(socket.LocalAddr())
 	done := make(chan error, 1)
+	resume := make(chan struct{})
 	go func() {
 		done <- kcptun.NewServer(configuration).Serve(socket, func(conn net.Conn) {
 			defer conn.Close()
 			conn.SetDeadline(time.Now().Add(streamTimeout))
-			fmt.Printf("opened %d\n", conn.(*smux.Stream).ID())
+			id := conn.(*smux.Stream).ID()
+			fmt.Printf("opened %d\n", id)
+			if pauseFirst && id == 3 {
+				var initial [1]byte
+				if _, err := io.ReadFull(conn, initial[:]); err != nil {
+					panic(err)
+				}
+				if _, err := conn.Write(initial[:]); err != nil {
+					panic(err)
+				}
+				fmt.Printf("paused %d\n", id)
+				<-resume
+			}
 			if _, err := io.Copy(conn, conn); err != nil && !errors.Is(err, io.EOF) {
 				panic(err)
 			}
-			fmt.Printf("closed %d\n", conn.(*smux.Stream).ID())
+			fmt.Printf("closed %d\n", id)
 		})
 	}()
-	if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+	commands := bufio.NewReader(os.Stdin)
+	if pauseFirst {
+		if command, err := commands.ReadString('\n'); err != nil || command != "resume\n" {
+			panic("expected Rust to release the first stream")
+		}
+		close(resume)
+	}
+	if _, err := io.Copy(io.Discard, commands); err != nil {
 		panic(err)
 	}
 	socket.Close()
@@ -230,15 +250,17 @@ func main() {
 	compressed := os.Args[2] == "snappy"
 	switch os.Args[1] {
 	case "server":
-		server(config(compressed), 8*time.Second)
+		server(config(compressed), 8*time.Second, false)
 	case "keepalive-server":
-		server(config(compressed), 24*time.Second)
+		server(config(compressed), 24*time.Second, false)
 	case "connected-aes-server":
-		server(kcptun.Config{Key: "async-kcptun-fixture", NoComp: !compressed}, 8*time.Second)
+		server(kcptun.Config{Key: "async-kcptun-fixture", NoComp: !compressed}, 8*time.Second, false)
 	case "connected-aes-no-fec-server":
 		server(kcptun.Config{
 			Key: "async-kcptun-fixture", NoComp: !compressed, DataShard: -1, ParityShard: -1,
-		}, 8*time.Second)
+		}, 8*time.Second, false)
+	case "v2-window-server":
+		server(kcptun.Config{Key: "async-kcptun-fixture", SmuxVer: 2, StreamBuf: 8192}, 8*time.Second, true)
 	case "client":
 		client(os.Args[3], compressed, false)
 	case "large-client":

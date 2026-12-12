@@ -42,10 +42,81 @@ struct WireTrace {
 
 fn kcptun_options() -> smux::SessionOptions {
     smux::SessionOptions {
+        version: smux::Version::V1,
         max_frame_size: KCPTUN_FRAME_SIZE,
         keep_alive: Some(smux::KeepAlive::new(PING_INTERVAL, IDLE_INTERVAL).unwrap()),
         receive_limit: Some(smux::ReceiveBufferLimit::new(4_194_304, 2_097_152).unwrap()),
     }
+}
+
+fn v2_options(stream_window: i64) -> smux::SessionOptions {
+    smux::SessionOptions {
+        version: smux::Version::V2,
+        receive_limit: Some(smux::ReceiveBufferLimit::new(4_194_304, stream_window).unwrap()),
+        ..kcptun_options()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn v2_reports_consumed_bytes_on_initial_read_and_at_half_window() {
+    let (carrier, mut remote) = tokio::io::duplex(128);
+    let session = smux::ClientSession::start_with_options(carrier, v2_options(8));
+    let mut child = session.open_stream().await.unwrap();
+    let mut header = [0; 8];
+    remote.read_exact(&mut header).await.unwrap();
+    assert_eq!(header, [2, 0, 0, 0, 3, 0, 0, 0]);
+    remote
+        .write_all(b"\x02\x02\x08\0\x03\0\0\0abcdefgh")
+        .await
+        .unwrap();
+
+    assert_eq!(child.read_u8().await.unwrap(), b'a');
+    let mut update = [0; 16];
+    remote.read_exact(&mut update).await.unwrap();
+    assert_eq!(update, [2, 4, 8, 0, 3, 0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0]);
+    let mut part = [0; 3];
+    child.read_exact(&mut part).await.unwrap();
+    assert_eq!(&part, b"bcd");
+    assert!(
+        timeout(Duration::from_millis(1), remote.read_u8())
+            .await
+            .is_err()
+    );
+
+    assert_eq!(child.read_u8().await.unwrap(), b'e');
+    remote.read_exact(&mut update).await.unwrap();
+    assert_eq!(update, [2, 4, 8, 0, 3, 0, 0, 0, 5, 0, 0, 0, 8, 0, 0, 0]);
+    child.read_exact(&mut part).await.unwrap();
+    assert_eq!(&part, b"fgh");
+    child.shutdown().await.unwrap();
+    remote.read_exact(&mut header).await.unwrap();
+    assert_eq!(header, [2, 1, 0, 0, 3, 0, 0, 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn v2_initial_credit_and_fin_bound_an_independent_writer() {
+    let (carrier, mut remote) = tokio::io::duplex(512 * 1024);
+    let session = smux::ClientSession::start_with_options(carrier, v2_options(8));
+    let mut child = session.open_stream().await.unwrap();
+    let payload = vec![0x84; 262_145];
+    let mut write = tokio::spawn(async move {
+        let error = child.write_all(&payload).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    });
+    let mut syn = [0; 8];
+    remote.read_exact(&mut syn).await.unwrap();
+    assert_eq!(syn, [2, 0, 0, 0, 3, 0, 0, 0]);
+    for _ in 0..32 {
+        let mut data = [0; 8 + 8192];
+        remote.read_exact(&mut data).await.unwrap();
+        assert_eq!(data[..8], [2, 2, 0, 32, 3, 0, 0, 0]);
+        assert!(data[8..].iter().all(|&byte| byte == 0x84));
+    }
+    let tick = Duration::from_millis(1);
+    assert!(timeout(tick, &mut write).await.is_err());
+    assert!(timeout(tick, remote.read_u8()).await.is_err());
+    remote.write_all(&[2, 1, 0, 0, 3, 0, 0, 0]).await.unwrap();
+    timeout(tick, write).await.unwrap().unwrap();
 }
 
 #[test]
@@ -376,6 +447,24 @@ async fn default_kcptun_client_interoperates_with_native_snappy_and_smux() {
     go_client(true).await;
 }
 
+async fn connect_aes(target: SocketAddr, with_fec: bool) -> KcpStream {
+    assert!(target.ip().is_loopback());
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.connect(target).await.unwrap();
+    let envelope = PacketEnvelope::from_crypt("aes", UDP_FIXTURE_KEY).unwrap();
+    let mut packet_session = PacketSession::new(
+        CONVERSATION,
+        1350,
+        128,
+        512,
+        envelope,
+        with_fec.then_some((10, 3)),
+    )
+    .unwrap();
+    packet_session.tune_retransmission(false, 30, 2);
+    KcpStream::start(socket, packet_session, UdpStreamOptions::default()).unwrap()
+}
+
 async fn connected_aes_echo(with_fec: bool) {
     timeout(TEST_TIMEOUT, async {
         let mode = if with_fec {
@@ -388,22 +477,8 @@ async fn connected_aes_echo(with_fec: bool) {
             .spawn()
             .unwrap();
         let mut lines = BufReader::new(peer.stdout.take().unwrap()).lines();
-        let target: SocketAddr = lines.next_line().await.unwrap().unwrap().parse().unwrap();
-        assert!(target.ip().is_loopback());
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        socket.connect(target).await.unwrap();
-        let envelope = PacketEnvelope::from_crypt("aes", UDP_FIXTURE_KEY).unwrap();
-        let mut packet_session = PacketSession::new(
-            CONVERSATION,
-            1350,
-            128,
-            512,
-            envelope,
-            with_fec.then_some((10, 3)),
-        )
-        .unwrap();
-        packet_session.tune_retransmission(false, 30, 2);
-        let stream = KcpStream::start(socket, packet_session, UdpStreamOptions::default()).unwrap();
+        let target = lines.next_line().await.unwrap().unwrap().parse().unwrap();
+        let stream = connect_aes(target, with_fec).await;
         let session = if with_fec {
             smux::ClientSession::start_with_options(SnappyIo::new(stream), kcptun_options())
         } else {
@@ -432,6 +507,60 @@ async fn connected_aes_carrier_echoes_through_pinned_kcptun_default_fec_and_snap
 #[ignore = "requires the pinned Go Kcptun peer; see README.md"]
 async fn connected_aes_carrier_echoes_through_pinned_kcptun_without_fec() {
     connected_aes_echo(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Go Kcptun peer; see README.md"]
+async fn pinned_v2_window_resumes_a_paused_child_while_another_child_progresses() {
+    timeout(TEST_TIMEOUT, async {
+        let mut peer = go_peer("v2-window-server", true)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(peer.stdout.take().unwrap()).lines();
+        let target = lines.next_line().await.unwrap().unwrap().parse().unwrap();
+        let carrier = SnappyIo::new(connect_aes(target, true).await);
+        let session = smux::ClientSession::start_with_options(carrier, v2_options(8192));
+        let mut first = session.open_stream().await.unwrap();
+        echo(&mut first, 1, 17).await.unwrap();
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), "opened 3");
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), "paused 3");
+
+        let payload: Vec<_> = (0usize..16405)
+            .map(|index| (index * 73 + 7) as u8)
+            .collect();
+        let mut response = vec![0; payload.len()];
+        let mut second = session.open_stream().await.unwrap();
+        {
+            let (mut read, mut write) = tokio::io::split(&mut first);
+            let send = write.write_all(&payload);
+            tokio::pin!(send);
+            assert!(
+                timeout(Duration::from_millis(100), &mut send)
+                    .await
+                    .is_err()
+            );
+            echo(&mut second, 3001, 103).await.unwrap();
+            assert_eq!(lines.next_line().await.unwrap().unwrap(), "opened 5");
+            peer.stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"resume\n")
+                .await
+                .unwrap();
+            tokio::try_join!(send, read.read_exact(&mut response)).unwrap();
+        }
+        assert_eq!(response, payload);
+        first.shutdown().await.unwrap();
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), "closed 3");
+        echo(&mut second, 97, 29).await.unwrap();
+        second.shutdown().await.unwrap();
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), "closed 5");
+        drop(peer.stdin.take());
+        assert!(peer.wait().await.unwrap().success());
+    })
+    .await
+    .expect("pinned SMUX v2 window differential stalled");
 }
 
 struct ListenerClient {

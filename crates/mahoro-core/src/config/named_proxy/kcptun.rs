@@ -189,6 +189,7 @@ impl NamedKcptun {
             dscp: config.dscp as u8,
             no_comp: config.no_comp,
             smux: SessionOptions {
+                version: Default::default(),
                 max_frame_size: frame_size,
                 keep_alive: Some(keep_alive),
                 receive_limit: Some(receive_limit),

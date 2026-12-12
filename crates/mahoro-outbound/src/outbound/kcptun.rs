@@ -344,6 +344,7 @@ impl Profile {
             dscp: config.dscp as u8,
             no_comp: config.no_comp,
             mux: SessionOptions {
+                version: Default::default(),
                 max_frame_size,
                 keep_alive: Some(keep_alive),
                 receive_limit: Some(receive_limit),
