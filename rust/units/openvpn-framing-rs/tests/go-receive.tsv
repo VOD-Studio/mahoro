@@ -1,0 +1,7 @@
+hold-gap	2,3	[]	2,3
+buffered-retry	2,0	0	2,0,3
+bridge-first-gap	1,5	1,2,3	1,5,2,0
+close-second-gap	4	4,5	4,1,5,2
+already-delivered-retry	3,6,7	6,7	3,6,7,4
+advance	8,9,10	8,9,10	8,9,10,3
+new-epoch	1,0	0,1	1,0

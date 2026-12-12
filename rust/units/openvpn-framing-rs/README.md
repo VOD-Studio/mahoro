@@ -69,6 +69,16 @@ GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
 cmp "$unit/tests/go-ack.tsv" "$scratch/go-ack.tsv"
 ```
 
+## Reliable receive window
+
+The receive window buffers up to the 12-message sequence range for the current key epoch. It releases only contiguous messages and lets callers re-acknowledge a retransmission without delivering its payload twice. Seven pinned control-channel stages compare the delivered message IDs and ACK batches after reordering, retransmissions, closing sequence gaps and a key epoch change. A native check covers the window boundary and the 32-bit sequence wrap.
+
+```sh
+GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
+  run -mod=readonly "$unit/tests/ack-reference.go" receive > "$scratch/go-receive.tsv"
+cmp "$unit/tests/go-receive.tsv" "$scratch/go-receive.tsv"
+```
+
 ## Pushed configuration
 
 `push::PushReply` parses address assignment and routes, DNS, negotiated cipher lists, peer IDs, credential updates and continuation markers. It retains host addresses in the assigned prefixes and treats a net30 or point-to-point peer address as a host prefix. Subnet masks that cannot describe a route are skipped, as in the pinned parser. A continuation segment can omit addresses pending assembly.

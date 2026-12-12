@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 
@@ -13,13 +14,21 @@ import (
 )
 
 type capture struct {
+	reads  [][]byte
 	writes [][]byte
 }
 
-func (*capture) ReadPacket(context.Context) ([]byte, error) { return nil, io.EOF }
-func (*capture) Close() error                               { return nil }
-func (*capture) LocalAddr() net.Addr                        { return nil }
-func (*capture) RemoteAddr() net.Addr                       { return nil }
+func (c *capture) ReadPacket(context.Context) ([]byte, error) {
+	if len(c.reads) == 0 {
+		return nil, io.EOF
+	}
+	packet := c.reads[0]
+	c.reads = c.reads[1:]
+	return packet, nil
+}
+func (*capture) Close() error         { return nil }
+func (*capture) LocalAddr() net.Addr  { return nil }
+func (*capture) RemoteAddr() net.Addr { return nil }
 func (c *capture) WritePacket(_ context.Context, packet []byte) error {
 	c.writes = append(c.writes, bytes.Clone(packet))
 	return nil
@@ -40,6 +49,10 @@ func decimal(ids []uint32) string {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "receive" {
+		traceReceive()
+		return
+	}
 	key := make([]byte, 256)
 	for i := range key {
 		key[i] = byte(i)
@@ -116,5 +129,69 @@ func main() {
 			fmt.Printf("%s\t%s\t%s\t%d\t%s\n",
 				mode.name, step.action, decimal(step.queued), channel.PendingACKs(), result)
 		}
+	}
+}
+
+func traceReceive() {
+	ctx := context.Background()
+	local := openvpn.SessionID{1, 2, 3, 4, 5, 6, 7, 8}
+	remote := openvpn.SessionID{8, 7, 6, 5, 4, 3, 2, 1}
+	var wire capture
+	channel := openvpn.NewControlChannel(&wire, nil, local)
+	channel.SetRemoteSessionID(remote)
+	steps := []struct {
+		name     string
+		messages []uint32
+	}{
+		{"hold-gap", []uint32{2, 3}},
+		{"buffered-retry", []uint32{2, 0}},
+		{"bridge-first-gap", []uint32{1, 5}},
+		{"close-second-gap", []uint32{4}},
+		{"already-delivered-retry", []uint32{3, 6, 7}},
+		{"advance", []uint32{8, 9, 10}},
+		{"new-epoch", []uint32{1, 0}},
+	}
+	for _, step := range steps {
+		if step.name == "new-epoch" {
+			channel.RotateKeyID()
+		}
+		for _, id := range step.messages {
+			packet := openvpn.ControlPacket{
+				Opcode: openvpn.PControlV1, KeyID: channel.KeyID(), LocalSession: remote,
+				MessageID: id, Payload: []byte{byte(id), 0x5a},
+			}
+			raw, err := packet.Encode(nil, 0, 0)
+			if err != nil {
+				panic(err)
+			}
+			wire.reads = append(wire.reads, raw)
+		}
+		var delivered []uint32
+		for {
+			packet, err := channel.Read(ctx)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				panic(err)
+			}
+			if !bytes.Equal(packet.Payload, []byte{byte(packet.MessageID), 0x5a}) {
+				panic("control message lost its original payload")
+			}
+			delivered = append(delivered, packet.MessageID)
+		}
+		wire.writes = nil
+		if err := channel.SendAck(ctx); err != nil {
+			panic(err)
+		}
+		var acks []uint32
+		for _, raw := range wire.writes {
+			packet, _, _, err := openvpn.DecodeControlPacket(nil, raw)
+			if err != nil {
+				panic(err)
+			}
+			acks = append(acks, packet.AckIDs...)
+		}
+		fmt.Printf("%s\t%s\t%s\t%s\n", step.name, decimal(step.messages), decimal(delivered), decimal(acks))
 	}
 }
