@@ -93,6 +93,7 @@ def check_cache(binary, endpoint, bootstrap, counts, certificate, direct_endpoin
     counts.clear()
     config = configuration(mixed, endpoint, bootstrap, certificate, direct_endpoint=direct_endpoint)
     with daemon(binary, config, ctl, mixed), ThreadPoolExecutor(max_workers=4) as workers:
+        direct["wait_for_tcp"](mixed, peer)
         started = monotonic()
         jobs = [
             workers.submit(retry["expect_answer"], ctl, f"concurrent-{i}.test", ANSWER)

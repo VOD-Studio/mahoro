@@ -10,6 +10,7 @@ import runpy
 import socket
 import socketserver
 import tempfile
+import time
 
 
 direct = runpy.run_path(str(Path(__file__).with_name("direct-dns-parity.py")))
@@ -187,8 +188,15 @@ dns:
     echo = socketserver.UDPServer((LOOPBACK, 0), direct["socks"]["Echo"])
     with serving(echo) as port, daemon(original, relay, relay_ctl, relay_mixed), daemon(binary, config, ctl, mixed, env=env):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.settimeout(3)
-            direct["socks"]["exchange"](sock, mixed, target(LOOPBACK, port), b"Shadowsocks endpoint")
+            sock.settimeout(0.3)
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    direct["socks"]["exchange"](sock, mixed, target(LOOPBACK, port), b"Shadowsocks endpoint")
+                    break
+                except TimeoutError:
+                    if time.monotonic() >= deadline:
+                        raise
     print(f"{binary}: Shadowsocks UDP proxy server DNS passed")
 
 

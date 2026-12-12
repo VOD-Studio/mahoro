@@ -8,6 +8,7 @@ import runpy
 import socket
 import socketserver
 import struct
+import time
 
 
 redir = runpy.run_path(str(Path(__file__).with_name("redir-host-parity.py")))
@@ -54,6 +55,18 @@ def expect_tcp(mixed, host, port, peer):
         assert actual == peer, (host, peer, actual)
 
 
+def wait_for_tcp(mixed, port):
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            expect_tcp(mixed, LOOPBACK, port, LOOPBACK)
+            return
+        except (OSError, AssertionError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.025)
+
+
 def expect_udp(client, mixed, host, port, peer, reported=None):
     payload = b"direct DNS"
     client.sendto(b"\0\0\0" + target(host, port) + payload, (LOOPBACK, mixed))
@@ -94,6 +107,7 @@ dns:
 """
     dedicated = config + f"  direct-nameserver: [{LOOPBACK}:{direct.server_address[1]}]\n"
     with daemon(binary, dedicated, ctl, mixed) as home:
+        wait_for_tcp(mixed, port)
         for name, backend in (
             ("builtin.test", DIRECT), ("plain.test", DIRECT), ("first.policy.test", DIRECT),
             ("hosts.test", LOOPBACK), (LOOPBACK, LOOPBACK),
