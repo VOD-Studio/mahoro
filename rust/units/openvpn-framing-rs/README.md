@@ -99,6 +99,18 @@ GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
 cmp "$unit/tests/go-replay.tsv" "$scratch/go-replay.tsv"
 ```
 
+## Initial client control session
+
+`client_control::ClientControl` combines the initial client/server reset, reliable queues, authenticated packet sequencing and ACKs. It accepts complete datagrams and lets a transport drive I/O. The live pinned Go control peer covers plain, tls-auth, tls-crypt and tls-crypt-v2. Each mode recovers a dropped client reset, retransmits a missing 1,100-byte control message, and delivers reordered server messages exactly once. Both peers finish with empty transmit queues. The fixture uses in-memory pipes.
+
+```sh
+GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
+  build -mod=readonly -o "$scratch/control-peer" "$unit/tests/control-peer.go"
+OPENVPN_CONTROL_GO_PEER="$scratch/control-peer" \
+  cargo test --offline --manifest-path "$unit/Cargo.toml" --target-dir "$scratch/rust-target" \
+    --test client_control -- --include-ignored
+```
+
 ## Pushed configuration
 
 `push::PushReply` parses address assignment and routes, DNS, negotiated cipher lists, peer IDs, credential updates and continuation markers. It retains host addresses in the assigned prefixes and treats a net30 or point-to-point peer address as a host prefix. Subnet masks that cannot describe a route are skipped, as in the pinned parser. A continuation segment can omit addresses pending assembly.
