@@ -488,6 +488,7 @@
 - AnyTLS 的 Restls 出站对照了 Chrome 106、Firefox 105、Safari 16 和 iOS 14。未指定或 Restls 无法识别的 `client-fingerprint` 按参考版使用 Chrome 106。TLS 1.2 和 1.3 各六组均通过归一化首个 ClientHello 和 TCP/UDP 实机对照，Front Door 无回退。[指纹实机对照](app-cases/anytls-outbound-parity.py)
 - AnyTLS 的 Restls 出站按代理节点缓存 TLS 1.2 票据。Chrome 和 Firefox 支持独立载体的恢复握手，服务端轮换票据密钥后完成完整握手并采用新票据。Safari 和 iOS 继续使用完整握手。四种预设通过参考 Mihomo、独立 Mahoro 与 Front Door 的 **20 组**回环对照，涵盖归一化 ClientHello、TCP、UDP 和票据轮换。Front Door 无回退。[票据实机对照](app-cases/anytls-restls-resumption-parity.py)
 - Trojan WebSocket 和 HTTPUpgrade 的 Restls 出站支持 Chrome、Firefox、Safari 和 iOS。每个载体完成 20 组固定版、独立 Mahoro 和 Front Door 对照，核对 ClientHello、TCP、UDP 和 TLS 1.2 票据轮换。包含固定版的组合偶发无回包时，从空票据缓存重新跑完整序列。两套 Rust 入口均通过 20/20 应用回放，零回退。[票据实机对照](app-cases/anytls-restls-resumption-parity.py)
+- VLESS WebSocket 和 HTTPUpgrade 的 Restls 接入运行时根证书，核对浏览器 ClientHello 和协商的 HTTP/1.1。固定版、独立版和 Front Door 各通过 56 项回放，覆盖认证后的 TCP/UDP、WebSocket packetaddr、HTTPUpgrade XUDP 与提前数据。一个原生 iOS TLS 1.3 UDP 场景在握手完成后重试一次并通过。另通过 9 项 gRPC 回归。[线路回放](app-cases/vless-restls-websocket-parity.py)
 - 命名 AnyTLS 入站支持 `users` 映射、`IN-USER` 路由、明文显式启用和自定义填充方案。固定版 Mihomo、独立 Mahoro 和 Front Door 均通过独立客户端的 TCP、传统 UDP-over-TCP、v2 已连接 UDP、错误密码和凭据重载检查。重载保留已认证的载体及其逻辑流，新建载体采用更新后的凭据。固定版 Mihomo 客户端与三种服务端各通过十一组 TCP/UDP 场景，含 TLS、mTLS、ECH、ShadowTLS v1–v3、JLS 和 Restls TLS 1.2/1.3。Front Door 无回退。[入站实机对照](app-cases/anytls-inbound-parity.py)
 
 ## 隧道拨号重试

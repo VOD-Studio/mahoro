@@ -412,7 +412,15 @@ async fn wrap_server_tls(
             });
         }
         if let TlsLayer::Restls(restls) = tls.layer {
-            let stream = restls.connect(tcp, tls.options, server).await?;
+            let roots = ctx.custom_trust_certificates();
+            let options = if roots.is_empty() {
+                Cow::Borrowed(tls.options)
+            } else {
+                let mut options = tls.options.clone();
+                options.custom_ca_pems.extend_from_slice(roots);
+                Cow::Owned(options)
+            };
+            let stream = restls.connect(tcp, &options, server).await?;
             return Ok(ServerTransport {
                 stream: Box::new(stream),
                 peer,
@@ -2888,7 +2896,7 @@ impl VmessAdapter {
             )?;
         }
         if gun && let TlsLayer::Restls(restls) = layer {
-            layer = TlsLayer::Restls(restls_for_gun(restls, tls)?);
+            layer = TlsLayer::Restls(restls_for_carrier(restls, tls, &self.network)?);
         }
         self.tls_layer = Arc::new(layer);
         Ok(())
@@ -3300,9 +3308,15 @@ fn parse_restls(
     RestlsClient::new(&password, &script, &hint, false).map(Some)
 }
 
-fn restls_for_gun(client: RestlsClient, tls: &TlsClientOptions) -> Result<RestlsClient, String> {
+fn restls_for_carrier(
+    client: RestlsClient,
+    tls: &TlsClientOptions,
+    network: &StreamNetwork,
+) -> Result<RestlsClient, String> {
     let mut options = tls.clone();
-    options.alpn = vec!["h2".to_owned()];
+    if let Some(alpn) = stream_alpn(network, true) {
+        options.alpn = vec![alpn.to_owned()];
+    }
     client.with_browser_profile(&options)
 }
 
@@ -4259,7 +4273,10 @@ fn parse_base_proxy(
                     map.get("plugin-opts"),
                 )?)),
                 Some("kcptun") => Some(ShadowsocksPlugin::Kcptun(Box::new(kcptun::Client::parse(
-                    map.get("plugin-opts"), &decoder, &adapter.server, port,
+                    map.get("plugin-opts"),
+                    &decoder,
+                    &adapter.server,
+                    port,
                 )?))),
                 Some("jls") => {
                     let empty = IndexMap::new();
@@ -4309,13 +4326,12 @@ fn parse_base_proxy(
                 2 => UotVersion::V2,
                 _ => return Err(format!("unknown udp over tcp protocol version: {version}")),
             };
-            adapter.udp_transport = if plugin.as_deref() == Some("kcptun")
-                || get_bool(map, "udp-over-tcp", false)
-            {
-                ShadowsocksUdpTransport::Stream(version)
-            } else {
-                ShadowsocksUdpTransport::Datagram
-            };
+            adapter.udp_transport =
+                if plugin.as_deref() == Some("kcptun") || get_bool(map, "udp-over-tcp", false) {
+                    ShadowsocksUdpTransport::Stream(version)
+                } else {
+                    ShadowsocksUdpTransport::Datagram
+                };
             Arc::new(adapter)
         }
         "trojan" => {
@@ -4389,11 +4405,7 @@ fn parse_base_proxy(
                     .map_err(|error| error.to_string())?
                     .filter(|name| !name.is_empty());
                 let restls = if restls_browser {
-                    let mut options = adapter.tls.clone();
-                    if let Some(alpn) = stream_alpn(&adapter.network, true) {
-                        options.alpn = vec![alpn.to_owned()];
-                    }
-                    restls.with_browser_profile(&options)?
+                    restls_for_carrier(restls, &adapter.tls, &adapter.network)?
                 } else {
                     restls
                 };
@@ -4447,8 +4459,12 @@ fn parse_base_proxy(
             }
             let fields = StructureDecoder::new_proxy_or_inbound(map);
             let host = v2ray_tls_host(&network, &server);
-            let shadow_tls_host = host.to_owned();
+            let carrier_host = host.to_owned();
             let gun = matches!(network, StreamNetwork::Grpc { .. });
+            let restls_websocket = matches!(
+                network,
+                StreamNetwork::Ws(_) | StreamNetwork::HttpUpgrade(_)
+            );
             // The XHTTP network is attached after the TLS layer is configured.
             let xhttp = get_str(map, "network").as_deref() == Some("xhttp");
             let jls = parse_v2ray_jls(&fields, host, &network, ProxyType::Vless)?;
@@ -4508,14 +4524,30 @@ fn parse_base_proxy(
                 adapter.client_key_files = if gun {
                     configure_gun_tls(&fields, home, tls)?
                 } else {
-                    configure_vless_shadow_tls(&fields, home, tls, shadow_tls_host)?
+                    configure_vless_shadow_tls(&fields, home, tls, carrier_host)?
                 };
                 adapter.tls_layer = Arc::new(TlsLayer::ShadowTls(shadow));
-            } else if gun && let Some(restls) = parse_restls(&fields, true)? {
+            } else if (gun || restls_websocket)
+                && let Some(restls) = parse_restls(&fields, true)?
+            {
+                if restls_websocket && adapter.is_vision() {
+                    return Err("VLESS Vision over WebSocket Restls is unavailable".to_owned());
+                }
                 let tls = adapter.tls.as_mut().ok_or("Restls requires TLS")?;
                 tls.certificate_name =
                     get_str(map, "name-cert-verify").filter(|name| !name.is_empty());
-                adapter.tls_layer = Arc::new(TlsLayer::Restls(restls_for_gun(restls, tls)?));
+                if restls_websocket {
+                    // The pinned VLESS WebSocket branch wraps Restls before upgrading HTTP.
+                    tls.server_name = get_str(map, "servername")
+                        .filter(|name| !name.is_empty())
+                        .or(Some(carrier_host));
+                    tls.ech = None;
+                }
+                adapter.tls_layer = Arc::new(TlsLayer::Restls(restls_for_carrier(
+                    restls,
+                    tls,
+                    &adapter.network,
+                )?));
             } else if xhttp && parse_shadow_tls(&fields)?.is_some() {
                 return Err("VLESS ShadowTLS over XHTTP is unavailable".to_owned());
             } else if parse_restls(&fields, false)?.is_some() {
@@ -4714,6 +4746,20 @@ mod tests {
         ]);
         let xhttp = DynValue::String("xhttp".to_owned());
         let websocket = DynValue::String("ws".to_owned());
+        let upgrade = options(&[("v2ray-http-upgrade", DynValue::Bool(true))]);
+        for extra in [
+            vec![
+                ("network", websocket.clone()),
+                ("restls-opts", restls.clone()),
+            ],
+            vec![
+                ("network", websocket),
+                ("restls-opts", restls.clone()),
+                ("ws-opts", upgrade),
+            ],
+        ] {
+            assert!(parse_proxy_at(&map(&extra), std::path::Path::new(".")).is_ok());
+        }
         for (config, expected) in [
             (
                 map(&[("network", xhttp.clone()), ("shadow-tls-opts", shadow_tls)]),
@@ -4721,10 +4767,6 @@ mod tests {
             ),
             (
                 map(&[("restls-opts", restls.clone())]),
-                "VLESS Restls outside gRPC is unavailable",
-            ),
-            (
-                map(&[("network", websocket), ("restls-opts", restls.clone())]),
                 "VLESS Restls outside gRPC is unavailable",
             ),
             (

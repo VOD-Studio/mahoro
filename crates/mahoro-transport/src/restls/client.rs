@@ -2,7 +2,7 @@ mod key_exchange;
 
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -31,7 +31,12 @@ pub struct RestlsClient {
     script: Arc<[Line]>,
     tls12_hint: bool,
     force_tls12: bool,
-    browser_config: Option<Arc<shaped::ClientConfig>>,
+    browser_config: Option<Box<Mutex<BrowserConfig>>>,
+}
+
+struct BrowserConfig {
+    roots: Vec<String>,
+    config: shaped::ClientConfig,
 }
 
 impl std::fmt::Debug for RestlsClient {
@@ -62,14 +67,23 @@ impl RestlsClient {
     }
 
     pub fn with_browser_profile(mut self, options: &TlsClientOptions) -> Result<Self, String> {
+        self.browser_config = Some(Box::new(Mutex::new(BrowserConfig {
+            roots: options.custom_ca_pems.clone(),
+            config: self.build_browser_config(options)?,
+        })));
+        Ok(self)
+    }
+
+    fn build_browser_config(
+        &self,
+        options: &TlsClientOptions,
+    ) -> Result<shaped::ClientConfig, String> {
         let mut provider = shaped::crypto::ring::default_provider();
         if self.tls12_hint {
             provider.kx_groups = supported_groups();
         }
-        let config = fingerprint::restls_client_config(options, provider, self.tls12_hint)
-            .map_err(|error| error.to_string())?;
-        self.browser_config = Some(Arc::new(config));
-        Ok(self)
+        fingerprint::restls_client_config(options, provider, self.tls12_hint)
+            .map_err(|error| error.to_string())
     }
 
     pub async fn connect(
@@ -97,9 +111,16 @@ impl RestlsClient {
         } else {
             (PreparedKeys::default(), SignHello::Tls13(self.secret))
         };
-        let mut config = if let Some(config) = &self.browser_config {
-            // Keep the ticket cache and verifier shared across carriers for this proxy.
-            config.as_ref().clone()
+        let mut config = if let Some(cache) = &self.browser_config {
+            let mut cache = cache.lock().unwrap();
+            // Share the verifier and ticket cache while the configured trust roots match.
+            if cache.roots != options.custom_ca_pems {
+                cache.config = self
+                    .build_browser_config(options)
+                    .map_err(io::Error::other)?;
+                cache.roots.clone_from(&options.custom_ca_pems);
+            }
+            cache.config.clone()
         } else {
             let mut provider = shaped::crypto::ring::default_provider();
             if self.tls12_hint || self.force_tls12 {
