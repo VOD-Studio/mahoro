@@ -3397,7 +3397,6 @@ fn parse_restls_plugin(
     if !unset.is_empty() {
         return Err(format!("'' has unset fields: {}", unset.join(", ")));
     }
-    validate_restls_fingerprint(fields)?;
     let text = |key| {
         options
             .get_string_opt(key)
@@ -3409,11 +3408,15 @@ fn parse_restls_plugin(
             .map(Option::unwrap_or_default)
             .map_err(|error| error.to_string())
     };
+    let force_tls12 = flag("force-tls12")?;
+    if force_tls12 {
+        validate_restls_fingerprint(fields)?;
+    }
     let client = RestlsClient::new(
         &text("password")?.unwrap_or_default(),
         &text("restls-script")?.unwrap_or_default(),
         &text("version-hint")?.unwrap_or_default(),
-        flag("force-tls12")?,
+        force_tls12,
     )?;
     let fingerprint = text("fingerprint")?.filter(|value| !value.is_empty());
     if let Some(value) = &fingerprint {
@@ -3424,8 +3427,16 @@ fn parse_restls_plugin(
         certificate_name: text("name-cert-verify")?.filter(|name| !name.is_empty()),
         alpn: vec!["h2".to_owned(), "http/1.1".to_owned()],
         skip_cert_verify: flag("skip-cert-verify")?,
+        client_fingerprint: fields
+            .get_string_opt("client-fingerprint")
+            .map_err(|error| error.to_string())?,
         fingerprint,
         ..TlsClientOptions::default()
+    };
+    let client = if force_tls12 {
+        client
+    } else {
+        client.with_browser_profile(&options)?
     };
     Ok(TlsPlugin {
         layer: TlsLayer::Restls(client),

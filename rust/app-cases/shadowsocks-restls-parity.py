@@ -121,9 +121,8 @@ rules: ['MATCH,Choose']
             select(client_ctl, "Classic")
             with proxy_client(client_mixed, tcp_port, "socks5") as stream:
                 assert read(stream, len(GREETING)) == GREETING
-            assert covers["tls12"].sessions.get(timeout=5) == ("TLSv1.2", reference_client)
-            mode = "ticket resumption" if reference_client else "full handshake"
-            print(f"{client} -> {server}: Shadowsocks Restls TLS 1.2 {mode} passed", flush=True)
+            assert covers["tls12"].sessions.get(timeout=5) == ("TLSv1.2", True)
+            print(f"{client} -> {server}: Shadowsocks Restls TLS 1.2 ticket resumption passed", flush=True)
 
             select(client_ctl, "WrongInner")
             jls["obfs"]["named"]["denied_tcp"](client_mixed, tcp_port)
