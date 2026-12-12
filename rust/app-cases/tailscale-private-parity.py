@@ -28,6 +28,7 @@ CASES = Path(__file__).resolve().parent
 LOCAL_IP = "10.84.50.1"
 DOMAIN = "peers.mahoro.test"
 SPLIT_DOMAIN = "split.mahoro.test"
+SEARCH_SPLIT_DOMAIN = "search.mahoro.test"
 
 
 def port(bind=LOCAL_IP):
@@ -135,7 +136,7 @@ def stop(process):
 
 
 @contextlib.contextmanager
-def local_headscale(work, headscale, marker, socket_path, split=None):
+def local_headscale(work, headscale, marker, socket_path, split=None, search_split=False):
     directory = Path(tempfile.mkdtemp(prefix="headscale-", dir=work))
     print(f"Headscale runtime files at {directory}", flush=True)
     listen = port()
@@ -185,10 +186,13 @@ def local_headscale(work, headscale, marker, socket_path, split=None):
         "prefixes": {"v4": "100.66.77.0/24", "v6": "fd7a:115c:a1e0:84::/64"},
         "dns": {"magic_dns": True, "base_domain": DOMAIN, "override_local_dns": True,
                 "nameservers": {"global": [LOCAL_IP], "split": split or {}},
+                "search_domains": [SEARCH_SPLIT_DOMAIN] if search_split else [],
                 "extra_records": [
                     {"name": f"{'static' if marker.endswith('.250') else 'second'}.{DOMAIN}",
                      "type": "A", "value": marker},
                     {"name": f"vpn.{DOMAIN}", "type": "A", "value": "10.42.9.1"},
+                    *([{"name": f"retained.{SEARCH_SPLIT_DOMAIN}", "type": "A",
+                       "value": "100.66.77.247"}] if search_split else []),
                 ]},
         "policy": {"mode": "file", "path": ""},
         "logtail": {"enabled": False},
@@ -276,7 +280,7 @@ def config_checks(label, binary, app_home, config, env):
     print(f"{label}: validation accepts the private profile and rejects {len(invalid_settings)} unsupported profiles", flush=True)
 
 
-def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, provider_dns, split_logs):
+def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, provider_dns, split_logs, search_split):
     controller = runpy.run_path(str(CASES / "controller-parity.py"))
     vision = runpy.run_path(str(CASES / "vless-vision-parity.py"))
     socks = runpy.run_path(str(CASES / "socks-udp-parity.py"))
@@ -362,6 +366,8 @@ def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, pr
         if split_logs:
             exercise_split(label, dns, split_logs)
             exercise_split_records(label, dns, split_logs)
+            if search_split:
+                exercise_search_split(label, dns, split_logs)
 
         if lifecycle:
             with vision["socks_tcp"](mixed, seed_name, port_tcp) as old:
@@ -392,6 +398,8 @@ def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, pr
                     f"forward.outside.{SPLIT_DOMAIN}",
                     f"forward.encrypted.{SPLIT_DOMAIN}",
                     f"forward.invalid.{SPLIT_DOMAIN}",
+                    *([f"forward.outside.{SEARCH_SPLIT_DOMAIN}",
+                       f"forward.invalid.{SEARCH_SPLIT_DOMAIN}"] if search_split else []),
                 ]:
                     dns_query(dns, name, 1, rcode=2)
                     dns_query(dns, name, 16, rcode=2)
@@ -448,6 +456,31 @@ def exercise_split_records(label, dns, logs):
         check_split_traces(name, set(), logs, offsets)
     print(f"{label}: TXT, MX and SRV preserved owner, class, TTL, ID and data. "
           "HTTPS and SVCB returned SERVFAIL without reaching either peer.", flush=True)
+
+
+def exercise_search_split(label, dns, logs):
+    for prefix, kind, check in [
+        ("forward", 1, lambda name: dns_query(dns, name, 1, socket.inet_aton("100.66.77.245"))),
+        ("text.deep", 16, lambda name: check_split_record(dns, name, 16, 0x6A18, b"\x06search\x08peer-two")),
+    ]:
+        name = f"{prefix}.{SEARCH_SPLIT_DOMAIN}"
+        offsets = [log.stat().st_size for log in logs]
+        wait_until(lambda: check(name), f"{label}: search/split DNS {name}/{kind}", timeout=10)
+        check_split_traces(name, {1}, logs, offsets)
+
+    for name, kind, expected, code in [
+        (f"retained.{SEARCH_SPLIT_DOMAIN}", 1, socket.inet_aton("100.66.77.247"), 0),
+        (f"absent.negative.{SEARCH_SPLIT_DOMAIN}", 1, None, 3),
+        (f"absent.redirect.negative.{SEARCH_SPLIT_DOMAIN}", 1, None, 3),
+        (f"absent.child.{DOMAIN}", 1, None, 3),
+        ("1.77.66.100.in-addr.arpa", 12, b"\x04seed", 0),
+        ("248.77.66.100.in-addr.arpa", 12, None, 3),
+    ]:
+        offsets = [log.stat().st_size for log in logs]
+        dns_query(dns, name, kind, expected, code)
+        check_split_traces(name, set(), logs, offsets)
+    print(f"{label}: custom search and split suffixes coexist with protected MagicDNS, static, negative and IPv4 PTR answers",
+          flush=True)
 
 
 def exercise_openvpn(label, binary, work, first, environment, peer_binary, transport, split):
@@ -642,7 +675,17 @@ def run_in_namespace(args):
                     f"outside.{SPLIT_DOMAIN}": [LOCAL_IP],
                     f"encrypted.{SPLIT_DOMAIN}": ["https://100.66.77.1/dns-query"],
                     f"invalid.{SPLIT_DOMAIN}": ["100.66.77.247"],
+                    **({
+                        SEARCH_SPLIT_DOMAIN: ["100.66.77.2"],
+                        f"negative.{SEARCH_SPLIT_DOMAIN}": [],
+                        f"redirect.negative.{SEARCH_SPLIT_DOMAIN}": ["100.66.77.2"],
+                        f"outside.{SEARCH_SPLIT_DOMAIN}": [LOCAL_IP],
+                        f"invalid.{SEARCH_SPLIT_DOMAIN}": ["100.66.77.247"],
+                        f"child.{DOMAIN}": ["100.66.77.2"],
+                        "77.66.100.in-addr.arpa": ["100.66.77.2"],
+                    } if args.split_search else {}),
                 } if args.split_dns and index == 0 else None,
+                args.split_search and index == 0,
             ))
             for index, marker in enumerate(["100.66.77.250", "100.66.77.251"])
         ]
@@ -674,7 +717,7 @@ def run_in_namespace(args):
             binary = getattr(args, label)
             if binary:
                 exercise(label, binary, work, contexts, seed, dict(os.environ) | env,
-                         args.lifecycle, args.provider_dns, split_logs)
+                         args.lifecycle, args.provider_dns, split_logs, args.split_search)
                 if args.lifecycle and label != "original":
                     exercise_directory_ownership(label, binary, work, first, seed, dict(os.environ) | env)
                 if args.openvpn_peer:
@@ -695,8 +738,12 @@ def main():
                         help="Select the second private instance from an inline provider.")
     parser.add_argument("--split-dns", action="store_true",
                         help="Exercise explicit split DNS over authenticated tailnet peers.")
+    parser.add_argument("--split-search", action="store_true",
+                        help="Advertise one explicit split suffix as a DNS search domain.")
     parser.add_argument("--in-namespace", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.split_search and not args.split_dns:
+        parser.error("--split-search requires --split-dns")
     for key in ["original", "native", "front", "headscale", "peer", "openvpn_peer", "work"]:
         value = getattr(args, key)
         if value:

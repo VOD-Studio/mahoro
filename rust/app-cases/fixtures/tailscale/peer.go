@@ -104,6 +104,7 @@ func serveDNS(server *tsnet.Server, ip string, deep bool) (func(), error) {
 		"_echo._tcp.split.mahoro.test.": "SRV 3 21 8443 service.split.mahoro.test.",
 		"web.deep.split.mahoro.test.":   "HTTPS 4 . alpn=h2,h3 port=8443",
 		"svc.deep.split.mahoro.test.":   "SVCB 2 target.deep.split.mahoro.test. alpn=h3 ipv4hint=100.66.77.242",
+		"text.deep.search.mahoro.test.": "TXT \"search\" \"peer-two\"",
 	}
 	handler := dns.HandlerFunc(func(writer dns.ResponseWriter, request *dns.Msg) {
 		response := new(dns.Msg).SetReply(request)
@@ -135,6 +136,12 @@ func serveDNS(server *tsnet.Server, ip string, deep bool) (func(), error) {
 			}
 		case "vpn.split.mahoro.test.":
 			answer = net.IPv4(10, 42, 9, 1)
+		case "forward.search.mahoro.test.":
+			if deep {
+				answer = net.IPv4(100, 66, 77, 245)
+			} else {
+				answer = net.IPv4(100, 66, 77, 246)
+			}
 		default:
 			definition, ok := records[question.Name]
 			if !ok || strings.Contains(question.Name, ".deep.") != deep {

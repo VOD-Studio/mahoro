@@ -140,7 +140,7 @@ impl RunningDevice {
     }
 }
 
-fn split_resolvers<'a>(config: &'a DnsConfig, name: &Name) -> Option<&'a [DnsResolver]> {
+pub(super) fn split_resolvers<'a>(config: &'a DnsConfig, name: &Name) -> Option<&'a [DnsResolver]> {
     let mut suffix = name.to_lowercase();
     while !suffix.is_root() {
         let domain = suffix.to_ascii();

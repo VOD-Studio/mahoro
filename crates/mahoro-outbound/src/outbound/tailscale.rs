@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use hickory_proto::op::Message;
-use hickory_proto::rr::{DNSClass, RecordType};
+use hickory_proto::rr::{DNSClass, Name, RecordType};
 use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::safe_path::SafePath;
@@ -17,7 +17,7 @@ use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_net::dialer::TunDialMark;
 use mahoro_net::interfaces::auto_detect::InterfaceMonitor;
 use tailscale::netstack::{TcpStream, UdpSocket};
-use tailscale::{Config, Device};
+use tailscale::{Config, Device, DnsConfig};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
@@ -375,7 +375,7 @@ impl RunningDevice {
             .ok_or_else(|| io::Error::other("Tailscale DNS is not ready"))?;
         let fqdn = question.name().to_utf8();
         let host = fqdn.trim_end_matches('.').to_ascii_lowercase();
-        let tailnet_name = config.search_domains.iter().any(|domain| {
+        let search_name = config.search_domains.iter().any(|domain| {
             !domain.is_empty()
                 && (host == *domain
                     || host
@@ -383,7 +383,12 @@ impl RunningDevice {
                         .is_some_and(|prefix| prefix.ends_with('.')))
         });
         let peer_ptr = kind == RecordType::PTR && ipv4_ptr(&host).is_some_and(tailnet_ipv4);
-        if !tailnet_name && !peer_ptr {
+        if !peer_ptr
+            && (!search_name
+                || self
+                    .uses_search_split_route(&config, question.name(), &host)
+                    .await?)
+        {
             return self.exchange_split_dns(&config, request, question).await;
         }
         if !magic_dns_type {
@@ -403,6 +408,49 @@ impl RunningDevice {
         }
         response.metadata.id = request.metadata.id;
         Ok(response)
+    }
+
+    async fn uses_search_split_route(
+        &self,
+        config: &DnsConfig,
+        name: &Name,
+        host: &str,
+    ) -> io::Result<bool> {
+        if split_dns::split_resolvers(config, name).is_none_or(|resolvers| resolvers.is_empty())
+            || config.routes.iter().any(|(zone, resolvers)| {
+                resolvers.is_empty() && Name::from_ascii(zone).is_ok_and(|zone| zone.zone_of(name))
+            })
+            || config
+                .extra_records
+                .iter()
+                .any(|record| record.name == host)
+        {
+            return Ok(false);
+        }
+
+        // The control's name for our node carries its MagicDNS suffix. The search
+        // list can also contain unrelated domains that have an explicit split route.
+        let device = self.device();
+        let node = device.self_node().await.map_err(io::Error::other)?;
+        let Some(zone) = node.tailnet.and_then(|zone| Name::from_ascii(zone).ok()) else {
+            return Ok(false);
+        };
+        if zone.zone_of(name) {
+            return Ok(false);
+        }
+
+        let mut owner = name.clone();
+        while owner.num_labels() > 1 {
+            let peer = device
+                .peer_by_name(&owner.to_ascii())
+                .await
+                .map_err(io::Error::other)?;
+            if peer.is_some_and(|peer| owner == *name || peer.resolves_subdomains()) {
+                return Ok(false);
+            }
+            owner = owner.base_name();
+        }
+        Ok(true)
     }
 }
 
