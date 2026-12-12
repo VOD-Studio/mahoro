@@ -28,6 +28,7 @@ impl fmt::Display for DnsServer {
     }
 }
 
+#[derive(Clone)]
 pub struct PushReply {
     pub prefixes: Vec<IpNet>,
     pub routes: Vec<IpNet>,
@@ -81,7 +82,7 @@ impl PushReply {
         (!self.auth_token.is_empty()).then_some((&self.auth_token_user, &self.auth_token))
     }
 
-    fn merge_segment(&mut self, next: Self) {
+    pub(crate) fn merge_segment(&mut self, next: Self) {
         append_unique(&mut self.prefixes, next.prefixes);
         append_unique(&mut self.routes, next.routes);
         append_unique(&mut self.dns, next.dns);

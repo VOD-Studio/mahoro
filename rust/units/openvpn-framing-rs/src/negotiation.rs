@@ -1,14 +1,17 @@
 //! Initial key-method and push exchange on an authenticated TLS stream.
 
+mod rekey;
+
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
 use crate::cipher_policy::{CipherPolicy, DataCipher};
 use crate::data_channel::DataChannel;
 use crate::data_payload::{DataPayload, PING_PACKET, PayloadCodec};
-use crate::key_method::{ClientRecord, ServerRecord, derive_client_keys};
+use crate::key_method::{ClientRecord, RandomPair, ServerRecord, derive_client_keys};
 use crate::push::{PushReply, PushStream};
 use crate::{SessionId, invalid};
+pub use rekey::{RekeyExchange, Rekeyed, begin_rekey};
 
 const MAX_CONTROL_BUFFER: usize = 1 << 20;
 
@@ -84,27 +87,12 @@ pub fn negotiate_initial_with_options(
     client_session: SessionId,
     server_session: SessionId,
 ) -> io::Result<Negotiated> {
-    tls.write_all(&record.encode())?;
-    tls.flush()?;
-    let mut buffer = Vec::new();
+    let (server_random, control) = exchange_key_method(tls, record)?;
     let mut chunk = [0; 4096];
-    let (server, control) = loop {
-        match ServerRecord::decode(&buffer) {
-            Ok((server, control)) => break (server, control),
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                let count = read_more(tls, &mut chunk)?;
-                if count > MAX_CONTROL_BUFFER - buffer.len() {
-                    return Err(invalid("OpenVPN key-method buffer exceeds 1 MiB"));
-                }
-                buffer.extend_from_slice(&chunk[..count]);
-            }
-            Err(error) => return Err(error),
-        }
-    };
     tls.write_all(b"PUSH_REQUEST\0")?;
     tls.flush()?;
     let mut pushes = PushStream::default();
-    let mut push = pushes.input(control)?;
+    let mut push = pushes.input(&control)?;
     while push.is_none() {
         let count = read_more(tls, &mut chunk)?;
         push = pushes.input(&chunk[..count])?;
@@ -117,7 +105,7 @@ pub fn negotiate_initial_with_options(
     let keys = derive_client_keys(
         record.pre_master,
         record.random,
-        &server.random,
+        &server_random,
         client_session,
         server_session,
         cipher.key_length(),
@@ -132,6 +120,29 @@ pub fn negotiate_initial_with_options(
         control_remainder: pushes.into_remainder(),
         payload: PayloadCodec::new(options.comp_lzo),
     })
+}
+
+fn exchange_key_method(
+    tls: &mut (impl Read + Write),
+    record: &ClientRecord<'_>,
+) -> io::Result<(RandomPair, Vec<u8>)> {
+    tls.write_all(&record.encode())?;
+    tls.flush()?;
+    let mut buffer = Vec::new();
+    let mut chunk = [0; 4096];
+    loop {
+        match ServerRecord::decode(&buffer) {
+            Ok((server, control)) => return Ok((server.random, control.to_vec())),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                let count = read_more(tls, &mut chunk)?;
+                if count > MAX_CONTROL_BUFFER - buffer.len() {
+                    return Err(invalid("OpenVPN key-method buffer exceeds 1 MiB"));
+                }
+                buffer.extend_from_slice(&chunk[..count]);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn read_more(input: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {

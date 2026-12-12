@@ -20,6 +20,7 @@ pub struct RandomPair {
     pub second: [u8; RANDOM_SIZE],
 }
 
+#[derive(Clone, Copy)]
 pub struct ClientRecord<'a> {
     pub pre_master: &'a [u8; PRE_MASTER_SIZE],
     pub random: &'a RandomPair,

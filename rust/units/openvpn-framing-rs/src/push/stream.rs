@@ -75,6 +75,12 @@ impl PushStream {
         self.auth_pending
     }
 
+    pub(crate) fn awaiting_continuation(&self) -> bool {
+        self.reply
+            .as_ref()
+            .is_some_and(|reply| reply.continuation == 2)
+    }
+
     pub fn into_remainder(self) -> Vec<u8> {
         self.buffer
     }

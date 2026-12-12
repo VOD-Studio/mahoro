@@ -223,7 +223,9 @@ func main() {
 		panic(err)
 	}
 	if rekey {
-		if err := serveTLSRekey(ctx, stream, tlsConfig, mux, channel, crypt, client, server); err != nil {
+		if err := serveTLSRekey(ctx, stream, tlsConfig, mux, channel, crypt, client, server, func(fresh *tls.Conn) error {
+			return serveRekeyData(fresh, mux, client, server, transport, dataCipher, dataAuth)
+		}); err != nil {
 			panic(err)
 		}
 		return
@@ -247,7 +249,7 @@ func main() {
 	}
 }
 
-func serveTLSRekey(ctx context.Context, old *tls.Conn, tlsConfig *tls.Config, mux *openvpn.PacketMux, channel *openvpn.ControlChannel, crypt openvpn.ControlCryptor, clientID, serverID openvpn.SessionID) error {
+func serveTLSRekey(ctx context.Context, old *tls.Conn, tlsConfig *tls.Config, mux *openvpn.PacketMux, channel *openvpn.ControlChannel, crypt openvpn.ControlCryptor, clientID, serverID openvpn.SessionID, transfer func(*tls.Conn) error) error {
 	if _, err := old.Write([]byte("retiring TLS payload")); err != nil {
 		return err
 	}
@@ -283,44 +285,34 @@ func serveTLSRekey(ctx context.Context, old *tls.Conn, tlsConfig *tls.Config, mu
 	if fresh.ConnectionState().DidResume {
 		return fmt.Errorf("fixture requires a full TLS handshake for the new epoch")
 	}
-	request := make([]byte, 4096)
-	if _, err := io.ReadFull(fresh, request); err != nil || !bytes.Equal(request, bytes.Repeat([]byte{0x93}, len(request))) {
-		return fmt.Errorf("read new epoch TLS data: %v", err)
-	}
-	if _, err := fresh.Write(bytes.Repeat([]byte{0x8e}, len(request))); err != nil {
-		return err
-	}
-	return confirmExchange(fresh)
+	return transfer(fresh)
 }
 
-func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, serverID openvpn.SessionID, transport, dataCipher, dataAuth, compLZO string) error {
+func prepareKeyMethodReply(tlsStream *tls.Conn, expectedFields ...string) (openvpn.KeySource2, []byte, error) {
 	var sources openvpn.KeySource2
 	var header [5]byte
 	if _, err := io.ReadFull(tlsStream, header[:]); err != nil {
-		return err
+		return sources, nil, err
 	}
 	if header != [5]byte{0, 0, 0, 0, openvpn.KeyMethod2} {
-		return fmt.Errorf("unexpected key method header")
+		return sources, nil, fmt.Errorf("unexpected key method header")
 	}
 	for _, random := range [][]byte{
 		sources.Client.PreMaster[:], sources.Client.Random1[:], sources.Client.Random2[:],
 	} {
 		if _, err := io.ReadFull(tlsStream, random); err != nil {
-			return err
+			return sources, nil, err
 		}
 	}
-	const primary = openvpn.CipherAES128GCM
-	options := openvpn.InstallScriptOptionsString(transport, primary, dataAuth, compLZO)
-	peerInfo := openvpn.InstallScriptPeerInfo(primary, []string{primary, dataCipher}, compLZO, nil)
-	for _, expected := range []string{options, "fixture", "fixture-password", peerInfo} {
+	for _, expected := range expectedFields {
 		text, err := readFrame(tlsStream)
 		if err != nil || !bytes.Equal(text, []byte(expected+"\x00")) {
-			return fmt.Errorf("unexpected key method field: %v", err)
+			return sources, nil, fmt.Errorf("unexpected key method field: %v", err)
 		}
 	}
 	for _, random := range [][]byte{sources.Server.Random1[:], sources.Server.Random2[:]} {
 		if _, err := io.ReadFull(rand.Reader, random); err != nil {
-			return err
+			return sources, nil, err
 		}
 	}
 	reply := append(header[:], sources.Server.Random1[:]...)
@@ -329,6 +321,96 @@ func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, ser
 	reply = binary.BigEndian.AppendUint16(reply, uint16(len(peerOptions)))
 	reply = append(reply, peerOptions...)
 	reply = append(reply, 0, 0, 0, 0, 0, 0)
+	return sources, reply, nil
+}
+
+func serveRekeyData(fresh *tls.Conn, mux *openvpn.PacketMux, clientID, serverID openvpn.SessionID, transport, dataCipher, auth string) error {
+	options := openvpn.InstallScriptOptionsString(transport, dataCipher, auth, "")
+	peerInfo := openvpn.InstallScriptPeerInfo(dataCipher, nil, "", nil)
+	sources, reply, err := prepareKeyMethodReply(fresh, options, "cached-user", "old-token", peerInfo)
+	if err != nil {
+		return err
+	}
+	reply = append(reply, "AUTH_PENDING,timeout 75\x00"...)
+	if transport == openvpn.ProtoTCP {
+		reply = append(reply, "PUSH_REPLY,auth-token new-token,push-continuation 2\x00"...)
+	}
+	if _, err := fresh.Write(reply); err != nil {
+		return err
+	}
+	if transport == openvpn.ProtoTCP {
+		if _, err := fresh.Write([]byte("PUSH_REPLY,auth-token-user cm90YXRlZC11c2Vy,push-continuation 1\x00INFO")); err != nil {
+			return err
+		}
+	}
+	const peerID = 42
+	keySize := openvpn.CipherKeyLength(dataCipher)
+	keys, err := openvpn.DeriveClientKeyMaterial(sources, clientID, serverID, keySize)
+	if err != nil {
+		return err
+	}
+	newData, err := openvpn.NewDataChannel(&openvpn.KeyMaterial{
+		SendCipherKey: keys.RecvCipherKey, SendHMACKey: keys.RecvHMACKey,
+		RecvCipherKey: keys.SendCipherKey, RecvHMACKey: keys.SendHMACKey,
+	}, dataCipher, auth, peerID, 1)
+	if err != nil {
+		return err
+	}
+	oldData, err := openvpn.NewDataChannel(&openvpn.KeyMaterial{
+		SendCipherKey: bytes.Repeat([]byte{0x2e}, keySize), SendHMACKey: bytes.Repeat([]byte{0x3e}, 64),
+		RecvCipherKey: bytes.Repeat([]byte{0x1e}, keySize), RecvHMACKey: bytes.Repeat([]byte{0x4e}, 64),
+	}, dataCipher, auth, peerID, 0)
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	read := func(channel *openvpn.DataChannel, keyID uint8, name string) error {
+		wire, err := mux.ReadDataPacket(ctx)
+		if err != nil {
+			return err
+		}
+		if len(wire) == 0 || wire[0]&openvpn.KeyIDMask != keyID {
+			return fmt.Errorf("unexpected epoch for %q", name)
+		}
+		payload, err := channel.Decrypt(wire)
+		if err != nil || string(payload) != name {
+			return fmt.Errorf("rekey data payload %q: %v", name, err)
+		}
+		return nil
+	}
+	if err := read(oldData, 0, "client before activation"); err != nil {
+		return err
+	}
+	for index, data := range []*openvpn.DataChannel{oldData, newData} {
+		wire, err := data.Encrypt([]byte(fmt.Sprintf("server epoch %d", index)))
+		if err != nil {
+			return err
+		}
+		if err := mux.WriteDataPacket(ctx, wire); err != nil {
+			return err
+		}
+	}
+	if err := read(newData, 1, "client after activation"); err != nil {
+		return err
+	}
+	request := make([]byte, 4096)
+	if _, err := io.ReadFull(fresh, request); err != nil || !bytes.Equal(request, bytes.Repeat([]byte{0x93}, len(request))) {
+		return fmt.Errorf("read TLS after key-method exchange: %v", err)
+	}
+	if _, err := fresh.Write(bytes.Repeat([]byte{0x8e}, len(request))); err != nil {
+		return err
+	}
+	return confirmExchange(fresh)
+}
+
+func serveNegotiation(tlsStream *tls.Conn, mux *openvpn.PacketMux, clientID, serverID openvpn.SessionID, transport, dataCipher, dataAuth, compLZO string) error {
+	const primary = openvpn.CipherAES128GCM
+	options := openvpn.InstallScriptOptionsString(transport, primary, dataAuth, compLZO)
+	peerInfo := openvpn.InstallScriptPeerInfo(primary, []string{primary, dataCipher}, compLZO, nil)
+	sources, reply, err := prepareKeyMethodReply(tlsStream, options, "fixture", "fixture-password", peerInfo)
+	if err != nil {
+		return err
+	}
 	reply = append(reply, []byte("AUTH_PENDING,timeout 75\x00"+
 		"PUSH_REPLY,ifconfig 10.42.0.17 255.255.255.0,peer-id 42,push-continuation 2\x00")...)
 	if _, err := tlsStream.Write(reply); err != nil {

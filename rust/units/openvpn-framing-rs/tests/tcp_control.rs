@@ -9,12 +9,15 @@ use std::time::{Duration, Instant};
 use openvpn_framing_rs::cipher_policy::{CipherPolicy, DataCipher};
 use openvpn_framing_rs::client_control::{ClientControl, PeerReset, Protection};
 use openvpn_framing_rs::client_options::{Transport, install_options, install_peer_info};
+use openvpn_framing_rs::data_channel::DataChannel;
+use openvpn_framing_rs::data_epochs::{DEFAULT_TRANSITION_WINDOW, DataEpochs};
 use openvpn_framing_rs::data_payload::DataPayload;
-use openvpn_framing_rs::key_method::{ClientRecord, RandomPair};
+use openvpn_framing_rs::key_method::{ClientRecord, DirectionKeys, RandomPair, SessionKeys};
 use openvpn_framing_rs::negotiation::{
-    NegotiationOptions, negotiate_initial, negotiate_initial_with_auth,
+    NegotiationOptions, begin_rekey, negotiate_initial, negotiate_initial_with_auth,
     negotiate_initial_with_options,
 };
+use openvpn_framing_rs::push::PushReply;
 use openvpn_framing_rs::tcp_control::TcpControl;
 use openvpn_framing_rs::tls_auth::TlsAuth;
 use openvpn_framing_rs::tls_crypt::{Role, TlsCrypt};
@@ -22,6 +25,7 @@ use openvpn_framing_rs::tls_crypt_v2::TlsCryptV2;
 use openvpn_framing_rs::udp_control::UdpControl;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, ProtocolVersion, RootCertStore, StreamOwned};
+use zeroize::Zeroizing;
 
 #[test]
 #[ignore = "set OPENVPN_TCP_TLS_GO_PEER to the pinned TCP TLS peer"]
@@ -181,55 +185,175 @@ fn replaces_tls_after_a_peer_reset_on_tcp_and_udp() {
                 old,
                 &go,
                 protocol,
-                TcpControl::wait_for_peer_reset,
-                TcpControl::respond_to_peer_reset,
-                false,
+                Transport::Tcp,
+                RekeyIo {
+                    wait_reset: TcpControl::wait_for_peer_reset,
+                    respond_reset: TcpControl::respond_to_peer_reset,
+                    write_packet: TcpControl::write_data,
+                    read_packet: read_tcp_data,
+                },
             );
             assert!(go.finished(), "{mode} TCP TLS {version}");
         }
     }
-    let (go, old) = connect_udp(&peer, &["plain", "13", "udp-rekey"], Protection::Plain);
+    let (go, old) = connect_udp(
+        &peer,
+        &["plain", "13", "udp-rekey", "SHA384"],
+        Protection::Plain,
+    );
     let _fresh = exchange_second_tls(
         old,
         &go,
         ProtocolVersion::TLSv1_3,
-        UdpControl::wait_for_peer_reset,
-        UdpControl::respond_to_peer_reset,
-        true,
+        Transport::Udp,
+        RekeyIo {
+            wait_reset: UdpControl::wait_for_peer_reset,
+            respond_reset: UdpControl::respond_to_peer_reset,
+            write_packet: UdpControl::write_data,
+            read_packet: UdpControl::read_data,
+        },
     );
     assert!(go.finished());
+}
+
+struct RekeyIo<T> {
+    wait_reset: fn(&mut T) -> io::Result<PeerReset>,
+    respond_reset: fn(&mut T) -> io::Result<()>,
+    write_packet: fn(&mut T, &[u8]) -> io::Result<()>,
+    read_packet: fn(&mut T) -> io::Result<Vec<u8>>,
 }
 
 fn exchange_second_tls<T: Read + Write>(
     mut stream: StreamOwned<ClientConnection, T>,
     peer: &GoPeer,
     protocol: ProtocolVersion,
-    wait_reset: impl FnOnce(&mut T) -> io::Result<PeerReset>,
-    respond_reset: impl FnOnce(&mut T) -> io::Result<()>,
-    want_udp_retry: bool,
+    transport: Transport,
+    io: RekeyIo<T>,
 ) -> StreamOwned<ClientConnection, T> {
     stream.conn.complete_io(&mut stream.sock).unwrap();
     assert_eq!(stream.conn.protocol_version(), Some(protocol));
-    let reset = wait_reset(&mut stream.sock).unwrap();
+    let reset = (io.wait_reset)(&mut stream.sock).unwrap();
     assert_eq!(reset.key_id, 1);
     let old = b"retiring TLS payload";
     let mut payload = vec![0; old.len()];
     stream.read_exact(&mut payload).unwrap();
     assert_eq!(payload, old);
     let start = Instant::now();
-    respond_reset(&mut stream.sock).unwrap();
+    (io.respond_reset)(&mut stream.sock).unwrap();
     let mut fresh = StreamOwned::new(peer.tls_connection(), stream.sock);
+    exchange_rekey_data(&mut fresh, reset, transport, &io);
     fresh.write_all(&[0x93; 4096]).unwrap();
     fresh.flush().unwrap();
     let mut response = [0; 4096];
     fresh.read_exact(&mut response).unwrap();
     assert_eq!(response, [0x8e; 4096]);
     assert_eq!(fresh.conn.protocol_version(), Some(protocol));
-    if want_udp_retry {
+    if transport == Transport::Udp {
         assert!(start.elapsed() >= Duration::from_millis(850));
     }
     confirm_exchange(&mut fresh);
     fresh
+}
+
+fn exchange_rekey_data<T: Read + Write>(
+    fresh: &mut StreamOwned<ClientConnection, T>,
+    reset: PeerReset,
+    transport: Transport,
+    io: &RekeyIo<T>,
+) {
+    let (cipher, auth) = match transport {
+        Transport::Tcp => (DataCipher::Aes192Gcm, "SHA256"),
+        Transport::Udp => (DataCipher::Aes192Cbc, "SHA384"),
+    };
+    let prefix = "10.42.0.17/24".parse().unwrap();
+    let cached = PushReply::parse(&format!(
+        "PUSH_REPLY,ifconfig 10.42.0.17 255.255.255.0,peer-id 42,cipher {},auth-token old-token,auth-token-user Y2FjaGVkLXVzZXI=",
+        cipher.name(),
+    ))
+    .unwrap();
+    let options = install_options(transport, cipher, auth, false).unwrap();
+    let peer_info = install_peer_info(cipher, &[], false, &BTreeMap::new());
+    let record = ClientRecord {
+        pre_master: &[0x3f; 48],
+        random: &RandomPair {
+            first: [0x13; 32],
+            second: [0x27; 32],
+        },
+        options: options.as_bytes(),
+        username: b"original-user",
+        password: b"original-password",
+        peer_info: peer_info.as_bytes(),
+    };
+    let key = |value, digest| DirectionKeys {
+        cipher: Zeroizing::new(vec![value; cipher.key_length()]),
+        hmac: Zeroizing::new([digest; 64]),
+    };
+    let old_keys = SessionKeys {
+        send: key(0x1e, 0x4e),
+        receive: key(0x2e, 0x3e),
+    };
+    let old = DataChannel::new(&old_keys, cipher, auth, Some(42), 0).unwrap();
+    let mut epochs = DataEpochs::new(old, DEFAULT_TRANSITION_WINDOW);
+    epochs.prepare_rekey(reset.received_at).unwrap();
+
+    let mut exchange = begin_rekey(
+        fresh,
+        &record,
+        &cached,
+        [1, 2, 3, 4, 5, 6, 7, 8],
+        [8, 7, 6, 5, 4, 3, 2, 1],
+    )
+    .unwrap();
+    if transport == Transport::Tcp {
+        let mut buffer = [0; 512];
+        while !exchange.has_push_update() {
+            let count = fresh.read(&mut buffer).unwrap();
+            assert_ne!(count, 0);
+            exchange.input_control(&buffer[..count]).unwrap();
+        }
+    } else {
+        assert!(!exchange.has_push_update());
+    }
+    let policy = CipherPolicy {
+        primary: cipher,
+        preferred: &[],
+        fallback: None,
+    };
+    let new = exchange.finish(&policy, auth, reset.key_id).unwrap();
+    assert_eq!(new.push.prefixes, [prefix]);
+    assert_eq!(new.push.peer_id, 42);
+    assert_eq!(new.auth_pending_timeout, Some(Duration::from_secs(75)));
+    assert_eq!(new.cipher, cipher);
+    let (token_user, token) = new.push.auth_token().unwrap();
+    match transport {
+        Transport::Tcp => {
+            assert_eq!(token_user, b"rotated-user");
+            assert_eq!(token, "new-token");
+            assert_eq!(new.control_remainder, b"INFO");
+        }
+        Transport::Udp => {
+            assert_eq!(token_user, b"cached-user");
+            assert_eq!(token, "old-token");
+            assert!(new.control_remainder.is_empty());
+        }
+    }
+    epochs.install(new.data, Instant::now()).unwrap();
+    let before = epochs
+        .encrypt(b"client before activation", Instant::now())
+        .unwrap();
+    assert_eq!(before[0] & 7, 0);
+    (io.write_packet)(&mut fresh.sock, &before).unwrap();
+    for id in 0..=1 {
+        let wire = (io.read_packet)(&mut fresh.sock).unwrap();
+        assert_eq!(wire[0] & 7, id);
+        let packet = epochs.decrypt(&wire, Instant::now()).unwrap();
+        assert_eq!(packet, format!("server epoch {id}").as_bytes());
+    }
+    let after = epochs
+        .encrypt(b"client after activation", Instant::now())
+        .unwrap();
+    assert_eq!(after[0] & 7, 1);
+    (io.write_packet)(&mut fresh.sock, &after).unwrap();
 }
 
 fn exercise_exchange<T: Read + Write>(
