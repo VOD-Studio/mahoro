@@ -109,6 +109,7 @@ async fn async_client_rekeys_the_established_tunnel_on_tcp_and_udp() {
         Transport::Tcp,
         DataCipher::Aes192Gcm,
         "",
+        Duration::from_secs(8),
     )
     .await;
     finish_peer(&mut go_tcp, &mut tcp_output);
@@ -133,9 +134,42 @@ async fn async_client_rekeys_the_established_tunnel_on_tcp_and_udp() {
         Transport::Udp,
         DataCipher::Aes192Cbc,
         "SHA512",
+        Duration::from_secs(8),
     )
     .await;
     finish_peer(&mut go_udp, &mut udp_output);
+}
+
+#[tokio::test]
+#[ignore = "set OPENVPN_TCP_TLS_GO_PEER to the pinned control and TLS peer"]
+async fn continued_rekey_push_can_use_the_previous_key_transition_window() {
+    let peer = std::env::var_os("OPENVPN_TCP_TLS_GO_PEER").unwrap();
+    let (mut go, mut output, address, config) =
+        spawn_peer(&peer, &["plain", "13", "async-client-rekey-delayed"]);
+    let socket = TcpStream::connect(address).await.unwrap();
+    let state = ClientControl::new(LOCAL, Protection::Plain, 1_700_000_000).unwrap();
+    let carrier = AsyncTcpControl::establish(socket, state).await.unwrap();
+    let mut client = negotiate_and_exchange(
+        carrier,
+        fixture_tls(config.clone()),
+        Transport::Tcp,
+        DataCipher::Aes192Gcm,
+        "",
+    )
+    .await;
+    client.set_transition_window(Duration::from_secs(4));
+    let start = Instant::now();
+    exchange_rekey(
+        &mut client,
+        fixture_tls(config),
+        Transport::Tcp,
+        DataCipher::Aes192Gcm,
+        "",
+        Duration::from_millis(650),
+    )
+    .await;
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    finish_peer(&mut go, &mut output);
 }
 
 #[tokio::test]
@@ -219,6 +253,7 @@ async fn negotiation_keeps_a_soft_reset_received_before_final_udp_push() {
         Transport::Udp,
         DataCipher::Aes192Cbc,
         "SHA512",
+        Duration::from_secs(8),
     )
     .await;
     finish_peer(&mut go, &mut output);
@@ -299,6 +334,7 @@ async fn exchange_rekey<C: SessionCarrier>(
     transport: Transport,
     expected: DataCipher,
     auth: &str,
+    handshake_wait: Duration,
 ) {
     assert_eq!(
         client.negotiated.push.auth_token(),
@@ -328,7 +364,7 @@ async fn exchange_rekey<C: SessionCarrier>(
         client.negotiated.push.auth_token(),
         Some((&b"cached-user"[..], "late-token"))
     );
-    complete_rekey(client, fresh, transport, expected, auth).await;
+    complete_rekey(client, fresh, transport, expected, auth, handshake_wait).await;
 }
 
 async fn complete_rekey<C: SessionCarrier>(
@@ -337,6 +373,7 @@ async fn complete_rekey<C: SessionCarrier>(
     transport: Transport,
     expected: DataCipher,
     auth: &str,
+    handshake_wait: Duration,
 ) {
     let policy = CipherPolicy {
         primary: DataCipher::Aes128Gcm,
@@ -354,13 +391,7 @@ async fn complete_rekey<C: SessionCarrier>(
     );
     let start = Instant::now();
     client
-        .renegotiate(
-            fresh,
-            &record,
-            &policy,
-            auth,
-            start + Duration::from_secs(8),
-        )
+        .renegotiate(fresh, &record, &policy, auth, start + handshake_wait)
         .await
         .unwrap();
     assert_eq!(client.negotiated.cipher, expected);

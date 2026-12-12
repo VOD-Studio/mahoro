@@ -157,7 +157,8 @@ func main() {
 	}
 	negotiating := mode != "" && mode != "udp-stream"
 	rekey := negotiating && (os.Args[3] == "tcp-rekey" || os.Args[3] == "udp-rekey")
-	fullRekey := mode == "async-client-rekey" || mode == "udp-async-client-rekey"
+	delayedRekey := mode == "async-client-rekey-delayed"
+	fullRekey := mode == "async-client-rekey" || mode == "udp-async-client-rekey" || delayedRekey
 	pendingReset := mode == "udp-push-reordered"
 	terminalControl := mode == "async-auth-close"
 	dataCipher, dataAuth := openvpn.CipherAES192GCM, openvpn.AuthSHA256
@@ -271,7 +272,7 @@ func main() {
 	}
 	if rekey {
 		if err := serveTLSRekey(ctx, stream, tlsConfig, mux, channel, crypt, client, server, func(fresh *tls.Conn) error {
-			return serveRekeyData(fresh, mux, client, server, transport, dataCipher, dataAuth, nil)
+			return serveRekeyData(fresh, mux, client, server, transport, dataCipher, dataAuth, nil, 0)
 		}); err != nil {
 			panic(err)
 		}
@@ -285,9 +286,13 @@ func main() {
 			if pendingReset {
 				oldStream = nil
 			}
+			var delay time.Duration
+			if delayedRekey {
+				delay = time.Second
+			}
 			after = func(old *openvpn.DataChannel) error {
 				return serveTLSRekey(ctx, oldStream, tlsConfig, mux, channel, crypt, client, server, func(fresh *tls.Conn) error {
-					return serveRekeyData(fresh, mux, client, server, transport, dataCipher, dataAuth, old)
+					return serveRekeyData(fresh, mux, client, server, transport, dataCipher, dataAuth, old, delay)
 				})
 			}
 		}
@@ -401,7 +406,7 @@ func prepareKeyMethodReply(tlsStream *tls.Conn, expectedFields ...string) (openv
 	return sources, reply, nil
 }
 
-func serveRekeyData(fresh *tls.Conn, mux *openvpn.PacketMux, clientID, serverID openvpn.SessionID, transport, dataCipher, auth string, oldData *openvpn.DataChannel) error {
+func serveRekeyData(fresh *tls.Conn, mux *openvpn.PacketMux, clientID, serverID openvpn.SessionID, transport, dataCipher, auth string, oldData *openvpn.DataChannel, delay time.Duration) error {
 	primary := dataCipher
 	acceptedToken := "old-token"
 	var preferred []string
@@ -424,6 +429,7 @@ func serveRekeyData(fresh *tls.Conn, mux *openvpn.PacketMux, clientID, serverID 
 		return err
 	}
 	if transport == openvpn.ProtoTCP {
+		time.Sleep(delay)
 		if _, err := fresh.Write([]byte("PUSH_REPLY,auth-token-user cm90YXRlZC11c2Vy,push-continuation 1\x00INFO")); err != nil {
 			return err
 		}

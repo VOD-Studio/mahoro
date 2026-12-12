@@ -262,6 +262,8 @@ The async client saves a validated next-epoch reset that arrives during TLS nego
 
 During the initial PUSH exchange, each complete AUTH_PENDING message replaces the previous authentication deadline, measured from completion of the key-method exchange. An unfinished continuation has its own 30-second bound. With a live Go TLS peer, the client succeeds after a longer timeout, fails at a shortened timeout, and stops immediately on a zero timeout.
 
+During rekey, the handshake deadline applies to TLS and key-method exchange. A continued PUSH can use the retiring key's remaining transition window, subject to the server's authentication deadline. The pinned Go fixture delays a final segment for one second after the first segment. The exchange completes with a 650 ms handshake budget and a four-second key transition, then transfers data with both keys.
+
 ## Data channel compression framing and ping
 
 `NegotiationOptions::comp_lzo` enables the `comp-lzo` data framing. `Negotiated::encrypt_packet` sends `0xfa` with the original IP bytes. `Negotiated::decrypt_packet` authenticates the record before removing the header or decoding a `0x66` LZO1X block. The decoder caps output at the maximum ordinary IPv6 packet length and reuses its scratch buffer. [Rust LZO decoder](https://docs.rs/lzo/0.1.4/lzo/fn.decompress_into.html)

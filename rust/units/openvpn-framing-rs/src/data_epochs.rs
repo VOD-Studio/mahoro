@@ -57,6 +57,10 @@ impl DataEpochs {
         Ok(())
     }
 
+    pub(crate) fn pending_retirement(&self) -> Option<Instant> {
+        self.pending.as_ref().map(|pending| pending.retire_at)
+    }
+
     /// Installs the authenticated key while keeping the previous epoch available.
     pub fn install(&mut self, channel: DataChannel, now: Instant) -> io::Result<()> {
         if channel.key_id() != next_key_id(self.current.key_id()) {
