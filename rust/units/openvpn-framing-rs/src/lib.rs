@@ -2,6 +2,7 @@
 
 pub mod acknowledgments;
 pub mod cipher_policy;
+pub mod client_config;
 pub mod client_control;
 pub mod client_options;
 pub mod data_aead;

@@ -210,6 +210,19 @@ GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
 cmp "$unit/tests/go-cipher-policy.tsv" "$scratch/go-cipher-policy.tsv"
 ```
 
+## Inline client configuration
+
+`ClientConfig::prepare` normalizes the install profile's transport, device, cipher, auth digest and compression setting. It validates inline PEM, credentials and timers, preserves an explicit zero transition window, and prepares plain, tls-auth, tls-crypt or tls-crypt-v2 protection. Twenty-three pinned Go profiles compare seven accepted configurations and sixteen diagnostics.
+
+```sh
+unit="$PWD/rust/units/openvpn-framing-rs"
+mkdir -p "$PWD/target/mahoro-parity-tmp"
+scratch=$(mktemp -d "$PWD/target/mahoro-parity-tmp/openvpn-config.XXXXXX")
+TMPDIR="$scratch" GOTMPDIR="$scratch" GOPROXY=off go -C reference/mihomo \
+  run -mod=readonly "$unit/tests/client-config-reference.go" > "$scratch/go-client-config.json"
+cmp "$unit/tests/go-client-config.json" "$scratch/go-client-config.json"
+```
+
 ## Initial TLS negotiation
 
 `client_options` formats the install profile's key-method options and peer metadata. Seven pinned Go fixtures cover TCP and UDP, all seven ciphers, digest normalization, the compression advertisement, sorted custom fields and built-in field precedence. The TLS loopback verifies this text in the actual key-method record for both AEAD and CBC.

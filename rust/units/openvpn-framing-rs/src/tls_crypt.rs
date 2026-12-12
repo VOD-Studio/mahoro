@@ -40,7 +40,13 @@ pub fn decode_static_key(input: &str) -> io::Result<Zeroizing<[u8; STATIC_KEY_LE
         length = end;
     }
     if length != encoded.len() {
-        return Err(invalid("invalid OpenVPN static key length"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "invalid static key length {}, expected {STATIC_KEY_LEN} bytes",
+                length / 2
+            ),
+        ));
     }
     let mut key = Zeroizing::new([0; STATIC_KEY_LEN]);
     hex::decode_to_slice(encoded.as_slice(), key.as_mut_slice())

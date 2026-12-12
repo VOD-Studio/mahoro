@@ -1,0 +1,159 @@
+[
+  {
+    "auth": "SHA256",
+    "case": "defaults",
+    "cipher": "AES-128-GCM",
+    "comp-lzo": false,
+    "host": "host.test",
+    "identity": false,
+    "ping": 0,
+    "port": 443,
+    "protection": "plain",
+    "proto": "udp",
+    "restart": 0
+  },
+  {
+    "auth": "SHA1",
+    "case": "tcp-cbc",
+    "cipher": "AES-128-CBC",
+    "comp-lzo": true,
+    "host": "host.test",
+    "identity": false,
+    "ping": 7,
+    "port": 443,
+    "protection": "plain",
+    "proto": "tcp",
+    "restart": 31
+  },
+  {
+    "auth": "SHA256",
+    "case": "ipv6-host",
+    "cipher": "CHACHA20-POLY1305",
+    "comp-lzo": false,
+    "host": "::1",
+    "identity": false,
+    "ping": 0,
+    "port": 443,
+    "protection": "plain",
+    "proto": "udp",
+    "restart": 0
+  },
+  {
+    "auth": "SHA256",
+    "case": "client-cert",
+    "cipher": "AES-128-GCM",
+    "comp-lzo": false,
+    "host": "host.test",
+    "identity": true,
+    "ping": 0,
+    "port": 443,
+    "protection": "plain",
+    "proto": "udp",
+    "restart": 0,
+    "transition": 0
+  },
+  {
+    "auth": "SHA384",
+    "case": "tls-auth",
+    "cipher": "AES-128-GCM",
+    "comp-lzo": false,
+    "host": "host.test",
+    "identity": false,
+    "ping": 0,
+    "port": 443,
+    "protection": "tls-auth",
+    "proto": "udp",
+    "restart": 0,
+    "transition": 120
+  },
+  {
+    "auth": "SHA256",
+    "case": "tls-crypt",
+    "cipher": "AES-128-GCM",
+    "comp-lzo": false,
+    "host": "host.test",
+    "identity": false,
+    "ping": 0,
+    "port": 443,
+    "protection": "tls-crypt",
+    "proto": "udp",
+    "restart": 0
+  },
+  {
+    "auth": "SHA256",
+    "case": "tls-crypt-v2",
+    "cipher": "AES-128-GCM",
+    "comp-lzo": false,
+    "host": "host.test",
+    "identity": false,
+    "ping": 0,
+    "port": 443,
+    "protection": "tls-crypt-v2",
+    "proto": "udp",
+    "restart": 0
+  },
+  {
+    "case": "missing-port",
+    "error": "openvpn config requires remote host and port"
+  },
+  {
+    "case": "tap",
+    "error": "unsupported openvpn dev \"tap\": only dev tun is supported"
+  },
+  {
+    "case": "bad-proto",
+    "error": "unsupported openvpn proto \"udp6\": only udp and tcp are supported"
+  },
+  {
+    "case": "bad-cipher",
+    "error": "unsupported openvpn cipher \"MISSING\": only AES-128-GCM, AES-192-GCM, AES-256-GCM, AES-128-CBC, AES-192-CBC, AES-256-CBC and CHACHA20-POLY1305 are supported"
+  },
+  {
+    "case": "bad-auth",
+    "error": "unsupported openvpn auth \"MISSING\": only MD5, SHA1, SHA256, SHA384 and SHA512 are supported"
+  },
+  {
+    "case": "key-direction",
+    "error": "unsupported openvpn key-direction \" 1 \": only '1' and '0' are supported"
+  },
+  {
+    "case": "legacy-conflict",
+    "error": "openvpn tls-auth and tls-crypt are mutually exclusive"
+  },
+  {
+    "case": "v2-conflict",
+    "error": "openvpn tls-crypt-v2 is mutually exclusive with tls-auth and tls-crypt"
+  },
+  {
+    "case": "missing-ca",
+    "error": "openvpn config requires inline \u003cca\u003e block"
+  },
+  {
+    "case": "invalid-ca",
+    "error": "inline \u003cca\u003e block is not PEM"
+  },
+  {
+    "case": "partial-identity",
+    "error": "openvpn cert and key must both be set when using client certificate auth"
+  },
+  {
+    "case": "missing-credentials",
+    "error": "openvpn requires either cert+key or username (auth-user-pass)"
+  },
+  {
+    "case": "negative-ping",
+    "error": "openvpn ping interval must be positive"
+  },
+  {
+    "case": "negative-restart",
+    "error": "openvpn ping restart must be positive"
+  },
+  {
+    "case": "negative-transition",
+    "error": "openvpn transition window must be non-negative"
+  },
+  {
+    "case": "bad-static",
+    "error": "parse tls-auth key: invalid static key length 1, expected 256 bytes"
+  }
+]
