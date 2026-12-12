@@ -88,6 +88,7 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy,
                 listener_log = Path(directory, "fallback.log")
                 servers.enter_context(daemon(listener, json.dumps(relay), server_ctl, server_mixed,
                                              env={"RUST_ANYTHING_FALLBACK_LOG": str(listener_log)}))
+                assert request(server_ctl, "PUT", "/configs", {"payload": json.dumps(relay)})[0] == 204
                 for binary in binaries:
                     existing = {row["id"] for row in snapshot(server_ctl)["connections"] or []}
                     ctl, mixed = free_ports(2)
@@ -127,6 +128,7 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy,
                         with (daemon(binary, json.dumps(config), ctl, mixed,
                                      env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}),
                               ExitStack() as flows):
+                            assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
                             status, _, info = request(ctl, "GET", "/proxies/Peer")
                             assert status == 200 and info["type"] == "ShadowQuic" and info["udp"], info
                             first = flows.enter_context(tunnel(mixed, socks["target"]("localhost", tcp)))
