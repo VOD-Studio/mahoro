@@ -9,7 +9,6 @@ use mahoro_core::tunnel::Tunnel;
 use mahoro_tls::jls::{Accepted, JlsServer, TlsStream};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
-use tokio::task::JoinSet;
 
 use crate::PrefixedStream;
 use crate::tunnel::relay_fallback;
@@ -65,13 +64,8 @@ impl JlsService {
                 Accepted::Authenticated { stream, user } => Ok(Some((stream, user))),
                 Accepted::Fallback { stream, prefix } => {
                     let inbound = PrefixedStream::new(prefix, stream);
-                    let mut tasks = JoinSet::new();
-                    let upstream = connect_tcp_address_scoped(
-                        &tunnel,
-                        &self.destination,
-                        &self.proxy,
-                        &mut tasks,
-                    )?;
+                    let upstream =
+                        connect_tcp_address_scoped(&tunnel, &self.destination, &self.proxy)?;
                     relay_fallback(inbound, upstream, self.rate_limit).await?;
                     Ok(None)
                 }

@@ -11,6 +11,10 @@ use super::script::{Command, Line};
 use super::{ALERT, Established, HEADER_LEN, Session, send};
 use crate::sing_mux::MuxStream;
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the relay takes ownership of the negotiated streams, record state and listener lifetime"
+)]
 pub(super) fn start(
     client: impl MuxStream + 'static,
     upstream: impl MuxStream + 'static,
@@ -19,6 +23,7 @@ pub(super) fn start(
     state: Established,
     script: Arc<[Line]>,
     minimum: usize,
+    listener_shutdown: Option<watch::Receiver<()>>,
 ) -> DuplexStream {
     let (proxy, plain) = tokio::io::duplex(32 * 1024);
     let (plain_read, plain_write) = tokio::io::split(plain);
@@ -47,16 +52,27 @@ pub(super) fn start(
             responses,
         }
         .run(upstream_read, plain_read, client_write);
-        tokio::pin!(upload, download);
-        tokio::select! {
-            result = &mut upload => {
-                if result.is_ok() {
-                    let _ = download.await;
+        let forwarding = async {
+            tokio::pin!(upload, download);
+            tokio::select! {
+                result = &mut upload => {
+                    if result.is_ok() {
+                        let _ = download.await;
+                    }
+                }
+                _ = &mut download => {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), upload).await;
                 }
             }
-            _ = &mut download => {
-                let _ = tokio::time::timeout(Duration::from_secs(1), upload).await;
+        };
+        if let Some(mut shutdown) = listener_shutdown {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => {}
+                () = forwarding => {}
             }
+        } else {
+            forwarding.await;
         }
     });
     proxy

@@ -10,7 +10,6 @@ use mahoro_core::tunnel::Tunnel;
 use mahoro_transport::shadow_tls;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
 use tokio::sync::watch;
-use tokio::task::JoinSet;
 
 pub async fn relay_shadow_tls_v1(
     client: &mut (impl AsyncRead + AsyncWrite + Unpin),
@@ -72,18 +71,13 @@ pub async fn relay_shadow_tls_v3<IO: AsyncRead + AsyncWrite + Unpin>(
     } else {
         Cow::Borrowed(&options.handshake)
     };
-    let mut tasks = JoinSet::new();
-    let upstream = connect_tcp_address_scoped(
-        &tunnel,
-        &handshake.destination,
-        &handshake.proxy,
-        &mut tasks,
-    )
-    .map_err(|error| io::Error::new(error.kind(), "invalid ShadowTLS destination"))?;
+    let mut upstream =
+        connect_tcp_address_scoped(&tunnel, &handshake.destination, &handshake.proxy)
+            .map_err(|error| io::Error::new(error.kind(), "invalid ShadowTLS destination"))?;
     let password = user.map(|user| user.password.as_str());
     let stream = shadow_tls::relay_v3(
         client,
-        upstream,
+        &mut upstream,
         hello,
         password,
         options.strict,
@@ -91,8 +85,7 @@ pub async fn relay_shadow_tls_v3<IO: AsyncRead + AsyncWrite + Unpin>(
     )
     .await?;
     if stream.is_some() {
-        // Let the routed socket finish forwarding buffered TLS bytes at handoff.
-        tasks.detach_all();
+        upstream.finish_forwarding();
     }
     Ok(stream.map(|stream| (stream, user.map_or("", |user| user.name.as_str()))))
 }

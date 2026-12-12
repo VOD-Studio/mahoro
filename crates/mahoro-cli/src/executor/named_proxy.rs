@@ -846,10 +846,11 @@ async fn serve(
     tls: Option<tls::Acceptor>,
     mut stop: Option<oneshot::Receiver<()>>,
 ) {
-    let (_listener_lifetime, listener_shutdown) = (matches!(&tls, Some(tls::Acceptor::Jls(_)))
-        || matches!(&config.shadow_tls, Some(ShadowTls::V3(_))))
-    .then(|| watch::channel(()))
-    .unzip();
+    let (_listener_lifetime, listener_shutdown) =
+        (matches!(&tls, Some(tls::Acceptor::Jls(_) | tls::Acceptor::Restls(_)))
+            || matches!(&config.shadow_tls, Some(ShadowTls::V3(_))))
+        .then(|| watch::channel(()))
+        .unzip();
     let listener_config = live.borrow().running.raw.clone();
     let managed = stop.is_some();
     let mut connections = JoinSet::new();
@@ -1041,7 +1042,7 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
         Some(tls::Acceptor::Restls(acceptor)) => {
             if let Ok(Some(stream)) = acceptor
-                .accept(stream, current.running.tunnel.clone())
+                .accept(stream, current.running.tunnel.clone(), listener_shutdown)
                 .await
             {
                 let _ =

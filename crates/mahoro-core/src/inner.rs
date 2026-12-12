@@ -3,12 +3,14 @@
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_dns::resolver::DnsResolver;
 use mahoro_transport::socks5::SocksAddr;
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -45,16 +47,56 @@ pub fn connect_tcp_address(
     Ok(relay_tcp(tunnel, tcp_address_metadata(address, proxy)?))
 }
 
-/// Routes an internal TCP connection for the lifetime of the caller's task set.
+/// Routes an internal TCP connection that closes when the returned stream is dropped.
 pub fn connect_tcp_address_scoped(
     tunnel: &Arc<Tunnel>,
     address: &str,
     proxy: &str,
-    tasks: &mut JoinSet<()>,
-) -> io::Result<DuplexStream> {
-    let (client, relay) = tcp_relay(tunnel.clone(), tcp_address_metadata(address, proxy)?);
+) -> io::Result<ScopedTcpStream> {
+    let (stream, relay) = tcp_relay(tunnel.clone(), tcp_address_metadata(address, proxy)?);
+    let mut tasks = JoinSet::new();
     tasks.spawn(relay);
-    Ok(client)
+    Ok(ScopedTcpStream { stream, tasks })
+}
+
+pub struct ScopedTcpStream {
+    stream: DuplexStream,
+    tasks: JoinSet<()>,
+}
+
+impl ScopedTcpStream {
+    /// Allows the routed connection to drain buffered bytes after a protocol handoff.
+    pub fn finish_forwarding(&mut self) {
+        self.tasks.detach_all();
+    }
+}
+
+impl AsyncRead for ScopedTcpStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ScopedTcpStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
 }
 
 fn tcp_address_metadata(address: &str, proxy: &str) -> io::Result<Metadata> {

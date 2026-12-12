@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncWrite, AsyncWriteExt, DuplexStream};
+use tokio::sync::watch;
 
 pub use client::{RestlsClient, RestlsStream};
 use hello::{ClientHello, Messages, RETRY_RANDOM, ServerHello};
@@ -104,6 +105,7 @@ impl RestlsServer {
         &self,
         mut client: IO,
         mut upstream: Upstream,
+        listener_shutdown: Option<watch::Receiver<()>>,
     ) -> io::Result<Accepted<IO, Upstream>>
     where
         IO: MuxStream + 'static,
@@ -185,6 +187,7 @@ impl RestlsServer {
             established,
             self.script.clone(),
             self.minimum,
+            listener_shutdown,
         )))
     }
 }
