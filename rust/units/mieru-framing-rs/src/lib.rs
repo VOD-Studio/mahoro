@@ -1,5 +1,7 @@
 //! Plaintext message framing inside an authenticated Mieru session.
 
+pub mod tcp_metadata;
+
 use std::io;
 
 const SOCKS_VERSION: u8 = 5;

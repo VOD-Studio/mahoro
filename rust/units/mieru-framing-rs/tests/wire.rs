@@ -1,3 +1,6 @@
+use mieru_framing_rs::tcp_metadata::{
+    DataDirection, METADATA_LEN, SegmentKind, SessionControl, TcpMetadata,
+};
 use mieru_framing_rs::{append_packet, append_socks_message, decode_packet, decode_socks_header};
 
 const GO_WIRE: &str = include_str!("../go-wire.txt");
@@ -76,4 +79,85 @@ fn concatenated_udp_stream_packets_match_go_and_keep_boundaries() {
         input = frame.remaining;
     }
     assert!(input.is_empty());
+}
+
+#[test]
+fn ordinary_tcp_metadata_matches_go_controls_and_data() {
+    let minute = 30_000_000;
+    let session_id = 0x4a61c392;
+    let session = |control, sequence, payload_len, suffix_padding| TcpMetadata {
+        minute,
+        session_id,
+        sequence,
+        payload_len,
+        suffix_padding,
+        kind: SegmentKind::Session { control, status: 0 },
+    };
+    let data = |sequence, payload_len, suffix_padding, kind| TcpMetadata {
+        minute,
+        session_id,
+        sequence,
+        payload_len,
+        suffix_padding,
+        kind,
+    };
+    let client_first = SegmentKind::Data {
+        direction: DataDirection::ClientToServer,
+        acknowledged_before: 1,
+        receive_window: 4095,
+        fragment: 1,
+        prefix_padding: 31,
+    };
+    let client_last = SegmentKind::Data {
+        direction: DataDirection::ClientToServer,
+        acknowledged_before: 1,
+        receive_window: 4095,
+        fragment: 0,
+        prefix_padding: 0,
+    };
+    let server = SegmentKind::Data {
+        direction: DataDirection::ServerToClient,
+        acknowledged_before: 3,
+        receive_window: 4096,
+        fragment: 0,
+        prefix_padding: 7,
+    };
+    let cases = [
+        (
+            "open-request",
+            session(SessionControl::OpenRequest, 0, 19, 13),
+            0,
+        ),
+        (
+            "open-response",
+            session(SessionControl::OpenResponse, 0, 10, 0),
+            0,
+        ),
+        (
+            "close-request",
+            session(SessionControl::CloseRequest, 3, 0, 8),
+            0,
+        ),
+        (
+            "close-response",
+            session(SessionControl::CloseResponse, 3, 0, 11),
+            0,
+        ),
+        ("client-data-first", data(1, 1_400, 0, client_first), 31),
+        ("client-data-last", data(2, 601, 75, client_last), 0),
+        ("server-data", data(1, 308, 42, server), 7),
+    ];
+    let fixture = include_str!("../go-tcp-metadata.txt");
+    assert_eq!(cases.len(), fixture.lines().count());
+    for ((name, metadata, prefix_padding), line) in cases.iter().zip(fixture.lines()) {
+        let (label, bytes) = line.split_once(' ').unwrap();
+        assert_eq!(name, &label);
+        let wire: [u8; METADATA_LEN] = hex(bytes).try_into().unwrap();
+        assert_eq!(metadata.encode(), wire, "{name}");
+        for current_minute in [minute - 1, minute, minute + 1] {
+            let decoded = TcpMetadata::decode(&wire, current_minute).unwrap();
+            assert_eq!(&decoded, metadata, "{name}");
+            assert_eq!(decoded.prefix_padding(), *prefix_padding, "{name}");
+        }
+    }
 }
