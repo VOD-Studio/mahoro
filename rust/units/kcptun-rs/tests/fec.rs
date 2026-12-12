@@ -5,7 +5,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use kcptun_rs::fec::{DATA_OVERHEAD, GroupCodec, Packet, Recovered, Shard};
+use kcptun_rs::fec::{DATA_OVERHEAD, GroupCodec, Packet, Receiver, Recovered, Shard};
 use kcptun_rs::session::Session;
 use kcptun_rs::wire::{Command as SegmentCommand, Segment};
 use serde::Deserialize;
@@ -29,13 +29,17 @@ fn decode_hex(value: &str) -> Vec<u8> {
         .collect()
 }
 
-#[test]
-fn systematic_fec_matches_go_group_bytes_and_recovers_each_single_loss() {
+fn load_vectors() -> Vec<FecCase> {
     let vectors = env::var_os("KCPTUN_GO_FEC_VECTORS").map_or_else(
         || include_str!("fec-vectors.json").to_owned(),
         |path| fs::read_to_string(path).expect("read live pinned Go FEC vectors"),
     );
-    let vectors: Vec<FecCase> = serde_json::from_str(&vectors).unwrap();
+    serde_json::from_str(&vectors).unwrap()
+}
+
+#[test]
+fn systematic_fec_matches_go_group_bytes_and_recovers_each_single_loss() {
+    let vectors = load_vectors();
     assert_eq!(vectors.len(), 3);
     let mut max_udp_packet = 0;
     let mut recovered_count = 0;
@@ -101,6 +105,131 @@ fn systematic_fec_matches_go_group_bytes_and_recovers_each_single_loss() {
     }
     assert_eq!(max_udp_packet, 1500);
     assert_eq!(recovered_count, 19);
+}
+
+fn recorded_packets() -> Vec<Vec<u8>> {
+    load_vectors()[0]
+        .packets
+        .iter()
+        .map(|packet| decode_hex(packet))
+        .collect()
+}
+
+fn original(packet: &[u8]) -> &[u8] {
+    let Shard::Data(datagram) = Packet::decode(packet).unwrap().shard else {
+        panic!("expected original FEC shard");
+    };
+    datagram
+}
+
+#[test]
+fn receive_tracker_delivers_originals_immediately_and_recovers_only_the_missing_datagram() {
+    let packets = recorded_packets();
+    let mut tracker = Receiver::new(3, 2).unwrap();
+    let mut received = Vec::new();
+    let mut recovered = Vec::new();
+    // Two groups overlap, with a duplicate original and one parity arriving before recovery.
+    for slot in [0, 6, 6, 3, 5, 2, 7, 1, 4] {
+        let count = received.len();
+        let emitted = tracker
+            .input(&packets[slot], |datagram| received.push(datagram.to_vec()))
+            .unwrap();
+        if [3, 4].contains(&slot) {
+            assert_eq!(received.len(), count);
+        } else {
+            assert_eq!(received.len(), count + 1);
+            assert_eq!(received.last().unwrap(), original(&packets[slot]));
+        }
+        assert_eq!(emitted.len(), usize::from(slot == 2));
+        recovered.extend(emitted);
+    }
+    assert_eq!(
+        recovered,
+        vec![Recovered {
+            sequence: 1,
+            datagram: original(&packets[1]).to_vec()
+        }]
+    );
+    assert_eq!(tracker.pending_groups(), 1);
+}
+
+#[test]
+fn receive_tracker_retains_three_older_groups_and_handles_sequence_wrap() {
+    let packets = recorded_packets();
+    let code = GroupCodec::new(3, 2).unwrap();
+    let data: Vec<_> = packets[..3].iter().map(|packet| original(packet)).collect();
+    let groups: Vec<_> = (0..5)
+        .map(|index| code.encode(index * 5, &data).unwrap())
+        .collect();
+    let mut tracker = Receiver::new(3, 2).unwrap();
+    for (index, group) in groups.iter().enumerate() {
+        assert!(tracker.input(&group[0], |_| {}).unwrap().is_empty());
+        assert_eq!(tracker.pending_groups(), (index + 1).min(4));
+    }
+    let mut late_originals = 0;
+    assert!(
+        tracker
+            .input(&groups[0][2], |_| late_originals += 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        tracker
+            .input(&groups[0][3], |_| panic!("parity is never an original"))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(late_originals, 1);
+    assert_eq!(tracker.pending_groups(), 4);
+    assert!(tracker.input(&groups[1][2], |_| {}).unwrap().is_empty());
+    assert_eq!(
+        tracker.input(&groups[1][3], |_| {}).unwrap(),
+        vec![Recovered {
+            sequence: 6,
+            datagram: data[1].to_vec()
+        }]
+    );
+    assert_eq!(tracker.pending_groups(), 3);
+
+    let mut tracker = Receiver::new(3, 2).unwrap();
+    let last_sequence = u32::MAX / 5 * 5 - 5;
+    let last_group = code.encode(last_sequence, &data).unwrap();
+    assert!(tracker.input(&last_group[0], |_| {}).unwrap().is_empty());
+    assert!(tracker.input(&groups[0][0], |_| {}).unwrap().is_empty());
+    assert!(tracker.input(&last_group[2], |_| {}).unwrap().is_empty());
+    assert_eq!(
+        tracker.input(&last_group[3], |_| {}).unwrap(),
+        vec![Recovered {
+            sequence: last_sequence + 1,
+            datagram: data[1].to_vec()
+        }]
+    );
+    assert_eq!(tracker.pending_groups(), 1);
+}
+
+#[test]
+fn one_data_shard_completion_allows_a_later_parity_to_form_a_new_group() {
+    let packets = recorded_packets();
+    let data = original(&packets[0]);
+    let group = GroupCodec::new(1, 1).unwrap().encode(0, &[data]).unwrap();
+    let mut tracker = Receiver::new(1, 1).unwrap();
+    assert!(
+        tracker
+            .input(&group[0], |original| assert_eq!(original, data))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(tracker.pending_groups(), 0);
+    assert_eq!(
+        tracker
+            .input(&group[1], |_| panic!("parity is never an original"))
+            .unwrap(),
+        vec![Recovered {
+            sequence: 0,
+            datagram: data.to_vec()
+        }]
+    );
+    assert_eq!(tracker.pending_groups(), 0);
 }
 
 struct GoPeer {
@@ -205,4 +334,77 @@ fn pinned_go_echoes_complete_and_one_loss_rust_fec_groups() {
         );
         peer.finish();
     }
+}
+
+#[test]
+#[ignore = "requires the pinned Go FEC peer; see README.md"]
+fn pinned_go_retains_ordered_stream_delivery_across_interleaved_fec_groups() {
+    let executable = env::var_os("KCPTUN_GO_FEC_PEER").expect("set KCPTUN_GO_FEC_PEER");
+    let code = GroupCodec::new(3, 2).unwrap();
+    let payload: Vec<_> = (0usize..497)
+        .map(|index| (index * 73 + index / 16) as u8)
+        .collect();
+    let mut peer = GoPeer::start(&executable, payload.len());
+    let target: SocketAddr = peer.next_line().parse().expect("Go loopback UDP address");
+    assert!(target.ip().is_loopback());
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.connect(target).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(5)))
+        .unwrap();
+
+    let mut session = Session::new(CONVERSATION, 128 - DATA_OVERHEAD, 8, 8).unwrap();
+    assert_eq!(session.write(&payload), payload.len());
+    let datagrams = session.flush(0);
+    assert_eq!(datagrams.len(), 6);
+    let mut packets = Vec::new();
+    for (index, group) in datagrams.as_chunks::<3>().0.iter().enumerate() {
+        let originals: Vec<_> = group.iter().map(Vec::as_slice).collect();
+        packets.extend(code.encode(index as u32 * 5, &originals).unwrap());
+    }
+    socket.send(&packets[0]).unwrap();
+
+    let mut receiver = Receiver::new(3, 2).unwrap();
+    let mut receipt = Vec::new();
+    let mut input = [0; 1500];
+    let mut plaintext = [0; 256];
+    let mut sent_reordered = false;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(4) {
+        match socket.recv(&mut input) {
+            Ok(size) => {
+                let now = started.elapsed().as_millis() as u32;
+                let recovered = receiver
+                    .input(&input[..size], |original| {
+                        session.input(now, original).unwrap();
+                    })
+                    .unwrap();
+                assert!(recovered.is_empty());
+                let count = session.read(&mut plaintext);
+                receipt.extend_from_slice(&plaintext[..count]);
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => panic!("read loopback UDP: {error}"),
+        }
+        if !sent_reordered && !receipt.is_empty() {
+            // Go echoed the first original before receiving enough shards to decode a group.
+            assert_eq!(receipt, payload[..96]);
+            for index in [6, 3, 5, 2, 7, 1, 4] {
+                socket.send(&packets[index]).unwrap();
+            }
+            sent_reordered = true;
+        }
+        if receipt.len() == payload.len() && session.pending_segments() == 0 {
+            break;
+        }
+    }
+    assert!(sent_reordered);
+    assert_eq!(receipt, payload);
+    assert_eq!(session.pending_segments(), 0);
+    assert_eq!(peer.next_line(), "echoed 1");
+    peer.finish();
 }

@@ -6,6 +6,9 @@ use reed_solomon_erasure::galois_8::ReedSolomon;
 
 use crate::wire;
 
+mod receive;
+pub use receive::Receiver;
+
 const HEADER_LEN: usize = 6;
 const SIZE_LEN: usize = 2;
 pub const DATA_OVERHEAD: u16 = (HEADER_LEN + SIZE_LEN) as u16;

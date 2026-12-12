@@ -69,6 +69,8 @@ The FEC header contains a little-endian 32-bit sequence and 16-bit type. Type `0
 
 The committed vectors capture four pinned Go groups across 3+2 and the default 10+3 configurations, including consecutive groups, unequal shard lengths, and 1500-byte datagrams. The Rust differential recreates all 28 data and parity packets and reconstructs each of the 19 data positions in isolation. The loopback probe also sends a Rust-generated 3+2 group to pinned Go, both complete and with the middle data shard withheld. Go's recovery counter verifies one FEC recovery in the loss case, and Rust receives the exact echo without resending its KCP data. Fresh captures carry the Go session's monotonic timestamps.
 
+The fixed-ratio receive tracker passes each original data datagram to its caller immediately, counts unique shards within each aligned group, and returns only datagrams absent from the group when it reaches quorum. Pending groups cover the newest sequence and the previous three group positions using the reference's wrapping sequence comparison. Completing a group frees its stored packets. A later arrival can start a fresh pending group at the same position, letting KCP suppress duplicate stream bytes. The differential interleaves groups from the Go captures, checks duplicates, expiry and sequence wrap, and verifies the Go loopback echoes the first original before quorum and recovers the one missing datagram across two reordered groups.
+
 ```sh
 scratch_parent="$PWD/target/mahoro-parity-tmp"
 mkdir -p "$scratch_parent"
@@ -81,4 +83,4 @@ KCPTUN_GO_FEC_VECTORS="$scratch/fec-vectors.json" KCPTUN_GO_FEC_PEER="$scratch/f
   cargo test --offline --manifest-path rust/units/kcptun-rs/Cargo.toml --test fec -- --include-ignored
 ```
 
-This milestone handles one complete standard GF(256) group at a time. Future transport work includes FEC group timing and receiver tracking, automatic shard-ratio detection, out-of-band packets, the Go GF(2¹⁶) mode, packet pacing, config diagnostics, UDP packet encryption, SMUX sessions, pooling, and runtime integration, including the standalone Snappy codec.
+Future transport work includes FEC transmit timing, automatic shard-ratio detection, out-of-band packets, the Go GF(2¹⁶) mode, packet pacing, config diagnostics, UDP packet encryption, SMUX sessions, pooling, and runtime integration, including the standalone Snappy codec.
