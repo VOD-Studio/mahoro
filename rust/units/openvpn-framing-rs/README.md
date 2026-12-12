@@ -113,7 +113,7 @@ OPENVPN_CONTROL_GO_PEER="$scratch/control-peer" \
 
 ## TCP control stream and TLS
 
-`tcp_control::TcpControl` exposes the initial control session as a blocking byte stream over an existing TCP connection. It retains incomplete frames across reads and segments TLS writes at 1,100 bytes. The pinned Go packet mux and control connection carry TLS 1.2 and TLS 1.3 for all four control modes. Each run verifies a private CA and DNS name, then compares 12 KiB in each direction while Rust uses short TCP reads and writes. The test runs three times for 24 verified connections.
+`tcp_control::TcpControl` exposes the initial control session as a blocking byte stream over an existing TCP connection. It retains incomplete frames across reads and segments TLS writes at 1,100 bytes. The pinned Go packet mux and control connection carry TLS 1.2 and TLS 1.3 for all four control modes. Each run verifies a private CA and DNS name, then compares 12 KiB in each direction while Rust uses short TCP reads and writes. Three verification runs covered 24 connections.
 
 ```sh
 GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
@@ -121,6 +121,16 @@ GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
 OPENVPN_TCP_TLS_GO_PEER="$scratch/tcp-tls-peer" \
   cargo test --offline --manifest-path "$unit/Cargo.toml" --target-dir "$scratch/rust-target" \
     --test tcp_control -- --include-ignored
+```
+
+## TLS key-method 2 records
+
+The client encoder preserves options, credentials and peer metadata, including the 16-bit string length limit. The server decoder preserves a coalesced PUSH_REPLY or AUTH_FAILED tail and distinguishes incomplete standard four-string replies. Eight pinned Go vectors cover both directions, empty optionals, bytes without a trailing NUL, a shortened reply and the string-length boundary.
+
+```sh
+GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
+  run -mod=readonly "$unit/tests/key-method-reference.go" > "$scratch/go-key-method.tsv"
+cmp "$unit/tests/go-key-method.tsv" "$scratch/go-key-method.tsv"
 ```
 
 ## Pushed configuration

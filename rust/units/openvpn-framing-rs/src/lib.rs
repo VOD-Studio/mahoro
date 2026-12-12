@@ -2,6 +2,7 @@
 
 pub mod acknowledgments;
 pub mod client_control;
+pub mod key_method;
 pub mod push;
 pub mod receive_window;
 pub mod replay;
