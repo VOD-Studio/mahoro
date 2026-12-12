@@ -125,6 +125,22 @@ export MAHORO_MIERU_ROUTE_REFUSAL_PEER="$scratch/target/debug/examples/session_r
     > "$scratch/route-refusal.log"
 ```
 
+### Session dispatch on a persistent TCP carrier
+
+`tcp_mux::ServerSessions` assigns decoded, authenticated records to logical session IDs, with an independent receive sequence and close state for each session. The carrier remains the owner of the record cipher and nonce state. The dispatcher returns events for application handling and keeps closed entries until the caller reaps them.
+
+The pinned Go trace runs three logical sessions over one in-memory TCP carrier using the reference stream underlay and session types. A and B transfer interleaved payloads, B continues after A closes, and C opens over the existing authenticated carrier. The recorded events are ordinary client open requests, data and close requests, with the timestamp and padding lengths normalized. The Rust test puts all 12 events through a single encrypted carrier before checking session IDs, ordering, payloads and close isolation. Async multiplex I/O, writer sequencing and protocol close replies remain separate.
+
+```sh
+cp "$unit_root/tests/reference_mux_trace_test.go" "$scratch/reference/pkg/protocol/mahoro_reference_mux_trace_test.go"
+(cd reference/mihomo &&
+    go test -mod=readonly -modfile "$scratch/mihomo.mod" -count=1 -timeout 15s -v \
+      -run '^TestMahoroMieruTCPMuxTrace$' github.com/enfein/mieru/v3/pkg/protocol) \
+    > "$scratch/tcp-mux-trace-oracle.log"
+sed -n 's/^TCP_MUX //p' "$scratch/tcp-mux-trace-oracle.log" > "$scratch/go-tcp-mux.txt"
+cmp "$unit_root/go-tcp-mux.txt" "$scratch/go-tcp-mux.txt"
+```
+
 ## Reciprocal TCP CONNECT client
 
 `tcp_session::SingleSessionClient` opens one session on a connected TCP carrier. Share the client across carriers for a configured account so it retains the authenticated first-response replay window. It sends the SOCKS CONNECT target with the logical open request, validates the authenticated session status, and waits for the complete application SOCKS result. It exposes the bound address on success and preserves the SOCKS response code on refusal. The successful session forwards data and orderly closure through the same relay as the server.
