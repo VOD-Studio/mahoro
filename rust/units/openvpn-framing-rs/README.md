@@ -1,4 +1,4 @@
-# OpenVPN packet framing
+# OpenVPN control messages and packet framing
 
 This standalone Rust crate implements the plain control packet fields and TCP length prefix. The decoder borrows payload data and accepts partial TCP reads, so the caller can keep a partially buffered frame without losing the next packet.
 
@@ -19,3 +19,16 @@ cargo test --offline --manifest-path "$unit/Cargo.toml" --target-dir "$scratch/r
 ```
 
 Control-channel cryptography, reliable delivery, TLS sessions, the data channel and the outbound adapter are separate work.
+
+## Pushed configuration
+
+`push::PushReply` parses address assignment and routes, DNS, negotiated cipher lists, peer IDs, credential updates and continuation markers. It retains host addresses in the assigned prefixes and treats a net30 or point-to-point peer address as a host prefix. Subnet masks that cannot describe a route are skipped, as in the pinned parser. A continuation segment can omit addresses pending assembly.
+
+The pinned Go parser supplies nine valid replies covering IPv4 and IPv6, scoped DNS, net30 addressing, multiple cipher options, padded and unpadded user names, credential replacement and continuation fields. The Cargo test compares the parsed fields.
+
+```sh
+GOWORK=off GOPROXY=off GOSUMDB=off go -C reference/mihomo \
+  run -mod=readonly "$unit/tests/push-reference.go" > "$scratch/go-push.json"
+cmp "$unit/tests/go-push.json" "$scratch/go-push.json"
+cargo test --offline --manifest-path "$unit/Cargo.toml" --target-dir "$scratch/rust-target"
+```

@@ -1,0 +1,171 @@
+[
+  {
+    "name": "dual-stack",
+    "message": "PUSH_REPLY,ifconfig 10.8.0.18 255.255.255.0,ifconfig-ipv6 fd7b:8201::18/64,route 192.0.2.9 255.255.255.0,route-ipv6 2001:db8:ff::9/64,dhcp-option DNS 10.8.0.1,dhcp-option DNS fd7b:8201::1,peer-id 325058,redirect-gateway def1,block-ipv6\u0000",
+    "prefixes": [
+      "10.8.0.18/24",
+      "fd7b:8201::18/64"
+    ],
+    "routes": [
+      "192.0.2.9/24",
+      "2001:db8:ff::9/64"
+    ],
+    "dns": [
+      "10.8.0.1",
+      "fd7b:8201::1"
+    ],
+    "peer_id": 325058,
+    "redirect": true,
+    "block_ipv6": true,
+    "data_ciphers": [],
+    "cipher": "",
+    "continuation": 0,
+    "auth_user": "",
+    "auth_token": ""
+  },
+  {
+    "name": "point-to-point",
+    "message": "PUSH_REPLY,ifconfig 10.211.1.37 10.211.254.254,peer-id 16777215,route 198.51.100.2 255.255.255.255",
+    "prefixes": [
+      "10.211.1.37/32"
+    ],
+    "routes": [
+      "198.51.100.2/32"
+    ],
+    "dns": [],
+    "peer_id": 16777215,
+    "redirect": false,
+    "block_ipv6": false,
+    "data_ciphers": [],
+    "cipher": "",
+    "continuation": 0,
+    "auth_user": "",
+    "auth_token": ""
+  },
+  {
+    "name": "cipher-offers",
+    "message": "PUSH_REPLY,ifconfig 10.8.0.18 255.255.0.0,data-ciphers AES-256-GCM:AES-128-GCM,ncp-ciphers CHACHA20-POLY1305::AES-192-GCM,cipher AES-128-CBC",
+    "prefixes": [
+      "10.8.0.18/16"
+    ],
+    "routes": [],
+    "dns": [],
+    "peer_id": 16777215,
+    "redirect": false,
+    "block_ipv6": false,
+    "data_ciphers": [
+      "AES-256-GCM",
+      "AES-128-GCM",
+      "CHACHA20-POLY1305",
+      "AES-192-GCM"
+    ],
+    "cipher": "AES-128-CBC",
+    "continuation": 0,
+    "auth_user": "",
+    "auth_token": ""
+  },
+  {
+    "name": "rotated-token",
+    "message": "PUSH_REPLY,ifconfig 10.8.0.18 255.255.255.128,auth-token-user Zml4dHVyZQ==,auth-token fixture-replacement,auth-token fixture-final",
+    "prefixes": [
+      "10.8.0.18/25"
+    ],
+    "routes": [],
+    "dns": [],
+    "peer_id": 16777215,
+    "redirect": false,
+    "block_ipv6": false,
+    "data_ciphers": [],
+    "cipher": "",
+    "continuation": 0,
+    "auth_user": "fixture",
+    "auth_token": "fixture-final"
+  },
+  {
+    "name": "unpadded-user",
+    "message": "PUSH_REPLY,ifconfig-ipv6 2001:db8::19/64,auth-token-user Zml4dHVyZQ,auth-token new-fixture-token,dhcp-option DNS fe80::1%tun0",
+    "prefixes": [
+      "2001:db8::19/64"
+    ],
+    "routes": [],
+    "dns": [
+      "fe80::1%tun0"
+    ],
+    "peer_id": 16777215,
+    "redirect": false,
+    "block_ipv6": false,
+    "data_ciphers": [],
+    "cipher": "",
+    "continuation": 0,
+    "auth_user": "fixture",
+    "auth_token": "new-fixture-token"
+  },
+  {
+    "name": "token-without-user",
+    "message": "PUSH_REPLY,ifconfig 10.8.0.18 255.255.255.0,auth-token fixture-token",
+    "prefixes": [
+      "10.8.0.18/24"
+    ],
+    "routes": [],
+    "dns": [],
+    "peer_id": 16777215,
+    "redirect": false,
+    "block_ipv6": false,
+    "data_ciphers": [],
+    "cipher": "",
+    "continuation": 0,
+    "auth_user": "",
+    "auth_token": "fixture-token"
+  },
+  {
+    "name": "intermediate",
+    "message": "PUSH_REPLY,ifconfig 10.8.0.18 255.255.255.0,push-continuation 2",
+    "prefixes": [
+      "10.8.0.18/24"
+    ],
+    "routes": [],
+    "dns": [],
+    "peer_id": 16777215,
+    "redirect": false,
+    "block_ipv6": false,
+    "data_ciphers": [],
+    "cipher": "",
+    "continuation": 2,
+    "auth_user": "",
+    "auth_token": ""
+  },
+  {
+    "name": "final",
+    "message": "PUSH_REPLY,ifconfig-ipv6 2001:db8::19/128,push-continuation 1",
+    "prefixes": [
+      "2001:db8::19/128"
+    ],
+    "routes": [],
+    "dns": [],
+    "peer_id": 16777215,
+    "redirect": false,
+    "block_ipv6": false,
+    "data_ciphers": [],
+    "cipher": "",
+    "continuation": 1,
+    "auth_user": "",
+    "auth_token": ""
+  },
+  {
+    "name": "unrecognized-options",
+    "message": "PUSH_REPLY, ,ifconfig 10.8.0.18 255.255.255.254,route-gateway 10.8.0.1,dhcp-option DOMAIN fixture.test,ping 10",
+    "prefixes": [
+      "10.8.0.18/31"
+    ],
+    "routes": [],
+    "dns": [],
+    "peer_id": 16777215,
+    "redirect": false,
+    "block_ipv6": false,
+    "data_ciphers": [],
+    "cipher": "",
+    "continuation": 0,
+    "auth_user": "",
+    "auth_token": ""
+  }
+]
