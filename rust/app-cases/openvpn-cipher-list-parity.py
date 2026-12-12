@@ -24,7 +24,7 @@ PROFILES = [
         "pushed": ["aes-192-gcm", "aes-128-cbc"],
     }, ""),
     ("unicode-offer", {
-        "offered": [" ß-ᾀ ", "aeſ-cbc", "AES-192-GCM"],
+        "offered": [" ß-ᾀ-\u0277-\U0001df41 ", "aeſ-cbc", "AES-192-GCM"],
         "pushed": ["AES-128-CBC"],
     }, ""),
     ("unknown-advertised-first", {
@@ -76,8 +76,9 @@ def exercise(binary, flavor, fixture, transport, name, profile, error):
         })
         if error:
             config["proxies"][0]["handshake-timeout"] = 1
+        configuration = json.dumps(config, ensure_ascii=False)
         config_file = home / "config-check.yaml"
-        config_file.write_text(json.dumps(config))
+        config_file.write_text(configuration, encoding="utf-8")
         fallback = home / "fallback.log"
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         report = subprocess.run(
@@ -86,8 +87,9 @@ def exercise(binary, flavor, fixture, transport, name, profile, error):
         )
         assert report.returncode == 0, (name, report.stdout, report.stderr)
         assert not fallback.exists() or not fallback.stat().st_size, fallback
-        daemon_home = stack.enter_context(VPN["daemon"](binary, json.dumps(config), ctl, mixed, env=env))
-        VPN["reload"](ctl, config)
+        daemon_home = stack.enter_context(VPN["daemon"](binary, configuration, ctl, mixed, env=env))
+        status, _, reply = VPN["request"](ctl, "PUT", "/configs?force=true", {"payload": configuration})
+        assert status == 204, (status, reply)
         destination = details["targets"][0]
         with VPN["socks_tcp"](mixed, destination["ip"], destination["tcp"]) as client:
             if error:
