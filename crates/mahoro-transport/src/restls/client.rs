@@ -22,13 +22,14 @@ use tokio_util::sync::PollSender;
 use self::key_exchange::{PreparedKeys, supported_groups};
 use super::hello::{ClientHello, RETRY_RANDOM, ServerHello};
 use super::records::{self, Direction, MAX_PLAINTEXT, PAYLOAD_OFFSET, Reader};
-use super::script::{Command, Line, server_script};
+use super::script::{Command, Line, client_script};
 use super::{ALERT, APPLICATION, CCS, HANDSHAKE, HEADER_LEN, Session, invalid, send};
 use crate::sing_mux::MuxStream;
 
 #[cfg(test)]
 mod tests {
     use super::{RestlsClient, TlsClientOptions, io};
+    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, duplex};
 
     #[tokio::test]
@@ -46,6 +47,18 @@ mod tests {
             .expect("contradictory TLS settings must fail");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[test]
+    fn each_client_config_owns_its_fixed_random_script() {
+        let first = RestlsClient::new("fixture", "100?512", "tls12", false).unwrap();
+        let second = RestlsClient::new("fixture", "100?512", "tls12", false).unwrap();
+        assert!(!Arc::ptr_eq(&first.script, &second.script));
+        for client in [first, second] {
+            let length = client.script[0].length();
+            assert!((100..612).contains(&length));
+            assert_eq!(client.script[0].length(), length);
+        }
     }
 }
 
@@ -82,7 +95,7 @@ impl RestlsClient {
         };
         Ok(Self {
             secret: blake3::derive_key("restls-traffic-key", password.as_bytes()),
-            script: server_script(script)?,
+            script: client_script(script)?,
             tls12_hint,
             force_tls12,
             browser_config: None,

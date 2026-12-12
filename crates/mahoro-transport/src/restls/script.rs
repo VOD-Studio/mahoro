@@ -56,6 +56,10 @@ impl Line {
 static SCRIPTS: LazyLock<Mutex<HashMap<String, Arc<[Line]>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+pub(super) fn client_script(script: &str) -> Result<Arc<[Line]>, String> {
+    parse_script(if script.is_empty() { DEFAULT } else { script })
+}
+
 pub(super) fn server_script(script: &str) -> Result<Arc<[Line]>, String> {
     let script = if script.is_empty() { DEFAULT } else { script };
     let mut scripts = SCRIPTS
@@ -64,15 +68,19 @@ pub(super) fn server_script(script: &str) -> Result<Arc<[Line]>, String> {
     if let Some(lines) = scripts.get(script) {
         return Ok(lines.clone());
     }
-    let lines: Arc<[Line]> = script
+    let lines = parse_script(script)?;
+    scripts.insert(script.to_owned(), lines.clone());
+    Ok(lines)
+}
+
+fn parse_script(script: &str) -> Result<Arc<[Line]>, String> {
+    let lines = script
         .replace(' ', "")
         .split(',')
         .filter(|line| !line.is_empty())
         .map(|line| parse_line(line).map_err(|error| format!("invalid script {line:?}: {error}")))
-        .collect::<Result<Vec<_>, _>>()?
-        .into();
-    scripts.insert(script.to_owned(), lines.clone());
-    Ok(lines)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(lines.into())
 }
 
 fn integer(input: &mut &str) -> Result<usize, String> {
