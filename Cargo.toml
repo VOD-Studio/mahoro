@@ -11,6 +11,7 @@ exclude = [
     "vendor/rustls-webpki",
     "vendor/serde-saphyr",
     "vendor/shaped-rustls",
+    "vendor/tcpip",
 ]
 members = [
     "crates/mahoro-common",
@@ -67,6 +68,8 @@ strip = "symbols"
 panic = "abort"
 
 [patch.crates-io]
+# Keep TCP data packets within small IPv4 tunnel MTUs.
+tcpip = { path = "vendor/tcpip" }
 # Replace the Zstandard backend used by sevenz-rust2 with Mahoro's Rust reader.
 zstd = { path = "crates/mahoro-zstd" }
 # Preserve the reference IPv6 CONNECT authority when it lacks brackets.

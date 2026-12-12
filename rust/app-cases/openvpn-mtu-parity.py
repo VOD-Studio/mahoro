@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import socket
 import subprocess
 import tempfile
 
@@ -15,7 +16,6 @@ CASES = Path(__file__).resolve().parent
 VPN = runpy.run_path(str(CASES / "openvpn-outbound-parity.py"))
 BOUNDS = "mipstack: MTU must be between 68 and 65535"
 MINIMUM_V6 = "mipstack: IPv6 requires an MTU of at least 1280"
-TINY_IPV4 = "OpenVPN MTU 68 through 99 is unavailable"
 PROFILES = [
     ("default", None, False, 1500),
     ("zero", 0, False, 1500),
@@ -34,13 +34,23 @@ PROFILES = [
 ]
 
 
-def exercise(binary, flavor, fixture, name, mtu, ipv6, expected):
+def echo_small_ipv4_udp(mixed, destination, mtu):
+    address = VPN["target"](destination["ip"], destination["udp"])
+    datagram = b"\0\0\0" + address + bytes(range(mtu - 28))
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.settimeout(5)
+        client.connect((VPN["LOCAL"], mixed))
+        client.send(datagram)
+        assert client.recv(4096) == datagram
+
+
+def exercise(binary, flavor, fixture, outer, name, mtu, ipv6, expected):
     ctl, mixed = VPN["free_ports"](2)
     with ExitStack() as stack:
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-openvpn-mtu-")))
         profile = "mtu-dual-stack" if ipv6 else "mtu-v4"
-        peer, details = stack.enter_context(VPN["peer"](fixture, "tcp", home, profile))
-        config = VPN["make_config"](mixed, details, "tcp", None)
+        peer, details = stack.enter_context(VPN["peer"](fixture, outer, home, profile))
+        config = VPN["make_config"](mixed, details, outer, None)
         outbound = config["proxies"][0]
         outbound.update({"ping": 0, "ping-restart": 0})
         if mtu is not None:
@@ -54,15 +64,8 @@ def exercise(binary, flavor, fixture, name, mtu, ipv6, expected):
             env=os.environ | env, capture_output=True, text=True, timeout=6,
         )
         tiny_ipv4 = isinstance(expected, int) and expected < 100
-        used_fallback = tiny_ipv4 and flavor == "front"
-        if tiny_ipv4 and flavor == "native":
-            assert report.returncode == 1 and TINY_IPV4 in report.stdout + report.stderr, report
-            assert not fallback.exists() or not fallback.stat().st_size, fallback
-            print(f"{flavor}: {name} explicitly unavailable", flush=True)
-            return
         assert report.returncode == 0, (name, report.stdout, report.stderr)
-        validation_fallback = fallback.stat().st_size if fallback.exists() else 0
-        assert bool(validation_fallback) == used_fallback, fallback
+        assert not fallback.exists() or not fallback.stat().st_size, fallback
 
         daemon_home = stack.enter_context(VPN["daemon"](binary, json.dumps(config), ctl, mixed, env=env))
         VPN["reload"](ctl, config)
@@ -77,24 +80,24 @@ def exercise(binary, flavor, fixture, name, mtu, ipv6, expected):
                     assert not client.recv(1), "unexpected IP traffic after rejected MTU"
                 daemon_log = (daemon_home / "process.log").read_text()
                 assert f"create OpenVPN stack device: {expected}" in daemon_log, daemon_log
+        if tiny_ipv4:
+            echo_small_ipv4_udp(mixed, destination, expected)
         assert VPN["line"](peer) == "authenticated"
         received = [
             int(line.split()[-1])
-            for line in (home / "peer-tcp.log").read_text().splitlines()
+            for line in (home / f"peer-{outer}.log").read_text().splitlines()
             if line.startswith("ip packet ")
         ]
         if isinstance(expected, int):
             assert received and max(received) <= expected, (name, received)
+            if tiny_ipv4:
+                assert max(received) == expected, (name, received)
             if expected < 4096:
                 assert sum(received) > expected, (name, received)
         else:
             assert not received, received
-        runtime_fallback = fallback.stat().st_size if fallback.exists() else 0
-        if used_fallback:
-            assert runtime_fallback > validation_fallback, fallback
-        else:
-            assert runtime_fallback == 0, fallback
-    print(f"{flavor}: {name} matches pinned MTU behavior", flush=True)
+        assert not fallback.exists() or not fallback.stat().st_size, fallback
+    print(f"{flavor}: {outer}/{name} matches pinned MTU behavior", flush=True)
 
 
 def main():
@@ -103,14 +106,16 @@ def main():
     parser.add_argument("--original", type=Path, default=Path("reference/mihomo/bin/mihomo"))
     parser.add_argument("--build", type=Path)
     parser.add_argument("--front-door", type=Path)
+    parser.add_argument("--outer", action="append", choices=("tcp", "udp"))
     parser.add_argument("--case", action="append", choices=[profile[0] for profile in PROFILES])
     args = parser.parse_args()
     fixture = str(args.peer.resolve())
     for flavor, candidate in [("go", args.original), ("native", args.build), ("front", args.front_door)]:
         if candidate:
-            for profile in PROFILES:
-                if not args.case or profile[0] in args.case:
-                    exercise(str(candidate.resolve()), flavor, fixture, *profile)
+            for outer in args.outer or ["tcp"]:
+                for profile in PROFILES:
+                    if not args.case or profile[0] in args.case:
+                        exercise(str(candidate.resolve()), flavor, fixture, outer, *profile)
 
 
 if __name__ == "__main__":

@@ -106,12 +106,7 @@ impl Config {
                     .ok_or("OpenVPN MTU outside the supported range is unavailable")?,
             }
         } else {
-            let mtu = mtu as u32;
-            // tcpip needs at least 48 payload bytes plus IPv4 and timestamped TCP headers.
-            if (68..100).contains(&mtu) {
-                return Err("OpenVPN MTU 68 through 99 is unavailable".to_owned());
-            }
-            mtu
+            mtu as u32
         };
         let host = string("server")?;
         let proto = string("proto")?;

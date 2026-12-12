@@ -202,4 +202,75 @@ mod tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn tcp_crosses_the_minimum_ipv4_mtu_with_timestamps() -> io::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mtu = 68;
+        let (client_output, mut from_client) = mpsc::channel::<Vec<u8>>(16);
+        let (server_output, mut from_server) = mpsc::channel::<Vec<u8>>(16);
+        let (to_client, client_input) = mpsc::channel(16);
+        let (to_server, server_input) = mpsc::channel(16);
+        let client = Stack::open(
+            &["10.117.0.2/32".parse().unwrap()],
+            mtu,
+            TcpCongestion::Cubic,
+            client_input,
+            client_output,
+        )?;
+        let server = Stack::open(
+            &["10.117.0.1/32".parse().unwrap()],
+            mtu,
+            TcpCongestion::Cubic,
+            server_input,
+            server_output,
+        )?;
+        let mut bridge = JoinSet::new();
+        bridge.spawn(async move {
+            while let Some(packet) = from_client.recv().await {
+                assert!(
+                    packet.len() <= usize::from(mtu),
+                    "client IP length {}",
+                    packet.len()
+                );
+                to_server.send(packet).await.unwrap();
+            }
+        });
+        bridge.spawn(async move {
+            while let Some(packet) = from_server.recv().await {
+                assert!(
+                    packet.len() <= usize::from(mtu),
+                    "server IP length {}",
+                    packet.len()
+                );
+                to_client.send(packet).await.unwrap();
+            }
+        });
+        let address = "10.117.0.1:65321".parse().unwrap();
+        let listener = server
+            .io
+            .tcp_listen(Local::Addr(address), Default::default())?;
+        let connect = async {
+            let mut client = client.connect_tcp(address).await?;
+            let data = [0x97; 4096];
+            client.write_all(&data).await?;
+            let mut response = [0; 4096];
+            client.read_exact(&mut response).await?;
+            assert_eq!(data, response);
+            Ok::<_, io::Error>(())
+        };
+        let accept = async {
+            let mut server = listener.accept().await?.accept().await?;
+            let mut data = [0; 4096];
+            server.read_exact(&mut data).await?;
+            server.write_all(&data).await?;
+            Ok::<_, io::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::try_join!(connect, accept)
+        })
+        .await??;
+        Ok(())
+    }
 }
