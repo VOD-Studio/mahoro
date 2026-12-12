@@ -2,8 +2,8 @@
 
 use std::io;
 
-use aes::Aes256;
-use cfb_mode::cipher::{InnerIvInit, KeyInit};
+use aes::{Aes128, Aes192, Aes256};
+use cfb_mode::cipher::{BlockCipherEncrypt, BlockSizeUser, InnerIvInit, KeyInit, consts::U16};
 use sha1::Sha1;
 use zeroize::Zeroizing;
 
@@ -67,14 +67,42 @@ impl PlaintextEnvelope {
     }
 }
 
-/// Packet protection for Kcptun's `null`, `none`, and default `aes` modes.
+/// Packet protection for Kcptun's plaintext and AES-CFB modes.
 #[derive(Clone)]
 pub struct PacketEnvelope(EnvelopeKind);
 
 #[derive(Clone)]
 enum EnvelopeKind {
     Plaintext(PlaintextEnvelope),
-    Aes(Box<Aes256>),
+    Aes(AesCipher),
+}
+
+#[derive(Clone)]
+enum AesCipher {
+    Bits128(Box<Aes128>),
+    Bits192(Box<Aes192>),
+    Bits256(Box<Aes256>),
+}
+
+impl AesCipher {
+    fn encrypt(&self, nonce: &[u8; NONCE_LEN], datagram: &[u8], output: &mut Vec<u8>) {
+        let start = output.len();
+        encode_checksum(nonce, datagram, output);
+        let packet = &mut output[start..];
+        match self {
+            Self::Bits128(cipher) => encrypt_aes(&**cipher, packet),
+            Self::Bits192(cipher) => encrypt_aes(&**cipher, packet),
+            Self::Bits256(cipher) => encrypt_aes(&**cipher, packet),
+        }
+    }
+
+    fn decrypt(&self, packet: &mut [u8]) {
+        match self {
+            Self::Bits128(cipher) => decrypt_aes(&**cipher, packet),
+            Self::Bits192(cipher) => decrypt_aes(&**cipher, packet),
+            Self::Bits256(cipher) => decrypt_aes(&**cipher, packet),
+        }
+    }
 }
 
 impl From<PlaintextEnvelope> for PacketEnvelope {
@@ -89,14 +117,13 @@ impl PacketEnvelope {
         if let Some(plaintext) = PlaintextEnvelope::from_crypt(crypt) {
             return Some(plaintext.into());
         }
-        if crypt != "aes" {
-            return None;
-        }
-        let key = Zeroizing::new(pbkdf2::pbkdf2_hmac_array::<Sha1, 32>(
-            passphrase, AES_SALT, AES_ROUNDS,
-        ));
-        let cipher = Aes256::new_from_slice(key.as_ref()).expect("32-byte AES-256 key");
-        Some(Self(EnvelopeKind::Aes(Box::new(cipher))))
+        let cipher = match crypt {
+            "aes-128" => AesCipher::Bits128(Box::new(derive_aes(passphrase))),
+            "aes-192" => AesCipher::Bits192(Box::new(derive_aes(passphrase))),
+            "aes" => AesCipher::Bits256(Box::new(derive_aes(passphrase))),
+            _ => return None,
+        };
+        Some(Self(EnvelopeKind::Aes(cipher)))
     }
 
     pub fn overhead(&self) -> usize {
@@ -111,12 +138,12 @@ impl PacketEnvelope {
         kcp_mtu(udp_mtu, self.overhead())
     }
 
-    /// Append one UDP payload, generating a new nonce for `none` or `aes`.
+    /// Append one UDP payload, generating a new nonce for `none` and the AES modes.
     pub fn encode(&self, datagram: &[u8], output: &mut Vec<u8>) -> io::Result<()> {
         match &self.0 {
             EnvelopeKind::Plaintext(envelope) => envelope.encode(datagram, output),
             EnvelopeKind::Aes(cipher) => {
-                encode_aes(cipher, &random_nonce()?, datagram, output);
+                cipher.encrypt(&random_nonce()?, datagram, output);
                 Ok(())
             }
         }
@@ -132,8 +159,7 @@ impl PacketEnvelope {
                 }
                 buffer.clear();
                 buffer.extend_from_slice(packet);
-                cfb_mode::Decryptor::<Aes256>::inner_iv_init((**cipher).clone(), &AES_IV.into())
-                    .decrypt(buffer);
+                cipher.decrypt(buffer);
                 decode_checksum(buffer)
             }
         }
@@ -172,11 +198,26 @@ fn decode_checksum(packet: &[u8]) -> Option<&[u8]> {
     (u32::from_le_bytes(*checksum) == crc32fast::hash(datagram)).then_some(datagram)
 }
 
-fn encode_aes(cipher: &Aes256, nonce: &[u8; NONCE_LEN], datagram: &[u8], output: &mut Vec<u8>) {
-    let start = output.len();
-    encode_checksum(nonce, datagram, output);
-    cfb_mode::Encryptor::<Aes256>::inner_iv_init(cipher.clone(), &AES_IV.into())
-        .encrypt(&mut output[start..]);
+fn derive_aes<C: KeyInit>(passphrase: &[u8]) -> C {
+    // The pinned selectors take prefixes of one 32-byte derivation.
+    let key = Zeroizing::new(pbkdf2::pbkdf2_hmac_array::<Sha1, 32>(
+        passphrase, AES_SALT, AES_ROUNDS,
+    ));
+    C::new_from_slice(&key[..C::key_size()]).expect("fixed-size Kcptun AES key")
+}
+
+fn encrypt_aes<C: BlockCipherEncrypt + BlockSizeUser<BlockSize = U16> + Clone>(
+    cipher: &C,
+    packet: &mut [u8],
+) {
+    cfb_mode::Encryptor::<C>::inner_iv_init(cipher.clone(), &AES_IV.into()).encrypt(packet);
+}
+
+fn decrypt_aes<C: BlockCipherEncrypt + BlockSizeUser<BlockSize = U16> + Clone>(
+    cipher: &C,
+    packet: &mut [u8],
+) {
+    cfb_mode::Decryptor::<C>::inner_iv_init(cipher.clone(), &AES_IV.into()).decrypt(packet);
 }
 
 #[cfg(test)]
@@ -184,35 +225,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn aes_with_a_fixed_nonce_matches_the_pinned_go_packet() {
+    fn aes_key_sizes_with_fixed_nonces_match_the_pinned_go_packets() {
         let cases: serde_json::Value =
             serde_json::from_str(include_str!("../tests/packet-vectors.json")).unwrap();
-        let case = cases
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|case| case["mode"] == "aes")
-            .unwrap();
-        let hex = case["packets"][0].as_str().unwrap();
-        let packet: Vec<_> = (0..hex.len())
-            .step_by(2)
-            .map(|offset| u8::from_str_radix(&hex[offset..offset + 2], 16).unwrap())
-            .collect();
-        let envelope = PacketEnvelope::from_crypt("aes", b"packet-fixture").unwrap();
-        let mut decoded = Vec::new();
-        let datagram = envelope.decode(&packet, &mut decoded).unwrap();
-        assert_eq!(&datagram[24..], &[0, 73, 146, 219, 36, 109]);
-        let datagram = datagram.to_vec();
-        let captured_nonce = std::array::from_fn(|i| 0x60 + i as u8);
-        assert_eq!(decoded[..NONCE_LEN], captured_nonce);
+        for (mode, nonce_start) in [("aes", 0x60), ("aes-128", 0xc0), ("aes-192", 0x20)] {
+            let case = cases
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|case| case["mode"] == mode)
+                .unwrap();
+            let hex = case["packets"][0].as_str().unwrap();
+            let packet: Vec<_> = (0..hex.len())
+                .step_by(2)
+                .map(|offset| u8::from_str_radix(&hex[offset..offset + 2], 16).unwrap())
+                .collect();
+            let envelope = PacketEnvelope::from_crypt(mode, b"packet-fixture").unwrap();
+            let mut decoded = Vec::new();
+            let datagram = envelope.decode(&packet, &mut decoded).unwrap();
+            assert_eq!(&datagram[24..], &[0, 73, 146, 219, 36, 109], "{mode}");
+            let datagram = datagram.to_vec();
+            let captured_nonce = std::array::from_fn(|i| nonce_start + i as u8);
+            assert_eq!(decoded[..NONCE_LEN], captured_nonce, "{mode}");
 
-        let EnvelopeKind::Aes(cipher) = &envelope.0 else {
-            unreachable!();
-        };
-        let prefix = [1, 2, 3];
-        let mut wire = prefix.to_vec();
-        encode_aes(cipher, &captured_nonce, &datagram, &mut wire);
-        assert_eq!(wire[..prefix.len()], prefix);
-        assert_eq!(wire[prefix.len()..], packet);
+            let EnvelopeKind::Aes(cipher) = &envelope.0 else {
+                unreachable!();
+            };
+            let prefix = [1, 2, 3];
+            let mut wire = prefix.to_vec();
+            cipher.encrypt(&captured_nonce, &datagram, &mut wire);
+            assert_eq!(wire[..prefix.len()], prefix, "{mode}");
+            assert_eq!(wire[prefix.len()..], packet, "{mode}");
+        }
     }
 }
