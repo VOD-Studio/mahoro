@@ -4557,10 +4557,7 @@ fn parse_base_proxy(
                 adapter.tls_layer = Arc::new(TlsLayer::ShadowTls(shadow));
             } else if xhttp && parse_shadow_tls(&fields)?.is_some() {
                 return Err("VLESS ShadowTLS over XHTTP is unavailable".to_owned());
-            } else if let Some(restls) = parse_restls(&fields, !xhttp)? {
-                if xhttp {
-                    return Err("VLESS Restls over XHTTP is unavailable".to_owned());
-                }
+            } else if let Some(restls) = parse_restls(&fields, true)? {
                 if !gun && adapter.is_vision() {
                     return Err("VLESS Vision over Restls is unavailable".to_owned());
                 }
@@ -4574,11 +4571,13 @@ fn parse_base_proxy(
                         .or(Some(carrier_host));
                     tls.ech = None;
                 }
-                adapter.tls_layer = Arc::new(TlsLayer::Restls(restls_for_carrier(
-                    restls,
-                    tls,
-                    &adapter.network,
-                )?));
+                let restls = if xhttp {
+                    let version = mahoro_transport::xhttp::HttpVersion::from_alpn(&tls.alpn);
+                    restls.with_browser_profile(&xhttp::version_tls(tls.clone(), version))?
+                } else {
+                    restls_for_carrier(restls, tls, &adapter.network)?
+                };
+                adapter.tls_layer = Arc::new(TlsLayer::Restls(restls));
             } else if let Some(tls) = &mut adapter.tls {
                 let text = |key| {
                     fields
@@ -4779,6 +4778,7 @@ mod tests {
             vec![("network", text("tcp")), ("restls-opts", restls.clone())],
             vec![("network", text("http")), ("restls-opts", restls.clone())],
             vec![("network", text("h2")), ("restls-opts", restls.clone())],
+            vec![("network", xhttp.clone()), ("restls-opts", restls.clone())],
             vec![
                 ("network", websocket.clone()),
                 ("restls-opts", restls.clone()),
@@ -4811,8 +4811,15 @@ mod tests {
                 "VLESS Vision over Restls is unavailable",
             ),
             (
-                map(&[("network", xhttp), ("restls-opts", restls)]),
-                "VLESS Restls over XHTTP is unavailable",
+                map(&[
+                    ("network", xhttp),
+                    ("restls-opts", options(&[("version-hint", text("tls13"))])),
+                    (
+                        "xhttp-opts",
+                        options(&[("download-settings", options(&[]))]),
+                    ),
+                ]),
+                "VLESS XHTTP download-settings Restls is unavailable",
             ),
         ] {
             let error = parse_proxy_at(&config, std::path::Path::new("."))

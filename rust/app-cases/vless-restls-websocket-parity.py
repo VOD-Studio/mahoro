@@ -103,7 +103,7 @@ def config_node(network, port, hint, profile, pin):
 
 
 def exercise(binary, backend, cover_sessions, certificate, target, echo, network, hint, profiles,
-             *, alpn="http/1.1", kinds=("tcp", "udp"), check_request=None):
+             *, alpn="http/1.1", kinds=("tcp", "udp"), check_request=None, node_factory=config_node):
     ctl, mixed = free_ports(2)
     with ExitStack() as stack:
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-vless-restls-")))
@@ -121,13 +121,13 @@ def exercise(binary, backend, cover_sessions, certificate, target, echo, network
                 name = f"{case}-{kind}"
                 capture, port = tls["capture_client_hello"](stack, backend, parsed)
                 captures[name] = capture
-                node = config_node(network, port, hint, profile, pin) | {"name": name}
+                node = node_factory(network, port, hint, profile, pin) | {"name": name}
                 if case in ("trusted-cover", "cert-name"):
                     del node["fingerprint"]
                 if case == "trusted-cover" and network == "tcp":
                     del node["network"], node["servername"]
                     node.update({"server": "localhost", "packet-encoding": "packetaddr"})
-                if case == "trusted-cover" and network in ("http", "h2"):
+                if case == "trusted-cover" and node["network"] in ("http", "h2", "xhttp"):
                     node["packet-encoding"] = "packetaddr"
                 if case == "cert-name":
                     node.update({"servername": "restls.fixture.test", "name-cert-verify": "localhost"})

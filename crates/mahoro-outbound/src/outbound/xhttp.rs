@@ -50,7 +50,11 @@ const DOWNLOAD_PROXY_KEYS: [&str; 16] = [
 /// Security layers in reference order, each with the keys that enable it.
 const SECURITY_MODES: [(&str, &str, &[&str]); 4] = [
     ("shadow-tls-opts", "ShadowTLS", &["password"]),
-    ("restls-opts", "Restls", &["password"]),
+    (
+        "restls-opts",
+        "Restls",
+        &["password", "version-hint", "restls-script"],
+    ),
     ("jls-opts", "JLS", &["username", "password"]),
     ("reality-opts", "REALITY", &["public-key"]),
 ];
@@ -125,7 +129,7 @@ fn options_map<'a>(
     }
 }
 
-fn version_tls(mut options: TlsClientOptions, version: HttpVersion) -> TlsClientOptions {
+pub(super) fn version_tls(mut options: TlsClientOptions, version: HttpVersion) -> TlsClientOptions {
     match version {
         HttpVersion::Http2 => options.alpn = vec!["h2".to_owned()],
         HttpVersion::Http3 => options.alpn = vec!["h3".to_owned()],
