@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare AnyTLS, Trojan and VMess Restls TLS 1.2 tickets on loopback."""
+"""Compare AnyTLS, Trojan, VMess and VLESS Restls TLS 1.2 tickets on loopback."""
 
 import argparse
 from contextlib import ExitStack
@@ -46,8 +46,8 @@ def verify(client, server, identity, tcp_port, udp_port, profile, protocol, carr
         cover = shadow["handshake_server"](stack, identity, handler=restls["Cover"])
         cover.context.maximum_version = ssl.TLSVersion.TLSv1_2
         cover.sessions = queue.Queue()
-        if protocol in ("trojan", "vmess"):
-            auth = {"uuid": tls["UUID"]} if protocol == "vmess" else {"password": TROJAN_PASSWORD}
+        if protocol != "anytls":
+            auth = {"password": TROJAN_PASSWORD} if protocol == "trojan" else {"uuid": tls["UUID"]}
             listener = {"name": "Peer", "type": protocol, "listen": LOOPBACK, "port": port,
                         "users": [{"username": "fixture"} | auth]}
             if carrier != "tcp":
@@ -71,12 +71,16 @@ def verify(client, server, identity, tcp_port, udp_port, profile, protocol, carr
             "sni": CERTIFICATE_NAME, "client-fingerprint": profile,
             "alpn": ["http/1.1"], "restls-opts": {"password": PASSWORD, "version-hint": "tls12"},
         }
-        if protocol in ("trojan", "vmess"):
+        if protocol != "anytls":
             node = {"name": "Dedicated", "type": protocol, "server": LOOPBACK, "port": capture_port,
                     "udp": True, "fingerprint": pin} | auth | options
-            if protocol == "vmess":
+            if protocol in ("vmess", "vless"):
                 node["servername"] = node.pop("sni")
-                node.update({"tls": True, "cipher": "aes-128-gcm", "alterId": 0})
+                node["tls"] = True
+            if protocol == "vmess":
+                node.update({"cipher": "aes-128-gcm", "alterId": 0})
+            elif protocol == "vless":
+                node["packet-encoding"] = "xudp"
             if carrier != "tcp":
                 # The ticket comparison only needs ordinary application records.
                 # Use fixed padding without scripted response records during upgrade.
@@ -99,7 +103,7 @@ def verify(client, server, identity, tcp_port, udp_port, profile, protocol, carr
             assert status == 204, result
         def exchange(payload):
             with proxy_client(mixed, tcp_port, "socks5") as stream:
-                if protocol in ("trojan", "vmess"):
+                if protocol != "anytls":
                     if carrier == "tcp":
                         stream.sendall(payload)
                         assert anytls["read"](stream, len(payload)) == payload
@@ -152,11 +156,11 @@ def main():
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="target/debug/mihomo")
     parser.add_argument("--reference-only", action="store_true")
-    parser.add_argument("--protocol", choices=("anytls", "trojan", "vmess"), default="anytls")
+    parser.add_argument("--protocol", choices=("anytls", "trojan", "vmess", "vless"), default="anytls")
     parser.add_argument("--carrier", choices=("tcp", "ws", "httpupgrade"), default="tcp")
     args = parser.parse_args()
-    if args.protocol != "trojan" and args.carrier != "tcp":
-        parser.error("WebSocket and HTTPUpgrade carriers require --protocol trojan")
+    if args.protocol not in ("trojan", "vless") and args.carrier != "tcp":
+        parser.error("WebSocket and HTTPUpgrade carriers require --protocol trojan or vless")
     original = str(Path(args.original).resolve())
     clients = [original]
     if not args.reference_only:
