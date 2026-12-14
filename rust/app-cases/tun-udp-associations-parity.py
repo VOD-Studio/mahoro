@@ -103,8 +103,9 @@ def swap_descriptor(binary, env):
         with (controller["daemon"](binary, json.dumps(profile), ctl, mixed, env=env,
                                    pass_fds=(old, new)), ExitStack() as sockets):
             flows = []
-            for family, host, _ in TARGETS:
+            for local, (family, host, _) in enumerate(TARGETS, 21996):
                 sock = sockets.enter_context(socket.socket(family, socket.SOCK_DGRAM))
+                sock.bind(("0.0.0.0" if family == socket.AF_INET else "::", local))
                 sock.settimeout(3)
                 first = exchange(ctl, sock, host, PORT, b"owned")
                 flows.append((sock, host, first))
@@ -118,6 +119,42 @@ def swap_descriptor(binary, env):
     assert base["device"](owner["NAME"]) is None
 
 
+def mixed_handoff(binary, env):
+    # A SOCKS datagram sent from the same client IP and port as a TUN
+    # packet uses the tunnel's existing association. Its reply framing
+    # follows the latest ingress, while metadata belongs to the first.
+    ctl, mixed = controller["free_ports"](2)
+    profile = strict["config"](mixed, stack="gvisor")
+    profile["allow-lan"] = True
+    host = strict["TARGET4"]
+    target = b"\x01" + socket.inet_aton(host) + PORT.to_bytes(2, "big")
+    header = b"\0\0\0" + target
+    with controller["daemon"](binary, json.dumps(profile), ctl, mixed, env=env):
+        tun["wait_for"](strict["startup_tun_ready"], "TUN and echo peer")
+        for local, first in enumerate(("Tun", "Socks5"), 21998):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.bind(("198.18.0.1", local))
+                sock.settimeout(3)
+                expected = None
+                for inbound in (first, "Socks5" if first == "Tun" else "Tun", first):
+                    prefix = header if inbound == "Socks5" else b""
+                    destination = ("127.0.0.1", mixed) if prefix else (host, PORT)
+                    payload = (first + inbound).encode()
+                    sock.sendto(prefix + payload, destination)
+                    reply, source = sock.recvfrom(4096)
+                    assert source[1] == destination[1] and reply.startswith(prefix), (source, reply)
+                    origin, echoed = json.loads(reply[len(prefix):])
+                    assert origin[0] == tun["CLIENT"] and echoed == payload.hex(), (origin, echoed)
+                    rows = associations(ctl, sock.getsockname()[1])
+                    assert len(rows) == 1 and rows[0]["metadata"]["type"] == first, rows
+                    assert rows[0]["metadata"]["sourceIP"] == sock.getsockname()[0], rows[0]
+                    observed = rows[0]["id"], origin
+                    if expected is None:
+                        expected = observed
+                    assert observed == expected, (inbound, expected, observed)
+                print(json.dumps(["mixed", first]), flush=True)
+
+
 def exercise(binary, parent):
     assert namespace() != parent
     with responders(), tempfile.TemporaryDirectory(prefix="mahoro-tun-udp-") as directory:
@@ -126,6 +163,8 @@ def exercise(binary, parent):
         fallback = Path(directory, "fallback.log")
         env = {"PATH": directory, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         baseline = strict["policy"]()
+        mixed_handoff(binary, env)
+        assert base["device"]() is None and strict["policy"]() == baseline
         swap_descriptor(binary, env)
         assert strict["policy"]() == baseline
         with controller["daemon"](binary, json.dumps(initial), ctl, mixed, env=env):
