@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::future::{Future, pending};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -48,6 +48,53 @@ pub struct UdpPacket<R> {
     pub payload: Vec<u8>,
     pub reply: R,
     pub resolver: Arc<DnsResolver>,
+}
+
+/// The pinned packet sender remembers the first valid IP for each original
+/// destination across the whole association. The port belongs to each packet.
+#[derive(Default)]
+struct UdpDestinations {
+    hosts: HashMap<String, IpAddr>,
+    addresses: HashMap<IpAddr, IpAddr>,
+    originals: HashMap<IpAddr, IpAddr>,
+}
+
+impl UdpDestinations {
+    fn remember(&mut self, original: &SocksAddr, destination: SocketAddr) {
+        let destination = destination.ip().to_canonical();
+        match original {
+            SocksAddr::Domain(host, _) => {
+                self.hosts.entry(host.clone()).or_insert(destination);
+            }
+            _ => {
+                let origin = original
+                    .to_socket_addr()
+                    .expect("IP target")
+                    .ip()
+                    .to_canonical();
+                self.addresses.entry(origin).or_insert(destination);
+                self.originals.entry(destination).or_insert(origin);
+            }
+        }
+    }
+
+    fn destination(&self, target: &SocksAddr) -> Option<SocketAddr> {
+        let ip = match target {
+            SocksAddr::Domain(host, _) => self.hosts.get(host),
+            _ => self
+                .addresses
+                .get(&target.to_socket_addr()?.ip().to_canonical()),
+        }?;
+        Some(SocketAddr::new(*ip, target.port()))
+    }
+
+    fn restore(&self, source: SocketAddr) -> SocketAddr {
+        let ip = source.ip().to_canonical();
+        SocketAddr::new(
+            self.originals.get(&ip).copied().unwrap_or(ip),
+            source.port(),
+        )
+    }
 }
 
 /// Determines whether closing the ingress queue ends an active UDP route.
@@ -170,11 +217,12 @@ impl Tunnel {
         }
 
         let socket = outbound.socket;
-        let restored_ips = Mutex::new(HashMap::new());
+        let mut mappings = UdpDestinations::default();
+        mappings.remember(&first.target, destination);
+        let destinations = Mutex::new(mappings);
         let activity = Notify::new();
         let reply = Mutex::new(first.reply.clone());
         let upload = async {
-            let mut destinations = HashMap::from([(first.target.clone(), destination)]);
             let mut buffered = std::iter::once(first).chain(buffered);
             loop {
                 let Some(packet) = (match buffered.next() {
@@ -185,31 +233,33 @@ impl Tunnel {
                 };
                 // A reused session sends replies through the last processed ingress.
                 *reply.lock().expect("UDP reply target") = packet.reply.clone();
-                let addr = match destinations.get(&packet.target).copied() {
-                    Some(addr) => Some(addr),
-                    None => Self::resolve_udp_packet(
+                let cached = destinations
+                    .lock()
+                    .expect("UDP destination map")
+                    .destination(&packet.target);
+                let addr = if let Some(cached) = cached {
+                    cached
+                } else {
+                    let Ok(addr) = Self::resolve_udp_packet(
                         &packet.resolver,
                         &packet.target,
                         socket.as_ref(),
                         direct_ip_preference,
                     )
                     .await
-                    .ok(),
+                    else {
+                        continue;
+                    };
+                    destinations
+                        .lock()
+                        .expect("UDP destination map")
+                        .remember(&packet.target, addr);
+                    addr
                 };
-                if let Some(addr) = addr {
-                    destinations.insert(packet.target.clone(), addr);
-                    if let Some(original) = packet.target.to_socket_addr() {
-                        restored_ips
-                            .lock()
-                            .expect("UDP destination map")
-                            .entry(addr.ip())
-                            .or_insert(original.ip().to_canonical());
-                    }
-                    if let Ok(size) = socket.send_to(&packet.payload, addr).await {
-                        on_upload(&packet.reply);
-                        tracker.0.record_upload(size as i64);
-                        activity.notify_one();
-                    }
+                if let Ok(size) = socket.send_to(&packet.payload, addr).await {
+                    on_upload(&packet.reply);
+                    tracker.0.record_upload(size as i64);
+                    activity.notify_one();
                 }
             }
             if matches!(lifetime, UdpSessionLifetime::IdleTimeout) {
@@ -226,11 +276,10 @@ impl Tunnel {
                     return Ok(());
                 };
                 let (size, from) = packet?;
-                let source = restored_ips
+                let source = destinations
                     .lock()
                     .expect("UDP destination map")
-                    .get(&from.ip())
-                    .map_or(from, |ip| SocketAddr::new(*ip, from.port()));
+                    .restore(from);
                 tracker.0.record_download(size as i64);
                 let reply = reply.lock().expect("UDP reply target").clone();
                 write_back(reply, source, buffer[..size].to_vec()).await?;
@@ -253,6 +302,29 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+
+    #[test]
+    fn udp_mapping_preserves_each_port_and_the_first_reverse_lease() {
+        let mut map = UdpDestinations::default();
+        let resolved = SocketAddr::from(([127, 0, 0, 1], 4000));
+        map.remember(&SocksAddr::parse_host_port("peer.test", 4000), resolved);
+        map.remember(&SocksAddr::parse_host_port("198.18.0.12", 4001), resolved);
+        map.remember(&SocksAddr::parse_host_port("198.18.0.13", 4002), resolved);
+        for name in ["peer.test", "198.18.0.12", "::ffff:198.18.0.13"] {
+            assert_eq!(
+                map.destination(&SocksAddr::parse_host_port(name, 5000)),
+                Some(SocketAddr::from(([127, 0, 0, 1], 5000)))
+            );
+        }
+        assert_eq!(
+            map.restore("[::ffff:127.0.0.1]:6000".parse().unwrap()),
+            "198.18.0.12:6000".parse().unwrap()
+        );
+        assert_eq!(
+            map.restore("[::ffff:127.0.0.2]:7000".parse().unwrap()),
+            "127.0.0.2:7000".parse().unwrap()
+        );
+    }
 
     #[tokio::test]
     async fn upload_renews_a_pending_datagram_read() {
