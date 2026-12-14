@@ -70,7 +70,16 @@ impl Balance {
         }
     }
 
-    pub(super) fn from_config(strategy: &str, hash_key: &str) -> Result<Self, String> {
+    #[cfg(test)]
+    fn from_config(strategy: &str, hash_key: &str) -> Result<Self, String> {
+        let (strategy, user) = Self::parameters(strategy, hash_key)?;
+        Ok(Self::new(strategy, user))
+    }
+
+    pub(super) fn parameters(
+        strategy: &str,
+        hash_key: &str,
+    ) -> Result<(BalanceStrategy, bool), String> {
         let use_inbound_user = match hash_key {
             "" => false,
             "in-user" => true,
@@ -80,7 +89,7 @@ impl Balance {
         if strategy == BalanceStrategy::RoundRobin && use_inbound_user {
             return Err("unsupported hash-key: round-robin does not hash".to_owned());
         }
-        Ok(Self::new(strategy, use_inbound_user))
+        Ok((strategy, use_inbound_user))
     }
 
     pub(super) fn pick(

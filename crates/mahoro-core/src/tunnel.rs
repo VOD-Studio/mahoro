@@ -39,7 +39,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::cache::CacheStore;
-use crate::config::{ConfigError, NamedProxyConfig, RawConfig, ValidatedConfig};
+use crate::config::{ConfigError, RawConfig, ValidatedConfig};
 use crate::dial_proxy::{RuntimeProxyDialer, validate_upstreams};
 use crate::dial_retry::DialRetry;
 use crate::dns_config::Geodata;
@@ -301,7 +301,6 @@ impl Tunnel {
             raw,
             rules,
             None,
-            &[],
             cache,
             TunnelContinuity::New(ConnectionManager::new()),
             Path::new("."),
@@ -367,8 +366,7 @@ impl Tunnel {
         Self::build(
             &config.raw,
             config.rules.clone(),
-            Some(&config.sub_rules),
-            &config.named_proxy,
+            Some(config),
             cache,
             continuity,
             home,
@@ -399,12 +397,12 @@ impl Tunnel {
     fn build(
         raw: &RawConfig,
         rules: Vec<RuleRef>,
-        sub_rules: Option<&SubRulesMap>,
-        named_proxy: &[NamedProxyConfig],
+        validated: Option<&ValidatedConfig>,
         cache: Option<Arc<CacheStore>>,
         continuity: TunnelContinuity<'_>,
         home: &Path,
     ) -> Result<Arc<Self>, ConfigError> {
+        let sub_rules = validated.map(|config| &config.sub_rules);
         let mode = raw.mode;
         let stats = match &continuity {
             TunnelContinuity::New(stats) => stats.clone(),
@@ -543,8 +541,9 @@ impl Tunnel {
         tunnel.rule_providers = rule_providers;
         tunnel.rule_provider_updates = rule_provider_updates;
         tunnel.sub_rules = sub_rules.cloned().unwrap_or_default();
-        tunnel.enrollment_routes = named_proxy
-            .iter()
+        tunnel.enrollment_routes = validated
+            .into_iter()
+            .flat_map(|config| &config.named_proxy)
             .filter_map(|proxy| {
                 let mirror = proxy.tlsmirror.as_ref()?;
                 mirror.connection_enrolment.as_ref()?;
@@ -595,12 +594,18 @@ impl Tunnel {
             .iter()
             .map(|(name, provider)| (name.clone(), provider.clone() as Arc<dyn ProxySource>))
             .collect();
-        let compatible = build_proxy_groups_with_providers(
-            &raw.proxy_groups,
-            &mut registry,
-            &saved_selected,
-            &sources,
-        )?;
+        let compatible = match validated {
+            Some(config) => config
+                .proxy_groups
+                .build(&mut registry, &saved_selected, &sources),
+            None => build_proxy_groups_with_providers(
+                &raw.proxy_groups,
+                &mut registry,
+                &saved_selected,
+                &sources,
+            ),
+        }
+        .map_err(ConfigError::ReferenceDiagnostic)?;
         for (name, group) in compatible {
             proxy_providers.insert(
                 name.clone(),

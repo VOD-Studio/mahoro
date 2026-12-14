@@ -55,6 +55,7 @@ def cases():
     yield "mode: bad\n---\nmode: rule", False
     yield "mode: rule\n---\nmode: bad", True
     yield from proxy_cases()
+    yield from group_cases()
 
 
 def proxy_cases():
@@ -91,6 +92,58 @@ def proxy_cases():
         {"type": "socks5", "Name": "Test", "Server": "127.0.0.1", "Port": "0x1f90"},
     ):
         yield json.dumps({"proxies": [proxy]}), True
+
+
+def group_cases():
+    base = {"name": "A", "type": "select", "proxies": ["DIRECT"]}
+    for patch in (
+        {"name": None}, {"name": 7}, {"name": ""}, {"name": "REJECT"},
+        {"type": None}, {"type": []}, {"type": ""}, {"type": 0}, {"type": "relay"},
+        {"type": "typo"}, {"proxies": [3.2]}, {"proxies": [None]}, {"proxies": []},
+        {"proxies": "DIRECT"}, {"proxies": [12, True, False]}, {"use": ["Missing"]},
+        {"proxies": ["Missing"], "use": ["Provider"]},
+        {"proxies": [], "include_all": True}, {"url": False}, {"timeout": "1s"},
+        {"use": [{}]}, {"interval": "0xZZ"}, {"max-failed-times": []},
+        {"empty-fallback": "A"}, {"empty-fallback": "Missing", "proxies": []},
+        {"filter": {}}, {"exclude-type": True}, {"exclude-filter": False},
+        {"lazy": "true"}, {"disable-udp": []}, {"icon": True}, {"HIDDEN": "false"},
+        {"include-all": 1, "include-all-providers": "true"},
+        {"expected-status": "500-400/oops", "proxies": ["Missing"]},
+        {"expected-status": "200-"}, {"expected-status": "/" * 28},
+        {"default-selected": False}, {"type": "url-test", "tolerance": "65536"},
+        {"type": "url-test", "tolerance": "-1"}, {"type": "url-test", "tolerance": []},
+        {"type": "load-balance", "strategy": "round-robin", "hash-key": "in-user"},
+        {"type": "load-balance", "strategy": "bad"},
+        {"type": "load-balance", "strategy": [], "hash-key": True},
+    ):
+        yield json.dumps({"proxy-groups": [base | patch]}), False
+
+    child = base | {"name": "B"}
+    parent = base | {"proxies": ["B", "B"]}
+    for groups in (
+        [base, base], [{"name": "A"}], [{"name": "A"}, {"Name": "B"}],
+        [{"name": "A", "proxies": False, "use": {}, "interval": "bad",
+          "lazy": "true", "include-all": "no", "icon": []}],
+        [base | {"proxies": ["A", "B", "Missing"]}, child],
+        [parent, child | {"proxies": ["Missing"]}],
+        [parent | {"empty-fallback": "B"}, child],
+        [parent | {"use": ["B"]}, child],
+        [parent | {"type": "unknown"}, child],
+    ):
+        yield json.dumps({"proxy-groups": groups}), False
+    yield "proxy-groups: [{name: A, type: select, proxies: [B]}]\nlisteners: [{type: bad}]", False
+    yield "proxy-groups: [{name: A, type: select, proxies: [X]}]\nrules: [bad]", False
+    provider = {"type": "inline", "payload": [{"name": "node", "type": "direct"}]}
+    for name in ("A", "default"):
+        yield json.dumps({"proxy-groups": [base], "proxy-providers": {name: provider}}), False
+    for groups in (
+        [parent, child], [child, parent], [base | {"interval": 0, "timeout": "0x20"}],
+        [base | {"type": "url-test", "tolerance": 65537, "expected-status": "[300-200]"}],
+        [base | {"type": "load-balance", "strategy": "sticky-sessions", "hash-key": "in-user"}],
+        [base | {"proxies": None, "include-all": 1, "default-selected": 5}],
+        [{"name": "A", "TYPE": "select", "PROXIES": ["DIRECT"]}],
+    ):
+        yield json.dumps({"proxy-groups": groups}), True
 
 
 def cli(binary, home, env, payload, valid):

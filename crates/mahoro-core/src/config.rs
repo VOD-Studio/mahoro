@@ -17,6 +17,7 @@ use mahoro_crypto::age;
 use mahoro_net::interfaces::has_global_ipv6_address;
 use mahoro_net::listener::TcpListenOptions;
 use mahoro_outbound::adapter::RematchTarget;
+use mahoro_outbound::group::GroupPlan;
 use mahoro_outbound::outbound::{
     HttpAdapter, parse_proxy_at, validate_easytier, validate_mieru_with_quote, validate_openvpn,
     validate_ssh, validate_tailscale, validate_trusttunnel,
@@ -932,6 +933,8 @@ pub struct RawClashForAndroid {
 pub struct ValidatedConfig {
     /// Raw deserialized configuration with mihomo defaults applied.
     pub raw: RawConfig,
+    /// Proxy groups validated before listener setup and rule compilation.
+    pub proxy_groups: GroupPlan,
     /// Compiled top-level routing rules.
     pub rules: Vec<RuleRef>,
     /// Compiled named sub-rule chains.
@@ -990,7 +993,7 @@ pub fn parse_and_validate_at(buf: &[u8], home: &Path) -> Result<ValidatedConfig,
 fn validate_proxies(
     raw: &mut RawConfig,
     home: Option<&Path>,
-) -> Result<HashSet<String>, ConfigError> {
+) -> Result<(HashSet<String>, GroupPlan), ConfigError> {
     // Collect known adapter names (built-in + declared proxies + declared proxy-groups).
     let mut adapters: HashSet<String> = BUILTIN_ADAPTERS.iter().map(|s| (*s).to_owned()).collect();
     let effective_routing_mark = raw.effective_routing_mark();
@@ -1095,21 +1098,23 @@ fn validate_proxies(
             }
         }
     }
-    for group in &raw.proxy_groups {
-        if let Some(DynValue::String(name)) = group.get("name") {
-            adapters.insert(name.clone());
-        }
-    }
+    let groups = GroupPlan::parse(
+        &raw.proxy_groups,
+        adapters.iter().map(String::as_str),
+        raw.proxy_providers.keys().map(String::as_str),
+    )
+    .map_err(ConfigError::ReferenceDiagnostic)?;
+    adapters.extend(groups.names().map(str::to_owned));
 
     // The default group is synthesized after the user-supplied proxies and
     // groups. It is available as a target even without a GLOBAL declaration.
     adapters.insert("GLOBAL".to_owned());
-    Ok(adapters)
+    Ok((adapters, groups))
 }
 
 fn parse_with_home(buf: &[u8], home: Option<&Path>) -> Result<ValidatedConfig, ConfigError> {
     let mut raw = unmarshal_raw_config(buf)?;
-    let adapters = validate_proxies(&mut raw, home)?;
+    let (adapters, proxy_groups) = validate_proxies(&mut raw, home)?;
     let tunnels = raw
         .tunnels
         .iter()
@@ -1255,6 +1260,7 @@ fn parse_with_home(buf: &[u8], home: Option<&Path>) -> Result<ValidatedConfig, C
 
     Ok(ValidatedConfig {
         raw,
+        proxy_groups,
         rules,
         sub_rules,
         tunnels,

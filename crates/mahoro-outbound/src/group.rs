@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
-use mahoro_common::structure::{DynValue, StructureDecoder};
+use mahoro_common::structure::DynValue;
 use tokio::task::JoinSet;
 
 use crate::adapter::{
@@ -18,15 +18,17 @@ use crate::adapter::{
     ProxyType, TrackedDatagram, TrackedStream, url_test_delay, url_test_delay_expected,
 };
 
-use crate::provider::{
-    NameFilters, ProviderActivity, ProxySnapshot, ProxySource, parse_expected_status,
-};
+use crate::provider::{NameFilters, ProviderActivity, ProxySnapshot, ProxySource};
 
 mod balance;
 mod failure;
+mod order;
+mod plan;
 use balance::Balance;
 pub use balance::BalanceStrategy;
 use failure::DialFailures;
+pub use plan::GroupPlan;
+use plan::{Kind, PlannedGroup};
 
 #[derive(Default)]
 struct GroupSnapshot {
@@ -39,7 +41,7 @@ struct GroupMembers {
     sources: Vec<Arc<dyn ProxySource>>,
     static_activity: Option<Arc<ProviderActivity>>,
     include: Arc<NameFilters>,
-    exclude: NameFilters,
+    exclude: Arc<NameFilters>,
     exclude_types: Vec<String>,
     disable_udp: bool,
     fallback: ProxySnapshot,
@@ -55,7 +57,7 @@ impl GroupMembers {
             sources: Vec::new(),
             static_activity: None,
             include: Arc::default(),
-            exclude: NameFilters::default(),
+            exclude: Arc::default(),
             exclude_types: Vec::new(),
             disable_udp: false,
             fallback: ProxySnapshot::default(),
@@ -1106,15 +1108,8 @@ impl ProxyAdapter for LoadBalanceGroup {
 }
 
 // =============================================================================
-// YAML `proxy-groups:` Builder (multi-pass for nested groups + `GLOBAL`)
+// Proxy group construction
 // =============================================================================
-
-fn get_str(map: &IndexMap<String, DynValue>, key: &str) -> Option<String> {
-    match map.get(key)? {
-        DynValue::String(s) => Some(s.clone()),
-        _ => None,
-    }
-}
 
 /// Static members exposed by mihomo's generated Compatible providers.
 pub struct CompatibleGroup {
@@ -1143,316 +1138,203 @@ pub fn build_proxy_groups_with_providers(
     saved_selected: &HashMap<String, String>,
     providers: &IndexMap<String, Arc<dyn ProxySource>>,
 ) -> Result<IndexMap<String, CompatibleGroup>, String> {
-    let mut compatible = IndexMap::new();
-    let default_nodes: Vec<_> = registry
-        .keys()
-        .filter(|name| {
-            !matches!(
-                name.as_str(),
-                "REJECT-DROP" | "PASS" | "PASS-RULE" | "COMPATIBLE"
-            )
-        })
-        .cloned()
-        .collect();
-    let mut all_nodes: Vec<_> = default_nodes
-        .iter()
-        .filter(|name| !matches!(name.as_str(), "DIRECT" | "REJECT"))
-        .cloned()
-        .collect();
-    all_nodes.sort();
-    let mut all_providers: Vec<_> = providers.keys().cloned().collect();
-    all_providers.sort();
+    let plan = GroupPlan::parse(
+        group_defs,
+        registry.keys().map(String::as_str),
+        providers.keys().map(String::as_str),
+    )?;
+    plan.build(registry, saved_selected, providers)
+}
 
-    let mut pending: Vec<_> = group_defs.iter().collect();
-    while !pending.is_empty() {
-        let mut next_pending = Vec::new();
-        let mut progressed = false;
-        for def in pending {
-            let name = get_str(def, "name")
-                .filter(|name| !name.is_empty())
-                .ok_or("proxy-group missing `name`")?;
-            if registry.contains_key(&name) {
-                return Err(format!("proxy group {name}: the duplicate name"));
+impl GroupPlan {
+    /// Attach a prevalidated plan to a fresh registry. Membership references
+    /// are resolved against this generation's live adapters and providers.
+    pub fn build(
+        &self,
+        registry: &mut IndexMap<String, Arc<dyn ProxyAdapter>>,
+        saved_selected: &HashMap<String, String>,
+        providers: &IndexMap<String, Arc<dyn ProxySource>>,
+    ) -> Result<IndexMap<String, CompatibleGroup>, String> {
+        let mut compatible = IndexMap::new();
+        let mut default_proxies: Vec<_> = registry
+            .iter()
+            .filter(|(name, _)| {
+                !matches!(
+                    name.as_str(),
+                    "REJECT-DROP" | "PASS" | "PASS-RULE" | "COMPATIBLE"
+                )
+            })
+            .map(|(_, proxy)| proxy.clone())
+            .collect();
+        for group in &self.groups {
+            if registry.contains_key(&group.name) {
+                return Err(format!("proxy group {}: the duplicate name", group.name));
             }
-            let decoder = StructureDecoder::new_weak(def);
-            let string = |key| {
-                decoder
-                    .get_string_opt(key)
-                    .map_err(|error| error.to_string())
-            };
-            let flag = |key| {
-                decoder
-                    .get_bool_opt(key)
-                    .map(|value| value.unwrap_or(false))
-                    .map_err(|error| error.to_string())
-            };
-            let list = |key| {
-                if !matches!(
-                    decoder.get(key),
-                    None | Some(DynValue::Null | DynValue::Seq(_))
-                ) {
-                    return Err(format!("proxy group {name}: '{key}' is not a slice"));
-                }
-                decoder
-                    .get_string_slice_opt(key)
-                    .map(Option::unwrap_or_default)
-                    .map_err(|error| error.to_string())
-            };
-            let kind = string("type")?
-                .filter(|kind| !kind.is_empty())
-                .ok_or_else(|| format!("proxy-group `{name}` missing `type`"))?;
-            let include_all = flag("include-all")?;
-            let include_all_proxies = flag("include-all-proxies")? || include_all;
-            let include_all_providers = flag("include-all-providers")? || include_all;
-            let mut static_names = list("proxies")?;
-            let mut source_names = list("use")?;
-            let include = Arc::new(NameFilters::parse(&string("filter")?.unwrap_or_default())?);
-            if include_all_providers {
-                source_names.clone_from(&all_providers);
+            let selected = saved_selected.get(&group.name).map(String::as_str);
+            let adapter = group.build(registry, providers, &mut compatible, selected)?;
+            registry.insert(group.name.clone(), adapter);
+        }
+        default_proxies.extend(self.names().map(|name| registry[name].clone()));
+        if !default_proxies.is_empty() {
+            compatible.insert(
+                "default".to_owned(),
+                CompatibleGroup {
+                    proxies: Arc::from(default_proxies.clone()),
+                    test_url: String::new(),
+                    expected_status: Vec::new(),
+                    interval: None,
+                    timeout: DEFAULT_TEST_TIMEOUT,
+                    lazy: true,
+                    activity: Arc::default(),
+                },
+            );
+            if !registry.contains_key("GLOBAL") {
+                let global = SelectorGroup::new(
+                    "GLOBAL".to_owned(),
+                    default_proxies,
+                    saved_selected.get("GLOBAL").map(String::as_str),
+                    GroupMeta::default(),
+                )?;
+                registry.insert("GLOBAL".to_owned(), Arc::new(global));
             }
-            let fallback = string("empty-fallback")?
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| "COMPATIBLE".to_owned());
-            if include_all_proxies {
-                for name in &all_nodes {
-                    let count = if include.is_empty() {
-                        1
-                    } else {
-                        include.match_count(name)
-                    };
-                    static_names.extend(std::iter::repeat_n(name, count).cloned());
-                }
-                if static_names.is_empty() && source_names.is_empty() {
-                    static_names.push(fallback.clone());
-                }
-            }
-            if !static_names
+        }
+        Ok(compatible)
+    }
+}
+
+impl PlannedGroup {
+    fn build(
+        &self,
+        registry: &IndexMap<String, Arc<dyn ProxyAdapter>>,
+        providers: &IndexMap<String, Arc<dyn ProxySource>>,
+        compatible: &mut IndexMap<String, CompatibleGroup>,
+        selected: Option<&str>,
+    ) -> Result<Arc<dyn ProxyAdapter>, String> {
+        let name = &self.name;
+        let lookup = |member: &str| {
+            registry
+                .get(member)
+                .cloned()
+                .ok_or_else(|| format!("{name}: '{member}' not found"))
+        };
+        let fallback = registry
+            .get(&self.fallback)
+            // Some library callers provide just DIRECT as the built-in adapter.
+            .or_else(|| {
+                (self.fallback == "COMPATIBLE")
+                    .then(|| registry.get("DIRECT"))
+                    .flatten()
+            })
+            .filter(|proxy| proxy.members().is_none())
+            .ok_or_else(|| format!("{name}: empty fallback proxy '{}' not found", self.fallback))?;
+        let configured: ProxySnapshot = self
+            .proxies
+            .iter()
+            .map(|member| lookup(member))
+            .collect::<Result<_, _>>()?;
+        let sources = self
+            .sources
+            .iter()
+            .map(|source| {
+                providers
+                    .get(source)
+                    .cloned()
+                    .ok_or_else(|| format!("{name}: '{source}' not found"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let url = if self.url.is_empty() {
+            sources
                 .iter()
-                .all(|member| registry.contains_key(member))
-            {
-                next_pending.push(def);
-                continue;
-            }
-            if static_names.is_empty() && source_names.is_empty() {
-                return Err(format!("{name}: missing proxies or use"));
-            }
-            let fallback_proxy = registry
-                .get(&fallback)
-                .or_else(|| {
-                    // Standalone adapter registries used by library consumers may have only DIRECT.
-                    (fallback == "COMPATIBLE")
-                        .then(|| registry.get("DIRECT"))
-                        .flatten()
-                })
-                .filter(|proxy| proxy.members().is_none())
-                .ok_or_else(|| format!("{name}: empty fallback proxy '{fallback}' not found"))?;
-            let sources = source_names
-                .iter()
-                .map(|source| {
-                    providers
-                        .get(source)
-                        .cloned()
-                        .ok_or_else(|| format!("{name}: proxy provider {source} not found"))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let configured: ProxySnapshot = static_names
-                .iter()
-                .filter_map(|member| registry.get(member).cloned())
-                .collect();
-            let expected_status = string("expected-status")?
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| "*".to_owned());
-            let expected = parse_expected_status(&expected_status)
-                .map_err(|error| format!("{name}: {error}"))?;
-            let interval = decoder
-                .get_u64_opt("interval")
-                .map_err(|error| error.to_string())?
-                .filter(|&seconds| seconds != 0)
-                .map(Duration::from_secs);
-            let timeout = decoder
-                .get_u64_opt("timeout")
-                .map_err(|error| error.to_string())?
-                .filter(|&milliseconds| milliseconds != 0)
-                .map_or(DEFAULT_TEST_TIMEOUT, Duration::from_millis);
-            let max_failures = decoder
-                .get_i64_opt("max-failed-times")
-                .map_err(|error| error.to_string())?
-                .filter(|&value| value != 0)
-                .unwrap_or(5);
-            let lazy = decoder
-                .get_bool_opt("lazy")
-                .map_err(|error| error.to_string())?
-                .unwrap_or(true);
-            let url = match string("url")?.filter(|url| !url.is_empty()) {
-                Some(url) => {
-                    for source in &sources {
-                        source.register_health_check(&url, &expected, &include, interval);
-                    }
-                    url
-                }
-                None => sources
-                    .iter()
-                    .map(|source| source.health_url())
-                    .find(|url| !url.is_empty())
-                    .unwrap_or(DEFAULT_TEST_URL)
-                    .to_owned(),
-            };
-            let mut static_activity = None;
-            if !configured.is_empty() {
-                if providers.contains_key(&name) {
-                    return Err(format!("{name}: duplicate provider"));
-                }
-                let activity = Arc::new(ProviderActivity::default());
-                let interval = interval.or_else(|| {
-                    (!matches!(kind.as_str(), "select" | "relay")).then(|| Duration::from_secs(300))
-                });
-                if lazy && interval.is_some() {
-                    static_activity = Some(activity.clone());
-                }
-                compatible.insert(
-                    name.clone(),
-                    CompatibleGroup {
-                        proxies: configured.clone(),
-                        test_url: url.clone(),
-                        expected_status: expected.clone(),
-                        interval,
-                        timeout,
-                        lazy,
-                        activity,
-                    },
+                .map(|source| source.health_url())
+                .find(|url| !url.is_empty())
+                .unwrap_or(DEFAULT_TEST_URL)
+                .to_owned()
+        } else {
+            for source in &sources {
+                source.register_health_check(
+                    &self.url,
+                    &self.expected,
+                    &self.include,
+                    self.interval,
                 );
             }
-            let members = GroupMembers {
-                configured,
-                sources,
-                static_activity,
-                include,
-                exclude: NameFilters::parse(&string("exclude-filter")?.unwrap_or_default())?,
-                exclude_types: string("exclude-type")?
-                    .into_iter()
-                    .flat_map(|types| types.split('|').map(str::to_owned).collect::<Vec<_>>())
-                    .collect(),
-                disable_udp: flag("disable-udp")?,
-                fallback: Arc::from([fallback_proxy.clone()]),
-                test_url: url.clone(),
-                failures: matches!(kind.as_str(), "url-test" | "fallback" | "load-balance").then(
-                    || {
-                        if !static_names.is_empty() {
-                            source_names.push(name.clone());
-                        }
-                        Arc::new(DialFailures::new(source_names, timeout, max_failures))
-                    },
-                ),
-                cache: RwLock::new(None),
-            };
-            let meta = GroupMeta {
-                hidden: flag("hidden")?,
-                icon: string("icon")?.unwrap_or_default(),
-            };
-            let selected = saved_selected.get(&name).map(String::as_str);
-            let group: Arc<dyn ProxyAdapter> = match kind.as_str() {
-                "select" => {
-                    let default_selected = string("default-selected")?;
-                    Arc::new(SelectorGroup::with_members(
-                        name.clone(),
-                        members,
-                        selected.or(default_selected.as_deref()),
-                        meta,
-                    ))
-                }
-                "url-test" => {
-                    let tolerance = decoder
-                        .get_u64_opt("tolerance")
-                        .map_err(|error| error.to_string())?
-                        .unwrap_or(u64::from(DEFAULT_TOLERANCE_MS));
-                    if matches!(decoder.get("tolerance"), Some(DynValue::String(_)))
-                        && u16::try_from(tolerance).is_err()
-                    {
-                        return Err(format!("{name}: tolerance is out of range"));
-                    }
-                    Arc::new(UrlTestGroup::with_members(
-                        name.clone(),
-                        members,
-                        url,
-                        tolerance as u16,
-                        timeout,
-                        selected,
-                        meta,
-                    ))
-                }
-                "fallback" => Arc::new(FallbackGroup::with_members(
-                    name.clone(),
-                    members,
-                    expected,
-                    selected,
-                    meta,
-                )),
-                "load-balance" => {
-                    let balance = Balance::from_config(
-                        &string("strategy")?.unwrap_or_default(),
-                        &string("hash-key")?.unwrap_or_default(),
-                    )?;
-                    Arc::new(LoadBalanceGroup::with_members(
-                        name.clone(),
-                        members,
-                        balance,
-                        meta,
-                    ))
-                }
-                "relay" => {
-                    return Err(format!(
-                        "unsupported type: The group [{name}] with relay type was removed, please using dialer-proxy instead"
-                    ));
-                }
-                other => return Err(format!("unsupported type: {other}")),
-            };
-            registry.insert(name, group);
-            progressed = true;
+            self.url.clone()
+        };
+        let automatic = !matches!(self.kind, Kind::Select(_));
+        let mut static_activity = None;
+        if !configured.is_empty() {
+            let activity = Arc::new(ProviderActivity::default());
+            let interval = self
+                .interval
+                .or_else(|| automatic.then(|| Duration::from_secs(300)));
+            if self.lazy && interval.is_some() {
+                static_activity = Some(activity.clone());
+            }
+            compatible.insert(
+                name.clone(),
+                CompatibleGroup {
+                    proxies: configured.clone(),
+                    test_url: url.clone(),
+                    expected_status: self.expected.clone(),
+                    interval,
+                    timeout: self.timeout,
+                    lazy: self.lazy,
+                    activity,
+                },
+            );
         }
-        if !progressed && !next_pending.is_empty() {
-            let unresolved: Vec<_> = next_pending
-                .iter()
-                .filter_map(|def| get_str(def, "name"))
-                .collect();
-            return Err(format!(
-                "unresolved or cyclic proxy-group references: {}",
-                unresolved.join(", ")
-            ));
-        }
-        pending = next_pending;
+        let members = GroupMembers {
+            configured,
+            sources,
+            static_activity,
+            include: self.include.clone(),
+            exclude: self.exclude.clone(),
+            exclude_types: self.exclude_types.clone(),
+            disable_udp: self.disable_udp,
+            fallback: Arc::from([fallback.clone()]),
+            test_url: url.clone(),
+            failures: automatic.then(|| {
+                let mut sources = self.sources.clone();
+                if !self.proxies.is_empty() {
+                    sources.push(name.clone());
+                }
+                Arc::new(DialFailures::new(sources, self.timeout, self.max_failures))
+            }),
+            cache: RwLock::new(None),
+        };
+        let meta = self.meta.clone();
+        let name = name.clone();
+        Ok(match &self.kind {
+            Kind::Select(default) => Arc::new(SelectorGroup::with_members(
+                name,
+                members,
+                selected.or(Some(default)),
+                meta,
+            )),
+            Kind::UrlTest(tolerance) => Arc::new(UrlTestGroup::with_members(
+                name,
+                members,
+                url,
+                *tolerance,
+                self.timeout,
+                selected,
+                meta,
+            )),
+            Kind::Fallback => Arc::new(FallbackGroup::with_members(
+                name,
+                members,
+                self.expected.clone(),
+                selected,
+                meta,
+            )),
+            Kind::LoadBalance(strategy, user) => Arc::new(LoadBalanceGroup::with_members(
+                name,
+                members,
+                Balance::new(*strategy, *user),
+                meta,
+            )),
+        })
     }
-
-    let default_proxies: Vec<_> = default_nodes
-        .iter()
-        .cloned()
-        .chain(group_defs.iter().filter_map(|def| get_str(def, "name")))
-        .filter_map(|name| registry.get(&name).cloned())
-        .collect();
-    if !default_proxies.is_empty() {
-        compatible.insert(
-            "default".to_owned(),
-            CompatibleGroup {
-                proxies: Arc::from(default_proxies.clone()),
-                test_url: String::new(),
-                expected_status: Vec::new(),
-                interval: None,
-                timeout: DEFAULT_TEST_TIMEOUT,
-                lazy: true,
-                activity: Arc::default(),
-            },
-        );
-        if !registry.contains_key("GLOBAL") {
-            let global = SelectorGroup::new(
-                "GLOBAL".to_owned(),
-                default_proxies,
-                saved_selected.get("GLOBAL").map(String::as_str),
-                GroupMeta::default(),
-            )?;
-            registry.insert("GLOBAL".to_owned(), Arc::new(global));
-        }
-    }
-    Ok(compatible)
 }
 
 #[cfg(test)]
@@ -1538,7 +1420,7 @@ mod tests {
             ]),
         );
 
-        // Pass OUTER before INNER to test multi-pass dependency resolution
+        // Resolve INNER first without changing the declaration order of GLOBAL.
         build_proxy_groups(&[outer, inner], &mut reg, &HashMap::new()).unwrap();
         assert_eq!(reg["OUTER"].proxy_type(), ProxyType::Selector);
         assert_eq!(reg["INNER"].proxy_type(), ProxyType::Fallback);

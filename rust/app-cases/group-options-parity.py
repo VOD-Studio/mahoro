@@ -57,7 +57,9 @@ proxy-groups:
   - {{name: Empty, type: select, use: [202], filter: absent, empty-fallback: 101}}
   - {{name: Defaulted, type: select, proxies: [local, "101"], default-selected: 101}}
   - {{name: DefaultMissing, type: select, proxies: [local, "101"], default-selected: 999}}
-rules: ["MATCH,Included"]
+  - {{name: Outer, type: select, proxies: [Inner, Inner]}}
+  - {{name: Inner, type: select, proxies: [Included, Defaulted]}}
+rules: ["MATCH,Outer"]
 """
 
     def request(method, path, body=None):
@@ -90,6 +92,23 @@ rules: ["MATCH,Included"]
         assert (empty["emptyFallback"], empty["all"], empty["now"]) == ("101", ["101"], "101"), empty
         assert view("Defaulted")["now"] == "101"
         assert view("DefaultMissing")["now"] == "local"
+        assert view("Outer")["all"] == ["Inner", "Inner"]
+        declared = [
+            "DIRECT", "REJECT", "101", "local", "Included", "NumericMember", "NumericProvider",
+            "AllProviders", "All", "Empty", "Defaulted", "DefaultMissing", "Outer", "Inner",
+        ]
+        assert view("GLOBAL")["all"] == declared
+        default = request("GET", "/providers/proxies/default")[2]
+        assert [proxy["name"] for proxy in default["proxies"]] == declared
+
+        # The Go map can report cycle members in either order. The acyclic
+        # branches and the incoming edge from Outer are not part of the loop.
+        cycle = config.replace("include-all-proxies: 1", "proxies: [Inner, local, NumericMember]")
+        status, _, body = request("PUT", "/configs", {"payload": cycle})
+        prefix = "loop is detected in ProxyGroup, please check following ProxyGroups: "
+        assert status == 400 and body["message"] in (
+            prefix + "[Included Inner]", prefix + "[Inner Included]",
+        ), (binary, status, body)
 
         for old, new, diagnostic in (
             ("HIDDEN: -1", 'HIDDEN: "true"', None),
@@ -122,7 +141,7 @@ rules: ["MATCH,Included"]
             connections = request("GET", "/connections")[2]["connections"]
             port = str(stream.getsockname()[1])
             tracked = next(conn for conn in connections if conn["metadata"]["sourcePort"] == port)
-            assert tracked["chains"] == ["local", "Included"], tracked
+            assert tracked["chains"] == ["local", "Included", "Inner", "Outer"], tracked
 
         assert request("PUT", "/proxies/Defaulted", {"name": "local"})[0] == 204
         assert request("PUT", "/configs", {"payload": config})[0] == 204

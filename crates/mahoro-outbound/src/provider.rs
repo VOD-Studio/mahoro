@@ -87,7 +87,7 @@ pub trait ProxySource: Send + Sync {
     fn touch(&self) {}
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct NameFilters(Vec<Regex>);
 
 /// Provider filter and rename diagnostics are exposed by controller config reloads.
