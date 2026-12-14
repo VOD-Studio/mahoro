@@ -6,7 +6,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU16;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use indexmap::IndexMap;
@@ -22,14 +22,13 @@ use mahoro_net::datagram_queue::wildcard_addr;
 use mahoro_transport::smux::{ClientSession, KcptunOptions};
 use socket2::SockRef;
 use tokio::net::UdpSocket;
-use tokio::sync::Mutex;
-use tokio::time::{Instant, sleep_until};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::{Mutex, mpsc};
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use super::DatagramRelay;
 use crate::adapter::{BoxedStream, DialContext, DirectIpPreference, PooledDialContext};
 
-const SCAVENGE_PERIOD: u64 = 5;
+const SCAVENGE_PERIOD: Duration = Duration::from_secs(5);
 
 pub(super) struct Client {
     profile: Profile,
@@ -37,7 +36,7 @@ pub(super) struct Client {
     mark: Option<u32>,
     preference: DirectIpPreference,
     pool: Mutex<Pool>,
-    lifetime: CancellationToken,
+    scavenger: OnceLock<mpsc::Sender<TimedSession>>,
 }
 
 struct Profile {
@@ -50,9 +49,8 @@ struct Profile {
     dscp: c_int,
     no_comp: bool,
     mux: KcptunOptions,
-    connections: NonZeroU16,
-    auto_expire: Option<Duration>,
-    scavenge_ttl: i64,
+    connections: Option<NonZeroU16>,
+    expiry: Option<Expiry>,
 }
 
 #[derive(Default)]
@@ -60,24 +58,79 @@ struct Pool {
     context: Option<PooledDialContext>,
     next: u16,
     sessions: HashMap<u16, PooledSession>,
-    started: Option<Instant>,
 }
 
 struct PooledSession {
     mux: Arc<ClientSession>,
     peer: IpAddr,
-    expiry: Option<Instant>,
+    opened: Instant,
+}
+
+struct TimedSession {
+    mux: Weak<ClientSession>,
+    opened: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct Expiry {
+    replace_after_ns: i64,
+    retire_after_ns: i128,
+}
+
+impl Expiry {
+    fn configured(auto_expire: i64, scavenge_ttl: i64) -> Option<Self> {
+        if auto_expire <= 0 {
+            return None;
+        }
+        // Each conversion to time.Duration wraps separately. Go adds the TTL
+        // to a time.Time, so the sum of the two durations must not wrap.
+        let nanos = |seconds: i64| seconds.wrapping_mul(1_000_000_000);
+        let replace_after_ns = nanos(auto_expire);
+        Some(Self {
+            replace_after_ns,
+            retire_after_ns: i128::from(replace_after_ns) + i128::from(nanos(scavenge_ttl)),
+        })
+    }
+
+    fn reusable(self, age: Duration) -> bool {
+        age.as_nanos() as i128 <= i128::from(self.replace_after_ns)
+    }
+
+    fn start(self, started: Instant) -> mpsc::Sender<TimedSession> {
+        let (sender, mut incoming) = mpsc::channel(128);
+        tokio::spawn(async move {
+            let mut sessions = Vec::<TimedSession>::new();
+            let mut ticks = interval_at(started + SCAVENGE_PERIOD, SCAVENGE_PERIOD);
+            ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    session = incoming.recv() => match session {
+                        Some(session) => sessions.push(session),
+                        None => break,
+                    },
+                    _ = ticks.tick() => {
+                        let now = Instant::now();
+                        sessions.retain(|session| {
+                            let Some(mux) = session.mux.upgrade() else {
+                                return false;
+                            };
+                            if now.duration_since(session.opened).as_nanos() as i128 > self.retire_after_ns {
+                                mux.close();
+                                return false;
+                            }
+                            mux.accepts_new_streams()
+                        });
+                    }
+                }
+            }
+        });
+        sender
+    }
 }
 
 impl fmt::Debug for Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KcptunClient").finish_non_exhaustive()
-    }
-}
-
-impl Drop for Client {
-    fn drop(&mut self) {
-        self.lifetime.cancel();
     }
 }
 
@@ -128,7 +181,7 @@ impl Client {
             mark,
             preference,
             pool: Mutex::default(),
-            lifetime: CancellationToken::new(),
+            scavenger: OnceLock::new(),
         })
     }
 
@@ -138,6 +191,16 @@ impl Client {
         port: u16,
         context: &DialContext,
     ) -> io::Result<(BoxedStream, Option<IpAddr>)> {
+        let connections = self.profile.connections.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Kcptun connection count",
+            )
+        })?;
+        let scavenger = self
+            .profile
+            .expiry
+            .map(|expiry| self.scavenger.get_or_init(|| expiry.start(Instant::now())));
         let (session, peer) = {
             let mut pool = self.pool.lock().await;
             if !pool
@@ -151,56 +214,36 @@ impl Client {
                 };
             }
             let now = Instant::now();
-            let started = *pool.started.get_or_insert(now);
-            let index = pool.next % self.profile.connections;
+            let index = pool.next % connections;
             if !pool.sessions.get(&index).is_some_and(|session| {
                 session.mux.accepts_new_streams()
-                    && session.expiry.is_none_or(|expiry| now <= expiry)
+                    && self
+                        .profile
+                        .expiry
+                        .is_none_or(|expiry| expiry.reusable(now.duration_since(session.opened)))
             }) {
                 let (mux, peer) = self.connect(host, port, context).await.map_err(|error| {
                     let address = server_address(host, port);
                     io::Error::new(error.kind(), format!("{address} connect error: {error}"))
                 })?;
-                let expiry = self
-                    .profile
-                    .auto_expire
-                    .map(|duration| Instant::now() + duration);
-                if let Some(expiry) = expiry {
-                    self.scavenge(&mux, started, expiry);
+                let opened = Instant::now();
+                if let Some(scavenger) = scavenger {
+                    scavenger
+                        .send(TimedSession {
+                            mux: Arc::downgrade(&mux),
+                            opened,
+                        })
+                        .await
+                        .map_err(|_| io::Error::other("Kcptun scavenger stopped"))?;
                 }
                 pool.sessions
-                    .insert(index, PooledSession { mux, peer, expiry });
+                    .insert(index, PooledSession { mux, peer, opened });
             }
             pool.next = pool.next.wrapping_add(1);
             let entry = &pool.sessions[&index];
             (entry.mux.clone(), entry.peer)
         };
         Ok((Box::new(session.open_stream().await?), Some(peer)))
-    }
-
-    fn scavenge(&self, mux: &Arc<ClientSession>, started: Instant, expiry: Instant) {
-        let elapsed = expiry.saturating_duration_since(started);
-        let ttl = Duration::from_secs(self.profile.scavenge_ttl.unsigned_abs());
-        let retire = if self.profile.scavenge_ttl < 0 {
-            elapsed.saturating_sub(ttl)
-        } else {
-            elapsed + ttl
-        };
-        let elapsed = retire.as_secs();
-        let sweep =
-            started + Duration::from_secs((elapsed / SCAVENGE_PERIOD + 1) * SCAVENGE_PERIOD);
-        let session = Arc::downgrade(mux);
-        let stop = self.lifetime.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                () = stop.cancelled() => (),
-                () = sleep_until(sweep) => {
-                    if let Some(session) = session.upgrade() {
-                        session.close();
-                    }
-                }
-            }
-        });
     }
 
     async fn connect(
@@ -279,22 +322,6 @@ impl Profile {
         let fec = configured_fec_shards(config.data_shard, config.parity_shard);
         let mtu = effective_udp_mtu(crypt, config.mtu, fec.is_some())
             .ok_or_else(|| unavailable("cipher"))?;
-        let connections = u16::try_from(config.conn)
-            .ok()
-            .and_then(NonZeroU16::new)
-            .ok_or_else(|| unavailable("connection count"))?;
-        let seconds = |value: i64, name| {
-            u32::try_from(value.max(0))
-                .map(|seconds| Duration::from_secs(seconds.into()))
-                .map_err(|_| unavailable(name))
-        };
-        let auto_expire = seconds(config.auto_expire, "autoexpire")?;
-        let max_ttl = i64::from(u32::MAX);
-        if config.scavenge_ttl > max_ttl
-            || (!auto_expire.is_zero() && config.scavenge_ttl < -max_ttl)
-        {
-            return Err(unavailable("scavengettl"));
-        }
         Ok(Self {
             envelope,
             fec,
@@ -311,9 +338,8 @@ impl Profile {
                 receive_buffer: config.smux_buf,
                 stream_buffer: config.stream_buf,
             },
-            connections,
-            auto_expire: (!auto_expire.is_zero()).then_some(auto_expire),
-            scavenge_ttl: config.scavenge_ttl,
+            connections: NonZeroU16::new(config.conn.max(0) as u16),
+            expiry: Expiry::configured(config.auto_expire, config.scavenge_ttl),
         })
     }
 }
@@ -405,5 +431,48 @@ fn configure_socket(socket: &UdpSocket, peer: SocketAddr, buffer: c_int, dscp: c
     ))]
     if peer.is_ipv6() {
         let _ = socket.set_tclass_v6(dscp as u32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expiry_wraps_each_signed_duration_before_adding_the_grace_period() {
+        const WRAP: i64 = 1 << 55;
+        assert!(Expiry::configured(0, 1).is_none());
+        assert!(Expiry::configured(-1, 1).is_none());
+        let expiry = Expiry::configured(WRAP + 6, WRAP - 3).unwrap();
+        assert!(expiry.reusable(Duration::from_secs(6)));
+        assert!(!expiry.reusable(Duration::from_secs(6) + Duration::from_nanos(1)));
+        assert_eq!(expiry.retire_after_ns, 3_000_000_000);
+        let immediate = Expiry::configured(WRAP - 1, 8).unwrap();
+        assert!(!immediate.reusable(Duration::ZERO));
+        assert_eq!(immediate.retire_after_ns, 7_000_000_000);
+        let distant = Expiry::configured(1 << 33, 1 << 33).unwrap();
+        assert!(distant.reusable(Duration::from_secs(1 << 32)));
+        assert_eq!(distant.retire_after_ns, (1_i128 << 34) * 1_000_000_000);
+    }
+
+    #[test]
+    fn a_zero_rotation_modulus_does_not_reject_configuration_or_divide_by_zero() {
+        for (count, expected) in [
+            (-1, None),
+            (65536, None),
+            (65537, Some(1)),
+            (65538, Some(2)),
+        ] {
+            let profile = Profile::new(
+                Config {
+                    conn: count,
+                    crypt: "null".into(),
+                    ..Config::default()
+                },
+                None,
+            )
+            .unwrap();
+            assert_eq!(profile.connections.map(NonZeroU16::get), expected);
+        }
     }
 }

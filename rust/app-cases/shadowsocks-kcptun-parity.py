@@ -243,6 +243,9 @@ def config_dispatch(binary, work, flavor):
         {"ratelimit": RATE_LIMIT}, LARGE_SEND_WINDOW,
         *({"rcvwnd": n} for n in (65536, 65537, 65538, 4294967295, 4294967296, 4295032834)),
         {"sndwnd": 4294967296}, {"sndwnd": 4294967424},
+        *({"conn": n} for n in (-1, 65536, 65537, 65538)),
+        {"autoexpire": 1 << 32, "scavengettl": 1 << 32},
+        {"autoexpire": (1 << 55) + 6, "scavengettl": (1 << 55) - 3},
     ]
     for index, options in enumerate(cases):
         proxy = {"type": "ss", "name": "kcptun", "server": LOOPBACK, "port": 9,

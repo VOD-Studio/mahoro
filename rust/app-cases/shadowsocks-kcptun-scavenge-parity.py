@@ -14,9 +14,9 @@ named = runpy.run_path(str(CASES / "shadowsocks-kcptun-inbound-parity.py"))
 LOOPBACK = named["LOOPBACK"]
 
 
-def verify(client, original, endpoints, ttl, expected):
+def verify(client, original, endpoints, auto_expire, ttl, expected):
     echo, health = endpoints
-    options = named["AES_GCM_OPTIONS"] | {"autoexpire": 6, "scavengettl": ttl}
+    options = named["AES_GCM_OPTIONS"] | {"autoexpire": auto_expire, "scavengettl": ttl}
     with named["setup"](original, client, health, options, 2) as (ctl, _, mixed, port, _):
         started = time.monotonic()
         with named["proxy_client"](mixed, echo, "socks5") as first:
@@ -33,8 +33,30 @@ def verify(client, original, endpoints, ttl, expected):
             named["exchange"](second, b"scavenger replacement")
             named["wait_rows"](ctl, port, lambda rows: any(
                 row["metadata"]["sourcePort"] != original_source for row in rows))
-    print(f"{Path(client).name} scavengettl={ttl}: EOF at {elapsed:.3f}s, "
+            # A negative effective deadline still waits for the next sweep,
+            # including when this session opened after a previous sweep.
+            time.sleep(0.1)
+            named["exchange"](second, b"replacement before the next sweep")
+    print(f"{Path(client).name} autoexpire={auto_expire} scavengettl={ttl}: EOF at {elapsed:.3f}s, "
           "replacement used a distinct Kcptun carrier", flush=True)
+
+
+def verify_pool(client, original, endpoints, connections, auto_expire, ttl, expected):
+    echo, health = endpoints
+    options = named["AES_GCM_OPTIONS"] | {
+        "conn": connections, "autoexpire": auto_expire, "scavengettl": ttl}
+    with named["setup"](original, client, health, options, 2) as (ctl, _, mixed, port, _), ExitStack() as stack:
+        seen, ports, order = set(), {}, []
+        for i in range(len(expected)):
+            stream = stack.enter_context(named["proxy_client"](mixed, echo, "socks5"))
+            named["exchange"](stream, b"new child " + bytes([i]))
+            rows = named["wait_rows"](ctl, port, lambda rows: len(rows) == i + 1)
+            new, = [row for row in rows if row["id"] not in seen]
+            seen.add(new["id"])
+            order.append(ports.setdefault(new["metadata"]["sourcePort"], len(ports)))
+        assert order == expected, (options, order)
+    print(f"{Path(client).name} conn={connections} autoexpire={auto_expire} "
+          f"scavengettl={ttl}: observed carrier indices {order}", flush=True)
 
 
 def main():
@@ -53,8 +75,18 @@ def main():
         )
         for candidate in (args.original, args.build, args.front_door):
             if candidate:
-                for ttl, expected in ((-3, 5), (1, 10)):
-                    verify(str(candidate.resolve()), original, endpoints, ttl, expected)
+                client = str(candidate.resolve())
+                # 2**55 seconds is zero after conversion to signed 64-bit nanoseconds.
+                wrap = 1 << 55
+                for profile in ((65537, 1 << 32, 1 << 32, [0, 0, 0]),
+                                (65538, -1, 1 << 32, [0, 1, 0, 1, 0]),
+                                (1, wrap, 30, [0, 1, 2]),
+                                (1, wrap - 1, 30, [0, 1, 2]),
+                                (1, wrap + 6, wrap - 3, [0, 0, 0])):
+                    verify_pool(client, original, endpoints, *profile)
+                for profile in ((6, -3, 5), (6, 1, 10), (6, -60, 5),
+                                (wrap + 6, wrap - 3, 5), (wrap - 1, 8, 10)):
+                    verify(client, original, endpoints, *profile)
 
 
 if __name__ == "__main__":
