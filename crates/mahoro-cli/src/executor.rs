@@ -493,66 +493,10 @@ fn named_endpoint(host: &str, port: u16) -> String {
     }
 }
 
-fn named_tunnel_bindings(listener: NamedTunnelConfig) -> impl Iterator<Item = TunnelBinding> {
-    let types: Vec<_> = listener
-        .network
-        .iter()
-        .filter_map(|network| match network.as_str() {
-            "tcp" => Some(ListenerTransport::Tcp),
-            "udp" => Some(ListenerTransport::Udp),
-            network => {
-                eprintln!("unknown network type: {network}, passed");
-                None
-            }
-        })
-        .collect();
-    let route = TunnelRoute {
-        name: Some(listener.name),
-        proxy: listener.proxy,
-        rule: listener.rule,
-    };
-    listener.ports.into_iter().flatten().flat_map(move |port| {
-        let address = named_endpoint(&listener.listen, port);
-        types
-            .iter()
-            .map(|&transport| TunnelBinding {
-                transport,
-                address: address.clone(),
-                destination: TunnelDestination::Fixed(listener.target.clone()),
-                route: route.clone(),
-                routing_mark: listener.routing_mark,
-            })
-            .collect::<Vec<_>>()
-    })
-}
-
-fn named_transparent_bindings(
-    config: NamedTransparentConfig,
-) -> impl Iterator<Item = TunnelBinding> {
-    let listener = config.listener;
-    let route = TunnelRoute {
-        name: Some(listener.name),
-        proxy: listener.proxy,
-        rule: listener.rule,
-    };
-    let (destination, udp) = match config.kind {
-        NamedTransparentKind::Redir => (TunnelDestination::Redir, false),
-        NamedTransparentKind::TProxy { udp } => (TunnelDestination::TProxy, udp),
-    };
-    listener.ports.into_iter().flatten().flat_map(move |port| {
-        let route = route.clone();
-        let host = named_endpoint(&listener.listen, port);
-        let destination = destination.clone();
-        std::iter::once(ListenerTransport::Tcp)
-            .chain(udp.then_some(ListenerTransport::Udp))
-            .map(move |transport| TunnelBinding {
-                transport,
-                address: host.clone(),
-                destination: destination.clone(),
-                route: route.clone(),
-                routing_mark: 0,
-            })
-    })
+struct NamedInbounds {
+    proxies: Vec<mahoro_core::config::NamedProxyConfig>,
+    tunnels: Vec<NamedTunnelConfig>,
+    redirects: Vec<NamedTransparentConfig>,
 }
 
 #[derive(Default)]
@@ -564,21 +508,11 @@ impl TunnelListeners {
     async fn update(
         &mut self,
         tunnels: Vec<TunnelConfig>,
-        named: Vec<NamedTunnelConfig>,
-        redirects: Vec<NamedTransparentConfig>,
         live: watch::Receiver<Arc<Live>>,
         udp_sessions: &SocksUdpSessions,
     ) {
         let options = live.borrow().running.raw.tcp_listen_options();
-        let mut desired = HashSet::new();
         let mut ordered = Vec::new();
-        let named_bindings = named.into_iter().flat_map(named_tunnel_bindings);
-        let redir_bindings = redirects.into_iter().flat_map(named_transparent_bindings);
-        for binding in named_bindings.chain(redir_bindings) {
-            if desired.insert(binding.clone()) {
-                ordered.push(binding);
-            }
-        }
         for tunnel in tunnels {
             for network in tunnel.network {
                 let binding = TunnelBinding {
@@ -595,11 +529,13 @@ impl TunnelListeners {
                     },
                     routing_mark: 0,
                 };
-                if desired.insert(binding.clone()) {
-                    ordered.push(binding);
-                }
+                ordered.push(binding);
             }
         }
+        self.apply(ordered, options, live, udp_sessions).await;
+    }
+
+    async fn retire(&mut self, desired: &HashSet<&TunnelBinding>) {
         let retired: Vec<_> = self
             .tasks
             .extract_if(|binding, task| !desired.contains(binding) || task.is_finished())
@@ -611,15 +547,21 @@ impl TunnelListeners {
         for task in retired {
             let _ = task.await;
         }
-        let mut failed_names = HashSet::new();
+    }
+
+    async fn apply(
+        &mut self,
+        ordered: Vec<TunnelBinding>,
+        options: TcpListenOptions,
+        live: watch::Receiver<Arc<Live>>,
+        udp_sessions: &SocksUdpSessions,
+    ) -> bool {
+        self.retire(&ordered.iter().collect()).await;
         for binding in ordered {
             if self.tasks.contains_key(&binding) {
                 continue;
             }
             let name = binding.route.name.as_ref();
-            if name.is_some_and(|name| failed_names.contains(name)) {
-                continue;
-            }
             let opened = async {
                 let target = binding.forward_target().ok_or_else(|| {
                     io::Error::new(
@@ -635,7 +577,7 @@ impl TunnelListeners {
                 Err(error) => {
                     if let Some(name) = name {
                         eprintln!("Listener {name} listen err: {error}");
-                        failed_names.insert(name.clone());
+                        return false;
                     } else {
                         eprintln!("Start tunnel {} error: {error}", binding.target_label());
                     }
@@ -650,6 +592,7 @@ impl TunnelListeners {
             );
             self.tasks.insert(binding, task);
         }
+        true
     }
 }
 
@@ -815,7 +758,11 @@ impl Executor {
         let mut named_proxy = named_proxy::ProxyListeners::default();
         named_proxy
             .update(
-                config.named_proxy,
+                NamedInbounds {
+                    proxies: config.named_proxy,
+                    tunnels: config.named_tunnels,
+                    redirects: config.named_transparent,
+                },
                 &raw,
                 rx.clone(),
                 &home,
@@ -855,15 +802,7 @@ impl Executor {
         let mut tun = tun::TunSlot::default();
         tun.update(&raw, rx.clone()).await;
         let mut tunnels = TunnelListeners::default();
-        tunnels
-            .update(
-                config.tunnels,
-                config.named_tunnels,
-                config.named_transparent,
-                rx,
-                &udp_sessions,
-            )
-            .await;
+        tunnels.update(config.tunnels, rx, &udp_sessions).await;
         cache.set_store_selected(sender.borrow().running.raw.profile.store_selected);
         let executor = Self {
             live: sender,
@@ -1014,11 +953,15 @@ impl Executor {
         // updateListeners, even when no top-level ports will be changed.
         let firewall = cfg!(target_os = "linux")
             && (old.raw.iptables.enable || live.running.raw.iptables.enable);
+        let named = NamedInbounds {
+            proxies: config.named_proxy,
+            tunnels: config.named_tunnels,
+            redirects: config.named_transparent,
+        };
         let named = if firewall {
-            Some(config.named_proxy)
+            Some(named)
         } else {
-            self.update_named_proxies(config.named_proxy, &live.running.raw)
-                .await;
+            self.update_named_proxies(named, &live.running.raw).await;
             None
         };
         self.replace_listeners(listeners, live, true, reload_global_proxies)
@@ -1040,13 +983,7 @@ impl Executor {
         self.tunnels
             .lock()
             .await
-            .update(
-                config.tunnels,
-                config.named_tunnels,
-                config.named_transparent,
-                self.live.subscribe(),
-                &self.udp_sessions,
-            )
+            .update(config.tunnels, self.live.subscribe(), &self.udp_sessions)
             .await;
         drop(forwarding);
         old.tunnel.stop_provider_updates();
@@ -1062,11 +999,7 @@ impl Executor {
         });
     }
 
-    async fn update_named_proxies(
-        &self,
-        listeners: Vec<mahoro_core::config::NamedProxyConfig>,
-        settings: &Arc<RawConfig>,
-    ) {
+    async fn update_named_proxies(&self, listeners: NamedInbounds, settings: &Arc<RawConfig>) {
         self.named_proxy
             .lock()
             .await

@@ -17,13 +17,13 @@ pub struct NamedListenerConfig {
 }
 
 /// Transparent proxy listener declared under `listeners:`.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct NamedTransparentConfig {
     pub listener: NamedListenerConfig,
     pub kind: NamedTransparentKind,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NamedTransparentKind {
     Redir,
     TProxy { udp: bool },
@@ -50,7 +50,7 @@ impl NamedTransparentConfig {
 }
 
 /// A fixed-target listener declared under `listeners:`.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct NamedTunnelConfig {
     pub name: String,
     pub listen: String,

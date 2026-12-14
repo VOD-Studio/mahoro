@@ -1,3 +1,4 @@
+mod forwarding;
 mod hysteria2;
 mod kcptun;
 mod realm;
@@ -54,6 +55,7 @@ use super::{BoundListener, ListenerTransport, Live, bind_endpoint, named_endpoin
 #[derive(Default)]
 pub(super) struct ProxyListeners {
     entries: HashMap<String, ActiveProxyListener>,
+    forwards: HashMap<String, forwarding::ForwardListener>,
     // Mihomo retains a closed listener's config when its replacement cannot start.
     closed_configs: HashMap<String, Arc<NamedProxyConfig>>,
     mieru_replay: ServerReplay,
@@ -365,18 +367,29 @@ impl ActiveProxyListener {
 }
 
 impl ProxyListeners {
+    async fn close_proxy(&mut self, name: &str) {
+        if let Some(previous) = self.entries.remove(name) {
+            // Keep the old configuration until the replacement has started.
+            self.closed_configs
+                .insert(name.to_owned(), previous.config.clone());
+            previous.close().await;
+        }
+    }
+
     pub(super) async fn update(
         &mut self,
-        listeners: Vec<NamedProxyConfig>,
+        listeners: super::NamedInbounds,
         settings: &Arc<RawConfig>,
         live: watch::Receiver<Arc<Live>>,
         home: &Path,
         udp_sessions: &SocksUdpSessions,
         logs: &mpsc::Sender<(LogLevel, String)>,
     ) {
-        let mut desired = HashSet::with_capacity(listeners.len());
+        let mut desired = HashSet::with_capacity(
+            listeners.proxies.len() + listeners.tunnels.len() + listeners.redirects.len(),
+        );
         let options = settings.tcp_listen_options();
-        'listeners: for config in listeners {
+        'listeners: for config in listeners.proxies {
             let name = &config.listener.name;
             desired.insert(name.clone());
             if self
@@ -390,12 +403,11 @@ impl ProxyListeners {
                 .entries
                 .get(name)
                 .is_some_and(|old| old.config.as_ref() != &config);
-            if replacing && let Some(previous) = self.entries.remove(name) {
-                // PatchInboundListeners closes the previous service but only
-                // overwrites its configuration after the new one starts.
-                self.closed_configs
-                    .insert(name.clone(), previous.config.clone());
-                previous.close().await;
+            if replacing {
+                self.close_proxy(name).await;
+            }
+            if let Some(forward) = self.forwards.get_mut(name) {
+                forward.close().await;
             }
             let active = match self.entries.entry(name.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -789,6 +801,36 @@ impl ProxyListeners {
                 self.entries.remove(&name);
             } else {
                 self.closed_configs.remove(&base.name);
+                self.forwards.remove(&base.name);
+            }
+        }
+
+        let forwards = listeners
+            .tunnels
+            .into_iter()
+            .map(forwarding::Config::Tunnel)
+            .chain(
+                listeners
+                    .redirects
+                    .into_iter()
+                    .map(forwarding::Config::Transparent),
+            );
+        for config in forwards {
+            let name = config.name();
+            desired.insert(name.to_owned());
+            self.close_proxy(name).await;
+            if let Some(previous) = self.forwards.get_mut(name) {
+                if previous.config == config {
+                    previous.start(options, live.clone(), udp_sessions).await;
+                    continue;
+                }
+                previous.close().await;
+            }
+            let mut next = forwarding::ForwardListener::new(config);
+            if next.start(options, live.clone(), udp_sessions).await {
+                let name = next.config.name();
+                self.closed_configs.remove(name);
+                self.forwards.insert(name.to_owned(), next);
             }
         }
 
@@ -796,6 +838,9 @@ impl ProxyListeners {
         // Renaming onto the same address can therefore require a second reload.
         self.closed_configs.retain(|name, _| desired.contains(name));
         for (_, previous) in self.entries.extract_if(|name, _| !desired.contains(name)) {
+            previous.close().await;
+        }
+        for (_, mut previous) in self.forwards.extract_if(|name, _| !desired.contains(name)) {
             previous.close().await;
         }
     }

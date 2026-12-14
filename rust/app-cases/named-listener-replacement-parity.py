@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import runpy
 import socket
+import socketserver
 import tempfile
 
 
@@ -19,6 +20,7 @@ def profiles(tls):
     uuid = {"username": "fixture", "uuid": "2d4347f3-6704-4617-bff0-7fcce4d02b31"}
     users = {"users": {"fixture": "local"}}
     return {
+        "tunnel": {"target": f"{local}:1", "network": ["tcp"]},
         "http": {}, "socks": {"udp": False}, "mixed": {"udp": False},
         "trojan": {"users": [identity], "allow-insecure": True},
         "vmess": {"users": [uuid]}, "vless": {"users": [uuid], "allow-insecure": True},
@@ -103,17 +105,94 @@ def exercise(binary, options, fallback):
     print(f"{binary}: {len(options)} named listeners, twelve lifecycle checks each", flush=True)
 
 
+def exercise_handoffs(binary, fallback):
+    control, mixed, port, conflict = free_ports(4)
+    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    count = 0
+    with hy["serving"](socketserver.ThreadingTCPServer((local, 0), hy["TcpEcho"])) as target:
+        base = {"mixed-port": mixed, "log-level": "warning", "rules": ["MATCH,REJECT"]}
+        shared = {"name": "shared", "listen": local, "port": port}
+        forward = shared | {"type": "tunnel", "target": f"{local}:{target}", "network": ["tcp"], "proxy": "DIRECT"}
+        proxy = shared | {"type": "socks", "udp": False}
+
+        def payload(listener=None, *, top=False):
+            entries = [listener] if listener else []
+            return json.dumps(base | {"socks-port": port if top else 0, "listeners": entries})
+
+        def change(listener=None, *, top=False):
+            config = payload(listener, top=top)
+            status, _, result = request(control, "PUT", "/configs?force=true", {"payload": config})
+            assert status == 204, (binary, config, status, result)
+
+        def verify(kind, *, top=False):
+            nonlocal count
+            status, _, settings = request(control, "GET", "/configs")
+            assert status == 200 and settings["socks-port"] == (port if top else 0), (binary, count, settings)
+            with socket.socket() as tcp:
+                tcp.settimeout(2)
+                connected = tcp.connect_ex((local, port)) == 0
+                assert connected == bool(kind), (binary, count, connected, kind)
+                if connected:
+                    tcp.sendall(b"\x05\x01\x00")
+                    assert hy["read"](tcp, 2) == (b"\x05\x01" if kind == "tunnel" else b"\x05\x00")
+            count += 1
+
+        with daemon(binary, payload(forward, top=True), control, mixed, env=env):
+            verify("tunnel")
+            change(top=True)
+            verify("socks", top=True)
+            change(forward)
+            verify(None)
+            change(forward)
+            verify("tunnel")
+            # A same-name transition closes the old socket first.
+            change(proxy)
+            verify("socks")
+            change(forward)
+            verify("tunnel")
+            # A changed name is tried before the previous socket is removed.
+            renamed = proxy | {"name": "renamed"}
+            change(renamed)
+            verify(None)
+            change(renamed)
+            verify("socks")
+            change(forward)
+            verify(None)
+            change(forward)
+            verify("tunnel")
+            with socket.create_server((local, conflict)):
+                change(proxy | {"port": conflict})
+                verify(None)
+                change(forward)
+                verify(None)
+                change(proxy)
+                verify("socks")
+                change(forward | {"port": conflict})
+                verify(None)
+                change(proxy)
+                verify(None)
+            change(forward)
+            verify("tunnel")
+    assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+    print(f"{binary}: {count} live handoffs between top-level SOCKS, named SOCKS and named tunnel", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
     parser.add_argument("--front-door")
+    parser.add_argument("--transparent", action="store_true", help="also test Redir and TProxy in a Linux namespace")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-replacement-") as directory:
         cert, key = hy["certificate"](directory)
         options = profiles({"certificate": cert.read_text(), "private-key": key.read_text()})
+        if args.transparent:
+            options.update({"redir": {}, "tproxy": {"udp": False}})
         for path in filter(None, (args.original, args.build, args.front_door)):
-            exercise(str(Path(path).resolve(strict=True)), options, Path(directory, "fallback.log"))
+            binary, fallback = str(Path(path).resolve(strict=True)), Path(directory, "fallback.log")
+            exercise(binary, options, fallback)
+            exercise_handoffs(binary, fallback)
 
 
 if __name__ == "__main__":
