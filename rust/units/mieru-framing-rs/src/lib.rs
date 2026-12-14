@@ -5,6 +5,7 @@ pub mod tcp_carrier;
 pub mod tcp_metadata;
 pub mod tcp_mux;
 pub mod tcp_session;
+pub mod traffic;
 pub mod udp_header;
 
 use std::io;

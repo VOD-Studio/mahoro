@@ -250,3 +250,18 @@ sed -n 's/^LOW_ENTROPY //p' "$scratch/entropy.log" > "$scratch/go-low-entropy.tx
 cmp "$unit_root/go-low-entropy.txt" "$scratch/go-low-entropy.txt"
 cargo test --manifest-path "$unit_root/Cargo.toml" low_entropy
 ```
+
+## Traffic pattern defaults
+
+The traffic pattern oracle checks explicit zero values, omitted fields, signed seeds and unlock mode against Mieru's effective protobuf settings. It uses the same isolated module as the metadata checks.
+
+```sh
+cp "$unit_root/tests/reference_traffic_test.go" "$scratch/reference/pkg/protocol/"
+(cd reference/mihomo &&
+    go test -mod=readonly -modfile "$scratch/mihomo.mod" -count=1 -v \
+      -run '^TestMahoroMieruTrafficPatterns$' github.com/enfein/mieru/v3/pkg/protocol) \
+    > "$scratch/traffic.log"
+sed -n 's/^TRAFFIC //p' "$scratch/traffic.log" > "$scratch/go-traffic.txt"
+cmp "$unit_root/go-traffic.txt" "$scratch/go-traffic.txt"
+cargo test --manifest-path "$unit_root/Cargo.toml" traffic
+```
