@@ -186,6 +186,9 @@ func verifyPolicy(enabled bool, selected map[int]bool) {
 		if !strings.Contains(routes, p.target) || !strings.Contains(routes, "dev "+configured) {
 			panic("missing peer route: " + routes)
 		}
+		if strings.Contains(routes, " via ") {
+			panic("Android TUN routes must use the device directly: " + routes)
+		}
 		for uid, include := range selected {
 			bypass := false
 			for _, match := range uidRange.FindAllStringSubmatch(rules, -1) {

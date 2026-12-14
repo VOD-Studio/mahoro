@@ -195,7 +195,13 @@ impl TunRoutes {
             .into_iter()
             .filter_map(|(ipv4, address)| address.map(|&address| (ipv4, address)))
             .flat_map(|(ipv4, address)| {
-                let gateway = next_address_on_link(address);
+                // Android routes directly to the TUN interface. Only the
+                // Linux backend uses the next on-link address as a gateway.
+                let gateway = if cfg!(target_os = "android") {
+                    None
+                } else {
+                    next_address_on_link(address)
+                };
                 prefixes::route_destinations(ipv4, include, exclude)
                     .into_iter()
                     .map(move |destination| (destination, gateway))
@@ -446,7 +452,7 @@ fn socket_family_unavailable(family: AddressFamily) -> bool {
         .is_err_and(|error| error.raw_os_error() == Some(libc::EAFNOSUPPORT))
 }
 
-/// The gateway and DNS address used by sing-tun for the first prefix in each family.
+/// The next address on a link, used for DNS and for Linux TUN gateways.
 pub fn next_address_on_link(net: IpNet) -> Option<IpAddr> {
     let next = match net.addr() {
         IpAddr::V4(ip) => IpAddr::V4(Ipv4Addr::from_bits(ip.to_bits().checked_add(1)?)),
