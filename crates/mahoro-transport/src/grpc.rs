@@ -7,13 +7,13 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::StreamExt as _;
 use h2::client::ResponseFuture;
 use h2::{RecvStream, SendStream, server};
-use http::header::{CONTENT_TYPE, TE, USER_AGENT, X_CONTENT_TYPE_OPTIONS};
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE, DATE, TE, USER_AGENT, X_CONTENT_TYPE_OPTIONS};
 use http::{
     HeaderMap, HeaderValue, Method, Request, Response as HttpResponse, StatusCode, Uri, Version,
 };
@@ -135,7 +135,11 @@ impl GrpcClient {
             _active: active,
         };
         Ok((
-            GrpcStream::new(send, Response::Waiting(response), Some(lease)),
+            GrpcStream::new(
+                Sender::Streaming(send),
+                Response::Waiting(response),
+                Some(lease),
+            ),
             peer,
         ))
     }
@@ -321,11 +325,12 @@ where
             }
             continue;
         }
-        let response = response(());
-        if let Ok(send) = reply.send_response(response, false) {
-            let receive = Response::Reading(ReceiveBody::new(request.into_body()));
-            streams.spawn(handle(GrpcStream::new(send, receive, None)));
-        }
+        let receive = Response::Reading(ReceiveBody::new(request.into_body()));
+        streams.spawn(handle(GrpcStream::new(
+            Sender::Pending(reply),
+            receive,
+            None,
+        )));
     };
     // Let the proxy handlers observe the connection ending and unregister their statistics.
     streams.detach_all();
@@ -364,7 +369,6 @@ where
     F: FnOnce(HttpGrpcStream) -> Fut,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let http1 = matches!(request.version(), Version::HTTP_10 | Version::HTTP_11);
     let (body, mut response_body) = ServerStream::from_body(request.into_body());
     let stream = HttpGrpcStream {
         body,
@@ -372,9 +376,6 @@ where
         remaining: 0,
     };
     tokio::spawn(handler(stream));
-    if !http1 {
-        return response(response_body.boxed_unsync());
-    }
     // net/http buffers the status until Gun flushes its first write. A handler
     // that finishes without writing responds with Content-Length: 0 instead.
     let Some(first) = response_body.frame().await else {
@@ -517,8 +518,48 @@ impl MessageHeader {
     }
 }
 
+// Like net/http, keep the 200 status buffered until the handler flushes its
+// first Gun message or returns. Clients already opened their request stream.
+enum Sender {
+    Pending(server::SendResponse<Bytes>),
+    Streaming(SendStream<Bytes>),
+}
+
+impl Sender {
+    fn start(&mut self, end_stream: bool) -> io::Result<&mut SendStream<Bytes>> {
+        if let Self::Pending(reply) = self {
+            let mut headers = response(());
+            if end_stream {
+                headers
+                    .headers_mut()
+                    .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+            }
+            let date = httpdate::fmt_http_date(SystemTime::now());
+            headers
+                .headers_mut()
+                .insert(DATE, HeaderValue::from_str(&date).unwrap());
+            *self = Self::Streaming(
+                reply
+                    .send_response(headers, end_stream)
+                    .map_err(io::Error::other)?,
+            );
+        }
+        let Self::Streaming(stream) = self else {
+            unreachable!()
+        };
+        Ok(stream)
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        match self {
+            Self::Pending(_) => self.start(true).map(|_| ()),
+            Self::Streaming(send) => send.send_data(Bytes::new(), true).map_err(io::Error::other),
+        }
+    }
+}
+
 pub struct GrpcStream {
-    send: SendStream<Bytes>,
+    send: Sender,
     receive: Response,
     header: MessageHeader,
     remaining: usize,
@@ -528,7 +569,7 @@ pub struct GrpcStream {
 }
 
 impl GrpcStream {
-    fn new(send: SendStream<Bytes>, receive: Response, lease: Option<GrpcLease>) -> Self {
+    fn new(send: Sender, receive: Response, lease: Option<GrpcLease>) -> Self {
         Self {
             send,
             receive,
@@ -549,7 +590,7 @@ impl GrpcStream {
 impl Drop for GrpcStream {
     fn drop(&mut self) {
         if self.lease.is_none() && !self.shutdown {
-            let _ = self.send.send_data(Bytes::new(), true);
+            let _ = self.send.finish();
         }
     }
 }
@@ -631,15 +672,11 @@ impl AsyncWrite for GrpcStream {
             return Poll::Ready(Ok(0));
         }
         let wanted = input.len().min(WRITE_CHUNK - FRAME_OVERHEAD);
-        let capacity = ready!(poll_send_capacity(
-            &mut self.send,
-            cx,
-            wanted + FRAME_OVERHEAD
-        ))?;
+        let send = self.send.start(false)?;
+        let capacity = ready!(poll_send_capacity(send, cx, wanted + FRAME_OVERHEAD))?;
         // h2 buffers the few extra bytes when the window only fits part of the header.
         let length = wanted.min(capacity.saturating_sub(FRAME_OVERHEAD).max(1));
-        self.send
-            .send_data(encode_frame(&input[..length]), false)
+        send.send_data(encode_frame(&input[..length]), false)
             .map_err(io::Error::other)?;
         Poll::Ready(Ok(length))
     }
@@ -650,9 +687,7 @@ impl AsyncWrite for GrpcStream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.shutdown {
-            self.send
-                .send_data(Bytes::new(), true)
-                .map_err(io::Error::other)?;
+            self.send.finish()?;
             self.shutdown = true;
         }
         Poll::Ready(Ok(()))
@@ -726,6 +761,41 @@ mod tests {
         client.read_exact(&mut header).await.unwrap();
         assert_eq!(header[3], 4, "expected initial SETTINGS");
         task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn response_waits_for_the_handler_and_empty_calls_end_in_headers() {
+        let (client, server) = tokio::io::duplex(4096);
+        let server = tokio::spawn(serve_grpc(server, "Gun", |mut stream| async move {
+            if let Ok(byte) = stream.read_u8().await {
+                stream.write_u8(byte).await.unwrap();
+            }
+        }));
+        let (mut client, connection) = h2::client::handshake(client).await.unwrap();
+        let driver = tokio::spawn(connection);
+        for data in [None, Some(b'A')] {
+            let request = Request::post("http://localhost/Gun/Tun")
+                .header(CONTENT_TYPE, "application/grpc")
+                .body(())
+                .unwrap();
+            let (mut result, mut send) = client.send_request(request, false).unwrap();
+            assert!(timeout(Duration::from_secs(1), &mut result).await.is_err());
+            let body = data.map_or_else(Bytes::new, |byte| encode_frame(&[byte]));
+            send.send_data(body.clone(), true).unwrap();
+            let response = result.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[CONTENT_TYPE], "application/grpc");
+            assert!(response.headers().contains_key(DATE));
+            if data.is_some() {
+                assert!(!response.headers().contains_key(CONTENT_LENGTH));
+                assert_eq!(response.into_body().data().await.unwrap().unwrap(), body);
+            } else {
+                assert_eq!(response.headers()[CONTENT_LENGTH], "0");
+                assert!(response.body().is_end_stream());
+            }
+        }
+        server.abort();
+        driver.abort();
     }
 
     #[tokio::test]
