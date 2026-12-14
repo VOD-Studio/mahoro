@@ -77,6 +77,9 @@ func checkConcurrency(ctx context.Context, config *tls.Config, address, banner, 
 		return err
 	}
 	defer conn.CloseWithError(0, "")
+	if len(config.EncryptedClientHelloConfigList) > 0 && !conn.ConnectionState().TLS.ECHAccepted {
+		return errors.New("initial QUIC handshake did not accept ECH")
+	}
 	select {
 	case p := <-params:
 		if p.InitialMaxStreamsBidi != 1<<60 || p.InitialMaxStreamsUni != 100 || p.MaxIdleTimeout != 74*time.Second ||
@@ -246,6 +249,9 @@ func checkEarly(config *tls.Config, address, host, auth string, expected int) er
 	if state := conn.ConnectionState(); !state.Used0RTT || !state.TLS.DidResume || !gate.holding.Load() {
 		return errors.New("CONNECT was not carried in an accepted 0-RTT flight")
 	}
+	if len(config.EncryptedClientHelloConfigList) > 0 && !conn.ConnectionState().TLS.ECHAccepted {
+		return errors.New("resumed QUIC handshake did not accept ECH")
+	}
 	if host != "_check" {
 		banner := "SSH-2.0-VISION-TEST\r\n"
 		data := make([]byte, len(banner))
@@ -310,6 +316,13 @@ func run(address, sni, certificate, banner string, identity []string) error {
 		return errors.New("invalid fixture certificate")
 	}
 	config := &tls.Config{ServerName: sni, RootCAs: roots, NextProtos: []string{"h3"}}
+	if encoded := os.Getenv("TRUSTTUNNEL_ECH_CONFIG"); encoded != "" {
+		config.MinVersion = tls.VersionTLS13
+		config.EncryptedClientHelloConfigList, err = base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return err
+		}
+	}
 	if len(identity) != 0 {
 		if err := checkClientCertificateRequired(config, address); err != nil {
 			return err
