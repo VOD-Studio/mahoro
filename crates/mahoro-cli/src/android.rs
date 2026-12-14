@@ -12,12 +12,13 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread;
 
 use mahoro_api::ConfigRuntime;
 use mahoro_common::metadata::Network;
 use mahoro_core::process::{PackageNameResolver, set_package_name_resolver};
+use mahoro_dns::resolver::DnsResolver;
 use mahoro_net::dialer::{SocketProtector, set_socket_protector};
 use tokio::sync::oneshot;
 
@@ -29,12 +30,13 @@ use crate::{
 struct Service {
     shutdown: oneshot::Sender<()>,
     worker: thread::JoinHandle<Result<(), String>>,
+    resolver: Weak<DnsResolver>,
 }
 
 static SERVICE: Mutex<Option<Service>> = Mutex::new(None);
 
 struct Control {
-    ready: mpsc::SyncSender<()>,
+    ready: mpsc::SyncSender<Weak<DnsResolver>>,
     shutdown: oneshot::Receiver<()>,
 }
 
@@ -50,7 +52,9 @@ impl DaemonControl for Control {
         if !servers.bound_all(&executor.current().raw) {
             return Err("Could not bind the application controller".to_owned());
         }
-        self.ready.send(()).map_err(|error| error.to_string())
+        self.ready
+            .send(Arc::downgrade(executor.current().tunnel.resolver()))
+            .map_err(|error| error.to_string())
     }
 
     async fn next(&mut self) -> Result<DaemonSignal, String> {
@@ -186,13 +190,29 @@ fn start(
     else {
         return -libc::EAGAIN;
     };
-    if startup.recv().is_err() {
+    let Ok(resolver) = startup.recv() else {
         if let Ok(Err(error)) = worker.join() {
             crate::log_line("error", &error);
         }
         return -libc::EIO;
-    }
-    *service = Some(Service { shutdown, worker });
+    };
+    *service = Some(Service {
+        shutdown,
+        worker,
+        resolver,
+    });
+    0
+}
+
+fn flush_dns() -> i32 {
+    let Ok(service) = SERVICE.try_lock() else {
+        return -libc::EBUSY;
+    };
+    let resolver = service
+        .as_ref()
+        .and_then(|service| service.resolver.upgrade());
+    drop(service);
+    DnsResolver::flush_cache_with_default_resolver(resolver.as_deref());
     0
 }
 
@@ -204,7 +224,10 @@ fn stop() -> i32 {
     let Ok(mut service) = SERVICE.try_lock() else {
         return -libc::EBUSY;
     };
-    let Some(Service { shutdown, worker }) = service.take() else {
+    let Some(Service {
+        shutdown, worker, ..
+    }) = service.take()
+    else {
         return 0;
     };
     let _ = shutdown.send(());

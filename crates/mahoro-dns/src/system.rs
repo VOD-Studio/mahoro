@@ -3,7 +3,9 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+#[cfg(not(all(target_os = "android", feature = "android-cmfa")))]
+use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -14,6 +16,18 @@ const DNS_PORT: u16 = 53;
 const SYSTEM_DNS_DELETE_TIMES: u8 = 12;
 
 static BLACKLIST: LazyLock<RwLock<HashMap<SocketAddr, usize>>> = LazyLock::new(RwLock::default);
+
+#[cfg(all(target_os = "android", feature = "android-cmfa"))]
+static ANDROID_SERVERS: RwLock<Vec<SocketAddr>> = RwLock::new(Vec::new());
+
+/// Replace the nameservers supplied by the Android VPN host. The pinned CMFA
+/// interface keeps existing DNS cache entries until a separate flush request.
+#[cfg(all(target_os = "android", feature = "android-cmfa"))]
+pub fn update_system_dns(servers: Vec<SocketAddr>) {
+    *ANDROID_SERVERS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = servers;
+}
 
 /// Excludes an active TUN interface's DNS addresses from new system DNS discovery.
 ///
@@ -104,6 +118,16 @@ impl SystemDns {
     }
 
     pub(crate) async fn servers(&self) -> io::Result<Arc<[SocketAddr]>> {
+        // CMFA receives network changes directly from the embedding host.
+        // It bypasses the discovery timer and interface blacklist.
+        if cfg!(all(target_os = "android", feature = "android-cmfa")) {
+            let addresses = read_system_dns()?;
+            return Ok(if addresses.is_empty() {
+                self.defaults.clone()
+            } else {
+                addresses.into()
+            });
+        }
         let mut state = self.state.lock().await;
         if state
             .refreshed_at
@@ -135,7 +159,15 @@ impl SystemDns {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(target_os = "android", feature = "android-cmfa"))]
+fn read_system_dns() -> io::Result<Vec<SocketAddr>> {
+    Ok(ANDROID_SERVERS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone())
+}
+
+#[cfg(not(any(windows, all(target_os = "android", feature = "android-cmfa"))))]
 fn read_system_dns() -> io::Result<Vec<SocketAddr>> {
     use std::net::{Ipv6Addr, ToSocketAddrs};
 

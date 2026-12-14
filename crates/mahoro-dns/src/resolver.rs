@@ -735,6 +735,18 @@ impl DnsResolver {
         self.bootstrap.doh_plain.reset();
     }
 
+    /// Android's separate network-change notification flushes the default
+    /// resolver and process system cache, then drops pooled DNS connections.
+    #[cfg(all(target_os = "android", feature = "android-cmfa"))]
+    pub fn flush_cache_with_default_resolver(current: Option<&Self>) {
+        if let Some(resolver) = current {
+            resolver.flush_cache();
+            resolver.reset_connections();
+        } else if let Some(cache) = SYSTEM_RESPONSE_CACHE.get() {
+            cache.clear();
+        }
+    }
+
     /// Updates the socket policy for new upstream connections across linked resolvers.
     pub fn set_dial_options(&self, options: DialOptions) {
         *self

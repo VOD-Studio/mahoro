@@ -11,6 +11,9 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[features]
+android-cmfa = []
+
 [dependencies]
 base64 = "0.22"
 getrandom = "0.4"

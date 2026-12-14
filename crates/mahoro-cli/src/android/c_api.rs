@@ -78,3 +78,48 @@ pub unsafe extern "C" fn mahoro_android_start(
 pub extern "C" fn mahoro_android_stop() -> i32 {
     catch_unwind(super::stop).unwrap_or(-libc::EIO)
 }
+
+/// Atomically replace the Android host's system DNS endpoints.
+///
+/// # Safety
+///
+/// For nonzero `count`, `servers` must point to an array of `count` readable
+/// pointers to NUL-terminated strings for the duration of this call.
+#[expect(unsafe_code, reason = "checked C ABI array and string pointers")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mahoro_android_update_system_dns(
+    servers: *const *const c_char,
+    count: usize,
+) -> i32 {
+    catch_unwind(|| {
+        let mut addresses = Vec::new();
+        if count != 0 {
+            if servers.is_null() || count > isize::MAX as usize / size_of::<*const c_char>() {
+                return -libc::EINVAL;
+            }
+            // SAFETY: the host lends the checked array and each non-null string
+            // through this call. Only parsed numeric endpoints are retained.
+            for &server in unsafe { std::slice::from_raw_parts(servers, count) } {
+                if server.is_null() {
+                    return -libc::EINVAL;
+                }
+                // SAFETY: the host guarantees termination for each borrowed string.
+                let text = unsafe { CStr::from_ptr(server) };
+                let Some(address) = text.to_str().ok().and_then(|s| s.parse().ok()) else {
+                    return -libc::EINVAL;
+                };
+                addresses.push(address);
+            }
+        }
+        mahoro_dns::update_system_dns(addresses);
+        0
+    })
+    .unwrap_or(-libc::EIO)
+}
+
+/// Flush cached answers and release pooled resolver connections.
+#[expect(unsafe_code, reason = "unique C ABI export")]
+#[unsafe(no_mangle)]
+pub extern "C" fn mahoro_android_flush_dns() -> i32 {
+    catch_unwind(super::flush_dns).unwrap_or(-libc::EIO)
+}

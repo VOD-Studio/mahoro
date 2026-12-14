@@ -54,7 +54,31 @@ and uses the first package the app can see for that UID. Override
 An unavailable UID leaves the flow unattributed. A false result or Java
 exception from `protect` blocks the socket.
 
+## Network changes
+
+Supply the network's DNS servers with `Mahoro.updateSystemDNS(String[])` or
+`mahoro_android_update_system_dns()`. Use numeric endpoints with ports, such
+as `192.0.2.1:53` or `[2001:db8::1]:53`. The host can replace the list before
+startup and while the service is running. The list belongs to the process
+and persists across service restarts. An empty list clears it. With no
+servers, an explicit `system` upstream has no DNS targets. The implicit
+system resolver used when the profile disables DNS keeps its defaults.
+
+Replacing the list leaves cached answers in place. To discard cached
+answers and close pooled resolver connections on a network change, call
+`Mahoro.flushDNS()` or `mahoro_android_flush_dns()` separately.
+
 ## Emulator check
+
+For DNS replacement and connection reset, run this from the repository
+root on a disposable rooted emulator. The probe builds the pinned Go CMFA
+resolver and compares it with both host APIs inside private networks.
+
+```sh
+python3 rust/app-cases/android-dns-parity.py --serial "$ANDROID_SERIAL" \
+    --cc "$CC_x86_64_linux_android" --library "$LIBMAHORO" \
+    --android-jar "$ANDROID_JAR" --d8 "$D8"
+```
 
 Use a disposable rooted emulator with `adb root`, a pinned Android Mihomo
 binary built with `with_gvisor,cmfa`, and Rust binaries built with

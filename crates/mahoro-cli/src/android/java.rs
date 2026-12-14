@@ -6,7 +6,7 @@ use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use jni::errors::{Result, ThrowRuntimeExAndDefault};
-use jni::objects::{JByteArray, JClass, JObject, JString};
+use jni::objects::{IntoAuto as _, JByteArray, JClass, JObject, JObjectArray, JString};
 use jni::sys::jint;
 use jni::{EnvUnowned, JValue, jni_sig, jni_str};
 
@@ -114,5 +114,52 @@ pub extern "system" fn Java_org_mahoro_android_Mahoro_stop<'local>(
 ) -> jint {
     caller
         .with_env(|_| -> Result<_> { Ok(super::stop()) })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[expect(
+    unsafe_code,
+    reason = "JNI export with the declared static method signature"
+)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_mahoro_android_Mahoro_updateSystemDNS<'local>(
+    mut caller: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    servers: JObjectArray<'local, JString<'local>>,
+) -> jint {
+    caller
+        .with_env(|env| -> Result<_> {
+            if servers.is_null() {
+                return Ok(-libc::EINVAL);
+            }
+            let mut addresses = Vec::new();
+            for index in 0..servers.len(env)? {
+                let server = servers.get_element(env, index)?;
+                let server = server.auto();
+                if server.is_null() {
+                    return Ok(-libc::EINVAL);
+                }
+                let Ok(address) = server.try_to_string(env)?.parse() else {
+                    return Ok(-libc::EINVAL);
+                };
+                addresses.push(address);
+            }
+            mahoro_dns::update_system_dns(addresses);
+            Ok(0)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[expect(
+    unsafe_code,
+    reason = "JNI export with the declared static method signature"
+)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_mahoro_android_Mahoro_flushDNS<'local>(
+    mut caller: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jint {
+    caller
+        .with_env(|_| -> Result<_> { Ok(super::flush_dns()) })
         .resolve::<ThrowRuntimeExAndDefault>()
 }

@@ -16,6 +16,8 @@ pub mod server;
 mod system;
 
 pub use system::SystemDnsBlacklist;
+#[cfg(all(target_os = "android", feature = "android-cmfa"))]
+pub use system::update_system_dns;
 pub mod upstream;
 mod wire_cache;
 

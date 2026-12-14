@@ -29,6 +29,16 @@ int32_t mahoro_android_start(const char *home, const uint8_t *config, size_t len
                              int32_t tun_fd, mahoro_protect_fn protect, mahoro_owner_fn owner);
 int32_t mahoro_android_stop(void);
 
+/* Each server is a numeric endpoint such as "192.0.2.1:53" or
+ * "[2001:db8::1]:53". The list is copied and replaces the process-wide
+ * system DNS list. A zero count clears it and permits a NULL pointer.
+ * On invalid input the function returns -EINVAL and retains the old list. */
+int32_t mahoro_android_update_system_dns(const char *const *servers, size_t count);
+
+/* Drop cached DNS answers and release pooled connections after a network change.
+ * This call is separate from replacing the system DNS list. */
+int32_t mahoro_android_flush_dns(void);
+
 #ifdef __cplusplus
 }
 #endif

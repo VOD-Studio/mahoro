@@ -69,4 +69,14 @@ public final class Mahoro {
 
     /** Stop the service and release all callback references. Call on a background thread. */
     public static native int stop();
+
+    /**
+     * Replace the process-wide system DNS list with numeric socket addresses such as
+     * "192.0.2.1:53" and "[2001:db8::1]:53". An empty array clears the list.
+     * Returns zero on success or a negative errno with the previous list unchanged.
+     */
+    public static native int updateSystemDNS(String[] servers);
+
+    /** Drop cached answers and pooled DNS connections. Returns zero or a negative errno. */
+    public static native int flushDNS();
 }
