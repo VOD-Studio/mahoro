@@ -1,6 +1,6 @@
 # App replay
 
-Build: `target/acceptance/prog1/mihomo`
+Build: `rust/app/target/debug/mihomo`
 
 Passed: 20/20
 
