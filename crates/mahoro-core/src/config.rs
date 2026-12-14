@@ -42,6 +42,7 @@ mod named_sudoku;
 mod named_tuic;
 mod named_tun;
 mod named_tunnel;
+mod provider_fields;
 mod proxy_fields;
 pub(crate) mod string_list;
 mod tun;
@@ -1130,6 +1131,7 @@ fn validate_proxies(
         raw.proxy_providers.keys().map(String::as_str),
     )
     .map_err(ConfigError::ReferenceDiagnostic)?;
+    provider_fields::proxies(raw)?;
     adapters.extend(groups.names().map(str::to_owned));
 
     // The default group is synthesized after the user-supplied proxies and
@@ -1214,6 +1216,8 @@ fn parse_with_home(buf: &[u8], home: Option<&Path>) -> Result<ValidatedConfig, C
             )));
         }
     }
+
+    provider_fields::rules(&raw).map_err(ConfigError::ReferenceDiagnostic)?;
 
     if !raw.ipv6 || !system_has_ipv6() {
         raw.dns.fake_ip_range6.clear();

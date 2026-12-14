@@ -156,7 +156,8 @@ impl ProxyProvider {
     ) -> Result<Self, ConfigError> {
         let decoder = StructureDecoder::new_weak(definition);
         let vehicle = string(&decoder, "type")?;
-        let parser = ProxyParser::parse(&decoder, home)?;
+        let parser =
+            ProxyParser::parse(&decoder, home).map_err(ConfigError::ReferenceDiagnostic)?;
         let payload = proxy_maps(decoder.get("payload"))?.unwrap_or_default();
         let (source, proxies, updated_at) = match vehicle.as_str() {
             "inline" => (
@@ -173,7 +174,8 @@ impl ProxyProvider {
                 let parser = Arc::new(parser);
                 let source = if vehicle == "file" {
                     Source::File {
-                        file: ResourceFile::new(home, Path::new(&string(&decoder, "path")?))?,
+                        file: ResourceFile::new(home, Path::new(&string(&decoder, "path")?))
+                            .map_err(ConfigError::ReferenceDiagnostic)?,
                         parser,
                     }
                 } else {
@@ -723,12 +725,12 @@ impl ProxyParser {
             }
         }
         if proxies.is_empty() {
-            return Err(if self.include.is_empty() {
+            let message = if self.include.is_empty() {
                 "file doesn't have any proxy"
             } else {
                 "doesn't match any proxy, please check your filter"
-            }
-            .into());
+            };
+            return Err(ConfigError::ReferenceDiagnostic(message.to_owned()));
         }
         Ok(proxies.into())
     }
@@ -825,6 +827,7 @@ fn proxy_maps(value: Option<&DynValue>) -> Result<Option<Vec<Definition>>, Strin
             .iter()
             .map(|entry| match entry {
                 DynValue::Map(map) => Ok(map.clone()),
+                DynValue::Null => Ok(Definition::new()),
                 _ => Err("proxy list must contain mappings".to_owned()),
             })
             .collect::<Result<Vec<_>, _>>()

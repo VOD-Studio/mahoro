@@ -599,6 +599,9 @@ impl Tunnel {
                 let message = format!("parse proxy provider {name} error: {error}");
                 match error {
                     ConfigError::NativeProfile(_) => ConfigError::NativeProfile(message),
+                    ConfigError::ReferenceDiagnostic(_) => {
+                        ConfigError::ReferenceDiagnostic(message)
+                    }
                     _ => ConfigError::Validation(message),
                 }
             })?;
