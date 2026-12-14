@@ -546,7 +546,7 @@ impl ProxyListeners {
                     continue;
                 }
                 let address = named_endpoint(&base.listen, port);
-                let bind = || bind_endpoint(&address, transport, base.routing_mark, options);
+                let bind = || bind_endpoint(&address, transport, base.routing_mark as i32, options);
                 let result = bind().await;
                 #[cfg(windows)]
                 let result = if result

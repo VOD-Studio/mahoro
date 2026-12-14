@@ -14,10 +14,12 @@ use super::{ConfigError, diagnostic, listen_address};
 pub struct NamedListenerConfig {
     pub name: String,
     pub listen: String,
+    /// BaseOption compares the decoded text on reload, before expanding ranges.
+    pub port: String,
     pub ports: Vec<RangeInclusive<u16>>,
     pub proxy: String,
     pub rule: String,
-    pub routing_mark: i32,
+    pub routing_mark: isize,
 }
 
 /// Transparent proxy listener declared under `listeners:`.
@@ -58,12 +60,13 @@ impl NamedTransparentConfig {
 pub struct NamedTunnelConfig {
     pub name: String,
     pub listen: String,
+    pub port: String,
     pub ports: Vec<RangeInclusive<u16>>,
     pub network: Vec<String>,
     pub target: String,
     pub proxy: String,
     pub rule: String,
-    pub routing_mark: i32,
+    pub routing_mark: isize,
 }
 
 impl NamedTunnelConfig {
@@ -81,6 +84,7 @@ impl NamedTunnelConfig {
         let NamedListenerConfig {
             name,
             listen,
+            port,
             ports,
             proxy,
             rule,
@@ -89,6 +93,7 @@ impl NamedTunnelConfig {
         Ok(Self {
             name,
             listen,
+            port,
             ports,
             network,
             target,
@@ -137,6 +142,7 @@ impl NamedListenerConfig {
             name,
             listen,
             ports: listener_ports(&port).map_err(invalid)?,
+            port,
             proxy,
             rule,
             routing_mark,
@@ -148,8 +154,9 @@ pub(super) fn decode_udp(fields: &StructureDecoder<'_>) -> Result<bool, String> 
     decode_flag(fields, "udp", true)
 }
 
-fn decode_routing_mark(fields: &StructureDecoder<'_>) -> Result<i32, String> {
-    decode_int(fields, "routing-mark").map(|mark| mark as i32)
+fn decode_routing_mark(fields: &StructureDecoder<'_>) -> Result<isize, String> {
+    // Retain the complete Go int for equality. Only the socket option is 32 bits.
+    decode_int(fields, "routing-mark").map(|mark| mark as isize)
 }
 
 fn listener_ports(raw: &str) -> Result<Vec<RangeInclusive<u16>>, String> {
@@ -188,4 +195,41 @@ fn listener_ports(raw: &str) -> Result<Vec<RangeInclusive<u16>>, String> {
         ports.push(0..=0);
     }
     Ok(ports)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tunnel(port: DynValue, mark: i64) -> NamedTunnelConfig {
+        let fields = IndexMap::from([
+            ("name".to_owned(), DynValue::String("forward".to_owned())),
+            ("port".to_owned(), port),
+            ("network".to_owned(), DynValue::Seq(Vec::new())),
+            (
+                "target".to_owned(),
+                DynValue::String("127.0.0.1:80".to_owned()),
+            ),
+            ("routing-mark".to_owned(), DynValue::Int(mark)),
+        ]);
+        NamedTunnelConfig::parse(0, &fields).unwrap()
+    }
+
+    #[test]
+    fn equality_compares_decoded_port_text_before_range_expansion() {
+        let numeric = tunnel(DynValue::Int(12345), 0);
+        assert_eq!(numeric, tunnel(DynValue::String("12345".to_owned()), 0));
+        let range = tunnel(DynValue::String("12345-12345".to_owned()), 0);
+        assert_eq!(numeric.ports, range.ports);
+        assert_ne!(numeric, range);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn equality_preserves_the_upper_bits_of_a_routing_mark() {
+        let zero = tunnel(DynValue::Int(12345), 0);
+        let high = tunnel(DynValue::Int(12345), 1 << 32);
+        assert_eq!(zero.routing_mark as i32, high.routing_mark as i32);
+        assert_ne!(zero, high);
+    }
 }

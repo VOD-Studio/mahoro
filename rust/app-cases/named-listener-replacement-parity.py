@@ -51,7 +51,7 @@ def listening(entry):
         return probe.connect_ex(address) == 0
 
 
-def exercise(binary, options, fallback):
+def exercise(binary, options, fallback, *, wide_marks=False):
     ctl, mixed, blocked, *ports = free_ports(len(options) + 3)
     base = {"mixed-port": mixed, "log-level": "warning", "rules": ["MATCH,REJECT"]}
     original = [fields | {"type": kind, "name": kind, "port": port, "listen": local}
@@ -65,9 +65,13 @@ def exercise(binary, options, fallback):
         status, _, data = request(ctl, "PUT", "/configs", {"payload": payload(entries)})
         assert status == 204, (binary, status, data)
 
+    count = 0
+
     def verify(phase, expected):
+        nonlocal count
         failures = [entry["name"] for entry in original if listening(entry) != expected]
         assert not failures, (binary, phase, expected, failures)
+        count += 1
 
     env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
     with daemon(binary, payload(original), ctl, mixed, env=env):
@@ -101,15 +105,37 @@ def exercise(binary, options, fallback):
         reload([])
         reload(original)
         verify("previous configuration forgotten after removal", True)
+        reload(broken)
+        verify("failed replacement before port retry", False)
+        reload([entry | {"port": str(entry["port"])} for entry in original])
+        verify("identical decoded port", False)
+        ranges = [entry | {"port": "{0}-{0}".format(entry["port"])} for entry in original]
+        reload(ranges)
+        verify("same port expressed as a range", True)
+        if wide_marks:
+            reload(broken)
+            verify("failed replacement before mark retry", False)
+            reload([entry | {"routing-mark": 1 << 32} for entry in ranges])
+            verify("changed mark with the same low 32 bits", True)
     assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
-    print(f"{binary}: {len(options)} named listeners, twelve lifecycle checks each", flush=True)
+    print(f"{binary}: {len(options)} named listeners, {count} lifecycle checks each", flush=True)
+
+
+class HandoffEcho(hy["TcpEcho"]):
+    def handle(self):
+        # Bound fixture shutdown even if a terminated Wine peer leaves a socket open.
+        self.request.settimeout(3)
+        try:
+            super().handle()
+        except TimeoutError:
+            pass
 
 
 def exercise_handoffs(binary, fallback):
     control, mixed, port, conflict = free_ports(4)
     env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
     count = 0
-    with hy["serving"](socketserver.ThreadingTCPServer((local, 0), hy["TcpEcho"])) as target:
+    with hy["serving"](socketserver.ThreadingTCPServer((local, 0), HandoffEcho)) as target:
         base = {"mixed-port": mixed, "log-level": "warning", "rules": ["MATCH,REJECT"]}
         shared = {"name": "shared", "listen": local, "port": port}
         forward = shared | {"type": "tunnel", "target": f"{local}:{target}", "network": ["tcp"], "proxy": "DIRECT"}
@@ -183,6 +209,7 @@ def main():
     parser.add_argument("--build")
     parser.add_argument("--front-door")
     parser.add_argument("--transparent", action="store_true", help="also test Redir and TProxy in a Linux namespace")
+    parser.add_argument("--wide-marks", action="store_true", help="test 64-bit marks with SO_MARK permission on Linux")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-replacement-") as directory:
         cert, key = hy["certificate"](directory)
@@ -191,7 +218,7 @@ def main():
             options.update({"redir": {}, "tproxy": {"udp": False}})
         for path in filter(None, (args.original, args.build, args.front_door)):
             binary, fallback = str(Path(path).resolve(strict=True)), Path(directory, "fallback.log")
-            exercise(binary, options, fallback)
+            exercise(binary, options, fallback, wide_marks=args.wide_marks)
             exercise_handoffs(binary, fallback)
 
 

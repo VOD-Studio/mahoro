@@ -93,7 +93,7 @@ fn named_tunnel_bindings(listener: &NamedTunnelConfig) -> impl Iterator<Item = T
                     address: address.clone(),
                     destination: TunnelDestination::Fixed(listener.target.clone()),
                     route: route.clone(),
-                    routing_mark: listener.routing_mark,
+                    routing_mark: listener.routing_mark as i32,
                 })
                 .collect::<Vec<_>>()
         })
