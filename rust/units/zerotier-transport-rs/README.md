@@ -12,6 +12,7 @@ functions.
 ```sh
 unit=rust/units/zerotier-transport-rs
 go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/zerotier-tcpfallback.go | cmp - "$unit/tests/records.jsonl"
+go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/zerotier-tcpfallback-session.go | cmp - "$unit/tests/session.jsonl"
 go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/zerotier-transport-config.go | cmp - "$unit/tests/config.jsonl"
 cargo test --locked --manifest-path "$unit/Cargo.toml"
 cargo clippy --locked --manifest-path "$unit/Cargo.toml" --all-targets -- -D warnings

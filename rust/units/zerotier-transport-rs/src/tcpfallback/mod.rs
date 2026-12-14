@@ -6,6 +6,8 @@
 
 mod policy;
 mod record;
+mod session;
+pub use session::{IDLE_TIMEOUT, MAX_QUEUED_BYTES, Session};
 
 pub use policy::{
     CONNECT_AFTER, Decision, FALLBACK_AFTER, Policy, direct_evidence, eligible,

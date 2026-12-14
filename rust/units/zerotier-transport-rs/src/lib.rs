@@ -14,3 +14,9 @@ pub use config::{Config, Interface, InterfaceProvider, LogFunc, LogLevel, TcpFal
 pub use dialer::{Datagram, Dialer, NetDialer, Node, Stream};
 pub use tcpfallback::DEFAULT_RELAY as DEFAULT_TCP_FALLBACK_RELAY;
 pub const ANY_LOCAL_SOCKET: i64 = -1;
+
+fn lock<T>(state: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
