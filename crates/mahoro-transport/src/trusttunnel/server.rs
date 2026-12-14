@@ -142,8 +142,17 @@ const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const HTTP1_DRAIN_LIMIT: u64 = 256 * 1024;
 
 pub async fn serve(
+    io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    handler: Arc<impl Handler>,
+) -> io::Result<()> {
+    serve_until(io, handler, std::future::pending()).await
+}
+
+/// Stop accepting requests on shutdown and allow active CONNECT streams to finish.
+pub async fn serve_until(
     mut io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     handler: Arc<impl Handler>,
+    shutdown: impl Future<Output = ()> + Send,
 ) -> io::Result<()> {
     let mut prefix = Vec::with_capacity(HTTP2_PREFACE.len());
     for &expected in HTTP2_PREFACE {
@@ -153,16 +162,18 @@ pub async fn serve(
         }
         prefix.push(byte[0]);
         if byte[0] != expected {
-            return serve_h1(PrefixedIo::new(io, prefix), handler.as_ref()).await;
+            return serve_h1(PrefixedIo::new(io, prefix), handler.as_ref(), shutdown).await;
         }
     }
-    serve_h2(PrefixedIo::new(io, prefix), handler).await
+    serve_h2(PrefixedIo::new(io, prefix), handler, shutdown).await
 }
 
 async fn serve_h1(
     io: impl AsyncRead + AsyncWrite + Unpin + Send,
     handler: &impl Handler,
+    shutdown: impl Future<Output = ()> + Send,
 ) -> io::Result<()> {
+    tokio::pin!(shutdown);
     let (reader, mut writer) = tokio::io::split(io);
     let mut reader = BufReader::new(reader);
     let mut head = http1::read_head(&mut reader).await?;
@@ -226,9 +237,13 @@ async fn serve_h1(
         if close {
             return writer.shutdown().await;
         }
-        head = match timeout(IDLE_TIMEOUT, http1::read_head(&mut reader)).await {
-            Ok(result) => result?,
-            Err(_) => return writer.shutdown().await,
+        head = tokio::select! {
+            biased;
+            () = &mut shutdown => return writer.shutdown().await,
+            result = timeout(IDLE_TIMEOUT, http1::read_head(&mut reader)) => match result {
+                Ok(result) => result?,
+                Err(_) => return writer.shutdown().await,
+            },
         };
     }
     writer.shutdown().await
@@ -237,6 +252,7 @@ async fn serve_h1(
 async fn serve_h2(
     io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     handler: Arc<impl Handler>,
+    shutdown: impl Future<Output = ()> + Send,
 ) -> io::Result<()> {
     const WINDOW_SIZE: u32 = 1 << 20;
     const MAX_HEADER_LIST_SIZE: u32 = (1 << 20) + 320;
@@ -252,9 +268,14 @@ async fn serve_h2(
         .map_err(io::Error::other)?;
     let mut streams = JoinSet::new();
     let idle = sleep(IDLE_TIMEOUT);
-    tokio::pin!(idle);
+    let mut draining = false;
+    tokio::pin!(idle, shutdown);
     loop {
         tokio::select! {
+            () = &mut shutdown, if !draining => {
+                draining = true;
+                connection.graceful_shutdown();
+            }
             incoming = connection.accept() => {
                 let Some((request, response)) = incoming.transpose().map_err(io::Error::other)? else {
                     return Ok(());
@@ -310,4 +331,83 @@ async fn serve_h2_request(
         stream.shutdown().await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    struct Echo;
+
+    impl Handler for Echo {
+        fn verify_user(&self, username: &[u8], password: &[u8]) -> Option<String> {
+            (username == b"u" && password == b"p").then(|| "u".into())
+        }
+
+        fn relay<'a>(&'a self, _: Target, _: String, stream: &'a mut dyn MuxStream) -> Relay<'a> {
+            Box::pin(async move {
+                let mut data = [0; 4];
+                stream.read_exact(&mut data).await?;
+                stream.write_all(&data).await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_an_idle_http1_keepalive() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let (stop, shutdown) = oneshot::channel();
+        let serving = tokio::spawn(serve_until(server, Arc::new(Echo), async {
+            shutdown.await.unwrap();
+        }));
+        timeout(Duration::from_secs(2), async {
+            client
+                .write_all(b"CONNECT _check HTTP/1.1\r\nHost: _check\r\nProxy-Authorization: Basic dTpw\r\n\r\n")
+                .await
+                .unwrap();
+            let mut reply = Vec::new();
+            while !reply.ends_with(b"\r\n0\r\n\r\n") {
+                reply.push(client.read_u8().await.unwrap());
+            }
+            assert!(reply.starts_with(b"HTTP/1.1 200 "));
+            stop.send(()).unwrap();
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            serving.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_allows_an_active_http2_tunnel_to_finish() {
+        let (client, server) = tokio::io::duplex(4096);
+        let (stop, shutdown) = oneshot::channel();
+        let (ready, draining) = oneshot::channel();
+        let serving = tokio::spawn(serve_until(server, Arc::new(Echo), async {
+            shutdown.await.unwrap();
+            ready.send(()).unwrap();
+        }));
+        timeout(Duration::from_secs(2), async {
+            let (mut client, driver) = h2::client::handshake(client).await.unwrap();
+            let driver = tokio::spawn(driver);
+            let request = Request::connect("localhost:443")
+                .header(PROXY_AUTHORIZATION, "Basic dTpw")
+                .body(())
+                .unwrap();
+            let (reply, mut send) = client.send_request(request, false).unwrap();
+            let reply = reply.await.unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            stop.send(()).unwrap();
+            draining.await.unwrap();
+            send.send_data(bytes::Bytes::from_static(b"held"), true)
+                .unwrap();
+            let mut body = reply.into_body();
+            assert_eq!(body.data().await.unwrap().unwrap(), b"held"[..]);
+            serving.await.unwrap().unwrap();
+            driver.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
 }

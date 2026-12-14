@@ -358,6 +358,7 @@ impl ProxyListeners {
         self.closed_configs
             .retain(|name, _| desired.contains_key(name));
         let mut replaced_configs = HashMap::new();
+        let mut deferred_quic = Vec::new();
         let retired = self
             .entries
             .extract_if(|name, active| {
@@ -365,7 +366,21 @@ impl ProxyListeners {
                     .get(name)
                     .is_none_or(|config| *config != active.config.as_ref())
             })
-            .flat_map(|(name, active)| {
+            .flat_map(|(name, mut active)| {
+                // TrustTunnel closes HTTP/3 after the TCP service has drained.
+                if active
+                    .config
+                    .trusttunnel
+                    .as_ref()
+                    .is_some_and(|options| options.transports() == (true, true))
+                {
+                    deferred_quic.extend(
+                        active
+                            .tasks
+                            .extract_if(|(_, transport), _| *transport == ListenerTransport::Udp)
+                            .map(|(_, task)| task),
+                    );
+                }
                 if !active.tasks.is_empty()
                     && desired
                         .get(&name)
@@ -377,6 +392,7 @@ impl ProxyListeners {
             })
             .collect();
         stop_listeners(retired).await;
+        stop_listeners(deferred_quic).await;
 
         let options = live.borrow().running.raw.tcp_listen_options();
         'listeners: for config in listeners {
@@ -943,9 +959,10 @@ async fn serve(
     tls: Option<tls::Acceptor>,
     mut stop: Option<oneshot::Receiver<()>>,
 ) {
-    let (_listener_lifetime, listener_shutdown) =
+    let (listener_lifetime, listener_shutdown) =
         (matches!(&tls, Some(tls::Acceptor::Jls(_) | tls::Acceptor::Restls(_)))
-            || matches!(&config.shadow_tls, Some(ShadowTls::V3(_))))
+            || matches!(&config.shadow_tls, Some(ShadowTls::V3(_)))
+            || matches!(&auth, Authentication::TrustTunnel(_)))
         .then(|| watch::channel(()))
         .unzip();
     let listener_config = live.borrow().running.raw.clone();
@@ -999,7 +1016,8 @@ async fn serve(
                             let _ = service.serve(stream, connection, current_tunnel).await;
                         }
                         Authentication::TrustTunnel(users) => {
-                            serve_trusttunnel(stream, connection, &config, users, live, tls).await;
+                            let closing = listener_shutdown.expect("TrustTunnel shutdown");
+                            serve_trusttunnel(stream, connection, &config, users, live, tls, closing).await;
                         }
                         _ => serve_connection(
                             stream, connection, &config, &auth, &current, tls, None, listener_shutdown,
@@ -1015,6 +1033,14 @@ async fn serve(
             _ = connections.join_next(), if !connections.is_empty() => {}
         }
     }
+    if matches!(auth, Authentication::TrustTunnel(_)) {
+        drop(listener);
+        drop(listener_lifetime);
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await;
+    }
     connections.shutdown().await;
 }
 
@@ -1025,22 +1051,29 @@ async fn serve_trusttunnel(
     users: Arc<AuthStore>,
     live: watch::Receiver<Arc<Live>>,
     tls: Option<tls::Acceptor>,
+    mut closing: watch::Receiver<()>,
 ) {
-    let current_tunnel = move || live.borrow().running.tunnel.clone();
+    use mahoro_transport::trusttunnel::server::serve_until;
+
+    let handler = trusttunnel::handler(
+        users,
+        move || connection.clone(),
+        route(config),
+        move || live.borrow().running.tunnel.clone(),
+    );
+    let shutdown = async move {
+        let _ = closing.changed().await;
+    };
     match tls {
         Some(tls::Acceptor::Rustls(tls_config)) => {
             let acceptor = tokio_rustls::TlsAcceptor::from(tls_config.get_inner());
             if let Ok(stream) = acceptor.accept(stream).await {
-                let _ =
-                    trusttunnel::serve(stream, users, connection, route(config), current_tunnel)
-                        .await;
+                let _ = serve_until(stream, handler, shutdown).await;
             }
         }
         Some(tls::Acceptor::Ech(acceptor)) => {
             if let Ok((stream, ())) = acceptor.accept(stream, ()).await {
-                let _ =
-                    trusttunnel::serve(stream, users, connection, route(config), current_tunnel)
-                        .await;
+                let _ = serve_until(stream, handler, shutdown).await;
             }
         }
         _ => unreachable!("the TrustTunnel listener requires TLS certificates"),
