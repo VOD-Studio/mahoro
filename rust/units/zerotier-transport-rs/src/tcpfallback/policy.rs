@@ -81,24 +81,5 @@ pub fn direct_evidence(remote: SocketAddr, size: usize) -> bool {
 /// Match the node's physical path scope. IPv6 HE tunnel addresses still
 /// count as direct evidence even though the path selector excludes them.
 pub fn is_global_physical_address(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(addr) => !matches!(addr.octets(),
-            [0 | 6 | 10 | 11 | 21 | 22 | 25 | 26 | 28..=30 | 51 | 55 | 56 | 127 | 224..=255, ..]
-            | [100, 64..=127, ..]
-            | [169, 254, ..]
-            | [172, 16..=31, ..]
-            | [192, 168, ..]
-            | [192, 0, 2, _]
-            | [198, 18..=19, ..]
-            | [198, 51, 100, _]
-            | [203, 0, 113, _]
-        ),
-        IpAddr::V6(addr) => {
-            !addr.is_unspecified()
-                && !addr.is_loopback()
-                && !addr.is_multicast()
-                && !addr.is_unicast_link_local()
-                && !addr.is_unique_local()
-        }
-    }
+    crate::scope::physical_scope(ip.to_canonical()) == 4
 }

@@ -10,8 +10,10 @@ pub mod tcpfallback;
 pub const MAX_PACKET_SIZE: usize = 7 * 1432;
 mod config;
 mod dialer;
+mod scope;
 pub use config::{Config, Interface, InterfaceProvider, LogFunc, LogLevel, TcpFallbackMode};
 pub use dialer::{Datagram, Dialer, NetDialer, Node, Stream};
+pub use scope::path_scope;
 pub use tcpfallback::DEFAULT_RELAY as DEFAULT_TCP_FALLBACK_RELAY;
 pub const ANY_LOCAL_SOCKET: i64 = -1;
 
