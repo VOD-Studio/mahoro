@@ -303,6 +303,8 @@ Named listeners bind only the configured carrier transport. Outbound pools can u
 
 The daemon check exercises both Rust executables in both roles against pinned Go. It covers twelve simultaneous streams, port ranges, multiplexing off/default/high, a SOCKS5 hop, UDP target changes and reacquisition. A loopback relay also drops the first open, loses, duplicates and reorders data, observes profiled nonces and the 1400-byte MTU, and checks a no-wait transfer and same-port account replacement.
 
+On account replacement, each Rust listener must send a matching close request and cause EOF at the client. The fixture verifies the control and session ID with the pinned Go packet cipher. A Go listener can close its socket before the final control reaches the relay. The test checks that the stale stream stops forwarding in this case. All listeners must remove the old connection from the controller and accept a new session with the rotated password.
+
 ```sh
 python3 rust/app-cases/mieru-packet-parity.py \
   --build target/debug/mahoro --front-door target/debug/mihomo

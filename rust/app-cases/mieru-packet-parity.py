@@ -2,13 +2,16 @@
 """Exercise both sides of Mieru UDP carriers against the pinned Mihomo daemon."""
 
 import argparse
+import base64
 from contextlib import ExitStack
 import json
 from pathlib import Path
 import runpy
 import socket
 import socketserver
+import subprocess
 import tempfile
+import time
 
 shared = runpy.run_path(str(Path(__file__).with_name("mieru-outbound-parity.py")))
 traffic = runpy.run_path(str(Path(__file__).with_name("mieru-traffic-parity.py")))
@@ -67,7 +70,10 @@ class Relay(socketserver.UDPServer):
         self.client = None
         self.counts = [0, 0]
         self.full = [0, 0]
+        self.wire_bytes = [0, 0]
         self.held = [None, None]
+        self.open_header = None
+        self.closing = None
         self.bad = []
 
 
@@ -80,10 +86,14 @@ class Forward(socketserver.BaseRequestHandler):
             relay.client = self.client_address
         target = relay.client if direction else relay.peer
         relay.counts[direction] += 1
+        relay.wire_bytes[direction] += len(data)
         prefix = traffic["SERVER_PREFIX" if direction else "CLIENT_PREFIX"]
         if not data.startswith(prefix) or len(data) > 1400:
             relay.bad.append((direction, data[:len(prefix)].hex(), len(data)))
+        if direction and relay.closing is not None:
+            relay.closing.append(base64.b64encode(data[:72]).decode())
         if not direction and relay.counts[0] == 1:
+            relay.open_header = base64.b64encode(data[:72]).decode()
             # Lose the first OPEN. A fresh datagram must establish the session.
             return
         if len(data) > 1100:
@@ -102,7 +112,18 @@ class Forward(socketserver.BaseRequestHandler):
         sock.sendto(data, target)
 
 
-def run_faults(name, client, server, echo):
+def check_close(relay):
+    probe = Path(__file__).with_name("fixtures") / "mieru-packet-close.go"
+    result = subprocess.run(
+        ["go", "run", "-mod=readonly", str(probe.resolve())],
+        cwd=shared["CASES"].parents[1] / "reference" / "mihomo",
+        input=json.dumps({"Open": relay.open_header, "Received": relay.closing}),
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0 and result.stdout.strip() == "matching close", result
+
+
+def run_faults(name, client, server, echo, *, require_close):
     pair = ports()
     server_ctl, server_mixed, client_ctl, client_mixed = free_ports(4)
     config = backend(server_mixed, pair)
@@ -122,19 +143,39 @@ def run_faults(name, client, server, echo):
             stack.enter_context(daemon(binary, json.dumps(body), ctl, body["mixed-port"], env=env))
             reload(ctl, body)
         with socks_tcp(client_mixed, LOCAL, echo) as stream:
-            roundtrip(stream, bytes(range(256)) * 640)
-            assert relay.full[0] >= 200 and relay.full[1] >= 100, relay.full
+            payload = bytes(range(256)) * 640
+            roundtrip(stream, payload)
+            # Socket reads may split a PDU. Check that every fault was reached
+            # and that both encodings carried at least the full payload.
+            assert min(relay.full) >= 9, relay.full
+            for seen, width in zip(relay.wire_bytes, (4, 7)):
+                assert seen >= len(payload) * 8 // width, relay.wire_bytes
             reload(server_ctl, config)
             roundtrip(stream, b"same account remains connected")
+            old, = shared["tracked"](
+                server_ctl, time.monotonic() + 4,
+                lambda row: row["metadata"]["inboundName"] == INBOUND, 1,
+            )
             # Replace an active packet listener on the same port pair.
             entry["password"] += "-rotated"
             listener["users"] = {USER: entry["password"]}
+            relay.closing = []
             reload(server_ctl, config)
-            stream.settimeout(4)
-            try:
-                assert stream.recv(1) == b"", "old session remained active"
-            except ConnectionResetError:
-                pass
+            shared["tracked"](server_ctl, time.monotonic() + 4, lambda row: row["id"] == old["id"], 0)
+            if require_close:
+                stream.settimeout(4)
+                assert stream.recv(1) == b"", "expected EOF after listener replacement"
+                check_close(relay)
+            else:
+                # The reference may close the UDP socket before it sends the
+                # final CLOSE. Either way, the old session must stop relaying.
+                stream.settimeout(1)
+                try:
+                    stream.sendall(b"retired account must stop forwarding")
+                    assert stream.recv(1) == b"", "old account still relaying"
+                except (ConnectionError, TimeoutError):
+                    pass
+                assert not shared["connections"](server_ctl)
         reload(client_ctl, frontend)
         with socks_tcp(client_mixed, LOCAL, echo) as stream:
             roundtrip(stream, b"new account after listener replacement")
@@ -164,7 +205,7 @@ def main():
             clients = [(c, path) for c, path in binaries.items() if "go" in (name, c)]
             run_profiles(name, server, clients, echo, datagrams, (ctl, mixed))
             for client_name, client in clients:
-                run_faults(f"{client_name} -> {name}", client, server, echo)
+                run_faults(f"{client_name} -> {name}", client, server, echo, require_close=name != "go")
 
 
 if __name__ == "__main__":
