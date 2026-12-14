@@ -161,6 +161,7 @@ impl GlobalTuic {
             else {
                 unreachable!("UDP bind returned TCP")
             };
+            super::share_udp_port(&socket);
             sockets.push(socket);
         }
 

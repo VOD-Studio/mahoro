@@ -46,11 +46,18 @@ use mahoro_tls::ca::ClientAuthMode;
 use mahoro_transport::shadowquic::ServerOptions as ShadowQuicOptions;
 use mahoro_transport::{mekya, mkcp};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::{BoundListener, ListenerTransport, Live, bind_endpoint, named_endpoint};
+
+// Preserve the initial exclusive bind, then allow compatible peers to share it.
+fn share_udp_port(socket: &UdpSocket) {
+    if let Err(error) = mahoro_net::listener::configure_udp_listener_reuse(socket) {
+        eprintln!("Failed to Reuse UDP Address: {error}");
+    }
+}
 
 #[derive(Default)]
 pub(super) struct ProxyListeners {
@@ -139,6 +146,9 @@ impl GlobalShadowsocks {
                 let bound = bind_endpoint(address, transport, 0, options)
                     .await
                     .map_err(|error| error.to_string())?;
+                if let BoundListener::Udp(socket) = &bound {
+                    share_udp_port(socket);
+                }
                 listeners.push(bound);
             }
         }
@@ -590,6 +600,18 @@ impl ProxyListeners {
                         break;
                     }
                 };
+                if let BoundListener::Udp(socket) = &listener
+                    && matches!(
+                        active.config.protocol,
+                        NamedProxyProtocol::Shadowsocks { .. }
+                            | NamedProxyProtocol::TrustTunnel
+                            | NamedProxyProtocol::Hysteria2
+                            | NamedProxyProtocol::Tuic
+                            | NamedProxyProtocol::ShadowQuic
+                    )
+                {
+                    share_udp_port(socket);
+                }
                 bound.insert((port, transport), listener);
             }
             for ((port, transport), listener) in bound {
