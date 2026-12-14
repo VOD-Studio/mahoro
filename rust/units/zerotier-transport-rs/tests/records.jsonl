@@ -1,0 +1,453 @@
+{"hello":["170303000401100002",0]}
+{"error":"EOF","left":0,"read":["",0]}
+{"error":"unexpected EOF","left":0,"read":["17",0]}
+{"error":"unexpected EOF","left":0,"read":["1703",0]}
+{"error":"unexpected EOF","left":0,"read":["170303",0]}
+{"error":"unexpected EOF","left":0,"read":["17030300",0]}
+{"error":"EOF","left":0,"read":["1703030004",0]}
+{"error":"unexpected EOF","left":0,"read":["170303000401",0]}
+{"error":"unexpected EOF","left":0,"read":["17030300040110",0]}
+{"error":"unexpected EOF","left":0,"read":["1703030004011000",0]}
+{"hello":true,"left":0,"read":["170303000401100002",0]}
+{"encode":"127.0.0.1:9993","size":0,"wire":["1703030007047f0000012709",0]}
+{"error":"invalid ZeroTier TCP fallback endpoint or packet","left":0,"read":["1703030007047f0000012709",0]}
+{"encode":"127.0.0.1:9993","size":1,"wire":["1703030008047f0000012709",1]}
+{"left":0,"packet":["",1],"read":["1703030008047f0000012709",1],"remote":"127.0.0.1:9993"}
+{"encode":"127.0.0.1:9993","size":16,"wire":["1703030017047f0000012709",16]}
+{"left":0,"packet":["",16],"read":["1703030017047f0000012709",16],"remote":"127.0.0.1:9993"}
+{"encode":"127.0.0.1:9993","size":17,"wire":["1703030018047f0000012709",17]}
+{"left":0,"packet":["",17],"read":["1703030018047f0000012709",17],"remote":"127.0.0.1:9993"}
+{"encode":"127.0.0.1:9993","size":10024,"wire":["170303272f047f0000012709",10024]}
+{"left":0,"packet":["",10024],"read":["170303272f047f0000012709",10024],"remote":"127.0.0.1:9993"}
+{"encode":"127.0.0.1:9993","size":65528,"wire":["170303ffff047f0000012709",65528]}
+{"error":"invalid ZeroTier TCP fallback record length","left":65535,"read":["170303ffff047f0000012709",65528]}
+{"encode":"127.0.0.1:9993","error":"ZeroTier TCP fallback packet is too large","size":65529}
+{"encode":"0.0.0.0:0","error":"ZeroTier TCP fallback supports IPv4 endpoints only","size":0}
+{"encode":"0.0.0.0:0","error":"ZeroTier TCP fallback supports IPv4 endpoints only","size":1}
+{"encode":"0.0.0.0:0","error":"ZeroTier TCP fallback supports IPv4 endpoints only","size":16}
+{"encode":"0.0.0.0:0","error":"ZeroTier TCP fallback supports IPv4 endpoints only","size":17}
+{"encode":"0.0.0.0:0","error":"ZeroTier TCP fallback supports IPv4 endpoints only","size":10024}
+{"encode":"0.0.0.0:0","error":"ZeroTier TCP fallback supports IPv4 endpoints only","size":65528}
+{"encode":"0.0.0.0:0","error":"ZeroTier TCP fallback supports IPv4 endpoints only","size":65529}
+{"encode":"[::1]:1","error":"ZeroTier TCP fallback supports IPv4 endpoints only","size":0}
+{"encode":"[::1]:1","error":"ZeroTier TCP fallback supports IPv4 endpoints only","size":1}
+{"encode":"[::1]:1","error":"ZeroTier TCP fallback supports IPv4 endpoints only","size":16}
+{"encode":"[::1]:1","error":"ZeroTier TCP fallback supports IPv4 endpoints only","size":17}
+{"encode":"[::1]:1","error":"ZeroTier TCP fallback supports IPv4 endpoints only","size":10024}
+{"encode":"[::1]:1","error":"ZeroTier TCP fallback supports IPv4 endpoints only","size":65528}
+{"encode":"[::1]:1","error":"ZeroTier TCP fallback supports IPv4 endpoints only","size":65529}
+{"encode":"[::ffff:10.1.2.3]:1234","error":"ZeroTier TCP fallback supports IPv4 endpoints only","size":0}
+{"encode":"[::ffff:10.1.2.3]:1234","error":"ZeroTier TCP fallback supports IPv4 endpoints only","size":1}
+{"encode":"[::ffff:10.1.2.3]:1234","error":"ZeroTier TCP fallback supports IPv4 endpoints only","size":16}
+{"encode":"[::ffff:10.1.2.3]:1234","error":"ZeroTier TCP fallback supports IPv4 endpoints only","size":17}
+{"encode":"[::ffff:10.1.2.3]:1234","error":"ZeroTier TCP fallback supports IPv4 endpoints only","size":10024}
+{"encode":"[::ffff:10.1.2.3]:1234","error":"ZeroTier TCP fallback supports IPv4 endpoints only","size":65528}
+{"encode":"[::ffff:10.1.2.3]:1234","error":"ZeroTier TCP fallback supports IPv4 endpoints only","size":65529}
+{"error":"invalid ZeroTier TCP fallback record length","left":0,"read":["abcd000000",0]}
+{"left":0,"packet":["",0],"read":["abcd00000100",0]}
+{"left":0,"packet":["",2],"read":["abcd00000300",2]}
+{"hello":true,"left":0,"read":["abcd00000400",3]}
+{"left":0,"packet":["",4],"read":["abcd00000500",4]}
+{"left":0,"packet":["",5],"read":["abcd00000600",5]}
+{"left":0,"packet":["",6],"read":["abcd00000700",6]}
+{"left":0,"packet":["",7],"read":["abcd00000800",7]}
+{"left":0,"packet":["",17],"read":["abcd00001200",17]}
+{"left":0,"packet":["",18],"read":["abcd00001300",18]}
+{"left":0,"packet":["",19],"read":["abcd00001400",19]}
+{"left":0,"packet":["",10042],"read":["abcd00273b00",10042]}
+{"error":"invalid ZeroTier TCP fallback record length","left":10044,"read":["abcd00273c00",10043]}
+{"error":"invalid ZeroTier TCP fallback record length","left":0,"read":["abcd000000",0]}
+{"error":"short IPv4 ZeroTier TCP fallback record","left":0,"read":["abcd00000104",0]}
+{"error":"short IPv4 ZeroTier TCP fallback record","left":0,"read":["abcd00000304",2]}
+{"hello":true,"left":0,"read":["abcd00000404",3]}
+{"error":"short IPv4 ZeroTier TCP fallback record","left":0,"read":["abcd00000504",4]}
+{"error":"short IPv4 ZeroTier TCP fallback record","left":0,"read":["abcd00000604",5]}
+{"error":"invalid ZeroTier TCP fallback endpoint or packet","left":0,"read":["abcd00000704",6]}
+{"left":0,"packet":["",1],"read":["abcd00000804",7],"remote":"165.165.165.165:42405"}
+{"left":0,"packet":["",11],"read":["abcd00001204",17],"remote":"165.165.165.165:42405"}
+{"left":0,"packet":["",12],"read":["abcd00001304",18],"remote":"165.165.165.165:42405"}
+{"left":0,"packet":["",13],"read":["abcd00001404",19],"remote":"165.165.165.165:42405"}
+{"left":0,"packet":["",10036],"read":["abcd00273b04",10042],"remote":"165.165.165.165:42405"}
+{"error":"invalid ZeroTier TCP fallback record length","left":10044,"read":["abcd00273c04",10043]}
+{"error":"invalid ZeroTier TCP fallback record length","left":0,"read":["abcd000000",0]}
+{"error":"short IPv6 ZeroTier TCP fallback record","left":0,"read":["abcd00000106",0]}
+{"error":"short IPv6 ZeroTier TCP fallback record","left":0,"read":["abcd00000306",2]}
+{"hello":true,"left":0,"read":["abcd00000406",3]}
+{"error":"short IPv6 ZeroTier TCP fallback record","left":0,"read":["abcd00000506",4]}
+{"error":"short IPv6 ZeroTier TCP fallback record","left":0,"read":["abcd00000606",5]}
+{"error":"short IPv6 ZeroTier TCP fallback record","left":0,"read":["abcd00000706",6]}
+{"error":"short IPv6 ZeroTier TCP fallback record","left":0,"read":["abcd00000806",7]}
+{"error":"short IPv6 ZeroTier TCP fallback record","left":0,"read":["abcd00001206",17]}
+{"error":"invalid ZeroTier TCP fallback endpoint or packet","left":0,"read":["abcd00001306",18]}
+{"left":0,"packet":["",1],"read":["abcd00001406",19],"remote":"[a5a5:a5a5:a5a5:a5a5:a5a5:a5a5:a5a5:a5a5]:42405"}
+{"left":0,"packet":["",10024],"read":["abcd00273b06",10042],"remote":"[a5a5:a5a5:a5a5:a5a5:a5a5:a5a5:a5a5:a5a5]:42405"}
+{"error":"invalid ZeroTier TCP fallback record length","left":10044,"read":["abcd00273c06",10043]}
+{"error":"invalid ZeroTier TCP fallback record length","left":0,"read":["abcd000000",0]}
+{"error":"invalid ZeroTier TCP fallback address type","left":0,"read":["abcd00000119",0]}
+{"error":"invalid ZeroTier TCP fallback address type","left":0,"read":["abcd00000319",2]}
+{"hello":true,"left":0,"read":["abcd00000419",3]}
+{"error":"invalid ZeroTier TCP fallback address type","left":0,"read":["abcd00000519",4]}
+{"error":"invalid ZeroTier TCP fallback address type","left":0,"read":["abcd00000619",5]}
+{"error":"invalid ZeroTier TCP fallback address type","left":0,"read":["abcd00000719",6]}
+{"error":"invalid ZeroTier TCP fallback address type","left":0,"read":["abcd00000819",7]}
+{"error":"invalid ZeroTier TCP fallback address type","left":0,"read":["abcd00001219",17]}
+{"error":"invalid ZeroTier TCP fallback address type","left":0,"read":["abcd00001319",18]}
+{"error":"invalid ZeroTier TCP fallback address type","left":0,"read":["abcd00001419",19]}
+{"error":"invalid ZeroTier TCP fallback address type","left":0,"read":["abcd00273b19",10042]}
+{"error":"invalid ZeroTier TCP fallback record length","left":10044,"read":["abcd00273c19",10043]}
+{"error":"unexpected EOF","left":0,"read":["170303000704",0]}
+{"error":"invalid ZeroTier TCP fallback endpoint or packet","left":0,"read":["170303000804c00002010000ff",0]}
+{"error":"invalid ZeroTier TCP fallback endpoint or packet","left":0,"read":["17030300140620010db80000000000000000000000010000ff",0]}
+{"left":2,"packet":["12345678901234",0],"read":["17030300080012345678901234ffff",0]}
+{"connect":false,"force":false,"ms":61000,"op":"send","relay":false,"required":false}
+{"connect":false,"force":false,"ms":0,"op":"start","relay":false,"required":false}
+{"connect":false,"force":false,"ms":0,"op":"send","relay":false,"required":false}
+{"connect":false,"force":false,"ms":60000,"op":"send","relay":false,"required":false}
+{"connect":false,"force":false,"ms":60001,"op":"send","relay":true,"required":true}
+{"connect":false,"force":false,"ms":62501,"op":"send","relay":true,"required":true}
+{"connect":true,"force":false,"ms":65002,"op":"send","relay":true,"required":true}
+{"connect":false,"force":false,"ms":125002,"op":"send","relay":true,"required":true}
+{"connect":false,"force":false,"ms":185003,"op":"send","relay":true,"required":true}
+{"connect":true,"force":false,"ms":245002,"op":"send","relay":true,"required":true}
+{"connect":false,"force":false,"ms":245003,"op":"direct","relay":false,"required":false}
+{"connect":false,"force":false,"ms":248003,"op":"send","relay":false,"required":false}
+{"connect":false,"force":false,"ms":305003,"op":"send","relay":false,"required":false}
+{"connect":false,"force":false,"ms":305004,"op":"send","relay":true,"required":true}
+{"connect":true,"force":false,"ms":309004,"op":"send","relay":true,"required":true}
+{"connect":false,"force":false,"ms":310000,"op":"stop","relay":false,"required":false}
+{"connect":false,"force":false,"ms":395000,"op":"send","relay":false,"required":false}
+{"connect":false,"force":false,"ms":400000,"op":"start","relay":false,"required":false}
+{"connect":false,"force":false,"ms":462501,"op":"send","relay":true,"required":true}
+{"connect":true,"force":false,"ms":465002,"op":"send","relay":true,"required":true}
+{"connect":true,"force":true,"ms":61000,"op":"send","relay":true,"required":true}
+{"connect":false,"force":true,"ms":0,"op":"start","relay":false,"required":true}
+{"connect":true,"force":true,"ms":0,"op":"send","relay":true,"required":true}
+{"connect":true,"force":true,"ms":60000,"op":"send","relay":true,"required":true}
+{"connect":true,"force":true,"ms":60001,"op":"send","relay":true,"required":true}
+{"connect":true,"force":true,"ms":62501,"op":"send","relay":true,"required":true}
+{"connect":true,"force":true,"ms":65002,"op":"send","relay":true,"required":true}
+{"connect":true,"force":true,"ms":125002,"op":"send","relay":true,"required":true}
+{"connect":true,"force":true,"ms":185003,"op":"send","relay":true,"required":true}
+{"connect":true,"force":true,"ms":245002,"op":"send","relay":true,"required":true}
+{"connect":false,"force":true,"ms":245003,"op":"direct","relay":false,"required":true}
+{"connect":true,"force":true,"ms":248003,"op":"send","relay":true,"required":true}
+{"connect":true,"force":true,"ms":305003,"op":"send","relay":true,"required":true}
+{"connect":true,"force":true,"ms":305004,"op":"send","relay":true,"required":true}
+{"connect":true,"force":true,"ms":309004,"op":"send","relay":true,"required":true}
+{"connect":false,"force":true,"ms":310000,"op":"stop","relay":false,"required":true}
+{"connect":true,"force":true,"ms":395000,"op":"send","relay":true,"required":true}
+{"connect":false,"force":true,"ms":400000,"op":"start","relay":false,"required":true}
+{"connect":true,"force":true,"ms":462501,"op":"send","relay":true,"required":true}
+{"connect":true,"force":true,"ms":465002,"op":"send","relay":true,"required":true}
+{"direct":false,"eligible":false,"ip":"0.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"1.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"2.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"3.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"4.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"5.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"6.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"7.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"8.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"9.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"10.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"11.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"12.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"13.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"14.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"15.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"16.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"17.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"18.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"19.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"20.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"21.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"22.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"23.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"24.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"25.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"26.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"27.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"28.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"29.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"30.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"31.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"32.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"33.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"34.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"35.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"36.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"37.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"38.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"39.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"40.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"41.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"42.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"43.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"44.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"45.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"46.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"47.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"48.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"49.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"50.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"51.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"52.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"53.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"54.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"55.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"56.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"57.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"58.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"59.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"60.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"61.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"62.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"63.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"64.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"65.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"66.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"67.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"68.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"69.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"70.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"71.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"72.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"73.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"74.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"75.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"76.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"77.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"78.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"79.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"80.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"81.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"82.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"83.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"84.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"85.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"86.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"87.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"88.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"89.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"90.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"91.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"92.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"93.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"94.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"95.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"96.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"97.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"98.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"99.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"100.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"101.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"102.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"103.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"104.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"105.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"106.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"107.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"108.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"109.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"110.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"111.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"112.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"113.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"114.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"115.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"116.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"117.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"118.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"119.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"120.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"121.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"122.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"123.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"124.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"125.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"126.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"127.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"128.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"129.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"130.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"131.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"132.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"133.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"134.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"135.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"136.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"137.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"138.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"139.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"140.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"141.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"142.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"143.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"144.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"145.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"146.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"147.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"148.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"149.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"150.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"151.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"152.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"153.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"154.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"155.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"156.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"157.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"158.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"159.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"160.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"161.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"162.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"163.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"164.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"165.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"166.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"167.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"168.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"169.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"170.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"171.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"172.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"173.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"174.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"175.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"176.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"177.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"178.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"179.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"180.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"181.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"182.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"183.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"184.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"185.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"186.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"187.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"188.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"189.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"190.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"191.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"192.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"193.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"194.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"195.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"196.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"197.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"198.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"199.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"200.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"201.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"202.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"203.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"204.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"205.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"206.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"207.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"208.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"209.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"210.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"211.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"212.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"213.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"214.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"215.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"216.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"217.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"218.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"219.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"220.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"221.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"222.1.2.3:1","size":17}
+{"direct":true,"eligible":true,"ip":"223.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"224.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"225.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"226.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"227.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"228.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"229.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"230.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"231.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"232.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"233.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"234.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"235.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"236.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"237.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"238.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"239.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"240.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"241.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"242.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"243.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"244.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"245.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"246.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"247.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"248.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"249.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"250.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"251.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"252.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"253.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"254.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"255.1.2.3:1","size":17}
+{"direct":false,"eligible":false,"ip":"100.63.1.1:0","size":16}
+{"direct":true,"eligible":true,"ip":"100.63.1.1:0","size":17}
+{"direct":false,"eligible":false,"ip":"100.64.0.1:0","size":16}
+{"direct":false,"eligible":false,"ip":"100.64.0.1:0","size":17}
+{"direct":false,"eligible":false,"ip":"100.127.255.255:0","size":16}
+{"direct":false,"eligible":false,"ip":"100.127.255.255:0","size":17}
+{"direct":false,"eligible":false,"ip":"100.128.0.1:0","size":16}
+{"direct":true,"eligible":true,"ip":"100.128.0.1:0","size":17}
+{"direct":false,"eligible":false,"ip":"169.254.1.1:0","size":16}
+{"direct":false,"eligible":false,"ip":"169.254.1.1:0","size":17}
+{"direct":false,"eligible":false,"ip":"172.15.1.1:0","size":16}
+{"direct":true,"eligible":true,"ip":"172.15.1.1:0","size":17}
+{"direct":false,"eligible":false,"ip":"172.16.1.1:0","size":16}
+{"direct":false,"eligible":false,"ip":"172.16.1.1:0","size":17}
+{"direct":false,"eligible":false,"ip":"172.31.1.1:0","size":16}
+{"direct":false,"eligible":false,"ip":"172.31.1.1:0","size":17}
+{"direct":false,"eligible":false,"ip":"172.32.1.1:0","size":16}
+{"direct":true,"eligible":true,"ip":"172.32.1.1:0","size":17}
+{"direct":false,"eligible":false,"ip":"192.168.1.1:0","size":16}
+{"direct":false,"eligible":false,"ip":"192.168.1.1:0","size":17}
+{"direct":false,"eligible":false,"ip":"192.0.2.1:0","size":16}
+{"direct":false,"eligible":false,"ip":"192.0.2.1:0","size":17}
+{"direct":false,"eligible":false,"ip":"198.18.1.1:0","size":16}
+{"direct":false,"eligible":false,"ip":"198.18.1.1:0","size":17}
+{"direct":false,"eligible":false,"ip":"198.19.1.1:0","size":16}
+{"direct":false,"eligible":false,"ip":"198.19.1.1:0","size":17}
+{"direct":false,"eligible":false,"ip":"198.20.1.1:0","size":16}
+{"direct":true,"eligible":true,"ip":"198.20.1.1:0","size":17}
+{"direct":false,"eligible":false,"ip":"198.51.100.1:0","size":16}
+{"direct":false,"eligible":false,"ip":"198.51.100.1:0","size":17}
+{"direct":false,"eligible":false,"ip":"203.0.113.1:0","size":16}
+{"direct":false,"eligible":false,"ip":"203.0.113.1:0","size":17}
+{"direct":false,"eligible":false,"ip":"[::]:0","size":16}
+{"direct":false,"eligible":false,"ip":"[::]:0","size":17}
+{"direct":false,"eligible":false,"ip":"[::1]:0","size":16}
+{"direct":false,"eligible":false,"ip":"[::1]:0","size":17}
+{"direct":false,"eligible":false,"ip":"[::ffff:8.1.2.3]:0","size":16}
+{"direct":true,"eligible":false,"ip":"[::ffff:8.1.2.3]:0","size":17}
+{"direct":false,"eligible":false,"ip":"[::ffff:10.0.0.1]:0","size":16}
+{"direct":false,"eligible":false,"ip":"[::ffff:10.0.0.1]:0","size":17}
+{"direct":false,"eligible":false,"ip":"[2001:470::1]:0","size":16}
+{"direct":true,"eligible":false,"ip":"[2001:470::1]:0","size":17}
+{"direct":false,"eligible":false,"ip":"[2001:db8::1]:0","size":16}
+{"direct":true,"eligible":false,"ip":"[2001:db8::1]:0","size":17}
+{"direct":false,"eligible":false,"ip":"[fc00::1]:0","size":16}
+{"direct":false,"eligible":false,"ip":"[fc00::1]:0","size":17}
+{"direct":false,"eligible":false,"ip":"[fdff::1]:0","size":16}
+{"direct":false,"eligible":false,"ip":"[fdff::1]:0","size":17}
+{"direct":false,"eligible":false,"ip":"[fe80::1]:0","size":16}
+{"direct":false,"eligible":false,"ip":"[fe80::1]:0","size":17}
+{"direct":false,"eligible":false,"ip":"[febf::1]:0","size":16}
+{"direct":false,"eligible":false,"ip":"[febf::1]:0","size":17}
+{"direct":false,"eligible":false,"ip":"[fec0::1]:0","size":16}
+{"direct":true,"eligible":false,"ip":"[fec0::1]:0","size":17}
+{"direct":false,"eligible":false,"ip":"[ff02::1]:0","size":16}
+{"direct":false,"eligible":false,"ip":"[ff02::1]:0","size":17}
