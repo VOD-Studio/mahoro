@@ -26,6 +26,18 @@ import (
 const mahoroUDPOverTCPUser, mahoroUDPOverTCPPassword = "udp-fixture", "fixture-password"
 
 func TestMahoroMieruUDPOverTCP(t *testing.T) {
+	mahoroSessionOverCarrier(t, false)
+}
+
+func TestMahoroMieruUDPOverPacket(t *testing.T) {
+	mahoroSessionOverCarrier(t, true)
+}
+
+func mahoroSessionOverCarrier(t *testing.T, packet bool) {
+	suffix := ""
+	if packet {
+		suffix = "-udp"
+	}
 	peer := os.Getenv("MAHORO_MIERU_UDP_SESSION_PEER")
 	if peer == "" {
 		t.Fatal("MAHORO_MIERU_UDP_SESSION_PEER must point to the Rust session_udp example")
@@ -37,7 +49,7 @@ func TestMahoroMieruUDPOverTCP(t *testing.T) {
 		done := make(chan error, 1)
 		tcpTarget := mahoroMuxEcho(t, "U", false, deadline, done)
 		a, b := mahoroUDPEcho(t, deadline), mahoroUDPEcho(t, deadline)
-		process := exec.CommandContext(ctx, peer, "server", strconv.Itoa(tcpTarget.Port), strconv.Itoa(a.Port), strconv.Itoa(b.Port))
+		process := exec.CommandContext(ctx, peer, "server"+suffix, strconv.Itoa(tcpTarget.Port), strconv.Itoa(a.Port), strconv.Itoa(b.Port))
 		process.Stderr = os.Stderr
 		stdout, err := process.StdoutPipe()
 		if err != nil {
@@ -51,20 +63,38 @@ func TestMahoroMieruUDPOverTCP(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		dialer := net.Dialer{Deadline: deadline}
-		socket, err := dialer.DialContext(ctx, "tcp4", "127.0.0.1:"+strings.TrimSpace(line))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer socket.Close()
-		block, err := cipher.BlockCipherFromPassword(cipher.HashPassword([]byte(mahoroUDPOverTCPPassword), []byte(mahoroUDPOverTCPUser)), false)
+		block, err := cipher.BlockCipherFromPassword(cipher.HashPassword([]byte(mahoroUDPOverTCPPassword), []byte(mahoroUDPOverTCPUser)), packet)
 		if err != nil {
 			t.Fatal(err)
 		}
 		block.SetBlockContext(cipher.BlockContext{UserName: mahoroUDPOverTCPUser})
-		client := &StreamUnderlay{
-			baseUnderlay: *newBaseUnderlay(true, 1400, nil), conn: socket, block: block,
-			sessionCleanTicker: time.NewTicker(sessionCleanInterval),
+		var client Underlay
+		address := "127.0.0.1:" + strings.TrimSpace(line)
+		if packet {
+			socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer socket.Close()
+			remote, err := net.ResolveUDPAddr("udp4", address)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client = &PacketUnderlay{
+				baseUnderlay: *newBaseUnderlay(true, 1400, nil), conn: socket, block: block, serverAddr: remote,
+				sessionCleanTicker: time.NewTicker(sessionCleanInterval),
+			}
+		} else {
+			dialer := net.Dialer{Deadline: deadline}
+			socket, err := dialer.DialContext(ctx, "tcp4", address)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer socket.Close()
+			client = &StreamUnderlay{
+				baseUnderlay: *newBaseUnderlay(true, 1400, nil), conn: socket, block: block,
+				sessionCleanTicker: time.NewTicker(sessionCleanInterval),
+			}
 		}
 		defer client.Close()
 		go func() { _ = client.RunEventLoop(ctx) }()
@@ -114,6 +144,10 @@ func TestMahoroMieruUDPOverTCP(t *testing.T) {
 		}
 		mahoroMuxEchoFinished(t, ctx, done)
 		_ = client.Close()
+		if packet {
+			// Packet listeners remain bound for additional peers until stopped.
+			return
+		}
 		if err := process.Wait(); err != nil {
 			t.Fatal(err)
 		}
@@ -126,24 +160,49 @@ func TestMahoroMieruUDPOverTCP(t *testing.T) {
 		done := make(chan error, 1)
 		tcpTarget := mahoroMuxEcho(t, "U", false, deadline, done)
 		a, b := mahoroUDPEcho(t, deadline), mahoroUDPEcho(t, deadline)
-		listener := mahoroMuxClientListener(t, deadline)
-		process := exec.CommandContext(ctx, peer, "client", strconv.Itoa(listener.Addr().(*net.TCPAddr).Port), strconv.Itoa(tcpTarget.Port), strconv.Itoa(a.Port), strconv.Itoa(b.Port))
+		var port int
+		var udpSocket *net.UDPConn
+		var listener *net.TCPListener
+		if packet {
+			var err error
+			udpSocket, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer udpSocket.Close()
+			port = udpSocket.LocalAddr().(*net.UDPAddr).Port
+		} else {
+			listener = mahoroMuxClientListener(t, deadline)
+			port = listener.Addr().(*net.TCPAddr).Port
+		}
+		process := exec.CommandContext(ctx, peer, "client"+suffix, strconv.Itoa(port), strconv.Itoa(tcpTarget.Port), strconv.Itoa(a.Port), strconv.Itoa(b.Port))
 		process.Stderr = os.Stderr
 		if err := process.Start(); err != nil {
 			t.Fatal(err)
 		}
 		defer func() { cancel(); _ = process.Wait() }()
-		socket, err := listener.AcceptTCP()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer socket.Close()
-		_ = listener.Close() // All logical sessions must use the one accepted socket.
-		_ = socket.SetDeadline(deadline)
 		mux := NewMux(false).SetServerUsers(map[string]*appctlpb.User{
 			mahoroUDPOverTCPUser: {Name: proto.String(mahoroUDPOverTCPUser), Password: proto.String(mahoroUDPOverTCPPassword)},
 		})
-		server := mux.serverWrapTCPConn(socket, 1400, nil).(*StreamUnderlay)
+		var server Underlay
+		var ready <-chan *Session
+		if packet {
+			underlay := &PacketUnderlay{
+				baseUnderlay: *newBaseUnderlay(false, 1400, nil), conn: udpSocket,
+				sessionCleanTicker: time.NewTicker(sessionCleanInterval), serverUsers: &mux.serverUsers,
+			}
+			server, ready = underlay, underlay.readySessions
+		} else {
+			socket, err := listener.AcceptTCP()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer socket.Close()
+			_ = listener.Close() // All logical sessions must use the one accepted socket.
+			_ = socket.SetDeadline(deadline)
+			underlay := mux.serverWrapTCPConn(socket, 1400, nil).(*StreamUnderlay)
+			server, ready = underlay, underlay.readySessions
+		}
 		defer server.Close()
 		go func() { _ = server.RunEventLoop(ctx) }()
 
@@ -151,7 +210,7 @@ func TestMahoroMieruUDPOverTCP(t *testing.T) {
 		for _, command := range []byte{constant.Socks5ConnectCmd, constant.Socks5UDPAssociateCmd} {
 			var stream *Session
 			select {
-			case stream = <-server.readySessions:
+			case stream = <-ready:
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}

@@ -111,7 +111,7 @@ func TestMahoroMieruTCPMuxServer(t *testing.T) {
 	}
 }
 
-func mahoroMuxBeginConnect(t *testing.T, carrier *StreamUnderlay, id uint32, target *net.TCPAddr) *Session {
+func mahoroMuxBeginConnect(t *testing.T, carrier Underlay, id uint32, target *net.TCPAddr) *Session {
 	t.Helper()
 	stream := NewSession(id, true, 1400, nil, nil)
 	if err := carrier.AddSession(stream, nil); err != nil {

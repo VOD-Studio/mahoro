@@ -25,7 +25,7 @@ pub use stream::SessionStream;
 pub(super) const SESSION_QUEUE: usize = 16;
 pub(super) const CARRIER_QUEUE: usize = 32;
 pub(super) const REAP_INTERVAL: Duration = Duration::from_secs(5);
-const SOCKS_SUCCESS: &[u8] = &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+pub(super) const SOCKS_SUCCESS: &[u8] = &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
 
 impl SingleSessionListener {
     /// Serves ordinary CONNECT sessions over one authenticated TCP carrier.

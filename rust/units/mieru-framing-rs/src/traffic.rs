@@ -4,6 +4,7 @@
 mod fields;
 mod wire;
 pub(crate) use wire::padding_bit;
+pub(crate) const MAX_PACKET_PAYLOAD: usize = wire::MTU - wire::UDP_OVERHEAD;
 
 use std::sync::LazyLock;
 

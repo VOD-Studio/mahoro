@@ -278,3 +278,21 @@ Run the two Rust builds against the pinned Go daemon on loopback. The test valid
 python3 rust/app-cases/mieru-traffic-parity.py \
   --build target/debug/mahoro --front-door target/debug/mihomo
 ```
+
+### Reliable sessions over a UDP carrier
+
+`SingleSessionClient::multiplexed_packets` and `SingleSessionListener::serve_packet_sessions` run CONNECT and UDP ASSOCIATE over a bound datagram socket. The listener authenticates the peer and account, retains the selected key for the life of a session, and shares a packet replay window across reconfiguration. Packet sessions have independent ordered receive windows, cumulative acknowledgements, retransmission timers, CUBIC windows, heartbeats and close controls.
+
+The loopback Go peer test runs both protocol roles over each carrier. It verifies a server-first TCP stream alongside a 40 KiB datagram, an empty datagram, a change of target, and independent session closure. The Rust fault test introduces bidirectional loss, reordering and duplication in a no-wait transfer and checks the surviving stream after the UDP association closes.
+
+Use the scratch module from the TCP metadata check.
+
+```sh
+cp "$unit_root"/tests/reference_{mux_trace,mux_server,mux_client,udp_session}_test.go "$scratch/reference/pkg/protocol/"
+cargo build --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scratch/target" --example session_udp
+export MAHORO_MIERU_UDP_SESSION_PEER="$scratch/target/debug/examples/session_udp"
+(cd reference/mihomo &&
+    go test -mod=readonly -modfile "$scratch/mihomo.mod" -count=1 -timeout 75s -v \
+      -run '^TestMahoroMieruUDPOver(TCP|Packet)$' github.com/enfein/mieru/v3/pkg/protocol)
+cargo test --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scratch/target" --test packet_sessions
+```

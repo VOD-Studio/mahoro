@@ -71,8 +71,8 @@ pub(super) struct ServerCredential {
 }
 
 pub(super) struct AuthenticatedHeader<'a> {
-    username: &'a str,
-    cipher: &'a XChaCha20Poly1305,
+    pub(super) username: &'a str,
+    pub(super) cipher: &'a XChaCha20Poly1305,
     nonce: Nonce,
     metadata: [u8; METADATA_LEN],
     input: &'a [u8],

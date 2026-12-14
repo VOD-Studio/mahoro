@@ -17,15 +17,16 @@ use crate::tcp_carrier;
 use crate::tcp_metadata::{DataDirection, SegmentKind, SessionControl};
 use crate::traffic::TrafficPattern;
 use crate::{append_socks_message, decode_socks_header};
+pub(super) use multiplex::Open;
 pub use multiplex::{EarlySession, MultiplexClient, MultiplexSession};
 
 /// Client credentials and replay admission for one account. Reuse across
 /// connected TCP carriers to share admission for the first server record.
 pub struct SingleSessionClient {
-    username: Box<str>,
-    password: Zeroizing<Vec<u8>>,
+    pub(super) username: Box<str>,
+    pub(super) password: Zeroizing<Vec<u8>>,
     responses: Arc<Mutex<ReplayWindow>>,
-    profile: Arc<TrafficPattern>,
+    pub(super) profile: Arc<TrafficPattern>,
 }
 
 /// An ordinary authenticated TCP CONNECT with a successful SOCKS response.
@@ -171,7 +172,7 @@ where
     }
 }
 
-fn random_session_id() -> io::Result<u32> {
+pub(super) fn random_session_id() -> io::Result<u32> {
     loop {
         let id = getrandom::u32().map_err(|error| io::Error::other(error.to_string()))?;
         if id != 0 {
@@ -188,7 +189,7 @@ fn encode_request(command: u8, target: &ConnectTarget) -> io::Result<Vec<u8>> {
     Ok(request)
 }
 
-fn decode_reply(reply: &[u8]) -> io::Result<Option<(ConnectTarget, usize)>> {
+pub(super) fn decode_reply(reply: &[u8]) -> io::Result<Option<(ConnectTarget, usize)>> {
     let Some((status, address)) = decode_socks_header(reply)? else {
         return Ok(None);
     };

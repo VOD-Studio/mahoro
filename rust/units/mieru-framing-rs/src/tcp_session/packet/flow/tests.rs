@@ -1,0 +1,175 @@
+use super::*;
+
+fn output(flow: &mut Flow, now: Instant) -> Vec<Frame> {
+    let mut frames = Vec::new();
+    flow.output(now, 3, |metadata, payload, low_entropy| {
+        frames.push(Frame {
+            metadata,
+            payload: payload.to_vec(),
+            low_entropy,
+        });
+        Ok(())
+    })
+    .unwrap();
+    frames
+}
+
+fn ack(before: u32, receive_window: u16) -> Frame {
+    Frame {
+        metadata: DatagramMetadata::Ack(AckMetadata {
+            minute: 3,
+            session_id: 7,
+            sequence: 0,
+            direction: DataDirection::ServerToClient,
+            acknowledged_before: before,
+            receive_window,
+            prefix_padding: 0,
+            suffix_padding: 0,
+        }),
+        payload: Vec::new(),
+        low_entropy: false,
+    }
+}
+
+fn data(sequence: u32) -> Frame {
+    Frame {
+        metadata: DatagramMetadata::Segment(TcpMetadata {
+            minute: 3,
+            session_id: 7,
+            sequence,
+            payload_len: 1,
+            suffix_padding: 0,
+            kind: SegmentKind::Data {
+                direction: DataDirection::ClientToServer,
+                acknowledged_before: 1,
+                receive_window: 16,
+                fragment: 0,
+                prefix_padding: 0,
+            },
+        }),
+        payload: vec![sequence as u8],
+        low_entropy: false,
+    }
+}
+
+#[test]
+fn deferred_client_fragmentation_and_cumulative_ack_recovery() {
+    let start = Instant::now();
+    let profile = Arc::new(TrafficPattern {
+        mode: 1,
+        ..TrafficPattern::default()
+    });
+    let mut client = Flow::new(7, profile.clone(), Some(vec![12; 1313]), start);
+    let mut server = Flow::new(7, profile, None, start);
+    let first = output(&mut client, start);
+    assert_eq!(first.len(), 1);
+    assert!(first[0].opens() && first[0].payload.is_empty());
+    let now = start + Duration::from_secs(2);
+    assert!(output(&mut client, now - ACK_DELAY).is_empty());
+    let mut retry = output(&mut client, now);
+    assert_eq!(retry.len(), 1);
+    server.input(retry.remove(0), now).unwrap();
+    client
+        .input(output(&mut server, now).remove(0), now)
+        .unwrap();
+    let mut data = output(&mut client, now);
+    assert_eq!(data.len(), 3);
+    assert_eq!(
+        data.iter().map(|x| x.payload.len()).collect::<Vec<_>>(),
+        [656, 656, 1]
+    );
+    assert!(data.iter().all(|x| x.low_entropy));
+    for (index, f) in data.iter().enumerate() {
+        assert!(matches!(f.metadata, DatagramMetadata::Segment(TcpMetadata {
+            kind: SegmentKind::Data { fragment, .. }, ..
+        }) if fragment == 2 - index as u8));
+    }
+    // Deliver only the last and middle fragments. The missing first one
+    // should be retransmitted once upon the third explicit duplicate ACK.
+    server.input(data.pop().unwrap(), now).unwrap();
+    server.input(data.pop().unwrap(), now).unwrap();
+    assert!(server.readable().is_empty());
+    let now = now + ACK_DELAY;
+    let mut replies = output(&mut server, now);
+    assert_eq!(replies.len(), 1);
+    assert!(matches!(
+        replies[0].metadata,
+        DatagramMetadata::Ack(AckMetadata {
+            acknowledged_before: 1,
+            receive_window: 4094,
+            ..
+        })
+    ));
+    client.input(replies.pop().unwrap(), now).unwrap();
+    client.input(ack(1, 4094), now).unwrap();
+    client.input(ack(1, 4094), now).unwrap();
+    let mut retransmitted = output(&mut client, now);
+    assert_eq!(
+        retransmitted
+            .iter()
+            .filter(|x| !x.payload.is_empty())
+            .count(),
+        1
+    );
+    let first = retransmitted.remove(0);
+    assert_eq!(first.sequence(), 1);
+    server.input(first, now).unwrap();
+    server.input(data.remove(0), now).unwrap();
+    assert_eq!(server.next_recv, 4);
+    for len in [656, 656, 1] {
+        assert_eq!(server.readable().len(), len);
+        server.advance(len, now);
+    }
+    assert!(server.readable().is_empty());
+    client.input(ack(4, 0), now).unwrap();
+    assert!(client.drained());
+    client.queue_data(b"resume");
+    assert!(output(&mut client, now).is_empty());
+    client.input(ack(4, 16), now).unwrap();
+    assert_eq!(output(&mut client, now)[0].payload, b"resume");
+}
+
+#[test]
+fn receiver_binds_sequence_gaps_to_the_advertised_window_and_reopens_it_on_read() {
+    let now = Instant::now();
+    let mut client = Flow::new(7, Arc::default(), Some(Vec::new()), now);
+    let mut server = Flow::new(7, Arc::default(), None, now);
+    server
+        .input(output(&mut client, now).remove(0), now)
+        .unwrap();
+    output(&mut server, now);
+    for seq in (1..=MAX_WINDOW as u32 + 1).rev() {
+        server.input(data(seq), now).unwrap();
+    }
+    assert_eq!(server.next_recv, 4097);
+    let now = now + ACK_DELAY;
+    let frames = output(&mut server, now);
+    assert!(matches!(
+        frames[0].metadata,
+        DatagramMetadata::Ack(AckMetadata {
+            receive_window: 0,
+            acknowledged_before: 4097,
+            ..
+        })
+    ));
+    server.advance(1, now);
+    let frames = output(&mut server, now + ACK_DELAY);
+    assert!(matches!(
+        frames[0].metadata,
+        DatagramMetadata::Ack(AckMetadata {
+            receive_window: 1,
+            acknowledged_before: 4097,
+            ..
+        })
+    ));
+    let frames = output(&mut server, now + Duration::from_secs(7));
+    assert_eq!(frames.len(), 1);
+    assert!(matches!(frames[0].metadata, DatagramMetadata::Ack(_)));
+    assert_eq!(
+        server
+            .output(now + IDLE, 3, |_, _, _| Ok(()))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::TimedOut
+    );
+}

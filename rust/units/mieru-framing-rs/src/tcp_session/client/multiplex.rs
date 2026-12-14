@@ -34,13 +34,13 @@ const MAX_OPEN_PAYLOAD: usize = 1024;
 /// A handle for opening logical sessions on one driven carrier.
 #[derive(Clone)]
 pub struct MultiplexClient {
-    opens: mpsc::Sender<Open>,
+    pub(in crate::tcp_session) opens: mpsc::Sender<Open>,
 }
 
-/// One authenticated logical stream on a multiplexed TCP carrier.
+/// One authenticated logical stream on a multiplexed carrier.
 pub struct MultiplexSession {
-    bound_address: ConnectTarget,
-    stream: DuplexStream,
+    pub(in crate::tcp_session) bound_address: ConnectTarget,
+    pub(in crate::tcp_session) stream: DuplexStream,
 }
 
 impl MultiplexSession {
@@ -150,9 +150,9 @@ impl MultiplexClient {
     }
 }
 
-struct Open {
-    request: Vec<u8>,
-    result: OpenResult,
+pub(in crate::tcp_session) struct Open {
+    pub(in crate::tcp_session) request: Vec<u8>,
+    pub(in crate::tcp_session) result: OpenResult,
 }
 
 type OpenResult = oneshot::Sender<io::Result<MultiplexSession>>;

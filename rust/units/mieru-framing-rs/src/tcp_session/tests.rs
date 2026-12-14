@@ -109,7 +109,7 @@ fn rotates_all_accounts_without_replacing_existing_admissions() {
     assert_eq!(
         replacement
             .replay
-            .0
+            .tcp
             .lock()
             .unwrap()
             .reserve(prefix, Instant::now())

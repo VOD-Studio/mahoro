@@ -177,6 +177,10 @@ impl HeaderCodec {
         ))
     }
 
+    pub(crate) fn username(&self) -> &str {
+        &self.username
+    }
+
     pub(crate) fn with_cipher(username: &str, cipher: XChaCha20Poly1305) -> Self {
         Self {
             username: username.into(),

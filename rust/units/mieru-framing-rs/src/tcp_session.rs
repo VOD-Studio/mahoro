@@ -2,6 +2,8 @@
 
 mod client;
 mod multiplex;
+mod packet;
+pub use packet::PacketIo;
 mod replay;
 #[cfg(test)]
 mod tests;
@@ -18,8 +20,8 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use crate::tcp_carrier::{
-    AcceptedRecord, INITIAL_HEADER_LEN, Record, RecordReader, RecordWriter, ServerCredential,
-    ServerKeys, authentication_error,
+    AcceptedRecord, AuthenticatedHeader, INITIAL_HEADER_LEN, Record, RecordReader, RecordWriter,
+    ServerCredential, ServerKeys, authentication_error,
 };
 use crate::tcp_metadata::{DataDirection, SegmentKind, SessionControl, TcpMetadata};
 use crate::traffic::TrafficPattern;
@@ -65,7 +67,10 @@ struct Admission {
 
 /// Initial-record replay state that can outlive a listener configuration.
 #[derive(Clone, Default)]
-pub struct ServerReplay(Arc<Mutex<ReplayWindow>>);
+pub struct ServerReplay {
+    tcp: Arc<Mutex<ReplayWindow>>,
+    packet: Arc<Mutex<replay::PacketReplay>>,
+}
 
 /// An authenticated CONNECT request and its one logical session.
 pub struct ConnectSession<IO> {
@@ -201,14 +206,12 @@ impl SingleSessionListener {
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Mieru CONNECT handshake"))?
     }
 
-    fn admit_first(
+    fn authenticate<T>(
         &self,
         input: &[u8],
         minute: u32,
-    ) -> io::Result<Option<(Box<str>, AcceptedRecord)>> {
-        if input.len() < INITIAL_HEADER_LEN {
-            return Ok(None);
-        }
+        decode: impl FnOnce(AuthenticatedHeader<'_>) -> io::Result<T>,
+    ) -> io::Result<T> {
         let mut admission = self
             .admission
             .lock()
@@ -233,7 +236,18 @@ impl SingleSessionListener {
                     .find_map(|keys| keys.authenticate_header(input))
             })
             .ok_or_else(authentication_error)?;
-        let Some(first) = header.decode(minute)? else {
+        decode(header)
+    }
+
+    fn admit_first(
+        &self,
+        input: &[u8],
+        minute: u32,
+    ) -> io::Result<Option<(Box<str>, AcceptedRecord)>> {
+        if input.len() < INITIAL_HEADER_LEN {
+            return Ok(None);
+        }
+        let Some(first) = self.authenticate(input, minute, |header| header.decode(minute))? else {
             return Ok(None);
         };
         if first.record.metadata.session_id == 0
@@ -246,7 +260,7 @@ impl SingleSessionListener {
             .first_chunk::<PREFIX_LEN>()
             .ok_or_else(invalid_session)?;
         self.replay
-            .0
+            .tcp
             .lock()
             .map_err(|_| io::Error::other("Mieru replay state unavailable"))?
             .reserve(prefix, Instant::now())?;
