@@ -132,14 +132,14 @@ def start_loaded(stack, binary, config, ctl, mixed, env=None):
     assert status == 204, (binary, status, reply)
 
 
-def exercise(binary, ctl, mixed, route_name, original, relay_ports):
+def exercise(binary, ctl, mixed, peer_port, route_name, original, relay_ports):
     config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
               "find-process-mode": "off", "rules": ["MATCH,DIRECT"]}
     with ExitStack() as stack:
         folder = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-udp-idle-")))
         fallback = folder / "fallback.log"
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        peer = socketserver.UDPServer((LOOPBACK, 0), Peer)
+        peer = socketserver.UDPServer((LOOPBACK, peer_port), Peer)
         peer.received = Queue()
         port = stack.enter_context(serving(peer))
         address = target(LOOPBACK, port)
@@ -207,15 +207,18 @@ def main():
     original = str(Path(args.original).resolve())
     routes = args.route or DEFAULT_ROUTES
     relay_sizes = {"DIRECT": 0, "SOCKS5": 2}
-    ports = iter(free_ports(len(binaries) * sum(2 + relay_sizes.get(route, 3) for route in routes)))
+    # An ephemeral peer can otherwise claim another worker's mixed port
+    # between the initial allocation and that daemon binding its listener.
+    ports = iter(free_ports(len(binaries) * sum(3 + relay_sizes.get(route, 3) for route in routes)))
     with ThreadPoolExecutor(max_workers=min(6, len(binaries) * len(routes))) as workers:
         results = []
         for binary in binaries:
             executable = str(Path(binary).resolve())
             for route in routes:
-                ctl, mixed = next(ports), next(ports)
+                ctl, mixed, peer = next(ports), next(ports), next(ports)
                 relay = [next(ports) for _ in range(relay_sizes.get(route, 3))]
-                results.append((binary, route, workers.submit(exercise, executable, ctl, mixed, route, original, relay)))
+                result = workers.submit(exercise, executable, ctl, mixed, peer, route, original, relay)
+                results.append((binary, route, result))
         for binary, route, result in results:
             idle = result.result()
             ages = ", ".join(f"{label} {seconds:.2f}s" for label, seconds in idle.items())
