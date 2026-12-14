@@ -11,11 +11,9 @@ use std::time::Duration;
 
 use indexmap::IndexMap;
 use kcptun_rs::Config;
-use kcptun_rs::carrier::{
-    PacketSession, configured_fec_shards, effective_receive_window, effective_send_window,
-    effective_udp_mtu,
-};
+use kcptun_rs::carrier::{PacketSession, configured_fec_shards, effective_udp_mtu};
 use kcptun_rs::packet::PacketEnvelope;
+use kcptun_rs::session::SessionSettings;
 use kcptun_rs::udp::{KcpStream, PacketFuture, RoutedDatagrams, UdpStreamOptions};
 use kcptun_snappy_rs::SnappyIo;
 use mahoro_common::structure::{DynValue, StructureDecoder};
@@ -46,13 +44,7 @@ struct Profile {
     envelope: PacketEnvelope,
     fec: Option<(usize, usize)>,
     mtu: u16,
-    send_window: u16,
-    receive_window: u32,
-    no_delay: bool,
-    fast_resend: u32,
-    congestion_control: bool,
-    ack_no_delay: bool,
-    interval_ms: u32,
+    session: SessionSettings,
     send_rate_bytes_per_second: u32,
     sock_buf: c_int,
     dscp: c_int,
@@ -230,20 +222,16 @@ impl Client {
             .to_canonical();
         let address = SocketAddr::new(ip, port);
         let profile = &self.profile;
-        let mut session = PacketSession::new_with_receive_window(
+        let mut session = PacketSession::with_settings(
             rand::random(),
             profile.mtu,
-            profile.send_window,
-            profile.receive_window,
+            profile.session,
             profile.envelope.clone(),
             profile.fec,
         )?;
         session.enable_receive_fec_adaptation();
-        session.tune_retransmission(profile.no_delay, profile.interval_ms, profile.fast_resend);
-        session.set_ack_no_delay(profile.ack_no_delay);
-        session.set_congestion_control(profile.congestion_control);
         let clocks = UdpStreamOptions {
-            update_interval: Duration::from_millis(profile.interval_ms.into()),
+            update_interval: Duration::from_millis(profile.session.interval_ms().into()),
             send_rate_bytes_per_second: profile.send_rate_bytes_per_second,
             ..UdpStreamOptions::default()
         };
@@ -274,6 +262,7 @@ impl Client {
 impl Profile {
     fn new(mut config: Config, raw_key: Option<&[u8]>) -> Result<Self, String> {
         config.fill_defaults();
+        let session = SessionSettings::configured(&config);
         let unavailable = |setting: &str| format!("Shadowsocks kcptun {setting} is unavailable");
         let crypt = match config.crypt.as_str() {
             "aes" | "aes-128" | "aes-192" | "aes-128-gcm" | "salsa20" | "twofish" | "3des"
@@ -290,16 +279,6 @@ impl Profile {
         let fec = configured_fec_shards(config.data_shard, config.parity_shard);
         let mtu = effective_udp_mtu(crypt, config.mtu, fec.is_some())
             .ok_or_else(|| unavailable("cipher"))?;
-        // kcp-go leaves the initial interval in place for negative values.
-        let interval_ms = if config.interval < 0 {
-            100
-        } else {
-            config.interval.clamp(10, 5000) as u32
-        };
-        let receive_window = effective_receive_window(config.rcv_wnd)
-            .ok_or_else(|| unavailable("receive window"))?;
-        let send_window =
-            effective_send_window(config.snd_wnd).ok_or_else(|| unavailable("send window"))?;
         let connections = u16::try_from(config.conn)
             .ok()
             .and_then(NonZeroU16::new)
@@ -320,13 +299,7 @@ impl Profile {
             envelope,
             fec,
             mtu,
-            send_window,
-            receive_window,
-            no_delay: config.no_delay > 0,
-            fast_resend: config.resend.max(0) as u32,
-            congestion_control: config.no_congestion <= 0,
-            ack_no_delay: config.ack_no_delay,
-            interval_ms,
+            session,
             send_rate_bytes_per_second: config.rate_limit as u32,
             sock_buf: config.sock_buf as c_int,
             dscp: config.dscp as c_int,

@@ -2,9 +2,8 @@ use std::ffi::c_int;
 use std::fmt;
 
 use kcptun_rs::Config;
-use kcptun_rs::carrier::{
-    configured_fec_shards, effective_receive_window, effective_send_window, effective_udp_mtu,
-};
+use kcptun_rs::carrier::{configured_fec_shards, effective_udp_mtu};
+use kcptun_rs::session::SessionSettings;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_transport::smux::KcptunOptions;
 
@@ -29,13 +28,7 @@ pub struct KcptunServerOptions {
     pub crypt: &'static str,
     pub fec: Option<(usize, usize)>,
     pub mtu: u16,
-    pub send_window: u16,
-    pub receive_window: u32,
-    pub no_delay: bool,
-    pub fast_resend: u32,
-    pub congestion_control: bool,
-    pub ack_no_delay: bool,
-    pub interval_ms: u32,
+    pub session: SessionSettings,
     pub send_rate_bytes_per_second: u32,
     pub sock_buf: c_int,
     pub dscp: c_int,
@@ -107,6 +100,7 @@ impl NamedKcptun {
     pub fn server_options(&self) -> Result<KcptunServerOptions, String> {
         let mut config = self.config.clone();
         config.fill_defaults();
+        let session = SessionSettings::configured(&config);
         let unavailable = |setting| format!("Shadowsocks kcp-tun {setting} is unavailable");
         let crypt = match config.crypt.as_str() {
             "null" => "null",
@@ -132,27 +126,12 @@ impl NamedKcptun {
         let fec = configured_fec_shards(config.data_shard, config.parity_shard);
         let mtu = effective_udp_mtu(crypt, config.mtu, fec.is_some())
             .ok_or_else(|| unavailable("cipher"))?;
-        let interval_ms = if config.interval < 0 {
-            100
-        } else {
-            config.interval.clamp(10, 5000) as u32
-        };
-        let send_window =
-            effective_send_window(config.snd_wnd).ok_or_else(|| unavailable("send window"))?;
-        let receive_window = effective_receive_window(config.rcv_wnd)
-            .ok_or_else(|| unavailable("receive window"))?;
         Ok(KcptunServerOptions {
             key,
             crypt,
             fec,
             mtu,
-            send_window,
-            receive_window,
-            no_delay: config.no_delay > 0,
-            fast_resend: config.resend.max(0) as u32,
-            congestion_control: config.no_congestion <= 0,
-            ack_no_delay: config.ack_no_delay,
-            interval_ms,
+            session,
             send_rate_bytes_per_second: config.rate_limit as u32,
             sock_buf: config.sock_buf as c_int,
             dscp: config.dscp as c_int,

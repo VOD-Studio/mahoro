@@ -10,7 +10,6 @@ from pathlib import Path
 import runpy
 import socket
 import socketserver
-import subprocess
 import tempfile
 import time
 
@@ -227,20 +226,6 @@ def verify_invalid_smux(server, client, endpoints, *, inbound):
           "errors deferred to the carrier, followed by successful same-port reload", flush=True)
 
 
-def verify_unsupported(binary):
-    cases = [({"rcvwnd": 4294967296}, "Shadowsocks kcp-tun receive window is unavailable")]
-    with tempfile.TemporaryDirectory(prefix="mahoro-kcptun-unsupported-") as directory:
-        path = Path(directory, "config.yaml")
-        port, = free_ports(1)
-        for options, expected in cases:
-            config = {"mode": "direct", "listeners": [listener(port, options)]}
-            path.write_text(json.dumps(config))
-            result = subprocess.run([binary, "-d", directory, "-f", str(path)],
-                                    capture_output=True, text=True, timeout=5)
-            assert result.returncode != 0 and result.stderr.rstrip().endswith(expected), (options, result)
-    print(f"{Path(binary).name}: {len(cases)} unsupported listener settings reported explicitly", flush=True)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -283,7 +268,6 @@ def main():
             verify_profile(native[0], native[0], endpoints, LARGE_SEND_WINDOW, 2)
             for options, version in ENCRYPTED_PROFILES:
                 verify_profile(native[0], native[0], endpoints, options, version)
-            verify_unsupported(native[0])
 
 
 if __name__ == "__main__":

@@ -23,6 +23,9 @@ KCP_PUSH = "81"
 
 def role_options(options, receive_window, inbound):
     tuned = options | {"rcvwnd": receive_window}
+    if receive_window > 0xffffffff:
+        tuned |= {"mode": "custom", "sndwnd": (1 << 32) + 128, "nodelay": 1 << 32,
+                  "interval": 10, "resend": 1 << 31, "nc": 1 << 32}
     return (tuned, options) if inbound else (options, tuned)
 
 
@@ -102,9 +105,9 @@ def main():
             if executable:
                 binary = str(executable.resolve())
                 for inbound, server, client in ((True, binary, original), (False, original, binary)):
-                    for window in (65535, 65537, 65538, 1048583, 2147483647):
+                    for window in (65535, 65537, 65538, 1048583, 2147483647, 4295032834):
                         verify_transfer(server, client, endpoints, inbound, window)
-                    for window in (65535, 65536, 65538, 131072, 1048583, 2147483647, 2147483648):
+                    for window in (65535, 65536, 65538, 131072, 1048583, 2147483647, 2147483648, 4295032834):
                         verify_credit(server, client, endpoints, relay, work / "relay.log", inbound,
                                       window, window & 0xffff)
                     # Above half the sequence space kcp-go ignores sequence zero.
@@ -112,6 +115,8 @@ def main():
                     if not inbound:
                         verify_credit(server, client, endpoints, relay, work / "relay.log", inbound,
                                       4294967295, 65535)
+                        verify_credit(server, client, endpoints, relay, work / "relay.log", inbound,
+                                      4294967296, 0)
 
 
 if __name__ == "__main__":

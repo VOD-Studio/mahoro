@@ -232,30 +232,19 @@ def verify(binary, original, fixture, work, endpoints, label, routed, expires=Fa
 
 
 def config_dispatch(binary, work, flavor):
-    cases = [({}, ""), ({"smuxbuf": 8388608}, ""),
-             ({"smuxbuf": 1025, "streambuf": 257}, ""),
-             (V2_OPTIONS, ""), ({"smuxver": 3}, ""),
-             *((options, "") for options, _ in INVALID_SMUX),
-             ({"keepalive": -1}, ""),
-             *(({"crypt": crypt}, "") for crypt in AES_CFB_MODES),
-             ({"crypt": AES_GCM_MODE.upper()}, ""),
-             ({"crypt": AES_GCM_MODE, "mtu": 85}, ""),
-             ({"crypt": AES_GCM_MODE, "mtu": 86}, ""),
-             ({"crypt": AES_GCM_MODE, "mtu": 77, "datashard": -1, "parityshard": -1}, ""),
-             ({"crypt": AES_GCM_MODE, "mtu": 78, "datashard": -1, "parityshard": -1}, ""),
-             ({"crypt": "salsa20"}, ""),
-             ({"crypt": "twofish"}, ""),
-             ({"crypt": "3des"}, ""),
-             ({"crypt": "cast5"}, ""),
-             ({"crypt": "blowfish"}, ""),
-             ({"crypt": "xtea"}, ""),
-             ({"crypt": "tea"}, ""),
-             ({"crypt": "xor"}, ""),
-             ({"ratelimit": RATE_LIMIT}, ""), (LARGE_SEND_WINDOW, ""),
-             ({"rcvwnd": 65536}, ""), ({"rcvwnd": 65537}, ""),
-             ({"rcvwnd": 65538}, ""), ({"rcvwnd": 4294967295}, ""),
-             ({"rcvwnd": 4294967296}, "Shadowsocks kcptun receive window is unavailable")]
-    for index, (options, diagnostic) in enumerate(cases):
+    cases = [
+        {}, {"smuxbuf": 8388608}, {"smuxbuf": 1025, "streambuf": 257}, V2_OPTIONS, {"smuxver": 3},
+        *(options for options, _ in INVALID_SMUX), {"keepalive": -1},
+        *({"crypt": crypt} for crypt in AES_CFB_MODES), {"crypt": AES_GCM_MODE.upper()},
+        {"crypt": AES_GCM_MODE, "mtu": 85}, {"crypt": AES_GCM_MODE, "mtu": 86},
+        {"crypt": AES_GCM_MODE, "mtu": 77, "datashard": -1, "parityshard": -1},
+        {"crypt": AES_GCM_MODE, "mtu": 78, "datashard": -1, "parityshard": -1},
+        *({"crypt": crypt} for crypt in ("salsa20", "twofish", "3des", "cast5", "blowfish", "xtea", "tea", "xor")),
+        {"ratelimit": RATE_LIMIT}, LARGE_SEND_WINDOW,
+        *({"rcvwnd": n} for n in (65536, 65537, 65538, 4294967295, 4294967296, 4295032834)),
+        {"sndwnd": 4294967296}, {"sndwnd": 4294967424},
+    ]
+    for index, options in enumerate(cases):
         proxy = {"type": "ss", "name": "kcptun", "server": LOOPBACK, "port": 9,
                  "cipher": "aes-128-gcm", "password": PASSWORD, "plugin": "kcptun",
                  "plugin-opts": options}
@@ -265,10 +254,8 @@ def config_dispatch(binary, work, flavor):
         result = subprocess.run([binary, "-d", work, "-f", config, "-t"], capture_output=True,
                                 text=True, timeout=5,
                                 env=os.environ | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)})
-        error = diagnostic if flavor == "rust" else ""
-        assert result.returncode == bool(error) and error in result.stdout + result.stderr, result
-        delegated = fallback.exists() and bool(fallback.read_text().strip())
-        assert delegated == (flavor == "front" and bool(diagnostic)), (flavor, diagnostic)
+        assert result.returncode == 0, result
+        assert not fallback.exists() or not fallback.read_text().strip(), (flavor, options)
     print(f"{binary}: {len(cases)} Kcptun configuration dispatch checks", flush=True)
 
 

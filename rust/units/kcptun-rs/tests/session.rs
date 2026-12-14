@@ -4,9 +4,10 @@ use std::net::{SocketAddr, UdpSocket};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use kcptun_rs::Config;
 use kcptun_rs::carrier::{PacketSession, effective_receive_window, effective_send_window};
 use kcptun_rs::packet::PlaintextEnvelope;
-use kcptun_rs::session::{FlushMode, Session};
+use kcptun_rs::session::{FlushMode, Session, SessionSettings};
 use kcptun_rs::wire::{Command as SegmentCommand, Segment};
 
 const CONVERSATION: u32 = 0xf382_a163;
@@ -187,6 +188,37 @@ fn push_sequence(receiver: &mut PacketSession, sequence: u32) -> Vec<Vec<u8>> {
     receiver.input(1, &datagram).unwrap()
 }
 
+fn configured_session(send: i64, receive: i64) -> PacketSession {
+    let mut config = Config {
+        snd_wnd: send,
+        rcv_wnd: receive,
+        ack_no_delay: true,
+        ..Config::default()
+    };
+    config.fill_defaults();
+    PacketSession::with_settings(
+        CONVERSATION,
+        64,
+        SessionSettings::configured(&config),
+        PlaintextEnvelope::Null,
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn positive_windows_can_wrap_to_zero_without_enabling_the_default_window() {
+    let mut sender = configured_session(1 << 32, 1);
+    assert_eq!(sender.write(b"blocked"), 0);
+    assert_eq!(credit_and_una(&push_sequence(&mut sender, 0)[0]), (0, 1));
+    assert_eq!(sender.read(&mut [0]), 1);
+    let mut receiver = configured_session((1 << 32) + 1, 1 << 32);
+    assert!(push_sequence(&mut receiver, 0).is_empty());
+    assert_eq!(receiver.read(&mut [0]), 0);
+    assert_eq!(receiver.write(&[7; 120]), 40);
+    assert_eq!(credit_and_una(&receiver.flush(2).unwrap()[0]), (0, 0));
+}
+
 #[test]
 fn a_large_window_accepts_a_far_segment_and_more_than_one_full_u16_queue() {
     let window = 65_541;
@@ -237,19 +269,26 @@ fn pinned_go_receive_sequence_comparisons_include_the_signed_half_space_boundary
         2_147_483_647,
         2_147_483_648,
         2_147_483_649,
-        u32::MAX,
+        i64::from(u32::MAX),
+        1 << 32,
+        (1 << 32) + 65_538,
+        i64::MAX,
     ] {
         for sequence in [
             0,
             1,
             65_537,
-            window - 1,
-            window,
+            (window - 1) as u32,
+            window as u32,
             0x7fff_ffff,
             0x8000_0000,
             u32::MAX,
         ] {
-            let mut receiver = wide_receive_session(window).unwrap();
+            let mut receiver = if let Ok(window) = u32::try_from(window) {
+                wide_receive_session(window).unwrap()
+            } else {
+                configured_session(32, window)
+            };
             let packets = push_sequence(&mut receiver, sequence);
             let ack = match packets.as_slice() {
                 [] => "-".to_owned(),
@@ -425,6 +464,36 @@ fn ack_samples_smooth_the_timeout_and_no_delay_halves_timeout_backoff() {
     assert_eq!(sender.flush(545).len(), 1);
     assert!(sender.flush(761).is_empty());
     assert_eq!(sender.flush(762).len(), 1);
+}
+
+#[test]
+fn wrapped_nodelay_uses_the_short_minimum_but_full_timeout_backoff() {
+    let mut config = Config {
+        mode: "manual".into(),
+        no_delay: 1 << 32,
+        no_congestion: (1 << 32) + 1,
+        interval: 10,
+        ..Config::default()
+    };
+    config.fill_defaults();
+    let mut sender = PacketSession::with_settings(
+        CONVERSATION,
+        64,
+        SessionSettings::configured(&config),
+        PlaintextEnvelope::Null,
+        None,
+    )
+    .unwrap();
+    let mut receiver = Session::new(CONVERSATION, 64, 2, 2).unwrap();
+    assert_eq!(sender.write(b"ack"), 3);
+    receiver.input(10, &sender.flush(10).unwrap()[0]).unwrap();
+    sender.input(11, &receiver.flush(11)[0]).unwrap();
+    assert_eq!(sender.write(b"timeout"), 7);
+    assert_eq!(sender.flush(20).unwrap().len(), 1);
+    assert!(sender.flush(49).unwrap().is_empty());
+    assert_eq!(sender.flush(50).unwrap().len(), 1);
+    assert!(sender.flush(109).unwrap().is_empty());
+    assert_eq!(sender.flush(110).unwrap().len(), 1);
 }
 
 #[test]

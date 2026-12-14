@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 
+use crate::Config;
 use crate::packet::MAX_UDP_MTU;
 use crate::wire::{Command, HEADER_LEN, Segment};
 
@@ -13,6 +14,67 @@ const INITIAL_PROBE_WAIT: u32 = 500;
 const MAX_PROBE_WAIT: u32 = 120_000;
 const DEAD_LINK_TRANSMISSIONS: u32 = 20;
 const MIN_SLOW_START_THRESHOLD: u32 = 2;
+
+/// KCP's settings after applying WndSize and NoDelay to a new session.
+#[derive(Clone, Copy, Debug)]
+pub struct SessionSettings {
+    send_window: u16,
+    receive_window: u32,
+    no_delay: bool,
+    minimum_rto: u32,
+    interval_ms: u32,
+    fast_resend: u32,
+    congestion_control: bool,
+    ack_no_delay: bool,
+}
+
+impl SessionSettings {
+    /// Convert a default-filled Kcptun config. kcp-go tests the signed input
+    /// before narrowing it, so a positive window can wrap to zero.
+    pub fn configured(config: &Config) -> Self {
+        let window = |value: i64| if value > 0 { value as u32 } else { 32 };
+        let resend = config.resend.max(0) as i32;
+        Self {
+            send_window: window(config.snd_wnd).min(u32::from(u16::MAX)) as u16,
+            receive_window: window(config.rcv_wnd),
+            // The minimum RTO uses the original integer, but timer backoff
+            // tests the narrowed nodelay field.
+            no_delay: config.no_delay > 0 && config.no_delay as u32 != 0,
+            minimum_rto: if config.no_delay > 0 { 30 } else { 100 },
+            interval_ms: if config.interval < 0 {
+                100
+            } else {
+                config.interval.clamp(10, 5000) as u32
+            },
+            fast_resend: if resend < 0 { u32::MAX } else { resend as u32 },
+            congestion_control: config.no_congestion <= 0 || config.no_congestion as i32 == 0,
+            ack_no_delay: config.ack_no_delay,
+        }
+    }
+
+    pub fn interval_ms(self) -> u32 {
+        self.interval_ms
+    }
+
+    pub(crate) fn explicit(send_window: u16, receive_window: u32) -> io::Result<Self> {
+        if send_window == 0 || receive_window == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid KCP settings",
+            ));
+        }
+        Ok(Self {
+            send_window,
+            receive_window,
+            no_delay: false,
+            minimum_rto: 100,
+            interval_ms: 100,
+            fast_resend: 0,
+            congestion_control: false,
+            ack_no_delay: false,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FlushMode {
@@ -133,6 +195,7 @@ struct Retransmission {
     variation: i64,
     rto: u32,
     no_delay: bool,
+    minimum_rto: u32,
     interval: u32,
     fast_resend: u32,
 }
@@ -156,9 +219,8 @@ impl Retransmission {
             };
             self.variation += (delta.abs() - self.variation) >> weight;
         }
-        let minimum = if self.no_delay { 30 } else { 100 };
         let estimate = self.smoothed_rtt + i64::from(self.interval).max(self.variation * 4);
-        self.rto = estimate.clamp(minimum, i64::from(MAX_RTO)) as u32;
+        self.rto = estimate.clamp(i64::from(self.minimum_rto), i64::from(MAX_RTO)) as u32;
     }
 }
 
@@ -169,17 +231,19 @@ impl Session {
         send_window: u16,
         receive_window: u16,
     ) -> io::Result<Self> {
-        Self::new_with_receive_window(conversation, mtu, send_window, u32::from(receive_window))
+        Self::with_settings(
+            conversation,
+            mtu,
+            SessionSettings::explicit(send_window, u32::from(receive_window))?,
+        )
     }
 
-    pub(crate) fn new_with_receive_window(
+    pub(crate) fn with_settings(
         conversation: u32,
         mtu: u16,
-        send_window: u16,
-        receive_window: u32,
+        settings: SessionSettings,
     ) -> io::Result<Self> {
-        let receive_window = receive_window as usize;
-        if mtu < 50 || send_window == 0 || receive_window == 0 {
+        if mtu < 50 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid KCP settings",
@@ -188,8 +252,8 @@ impl Session {
         Ok(Self {
             conversation,
             mtu: usize::from(mtu),
-            send_window: usize::from(send_window),
-            receive_window,
+            send_window: usize::from(settings.send_window),
+            receive_window: settings.receive_window as usize,
             remote_window: INITIAL_REMOTE_WINDOW,
             next_send: 0,
             next_receive: 0,
@@ -201,7 +265,7 @@ impl Session {
             readable: VecDeque::new(),
             read_offset: 0,
             acks: Vec::new(),
-            ack_no_delay: false,
+            ack_no_delay: settings.ack_no_delay,
             advertise_window: false,
             window_probe: None,
             dead_link: false,
@@ -209,12 +273,13 @@ impl Session {
                 smoothed_rtt: 0,
                 variation: 0,
                 rto: INITIAL_RTO,
-                no_delay: false,
-                interval: 100,
-                fast_resend: 0,
+                no_delay: settings.no_delay,
+                minimum_rto: settings.minimum_rto,
+                interval: settings.interval_ms,
+                fast_resend: settings.fast_resend,
             },
             congestion: Congestion {
-                enabled: false,
+                enabled: settings.congestion_control,
                 window: 0,
                 threshold: MIN_SLOW_START_THRESHOLD,
                 credit: 0,
@@ -225,6 +290,7 @@ impl Session {
     /// Configure the delay mode, update interval in milliseconds, and fast ACK threshold.
     pub fn tune_retransmission(&mut self, no_delay: bool, interval: u32, fast_resend: u32) {
         self.retransmission.no_delay = no_delay;
+        self.retransmission.minimum_rto = if no_delay { 30 } else { 100 };
         self.retransmission.interval = interval.clamp(10, 5000);
         self.retransmission.fast_resend = fast_resend;
     }

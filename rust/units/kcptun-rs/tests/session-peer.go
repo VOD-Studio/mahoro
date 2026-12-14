@@ -231,10 +231,10 @@ func checkReceiveEdge() {
 	peer := newReceiveWindowEndpoint(32)
 	peer.write([]byte{42})
 	packet := peer.next(1)[0]
-	for _, window := range []int{65538, 1048583, 2147483647, 2147483648, 2147483649, 4294967295} {
+	for _, window := range []int64{65538, 1048583, 2147483647, 2147483648, 2147483649, 4294967295, 4294967296, 4295032834, 9223372036854775807} {
 		for _, sn := range []uint32{0, 1, 65537, uint32(window - 1), uint32(window), 0x7fffffff, 0x80000000, 0xffffffff} {
 			binary.LittleEndian.PutUint32(packet[12:], sn)
-			receiver := newReceiveWindowEndpoint(window)
+			receiver := newReceiveWindowEndpoint(int(window))
 			receiver.input(packet)
 			ack := "-"
 			if len(receiver.packet) != 0 {

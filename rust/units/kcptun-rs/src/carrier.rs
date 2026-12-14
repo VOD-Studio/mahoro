@@ -4,17 +4,17 @@ use std::io;
 
 use crate::fec::{DATA_OVERHEAD, MAX_SEND_SHARDS, Packet as FecPacket, Receiver, Sender};
 use crate::packet::{MAX_UDP_MTU, MIN_KCP_MTU, PacketEnvelope, overhead_for_crypt};
-use crate::session::{FlushMode, Session};
+use crate::session::{FlushMode, Session, SessionSettings};
 
 const DEFAULT_SESSION_UDP_MTU: u16 = 1400;
 
-/// Bound a configured KCP send window by the peer's 16-bit advertised credit.
+/// Check an explicit KCP send window and limit it to the peer's advertised credit.
 pub fn effective_send_window(configured: i64) -> Option<u16> {
     let window = u32::try_from(if configured <= 0 { 32 } else { configured }).ok()?;
     Some(window.min(u32::from(u16::MAX)) as u16)
 }
 
-/// Resolve the full KCP receive window. Only its wire advertisement is 16-bit.
+/// Check an explicit KCP receive window. Only its wire advertisement is 16-bit.
 pub fn effective_receive_window(configured: i64) -> Option<u32> {
     u32::try_from(if configured <= 0 { 32 } else { configured }).ok()
 }
@@ -103,11 +103,27 @@ impl PacketSession {
         envelope: impl Into<PacketEnvelope>,
         fec: Option<(usize, usize)>,
     ) -> io::Result<Self> {
+        Self::with_settings(
+            conversation,
+            udp_mtu,
+            SessionSettings::explicit(send_window, receive_window)?,
+            envelope,
+            fec,
+        )
+    }
+
+    /// Create a Kcptun packet stream with the pinned session settings.
+    pub fn with_settings(
+        conversation: u32,
+        udp_mtu: u16,
+        settings: SessionSettings,
+        envelope: impl Into<PacketEnvelope>,
+        fec: Option<(usize, usize)>,
+    ) -> io::Result<Self> {
         let envelope = envelope.into();
         let kcp_mtu = kcp_datagram_mtu(envelope.kcp_mtu(udp_mtu), fec.is_some())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid KCP UDP MTU"))?;
-        let session =
-            Session::new_with_receive_window(conversation, kcp_mtu, send_window, receive_window)?;
+        let session = Session::with_settings(conversation, kcp_mtu, settings)?;
         let (send_fec, receive_fec, adaptive_receive_fec) = match fec {
             Some((data, parity)) => {
                 let sender = Sender::with_datagram_limit(data, parity, usize::from(kcp_mtu))?;

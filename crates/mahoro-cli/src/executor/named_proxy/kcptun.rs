@@ -34,13 +34,7 @@ pub(super) fn spawn(
         crypt,
         fec,
         mtu,
-        send_window,
-        receive_window,
-        no_delay,
-        fast_resend,
-        congestion_control,
-        ack_no_delay,
-        interval_ms,
+        session: settings,
         send_rate_bytes_per_second,
         sock_buf,
         dscp,
@@ -55,23 +49,14 @@ pub(super) fn spawn(
         envelope,
         MAX_CARRIERS,
         UdpStreamOptions {
-            update_interval: Duration::from_millis(interval_ms.into()),
+            update_interval: Duration::from_millis(settings.interval_ms().into()),
             send_rate_bytes_per_second,
             ..UdpStreamOptions::default()
         },
         move |conversation, envelope| {
-            let mut session = PacketSession::new_with_receive_window(
-                conversation,
-                mtu,
-                send_window,
-                receive_window,
-                envelope,
-                fec,
-            )?;
+            let mut session =
+                PacketSession::with_settings(conversation, mtu, settings, envelope, fec)?;
             session.enable_receive_fec_adaptation();
-            session.tune_retransmission(no_delay, interval_ms, fast_resend);
-            session.set_ack_no_delay(ack_no_delay);
-            session.set_congestion_control(congestion_control);
             Ok(session)
         },
     )?;
