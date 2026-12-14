@@ -11,6 +11,10 @@ pub use address::{
 };
 
 mod groups;
+mod link;
+mod ndp;
+mod neighbors;
+mod packet;
 mod route;
 
 pub use groups::MulticastGroup;
@@ -63,6 +67,7 @@ pub struct Link {
     mac: Mac,
     config: Option<LinkConfig>,
     groups: Subscriptions,
+    neighbors: neighbors::Neighbors,
 }
 
 impl Link {
@@ -75,6 +80,7 @@ impl Link {
             mac: Mac::for_address(address, network_id),
             config: None,
             groups: Subscriptions::default(),
+            neighbors: neighbors::Neighbors::default(),
         })
     }
 
@@ -94,6 +100,13 @@ impl Link {
         let next = config.normalize(self.network_id)?;
         self.groups
             .configure(self.network_id, &next.assigned, sender)?;
+        if self.config.as_ref().is_none_or(|old| {
+            old.mtu != next.mtu
+                || !same_members(&old.assigned, &next.assigned)
+                || !same_members(&old.routes, &next.routes)
+        }) {
+            self.neighbors = neighbors::Neighbors::default();
+        }
         self.config = Some(next);
         Ok(())
     }
@@ -105,4 +118,18 @@ impl Link {
     pub fn validate_destination(&self, destination: IpAddr) -> Result<(), String> {
         self.source_for(destination).map(|_| ())
     }
+}
+
+// Changes in controller order alone do not invalidate learned mappings.
+fn same_members<T: Ord + Copy>(a: &[T], b: &[T]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let (mut left, mut right) = (a.to_vec(), b.to_vec());
+    left.sort_unstable();
+    right.sort_unstable();
+    left == right
 }

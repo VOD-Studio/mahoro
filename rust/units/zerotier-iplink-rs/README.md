@@ -16,6 +16,20 @@ check that the old addresses, routes and subscriptions survive. Reproduce them f
 unit=rust/units/zerotier-iplink-rs
 go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/zerotier-addresses.go | cmp - "$unit/tests/addresses.jsonl"
 go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/zerotier-routes.go | cmp - "$unit/tests/routes.jsonl"
+go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/zerotier-iplink.go | cmp - "$unit/tests/frames.jsonl"
+go -C reference/mihomo test -mod=readonly github.com/metacubex/zerotier-go/iplink
 cargo test --manifest-path "$unit/Cargo.toml"
 cargo clippy --manifest-path "$unit/Cargo.toml" --all-targets -- -D warnings
 ```
+
+The in-memory peer trace follows 61 steps. It compares both sides of ARP
+and NDP exchanges, buffered delivery in order, IPv6 extension headers,
+invalid frames, direct managed IPv6 delivery and MTU diagnostics. The
+Rust scheduler tests use controlled instants for queue expiry, stale
+neighbor probes and eviction. The caller owns the link exclusively during
+a packet or configuration change and calls `process_background_tasks` once
+per second.
+
+The Go constructor expects a `FrameSender` interface. The bridge cannot
+represent this interface, so the differential tests exercise the stateful
+link directly as described in ADR-003.

@@ -89,6 +89,18 @@ impl Subscriptions {
         Ok(())
     }
 
+    pub(super) fn retry(
+        &mut self,
+        network_id: u64,
+        sender: &mut impl FrameSender,
+    ) -> Result<(), String> {
+        if self.dirty {
+            self.sync(network_id, false, sender)
+        } else {
+            Ok(())
+        }
+    }
+
     fn sync(
         &mut self,
         network_id: u64,
