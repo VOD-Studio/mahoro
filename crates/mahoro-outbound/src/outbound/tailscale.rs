@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use hickory_proto::op::Message;
-use hickory_proto::rr::{DNSClass, Name, RecordType};
+use hickory_proto::op::{Message, Query, ResponseCode};
+use hickory_proto::rr::{DNSClass, Name, RData, RecordType};
 use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::safe_path::SafePath;
@@ -331,19 +331,41 @@ impl RunningDevice {
         .map_err(io::Error::other)?
     }
 
-    async fn target(&self, metadata: &Metadata) -> io::Result<SocketAddr> {
+    async fn target(self: &Arc<Self>, metadata: &Metadata) -> io::Result<SocketAddr> {
         let address = if metadata.host.is_empty() {
             match metadata.dst_ip.map(|address| address.to_canonical()) {
                 Some(IpAddr::V4(address)) => Some(address),
                 _ => None,
             }
-        } else if let Ok(address) = metadata.host.parse::<Ipv4Addr>() {
-            Some(address)
-        } else {
+        } else if let Ok(address) = metadata.host.parse::<IpAddr>() {
+            match address.to_canonical() {
+                IpAddr::V4(address) => Some(address),
+                IpAddr::V6(_) => None,
+            }
+        } else if !metadata.host.trim_end_matches('.').contains('.') {
             self.device()
                 .resolve(&metadata.host)
                 .await
                 .map_err(io::Error::other)?
+        } else {
+            let mut name = Name::from_utf8(&metadata.host).map_err(io::Error::other)?;
+            name.set_fqdn(true);
+            let mut request = Message::query();
+            request.add_query(Query::query(name, RecordType::A));
+            let response = self.exchange_dns(&request).await?;
+            if response.metadata.response_code != ResponseCode::NoError {
+                return Err(io::Error::other(format!(
+                    "Tailscale DNS returned {}",
+                    response.metadata.response_code
+                )));
+            }
+            response
+                .answers
+                .into_iter()
+                .find_map(|record| match record.data {
+                    RData::A(ip) if tailnet_ipv4(ip.0) => Some(ip.0),
+                    _ => None,
+                })
         };
         let address = address
             .filter(|address| tailnet_ipv4(*address))

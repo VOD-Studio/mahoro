@@ -141,6 +141,8 @@ func serveDNS(server *tsnet.Server, ip string, deep bool) (func(), error) {
 			} else {
 				answer = net.IPv4(100, 66, 77, 249)
 			}
+		case "stream.split.mahoro.test.", "packet.split.mahoro.test.", "stream.global.mahoro.test.", "packet.global.mahoro.test.":
+			answer = net.IPv4(100, 66, 77, 1)
 		case "vpn.split.mahoro.test.", "vpn.global.mahoro.test.":
 			answer = net.IPv4(10, 42, 9, 1)
 		case "forward.search.mahoro.test.":

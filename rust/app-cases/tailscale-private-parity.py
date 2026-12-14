@@ -375,6 +375,24 @@ def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, pr
                 exercise_global(label, dns, split_logs)
                 assert not select.select([host_udp], [], [], 0.1)[0], "host bootstrap DNS was contacted"
 
+        if split_logs:
+            for zone, peer_index in [(SPLIT_DOMAIN, 0), *([(GLOBAL_DOMAIN, 1)] if recursive_dns else [])]:
+                host = f"stream.{zone}"
+                positions = [file.stat().st_size for file in split_logs]
+                wait_until(lambda: tcp_echo(host), f"{label}: TCP DNS for {host}", timeout=15)
+                check_split_traces(host, {peer_index}, split_logs, positions)
+                host = f"packet.{zone}"
+                positions = [file.stat().st_size for file in split_logs]
+                packet = udp_association(stack, mixed, socks)
+                target = socks["target"](host, port_udp)
+                payload = f"echo {host}".encode()
+                packet.sendto(b"\0\0\0" + target + payload, ("127.0.0.1", mixed))
+                actual = packet.recvfrom(8192)[0]
+                assert actual == header + payload, (label, host, actual)
+                check_split_traces(host, {peer_index}, split_logs, positions)
+                print(f"{label}: TCP and UDP peer names used {zone} DNS", flush=True)
+            assert not select.select([host_udp], [], [], 0.1)[0], "host bootstrap DNS was contacted"
+
         if lifecycle:
             with vision["socks_tcp"](mixed, seed_name, port_tcp) as old:
                 payload = b"tailnet TCP remains active during reload"
