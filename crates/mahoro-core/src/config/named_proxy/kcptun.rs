@@ -1,16 +1,12 @@
 use std::ffi::c_int;
 use std::fmt;
-use std::num::NonZeroU16;
-use std::time::Duration;
 
 use kcptun_rs::Config;
 use kcptun_rs::carrier::{
     configured_fec_shards, effective_receive_window, effective_send_window, effective_udp_mtu,
 };
 use mahoro_common::structure::{DynValue, StructureDecoder};
-use mahoro_transport::smux::{KeepAlive, ReceiveBufferLimit, SessionOptions, Version};
-
-const DEFAULT_IDLE_TIMEOUT: u64 = 30;
+use mahoro_transport::smux::KcptunOptions;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct NamedKcptun {
@@ -44,7 +40,7 @@ pub struct KcptunServerOptions {
     pub sock_buf: c_int,
     pub dscp: c_int,
     pub no_comp: bool,
-    pub smux: SessionOptions,
+    pub smux: KcptunOptions,
 }
 
 impl NamedKcptun {
@@ -112,11 +108,6 @@ impl NamedKcptun {
         let mut config = self.config.clone();
         config.fill_defaults();
         let unavailable = |setting| format!("Shadowsocks kcp-tun {setting} is unavailable");
-        let version = match config.smux_ver {
-            1 => Version::V1,
-            2 => Version::V2,
-            _ => return Err(unavailable("SMUX version")),
-        };
         let crypt = match config.crypt.as_str() {
             "null" => "null",
             "none" => "none",
@@ -150,25 +141,6 @@ impl NamedKcptun {
             effective_send_window(config.snd_wnd).ok_or_else(|| unavailable("send window"))?;
         let receive_window = effective_receive_window(config.rcv_wnd)
             .ok_or_else(|| unavailable("receive window"))?;
-        let keep_alive = u64::try_from(config.keep_alive).map_err(|_| unavailable("keepalive"))?;
-        let idle_timeout = if keep_alive >= DEFAULT_IDLE_TIMEOUT {
-            keep_alive
-                .checked_mul(3)
-                .ok_or_else(|| unavailable("keepalive"))?
-        } else {
-            DEFAULT_IDLE_TIMEOUT
-        };
-        let keep_alive = KeepAlive::new(
-            Duration::from_secs(keep_alive),
-            Duration::from_secs(idle_timeout),
-        )
-        .map_err(|_| unavailable("keepalive"))?;
-        let frame_size = u16::try_from(config.frame_size)
-            .ok()
-            .and_then(NonZeroU16::new)
-            .ok_or_else(|| unavailable("frame size"))?;
-        let receive_limit = ReceiveBufferLimit::new(config.smux_buf, config.stream_buf)
-            .map_err(|error| format!("Shadowsocks kcp-tun: {error}"))?;
         Ok(KcptunServerOptions {
             key,
             crypt,
@@ -185,11 +157,12 @@ impl NamedKcptun {
             sock_buf: config.sock_buf as c_int,
             dscp: config.dscp as c_int,
             no_comp: config.no_comp,
-            smux: SessionOptions {
-                version,
-                max_frame_size: frame_size,
-                keep_alive: Some(keep_alive),
-                receive_limit: Some(receive_limit),
+            smux: KcptunOptions {
+                version: config.smux_ver,
+                keep_alive_seconds: config.keep_alive,
+                max_frame_size: config.frame_size,
+                receive_buffer: config.smux_buf,
+                stream_buffer: config.stream_buf,
             },
         })
     }

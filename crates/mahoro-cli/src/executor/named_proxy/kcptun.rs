@@ -12,7 +12,7 @@ use mahoro_core::config::{KcptunServerOptions, NamedProxyConfig};
 use mahoro_inbound::ProxyConnection;
 use mahoro_inbound::shadowsocks::ShadowsocksService;
 use mahoro_transport::sing_mux::MuxStream;
-use mahoro_transport::smux::{self, SessionOptions};
+use mahoro_transport::smux::{self, KcptunOptions, SessionOptions};
 use socket2::SockRef;
 use tokio::net::UdpSocket;
 use tokio::sync::{oneshot, watch};
@@ -85,7 +85,7 @@ pub(super) fn spawn(
 async fn serve(
     mut listener: KcpListener,
     no_comp: bool,
-    smux: SessionOptions,
+    smux: KcptunOptions,
     service: Arc<ShadowsocksService>,
     config: Arc<NamedProxyConfig>,
     live: watch::Receiver<Arc<Live>>,
@@ -104,6 +104,10 @@ async fn serve(
                         break;
                     }
                 };
+                // A rejected SMUX session closes only this KCP carrier.
+                let Ok(options) = smux.session() else {
+                    continue;
+                };
                 let stream: Box<dyn MuxStream> = if no_comp {
                     Box::new(stream)
                 } else {
@@ -111,7 +115,7 @@ async fn serve(
                 };
                 let connection = ProxyConnection::new(peer, local, None);
                 connections.spawn(serve_carrier(
-                    stream, smux, connection, service.clone(), config.clone(), live.clone(),
+                    stream, options, connection, service.clone(), config.clone(), live.clone(),
                 ));
             }
             _ = connections.join_next(), if !connections.is_empty() => {}

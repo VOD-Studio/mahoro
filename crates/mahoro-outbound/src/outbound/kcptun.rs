@@ -21,9 +21,7 @@ use kcptun_snappy_rs::SnappyIo;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::IpFamily;
 use mahoro_net::datagram_queue::wildcard_addr;
-use mahoro_transport::smux::{
-    ClientSession, KeepAlive, ReceiveBufferLimit, SessionOptions, Version,
-};
+use mahoro_transport::smux::{ClientSession, KcptunOptions};
 use socket2::SockRef;
 use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
@@ -33,7 +31,6 @@ use tokio_util::sync::CancellationToken;
 use super::DatagramRelay;
 use crate::adapter::{BoxedStream, DialContext, DirectIpPreference, PooledDialContext};
 
-const DEFAULT_MUX_TIMEOUT: u64 = 30;
 const SCAVENGE_PERIOD: u64 = 5;
 
 pub(super) struct Client {
@@ -60,7 +57,7 @@ struct Profile {
     sock_buf: c_int,
     dscp: c_int,
     no_comp: bool,
-    mux: SessionOptions,
+    mux: KcptunOptions,
     connections: NonZeroU16,
     auto_expire: Option<Duration>,
     scavenge_ttl: i64,
@@ -92,6 +89,14 @@ impl Drop for Client {
     }
 }
 
+fn server_address(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 impl Client {
     pub(super) fn parse(
         value: Option<&DynValue>,
@@ -99,11 +104,7 @@ impl Client {
         server: &str,
         port: u16,
     ) -> Result<Self, String> {
-        let address = if server.contains(':') {
-            format!("[{server}]:{port}")
-        } else {
-            format!("{server}:{port}")
-        };
+        let address = server_address(server, port);
         let invalid =
             |error: String| format!("ss {address} initialize kcptun-plugin error: {error}");
         let empty = IndexMap::new();
@@ -164,7 +165,10 @@ impl Client {
                 session.mux.accepts_new_streams()
                     && session.expiry.is_none_or(|expiry| now <= expiry)
             }) {
-                let (mux, peer) = self.connect(host, port, context).await?;
+                let (mux, peer) = self.connect(host, port, context).await.map_err(|error| {
+                    let address = server_address(host, port);
+                    io::Error::new(error.kind(), format!("{address} connect error: {error}"))
+                })?;
                 let expiry = self
                     .profile
                     .auto_expire
@@ -257,10 +261,11 @@ impl Client {
             socket.connect(address).await?;
             KcpStream::start(socket, session, clocks)?
         };
+        let options = profile.mux.session()?;
         let mux = if profile.no_comp {
-            ClientSession::start_with_options(carrier, profile.mux)
+            ClientSession::start_with_options(carrier, options)
         } else {
-            ClientSession::start_with_options(SnappyIo::new(carrier), profile.mux)
+            ClientSession::start_with_options(SnappyIo::new(carrier), options)
         };
         Ok((mux, ip))
     }
@@ -270,11 +275,6 @@ impl Profile {
     fn new(mut config: Config, raw_key: Option<&[u8]>) -> Result<Self, String> {
         config.fill_defaults();
         let unavailable = |setting: &str| format!("Shadowsocks kcptun {setting} is unavailable");
-        let version = match config.smux_ver {
-            1 => Version::V1,
-            2 => Version::V2,
-            _ => return Err(unavailable("SMUX version")),
-        };
         let crypt = match config.crypt.as_str() {
             "aes" | "aes-128" | "aes-192" | "aes-128-gcm" | "salsa20" | "twofish" | "3des"
             | "cast5" | "blowfish" | "xtea" | "tea" | "xor" | "none" | "null" => {
@@ -300,22 +300,6 @@ impl Profile {
             .ok_or_else(|| unavailable("receive window"))?;
         let send_window =
             effective_send_window(config.snd_wnd).ok_or_else(|| unavailable("send window"))?;
-        let keep_alive = u64::try_from(config.keep_alive).map_err(|_| unavailable("keepalive"))?;
-        let idle = if keep_alive >= DEFAULT_MUX_TIMEOUT {
-            keep_alive
-                .checked_mul(3)
-                .ok_or_else(|| unavailable("keepalive"))?
-        } else {
-            DEFAULT_MUX_TIMEOUT
-        };
-        let keep_alive = KeepAlive::new(Duration::from_secs(keep_alive), Duration::from_secs(idle))
-            .map_err(|_| unavailable("keepalive"))?;
-        let max_frame_size = u16::try_from(config.frame_size)
-            .ok()
-            .and_then(NonZeroU16::new)
-            .ok_or_else(|| unavailable("frame size"))?;
-        let receive_limit = ReceiveBufferLimit::new(config.smux_buf, config.stream_buf)
-            .map_err(|error| format!("Shadowsocks kcptun: {error}"))?;
         let connections = u16::try_from(config.conn)
             .ok()
             .and_then(NonZeroU16::new)
@@ -347,11 +331,12 @@ impl Profile {
             sock_buf: config.sock_buf as c_int,
             dscp: config.dscp as c_int,
             no_comp: config.no_comp,
-            mux: SessionOptions {
-                version,
-                max_frame_size,
-                keep_alive: Some(keep_alive),
-                receive_limit: Some(receive_limit),
+            mux: KcptunOptions {
+                version: config.smux_ver,
+                keep_alive_seconds: config.keep_alive,
+                max_frame_size: config.frame_size,
+                receive_buffer: config.smux_buf,
+                stream_buffer: config.stream_buf,
             },
             connections,
             auto_expire: (!auto_expire.is_zero()).then_some(auto_expire),

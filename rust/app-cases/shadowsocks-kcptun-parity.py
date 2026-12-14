@@ -36,6 +36,17 @@ LEAN_OPTIONS = {
     "acknodelay": True,
 }
 V2_OPTIONS = {"smuxver": 2, "streambuf": 8192}
+INVALID_SMUX = (
+    ({"smuxver": -1}, "unsupported protocol version"),
+    ({"keepalive": 1 << 55}, "keep-alive interval must be positive"),
+    ({"keepalive": 4294967296}, "keep-alive timeout must be larger than keep-alive interval"),
+    ({"framesize": -1}, "max frame size must be positive"),
+    ({"framesize": 65536}, "max frame size must not be larger than 65535"),
+    ({"smuxbuf": -1}, "max receive buffer must be positive"),
+    ({"smuxbuf": 2147483648}, "max receive buffer cannot be larger than 2147483647"),
+    ({"smuxbuf": 1024}, "max stream buffer must not be larger than max receive buffer"),
+    ({"streambuf": -1}, "max stream buffer must be positive"),
+)
 RATE_LIMIT = 192_000
 LARGE_SEND_WINDOW = {"sndwnd": 65536}
 AES_CFB_MODES = ("aes-128", "aes-192")
@@ -224,7 +235,8 @@ def config_dispatch(binary, work, flavor):
     cases = [({}, ""), ({"smuxbuf": 8388608}, ""),
              ({"smuxbuf": 1025, "streambuf": 257}, ""),
              (V2_OPTIONS, ""), ({"smuxver": 3}, ""),
-             ({"smuxver": -1}, "Shadowsocks kcptun SMUX version is unavailable"),
+             *((options, "") for options, _ in INVALID_SMUX),
+             ({"keepalive": -1}, ""),
              *(({"crypt": crypt}, "") for crypt in AES_CFB_MODES),
              ({"crypt": AES_GCM_MODE.upper()}, ""),
              ({"crypt": AES_GCM_MODE, "mtu": 85}, ""),
@@ -242,11 +254,7 @@ def config_dispatch(binary, work, flavor):
              ({"ratelimit": RATE_LIMIT}, ""), (LARGE_SEND_WINDOW, ""),
              ({"rcvwnd": 65536}, ""), ({"rcvwnd": 65537}, ""),
              ({"rcvwnd": 65538}, ""), ({"rcvwnd": 4294967295}, ""),
-             ({"rcvwnd": 4294967296}, "Shadowsocks kcptun receive window is unavailable"),
-             ({"smuxbuf": -1}, "max receive buffer must be positive"),
-             ({"smuxbuf": 2147483648}, "max receive buffer cannot be larger than 2147483647"),
-             ({"smuxbuf": 1024}, "max stream buffer must not be larger than max receive buffer"),
-             ({"streambuf": -1}, "max stream buffer must be positive")]
+             ({"rcvwnd": 4294967296}, "Shadowsocks kcptun receive window is unavailable")]
     for index, (options, diagnostic) in enumerate(cases):
         proxy = {"type": "ss", "name": "kcptun", "server": LOOPBACK, "port": 9,
                  "cipher": "aes-128-gcm", "password": PASSWORD, "plugin": "kcptun",

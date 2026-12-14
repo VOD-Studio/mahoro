@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import ExitStack, contextmanager
+import errno
 import json
 import os
 from pathlib import Path
@@ -89,7 +90,8 @@ def assert_udp_only(port):
 
 
 @contextmanager
-def setup(server_binary, client_binary, health, options, version, *, rotate=False, udp_relay=None, client_options=None):
+def setup(server_binary, client_binary, health, options, version, *, rotate=False, udp_relay=None,
+          client_options=None, replacement_options=None):
     ctl, mixed, client_ctl, client_mixed, port = free_ports(5)
     server = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
               "listeners": [listener(port, options)],
@@ -97,8 +99,8 @@ def setup(server_binary, client_binary, health, options, version, *, rotate=Fals
     if client_options is None:
         client_options = {key: value for key, value in options.items() if key != "ratelimit"}
     nodes = [node("Before", port, client_options, version=version)]
-    rotated_options = options | {"key": "rotated local kcptun fixture key",
-                                 "smuxbuf": 4097, "streambuf": 257}
+    rotated_options = (options if replacement_options is None else replacement_options) | {
+        "key": "rotated local kcptun fixture key", "smuxbuf": 4097, "streambuf": 257}
     rotated_password = "rotated local Shadowsocks fixture password"
     if rotate:
         nodes.append(node("After", port, rotated_options, rotated_password, version))
@@ -184,13 +186,49 @@ def verify_reload(server, client, endpoints, options):
     print(f"{Path(server).name} <- {Path(client).name}: SMUX v{smux_version} same-port reload applied receive limits and rotated keys", flush=True)
 
 
+def verify_invalid_smux(server, client, endpoints, *, inbound):
+    tcp, _, health = endpoints
+    controller = outbound["controller"]
+    for invalid, reason in outbound["INVALID_SMUX"]:
+        server_options, client_options = (invalid, {}) if inbound else ({}, invalid)
+        with setup(server, client, health, server_options, 1, rotate=True, client_options=client_options,
+                   replacement_options={}) as (ctl, client_ctl, mixed, port, replacement):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                try:
+                    probe.bind((LOOPBACK, port))
+                except OSError as error:
+                    assert error.errno == errno.EADDRINUSE, error
+                else:
+                    raise AssertionError(f"missing UDP listener for {invalid}")
+            if inbound:
+                with proxy_client(mixed, tcp, "socks5") as stream:
+                    stream.settimeout(0.25)
+                    stream.sendall(b"invalid SMUX carrier")
+                    try:
+                        assert not stream.recv(1), invalid
+                    except (TimeoutError, ConnectionResetError):
+                        pass
+            else:
+                with controller["websocket"](client_ctl, "/logs?level=warning",
+                                             auth=controller["BEARER"]) as receive:
+                    with proxy_client(mixed, tcp, "socks5") as stream:
+                        stream.sendall(b"invalid SMUX options")
+                        event = receive()
+                        assert event["type"] == "warning", event
+                        assert event["payload"].endswith(f"{LOOPBACK}:{port} connect error: {reason}"), event
+            assert not rows(ctl, port)
+            result = request(ctl, "PUT", "/configs?force=true", {"payload": json.dumps(replacement)})
+            assert result[0] == 204, result
+            assert request(client_ctl, "PUT", "/proxies/UseKcp", {"name": "After"})[0] == 204
+            with proxy_client(mixed, tcp, "socks5") as stream:
+                exchange(stream, b"valid stream on the same port after SMUX rejection")
+    side = "listener" if inbound else "outbound"
+    print(f"{Path(server).name} <- {Path(client).name}: {len(outbound['INVALID_SMUX'])} {side} SMUX "
+          "errors deferred to the carrier, followed by successful same-port reload", flush=True)
+
+
 def verify_unsupported(binary):
-    cases = [({"smuxver": -1}, "Shadowsocks kcp-tun SMUX version is unavailable"),
-             ({"rcvwnd": 4294967296}, "Shadowsocks kcp-tun receive window is unavailable"),
-             ({"smuxbuf": -1}, "max receive buffer must be positive"),
-             ({"smuxbuf": 2147483648}, "max receive buffer cannot be larger than 2147483647"),
-             ({"smuxbuf": 1024}, "max stream buffer must not be larger than max receive buffer"),
-             ({"streambuf": -1}, "max stream buffer must be positive")]
+    cases = [({"rcvwnd": 4294967296}, "Shadowsocks kcp-tun receive window is unavailable")]
     with tempfile.TemporaryDirectory(prefix="mahoro-kcptun-unsupported-") as directory:
         path = Path(directory, "config.yaml")
         port, = free_ports(1)
@@ -220,6 +258,8 @@ def main():
         )
         native = [str(Path(path).resolve()) for path in (args.build, args.front_door) if path]
         for server in [original, *native]:
+            verify_invalid_smux(server, original, endpoints, inbound=True)
+            verify_invalid_smux(original, server, endpoints, inbound=False)
             verify_profile(server, original, endpoints, {"key": KEY}, 1)
             verify_profile(server, original, endpoints, PASSTHROUGH, 2)
             verify_reload(server, original, endpoints, {"key": KEY})

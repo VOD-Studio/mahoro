@@ -29,7 +29,6 @@ const CONVERSATION: u32 = 0xf172_a93c;
 const TEST_TIMEOUT: Duration = Duration::from_secs(8);
 const KCPTUN_FRAME_SIZE: NonZeroU16 = NonZeroU16::new(8192).unwrap();
 const PING_INTERVAL: Duration = Duration::from_secs(10);
-const IDLE_INTERVAL: Duration = Duration::from_secs(30);
 const NOP_HEADER: [u8; 8] = [1, 3, 0, 0, 0, 0, 0, 0];
 const UDP_FIXTURE_KEY: &[u8] = b"async-kcptun-fixture";
 const LARGE_ECHO: usize = 196_627;
@@ -40,21 +39,63 @@ struct WireTrace {
     sent: Vec<u8>,
 }
 
-fn kcptun_options() -> smux::SessionOptions {
-    smux::SessionOptions {
-        version: smux::Version::V1,
-        max_frame_size: KCPTUN_FRAME_SIZE,
-        keep_alive: Some(smux::KeepAlive::new(PING_INTERVAL, IDLE_INTERVAL).unwrap()),
-        receive_limit: Some(smux::ReceiveBufferLimit::new(4_194_304, 2_097_152).unwrap()),
+fn configured_options() -> smux::KcptunOptions {
+    smux::KcptunOptions {
+        version: 1,
+        keep_alive_seconds: PING_INTERVAL.as_secs() as i64,
+        max_frame_size: KCPTUN_FRAME_SIZE.get().into(),
+        receive_buffer: 4_194_304,
+        stream_buffer: 2_097_152,
     }
 }
 
+fn kcptun_options() -> smux::SessionOptions {
+    configured_options().session().unwrap()
+}
+
 fn v2_options(stream_window: i64) -> smux::SessionOptions {
-    smux::SessionOptions {
-        version: smux::Version::V2,
-        receive_limit: Some(smux::ReceiveBufferLimit::new(4_194_304, stream_window).unwrap()),
-        ..kcptun_options()
+    smux::KcptunOptions {
+        version: 2,
+        stream_buffer: stream_window,
+        ..configured_options()
     }
+    .session()
+    .unwrap()
+}
+
+#[test]
+fn checks_kcptun_session_options_in_pinned_order_after_duration_conversion() {
+    let mut options = smux::KcptunOptions {
+        version: -1,
+        keep_alive_seconds: 1 << 55,
+        max_frame_size: 65536,
+        receive_buffer: -1,
+        stream_buffer: -1,
+    };
+    let error = |options: smux::KcptunOptions| options.session().unwrap_err().to_string();
+    assert_eq!(error(options), "unsupported protocol version");
+    options.version = 1;
+    assert_eq!(error(options), "keep-alive interval must be positive");
+    options.keep_alive_seconds = -1;
+    assert_eq!(error(options), "keep-alive interval must be positive");
+    options.keep_alive_seconds = 1 << 32;
+    assert_eq!(
+        error(options),
+        "keep-alive timeout must be larger than keep-alive interval"
+    );
+    options.keep_alive_seconds = (1 << 55) + 30;
+    assert_eq!(
+        error(options),
+        "max frame size must not be larger than 65535"
+    );
+    options.max_frame_size = -2;
+    assert_eq!(error(options), "max frame size must be positive");
+    options.max_frame_size = 65535;
+    assert_eq!(error(options), "max receive buffer must be positive");
+    options.receive_buffer = 1;
+    assert_eq!(error(options), "max stream buffer must be positive");
+    options.stream_buffer = 1;
+    assert_eq!(options.session().unwrap().max_frame_size.get(), 65535);
 }
 
 #[tokio::test(start_paused = true)]

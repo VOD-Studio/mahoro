@@ -91,6 +91,63 @@ impl Default for SessionOptions {
     }
 }
 
+/// Defaulted Kcptun options. SMUX validates these when a carrier opens.
+#[derive(Clone, Copy, Debug)]
+pub struct KcptunOptions {
+    pub version: i64,
+    pub keep_alive_seconds: i64,
+    pub max_frame_size: i64,
+    pub receive_buffer: i64,
+    pub stream_buffer: i64,
+}
+
+impl KcptunOptions {
+    pub fn session(self) -> io::Result<SessionOptions> {
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+        let version = match self.version {
+            1 => Version::V1,
+            2 => Version::V2,
+            _ => return Err(invalid("unsupported protocol version")),
+        };
+        // Go multiplies a signed time.Duration by time.Second before comparing
+        // with the default timeout. The derived timeout can also wrap.
+        const SECOND: i64 = 1_000_000_000;
+        let interval = self.keep_alive_seconds.wrapping_mul(SECOND);
+        if interval <= 0 {
+            return Err(invalid("keep-alive interval must be positive"));
+        }
+        let timeout = if interval >= 30 * SECOND {
+            interval.wrapping_mul(3)
+        } else {
+            30 * SECOND
+        };
+        if timeout < interval {
+            return Err(invalid(
+                "keep-alive timeout must be larger than keep-alive interval",
+            ));
+        }
+        if self.max_frame_size <= 0 {
+            return Err(invalid("max frame size must be positive"));
+        }
+        let max_frame_size = u16::try_from(self.max_frame_size)
+            .ok()
+            .and_then(NonZeroU16::new)
+            .ok_or_else(|| invalid("max frame size must not be larger than 65535"))?;
+        Ok(SessionOptions {
+            version,
+            max_frame_size,
+            keep_alive: Some(KeepAlive::new(
+                Duration::from_nanos(interval as u64),
+                Duration::from_nanos(timeout as u64),
+            )?),
+            receive_limit: Some(ReceiveBufferLimit::new(
+                self.receive_buffer,
+                self.stream_buffer,
+            )?),
+        })
+    }
+}
+
 /// Session receive capacity and the per-stream window advertised by v2.
 #[derive(Clone, Copy, Debug)]
 pub struct ReceiveBufferLimit {
