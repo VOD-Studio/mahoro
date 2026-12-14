@@ -121,14 +121,20 @@ def free_ports(count):
         ports = []
         for _ in range(count):
             udp = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
-            while True:
+            for remaining in reversed(range(256)):
                 tcp = stack.enter_context(socket.socket())
                 tcp.bind((LOOPBACK, 0))
                 address = tcp.getsockname()
                 try:
                     udp.bind(address)
                 except OSError as error:
-                    if error.errno != errno.EADDRINUSE:
+                    # On Windows, the TCP ephemeral allocator can return a
+                    # port reserved for UDP (WSAEACCES) or exclusively bound
+                    # by another UDP socket. Never retry a general EACCES.
+                    if not remaining or (
+                        error.errno != errno.EADDRINUSE
+                        and getattr(error, "winerror", None) not in (10013, 10048)
+                    ):
                         raise
                     # Keep the rejected TCP port reserved for this allocation.
                     continue
