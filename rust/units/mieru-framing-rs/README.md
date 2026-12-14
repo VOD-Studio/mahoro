@@ -310,6 +310,13 @@ python3 rust/app-cases/mieru-packet-parity.py \
   --build target/debug/mahoro --front-door target/debug/mihomo
 ```
 
+The longer test holds all client and server combinations open in parallel. After 63 seconds, it checks that five fresh streams per pair use other carriers while the original stream continues to work. At 245 seconds, it checks the original stream again after two full key periods.
+
+```sh
+python3 rust/app-cases/mieru-packet-lifetime-parity.py \
+  --build target/debug/mahoro --front-door target/debug/mihomo
+```
+
 ### Windows executables under Wine
 
 The same loopback tests can launch three x86-64 Windows executables on a Linux host with Wine. Set `win` to the directory containing the pinned Go reference and the two Rust binaries. The harness uses Wine's default `Z:` mapping for temporary configurations and fallback logs. The Go test driver runs on the host. Record these results separately from native Windows runs.
@@ -320,7 +327,7 @@ With MinGW, `CARGO_PROFILE_DEV_OPT_LEVEL=1` and `CARGO_PROFILE_DEV_DEBUG=0` keep
 wine_bin="$(command -v wine)"
 args=(--wine "$wine_bin" --original "$win/reference.exe"
       --build "$win/mahoro.exe" --front-door "$win/mihomo.exe")
-for suite in outbound traffic packet; do
+for suite in outbound traffic packet packet-lifetime; do
     python3 "rust/app-cases/mieru-$suite-parity.py" "${args[@]}" || exit 1
 done
 ```
