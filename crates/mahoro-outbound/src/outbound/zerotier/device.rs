@@ -2,11 +2,13 @@
 //! Route updates are visible to existing packet sockets without replacing the stack.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock, Weak};
 use std::task::{Context, Poll};
 
+use mahoro_dns::resolver::{DnsResolver, NameServer, ResolverConfig};
+use mahoro_dns::upstream::{DnsDatagram, DnsIo, DnsStream, UpstreamRouter};
 use mahoro_net::interfaces::canonical_socket_address;
 use mahoro_tun::ip_stack::{IpDatagram, IpInput, IpStack, TcpCongestion, TcpStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -241,6 +243,102 @@ impl DatagramSocket for PacketSocket {
     }
 }
 
+impl Device {
+    pub(crate) fn resolver(
+        self: &Arc<Self>,
+        nameservers: &[NameServer],
+        ipv6: bool,
+    ) -> io::Result<DnsResolver> {
+        if self.stopped.is_cancelled() {
+            return Err(closed());
+        }
+        // The network's resolver gets its own cache and IPv6 policy. Only
+        // server hostnames can require bootstrap resolution outside the link.
+        let bootstrap = Arc::new(DnsResolver::new(ResolverConfig {
+            ipv6,
+            bootstrap_ipv6: ipv6,
+            ..Default::default()
+        }));
+        let route = Arc::new(DnsRoute {
+            device: Arc::downgrade(self),
+            bootstrap: bootstrap.clone(),
+        });
+        Ok(bootstrap.for_routed_nameservers(nameservers.to_vec(), route, ipv6))
+    }
+}
+
+#[derive(Debug)]
+struct DnsRoute {
+    device: Weak<Device>,
+    bootstrap: Arc<DnsResolver>,
+}
+
+impl UpstreamRouter for DnsRoute {
+    fn connect<'a>(
+        &'a self,
+        _route: &'a str,
+        host: &'a str,
+        port: u16,
+        ip: Option<IpAddr>,
+    ) -> DnsIo<'a, Box<dyn DnsStream>> {
+        Box::pin(async move {
+            let device = self.device.upgrade().ok_or_else(closed)?;
+            let target = match ip.or_else(|| host.parse().ok()) {
+                Some(ip) => SocketAddr::new(ip, port),
+                None => self
+                    .bootstrap
+                    .bootstrap_addr(host, port)
+                    .await
+                    .map_err(io::Error::other)?,
+            };
+            Ok(Box::new(device.connect_tcp(target).await?) as Box<dyn DnsStream>)
+        })
+    }
+
+    fn connect_datagram<'a>(
+        &'a self,
+        _route: &'a str,
+        _host: &'a str,
+        peer: SocketAddr,
+    ) -> DnsIo<'a, Box<dyn DnsDatagram>> {
+        Box::pin(async move {
+            let device = self.device.upgrade().ok_or_else(closed)?;
+            let peer = canonical_socket_address(peer);
+            let socket = device.bind_udp(peer).await?;
+            Ok(Box::new(DnsSocket { socket, peer }) as Box<dyn DnsDatagram>)
+        })
+    }
+}
+
+struct DnsSocket {
+    socket: Arc<dyn DatagramSocket>,
+    peer: SocketAddr,
+}
+
+impl DnsDatagram for DnsSocket {
+    fn peer(&self) -> SocketAddr {
+        self.peer
+    }
+
+    fn send<'a>(&'a self, packet: &'a [u8]) -> DnsIo<'a, ()> {
+        Box::pin(async move {
+            self.socket.send_to(packet, self.peer).await?;
+            Ok(())
+        })
+    }
+
+    fn recv<'a>(&'a self, packet: &'a mut [u8]) -> DnsIo<'a, usize> {
+        Box::pin(async move {
+            loop {
+                let (size, peer) = self.socket.recv_from(packet).await?;
+                if peer == self.peer {
+                    return Ok(size);
+                }
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -455,5 +553,82 @@ mod tests {
             assert_eq!(&ip[12..16], &[10, subnet, 0, 1]);
             assert_eq!(&ip[16..20], &[10, subnet, 0, 2]);
         }
+    }
+    #[tokio::test]
+    async fn controller_dns_queries_and_replies_use_the_virtual_device() {
+        use mahoro_dns::resolver::IpFamily;
+        let (device, mut from_client) =
+            Device::open(&config(1), Some(TcpCongestion::Cubic)).unwrap();
+        let (server, mut from_server) =
+            Device::open(&config(2), Some(TcpCongestion::Cubic)).unwrap();
+        let source = "10.5.0.1:9".parse().unwrap();
+        let listener = server.bind_udp(source).await.unwrap();
+        let other = server.bind_udp(source).await.unwrap();
+        listener.send_to(b"seed", source).await.unwrap();
+        let port = source_port(&packet(&mut from_server).await);
+        let nameservers = [NameServer::parse(&format!("10.5.0.2:{port}")).unwrap()];
+        let resolver = device.resolver(&nameservers, false).unwrap();
+        assert!(nameservers[0].tag.is_none());
+        assert!(
+            resolver
+                .resolve_real_ip_family("device.test", IpFamily::V6)
+                .await
+                .is_err()
+        );
+        assert!(from_client.try_recv().is_err());
+        let query = tokio::spawn(async move {
+            resolver
+                .resolve_real_ip_family("device.test", IpFamily::V4)
+                .await
+        });
+        server.input(packet(&mut from_client).await).unwrap();
+        let mut request = [0; 512];
+        let (size, origin) = timeout(TIMEOUT, listener.recv_from(&mut request))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(origin.ip().to_string(), "10.5.0.1");
+        let question = b"\x06device\x04test\x00\x00\x01\x00\x01";
+        assert!(size >= 12 + question.len());
+        assert_eq!(
+            request[12..12 + question.len()].to_ascii_lowercase(),
+            question
+        );
+        let mut answer = request[..12 + question.len()].to_vec();
+        answer[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+        answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 5, 0, 3]);
+        // A response from a different local port must be ignored.
+        other.send_to(&answer, origin).await.unwrap();
+        device.input(packet(&mut from_server).await).unwrap();
+        *answer.last_mut().unwrap() = 42;
+        listener.send_to(&answer, origin).await.unwrap();
+        device.input(packet(&mut from_server).await).unwrap();
+        let result = timeout(TIMEOUT, query).await.unwrap().unwrap().unwrap();
+        assert_eq!(result.ips, ["10.5.0.42".parse::<IpAddr>().unwrap()]);
+        device.close();
+        assert!(device.resolver(&nameservers, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn dns_tcp_and_udp_use_the_same_destination_policy_and_release_the_device() {
+        let (device, mut output) = Device::open(&config(1), None).unwrap();
+        let route = DnsRoute {
+            device: Arc::downgrade(&device),
+            bootstrap: Arc::new(DnsResolver::new(ResolverConfig::default())),
+        };
+        let expected = "destination 10.19.0.1 is outside ZeroTier managed routes";
+        let target = "10.19.0.1:53".parse().unwrap();
+        let tcp = route.connect("outbound", "10.19.0.1", 53, None).await;
+        let udp = route.connect_datagram("outbound", "", target).await;
+        assert_eq!(tcp.err().unwrap().to_string(), expected);
+        assert_eq!(udp.err().unwrap().to_string(), expected);
+        assert!(output.try_recv().is_err());
+        let connection = route
+            .connect_datagram("outbound", "", "10.5.0.2:53".parse().unwrap())
+            .await
+            .unwrap();
+        drop(device);
+        assert!(route.device.upgrade().is_none());
+        assert!(connection.send(b"retired").await.is_err());
     }
 }
