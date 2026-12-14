@@ -381,6 +381,9 @@ impl Connection {
             stats: ConnectionStats::default(),
             version,
         };
+        if this.config.sparse_bidi_streams {
+            this.streams.enable_sparse_bidi();
+        }
         if let Some((stream, connection)) = this.config.receive_window_autotune {
             this.streams
                 .enable_receive_window_tuning(stream, connection, now);

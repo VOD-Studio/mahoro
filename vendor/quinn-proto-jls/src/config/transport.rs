@@ -27,6 +27,7 @@ use crate::{
 #[derive(Clone)]
 pub struct TransportConfig {
     pub(crate) max_concurrent_bidi_streams: VarInt,
+    pub(crate) sparse_bidi_streams: bool,
     pub(crate) max_concurrent_uni_streams: VarInt,
     pub(crate) max_idle_timeout: Option<VarInt>,
     pub(crate) stream_receive_window: VarInt,
@@ -75,6 +76,19 @@ impl TransportConfig {
     /// stream_receive_window`, with an upper bound proportional to `receive_window`.
     pub fn max_concurrent_bidi_streams(&mut self, value: VarInt) -> &mut Self {
         self.max_concurrent_bidi_streams = value;
+        self.sparse_bidi_streams = false;
+        self
+    }
+
+    /// Advertise the full QUIC bidirectional stream space for independent requests.
+    ///
+    /// In this mode `accept_bi` delivers streams in order of first frame arrival.
+    /// An implicitly opened stream with no frames of its own consumes credit but
+    /// does not allocate a stream or wake the application until a frame arrives.
+    /// Only use this for protocols like HTTP/3 that accept requests out of order.
+    pub fn unlimited_bidi_streams(&mut self) -> &mut Self {
+        self.max_concurrent_bidi_streams = VarInt(crate::MAX_STREAM_COUNT);
+        self.sparse_bidi_streams = true;
         self
     }
 
@@ -438,6 +452,7 @@ impl Default for TransportConfig {
 
         Self {
             max_concurrent_bidi_streams: 100u32.into(),
+            sparse_bidi_streams: false,
             max_concurrent_uni_streams: 100u32.into(),
             // 30 second default recommended by RFC 9308 § 3.2
             max_idle_timeout: Some(VarInt(30_000)),
@@ -484,6 +499,7 @@ impl fmt::Debug for TransportConfig {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
             max_concurrent_bidi_streams,
+            sparse_bidi_streams,
             max_concurrent_uni_streams,
             max_idle_timeout,
             stream_receive_window,
@@ -520,6 +536,7 @@ impl fmt::Debug for TransportConfig {
         let mut s = fmt.debug_struct("TransportConfig");
 
         s.field("max_concurrent_bidi_streams", max_concurrent_bidi_streams)
+            .field("sparse_bidi_streams", sparse_bidi_streams)
             .field("max_concurrent_uni_streams", max_concurrent_uni_streams)
             .field("max_idle_timeout", max_idle_timeout)
             .field("stream_receive_window", stream_receive_window)

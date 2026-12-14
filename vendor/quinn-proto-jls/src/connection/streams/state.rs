@@ -18,6 +18,7 @@ use crate::{
     coding::BufMutExt,
     connection::stats::FrameStats,
     frame::{self, FrameStruct, StreamMetaVec},
+    range_set::RangeSet,
     transport_parameters::TransportParameters,
 };
 
@@ -95,7 +96,8 @@ pub struct StreamsState {
     /// per directionality
     opened: [bool; 2],
     // Next to report to the application, once opened
-    pub(super) next_reported_remote: [u64; 2],
+    next_reported_remote: [u64; 2],
+    sparse_bidi: Option<Box<SparseBidi>>,
     /// Number of outbound streams
     ///
     /// This differs from `self.send.len()` in that it does not include streams that the peer is
@@ -147,6 +149,14 @@ pub struct StreamsState {
     pub(super) data_blocked_limit: Option<u64>,
 }
 
+#[derive(Default)]
+struct SparseBidi {
+    // Remember closed streams too, so retransmitted frames cannot reopen them.
+    // Sequential IDs coalesce into a single range over the connection lifetime.
+    seen: RangeSet,
+    ready: VecDeque<StreamId>,
+}
+
 struct ReceiveTuning {
     stream_max: u64,
     connection_max: u64,
@@ -179,6 +189,7 @@ impl StreamsState {
             next_remote: [0, 0],
             opened: [false, false],
             next_reported_remote: [0, 0],
+            sparse_bidi: None,
             send_streams: 0,
             pending: PendingStreamsQueue::new(),
             events: VecDeque::new(),
@@ -200,6 +211,25 @@ impl StreamsState {
             streams_blocked: [false, false],
             data_blocked_limit: None,
         }
+    }
+
+    pub(crate) fn enable_sparse_bidi(&mut self) {
+        self.sparse_bidi = Some(Box::default());
+    }
+
+    pub(super) fn accept_remote(&mut self, dir: Dir) -> Option<StreamId> {
+        if dir == Dir::Bi
+            && let Some(sparse) = &mut self.sparse_bidi
+        {
+            return sparse.ready.pop_front();
+        }
+        let next = &mut self.next_reported_remote[dir as usize];
+        if *next == self.next_remote[dir as usize] {
+            return None;
+        }
+        let id = StreamId::new(!self.side, dir, *next);
+        *next += 1;
+        Some(id)
     }
 
     pub(crate) fn enable_receive_window_tuning(
@@ -251,7 +281,8 @@ impl StreamsState {
     /// to be open, and notify the peer if the window has moved
     fn ensure_remote_streams(&mut self, dir: Dir) {
         let new_count = self.max_concurrent_remote_count[dir as usize]
-            .saturating_sub(self.allocated_remote_count[dir as usize]);
+            .saturating_sub(self.allocated_remote_count[dir as usize])
+            .min(MAX_STREAM_COUNT.saturating_sub(self.max_remote[dir as usize]));
         self.allocated_remote_count[dir as usize] += new_count;
         self.max_remote[dir as usize] += new_count;
     }
@@ -1048,7 +1079,8 @@ impl StreamsState {
 
     /// Allocate state for remotely-initiated streams up to and including `id`
     ///
-    /// A frame for index N implicitly opens `0..N`, so the skipped indices need slots too.
+    /// A frame for index N implicitly opens `0..N`. Ordered accept needs slots
+    /// for the intervening indices, but independent requests can defer those.
     fn insert_remote(&mut self, id: StreamId) {
         let dir_idx = id.dir() as usize;
 
@@ -1056,12 +1088,25 @@ impl StreamsState {
             // STREAM/RESET_STREAM/MAX_STREAM_DATA enforce this in `validate_receive_id`, but
             // STOP_SENDING does not
             || id.index() >= self.max_remote[dir_idx]
-            || id.index() < self.next_remote[dir_idx]
         {
             return;
         }
 
-        for i in self.next_remote[dir_idx]..=id.index() {
+        let first = if id.dir() == Dir::Bi
+            && let Some(sparse) = &mut self.sparse_bidi
+        {
+            if !sparse.seen.insert(id.index()..id.index() + 1) {
+                return;
+            }
+            sparse.ready.push_back(id);
+            id.index()
+        } else {
+            if id.index() < self.next_remote[dir_idx] {
+                return;
+            }
+            self.next_remote[dir_idx]
+        };
+        for i in first..=id.index() {
             let tid = StreamId::new(!self.side, id.dir(), i);
             let recv = self.free_recv.pop();
             assert!(self.recv.insert(tid, recv).is_none());
@@ -1069,7 +1114,7 @@ impl StreamsState {
                 assert!(self.send.insert(tid, None).is_none());
             }
         }
-        self.next_remote[dir_idx] = id.index() + 1;
+        self.next_remote[dir_idx] = self.next_remote[dir_idx].max(id.index() + 1);
         self.opened[dir_idx] = true;
     }
 
@@ -2346,6 +2391,113 @@ mod tests {
         assert!(client.send.is_empty());
         assert_eq!(client.recv.capacity(), 0);
         assert_eq!(client.send.capacity(), 0);
+    }
+
+    #[test]
+    fn sparse_bidi_accepts_only_materialized_streams_once() {
+        let mut server = make(Side::Server);
+        server.enable_sparse_bidi();
+        server.set_max_concurrent(Dir::Bi, VarInt(MAX_STREAM_COUNT));
+        let last = StreamId::new(Side::Client, Dir::Bi, MAX_STREAM_COUNT - 1);
+        let first = StreamId::new(Side::Client, Dir::Bi, 0);
+        let fin = || frame::Stream {
+            id: last,
+            offset: 0,
+            fin: true,
+            data: Bytes::from_static(b"ok"),
+        };
+        let reset = || frame::ResetStream {
+            id: first,
+            error_code: 8u32.into(),
+            final_offset: 0u32.into(),
+        };
+        for _ in 0..2 {
+            let _ = server.received(fin(), 2).unwrap();
+            let _ = server.received_reset(reset()).unwrap();
+        }
+        assert_eq!(server.recv.len(), 2);
+        assert_eq!(server.send.len(), 2);
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &ConnState::Established,
+        };
+        assert_eq!(streams.remote_open_streams(Dir::Bi), MAX_STREAM_COUNT);
+        assert_eq!(streams.accept(Dir::Bi), Some(last));
+        assert_eq!(streams.accept(Dir::Bi), Some(first));
+        assert_eq!(streams.accept(Dir::Bi), None);
+
+        let mut pending = Retransmits::default();
+        {
+            let mut recv = RecvStream {
+                id: last,
+                state: &mut server,
+                pending: &mut pending,
+            };
+            let mut chunks = recv.read(true).unwrap();
+            assert_eq!(chunks.next(2).unwrap().unwrap().bytes, b"ok"[..]);
+            assert!(chunks.next(2).unwrap().is_none());
+            let _ = chunks.finalize();
+        }
+        let error = RecvStream {
+            id: first,
+            state: &mut server,
+            pending: &mut pending,
+        }
+        .received_reset()
+        .unwrap();
+        assert_eq!(error, Some(8u32.into()));
+        for id in [last, first] {
+            SendStream {
+                id,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &ConnState::Established,
+            }
+            .reset(0u32.into())
+            .unwrap();
+            server.reset_acked(id);
+        }
+        let _ = server.received(fin(), 2).unwrap();
+        let _ = server.received_reset(reset()).unwrap();
+        assert!(server.recv.is_empty() && server.send.is_empty());
+        assert_eq!(server.max_remote[Dir::Bi as usize], MAX_STREAM_COUNT);
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &ConnState::Established,
+        };
+        assert_eq!(streams.remote_open_streams(Dir::Bi), MAX_STREAM_COUNT - 2);
+        assert_eq!(streams.accept(Dir::Bi), None);
+    }
+
+    #[test]
+    fn sparse_bidi_coalesces_reordered_indices_and_preserves_uni_order() {
+        let mut server = make(Side::Server);
+        server.enable_sparse_bidi();
+        for index in (0..128).rev() {
+            let id = StreamId::new(Side::Client, Dir::Bi, index);
+            server.received_max_stream_data(id, 128).unwrap();
+            server.received_stop_sending(id, 0u32.into());
+        }
+        assert_eq!(server.sparse_bidi.as_ref().unwrap().seen.iter().count(), 1);
+        let _ = server
+            .received_reset(frame::ResetStream {
+                id: StreamId::new(Side::Client, Dir::Uni, 2),
+                error_code: 0u32.into(),
+                final_offset: 0u32.into(),
+            })
+            .unwrap();
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &ConnState::Established,
+        };
+        for index in (0..128).rev() {
+            assert_eq!(streams.accept(Dir::Bi).unwrap().index(), index);
+        }
+        assert_eq!(streams.accept(Dir::Bi), None);
+        for index in 0..3 {
+            assert_eq!(streams.accept(Dir::Uni).unwrap().index(), index);
+        }
+        assert_eq!(streams.accept(Dir::Uni), None);
     }
 
     #[test]

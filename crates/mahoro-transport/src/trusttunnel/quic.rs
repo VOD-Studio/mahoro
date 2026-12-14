@@ -198,7 +198,7 @@ impl QuicIncoming {
 fn server_transport() -> TransportConfig {
     let mut transport = transport_config();
     transport
-        .max_concurrent_bidi_streams(1024u32.into())
+        .unlimited_bidi_streams()
         .stream_receive_window((2u32 << 20).into());
     transport
 }
