@@ -6,7 +6,8 @@ use super::diagnostic::quote;
 
 type AddressError<'a> = (&'static str, &'a str);
 
-pub(super) fn validate(address: &str) -> Result<(), String> {
+/// Check an IPv4 or IPv6 literal without resolving a hostname.
+pub fn validate(address: &str) -> Result<(), String> {
     let result = match address
         .bytes()
         .find(|byte| matches!(byte, b'.' | b':' | b'%'))
