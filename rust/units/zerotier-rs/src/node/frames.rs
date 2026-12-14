@@ -67,8 +67,10 @@ impl Node {
             ..Context::default()
         };
         let decision = cfg.filter(frame, ctx);
-        let messages = self.trace.network_filter(frame, ctx, replicated, &decision);
-        self.trace_messages(messages);
+        if ctx.trace {
+            let messages = self.trace.network_filter(frame, ctx, replicated, &decision);
+            self.trace_messages(messages);
+        }
         decision
     }
     pub(super) fn effects(

@@ -344,6 +344,7 @@ impl Trace {
         })
     }
 
+    #[inline]
     pub fn peer_confirming_path(
         &self,
         id: u64,
