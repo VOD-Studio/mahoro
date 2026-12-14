@@ -21,6 +21,7 @@ proto-masque = ["mahoro-cli/proto-masque"]
 proto-openvpn = ["mahoro-cli/proto-openvpn"]
 proto-ssh = ["mahoro-cli/proto-ssh"]
 proto-tailscale = ["mahoro-cli/proto-tailscale"]
+proto-zerotier = ["mahoro-cli/proto-zerotier"]
 
 [dependencies]
 clap = "4"
@@ -31,6 +32,14 @@ mahoro-crypto = { path = "../../crates/mahoro-crypto" }
 mahoro-rules = { path = "../../crates/mahoro-rules" }
 
 [workspace]
+
+# Identity validation runs 2 MiB of Salsa20 plus 131072 dependent blocks.
+# Keep optional ZeroTier joins responsive in debug and test builds.
+[profile.dev.package."salsa20:0.11"]
+opt-level = 3
+
+[profile.dev.package.zerotier-rs]
+opt-level = 3
 
 [patch.crates-io]
 geiserx_ts_control = { path = "../../vendor/geiserx-ts-control" }

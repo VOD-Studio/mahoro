@@ -84,6 +84,7 @@ def main():
     parser.add_argument("--low-memory", action="store_true", help="expect the with_low_memory tag")
     parser.add_argument("--no-default-features", action="store_true", help="expect FakeTCP and EasyTier disabled")
     parser.add_argument("--proto-tailscale", action="store_true", help="expect native Tailscale enabled")
+    parser.add_argument("--proto-zerotier", action="store_true", help="expect native ZeroTier enabled")
     parser.add_argument("binaries", nargs="*", default=["target/debug/mahoro", "rust/app/target/debug/mihomo"])
     args = parser.parse_args()
     check_baseline()
@@ -94,6 +95,8 @@ def main():
         tags.insert(1, "with_low_memory")
     if args.proto_tailscale:
         tags.remove("no_tailscale")
+    if args.proto_zerotier:
+        tags.remove("no_zerotier")
     for binary in args.binaries:
         check_version(str(Path(binary).resolve()), args.arch, tags)
 

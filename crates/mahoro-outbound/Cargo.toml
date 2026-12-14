@@ -19,7 +19,7 @@ proto-easytier = ["dep:anyhow", "dep:async-trait", "dep:easytier-core", "dep:eas
 proto-masque = ["dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
 proto-openvpn = ["dep:mahoro-tun", "dep:openvpn-framing-rs", "dep:tracing"]
 proto-tailscale = ["dep:flate2", "dep:geiserx_ts_control", "dep:geiserx_ts_netstack_smoltcp_core", "dep:hyper-rustls", "dep:rustls", "dep:tailscale", "dep:url", "tokio/fs"]
-proto-zerotier = []
+proto-zerotier = ["dep:async-trait", "dep:getifs", "dep:hex", "dep:mahoro-tun", "dep:zerotier-rs", "dep:zerotier-transport-rs"]
 proto-mieru = []
 proto-sudoku = ["mahoro-transport/proto-sudoku"]
 proto-ssh = ["dep:russh"]
@@ -38,6 +38,7 @@ easytier-core = { git = "https://github.com/easytier/easytier", rev = "2abb1676b
 easytier-proto = { git = "https://github.com/easytier/easytier", rev = "2abb1676b475947e46c527b57acc5f296cb48482", default-features = false, optional = true }
 fancy-regex = "0.21"
 futures-util = "0.3"
+getifs = { version = "0.8", optional = true }
 gotatun = { version = "=0.7.0", default-features = false, features = ["device", "ring"], optional = true }
 hex = { version = "0.4", optional = true }
 hickory-proto.workspace = true
@@ -71,6 +72,8 @@ tower-service = "0.3"
 tracing = { version = "0.1", optional = true }
 url = { version = "2", optional = true }
 uuid = { version = "1.29", features = ["v4"] }
+zerotier-rs = { path = "../../rust/units/zerotier-rs", optional = true }
+zerotier-transport-rs = { path = "../../rust/units/zerotier-transport-rs", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "android"))'.dependencies]
 flate2 = { version = "1", optional = true }

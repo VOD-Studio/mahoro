@@ -178,6 +178,18 @@ func MahoroCache(id Identity) string {
 
 // MahoroExchange submits raw packets to a real reference leaf with a private
 // world and captures its wire responses without opening a network socket.
+// Supply only a freshly generated peer's public identity. An encrypted
+// HELLO requires its receiver to have learned that identity beforehand.
+func (n *Node) MahoroSeed(peer Identity) error {
+	n.mu.Lock()
+	defer n.unlockAndRunCallbacks()
+	if err := n.addPeerLocked(peer, false); err != nil {
+		return err
+	}
+	n.peers[peer.Address()].protocol = ProtocolVersion
+	return nil
+}
+
 func MahoroExchange(local, peer, advertised Identity, inputs []string, known bool, network uint64) []string {
 	result := []string{}
 	remote := netip.MustParseAddrPort("192.0.2.2:1234")

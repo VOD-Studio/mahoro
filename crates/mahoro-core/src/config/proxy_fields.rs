@@ -76,6 +76,9 @@ pub(super) fn prepare(proxy: &mut IndexMap<String, DynValue>) -> Result<(), Stri
         };
         updates.push((key, normalized));
     }
+    if kind == "zerotier" {
+        mahoro_outbound::outbound::zerotier_field_errors(&fields, &mut errors);
+    }
     for key in [
         "tfo",
         "mptcp",

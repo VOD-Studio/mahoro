@@ -266,6 +266,7 @@ pub enum ProxyType {
     Masque,
     OpenVpn,
     EasyTier,
+    ZeroTier,
     Tailscale,
     Selector,
     Fallback,
@@ -309,6 +310,7 @@ impl ProxyType {
             Self::Masque => "Masque",
             Self::OpenVpn => "OpenVPN",
             Self::EasyTier => "EasyTier",
+            Self::ZeroTier => "ZeroTier",
             Self::Tailscale => "Tailscale",
             Self::Selector => "Selector",
             Self::Fallback => "Fallback",
@@ -523,7 +525,7 @@ impl PooledDialContext {
         }
     }
 
-    #[cfg(feature = "proto-easytier")]
+    #[cfg(any(feature = "proto-easytier", feature = "proto-zerotier"))]
     pub(crate) fn log(&self, level: LogLevel, message: String) {
         if let Some(runtime) = self.runtime.as_ref().and_then(Weak::upgrade) {
             runtime.log(level, message);

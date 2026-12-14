@@ -93,7 +93,8 @@ mod hysteria2;
 #[cfg(any(
     feature = "proto-wireguard",
     feature = "proto-masque",
-    feature = "proto-openvpn"
+    feature = "proto-openvpn",
+    feature = "proto-zerotier"
 ))]
 mod ip_stack_config;
 mod kcptun;
@@ -121,6 +122,8 @@ mod websocket;
 #[cfg(feature = "proto-wireguard")]
 mod wireguard;
 mod xhttp;
+#[cfg(feature = "proto-zerotier")]
+mod zerotier;
 
 /// Resolves a destination `(host_or_ip, port)` into one or more [`SocketAddr`] targets.
 async fn resolve_target_addrs(
@@ -4103,10 +4106,28 @@ pub fn parse_proxy(map: &IndexMap<String, DynValue>) -> Result<Arc<dyn ProxyAdap
     parse_proxy_at(map, Path::new("."))
 }
 
-/// Parses a proxy whose relative file references use the configuration home.
-/// Proxy types the reference parses that this build cannot construct yet. They fail with an
-/// error ending in "is unavailable" so the Front Door hands the configuration to mihomo.
-const UNPORTED_PROXY_TYPES: &[&str] = &["zerotier"];
+/// Collects ZeroTier option errors before the shared proxy option errors.
+pub fn zerotier_field_errors(fields: &StructureDecoder<'_>, errors: &mut Vec<String>) {
+    #[cfg(feature = "proto-zerotier")]
+    zerotier::config::field_errors(fields, errors);
+    #[cfg(not(feature = "proto-zerotier"))]
+    let _ = (fields, errors);
+}
+
+/// Checks the profile and its optional planet file without opening sockets or creating state.
+pub fn validate_zerotier(
+    name: &str,
+    fields: &StructureDecoder<'_>,
+    home: Option<&Path>,
+) -> Result<(), String> {
+    #[cfg(feature = "proto-zerotier")]
+    return zerotier::ZeroTier::validate(name, fields, home);
+    #[cfg(not(feature = "proto-zerotier"))]
+    {
+        let _ = (name, fields, home);
+        Err("zerotier outbound is unavailable".to_owned())
+    }
+}
 
 /// Runs the EasyTier checks mihomo applies while it builds the proxy list. State paths are checked
 /// later, when the configuration home is known.
@@ -4175,6 +4196,7 @@ pub fn validate_openvpn(decoder: &StructureDecoder<'_>) -> Result<(), String> {
     }
 }
 
+/// Parses a proxy whose relative file references use the configuration home.
 pub fn parse_proxy_at(
     map: &IndexMap<String, DynValue>,
     home: &Path,
@@ -4328,7 +4350,21 @@ fn parse_base_proxy(
             name, map, home,
         )?));
     }
-    if UNPORTED_PROXY_TYPES.contains(&proxy_type.as_str())
+    #[cfg(feature = "proto-zerotier")]
+    if proxy_type == "zerotier" {
+        let adapter = zerotier::ZeroTier::from_config(&name, &decoder, home)?;
+        let upstream = decoder
+            .get_string_opt("dialer-proxy")
+            .map_err(|error| error.to_string())?
+            .filter(|name| !name.is_empty());
+        return Ok(ConfiguredProxy::wrap(
+            Arc::new(adapter),
+            upstream,
+            multipath,
+            fast_open,
+        ));
+    }
+    if (!crate::ZEROTIER_ENABLED && proxy_type == "zerotier")
         || (!crate::SSH_ENABLED && proxy_type == "ssh")
         || (!crate::TAILSCALE_ENABLED && proxy_type == "tailscale")
         || (!cfg!(feature = "proto-openvpn") && proxy_type == "openvpn")
@@ -4869,23 +4905,31 @@ mod tests {
 
     use crate::adapter::{DialContext, ProxyAdapter, ProxyType, url_test_delay};
     use crate::outbound::{
-        DirectAdapter, RejectAdapter, Socks5Adapter, UNPORTED_PROXY_TYPES, parse_proxy,
-        parse_proxy_at,
+        DirectAdapter, RejectAdapter, Socks5Adapter, parse_proxy, parse_proxy_at,
     };
 
     #[test]
-    fn unported_proxy_types_are_unavailable_rather_than_invalid() {
-        for kind in UNPORTED_PROXY_TYPES {
-            let map: IndexMap<String, DynValue> = [
-                ("name".to_owned(), DynValue::String("vpn".to_owned())),
-                ("type".to_owned(), DynValue::String((*kind).to_owned())),
-            ]
-            .into_iter()
-            .collect();
-            let error = parse_proxy_at(&map, std::path::Path::new("."))
-                .err()
-                .expect("unported type");
-            assert_eq!(error, format!("{kind} outbound is unavailable"));
+    fn zerotier_selection_controls_availability_without_starting_the_node() {
+        let map: IndexMap<String, DynValue> = [
+            ("name".to_owned(), DynValue::String("vpn".to_owned())),
+            ("type".to_owned(), DynValue::String("zerotier".to_owned())),
+            (
+                "network".to_owned(),
+                DynValue::String("ff0050ffff000000".to_owned()),
+            ),
+            ("udp".to_owned(), DynValue::Bool(true)),
+        ]
+        .into_iter()
+        .collect();
+        let result = parse_proxy_at(&map, std::path::Path::new("."));
+        if crate::ZEROTIER_ENABLED {
+            let adapter = result.unwrap();
+            assert_eq!(adapter.proxy_type(), ProxyType::ZeroTier);
+            assert_eq!(adapter.proxy_type().as_str(), "ZeroTier");
+            assert!(adapter.support_udp());
+            assert!(adapter.is_l3_protocol(&Metadata::default()));
+        } else {
+            assert_eq!(result.err().unwrap(), "zerotier outbound is unavailable");
         }
     }
 

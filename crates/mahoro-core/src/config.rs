@@ -21,7 +21,7 @@ use mahoro_outbound::adapter::RematchTarget;
 use mahoro_outbound::group::GroupPlan;
 use mahoro_outbound::outbound::{
     HttpAdapter, parse_proxy_at, validate_easytier, validate_mieru_with_quote, validate_openvpn,
-    validate_ssh, validate_tailscale, validate_trusttunnel,
+    validate_ssh, validate_tailscale, validate_trusttunnel, validate_zerotier,
 };
 use mahoro_rules::cidr::IpPrefix;
 use mahoro_rules::rule::RuleRef;
@@ -129,6 +129,7 @@ impl ConfigError {
             definition.get("type"),
             Some(DynValue::String(kind))
                 if (mahoro_outbound::TAILSCALE_ENABLED && kind.eq_ignore_ascii_case("tailscale"))
+                    || (mahoro_outbound::ZEROTIER_ENABLED && kind.eq_ignore_ascii_case("zerotier"))
                     || (mahoro_outbound::SSH_ENABLED && kind.eq_ignore_ascii_case("ssh"))
         );
         if native {
@@ -1038,6 +1039,11 @@ fn validate_proxies(
                     HttpAdapter::validate_headers(&decoder).map_err(diagnostic)?;
                 } else if kind.eq_ignore_ascii_case("easytier") {
                     validate_easytier(name, &decoder).map_err(diagnostic)?;
+                } else if kind.eq_ignore_ascii_case("zerotier") && mahoro_outbound::ZEROTIER_ENABLED
+                {
+                    validate_zerotier(name, &decoder, home).map_err(|error| {
+                        ConfigError::NativeProfile(format!("proxy {index}: {error}"))
+                    })?;
                 } else if kind.eq_ignore_ascii_case("ssh") && mahoro_outbound::SSH_ENABLED {
                     validate_ssh(&decoder, home).map_err(|error| {
                         ConfigError::NativeProfile(format!("proxy {index}: {error}"))

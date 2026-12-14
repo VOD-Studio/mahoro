@@ -15,7 +15,7 @@ ROOT = CASES.parents[1]
 GO = ["go", "-C", ROOT / "reference/mihomo"]
 
 
-def build(directory, fixture="zerotier-reference.go"):
+def build(directory, fixture="zerotier-reference.go", *helpers):
     module = subprocess.check_output([*GO, "list", "-mod=readonly", "-m", "-f", "{{.Dir}}",
                                       "github.com/metacubex/zerotier-go"], text=True).strip()
     executable = directory / Path(fixture).stem
@@ -32,7 +32,7 @@ def build(directory, fixture="zerotier-reference.go"):
         subprocess.run([*GO, "mod", "edit", "-modfile", modfile,
                         "-replace=github.com/metacubex/zerotier-go=" + str(source)], check=True)
         subprocess.run([*GO, "build", "-mod=readonly", "-modfile", modfile, "-o", executable,
-                        CASES / "fixtures" / fixture], check=True)
+                        *(CASES / "fixtures" / name for name in (fixture, *helpers))], check=True)
     return executable
 
 

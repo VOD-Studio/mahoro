@@ -70,6 +70,14 @@ quinn-jls = { version = "=0.4.0", default-features = false, features = ["runtime
 # 0.6.7 is the first release with the Windows GNU IUCV fix.
 socket2 = { version = "0.6.7", features = ["all"] }
 
+# Identity validation runs 2 MiB of Salsa20 plus 131072 dependent blocks.
+# Keep optional ZeroTier joins responsive in debug and test builds.
+[profile.dev.package."salsa20:0.11"]
+opt-level = 3
+
+[profile.dev.package.zerotier-rs]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
