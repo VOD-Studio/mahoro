@@ -3213,12 +3213,11 @@ fn get_str(map: &IndexMap<String, DynValue>, key: &str) -> Option<String> {
 }
 
 fn get_u16(map: &IndexMap<String, DynValue>, key: &str) -> Option<u16> {
-    match map.get(key)? {
-        DynValue::Uint(u) => u16::try_from(*u).ok(),
-        DynValue::Int(i) => u16::try_from(*i).ok(),
-        DynValue::String(s) => s.trim().parse::<u16>().ok(),
-        _ => None,
-    }
+    StructureDecoder::new_proxy_or_inbound(map)
+        .get_i64_opt(key)
+        .ok()
+        .flatten()
+        .and_then(|value| u16::try_from(value).ok())
 }
 
 fn get_bool(map: &IndexMap<String, DynValue>, key: &str, default: bool) -> bool {
@@ -4357,24 +4356,13 @@ fn parse_base_proxy(
     }
     let server =
         get_str(map, "server").ok_or_else(|| format!("proxy `{name}` missing `server`"))?;
-    let port = if matches!(
-        proxy_type.as_str(),
-        "http" | "socks5" | "anytls" | "ssr" | "hysteria" | "hysteria2" | "trusttunnel"
-    ) {
-        decoder
-            .get_i64_opt("port")
-            .ok()
-            .flatten()
-            .and_then(|port| u16::try_from(port).ok())
-    } else {
-        get_u16(map, "port")
-    }
-    .or_else(|| {
-        (matches!(proxy_type.as_str(), "hysteria" | "hysteria2")
-            && matches!(decoder.get("port"), None | Some(DynValue::Null)))
-        .then_some(0)
-    })
-    .ok_or_else(|| format!("proxy `{name}` missing valid `port`"))?;
+    let port = get_u16(map, "port")
+        .or_else(|| {
+            (matches!(proxy_type.as_str(), "hysteria" | "hysteria2")
+                && matches!(decoder.get("port"), None | Some(DynValue::Null)))
+            .then_some(0)
+        })
+        .ok_or_else(|| format!("proxy `{name}` missing valid `port`"))?;
     let udp = get_bool(map, "udp", false);
 
     let adapter: Arc<dyn ProxyAdapter> = match proxy_type.as_str() {

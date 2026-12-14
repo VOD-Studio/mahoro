@@ -188,6 +188,7 @@ ss://{standard}@{authority}#Standard%20Base64
 ss://{legacy}#Legacy
 ss://{binary_userinfo}@{binary_authority}#Binary%20Base64
 ss://{cipher}:fixture%00%FF@{binary_authority}#Binary%20Plain
+ss://{url_safe}@{LOOPBACK}:0{ss_port:o}#Octal%20SS
 ss://malformed@{authority}#Ignored
 """
     config = f"""
@@ -207,7 +208,7 @@ rules: ["MATCH,choose"]
         serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), Echo)) as destination,
         daemon(binary, config, ctl, mixed, {"shadowsocks.txt": feed.encode()}),
     ):
-        names = ["Plain", "SIP002", "Standard Base64", "Legacy", "Binary Base64", "Binary Plain"]
+        names = ["Plain", "SIP002", "Standard Base64", "Legacy", "Binary Base64", "Binary Plain", "Octal SS"]
         cases["all share link forms"] = provider_state(ctl, "nodes", names)
         assert cases["all share link forms"][2]["proxies"][1]["uot"]
         for name in names:
@@ -360,6 +361,7 @@ rules: ["MATCH,DIRECT"]
     feed = f"""trojan://fixture%3Asecret@{LOOPBACK}:{plain}?allowInsecure=true&sni=localhost#TLS
 trojan://fixture%3Asecret@{LOOPBACK}:{websocket}?allowInsecure=1&type=ws&path=%GG&path=%2Fbridge&alpn=http%2F1.1#WebSocket
 trojan://fixture%3Asecret@{LOOPBACK}:{websocket}?allowInsecure=True&type=httpupgrade&path=%2Fbridge&alpn=http%2F1.1#HTTPUpgrade
+trojan://fixture%3Asecret@{LOOPBACK}:0{plain:o}?allowInsecure=true&sni=localhost#Octal%20Trojan
 """
     config = f"""
 mixed-port: {mixed}
@@ -380,7 +382,7 @@ rules: ["MATCH,choose"]
         serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), Echo)) as destination,
         daemon(binary, config, ctl, mixed, {"trojan.txt": feed.encode()}),
     ):
-        names = ["TLS", "WebSocket", "HTTPUpgrade"]
+        names = ["TLS", "WebSocket", "HTTPUpgrade", "Octal Trojan"]
         cases["Trojan share links"] = provider_state(ctl, "nodes", names)
         for name in names:
             cases[f"routed via {name}"] = route_through(ctl, mixed, destination, "choose", name, "nodes")
@@ -415,10 +417,14 @@ listeners:
 rules: ["MATCH,DIRECT"]
 """
     obfuscated_host = base64.b64encode(f"{LOOPBACK}:{vless_port}".encode()).decode().rstrip("=")
+    octal_host = base64.b64encode(f"{LOOPBACK}:0{vless_port:o}".encode()).decode().rstrip("=")
     feed = f"""vless://{uuid}@{LOOPBACK}:{vless_port}?security=none&encryption=none#VLESS%20TCP
 vless://{uuid}@{obfuscated_host}?packetEncoding=packet#Encoded%20Endpoint
 vless://{uuid}@{LOOPBACK}:{vless_ws}?type=ws;extra=local&type=ws&path=%2Fbridge&host=proxy.test#VLESS%20WS
 vmess://{uuid}@{LOOPBACK}:{vmess_port}?encryption=aes-128-gcm#VMess%20AEAD
+vless://{uuid}@{LOOPBACK}:0{vless_port:o}#Octal%20VLESS
+vless://{uuid}@{octal_host}#Octal%20Endpoint
+vmess://{uuid}@{LOOPBACK}:0{vmess_port:o}?encryption=aes-128-gcm#Octal%20VMess
 vless://{uuid}@invalid.test#Missing%20Port
 """
     config = f"""
@@ -438,7 +444,8 @@ rules: ["MATCH,choose"]
         serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), Echo)) as destination,
         daemon(binary, config, ctl, mixed, {"xray.txt": feed.encode()}),
     ):
-        names = ["VLESS TCP", "Encoded Endpoint", "VLESS WS", "VMess AEAD"]
+        names = ["VLESS TCP", "Encoded Endpoint", "VLESS WS", "VMess AEAD",
+                 "Octal VLESS", "Octal Endpoint", "Octal VMess"]
         cases["Xray share links"] = provider_state(ctl, "nodes", names)
         for name in names:
             cases[f"routed via {name}"] = route_through(ctl, mixed, destination, "choose", name, "nodes")

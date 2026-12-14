@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use super::{
-    BASE64, Definition, QueryValues, go_bool, grpc_options, hostname, insert_alpn, insert_text,
-    nonempty, parse_uri, proxy_definition, query_text, query_values, text, unescape, unique_name,
+    BASE64, Definition, Endpoint, QueryValues, go_bool, grpc_options, insert_alpn, insert_text,
+    nonempty, proxy_definition, query_text, query_values, text, unescape, unique_name,
     websocket_options,
 };
 use base64::Engine;
@@ -138,25 +138,30 @@ pub(super) fn xray(
     body: &str,
     names: &mut HashMap<String, usize>,
 ) -> Option<Definition> {
-    let link = parse_uri(body)?;
+    let original = Endpoint::parse(body)?;
     let name = unique_name(
         names,
-        unescape(link.fragment().unwrap_or_default()).into_owned(),
+        unescape(original.link.fragment().unwrap_or_default()).into_owned(),
     );
     let decoded;
-    let endpoint = if scheme == "vless"
-        && link.port().is_none()
-        && let Ok(authority) = BASE64.decode(link.host_str()?)
+    let endpoint;
+    let address = if scheme == "vless"
+        && original.port.is_empty()
+        && let Ok(authority) = BASE64.decode(original.server.as_bytes())
     {
-        decoded = parse_uri(std::str::from_utf8(&authority).ok()?)?;
-        &decoded
+        decoded = authority;
+        endpoint = Endpoint::parse(std::str::from_utf8(&decoded).ok()?)?;
+        &endpoint
     } else {
-        &link
+        &original
     };
-    let mut definition = proxy_definition(scheme, name, hostname(endpoint)?, endpoint.port()?);
-    definition.insert("uuid".to_owned(), text(&unescape(link.username())));
+    if address.server.is_empty() || address.port.is_empty() {
+        return None;
+    }
+    let mut definition = proxy_definition(scheme, name, &address.server, address.port);
+    definition.insert("uuid".to_owned(), text(&unescape(original.username)));
     definition.insert("udp".to_owned(), DynValue::Bool(true));
-    let query = query_values(&link);
+    let query = query_values(&original.link);
     let get = |key| query_text(&query, key);
     let security = get("security").to_ascii_lowercase();
     if security.ends_with("tls") || security == "reality" {

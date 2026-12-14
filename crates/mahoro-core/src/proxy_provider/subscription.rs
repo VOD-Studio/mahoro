@@ -1,5 +1,6 @@
 //! Converts share links from plaintext or Base64 subscriptions into proxy definitions.
 
+mod endpoint;
 mod mieru;
 mod ss_userinfo;
 mod v2ray;
@@ -9,13 +10,11 @@ use std::collections::HashMap;
 
 use base64::Engine;
 use base64::alphabet;
-use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use endpoint::Endpoint;
 use mahoro_common::structure::DynValue;
 use mahoro_transport::ws::random_user_agent;
-use percent_encoding::{
-    AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode, utf8_percent_encode,
-};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use url::Url;
 
 use super::Definition;
@@ -156,14 +155,12 @@ fn unique_name(names: &mut HashMap<String, usize>, name: String) -> String {
 }
 
 fn basic_proxy(scheme: &str, body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> {
-    let (remote, suffix) = body.split_at(body.find(['/', '?', '#']).unwrap_or(body.len()));
-    let (authority, port) = remote.rsplit_once(':')?;
-    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+    let endpoint = Endpoint::parse(body)?;
+    let (server, port) = (&*endpoint.server, endpoint.port);
+    if server.is_empty() || port.is_empty() {
         return None;
     }
-    let link = parse_uri(&format!("{authority}{suffix}"))?;
-    let server = hostname(&link).filter(|server| !server.is_empty())?;
-    let remark = link.fragment().filter(|remark| !remark.is_empty());
+    let remark = endpoint.link.fragment().filter(|remark| !remark.is_empty());
     let name = unique_name(
         names,
         remark.map_or_else(
@@ -171,14 +168,9 @@ fn basic_proxy(scheme: &str, body: &str, names: &mut HashMap<String, usize>) -> 
             |remark| unescape(remark).into_owned(),
         ),
     );
-    let mut user_info = utf8_percent_encode(&unescape(link.username()), USER_INFO).to_string();
-    if let Some(password) = link.password() {
-        user_info.push(':');
-        user_info.extend(utf8_percent_encode(&unescape(password), USER_INFO));
-    }
+    let user_info = endpoint.encoded_userinfo();
     let credentials = decode_base64(user_info.as_bytes());
-    let credentials = String::from_utf8_lossy(&credentials);
-    let mut fields = credentials.split(':');
+    let mut fields = credentials.split(|&b| b == b':');
     let username = fields.next().unwrap_or_default();
     let password = fields
         .next()
@@ -194,8 +186,14 @@ fn basic_proxy(scheme: &str, body: &str, names: &mut HashMap<String, usize>) -> 
         ("type".to_owned(), text(kind)),
         ("server".to_owned(), text(server)),
         ("port".to_owned(), text(port)),
-        ("username".to_owned(), text(username)),
-        ("password".to_owned(), text(password)),
+        (
+            "username".to_owned(),
+            subscription_string(username.to_vec()),
+        ),
+        (
+            "password".to_owned(),
+            subscription_string(password.to_vec()),
+        ),
         ("skip-cert-verify".to_owned(), DynValue::Bool(true)),
     ]);
     if scheme == "https" {
@@ -205,28 +203,31 @@ fn basic_proxy(scheme: &str, body: &str, names: &mut HashMap<String, usize>) -> 
 }
 
 fn shadowsocks(body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> {
-    let mut link = parse_uri(body)?;
+    let endpoint = Endpoint::parse(body)?;
     let name = unique_name(
         names,
-        unescape(link.fragment().unwrap_or_default()).into_owned(),
+        unescape(endpoint.link.fragment().unwrap_or_default()).into_owned(),
     );
-    if link.port().is_none() {
-        let legacy = STANDARD_NO_PAD.decode(link.host_str()?).ok()?;
-        link = parse_uri(std::str::from_utf8(&legacy).ok()?)?;
-    }
-    let username: Vec<_> = percent_decode_str(link.username()).collect();
-    let (cipher, password) = if let Some(secret) = link.password() {
+    let legacy;
+    let endpoint = if endpoint.port.is_empty() {
+        legacy = SSR_STANDARD_RAW.decode(endpoint.server.as_bytes()).ok()?;
+        Endpoint::parse(std::str::from_utf8(&legacy).ok()?)?
+    } else {
+        endpoint
+    };
+    let username: Vec<_> = percent_decode_str(endpoint.username).collect();
+    let (cipher, password) = if let Some(secret) = endpoint.password {
         (username, percent_decode_str(secret).collect())
     } else {
         ss_userinfo::decode(&username)?
     };
-    let mut definition = proxy_definition("ss", name, hostname(&link)?, link.port()?);
+    let mut definition = proxy_definition("ss", name, &endpoint.server, endpoint.port);
     definition.extend([
         ("cipher".to_owned(), subscription_string(cipher)),
         ("password".to_owned(), subscription_string(password)),
         ("udp".to_owned(), DynValue::Bool(true)),
     ]);
-    let query = query_values(&link);
+    let query = query_values(&endpoint.link);
     if query_text(&query, "udp-over-tcp") == "true" || query_text(&query, "uot") == "1" {
         definition.insert("udp-over-tcp".to_owned(), DynValue::Bool(true));
     }
@@ -333,16 +334,19 @@ fn subscription_string(data: Vec<u8>) -> DynValue {
 }
 
 fn trojan(body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> {
-    let link = parse_uri(body)?;
+    let endpoint = Endpoint::parse(body)?;
     let name = unique_name(
         names,
-        unescape(link.fragment().unwrap_or_default()).into_owned(),
+        unescape(endpoint.link.fragment().unwrap_or_default()).into_owned(),
     );
-    let mut definition = proxy_definition("trojan", name, hostname(&link)?, link.port()?);
-    let query = query_values(&link);
+    let mut definition = proxy_definition("trojan", name, &endpoint.server, endpoint.port);
+    let query = query_values(&endpoint.link);
     let get = |key| query_text(&query, key);
     definition.extend([
-        ("password".to_owned(), text(&unescape(link.username()))),
+        (
+            "password".to_owned(),
+            subscription_string(percent_decode_str(endpoint.username).collect()),
+        ),
         ("udp".to_owned(), DynValue::Bool(true)),
         (
             "skip-cert-verify".to_owned(),
@@ -379,31 +383,24 @@ fn trojan(body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> 
 }
 
 fn anytls(body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> {
-    let authority_end = body.find(['/', '?', '#']).unwrap_or(body.len());
-    let (authority, suffix) = body.split_at(authority_end);
-    let (authority_without_port, port) = authority.rsplit_once(':')?;
-    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+    let endpoint = Endpoint::parse(body)?;
+    let (server, port) = (&*endpoint.server, endpoint.port);
+    if server.is_empty() || port.is_empty() {
         return None;
     }
-    // The provider's weak integer decoder applies Go's base inference to the raw port.
-    let link = parse_uri(&format!("{authority_without_port}{suffix}"))?;
-    let server = hostname(&link).filter(|server| !server.is_empty())?;
-    let username = unescape(link.username());
-    let explicit_password = authority_without_port
-        .rsplit_once('@')
-        .is_some_and(|(userinfo, _)| userinfo.contains(':'));
-    let password = match link.password() {
-        Some(password) => unescape(password),
-        None if explicit_password => Cow::Borrowed(""),
-        None => username.clone(),
-    };
+    let username = subscription_string(percent_decode_str(endpoint.username).collect());
+    let password = endpoint.password.map_or_else(
+        || username.clone(),
+        |secret| subscription_string(percent_decode_str(secret).collect()),
+    );
+    let link = &endpoint.link;
     let fragment = unescape(link.fragment().unwrap_or_default());
     let name = if fragment.is_empty() {
         format!("{server}:{port}")
     } else {
         fragment.into_owned()
     };
-    let query = query_values(&link);
+    let query = query_values(link);
     Some(Definition::from([
         (
             "name".to_owned(),
@@ -412,8 +409,8 @@ fn anytls(body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> 
         ("type".to_owned(), text("anytls")),
         ("server".to_owned(), text(server)),
         ("port".to_owned(), text(port)),
-        ("username".to_owned(), text(&username)),
-        ("password".to_owned(), text(&password)),
+        ("username".to_owned(), username),
+        ("password".to_owned(), password),
         ("sni".to_owned(), text(query_text(&query, "sni"))),
         ("fingerprint".to_owned(), text(query_text(&query, "hpkp"))),
         (
@@ -749,12 +746,12 @@ fn hostname(link: &Url) -> Option<&str> {
     )
 }
 
-fn proxy_definition(kind: &str, name: String, server: &str, port: u16) -> Definition {
+fn proxy_definition(kind: &str, name: String, server: &str, port: &str) -> Definition {
     Definition::from([
         ("name".to_owned(), DynValue::String(name)),
         ("type".to_owned(), text(kind)),
         ("server".to_owned(), text(server)),
-        ("port".to_owned(), DynValue::Uint(port.into())),
+        ("port".to_owned(), text(port)),
     ])
 }
 
@@ -796,6 +793,29 @@ fn text(value: &str) -> DynValue {
 mod tests {
     use super::*;
     use base64::engine::general_purpose::STANDARD;
+
+    fn check_vectors(vectors: &str) {
+        for (index, line) in vectors.lines().enumerate() {
+            let case: serde_json::Value = serde_json::from_str(line).unwrap();
+            let input = case["input"].as_str().unwrap();
+            match convert(input.as_bytes()) {
+                Ok(proxies) => assert_eq!(
+                    serde_json::to_value(proxies).unwrap(),
+                    case["proxies"],
+                    "subscription case {}",
+                    index + 1,
+                ),
+                Err(error) => assert_eq!(case["error"], error, "case {}", index + 1),
+            }
+        }
+    }
+
+    #[test]
+    fn share_links_preserve_go_hostnames_credentials_and_raw_ports() {
+        check_vectors(include_str!(
+            "../../../../rust/app-cases/fixtures/subscription-authority-vectors.jsonl"
+        ));
+    }
 
     #[test]
     fn subscription_urls_skip_invalid_query_fields_only() {
