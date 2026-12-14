@@ -108,14 +108,65 @@ func ordinaryPackage() (int, string) {
 
 // Give the private network a default table like Android's. No more specific
 // route in the main table should take priority over the TUN's test routes.
-func defaultNetwork() {
+func defaultNetwork(bindInterface bool) {
 	for _, link := range []struct{ version, source, prefix string }{
 		{"-4", "198.18.0.1", "198.18.0.0/24"},
 		{"-6", "fd00:27e::1", "fd00:27e::/64"},
 	} {
 		ip(link.version, "route", "add", "table", "189", "default", "dev", "proxy0", "src", link.source)
+		// Android looks up a root socket bound to an interface before
+		// checking default-network marks. Bionic may tag a socket on connect.
+		ip(link.version, "rule", "add", "priority", "11000", "iif", "lo", "oif", "proxy0",
+			"uidrange", "0-0", "lookup", "189")
 		ip(link.version, "rule", "add", "priority", "22000", "fwmark", "0/0xffff", "lookup", "189")
+		if !bindInterface {
+			// Netd lives outside this namespace. Map any network ID it
+			// chose for the daemon's unbound sockets to the test network.
+			ip(link.version, "rule", "add", "priority", "23000", "iif", "lo",
+				"uidrange", "0-0", "lookup", "189")
+		}
 		ip(link.version, "route", "del", link.prefix, "dev", "proxy0")
+	}
+}
+
+// A second policy table inside this namespace models the presence of a
+// system VPN. Its UID selector never matches the test sockets.
+func systemPolicy(enabled bool) {
+	for _, family := range []string{"-4", "-6"} {
+		if enabled {
+			ip(family, "rule", "add", "priority", "17000", "fwmark", "0/0x20000",
+				"uidrange", "9999-9999", "lookup", "190")
+			ip(family, "route", "add", "table", "190", "default", "dev", "proxy0")
+		} else {
+			ip(family, "rule", "del", "priority", "17000")
+			ip(family, "route", "del", "table", "190", "default", "dev", "proxy0")
+		}
+	}
+}
+
+func waitVPN(enabled, override bool) {
+	expected := "0x20000/0x20000"
+	if !override {
+		expected = "0x0/0x20000"
+	}
+	for _, family := range []string{"-4", "-6"} {
+		deadline := time.Now().Add(7 * time.Second)
+		for {
+			rules := ip(family, "rule", "show")
+			found := ""
+			for _, rule := range strings.Split(rules, "\n") {
+				if strings.Contains(rule, "fwmark") && strings.Contains(rule, "goto 9010") {
+					found = strings.ReplaceAll(rule, "fwmark 0/", "fwmark 0x0/")
+				}
+			}
+			if strings.Contains(rules, "lookup 188") && ((!enabled && found == "") || (enabled && strings.Contains(found, expected))) {
+				break
+			}
+			if time.Now().After(deadline) {
+				panic(fmt.Sprintf("VPN enabled=%v override=%v: %s", enabled, override, rules))
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
 	}
 }
 
@@ -327,7 +378,8 @@ func main() {
 	}
 	home, binary, flavor, mode := os.Args[1], os.Args[2], os.Args[3], os.Args[4]
 	embedded = mode == "c" || mode == "jni"
-	automatic := mode == "route" || mode == "users" || mode == "exclude-users"
+	monitor := mode == "vpn" || mode == "keep-vpn"
+	automatic := mode == "route" || mode == "users" || mode == "exclude-users" || monitor
 	managed = mode == "device" || mode == "gso" || mode == "packages" || automatic
 	selected := map[int]bool{0: false, 2000: true, 2001: false, 102000: false, 202000: false}
 	var files []*os.File
@@ -362,12 +414,16 @@ func main() {
 		tun := config["tun"].(map[string]any)
 		tun["file-descriptor"], tun["gso"] = 0, mode == "gso"
 		if automatic {
-			defaultNetwork()
+			defaultNetwork(monitor)
 			tun["auto-route"] = true
 			tun["iproute2-table-index"] = 188
 			tun["route-address"] = []string{pairs[0].target + "/32", pairs[1].target + "/128"}
-			if mode == "route" {
+			if mode == "route" || monitor {
 				tun["include-uid"] = []int{2000}
+				if monitor {
+					tun["auto-detect-interface"] = true
+					systemPolicy(true)
+				}
 			} else {
 				id, name := ordinaryPackage()
 				tun["include-android-user"] = []int{1, 0, 1}
@@ -413,6 +469,9 @@ func main() {
 	}
 	command.ExtraFiles = files
 	command.Env = append(os.Environ(), "RUST_ANYTHING_FALLBACK_LOG="+fallback, "HOME="+home, "TMPDIR="+home)
+	if monitor {
+		command.Env = append(command.Env, "DISABLE_OVERRIDE_ANDROID_VPN="+strconv.FormatBool(mode == "keep-vpn"))
+	}
 	if mode == "jni" {
 		command.Env = append(command.Env, "CLASSPATH="+filepath.Join(filepath.Dir(binary), "probe.jar"))
 	}
@@ -481,6 +540,19 @@ func main() {
 	}
 	if managed && !automatic {
 		routeToTun(configured)
+	}
+	if monitor {
+		waitVPN(true, mode == "vpn")
+		if mode == "vpn" {
+			exchange()
+		}
+		systemPolicy(false)
+		waitVPN(false, mode == "vpn")
+		exchange()
+		systemPolicy(true)
+		waitVPN(true, mode == "vpn")
+		systemPolicy(false)
+		waitVPN(false, mode == "vpn")
 	}
 	exchange()
 	if mode == "cmfa" || embedded {

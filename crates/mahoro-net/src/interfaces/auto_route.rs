@@ -139,7 +139,7 @@ pub struct TunRouteOptions<'a> {
 }
 
 /// Selectors applied ahead of the automatic route lookups.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct TunRuleSelectors<'a> {
     pub include_interfaces: &'a [String],
     pub exclude_interfaces: &'a [String],
@@ -147,6 +147,10 @@ pub struct TunRuleSelectors<'a> {
     pub exclude_uids: &'a [RangeInclusive<u32>],
     pub exclude_source_ports: &'a [RangeInclusive<u16>],
     pub exclude_destination_ports: &'a [RangeInclusive<u16>],
+    /// Whether to bypass sockets protected from a separate Android VPN.
+    /// No extra mark rule is needed when no VPN is active.
+    #[cfg(any(target_os = "android", test))]
+    pub android_vpn: Option<bool>,
 }
 
 /// A route and rule transaction for one Linux TUN interface.
@@ -154,6 +158,8 @@ pub struct TunRoutes {
     socket: Socket,
     sequence: u32,
     removals: Vec<RouteNetlinkMessage>,
+    #[cfg(target_os = "android")]
+    vpn_alternate: Option<(bool, Vec<RuleMessage>)>,
 }
 
 impl TunRoutes {
@@ -182,6 +188,8 @@ impl TunRoutes {
             socket,
             sequence: 0,
             removals: Vec::new(),
+            #[cfg(target_os = "android")]
+            vpn_alternate: None,
         };
         let destinations = [(true, inet4.first()), (false, inet6.first())]
             .into_iter()
@@ -206,6 +214,16 @@ impl TunRoutes {
         }
         let rules = match mode {
             TunRouteMode::Automatic { indices, strict } => {
+                #[cfg(target_os = "android")]
+                {
+                    let enabled = selectors.android_vpn.is_some();
+                    let other = TunRuleSelectors {
+                        android_vpn: (!enabled).then(super::auto_detect::override_android_vpn),
+                        ..selectors.clone()
+                    };
+                    policy.vpn_alternate =
+                        Some((enabled, rules(name, inet4, inet6, indices, strict, &other)));
+                }
                 rules(name, inet4, inet6, indices, strict, &selectors)
             }
             TunRouteMode::Redirect { indices, marks } => {
@@ -222,11 +240,16 @@ impl TunRoutes {
             }
             TunRouteMode::ManualIpv6 { .. } => Vec::new(),
         };
+        policy.install_rules(rules)?;
+        Ok(policy)
+    }
+
+    fn install_rules(&mut self, rules: Vec<RuleMessage>) -> io::Result<()> {
         let count = rules.len();
         for (position, rule) in rules.into_iter().enumerate() {
             let action = rule.header.action;
             let family = rule.header.family;
-            if let Err(error) = policy.insert(
+            if let Err(error) = self.insert(
                 RouteNetlinkMessage::NewRule(rule.clone()),
                 RouteNetlinkMessage::DelRule(rule),
             ) {
@@ -242,7 +265,40 @@ impl TunRoutes {
                 ));
             }
         }
-        Ok(policy)
+        Ok(())
+    }
+
+    /// Switch only this interface's rules as Android's VPN state changes.
+    /// Keep the route table and restore the old policy on installation failure.
+    #[cfg(target_os = "android")]
+    pub fn update_android_vpn(&mut self, enabled: bool) -> io::Result<()> {
+        let Some((active, alternate)) = self.vpn_alternate.take() else {
+            return Ok(());
+        };
+        if active == enabled {
+            self.vpn_alternate = Some((active, alternate));
+            return Ok(());
+        }
+        let previous: Vec<_> = self
+            .removals
+            .iter()
+            .filter_map(|entry| match entry {
+                RouteNetlinkMessage::DelRule(rule) => Some(rule.clone()),
+                _ => None,
+            })
+            .collect();
+        let route_count = self.removals.len() - previous.len();
+        let change = self
+            .remove_since(route_count)
+            .and_then(|()| self.install_rules(alternate.clone()));
+        if let Err(error) = change {
+            self.vpn_alternate = Some((active, alternate));
+            self.remove_since(route_count)?;
+            self.install_rules(previous)?;
+            return Err(error);
+        }
+        self.vpn_alternate = Some((enabled, previous));
+        Ok(())
     }
 
     /// Removes only entries acknowledged during installation, in reverse order.
@@ -257,8 +313,13 @@ impl TunRoutes {
     }
 
     fn remove_entries(&mut self) -> io::Result<()> {
+        self.remove_since(0)
+    }
+
+    fn remove_since(&mut self, keep: usize) -> io::Result<()> {
         let mut first = None;
-        while let Some(message) = self.removals.pop() {
+        while self.removals.len() > keep {
+            let message = self.removals.pop().expect("an acknowledged entry");
             if let Err(error) = self.request(message, 0)
                 && !matches!(
                     error.raw_os_error(),
@@ -464,6 +525,25 @@ fn rules(
         selectors.include_interfaces,
         selectors.exclude_interfaces,
     );
+    #[cfg(any(target_os = "android", test))]
+    let start = if let Some(override_vpn) = selectors.android_vpn {
+        const PROTECTED: u32 = 0x20000;
+        for family in &active_families {
+            let mark = if override_vpn { PROTECTED } else { 0 };
+            rules.push(goto_rule(
+                *family,
+                start,
+                bypass,
+                vec![
+                    RuleAttribute::FwMark(mark),
+                    RuleAttribute::FwMask(PROTECTED),
+                ],
+            ));
+        }
+        start + 1
+    } else {
+        start
+    };
     if strict {
         let missing_family = match (inet4.is_empty(), inet6.is_empty()) {
             (true, false) => Some(AddressFamily::Inet),
@@ -712,6 +792,40 @@ fn rule(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_protection_mark_precedes_the_dual_stack_route_lookup() {
+        let indices = TunRouteIndices::new(188, 9000).unwrap();
+        let inet4 = ["198.18.0.1/30".parse().unwrap()];
+        let inet6 = ["fdfe:dcba:9876::1/126".parse().unwrap()];
+        for enabled in [true, false] {
+            let selectors = TunRuleSelectors {
+                android_vpn: Some(enabled),
+                ..Default::default()
+            };
+            let policy = rules("probe", &inet4, &inet6, indices, false, &selectors);
+            for (position, family) in [AddressFamily::Inet, AddressFamily::Inet6]
+                .iter()
+                .enumerate()
+            {
+                let rule = &policy[position];
+                assert_eq!(rule.header.family, *family);
+                assert_eq!(rule.header.action, RuleAction::Goto);
+                assert!(rule.attributes.contains(&RuleAttribute::FwMark(if enabled {
+                    0x20000
+                } else {
+                    0
+                })));
+                assert!(rule.attributes.contains(&RuleAttribute::FwMask(0x20000)));
+                assert!(rule.attributes.contains(&RuleAttribute::Priority(9000)));
+            }
+            assert!(
+                policy[2]
+                    .attributes
+                    .contains(&RuleAttribute::Priority(9001))
+            );
+        }
+    }
 
     #[test]
     fn strict_policy_blocks_only_a_single_missing_address_family() {

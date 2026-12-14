@@ -285,7 +285,15 @@ impl TunRuntime {
                 None
             };
             let routing = if tun.file_descriptor == 0 {
-                match TunRouting::start(&listener, &options, tun, &filters, marks) {
+                match TunRouting::start(
+                    &listener,
+                    &options,
+                    tun,
+                    &filters,
+                    marks,
+                    #[cfg(target_os = "android")]
+                    monitor.as_ref(),
+                ) {
                     Ok(routing) => Some(routing),
                     Err(error) => {
                         if let Some(monitor) = monitor {
@@ -308,7 +316,7 @@ impl TunRuntime {
                 Ok(redirect) => Some(redirect),
                 Err(error) => {
                     if let Some(routing) = routing {
-                        routing.close();
+                        routing.close().await;
                     }
                     if let Some(monitor) = interface_monitor {
                         monitor.close().await;
@@ -360,7 +368,7 @@ impl TunRuntime {
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(routing) = self.routing {
-            routing.close();
+            routing.close().await;
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(monitor) = self.interface_monitor {
@@ -449,6 +457,8 @@ fn duplicate_descriptor(fd: i64) -> std::io::Result<OwnedFd> {
 struct TunRouting {
     #[cfg(target_os = "linux")]
     dns: Option<ResolvedDns>,
+    #[cfg(target_os = "android")]
+    watcher: tokio::task::JoinSet<()>,
     routes: Option<TunRoutes>,
 }
 
@@ -460,10 +470,22 @@ impl TunRouting {
         tun: &RawTun,
         filters: &RouteFilters,
         marks: Option<TunRedirectMarks>,
+        #[cfg(target_os = "android")] monitor: Option<&InterfaceMonitor>,
     ) -> std::io::Result<Self> {
+        #[cfg(target_os = "android")]
+        let mut vpn = monitor.map(InterfaceMonitor::android_vpn);
         let routes = if tun.auto_route || !options.inet6_address.is_empty() {
             Some(Self::install_routes(
-                listener, options, tun, filters, marks,
+                listener,
+                options,
+                tun,
+                filters,
+                marks,
+                #[cfg(target_os = "android")]
+                vpn.as_mut().and_then(|receiver| {
+                    (*receiver.borrow_and_update())
+                        .then(mahoro_net::interfaces::auto_detect::override_android_vpn)
+                }),
             )?)
         } else {
             None
@@ -477,9 +499,29 @@ impl TunRouting {
             &options.inet6_address,
         )
         .map_err(|error| std::io::Error::other(format!("set search domain: {error}")))?;
+        #[cfg(target_os = "android")]
+        let (routes, watcher) = {
+            let mut routes = routes;
+            let mut watcher = tokio::task::JoinSet::new();
+            if tun.auto_route
+                && let Some(mut vpn) = vpn
+                && let Some(mut policy) = routes.take()
+            {
+                watcher.spawn(async move {
+                    while vpn.changed().await.is_ok() {
+                        if let Err(error) = policy.update_android_vpn(*vpn.borrow_and_update()) {
+                            crate::log_line("error", &format!("[TUN] reset route: {error}"));
+                        }
+                    }
+                });
+            }
+            (routes, watcher)
+        };
         Ok(Self {
             #[cfg(target_os = "linux")]
             dns,
+            #[cfg(target_os = "android")]
+            watcher,
             routes,
         })
     }
@@ -490,6 +532,7 @@ impl TunRouting {
         tun: &RawTun,
         filters: &RouteFilters,
         marks: Option<TunRedirectMarks>,
+        #[cfg(target_os = "android")] android_vpn: Option<bool>,
     ) -> std::io::Result<TunRoutes> {
         let mode = if tun.auto_route {
             let indices = TunRouteIndices::new(tun.iproute2_table_index, tun.iproute2_rule_index)?;
@@ -525,6 +568,8 @@ impl TunRouting {
                 include: &include,
                 exclude: &exclude,
                 selectors: TunRuleSelectors {
+                    #[cfg(target_os = "android")]
+                    android_vpn,
                     include_interfaces: &tun.include_interface,
                     exclude_interfaces: &tun.exclude_interface,
                     include_uids: &filters.include_uids,
@@ -536,7 +581,12 @@ impl TunRouting {
         )
     }
 
-    fn close(self) {
+    async fn close(self) {
+        #[cfg(target_os = "android")]
+        {
+            let mut watcher = self.watcher;
+            watcher.shutdown().await;
+        }
         #[cfg(target_os = "linux")]
         drop(self.dns);
         if let Some(routes) = self.routes

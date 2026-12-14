@@ -9,9 +9,13 @@ use arc_swap::ArcSwapOption;
 use netlink_packet_core::{
     NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REQUEST, NLMSG_ALIGNTO, NetlinkMessage, NetlinkPayload,
 };
+#[cfg(target_os = "linux")]
+use netlink_packet_route::route::RouteHeader;
+#[cfg(any(target_os = "android", test))]
+use netlink_packet_route::rule::{RuleAttribute, RuleMessage};
 use netlink_packet_route::{
     RouteNetlinkMessage,
-    route::{RouteAttribute, RouteFlags, RouteHeader, RouteMessage},
+    route::{RouteAttribute, RouteFlags, RouteMessage},
 };
 use netlink_sys::{AsyncSocket, AsyncSocketExt, SocketAddr, TokioSocket, protocols::NETLINK_ROUTE};
 use tokio::task::JoinHandle;
@@ -25,6 +29,8 @@ static ACTIVE: ArcSwapOption<Finder> = ArcSwapOption::const_empty();
 struct Finder {
     tun_name: String,
     default: ArcSwapOption<Interface>,
+    #[cfg(target_os = "android")]
+    vpn: tokio::sync::watch::Sender<bool>,
 }
 
 /// Watches the default interface and optionally installs the outbound TUN finder.
@@ -52,6 +58,8 @@ impl InterfaceMonitor {
         let finder = Arc::new(Finder {
             tun_name,
             default: ArcSwapOption::const_empty(),
+            #[cfg(target_os = "android")]
+            vpn: tokio::sync::watch::Sender::new(false),
         });
         if bind_outbound
             && ACTIVE
@@ -84,6 +92,12 @@ impl InterfaceMonitor {
             }
         }));
         Ok(monitor)
+    }
+
+    /// Android reports whether a separate system VPN owns any UID ranges.
+    #[cfg(target_os = "android")]
+    pub fn android_vpn(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.finder.vpn.subscribe()
     }
 
     pub async fn close(mut self) {
@@ -132,10 +146,18 @@ async fn refresh(
     on_change: &impl Fn(Option<&str>),
 ) -> bool {
     match current_default().await {
-        Ok(interface) => {
+        Ok((interface, vpn)) => {
+            #[cfg(target_os = "android")]
+            let vpn_changed = finder.vpn.send_if_modified(|previous| {
+                let changed = *previous != vpn;
+                *previous = vpn;
+                changed
+            });
+            #[cfg(target_os = "linux")]
+            let vpn_changed = vpn;
             let interface = interface.map(Arc::new);
             let old = finder.default.swap(interface.clone());
-            if !*initialized || old != interface {
+            if !*initialized || old != interface || vpn_changed {
                 on_change(interface.as_ref().map(|interface| interface.name.as_str()));
             }
             *initialized = true;
@@ -148,24 +170,95 @@ async fn refresh(
     }
 }
 
-async fn current_default() -> io::Result<Option<Interface>> {
+async fn current_default() -> io::Result<(Option<Interface>, bool)> {
     flush_interface_cache();
     let interfaces = interfaces()?;
-    let Some(index) = default_route().await? else {
-        return Ok(None);
+    #[cfg(target_os = "linux")]
+    let (table, vpn) = (u32::from(RouteHeader::RT_TABLE_MAIN), false);
+    #[cfg(target_os = "android")]
+    let (table, vpn) = android_table().await?;
+    if table == 0 {
+        return Ok((None, vpn));
+    }
+    let mut default = None;
+    dump(
+        RouteNetlinkMessage::GetRoute(RouteMessage::default()),
+        |message| {
+            if let RouteNetlinkMessage::NewRoute(route) = message {
+                default = default.or_else(|| route_index(&route, table));
+            }
+        },
+    )
+    .await?;
+    let Some(index) = default else {
+        return Ok((None, vpn));
     };
     interfaces
         .entries()
         .iter()
         .find(|interface| interface.index == index)
         .cloned()
-        .map(Some)
+        .map(|interface| (Some(interface), vpn))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "default route interface not found"))
 }
 
-async fn default_route() -> io::Result<Option<u32>> {
+/// Whether unprotected sockets should prefer Mahoro over the system VPN.
+#[cfg(target_os = "android")]
+pub fn override_android_vpn() -> bool {
+    !matches!(
+        std::env::var("DISABLE_OVERRIDE_ANDROID_VPN").as_deref(),
+        Ok("1" | "t" | "T" | "TRUE" | "true" | "True")
+    )
+}
+
+#[cfg(target_os = "android")]
+async fn android_table() -> io::Result<(u32, bool)> {
+    let mut table = 0;
+    let mut vpn = false;
+    let override_vpn = override_android_vpn();
+    dump(
+        RouteNetlinkMessage::GetRule(RuleMessage::default()),
+        |message| {
+            if table == 0
+                && let RouteNetlinkMessage::NewRule(rule) = message
+            {
+                table = rule_table(&rule, override_vpn, &mut vpn);
+            }
+        },
+    )
+    .await?;
+    Ok((table, vpn))
+}
+
+#[cfg(any(target_os = "android", test))]
+fn rule_table(rule: &RuleMessage, override_vpn: bool, vpn: &mut bool) -> u32 {
+    let mut table = u32::from(rule.header.table);
+    let mut mask = 0;
+    let mut uid = false;
+    for attribute in &rule.attributes {
+        match attribute {
+            RuleAttribute::FwMask(value) => mask = *value,
+            RuleAttribute::Table(value) => table = *value,
+            RuleAttribute::UidRange(_) => uid = true,
+            _ => {}
+        }
+    }
+    match mask {
+        0x20000 if uid => {
+            *vpn = true;
+            if override_vpn { table } else { 0 }
+        }
+        0xffff => table,
+        _ => 0,
+    }
+}
+
+async fn dump(
+    message: RouteNetlinkMessage,
+    mut inspect: impl FnMut(RouteNetlinkMessage),
+) -> io::Result<()> {
     let socket = route_socket(0)?;
-    let mut request = NetlinkMessage::from(RouteNetlinkMessage::GetRoute(RouteMessage::default()));
+    let mut request = NetlinkMessage::from(message);
     request.header.flags = NLM_F_REQUEST | NLM_F_DUMP;
     request.header.sequence_number = 1;
     request.finalize();
@@ -173,7 +266,6 @@ async fn default_route() -> io::Result<Option<u32>> {
     request.serialize(&mut wire);
     socket.send(&wire).await?;
 
-    let mut default = None;
     loop {
         let wire = receive(&socket).await?;
         let mut remaining = wire.as_slice();
@@ -192,13 +284,11 @@ async fn default_route() -> io::Result<Option<u32>> {
                 ));
             }
             match msg.payload {
-                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route)) => {
-                    default = default.or_else(|| main_default_index(&route));
-                }
+                NetlinkPayload::InnerMessage(message) => inspect(message),
                 NetlinkPayload::Done(done) if done.code != 0 => {
                     return Err(io::Error::from_raw_os_error(done.code.saturating_abs()));
                 }
-                NetlinkPayload::Done(_) => return Ok(default),
+                NetlinkPayload::Done(_) => return Ok(()),
                 NetlinkPayload::Error(error) if error.code.is_some() => return Err(error.to_io()),
                 _ => {}
             }
@@ -206,7 +296,7 @@ async fn default_route() -> io::Result<Option<u32>> {
     }
 }
 
-fn main_default_index(route: &RouteMessage) -> Option<u32> {
+fn route_index(route: &RouteMessage, selected_table: u32) -> Option<u32> {
     if route.header.flags.contains(RouteFlags::Cloned) {
         return None;
     }
@@ -214,6 +304,7 @@ fn main_default_index(route: &RouteMessage) -> Option<u32> {
     let mut index = 0;
     for attr in &route.attributes {
         match attr {
+            #[cfg(target_os = "linux")]
             RouteAttribute::Destination(_) => return None,
             RouteAttribute::Table(value) => table = *value,
             RouteAttribute::Oif(value) => index = *value,
@@ -221,7 +312,7 @@ fn main_default_index(route: &RouteMessage) -> Option<u32> {
         }
     }
     // Keep kernel dump ordering, including defaults with a missing output interface.
-    (table == u32::from(RouteHeader::RT_TABLE_MAIN)).then_some(index)
+    (table == selected_table).then_some(index)
 }
 
 fn route_socket(groups: u32) -> io::Result<TokioSocket> {
@@ -237,5 +328,32 @@ async fn receive(socket: &TokioSocket) -> io::Result<Vec<u8>> {
         if sender.port_number() == 0 {
             return Ok(wire);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use netlink_packet_route::rule::RuleUidRange;
+
+    use super::*;
+
+    #[test]
+    fn android_vpn_detection_requires_a_uid_and_observes_the_override_switch() {
+        let mut vpn = false;
+        let mut rule = RuleMessage::default();
+        rule.header.table = 189;
+        rule.attributes.push(RuleAttribute::FwMask(0x20000));
+        assert_eq!(rule_table(&rule, true, &mut vpn), 0);
+        assert!(!vpn);
+        rule.attributes.push(RuleAttribute::UidRange(RuleUidRange {
+            start: 1000,
+            end: 1999,
+        }));
+        assert_eq!(rule_table(&rule, false, &mut vpn), 0);
+        assert!(vpn);
+        assert_eq!(rule_table(&rule, true, &mut vpn), 189);
+        let mut default = RuleMessage::default();
+        default.attributes = vec![RuleAttribute::FwMask(0xffff), RuleAttribute::Table(31_001)];
+        assert_eq!(rule_table(&default, false, &mut vpn), 31_001);
     }
 }
