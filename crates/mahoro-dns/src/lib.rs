@@ -18,3 +18,5 @@ mod system;
 pub use system::SystemDnsBlacklist;
 pub mod upstream;
 mod wire_cache;
+
+pub use wire_cache::WireCache;

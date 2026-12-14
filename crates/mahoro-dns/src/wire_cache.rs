@@ -130,8 +130,15 @@ struct State {
     pending: HashMap<Query, PendingQuery>,
 }
 
+/// DNS responses and in-flight requests for one resolver instance.
 #[derive(Debug)]
-pub(crate) struct WireCache(Mutex<State>);
+pub struct WireCache(Mutex<State>);
+
+impl Default for WireCache {
+    fn default() -> Self {
+        Self::new(4096, CacheAlgorithm::Lru)
+    }
+}
 
 impl WireCache {
     pub(crate) fn new(capacity: usize, algorithm: CacheAlgorithm) -> Self {
@@ -151,7 +158,9 @@ impl WireCache {
         state.pending.clear();
     }
 
-    pub(crate) async fn exchange<F>(
+    /// Return the response and whether it came from cache. Expired responses
+    /// are available immediately while a single background request refreshes them.
+    pub async fn exchange<F>(
         self: &Arc<Self>,
         query: &Query,
         fetch: impl FnOnce() -> F,
@@ -229,6 +238,54 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+
+    #[tokio::test]
+    async fn default_resolver_caches_are_independent_and_share_one_stale_refresh() {
+        use hickory_proto::rr::{RData, rdata::A};
+
+        let key = Query::query(Name::from_ascii("device.test.").unwrap(), RecordType::A);
+        let first = Arc::<WireCache>::default();
+        let second = Arc::<WireCache>::default();
+        for (cache, id) in [(&first, 1), (&second, 2)] {
+            let mut reply = Message::query();
+            reply.metadata.id = id;
+            reply.add_answer(Record::from_rdata(
+                key.name().clone(),
+                13,
+                RData::A(A::new(100, 66, 77, id as u8)),
+            ));
+            let (_, hit) = cache.exchange(&key, || async { Ok(reply) }).await.unwrap();
+            assert!(!hit);
+        }
+        let unexpected = || async { panic!("unexpected duplicate request") };
+        for (cache, id) in [(&first, 1), (&second, 2)] {
+            let (reply, hit) = cache.exchange(&key, unexpected).await.unwrap();
+            assert!(hit);
+            assert_eq!(reply.metadata.id, id);
+        }
+        {
+            let mut state = first.0.lock().unwrap();
+            let Entries::Lru(cache) = &mut state.entries else {
+                panic!("expected the default LRU cache")
+            };
+            assert_eq!(cache.cap().get(), 4096);
+            cache.get_mut(&key).unwrap().expires = Instant::now();
+        }
+        let (release, wait) = oneshot::channel();
+        let (stale, hit) = first
+            .exchange(&key, || async {
+                wait.await.unwrap();
+                Ok(Message::query())
+            })
+            .await
+            .unwrap();
+        assert!(hit);
+        assert_eq!(stale.answers[0].ttl, 1);
+        let (again, hit) = first.exchange(&key, unexpected).await.unwrap();
+        assert!(hit);
+        assert_eq!(again.metadata.id, stale.metadata.id);
+        release.send(()).unwrap();
+    }
 
     #[tokio::test]
     async fn clearing_the_cache_starts_a_new_generation_without_stranding_waiters() {

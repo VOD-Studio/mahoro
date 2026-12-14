@@ -381,6 +381,9 @@ def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, pr
                 positions = [file.stat().st_size for file in split_logs]
                 wait_until(lambda: tcp_echo(host), f"{label}: TCP DNS for {host}", timeout=15)
                 check_split_traces(host, {peer_index}, split_logs, positions)
+                positions = [file.stat().st_size for file in split_logs]
+                tcp_echo(host)
+                check_split_traces(host, set(), split_logs, positions)
                 host = f"packet.{zone}"
                 positions = [file.stat().st_size for file in split_logs]
                 packet = udp_association(stack, mixed, socks)
@@ -390,7 +393,12 @@ def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, pr
                 actual = packet.recvfrom(8192)[0]
                 assert actual == header + payload, (label, host, actual)
                 check_split_traces(host, {peer_index}, split_logs, positions)
-                print(f"{label}: TCP and UDP peer names used {zone} DNS", flush=True)
+                positions = [file.stat().st_size for file in split_logs]
+                second = udp_association(stack, mixed, socks)
+                second.sendto(b"\0\0\0" + target + payload, ("127.0.0.1", mixed))
+                assert second.recvfrom(8192)[0] == header + payload
+                check_split_traces(host, set(), split_logs, positions)
+                print(f"{label}: TCP and UDP peer names used and cached {zone} DNS", flush=True)
             assert not select.select([host_udp], [], [], 0.1)[0], "host bootstrap DNS was contacted"
 
         if lifecycle:

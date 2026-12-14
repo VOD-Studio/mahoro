@@ -246,6 +246,7 @@ impl Tailscale {
 struct RunningDevice {
     node: Option<(Device, File)>,
     doh: doh::Clients,
+    peer_dns: Arc<mahoro_dns::WireCache>,
     ports: Arc<Mutex<Ports>>,
 }
 
@@ -283,6 +284,7 @@ impl RunningDevice {
         let mut runtime = Self {
             node: Some((device, directory_lock)),
             doh: doh::Clients::default(),
+            peer_dns: Arc::default(),
             ports: Arc::new(Mutex::new(Ports {
                 next: FIRST_EPHEMERAL_PORT,
                 active: HashSet::new(),
@@ -350,9 +352,19 @@ impl RunningDevice {
         } else {
             let mut name = Name::from_utf8(&metadata.host).map_err(io::Error::other)?;
             name.set_fqdn(true);
-            let mut request = Message::query();
-            request.add_query(Query::query(name, RecordType::A));
-            let response = self.exchange_dns(&request).await?;
+            // The outbound dialer owns a resolver separate from the public
+            // nameserver. Scope cached answers to this device generation.
+            let key = Query::query(name, RecordType::A);
+            let (response, _) = self
+                .peer_dns
+                .exchange(&key, || {
+                    let runtime = self.clone();
+                    let mut request = Message::query();
+                    request.add_query(key.clone());
+                    async move { Ok(runtime.exchange_dns(&request).await?) }
+                })
+                .await
+                .map_err(io::Error::other)?;
             if response.metadata.response_code != ResponseCode::NoError {
                 return Err(io::Error::other(format!(
                     "Tailscale DNS returned {}",
