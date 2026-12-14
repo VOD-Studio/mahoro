@@ -365,6 +365,14 @@ pub(crate) fn parse_nameservers<'a>(
     available_nameservers(NameServer::parse_list(servers, respect_rules)?)
 }
 
+pub(crate) fn parse_nameservers_with_addresses<'a>(
+    servers: impl IntoIterator<Item = &'a str>,
+    respect_rules: bool,
+) -> Result<(Vec<NameServer>, Vec<String>), String> {
+    let (servers, addresses) = NameServer::parse_list_with_addresses(servers, respect_rules)?;
+    Ok((available_nameservers(servers)?, addresses))
+}
+
 fn available_nameservers(servers: Vec<NameServer>) -> Result<Vec<NameServer>, String> {
     if !mahoro_outbound::TAILSCALE_ENABLED
         && servers
@@ -426,14 +434,16 @@ fn domain_rule_provider(
 
 pub(crate) fn fakeip_filter(
     raw: &RawConfig,
+    fallback_addresses: &[String],
     sites: &Arc<GeoSiteRules>,
     providers: &RuleProviders,
+    warn: &mut dyn FnMut(String),
 ) -> Result<FakeIpFilter, String> {
     if !raw.dns.uses_fake_ip() {
         return Ok(FakeIpFilter::default());
     }
     if !raw.dns.fake_ip_uses_rules() {
-        return fakeip_list(raw, sites, providers);
+        return fakeip_list(raw, fallback_addresses, sites, providers, warn);
     }
 
     let rules = raw
@@ -451,8 +461,10 @@ pub(crate) fn fakeip_filter(
 
 fn fakeip_list(
     raw: &RawConfig,
+    fallback_addresses: &[String],
     sites: &Arc<GeoSiteRules>,
     providers: &RuleProviders,
+    warn: &mut dyn FnMut(String),
 ) -> Result<FakeIpFilter, String> {
     let mode = if raw
         .dns
@@ -464,6 +476,16 @@ fn fakeip_list(
         FakeIpFilterMode::Blacklist
     };
     let mut filter = FakeIpFilter::new(mode);
+    for address in fallback_addresses {
+        if address.parse::<std::net::IpAddr>().is_ok() {
+            continue;
+        }
+        if let Err(error) = filter.insert(address) {
+            warn(format!(
+                "skip fallback nameserver in fake-ip filter: {error}"
+            ));
+        }
+    }
     for (index, pattern) in raw.dns.fake_ip_filter.iter().enumerate() {
         let (selector, list) = policy_selector(pattern);
         if matches!(selector, PolicySelector::Domain) {
@@ -630,4 +652,70 @@ fn data_path(home: &Path, names: &[&str]) -> PathBuf {
         .map(|entry| entry.path())
         .min()
         .unwrap_or_else(|| home.join(names[0]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mahoro_common::constant::DnsMode;
+
+    #[test]
+    fn fallback_nameserver_addresses_seed_list_fakeip_filters_and_warn_on_invalid_domains() {
+        let mut raw = RawConfig::default();
+        raw.dns.enhanced_mode = DnsMode::FakeIp;
+        raw.dns.fake_ip_filter.clear();
+        let sites = Arc::new(GeoSiteRules::new(&raw, Path::new(".")));
+        let providers = RuleProviders::new();
+        let (_, addresses) = parse_nameservers_with_addresses(
+            [
+                "system",
+                "dhcp://system",
+                "dhcp://ifname",
+                "et://fallback.test",
+                "et://+.fbwild.test",
+                "et://192.0.2.5",
+                "https://example.test/a..b",
+            ],
+            false,
+        )
+        .unwrap();
+
+        let mut warnings = Vec::new();
+        let filter = fakeip_filter(&raw, &addresses, &sites, &providers, &mut |message| {
+            warnings.push(message);
+        })
+        .unwrap();
+        assert!(filter.should_skip("fallback.test"));
+        assert!(filter.should_skip("sub.fbwild.test"));
+        assert!(filter.should_skip("ifname"));
+        assert!(!filter.should_skip("192.0.2.5"));
+        assert!(!filter.should_skip("other.test"));
+        assert_eq!(
+            warnings,
+            [
+                r#"skip fallback nameserver in fake-ip filter: invalid domain "": domain is empty"#,
+                r#"skip fallback nameserver in fake-ip filter: invalid domain "https://example.test:443/a..b": label 3 is empty"#,
+            ]
+        );
+
+        raw.dns.fake_ip_filter_mode = "whitelist".to_owned();
+        warnings.clear();
+        let whitelist = fakeip_filter(&raw, &addresses, &sites, &providers, &mut |message| {
+            warnings.push(message);
+        })
+        .unwrap();
+        assert!(!whitelist.should_skip("fallback.test"));
+        assert!(!whitelist.should_skip("sub.fbwild.test"));
+        assert!(whitelist.should_skip("other.test"));
+        assert_eq!(warnings.len(), 2);
+
+        raw.dns.fake_ip_filter_mode = "rule".to_owned();
+        warnings.clear();
+        let rule_filter = fakeip_filter(&raw, &addresses, &sites, &providers, &mut |message| {
+            warnings.push(message);
+        })
+        .unwrap();
+        assert!(!rule_filter.should_skip("fallback.test"));
+        assert!(warnings.is_empty());
+    }
 }

@@ -452,14 +452,15 @@ impl Tunnel {
             )?;
             rule_providers.insert(name.clone(), Arc::new(provider));
         }
-        let hosts = crate::hosts_config::parse_hosts(raw, warn)?;
+        let hosts = crate::hosts_config::parse_hosts(raw, &mut *warn)?;
         // Keep the same diagnostic priority for primary, fallback, policy,
         // proxy, direct and bootstrap resolvers as config.parseDNS.
         let nameservers = crate::dns_config::primary_nameservers(&raw.dns)?;
-        let fallback_nameservers = crate::dns_config::parse_nameservers(
-            raw.dns.fallback.iter().map(String::as_str),
-            raw.dns.respect_rules,
-        )?;
+        let (fallback_nameservers, fallback_addresses) =
+            crate::dns_config::parse_nameservers_with_addresses(
+                raw.dns.fallback.iter().map(String::as_str),
+                raw.dns.respect_rules,
+            )?;
         let policy = crate::dns_config::nameserver_policy(
             &geo.sites,
             &rule_providers,
@@ -487,7 +488,13 @@ impl Tunnel {
         )?;
         let default_nameservers = crate::dns_config::bootstrap_nameservers(&raw.dns)?;
         raw.dns.validate_fake_ip_prefixes()?;
-        let fakeip_filter = crate::dns_config::fakeip_filter(raw, &geo.sites, &rule_providers)?;
+        let fakeip_filter = crate::dns_config::fakeip_filter(
+            raw,
+            &fallback_addresses,
+            &geo.sites,
+            &rule_providers,
+            warn,
+        )?;
         let dns_mode = if raw.dns.enable {
             raw.dns.enhanced_mode
         } else {

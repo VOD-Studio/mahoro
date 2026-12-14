@@ -8,7 +8,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use hickory_proto::op::ResponseCode;
 use indexmap::IndexSet;
 use mahoro_common::{go_url, http_path::escape_path};
-use percent_encoding::percent_decode_str;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use url::Url;
 
 use super::{
@@ -24,8 +24,7 @@ use crate::upstream::RESPECT_RULES_TAG;
 #[derive(Default, PartialEq, Eq, Hash)]
 struct SourceDetails {
     params: Vec<(String, String)>,
-    port_padding: usize,
-    empty_http_path: bool,
+    endpoint: Option<String>,
 }
 
 fn normalize(raw: &str) -> Cow<'_, str> {
@@ -45,13 +44,11 @@ fn normalize(raw: &str) -> Cow<'_, str> {
 
 /// Only a missing port gets the transport default. Preserve a non-dialable
 /// port as a deferred error so that it never wraps to a different service.
-fn endpoint(authority: &str, default: u16) -> Result<(&str, Option<u16>), DnsError> {
+fn endpoint<'a>(authority: &'a str, default: &'static str) -> Result<(&'a str, &'a str), DnsError> {
     if let Some(rest) = authority.strip_prefix('[')
         && let Some((host, suffix)) = rest.rsplit_once(']')
     {
-        let port = suffix
-            .strip_prefix(':')
-            .map_or(Some(default), |n| n.parse().ok());
+        let port = suffix.strip_prefix(':').unwrap_or(default);
         return Ok((host, port));
     }
     let (host, port) = match authority.rsplit_once(':') {
@@ -60,8 +57,8 @@ fn endpoint(authority: &str, default: u16) -> Result<(&str, Option<u16>), DnsErr
                 "address {authority}: too many colons in address"
             )));
         }
-        Some((host, port)) => (host, port.parse().ok()),
-        None => (authority, Some(default)),
+        Some((host, port)) => (host, port),
+        None => (authority, default),
     };
     if host.contains(']') {
         let address = if authority.contains(':') {
@@ -74,6 +71,54 @@ fn endpoint(authority: &str, default: u16) -> Result<(&str, Option<u16>), DnsErr
         )));
     }
     Ok((host, port))
+}
+
+// The reference rebuilds a URL from decoded userinfo, Host and Path. It
+// drops the query, fragment and RawPath, but retains an explicit empty path.
+fn http_address(raw: &str, scheme: &str, host_port: &str, path: &str) -> String {
+    const USER: &AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~')
+        .remove(b'$')
+        .remove(b'&')
+        .remove(b'+')
+        .remove(b',')
+        .remove(b';')
+        .remove(b'=');
+    const HOST: &AsciiSet = &USER
+        .remove(b'!')
+        .remove(b'"')
+        .remove(b'\'')
+        .remove(b'(')
+        .remove(b')')
+        .remove(b'*')
+        .remove(b':')
+        .remove(b'<')
+        .remove(b'>')
+        .remove(b'[')
+        .remove(b']');
+
+    let mut address = format!("{scheme}://");
+    if let Some((_, rest)) = raw.split_once("://")
+        && let Some((userinfo, _)) = rest
+            .split(['/', '?', '#'])
+            .next()
+            .and_then(|s| s.rsplit_once('@'))
+    {
+        for (index, field) in userinfo.splitn(2, ':').enumerate() {
+            if index != 0 {
+                address.push(':');
+            }
+            let decoded: Cow<'_, [u8]> = percent_decode_str(field).into();
+            address.extend(percent_encode(&decoded, USER));
+        }
+        address.push('@');
+    }
+    address.extend(percent_encode(host_port.as_bytes(), HOST));
+    address.push_str(path);
+    address
 }
 
 fn has_ip_host(address: &str) -> bool {
@@ -130,6 +175,34 @@ impl NameServer {
         inputs: impl IntoIterator<Item = &'a str>,
         respect_rules: bool,
     ) -> Result<Vec<Self>, String> {
+        Ok(Self::distinct(inputs, respect_rules)?
+            .into_iter()
+            .map(|(server, _)| server)
+            .collect())
+    }
+
+    /// Return the exact config.NameServer.Addr strings alongside the resolvers.
+    /// FakeIP list filters consume the whole address, including scheme or port.
+    pub fn parse_list_with_addresses<'a>(
+        inputs: impl IntoIterator<Item = &'a str>,
+        respect_rules: bool,
+    ) -> Result<(Vec<Self>, Vec<String>), String> {
+        Ok(Self::distinct(inputs, respect_rules)?
+            .into_iter()
+            .map(|(server, source)| {
+                let address = match server.protocol {
+                    Protocol::System => String::new(),
+                    _ => source.endpoint.unwrap_or_else(|| server.host.clone()),
+                };
+                (server, address)
+            })
+            .unzip())
+    }
+
+    fn distinct<'a>(
+        inputs: impl IntoIterator<Item = &'a str>,
+        respect_rules: bool,
+    ) -> Result<IndexSet<(Self, SourceDetails)>, String> {
         let mut entries = IndexSet::new();
         for (index, raw) in inputs.into_iter().enumerate() {
             let mut details = SourceDetails::default();
@@ -143,7 +216,7 @@ impl NameServer {
             }
             entries.insert((server, details));
         }
-        Ok(entries.into_iter().map(|(server, _)| server).collect())
+        Ok(entries)
     }
 
     fn parse_inner(raw: &str, mut source: Option<&mut SourceDetails>) -> Result<Self, DnsError> {
@@ -184,13 +257,13 @@ impl NameServer {
             ..Self::system()
         };
         let (protocol, default_port) = match url.scheme.as_str() {
-            "udp" => (Protocol::Udp, 53),
-            "tcp" => (Protocol::Tcp, 53),
-            "tls" => (Protocol::Tls, 853),
-            "http" => (Protocol::Http, 80),
-            "https" if h3_only => (Protocol::Http3, 443),
-            "https" => (Protocol::Https, 443),
-            "quic" => (Protocol::Quic, 853),
+            "udp" => (Protocol::Udp, "53"),
+            "tcp" => (Protocol::Tcp, "53"),
+            "tls" => (Protocol::Tls, "853"),
+            "http" => (Protocol::Http, "80"),
+            "https" if h3_only => (Protocol::Http3, "443"),
+            "https" => (Protocol::Https, "443"),
+            "quic" => (Protocol::Quic, "853"),
             "system" => return Ok(server),
             "dhcp" => {
                 let interface = normalized.split_once("://").map_or("", |(_, value)| value);
@@ -234,24 +307,13 @@ impl NameServer {
             }
             _ => return Err(DnsError::UnsupportedScheme(url.scheme)),
         };
-        let (host, port) = endpoint(&authority, default_port)?;
-        if let Some(source) = source {
-            // net.JoinHostPort leaves explicit decimal padding intact.
-            if let Some((_, digits)) = authority.rsplit_once(':')
-                && digits.starts_with('0')
-                && !digits.ends_with(']')
-            {
-                source.port_padding = digits.len() - digits.trim_start_matches('0').len().max(1);
-            }
-            source.empty_http_path =
-                matches!(protocol, Protocol::Http | Protocol::Https | Protocol::Http3)
-                    && url.path.is_empty();
-        }
+        let (host, digits) = endpoint(&authority, default_port)?;
+        let port = digits.parse().ok();
         server.protocol = protocol;
         server.host = host.to_owned();
         server.port = port.unwrap_or_default();
         if port.is_none() || host.is_empty() {
-            server.invalid_endpoint = Some(authority.into_owned().into_boxed_str());
+            server.invalid_endpoint = Some(authority.as_ref().into());
         }
         server.quic_security = quic_security;
         server.disable_tls_reuse = protocol == Protocol::Tls && disable_tls_reuse;
@@ -268,6 +330,22 @@ impl NameServer {
             {
                 server.http_authorization = basic_authorization(&url);
             }
+        }
+        if let Some(source) = source {
+            let address = if host.contains(':') {
+                format!("[{host}]:{digits}")
+            } else {
+                format!("{host}:{digits}")
+            };
+            source.endpoint = Some(match server.path.as_deref() {
+                Some(path) => http_address(
+                    raw,
+                    &url.scheme,
+                    &address,
+                    if url.path.is_empty() { "" } else { path },
+                ),
+                None => address,
+            });
         }
         Ok(server)
     }
@@ -313,6 +391,51 @@ mod tests {
         assert_eq!(
             NameServer::parse_list(["system", "system", "bad://x"], false).unwrap_err(),
             "DNS NameServer[2] unsupport scheme: bad"
+        );
+    }
+
+    #[test]
+    fn fallback_addresses_preserve_the_resolver_identity_for_fakeip() {
+        let inputs = [
+            "system",
+            "dhcp://system",
+            "dhcp://ifname#tag",
+            "rcode://success",
+            "et://Example.test#DIRECT",
+            "ts://test",
+            "tcp://[::1]",
+            "tls://name:00853",
+            "quic://name",
+            "192.0.2.8",
+            "udp://192.0.2.8:53",
+            "http://site",
+            "http://site/",
+            "https://a:b%3Ac@site:00443/foo%2Fbar?q=1#h3=true",
+            "https://[fe80::1%25lo]/dns-query",
+            "tcp://name:",
+            "tls://name:99999",
+        ];
+        let (servers, addresses) = NameServer::parse_list_with_addresses(inputs, false).unwrap();
+        assert_eq!(servers, NameServer::parse_list(inputs, false).unwrap());
+        assert_eq!(
+            addresses,
+            [
+                "",
+                "ifname#tag",
+                "success",
+                "Example.test",
+                "test",
+                "[::1]:53",
+                "name:00853",
+                "name:853",
+                "192.0.2.8:53",
+                "http://site:80",
+                "http://site:80/",
+                "https://a:b%3Ac@site:00443/foo/bar",
+                "https://[fe80::1%25lo]:443/dns-query",
+                "name:",
+                "name:99999",
+            ]
         );
     }
 
