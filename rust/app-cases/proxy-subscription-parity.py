@@ -77,6 +77,39 @@ def provider_state(port, name, expected):
     return status, headers, value
 
 
+def subscription_info(binary):
+    ctl, mixed = free_ports(2)
+    server = http.server.ThreadingHTTPServer((LOOPBACK, 0), SubscriptionFeed)
+    server.requests = []
+    headers = {
+        "numeric separators and hexadecimal floats":
+            "Upload=1_2;download=1.3_5e2;total=0x1.2p10;expire=0x_f.fp+4",
+        "nonfinite and out of range":
+            "upload=NaN;download=-inF;total=+Infinity;expire=9223372036854775808",
+        "invalid fields keep the last accepted value":
+            "upload=20;upload=1__3;download=31;download=1e309;total=56;total=+NaN;expire=-42.9",
+        "integer precision before floating point fallback":
+            "upload=9223372036854775807;download=-9223372036854775809;total=1e-400;expire=1_000.75",
+    }
+    cases = {}
+    with serving(server) as port:
+        feed = providers["nodes_yaml"](7890, "node")
+        server.responses = {"/nodes": (200, None, feed, None)}
+        config = {
+            "mixed-port": mixed, "log-level": "silent",
+            "proxy-providers": {"nodes": {"type": "http", "url": f"http://{LOOPBACK}:{port}/nodes",
+                                          "proxy": "DIRECT"}},
+            "rules": ["MATCH,DIRECT"],
+        }
+        with daemon(binary, json.dumps(config), ctl, mixed):
+            provider_state(ctl, "nodes", ["node"])
+            for label, value in headers.items():
+                server.responses["/nodes"] = (200, None, feed, value)
+                assert request(ctl, "PUT", "/providers/proxies/nodes")[0] == 204
+                cases[label] = provider_state(ctl, "nodes", ["node"])[2]["subscriptionInfo"]
+    return cases
+
+
 def route_through(ctl, mixed, destination, group, name, provider):
     result = request(ctl, "PUT", f"/proxies/{group}", body={"name": name})
     assert result[0] == 204
@@ -616,7 +649,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--case", choices=("basic", "ss", "ssr", "trojan", "anytls", "xray", "v2rayn", "mieru"))
+    parser.add_argument("--case", choices=("basic", "ss", "ssr", "trojan", "anytls", "xray",
+                                          "v2rayn", "mieru", "info"))
     args = parser.parse_args()
     suites = {
         "basic": http_and_socks,
@@ -627,6 +661,7 @@ def main():
         "xray": lambda binary: xray(args.original, binary),
         "v2rayn": lambda binary: v2rayn(args.original, binary),
         "mieru": mieru,
+        "info": subscription_info,
     }
     selected = [args.case] if args.case else suites
     return bool(sum(compare(name, suites[name](args.original), suites[name](args.build), "Subscription")

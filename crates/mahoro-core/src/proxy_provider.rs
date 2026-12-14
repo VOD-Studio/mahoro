@@ -3,6 +3,7 @@
 mod override_expr;
 mod rename;
 mod subscription;
+mod subscription_info;
 
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
@@ -27,7 +28,7 @@ use mahoro_outbound::provider::{
     NameFilters, ProviderActivity, ProxySnapshot, ProxySource, VehicleType, parse_expected_status,
 };
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
@@ -37,6 +38,7 @@ use crate::resource::{ResourceFile, WatchedProvider};
 use crate::tunnel::Tunnel;
 use override_expr::OverrideExpr;
 use rename::Rename;
+pub use subscription_info::SubscriptionInfo;
 
 type Definition = IndexMap<String, DynValue>;
 
@@ -73,38 +75,6 @@ pub struct ProxyProviderSnapshot {
     pub updated_at: DateTime<FixedOffset>,
     pub subscription_info: Option<SubscriptionInfo>,
     hash: Option<[u8; 32]>,
-}
-
-#[derive(Clone, Copy, Default, Serialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct SubscriptionInfo {
-    pub upload: i64,
-    pub download: i64,
-    pub total: i64,
-    pub expire: i64,
-}
-
-impl SubscriptionInfo {
-    fn parse(header: &str) -> Self {
-        let mut info = Self::default();
-        let header = header.to_ascii_lowercase().replace(' ', "");
-        for (field, value) in header.split(';').filter_map(|field| field.split_once('=')) {
-            let parsed = value
-                .parse::<i64>()
-                .ok()
-                .or_else(|| value.parse::<f64>().ok().map(|value| value as i64));
-            if let Some(value) = parsed {
-                match field {
-                    "upload" => info.upload = value,
-                    "download" => info.download = value,
-                    "total" => info.total = value,
-                    "expire" => info.expire = value,
-                    _ => {}
-                }
-            }
-        }
-        info
-    }
 }
 
 struct HealthSettings {
