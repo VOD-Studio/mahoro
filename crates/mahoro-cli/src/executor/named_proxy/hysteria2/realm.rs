@@ -25,18 +25,28 @@ pub(super) fn control(
     live: watch::Receiver<Arc<Live>>,
     home: &Path,
     roots: &[String],
+    obfuscation: Option<&mahoro_transport::hysteria2::Obfuscation>,
 ) -> io::Result<(ControlClient, Option<CertificateReload>)> {
-    if options.server_url.is_empty() {
-        return Err(io::Error::other("control server URL is required"));
-    }
-    if options.id.is_empty() {
-        return Err(io::Error::other("realm ID is required"));
-    }
-    if options.stun_servers.is_empty() {
-        return Err(io::Error::other("at least one STUN server is required"));
-    }
     let (tls, reload) =
         tls::load_realm_client(home, options, roots.to_vec()).map_err(io::Error::other)?;
+    if let Some(obfuscation) = obfuscation {
+        obfuscation.validate().map_err(io::Error::other)?;
+    }
+    if options.server_url.is_empty() {
+        return Err(io::Error::other(
+            "create realm server: control server URL is required",
+        ));
+    }
+    if options.id.is_empty() {
+        return Err(io::Error::other(
+            "create realm server: realm ID is required",
+        ));
+    }
+    if options.stun_servers.is_empty() {
+        return Err(io::Error::other(
+            "create realm server: at least one STUN server is required",
+        ));
+    }
     let proxy = options.proxy.clone();
     let control = ControlClient::new(
         &options.server_url,

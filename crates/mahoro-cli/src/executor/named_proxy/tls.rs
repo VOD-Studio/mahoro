@@ -103,6 +103,50 @@ pub(super) fn load_quic(
     Ok((Arc::new(crypto), reload))
 }
 
+fn realm_identity(certificate: &Pem, key: &Pem, home: &Path) -> Result<(String, String), String> {
+    // The reference first tries the pair as inline PEM. If that fails, both
+    // values are treated as paths and the loader reports both errors.
+    const INVALID_CERT: &str = "tls: failed to find any PEM data in certificate input";
+    const INVALID_KEY: &str = "tls: failed to find any PEM data in key input";
+    let (Pem::File(certificate), Pem::File(key)) = (certificate, key) else {
+        if let (Pem::Inline(certificate), Pem::Inline(key)) = (certificate, key) {
+            let text =
+                |bytes: &[u8]| String::from_utf8(bytes.to_vec()).map_err(|error| error.to_string());
+            return Ok((text(certificate)?, text(key)?));
+        }
+        return Err("parse certificate failed: certificate and private-key must both be PEM data or file paths".to_owned());
+    };
+    let read = |path: &Path| {
+        let resolved = if cfg!(feature = "android-cmfa") {
+            path.to_owned()
+        } else {
+            mahoro_common::safe_path::SafePath::new(home, path)?.checked_path()?
+        };
+        std::fs::read_to_string(&resolved).map_err(|error| {
+            let operation = if error.kind() == std::io::ErrorKind::IsADirectory {
+                "read"
+            } else {
+                "open"
+            };
+            crate::config_path_error(operation, &resolved, &error).to_string()
+        })
+    };
+    let invalid = |error: &str| {
+        format!(
+            "parse certificate failed, maybe format error:{INVALID_CERT}, or path error: {error}"
+        )
+    };
+    let certificate = read(certificate).map_err(|error| invalid(&error))?;
+    let key = read(key).map_err(|error| invalid(&error))?;
+    if !certificate.contains("-----BEGIN ") {
+        return Err(invalid(INVALID_CERT));
+    }
+    if !key.contains("-----BEGIN ") {
+        return Err(invalid(INVALID_KEY));
+    }
+    Ok((certificate, key))
+}
+
 pub(super) fn load_realm_client(
     home: &Path,
     options: &Hysteria2RealmOptions,
@@ -120,7 +164,7 @@ pub(super) fn load_realm_client(
         certificate_name: nonempty(&options.certificate_name),
         alpn: options.alpn.clone(),
         skip_cert_verify: options.skip_cert_verify,
-        fingerprint: nonempty(&options.fingerprint),
+        fingerprint: mahoro_tls::ca::configured_fingerprint(&options.fingerprint)?,
         custom_ca_pems: roots,
         ..Default::default()
     };
@@ -130,13 +174,10 @@ pub(super) fn load_realm_client(
         options.private_key.is_empty(),
     ) {
         (true, true) => None,
-        (false, false) => Some((
+        _ => Some((
             Pem::from_config(home, &options.certificate)?,
             Pem::from_config(home, &options.private_key)?,
         )),
-        _ => {
-            return Err("Hysteria 2 Realm certificate and private-key must both be set".to_owned());
-        }
     };
     let paths = identity
         .iter()
@@ -147,11 +188,9 @@ pub(super) fn load_realm_client(
     let load = move || {
         let mut tls = tls.clone();
         if let Some((certificate, key)) = &identity {
-            let read = |pem: &Pem| {
-                String::from_utf8(pem.read(&home)?.into_owned()).map_err(|error| error.to_string())
-            };
-            tls.client_cert_pem = Some(read(certificate)?);
-            tls.client_key_pem = Some(read(key)?);
+            let (certificate, key) = realm_identity(certificate, key, &home)?;
+            tls.client_cert_pem = Some(certificate);
+            tls.client_key_pem = Some(key);
         }
         TlsClient::new(&tls).map_err(|error| error.to_string())
     };

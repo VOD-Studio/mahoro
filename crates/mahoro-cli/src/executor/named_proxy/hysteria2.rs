@@ -95,7 +95,13 @@ pub(super) fn spawn(
     let users = config.users.as_deref().unwrap_or_default();
     let (server, realm) = if options.realm.enabled {
         let options = &options.realm;
-        let (control, reload) = realm::control(options, live.clone(), home, roots)?;
+        let (control, reload) = realm::control(
+            options,
+            live.clone(),
+            home,
+            roots,
+            server_options.obfuscation.as_ref(),
+        )?;
         let (server, socket) = Server::bind_realm(socket, tls, server_options, users)?;
         let listener = realm::Listener::new(
             config.listener.name.clone(),

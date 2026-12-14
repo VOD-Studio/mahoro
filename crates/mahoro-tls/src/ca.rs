@@ -21,6 +21,8 @@ use rustls::{
 };
 use sha2::{Digest, Sha256};
 
+const BROWSER_FINGERPRINT_HINT: &str = "`fingerprint` is used for TLS certificate pinning. If you need to specify the browser fingerprint, use `client-fingerprint`";
+
 const BROWSER_FINGERPRINT_NAMES: &[&str] = &[
     "chrome",
     "firefox",
@@ -114,6 +116,39 @@ pub fn calculate_fingerprint(cert_der: &[u8]) -> String {
     hex::encode(digest)
 }
 
+/// Validates a configured certificate pin before loading the client identity.
+/// Go removes colon separators, then trims only surrounding whitespace.
+pub fn configured_fingerprint(value: &str) -> Result<Option<String>, String> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if BROWSER_FINGERPRINT_NAMES.contains(&value) {
+        return Err(BROWSER_FINGERPRINT_HINT.to_owned());
+    }
+    let compact = value.replace(':', "");
+    let pin = compact.trim();
+    if let Some(byte) = pin.bytes().find(|byte| !byte.is_ascii_hexdigit()) {
+        let ch = char::from(byte);
+        let suffix = if ch.is_control() {
+            String::new()
+        } else {
+            format!(" '{ch}'")
+        };
+        return Err(format!(
+            "fingerprint string decode error: encoding/hex: invalid byte: U+{byte:04X}{suffix}"
+        ));
+    }
+    if !pin.len().is_multiple_of(2) {
+        return Err(
+            "fingerprint string decode error: encoding/hex: odd length hex string".to_owned(),
+        );
+    }
+    if pin.len() != 64 {
+        return Err("fingerprint string length error,need sha256 fingerprint".to_owned());
+    }
+    Ok(Some(pin.to_owned()))
+}
+
 /// Parses a hex/colon-separated SHA-256 certificate fingerprint string into 32 bytes.
 pub fn parse_fingerprint(fingerprint: &str) -> Result<[u8; 32], CaError> {
     let trimmed = fingerprint.trim();
@@ -122,7 +157,7 @@ pub fn parse_fingerprint(fingerprint: &str) -> Result<[u8; 32], CaError> {
         .any(|name| name.eq_ignore_ascii_case(trimmed))
     {
         return Err(CaError::InvalidFingerprint(
-            "`fingerprint` is used for TLS certificate pinning. If you need to specify the browser fingerprint, use `client-fingerprint`".to_string(),
+            BROWSER_FINGERPRINT_HINT.to_owned(),
         ));
     }
 
@@ -563,6 +598,38 @@ impl ServerCertVerifier for FingerprintVerifier {
 mod fingerprint_tests {
     use super::*;
     use rcgen::{BasicConstraints, CertifiedIssuer, IsCa};
+
+    #[test]
+    fn configured_pins_check_byte_order_and_whitespace_before_use() {
+        assert_eq!(configured_fingerprint("").unwrap(), None);
+        assert_eq!(
+            configured_fingerprint("chrome").unwrap_err(),
+            BROWSER_FINGERPRINT_HINT
+        );
+        for (input, expected) in [
+            ("Chrome", "invalid byte: U+0068 'h'"),
+            ("q", "invalid byte: U+0071 'q'"),
+            ("001", "odd length hex string"),
+            ("A1 B2", "invalid byte: U+0020 ' '"),
+            ("AA:\tAB", "invalid byte: U+0009"),
+            ("é1", "invalid byte: U+00C3 'Ã'"),
+        ] {
+            assert!(
+                configured_fingerprint(input)
+                    .unwrap_err()
+                    .ends_with(expected),
+                "{input:?}"
+            );
+        }
+        assert_eq!(
+            configured_fingerprint("::::").unwrap_err(),
+            "fingerprint string length error,need sha256 fingerprint"
+        );
+        assert_eq!(
+            configured_fingerprint(&format!(": {} :", "8a:".repeat(32))).unwrap(),
+            Some("8a".repeat(32))
+        );
+    }
 
     #[test]
     fn pinned_issuer_checks_the_chain_and_certificate_name() {

@@ -698,33 +698,67 @@ def exercise_outbound_configuration(binary, home, env):
     print(f"{binary}: outbound Realm validation {len(variants)}/{len(variants)}", flush=True)
 
 
+def rejected_controls():
+    valid = {"enable": True, "server-url": f"http://{LOOPBACK}:1", "realm-id": "fixture",
+             "stun-servers": [f"{LOOPBACK}:1"]}
+    missing_url = "create realm server: control server URL is required"
+    for field, diagnostic in (
+        ("server-url", missing_url),
+        ("realm-id", "create realm server: realm ID is required"),
+        ("stun-servers", "create realm server: at least one STUN server is required"),
+    ):
+        yield {key: value for key, value in valid.items() if key != field}, {}, diagnostic
+
+    decode = "fingerprint string decode error: encoding/hex: "
+    length = "fingerprint string length error,need sha256 fingerprint"
+    for fingerprint, diagnostic in (
+        ("chrome", "`fingerprint` is used for TLS certificate pinning. "
+                   "If you need to specify the browser fingerprint, use `client-fingerprint`"),
+        ("Chrome", decode + "invalid byte: U+0068 'h'"),
+        ("z", decode + "invalid byte: U+007A 'z'"),
+        ("00:1", decode + "odd length hex string"),
+        ("ab cd", decode + "invalid byte: U+0020 ' '"),
+        ("é1", decode + "invalid byte: U+00C3 'Ã'"),
+        ("ab:01", length),
+        (": ", length),
+        (": " + "ab:" * 32 + " :", missing_url),
+    ):
+        yield {"enable": True, "fingerprint": fingerprint}, {}, diagnostic
+
+    error = "tls: failed to find any PEM data in certificate input"
+    prefix = f"parse certificate failed, maybe format error:{error}, or path error: "
+    missing = prefix + "open <HOME>/missing-cert: no such file or directory"
+    yield {"enable": True, "certificate": "missing-cert"}, {}, missing
+    yield {"enable": True, "private-key": "missing-key"}, {}, prefix + "read <HOME>: is a directory"
+    yield {"enable": True, "certificate": "missing-cert", "private-key": "missing-key"}, {}, missing
+    yield {"enable": True, "certificate": "bad.pem", "private-key": "bad.key"}, {}, prefix + error
+    yield {"enable": True, "certificate": "missing-cert", "fingerprint": "ab"}, {}, length
+    gecko = {"obfs": "gecko", "obfs-password": "fixture", "obfs-min-packet-size": -1}
+    yield {"enable": True}, gecko, "gecko: invalid packet size range"
+    yield {"enable": True, "fingerprint": "aa"}, gecko, length
+    yield {"enable": True, "fingerprint": "aa"}, {"obfs": "gecko"}, "missing obfs password"
+    yield {"enable": True, "fingerprint": "aa"}, {"masquerade": "bad://a"}, "unknown masquerade URL scheme: bad"
+
+
 def exercise_inbound_configuration(binary, home, env):
     ctl, mixed, port = free_ports(3)
     listener = {"type": "hysteria2", "name": "HY2", "listen": LOOPBACK, "port": port,
                 "certificate": "", "private-key": ""}
-    options = {"enable": True, "server-url": f"http://{LOOPBACK}:1", "realm-id": "fixture",
-               "stun-servers": [f"{LOOPBACK}:1"]}
-    for field, diagnostic in (
-        ("server-url", "control server URL is required"),
-        ("realm-id", "realm ID is required"),
-        ("stun-servers", "at least one STUN server is required"),
-    ):
-        realm = {key: value for key, value in options.items() if key != field}
-        raw = json.dumps({"mixed-port": mixed, "listeners": [{**listener, "realm-opts": realm}]})
+    failures = list(rejected_controls())
+    for realm, extra, diagnostic in failures:
+        raw = json.dumps({"mixed-port": mixed, "listeners": [{**listener, **extra, "realm-opts": realm}]})
         path = home / "config.yaml"
         path.write_text(raw)
         checked = subprocess.run([binary, "-d", home, "-f", path, "-t"], capture_output=True, text=True,
                                  env={**os.environ, **env}, timeout=5)
         assert checked.returncode == 0, checked
-        with daemon(binary, raw, ctl, mixed, env=env) as running:
-            log = running / "process.log"
-            deadline = time.monotonic() + 5
-            while diagnostic not in log.read_text() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert diagnostic in log.read_text(), log.read_text()
+        fixtures = {"bad.pem": b"not a certificate", "bad.key": b"not a key"}
+        with daemon(binary, raw, ctl, mixed, env=env, fixtures=fixtures) as running:
+            actual = startup_error(running / "process.log", 0, "HY2").replace(str(running), "<HOME>")
+            assert actual == diagnostic, (binary, realm, extra, actual, diagnostic)
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
                 udp.bind((LOOPBACK, port))
-    print(f"{binary}: inbound Realm validation 3/3", flush=True)
+    print(f"{binary}: inbound Realm validation {len(failures)}/{len(failures)}", flush=True)
 
 
 def main():
