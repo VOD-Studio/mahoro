@@ -4,7 +4,7 @@ use std::io;
 
 use crate::fec::{DATA_OVERHEAD, Packet as FecPacket, Receiver, Sender};
 use crate::packet::{MAX_UDP_MTU, MIN_KCP_MTU, PacketEnvelope, overhead_for_crypt};
-use crate::session::{FlushMode, MAX_RECEIVE_WINDOW, Session};
+use crate::session::{FlushMode, Session};
 
 const DEFAULT_SESSION_UDP_MTU: u16 = 1400;
 
@@ -14,10 +14,9 @@ pub fn effective_send_window(configured: i64) -> Option<u16> {
     Some(window.min(u32::from(u16::MAX)) as u16)
 }
 
-/// Resolve a default-filled Kcptun receive window within the local queue cap.
+/// Resolve the full KCP receive window. Only its wire advertisement is 16-bit.
 pub fn effective_receive_window(configured: i64) -> Option<u32> {
-    let window = u32::try_from(if configured <= 0 { 32 } else { configured }).ok()?;
-    (window <= MAX_RECEIVE_WINDOW as u32).then_some(window)
+    u32::try_from(if configured <= 0 { 32 } else { configured }).ok()
 }
 
 /// Resolve the UDP MTU from a default-filled Kcptun configuration.
@@ -89,7 +88,7 @@ impl PacketSession {
         )
     }
 
-    /// Create a packet stream with up to 65,537 local receive slots per KCP queue.
+    /// Create a packet stream with a 32-bit receive window and lazily allocated queues.
     /// The peer still sees a 16-bit window, which can wrap for large local windows.
     pub fn new_with_receive_window(
         conversation: u32,

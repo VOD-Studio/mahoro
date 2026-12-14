@@ -17,6 +17,10 @@ import (
 )
 
 func main() {
+	if os.Args[1] == "receive-edge" {
+		checkReceiveEdge()
+		return
+	}
 	if os.Args[1] == "receive-window" {
 		checkLargeReceiveWindow()
 		return
@@ -194,7 +198,7 @@ func observeReceiveWindow(packet []byte) string {
 }
 
 func checkLargeReceiveWindow() {
-	for _, window := range []int{65535, 65536, 65537} {
+	for _, window := range []int{65535, 65536, 65537, 65538, 131072, 1048583, 2147483647, 2147483648} {
 		peer, receiver := newReceiveWindowEndpoint(32), newReceiveWindowEndpoint(window)
 		first := bytes.Repeat([]byte{31}, 40)
 		second := bytes.Repeat([]byte{73}, 40)
@@ -218,6 +222,26 @@ func checkLargeReceiveWindow() {
 		receiver.write([]byte("drained"))
 		drained := observeReceiveWindow(receiver.next(1)[0])
 		fmt.Printf("%d %s %s %s %s %s\n", window, before, outOfOrder, afterGap, afterOne, drained)
+	}
+}
+
+// Test the sequence comparison at each side of the half-space boundary.
+// Probe one position per fresh receiver so no earlier ACK can advance UNA.
+func checkReceiveEdge() {
+	peer := newReceiveWindowEndpoint(32)
+	peer.write([]byte{42})
+	packet := peer.next(1)[0]
+	for _, window := range []int{65538, 1048583, 2147483647, 2147483648, 2147483649, 4294967295} {
+		for _, sn := range []uint32{0, 1, 65537, uint32(window - 1), uint32(window), 0x7fffffff, 0x80000000, 0xffffffff} {
+			binary.LittleEndian.PutUint32(packet[12:], sn)
+			receiver := newReceiveWindowEndpoint(window)
+			receiver.input(packet)
+			ack := "-"
+			if len(receiver.packet) != 0 {
+				ack = observeReceiveWindow(receiver.next(1)[0])
+			}
+			fmt.Printf("%d %d %s %d\n", window, sn, ack, receiver.session.PeekSize())
+		}
 	}
 }
 

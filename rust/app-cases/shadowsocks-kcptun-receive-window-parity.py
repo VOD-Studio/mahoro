@@ -102,10 +102,16 @@ def main():
             if executable:
                 binary = str(executable.resolve())
                 for inbound, server, client in ((True, binary, original), (False, original, binary)):
-                    for window in (65535, 65537):
+                    for window in (65535, 65537, 65538, 1048583, 2147483647):
                         verify_transfer(server, client, endpoints, inbound, window)
-                    for window, credit in ((65535, 65535), (65536, 0)):
-                        verify_credit(server, client, endpoints, relay, work / "relay.log", inbound, window, credit)
+                    for window in (65535, 65536, 65538, 131072, 1048583, 2147483647, 2147483648):
+                        verify_credit(server, client, endpoints, relay, work / "relay.log", inbound,
+                                      window, window & 0xffff)
+                    # Above half the sequence space kcp-go ignores sequence zero.
+                    # A client still sends an initial PUSH carrying its exact credit.
+                    if not inbound:
+                        verify_credit(server, client, endpoints, relay, work / "relay.log", inbound,
+                                      4294967295, 65535)
 
 
 if __name__ == "__main__":

@@ -13,7 +13,6 @@ const INITIAL_PROBE_WAIT: u32 = 500;
 const MAX_PROBE_WAIT: u32 = 120_000;
 const DEAD_LINK_TRANSMISSIONS: u32 = 20;
 const MIN_SLOW_START_THRESHOLD: u32 = 2;
-pub(crate) const MAX_RECEIVE_WINDOW: usize = u16::MAX as usize + 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FlushMode {
@@ -180,7 +179,7 @@ impl Session {
         receive_window: u32,
     ) -> io::Result<Self> {
         let receive_window = receive_window as usize;
-        if mtu < 50 || send_window == 0 || !(1..=MAX_RECEIVE_WINDOW).contains(&receive_window) {
+        if mtu < 50 || send_window == 0 || receive_window == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid KCP settings",
@@ -419,9 +418,12 @@ impl Session {
             let Some(next) = self.reordered.remove(&self.next_receive) else {
                 break;
             };
-            if self.readable.len() == MAX_RECEIVE_WINDOW - 1 {
-                // The final slot crosses a power of two. Avoid doubling the queue.
-                self.readable.reserve_exact(1);
+            if self.readable.len() == self.readable.capacity() && self.readable.len() >= 1024 {
+                // Follow kcp-go's gradual ring growth for large queues. A wide
+                // logical window never reserves slots for packets yet to arrive.
+                let remaining = self.receive_window - self.readable.len();
+                self.readable
+                    .reserve_exact(remaining.min(self.readable.len().div_ceil(10)));
             }
             self.readable.push_back(next);
             self.next_receive = self.next_receive.wrapping_add(1);

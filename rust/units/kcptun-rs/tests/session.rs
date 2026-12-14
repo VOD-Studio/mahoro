@@ -61,7 +61,7 @@ fn pinned_go_large_send_window_matches_the_native_peer_limited_burst() {
 }
 
 #[test]
-fn configured_receive_window_accepts_the_two_wide_boundary_values() {
+fn configured_receive_window_preserves_the_full_u32_range() {
     for (configured, expected) in [
         (-1, Some(32)),
         (0, Some(32)),
@@ -69,7 +69,10 @@ fn configured_receive_window_accepts_the_two_wide_boundary_values() {
         (65_535, Some(65_535)),
         (65_536, Some(65_536)),
         (65_537, Some(65_537)),
-        (65_538, None),
+        (65_538, Some(65_538)),
+        (131_072, Some(131_072)),
+        (i64::from(u32::MAX), Some(u32::MAX)),
+        (i64::from(u32::MAX) + 1, None),
         (i64::MAX, None),
     ] {
         assert_eq!(effective_receive_window(configured), expected);
@@ -144,12 +147,126 @@ fn wide_receive_windows_preserve_reordering_and_narrow_only_the_wire_credit() {
         reordered_receive_credit(65_537),
         [(1, 0), (1, 0), (65_535, 2), (0, 2), (1, 2)]
     );
-    for rejected in [0, 65_538, u32::MAX] {
-        assert!(matches!(
-            wide_receive_session(rejected),
-            Err(error) if error.kind() == io::ErrorKind::InvalidInput
-        ));
+    assert_eq!(
+        reordered_receive_credit(65_538),
+        [(2, 0), (2, 0), (0, 2), (1, 2), (2, 2)]
+    );
+    for window in [131_072, 1_048_583, 2_147_483_647, 2_147_483_648] {
+        let free = window as u16;
+        assert_eq!(
+            reordered_receive_credit(window),
+            [
+                (free, 0),
+                (free, 0),
+                (free.wrapping_sub(2), 2),
+                (free.wrapping_sub(1), 2),
+                (free, 2)
+            ]
+        );
     }
+    assert!(matches!(
+        wide_receive_session(0),
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput
+    ));
+}
+
+fn push_sequence(receiver: &mut PacketSession, sequence: u32) -> Vec<Vec<u8>> {
+    let mut datagram = Vec::new();
+    Segment {
+        conversation: CONVERSATION,
+        command: SegmentCommand::Push,
+        fragment: 0,
+        receiving_window: 32,
+        timestamp: 1,
+        sequence,
+        unacknowledged: 0,
+        payload: &[sequence as u8],
+    }
+    .encode(&mut datagram)
+    .unwrap();
+    receiver.input(1, &datagram).unwrap()
+}
+
+#[test]
+fn a_large_window_accepts_a_far_segment_and_more_than_one_full_u16_queue() {
+    let window = 65_541;
+    let mut receiver = wide_receive_session(window).unwrap();
+    assert!(push_sequence(&mut receiver, window).is_empty());
+    assert_eq!(
+        credit_and_una(&push_sequence(&mut receiver, window - 1)[0]),
+        (5, 0)
+    );
+    for sequence in 0..window - 1 {
+        let ack = push_sequence(&mut receiver, sequence);
+        let next = if sequence == window - 2 {
+            window
+        } else {
+            sequence + 1
+        };
+        assert_eq!(credit_and_una(&ack[0]), ((window - next) as u16, next));
+    }
+    let mut payload = vec![0; window as usize];
+    assert_eq!(receiver.read(&mut payload), payload.len());
+    assert!(
+        payload
+            .iter()
+            .enumerate()
+            .all(|(index, &byte)| byte == index as u8)
+    );
+    assert_eq!(credit_and_una(&receiver.flush(2).unwrap()[0]), (5, window));
+}
+
+#[test]
+#[ignore = "requires the pinned Go session peer; see README.md"]
+fn pinned_go_receive_sequence_comparisons_include_the_signed_half_space_boundary() {
+    use std::fmt::Write as _;
+    let executable = env::var_os("KCPTUN_GO_SESSION_PEER").unwrap();
+    let result = Command::new(executable)
+        .arg("receive-edge")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let mut actual = String::new();
+    for window in [
+        65_538,
+        1_048_583,
+        2_147_483_647,
+        2_147_483_648,
+        2_147_483_649,
+        u32::MAX,
+    ] {
+        for sequence in [
+            0,
+            1,
+            65_537,
+            window - 1,
+            window,
+            0x7fff_ffff,
+            0x8000_0000,
+            u32::MAX,
+        ] {
+            let mut receiver = wide_receive_session(window).unwrap();
+            let packets = push_sequence(&mut receiver, sequence);
+            let ack = match packets.as_slice() {
+                [] => "-".to_owned(),
+                [packet] => {
+                    let (credit, una) = credit_and_una(packet);
+                    format!("{credit}/{una}")
+                }
+                _ => panic!("more than one ACK for a single segment"),
+            };
+            let size = match receiver.read(&mut [0]) {
+                0 => -1,
+                n => n as i32,
+            };
+            writeln!(actual, "{window} {sequence} {ack} {size}").unwrap();
+        }
+    }
+    assert_eq!(actual.as_bytes(), result.stdout);
 }
 
 #[test]
@@ -201,7 +318,16 @@ fn pinned_go_wide_receive_window_matches_native_reordering_and_wire_credit() {
     );
     let mut actual = String::new();
     use std::fmt::Write as _;
-    for window in 65_535..=65_537 {
+    for window in [
+        65_535,
+        65_536,
+        65_537,
+        65_538,
+        131_072,
+        1_048_583,
+        2_147_483_647,
+        2_147_483_648,
+    ] {
         write!(actual, "{window}").unwrap();
         for (credit, una) in reordered_receive_credit(window) {
             write!(actual, " {credit}/{una}").unwrap();
