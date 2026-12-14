@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use mahoro_cli::Flags;
-use mahoro_core::config::{ConfigError, parse_and_validate_at};
+use mahoro_core::config::parse_and_validate_at;
 use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
 
@@ -123,7 +123,7 @@ pub fn run(args: &[OsString], flags: &Flags) -> Option<ExitCode> {
         )
     {
         let message = error.to_string();
-        if matches!(error, ConfigError::NativeProfile(_)) || is_provider_type_diagnostic(&message) {
+        if error.compatibility_diagnostic().is_some() || is_provider_type_diagnostic(&message) {
             return Some(report_failure(&message, failure_path));
         }
         if let Err(error) = config.raw.validate_hosts(|_| {}) {

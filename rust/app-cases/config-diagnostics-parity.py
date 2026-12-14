@@ -54,6 +54,43 @@ def cases():
     yield "level: &a quiet\nlog-level: *a", False
     yield "mode: bad\n---\nmode: rule", False
     yield "mode: rule\n---\nmode: bad", True
+    yield from proxy_cases()
+
+
+def proxy_cases():
+    types = (
+        "ss", "ssr", "socks5", "http", "vmess", "vless", "snell", "trojan", "hysteria",
+        "hysteria2", "wireguard", "tuic", "shadowquic", "gost-relay", "direct", "dns",
+        "reject", "rematch", "ssh", "mieru", "anytls", "sudoku", "masque", "trusttunnel",
+        "openvpn", "tailscale", "zerotier", "easytier",
+    )
+    for kind in types:
+        yield json.dumps({"proxies": [{"type": kind}]}), False
+    for missing in (
+        {"type": "no-such-type", "name": "A"},
+        {"type": "no-such-type", "name": "A", "port": 443, "server": "127.0.0.1"},
+        {"type": "DIRECT", "name": "B"}, {"type": 5}, {"type": None}, {"name": "A"},
+        {"type": "http", "name": "A"}, {"type": "ss", "name": "A"},
+        {"type": "http", "port": "?", "server": False, "tfo": "yes"},
+        {"type": "ss", "server": [], "port": {}, "password": True, "cipher": []},
+        {"type": "vmess", "name": {}, "server": "x", "port": "0xZZ", "alterId": True},
+        {"type": "direct", "name": "DIRECT"},
+        {"type": "direct", "name": "A", "routing-mark": "0xZZ", "ip-version": []},
+        {"type": "socks5", "name": "A", "server": "127.0.0.1", "port": 1234,
+         "dialer-proxy": "Missing"},
+        {"type": "socks5", "name": "A", "server": "127.0.0.1", "port": 1234,
+         "dialer-proxy": "A"},
+    ):
+        yield json.dumps({"proxies": [{"name": "Prefix", "type": "direct"}, missing]}), False
+    yield "proxies: [{type: direct, name: A}, {type: direct, name: A}]", False
+    yield "proxies: [{type: HTTP}]\nlisteners: [{type: unknown}]", False
+    yield "proxies: [{type: direct, Name: 7}]\nrules: [MATCH]", False
+    for proxy in (
+        {"type": "direct", "Name": 7},
+        {"type": "http", "name": "Null", "server": None, "port": None},
+        {"type": "socks5", "Name": "Test", "Server": "127.0.0.1", "Port": "0x1f90"},
+    ):
+        yield json.dumps({"proxies": [proxy]}), True
 
 
 def cli(binary, home, env, payload, valid):

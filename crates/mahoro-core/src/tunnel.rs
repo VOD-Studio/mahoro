@@ -613,7 +613,7 @@ impl Tunnel {
             .providers
             .set(tunnel.proxy_providers.clone())
             .map_err(|_| "proxy provider registry was already initialized")?;
-        validate_upstreams(&registry)?;
+        validate_upstreams(&registry).map_err(ConfigError::ReferenceDiagnostic)?;
         tunnel.update_proxies(registry);
 
         tunnel.update_rules(

@@ -41,6 +41,7 @@ mod named_sudoku;
 mod named_tuic;
 mod named_tun;
 mod named_tunnel;
+mod proxy_fields;
 mod tun;
 mod yaml_input;
 
@@ -986,105 +987,16 @@ pub fn parse_and_validate_at(buf: &[u8], home: &Path) -> Result<ValidatedConfig,
     parse_with_home(buf, Some(home))
 }
 
-fn parse_with_home(buf: &[u8], home: Option<&Path>) -> Result<ValidatedConfig, ConfigError> {
-    let mut raw = unmarshal_raw_config(buf)?;
-    let tunnels = raw
-        .tunnels
-        .iter()
-        .map(RawTunnel::parse)
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut named_tunnels = Vec::new();
-    let mut named_tun = Vec::new();
-    let mut named_transparent = Vec::new();
-    let mut named_proxy = Vec::new();
-    let mut listener_names = HashSet::new();
-    for (index, map) in raw.listeners.iter().enumerate() {
-        let name = match map.get("type") {
-            Some(DynValue::String(kind)) if kind == "tunnel" => {
-                named_tunnels.push(NamedTunnelConfig::parse(index, map)?);
-                &named_tunnels.last().expect("appended named tunnel").name
-            }
-            Some(DynValue::String(kind)) if kind == "tun" => {
-                named_tun.push(NamedTunConfig::parse(index, map)?);
-                &named_tun.last().expect("appended named TUN").listener.name
-            }
-            Some(DynValue::String(kind)) if matches!(kind.as_str(), "redir" | "tproxy") => {
-                named_transparent.push(NamedTransparentConfig::parse(index, map, kind)?);
-                &named_transparent
-                    .last()
-                    .expect("appended named transparent listener")
-                    .listener
-                    .name
-            }
-            Some(DynValue::String(kind))
-                if matches!(
-                    kind.as_str(),
-                    "http"
-                        | "socks"
-                        | "mixed"
-                        | "trojan"
-                        | "anytls"
-                        | "shadowsocks"
-                        | "snell"
-                        | "mieru"
-                        | "sudoku"
-                        | "shadowquic"
-                        | "hysteria2"
-                        | "hysteria2-realm"
-                        | "tuic"
-                        | "trusttunnel"
-                        | "vless"
-                        | "vmess"
-                ) =>
-            {
-                named_proxy.push(NamedProxyConfig::parse(index, map, kind)?);
-                &named_proxy
-                    .last()
-                    .expect("appended named proxy listener")
-                    .listener
-                    .name
-            }
-            Some(DynValue::String(kind)) => {
-                return Err(ConfigError::ReferenceDiagnostic(format!(
-                    "listener {index}: unsupport proxy type: {kind}"
-                )));
-            }
-            _ => {
-                return Err(ConfigError::ReferenceDiagnostic(format!(
-                    "listener {index}: missing type"
-                )));
-            }
-        };
-        if !listener_names.insert(name.clone()) {
-            return Err(ConfigError::ReferenceDiagnostic(format!(
-                "listener {name} is the duplicate name"
-            )));
-        }
-    }
-
-    if !raw.ipv6 || !system_has_ipv6() {
-        raw.dns.fake_ip_range6.clear();
-        raw.tun.inet6_address.clear();
-    }
-
-    // Validate DNS fake-ip-range CIDR if DNS is enabled.
-    if raw.dns.enable && !raw.dns.fake_ip_range.is_empty() {
-        raw.dns
-            .fake_ip_range
-            .parse::<IpPrefix>()
-            .map_err(|e| ConfigError::Validation(format!("invalid dns.fake-ip-range: {e}")))?;
-    }
-
+fn validate_proxies(
+    raw: &mut RawConfig,
+    home: Option<&Path>,
+) -> Result<HashSet<String>, ConfigError> {
     // Collect known adapter names (built-in + declared proxies + declared proxy-groups).
     let mut adapters: HashSet<String> = BUILTIN_ADAPTERS.iter().map(|s| (*s).to_owned()).collect();
     let effective_routing_mark = raw.effective_routing_mark();
     for (index, proxy) in raw.proxies.iter_mut().enumerate() {
-        if matches!(proxy.get("type"), Some(DynValue::String(kind)) if kind.eq_ignore_ascii_case("mieru"))
-        {
-            named_mieru::prepare_proxy(proxy).map_err(|error| {
-                ConfigError::ReferenceDiagnostic(format!("proxy {index}: {error}"))
-            })?;
-        }
+        proxy_fields::prepare(proxy)
+            .map_err(|error| ConfigError::ReferenceDiagnostic(format!("proxy {index}: {error}")))?;
         if let Some(DynValue::String(name)) = proxy.get("name") {
             if let Some(DynValue::String(kind)) = proxy.get("type") {
                 let diagnostic =
@@ -1176,7 +1088,11 @@ fn parse_with_home(buf: &[u8], home: Option<&Path>) -> Result<ValidatedConfig, C
                     }
                 }
             }
-            adapters.insert(name.clone());
+            if !adapters.insert(name.clone()) {
+                return Err(ConfigError::ReferenceDiagnostic(format!(
+                    "proxy {name} is the duplicate name"
+                )));
+            }
         }
     }
     for group in &raw.proxy_groups {
@@ -1188,6 +1104,99 @@ fn parse_with_home(buf: &[u8], home: Option<&Path>) -> Result<ValidatedConfig, C
     // The default group is synthesized after the user-supplied proxies and
     // groups. It is available as a target even without a GLOBAL declaration.
     adapters.insert("GLOBAL".to_owned());
+    Ok(adapters)
+}
+
+fn parse_with_home(buf: &[u8], home: Option<&Path>) -> Result<ValidatedConfig, ConfigError> {
+    let mut raw = unmarshal_raw_config(buf)?;
+    let adapters = validate_proxies(&mut raw, home)?;
+    let tunnels = raw
+        .tunnels
+        .iter()
+        .map(RawTunnel::parse)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut named_tunnels = Vec::new();
+    let mut named_tun = Vec::new();
+    let mut named_transparent = Vec::new();
+    let mut named_proxy = Vec::new();
+    let mut listener_names = HashSet::new();
+    for (index, map) in raw.listeners.iter().enumerate() {
+        let name = match map.get("type") {
+            Some(DynValue::String(kind)) if kind == "tunnel" => {
+                named_tunnels.push(NamedTunnelConfig::parse(index, map)?);
+                &named_tunnels.last().expect("appended named tunnel").name
+            }
+            Some(DynValue::String(kind)) if kind == "tun" => {
+                named_tun.push(NamedTunConfig::parse(index, map)?);
+                &named_tun.last().expect("appended named TUN").listener.name
+            }
+            Some(DynValue::String(kind)) if matches!(kind.as_str(), "redir" | "tproxy") => {
+                named_transparent.push(NamedTransparentConfig::parse(index, map, kind)?);
+                &named_transparent
+                    .last()
+                    .expect("appended named transparent listener")
+                    .listener
+                    .name
+            }
+            Some(DynValue::String(kind))
+                if matches!(
+                    kind.as_str(),
+                    "http"
+                        | "socks"
+                        | "mixed"
+                        | "trojan"
+                        | "anytls"
+                        | "shadowsocks"
+                        | "snell"
+                        | "mieru"
+                        | "sudoku"
+                        | "shadowquic"
+                        | "hysteria2"
+                        | "hysteria2-realm"
+                        | "tuic"
+                        | "trusttunnel"
+                        | "vless"
+                        | "vmess"
+                ) =>
+            {
+                named_proxy.push(NamedProxyConfig::parse(index, map, kind)?);
+                &named_proxy
+                    .last()
+                    .expect("appended named proxy listener")
+                    .listener
+                    .name
+            }
+            Some(DynValue::String(kind)) => {
+                return Err(ConfigError::ReferenceDiagnostic(format!(
+                    "listener {index}: unsupport proxy type: {kind}"
+                )));
+            }
+            _ => {
+                return Err(ConfigError::ReferenceDiagnostic(format!(
+                    "listener {index}: missing type"
+                )));
+            }
+        };
+        if !listener_names.insert(name.clone()) {
+            return Err(ConfigError::ReferenceDiagnostic(format!(
+                "listener {name} is the duplicate name"
+            )));
+        }
+    }
+
+    if !raw.ipv6 || !system_has_ipv6() {
+        raw.dns.fake_ip_range6.clear();
+        raw.tun.inet6_address.clear();
+    }
+
+    // Validate DNS fake-ip-range CIDR if DNS is enabled.
+    if raw.dns.enable && !raw.dns.fake_ip_range.is_empty() {
+        raw.dns
+            .fake_ip_range
+            .parse::<IpPrefix>()
+            .map_err(|e| ConfigError::Validation(format!("invalid dns.fake-ip-range: {e}")))?;
+    }
+
     let compile = |lines: &[String], location: &str, chains: Option<&SubRulesMap>| {
         let mut rules = Vec::with_capacity(lines.len());
         for (index, line) in lines.iter().enumerate() {
@@ -1370,6 +1379,8 @@ p: &base
   type: ss
   server: 1.2.3.4
   port: 8388
+  cipher: aes-128-gcm
+  password: fixture
 
 mixed-port: 7890
 mode: rule
