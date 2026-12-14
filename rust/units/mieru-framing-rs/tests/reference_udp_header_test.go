@@ -66,10 +66,30 @@ func TestMahoroMieruUDPHeader(t *testing.T) {
 			}
 			binary.BigEndian.PutUint32(header[2:6], mahoroUDPTestMinute)
 			fmt.Printf("UDP_METADATA %s %x\n", fixture.name, header)
-			if fixture.empty {
-				mahoroUDPHeaderInterop(t, peer, block, minute, fixture)
-			}
+			mahoroUDPHeaderInterop(t, peer, block, minute, fixture)
 		})
+	}
+	t.Run("open-with-data", func(t *testing.T) {
+		open := &sessionStruct{
+			baseStruct: baseStruct{protocol: uint8(openSessionRequest)},
+			sessionID:  mahoroUDPSessionID, payloadLen: 18,
+		}
+		mahoroUDPHeaderInterop(t, peer, block, minute, mahoroUDPFixture{"open-with-data", true, open, false})
+	})
+	for mode := uint8(1); mode <= 4; mode++ {
+		for _, direction := range []protocolType{dataClientToServerLowEntropy, dataServerToClientLowEntropy} {
+			name := fmt.Sprintf("mode-%d-direction-%d", mode, direction)
+			t.Run(name, func(t *testing.T) {
+				size := (3+uint16(mode))*164 - 1
+				data := &dataAckStruct{
+					baseStruct: baseStruct{protocol: uint8(direction)},
+					sessionID:  mahoroUDPSessionID, seq: 1, unAckSeq: 3, windowSize: 16,
+					payloadLen: 1312, extractedPayloadLen: size, lowEntropyMode: mode,
+					lowEntropyMaskRotation: 240,
+				}
+				mahoroUDPHeaderInterop(t, peer, block, minute, mahoroUDPFixture{name, direction == dataClientToServerLowEntropy, data, false})
+			})
+		}
 	}
 }
 
@@ -108,8 +128,31 @@ func mahoroUDPHeaderInterop(t *testing.T, peer string, block cipher.BlockCipher,
 		conn:         wire, block: block, serverAddr: remote,
 	}
 	item := &segment{metadata: fixture.metadata, transport: common.PacketTransport, block: block}
+	var prefix, suffix int
+	var size uint16
+	switch metadata := item.metadata.(type) {
+	case *sessionStruct:
+		size = metadata.payloadLen
+	case *dataAckStruct:
+		size = metadata.payloadLen
+		if isLowEntropyProtocol(metadata.Protocol()) {
+			size = metadata.extractedPayloadLen
+		}
+	}
+	if (size == 0) != fixture.empty {
+		t.Fatalf("fixture payload length %d", size)
+	}
+	for i := uint16(0); i < size; i++ {
+		item.payload = append(item.payload, byte(i))
+	}
 	if err := sender.writeOneSegment(item, remote); err != nil {
 		t.Fatal(err)
+	}
+	switch metadata := item.metadata.(type) {
+	case *sessionStruct:
+		suffix = int(metadata.suffixLen)
+	case *dataAckStruct:
+		prefix, suffix = int(metadata.prefixLen), int(metadata.suffixLen)
 	}
 	original := wire.packet
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -129,10 +172,11 @@ func mahoroUDPHeaderInterop(t *testing.T, peer string, block cipher.BlockCipher,
 	}
 	goDecoded := mahoroReadUDPHeader(t, block, original, remote, !fixture.clientOrigin)
 	rustDecoded := mahoroReadUDPHeader(t, block, rust, remote, !fixture.clientOrigin)
-	if !reflect.DeepEqual(goDecoded.metadata, rustDecoded.metadata) || len(rustDecoded.payload) != 0 {
+	if !reflect.DeepEqual(goDecoded.metadata, rustDecoded.metadata) || !bytes.Equal(rustDecoded.payload, item.payload) || !bytes.Equal(goDecoded.payload, item.payload) {
 		t.Fatalf("decoded metadata differs: %v, %v", goDecoded.metadata, rustDecoded.metadata)
 	}
-	if !bytes.Equal(original[packetNonHeaderPosition:], rust[packetNonHeaderPosition:]) {
+	if !bytes.Equal(original[packetNonHeaderPosition:packetNonHeaderPosition+prefix], rust[packetNonHeaderPosition:packetNonHeaderPosition+prefix]) ||
+		!bytes.Equal(original[len(original)-suffix:], rust[len(rust)-suffix:]) {
 		t.Fatal("Rust changed the padding bytes")
 	}
 }

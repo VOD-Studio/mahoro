@@ -18,12 +18,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair)?, 16).map_err(Into::into))
         .collect::<Result<_, Box<dyn std::error::Error>>>()?;
     let codec = HeaderCodec::new("loopback-user", b"fixture-password", minute)?;
-    let decoded = codec.decode(&datagram, minute)?;
-    let wire = codec.encode(
-        decoded.metadata,
-        decoded.prefix_padding,
-        decoded.suffix_padding,
-    )?;
+    let decoded = codec.decode_packet(&datagram, minute)?;
+    let wire = codec.reencode(&decoded)?;
     for byte in wire {
         print!("{byte:02x}");
     }

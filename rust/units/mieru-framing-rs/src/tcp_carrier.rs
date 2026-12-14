@@ -352,15 +352,8 @@ impl RecordWriter {
             append_encrypted(&self.cipher, &mut nonce, output, &header)?;
             output.extend_from_slice(prefix_padding);
             if !payload.is_empty() {
-                if let Some(encoding) = encoding {
-                    let mut ciphertext = Vec::with_capacity(payload.len() + TAG_LEN);
-                    append_encrypted(&self.cipher, &mut nonce, &mut ciphertext, payload)?;
-                    let (body, tag) = ciphertext.split_at(payload.len());
-                    encoding.encode(body, padding_bit(), output)?;
-                    output.extend_from_slice(tag);
-                } else {
-                    append_encrypted(&self.cipher, &mut nonce, output, payload)?;
-                }
+                seal_payload(&self.cipher, &nonce, output, payload, encoding)?;
+                increment_nonce(&mut nonce);
             }
             output.extend_from_slice(suffix_padding);
             Ok(())
@@ -407,6 +400,7 @@ fn derive_cipher(password: &[u8; 32], epoch: i64) -> XChaCha20Poly1305 {
     XChaCha20Poly1305::new((&*key).into())
 }
 
+#[cfg(test)]
 pub(super) fn make_nonce(username: &str) -> io::Result<Nonce> {
     nonce_for(username, None)
 }
@@ -456,13 +450,28 @@ fn append_encrypted(
     output: &mut Vec<u8>,
     plaintext: &[u8],
 ) -> io::Result<()> {
+    seal_payload(cipher, nonce, output, plaintext, None)?;
+    increment_nonce(nonce);
+    Ok(())
+}
+
+pub(crate) fn seal_payload(
+    cipher: &XChaCha20Poly1305,
+    nonce: &Nonce,
+    output: &mut Vec<u8>,
+    plaintext: &[u8],
+    encoding: Option<Encoding>,
+) -> io::Result<()> {
     let at = output.len();
     output.extend_from_slice(plaintext);
     let tag = cipher
-        .encrypt_inout_detached(<&XNonce>::from(&*nonce), b"", (&mut output[at..]).into())
+        .encrypt_inout_detached(<&XNonce>::from(nonce), b"", (&mut output[at..]).into())
         .map_err(|_| authentication_error())?;
+    if let Some(encoding) = encoding {
+        let body = output.split_off(at);
+        encoding.encode(&body, padding_bit(), output)?;
+    }
     output.extend_from_slice(&tag);
-    increment_nonce(nonce);
     Ok(())
 }
 
@@ -503,17 +512,14 @@ fn decode_body(
         return Ok(None);
     }
     increment_nonce(&mut nonce);
-    let body = &input[payload_at..payload_at + wire_len];
-    let mut payload = match encoding {
-        Some(encoding) => encoding.decode(body, payload_len)?,
-        None => body.to_vec(),
-    };
+    let payload = open_payload(
+        cipher,
+        &nonce,
+        &input[payload_at..payload_end],
+        payload_len,
+        encoding,
+    )?;
     if payload_len != 0 {
-        let tag = Tag::try_from(&input[payload_at + wire_len..payload_end])
-            .map_err(|_| authentication_error())?;
-        cipher
-            .decrypt_inout_detached((&nonce).into(), b"", payload.as_mut_slice().into(), &tag)
-            .map_err(|_| authentication_error())?;
         increment_nonce(&mut nonce);
     }
     Ok(Some((
@@ -525,4 +531,27 @@ fn decode_body(
         },
         nonce,
     )))
+}
+
+pub(crate) fn open_payload(
+    cipher: &XChaCha20Poly1305,
+    nonce: &Nonce,
+    input: &[u8],
+    payload_len: usize,
+    encoding: Option<Encoding>,
+) -> io::Result<Vec<u8>> {
+    if payload_len == 0 {
+        return Ok(Vec::new());
+    }
+    let (body, tag) = input
+        .split_last_chunk::<TAG_LEN>()
+        .ok_or_else(authentication_error)?;
+    let mut payload = match encoding {
+        Some(encoding) => encoding.decode(body, payload_len)?,
+        None => body.to_vec(),
+    };
+    cipher
+        .decrypt_inout_detached(nonce.into(), b"", payload.as_mut_slice().into(), tag.into())
+        .map_err(|_| authentication_error())?;
+    Ok(payload)
 }

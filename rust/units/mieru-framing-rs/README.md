@@ -214,11 +214,13 @@ export MAHORO_MIERU_UDP_SESSION_PEER="$scratch/target/debug/examples/session_udp
     > "$scratch/tcp-udp-oracle.log"
 ```
 
-## UDP datagram metadata and payload-free headers
+## UDP datagram metadata and payloads
 
-`udp_header::DatagramMetadata` preserves ordinary UDP session controls, data metadata and the two ACK opcodes. `HeaderCodec` authenticates payload-free datagrams with a fresh nonce for each outgoing datagram. It verifies authenticated timestamps and exact padding lengths, and returns the authenticated nonce prefix for the caller's replay admission. A UDP session receiver still needs peer checks, replay state and protocol dispatch.
+`udp_header::DatagramMetadata` preserves session controls, data metadata and both ACK opcodes. `HeaderCodec` authenticates each datagram, verifies the timestamp and lengths, and returns the authenticated nonce prefix for replay admission. Each outgoing datagram gets a fresh nonce. The packet codec also supports all four low-entropy modes.
 
-Pinned Go emits eight metadata vectors, including both data directions and a nonzero fragment. The in-memory Go underlay and Rust exchange six encrypted records for empty open and close controls and both ACK directions. Both re-reads agree on all fields and preserved padding, and Rust emits a fresh nonce. The reference's payload-bearing encryption reuses a nonce across distinct authenticated blocks. Encrypted application data remains pending a safe interoperability design. The current codec rejects payload-bearing records, and UDP session reliability, multiplexing and daemon wiring remain separate.
+**Protocol limitation**. The pinned Mieru v3.39.0 UDP format uses one nonce for the independently encrypted header and body of a datagram. This violates ordinary AEAD nonce uniqueness. The Rust implementation keeps this behavior confined to the Mieru packet format for wire compatibility. Mieru TCP carriers use separate counters for those records.
+
+The Go oracle emits eight metadata vectors, including both data directions and a nonzero fragment. The in-memory Go underlay and Rust exchange 17 encrypted records covering empty controls, a populated open, both ACKs, both ordinary data directions and all eight combinations of low-entropy mode and direction. The oracle compares metadata, padding, plaintext and fresh nonces.
 
 Use the same scratch module and run:
 
