@@ -3,6 +3,7 @@
 mod override_expr;
 mod subscription;
 
+use std::collections::HashSet;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -185,14 +186,14 @@ impl ProxyProvider {
         let (source, proxies, updated_at) = match vehicle.as_str() {
             "inline" => (
                 Source::Inline,
-                parser.nodes(name, &payload)?,
+                parser.nodes(name, payload)?,
                 Local::now().fixed_offset(),
             ),
             "file" | "http" => {
                 let proxies = if payload.is_empty() {
                     ProxySnapshot::default()
                 } else {
-                    parser.nodes(name, &payload)?
+                    parser.nodes(name, payload)?
                 };
                 let parser = Arc::new(parser);
                 let source = if vehicle == "file" {
@@ -637,15 +638,16 @@ struct ProxyParser {
 
 impl ProxyParser {
     fn parse(decoder: &StructureDecoder<'_>, home: &Path) -> Result<Self, String> {
-        let include = NameFilters::parse(&string(decoder, "filter")?)
-            .map_err(|error| format!("invalid filter regex: {error}"))?;
         let exclude = NameFilters::parse(&string(decoder, "exclude-filter")?)
             .map_err(|error| format!("invalid excludeFilter regex: {error}"))?;
-        let exclude_types = string(decoder, "exclude-type")?
-            .split('|')
-            .filter(|kind| !kind.is_empty())
-            .map(str::to_owned)
-            .collect();
+        let include = NameFilters::parse(&string(decoder, "filter")?)
+            .map_err(|error| format!("invalid filter regex: {error}"))?;
+        let exclude_types = string(decoder, "exclude-type")?;
+        let exclude_types = if exclude_types.is_empty() {
+            Vec::new()
+        } else {
+            exclude_types.split('|').map(str::to_owned).collect()
+        };
         let age_secret_key = string(decoder, "age-secret-key")?;
         if !age_secret_key.is_empty() {
             age::verify_secret_keys(&[&age_secret_key])
@@ -675,36 +677,61 @@ impl ProxyParser {
             Err(error) => subscription::convert(&data)
                 .map_err(|conversion| format!("{error}, {conversion}"))?,
         };
-        self.nodes(name, &proxies)
-            .map_err(|error| error.to_string())
+        self.nodes(name, proxies).map_err(|error| error.to_string())
     }
 
-    fn nodes(&self, name: &str, definitions: &[Definition]) -> Result<ProxySnapshot, ConfigError> {
-        let candidates: Vec<_> = definitions
-            .iter()
-            .enumerate()
-            .filter_map(|(index, definition)| {
-                let DynValue::String(name) = definition.get("name")? else {
-                    return None;
-                };
+    fn nodes(
+        &self,
+        name: &str,
+        mut definitions: Vec<Definition>,
+    ) -> Result<ProxySnapshot, ConfigError> {
+        // Mihomo applies overrides in place. Each later filter sees the updated fields,
+        // while the duplicate check uses the name seen before that pass's overrides.
+        let mut seen = HashSet::new();
+        let mut proxies = Vec::new();
+        let mut passes = self.include.passes();
+        while let Some(accepts) = passes.next() {
+            for (index, definition) in definitions.iter_mut().enumerate() {
                 if !self.exclude_types.is_empty() {
                     let Some(DynValue::String(kind)) = definition.get("type") else {
-                        return None;
+                        continue;
                     };
                     if self
                         .exclude_types
                         .iter()
                         .any(|excluded| excluded.eq_ignore_ascii_case(kind))
                     {
-                        return None;
+                        continue;
                     }
                 }
-                (!self.exclude.matches(name)).then_some((index, name.as_str()))
-            })
-            .collect();
-        let names: Vec<_> = candidates.iter().map(|&(_, name)| name).collect();
-        let ordered = self.include.ordered_indices(&names);
-        if ordered.is_empty() {
+                let Some(DynValue::String(original)) = definition.get("name") else {
+                    continue;
+                };
+                if self.exclude.matches(original) || !accepts(original) || seen.contains(original) {
+                    continue;
+                }
+                let original = original.clone();
+                self.overrides
+                    .apply(definition, &original)
+                    .map_err(|error| format!("proxy {index} override error: {error}"))?;
+                let adapter =
+                    parse_proxy_from_provider(definition, &self.home, name).map_err(|error| {
+                        ConfigError::from_proxy(definition, format!("proxy {index} error: {error}"))
+                    })?;
+                seen.insert(original);
+                let definition = if passes.len() == 0 {
+                    std::mem::take(definition)
+                } else {
+                    definition.clone()
+                };
+                proxies.push(Arc::new(ProviderProxy {
+                    provider_name: name.to_owned(),
+                    adapter,
+                    definition,
+                }) as Arc<dyn ProxyAdapter>);
+            }
+        }
+        if proxies.is_empty() {
             return Err(if self.include.is_empty() {
                 "file doesn't have any proxy"
             } else {
@@ -712,28 +739,7 @@ impl ProxyParser {
             }
             .into());
         }
-        ordered
-            .into_iter()
-            .map(|index| {
-                let (index, original) = candidates[index];
-                let mut definition = definitions[index].clone();
-                self.overrides
-                    .apply(&mut definition, original)
-                    .map_err(|error| format!("proxy {index} override error: {error}"))?;
-                let adapter =
-                    parse_proxy_from_provider(&definition, &self.home, name).map_err(|error| {
-                        ConfigError::from_proxy(
-                            &definition,
-                            format!("proxy {index} error: {error}"),
-                        )
-                    })?;
-                Ok(Arc::new(ProviderProxy {
-                    provider_name: name.to_owned(),
-                    adapter,
-                    definition,
-                }) as Arc<dyn ProxyAdapter>)
-            })
-            .collect()
+        Ok(proxies.into())
     }
 }
 
@@ -920,5 +926,44 @@ impl ProxyAdapter for ProviderProxy {
     }
     fn info(&self) -> mahoro_outbound::adapter::ProxyInfo {
         self.adapter.info()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_see_earlier_overrides_but_keep_each_snapshot() {
+        let config = serde_json::from_value(serde_json::json!({
+            "type": "inline",
+            "filter": "^X$`^P-`^Y$",
+            "override": {"additional-prefix": "P-", "override-expr": [".port += 1"]},
+            "payload": [
+                {"type": "socks5", "name": "X", "server": "127.0.0.1", "port": 5000},
+                {"type": "socks5", "name": "Y", "server": "127.0.0.1", "port": 6000},
+                {"type": "socks5", "name": "X", "server": "127.0.0.1", "port": 7000}
+            ]
+        }))
+        .unwrap();
+        let provider = ProxyProvider::from_config("test", &config, Path::new(".")).unwrap();
+        let proxies = provider.proxies();
+        let nodes: Vec<_> = proxies
+            .iter()
+            .map(|proxy| {
+                let decoder = StructureDecoder::new_weak(proxy.definition().unwrap());
+                let name = decoder.get_string("name").unwrap();
+                assert_eq!(proxy.name(), name);
+                (name, decoder.get_i64_opt("port").unwrap().unwrap())
+            })
+            .collect();
+        assert_eq!(
+            nodes,
+            [
+                ("P-X".to_owned(), 5001),
+                ("P-P-X".to_owned(), 5002),
+                ("P-Y".to_owned(), 6001)
+            ]
+        );
     }
 }

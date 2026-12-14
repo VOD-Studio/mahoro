@@ -91,12 +91,58 @@ rules: ["MATCH,choose"]
     return cases
 
 
+def ordered_filters(binary):
+    ctl, mixed, destination = free_ports(3)
+    cases = {}
+    with serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), SocksRelay)) as socks:
+        def inline(names, patterns, override, **settings):
+            return {
+                "type": "inline", "filter": patterns, "override": override, **settings,
+                "payload": [{"name": name, "type": "socks5", "server": LOOPBACK, "port": socks}
+                            for name in names],
+            }
+
+        source = ["X", "Y", "X"]
+        prefix = {"additional-prefix": "P-"}
+        providers = {
+            "order": inline(source, "^X$`^P-`^Y$", prefix),
+            "exclude": inline(source, "^X$`^`P-", prefix, **{"exclude-filter": "P-X"}),
+            "duplicate": inline(["X", "P-X", "Y", "X"], "^X$`^P-`^Y$`.", prefix),
+            "expressions": inline(source, "^X$`^P-`^Y$", {
+                "override-expr": ['.name = "P-" + .name', '.udp = (.name == "P-X")'],
+            }),
+            "kind": inline(source, "^X$`^P-`^Y$", {**prefix, "override-expr": ['.type = "http"']},
+                           **{"exclude-type": "HTTPS|HTTP"}),
+        }
+        config = {
+            "mixed-port": mixed, "log-level": "silent", "proxy-providers": providers,
+            "proxy-groups": [{"name": "choose", "type": "select", "use": ["expressions"]}],
+            "rules": ["MATCH,choose"],
+        }
+        with daemon(binary, json.dumps(config), ctl, mixed):
+            expected = {
+                "order": ["P-X", "P-P-X", "P-Y"],
+                "exclude": ["P-X", "P-Y", "P-P-Y"],
+                "duplicate": ["P-X", "P-P-X", "P-Y", "P-P-P-X", "P-P-Y"],
+                "expressions": ["P-X", "P-P-X", "P-Y"],
+                "kind": ["P-X", "P-Y"],
+            }
+            for provider, names in expected.items():
+                cases[provider] = provider_state(ctl, provider, names)
+            assert [node["udp"] for node in cases["expressions"][2]["proxies"]] == [True, False, False]
+            for name in expected["expressions"]:
+                cases[f"dial {name}"] = route_through(ctl, mixed, destination, "choose", name, "expressions")
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     args = parser.parse_args()
-    return bool(compare("provider expressions", overrides(args.original), overrides(args.build), "Overrides"))
+    suites = {"provider expressions": overrides, "ordered filters": ordered_filters}
+    return bool(sum(compare(label, suite(args.original), suite(args.build), "Overrides")
+                    for label, suite in suites.items()))
 
 
 if __name__ == "__main__":

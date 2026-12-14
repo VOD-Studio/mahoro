@@ -123,20 +123,21 @@ impl NameFilters {
             .count()
     }
 
+    /// Each filter visits all candidates. With no filter, one pass accepts every name.
+    pub fn passes(&self) -> impl ExactSizeIterator<Item = impl Fn(&str) -> bool> {
+        (0..self.len().max(1)).map(|index| {
+            let pattern = self.0.get(index);
+            move |name: &str| pattern.is_none_or(|regex| regex.is_match(name).unwrap_or(false))
+        })
+    }
+
     /// Returns the first match for each name, preserving filter order first and source order second.
     pub fn ordered_indices(&self, names: &[&str]) -> Vec<usize> {
         let mut seen = HashSet::new();
         let mut ordered = Vec::new();
-        if self.0.is_empty() {
-            return names
-                .iter()
-                .enumerate()
-                .filter_map(|(index, name)| seen.insert(*name).then_some(index))
-                .collect();
-        }
-        for regex in &self.0 {
+        for accepts in self.passes() {
             for (index, name) in names.iter().enumerate() {
-                if regex.is_match(name).unwrap_or(false) && seen.insert(*name) {
+                if accepts(name) && seen.insert(*name) {
                     ordered.push(index);
                 }
             }
