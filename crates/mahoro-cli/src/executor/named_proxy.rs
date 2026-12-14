@@ -496,7 +496,7 @@ impl ProxyListeners {
                 }
                 NamedProxyProtocol::Socks { udp: true }
                 | NamedProxyProtocol::Mixed { udp: true }
-                | NamedProxyProtocol::Shadowsocks { udp: true, .. } => {
+                | NamedProxyProtocol::Shadowsocks { udp: true } => {
                     &[ListenerTransport::Tcp, ListenerTransport::Udp]
                 }
                 NamedProxyProtocol::Vmess if active.config.mkcp.is_some() => {
@@ -881,7 +881,7 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
     {
         return Err("disallow using Vless without any certificates/shadow-tls/res-tls/jls/reality/decryption/allow-insecure config".to_owned());
     }
-    if let NamedProxyProtocol::AnyTls { allow_insecure, .. } = config.protocol
+    if let NamedProxyProtocol::AnyTls { allow_insecure } = config.protocol
         && missing_cert
         && !allow_insecure
         && config.shadow_tls.is_none()
@@ -1577,7 +1577,7 @@ where
         | NamedProxyProtocol::Vless { .. }
         | NamedProxyProtocol::Vmess
         | NamedProxyProtocol::Shadowsocks { .. }
-        | NamedProxyProtocol::Snell { .. }
+        | NamedProxyProtocol::Snell
         | NamedProxyProtocol::Mieru
         | NamedProxyProtocol::Sudoku
         | NamedProxyProtocol::TrustTunnel

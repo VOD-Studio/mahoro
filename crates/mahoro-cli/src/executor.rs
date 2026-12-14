@@ -10,8 +10,8 @@ use mahoro_common::constant::LogLevel;
 use mahoro_common::structure::DynValue;
 use mahoro_core::cache::CacheStore;
 use mahoro_core::config::{
-    GlobalShadowsocksConfig, NamedProxyProtocol, NamedTransparentConfig, NamedTransparentKind,
-    NamedTunnelConfig, RawConfig, RawTuicServer, TunnelConfig, ValidatedConfig, parse_and_validate,
+    GlobalShadowsocksConfig, NamedTransparentConfig, NamedTransparentKind, NamedTunnelConfig,
+    RawConfig, RawTuicServer, TunnelConfig, ValidatedConfig, parse_and_validate,
     split_tunnel_address,
 };
 use mahoro_core::core_update::CoreUpdate;
@@ -1565,28 +1565,6 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
     {
         return Err("requested inbound type is unavailable".to_owned());
     }
-    if config.named_proxy.iter().any(|proxy| {
-        matches!(
-            proxy.protocol,
-            NamedProxyProtocol::AnyTls {
-                extra_transport: true,
-                ..
-            }
-        )
-    }) {
-        return Err("requested AnyTLS inbound transport is unavailable".to_owned());
-    }
-    if config.named_proxy.iter().any(|proxy| {
-        matches!(
-            proxy.protocol,
-            NamedProxyProtocol::Shadowsocks {
-                extra_transport: true,
-                ..
-            }
-        )
-    }) {
-        return Err("requested Shadowsocks inbound cipher or transport is unavailable".to_owned());
-    }
     for proxy in &config.named_proxy {
         if let Some(kcp) = proxy
             .shadowsocks
@@ -1596,16 +1574,6 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
             kcp.server_options()
                 .map_err(|error| format!("Listener {}: {error}", proxy.listener.name))?;
         }
-    }
-    if config.named_proxy.iter().any(|proxy| {
-        matches!(
-            proxy.protocol,
-            NamedProxyProtocol::Snell {
-                extra_transport: true
-            }
-        )
-    }) {
-        return Err("requested Snell inbound transport is unavailable".to_owned());
     }
     Ok(())
 }

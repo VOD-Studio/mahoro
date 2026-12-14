@@ -86,6 +86,12 @@ impl ShadowsocksService {
             }
             Protocol::Aead { cipher, keys }
         } else {
+            if !options.users.is_empty() {
+                return Err(format!(
+                    "shadowsocks: users is not supported for method: {}",
+                    options.method
+                ));
+            }
             let embedded = if let Some(cipher) = options.embedded_aead {
                 EmbeddedCipher::Aead(
                     cipher,
@@ -95,14 +101,8 @@ impl ShadowsocksService {
                 EmbeddedCipher::Plain
             } else {
                 EmbeddedCipher::pick(&options.method, &[], &options.password)
-                    .map_err(|_| format!("shadowsocks: unsupported method: {}", options.method))?
+                    .map_err(|_| "cipher not supported".to_owned())?
             };
-            if !options.users.is_empty() {
-                return Err(format!(
-                    "shadowsocks: users is not supported for method: {}",
-                    options.method
-                ));
-            }
             match embedded {
                 EmbeddedCipher::Plain => Protocol::Plain {
                     embedded: options.method != "none",

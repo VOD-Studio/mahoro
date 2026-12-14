@@ -22,7 +22,7 @@ struct Options<'a> {
     errors: Vec<String>,
 }
 
-fn map<'a>(
+pub(super) fn map<'a>(
     value: Option<&'a DynValue>,
     path: &str,
 ) -> Result<Option<&'a IndexMap<String, DynValue>>, String> {
@@ -398,6 +398,15 @@ pub(super) fn mux(value: Option<&DynValue>) -> Result<MuxOptions, String> {
             .flatten(),
     })?
     .unwrap_or_default())
+}
+
+pub(super) fn simple_obfs(value: Option<&DynValue>) -> Result<Option<String>, String> {
+    decode(value, "simple-obfs", &[], |options| {
+        let enable = options.flag("enable");
+        let mode = options.text("mode");
+        enable.then_some(mode)
+    })
+    .map(Option::flatten)
 }
 
 pub(super) fn trojan_ss(value: Option<&DynValue>) -> Result<Option<TrojanSsOptions>, String> {

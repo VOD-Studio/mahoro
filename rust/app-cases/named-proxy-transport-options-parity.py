@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare nested VLESS, VMess and Trojan options in config tests and live controller reloads."""
+"""Compare named proxy transport options in config tests and live controller reloads."""
 
 import argparse
 import json
@@ -59,6 +59,25 @@ def cases(protocol):
     yield {"jls-config": {"users": [{}, {}], "alpn": [False, False]}}, ",".join((
         missing("jls-config.users[0]", "password, username"), mismatch("jls-config.alpn[0]"),
         missing("jls-config", "dest, enable")))
+    if protocol == "anytls":
+        yield {"certificate": False, "shadow-tls": {}, "allow-insecure": "bad", "padding-scheme": False}, ",".join((
+            mismatch("certificate"), missing("shadow-tls", "enable"), mismatch("allow-insecure", "bool", "string"),
+            mismatch("padding-scheme")))
+        return
+    if protocol == "snell":
+        yield {"obfs-opts": []}, "'obfs-opts' expected a map, got 'slice'"
+        yield {"version": False, "udp": "bad", "res-tls": {}}, ",".join((
+            mismatch("version", "int"), mismatch("udp", "bool", "string"), missing("res-tls", "dest, enable, password")))
+        return
+    if protocol == "shadowsocks":
+        yield {"password": False, "users": False, "cipher": False, "mux-option": False, "jls-config": {}}, ",".join((
+            mismatch("password"), "'users' expected a map, got 'bool'", mismatch("cipher"),
+            "'mux-option' expected a map, got 'bool'", missing("jls-config", "dest, enable, users")))
+        yield {"simple-obfs": False}, "'simple-obfs' expected a map, got 'bool'"
+        yield {"simple-obfs": {"enable": "bad", "mode": False}}, ",".join((
+            mismatch("simple-obfs.enable", "bool", "string"), mismatch("simple-obfs.mode")))
+        yield {"simple-obfs": {"enable": False, "mode": False}}, mismatch("simple-obfs.mode")
+        return
     yield {"reality-config": {"short-id": False, "server-names": [False],
                                "limit-fallback-download": {"burst-bytes-per-sec": "oops"}}}, ",".join((
         "'reality-config.short-id' is not a slice", mismatch("reality-config.server-names[0]"),
@@ -132,6 +151,25 @@ def reload_config(ctl, contents, expected):
         assert status == 204, (status, data)
 
 
+def fixture(protocol):
+    if protocol == "anytls":
+        return {"users": {"fixture": "loopback"}, "allow-insecure": True}
+    if protocol == "shadowsocks":
+        return {"cipher": "aes-128-gcm", "password": "loopback"}
+    if protocol == "snell":
+        return {"psk": "loopback"}
+    return {"users": [USER], "allow-insecure": True, "ws-path": "GET /socket"}
+
+
+def invalid_layers(protocol):
+    for version in (0, 4):
+        yield {"shadow-tls": {"enable": True, "version": version}}, f"shadow-tls: unknown protocol version: {version}"
+    if protocol == "shadowsocks":
+        yield {"simple-obfs": {"enable": True, "mode": "wrong"}}, "unsupported simple obfs mode: wrong"
+        yield {"cipher": "wrong"}, "cipher not supported"
+        yield {"cipher": "wrong", "users": {"fixture": "loopback"}}, "shadowsocks: users is not supported for method: wrong"
+
+
 def verify(binary):
     ctl, mixed, port = free_ports(3)
     base = {"mixed-port": mixed, "log-level": "warning", "rules": ["MATCH,DIRECT"]}
@@ -140,9 +178,9 @@ def verify(binary):
         fallback = Path(directory, "fallback.log")
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         with daemon(binary, json.dumps(base), ctl, mixed, env=env) as home:
-            for protocol in ("trojan", "vmess", "vless"):
-                listener = {"name": "Fixture", "type": protocol, "port": port, "listen": LOOPBACK,
-                            "users": [USER], "allow-insecure": True, "ws-path": "GET /socket"}
+            for protocol in ("trojan", "vmess", "vless", "anytls", "shadowsocks", "snell"):
+                listener = {"name": f"Fixture-{protocol}", "type": protocol, "port": port,
+                            "listen": LOOPBACK, **fixture(protocol)}
 
                 def payload(extra):
                     return json.dumps(base | {"listeners": [listener | extra]})
@@ -159,19 +197,20 @@ def verify(binary):
                     assert messages == ([expected] if expected else []), (binary, protocol, extra, messages, expected)
                     reload_config(ctl, body, expected)
                     count += 1
-                # A rejected configuration leaves the working WebSocket service in place.
+                # A rejected configuration leaves the working listener in place.
                 with socket.create_connection((LOOPBACK, port), timeout=4) as stream:
-                    stream.sendall(b"GET /other HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                    assert stream.makefile("rb").readline().startswith(b"HTTP/1.1 404 ")
-                for version in (0, 4):
-                    reload_config(ctl, payload({"shadow-tls": {"enable": True, "version": version}}), None)
-                    assert f"Listener Fixture listen err: shadow-tls: unknown protocol version: {version}" in (
-                        home / "process.log").read_text()
+                    if "ws-path" in listener:
+                        stream.sendall(b"GET /other HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                        assert stream.makefile("rb").readline().startswith(b"HTTP/1.1 404 ")
+                for extra, error in invalid_layers(protocol):
+                    reload_config(ctl, payload(extra), None)
+                    expected = f"Listener {listener['name']} listen err: {error}"
+                    assert expected in (home / "process.log").read_text(), (binary, expected)
                     with socket.socket() as probe:
                         probe.settimeout(2)
                         assert probe.connect_ex((LOOPBACK, port)) != 0
         assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
-    print(f"{binary}: {count} nested option cases through -t and /configs plus invalid listener versions passed", flush=True)
+    print(f"{binary}: {count} nested option cases through -t and /configs plus listener startup diagnostics passed", flush=True)
 
 
 def main():

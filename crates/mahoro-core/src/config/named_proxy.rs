@@ -398,30 +398,14 @@ impl ShadowTls {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NamedProxyProtocol {
     Http,
-    Socks {
-        udp: bool,
-    },
-    Mixed {
-        udp: bool,
-    },
-    Trojan {
-        allow_insecure: bool,
-    },
-    AnyTls {
-        allow_insecure: bool,
-        extra_transport: bool,
-    },
-    Vless {
-        allow_insecure: bool,
-    },
+    Socks { udp: bool },
+    Mixed { udp: bool },
+    Trojan { allow_insecure: bool },
+    AnyTls { allow_insecure: bool },
+    Vless { allow_insecure: bool },
     Vmess,
-    Shadowsocks {
-        udp: bool,
-        extra_transport: bool,
-    },
-    Snell {
-        extra_transport: bool,
-    },
+    Shadowsocks { udp: bool },
+    Snell,
     Mieru,
     Sudoku,
     ShadowQuic,
@@ -518,8 +502,6 @@ impl NamedProxyConfig {
             } else {
                 (None, None, None)
             };
-        let unsupported_layer =
-            !security_errors.is_empty() || matches!(shadow_tls, Some(ShadowTls::Unsupported(_)));
         let mut tlsmirror = None;
         let mut shadowsocks = None;
         let mut snell = None;
@@ -663,40 +645,37 @@ impl NamedProxyConfig {
                 NamedProxyProtocol::Vmess
             }
         } else if is_anytls {
+            tls = decode_tls(&fields, &mut errors);
+            errors.extend(security_errors);
             let allow_insecure =
                 collect_error(&mut errors, decode_flag(&fields, "allow-insecure", false));
             padding_scheme = collect_error(
                 &mut errors,
                 decode_text(&fields, "padding-scheme", "padding-scheme"),
             );
-            NamedProxyProtocol::AnyTls {
-                allow_insecure,
-                extra_transport: unsupported_layer,
-            }
+            NamedProxyProtocol::AnyTls { allow_insecure }
         } else if is_shadowsocks {
-            let method = collect_error(&mut errors, decode_text(&fields, "cipher", "cipher"));
             let password = collect_error(&mut errors, decode_text(&fields, "password", "password"));
             let users = collect_error(&mut errors, decode_shadowsocks_users(&fields));
+            let method = collect_error(&mut errors, decode_text(&fields, "cipher", "cipher"));
             let udp = collect_error(&mut errors, decode_udp(&fields));
             mux = collect_error(
                 &mut errors,
                 transport_options::mux(fields.get("mux-option")),
             );
             let mut options = NamedShadowsocks::new(method, password.into_bytes(), users);
-            let simple_obfs = parse_simple_obfs(fields.get("simple-obfs"));
+            errors.extend(security_errors);
             let kcptun = collect_error(&mut errors, NamedKcptun::decode(fields.get("kcp-tun")));
-            let extra_transport =
-                !options.is_supported() || simple_obfs.is_err() || unsupported_layer;
-            options.simple_obfs = simple_obfs.ok().flatten();
+            options.simple_obfs = collect_error(
+                &mut errors,
+                transport_options::simple_obfs(fields.get("simple-obfs")),
+            );
             // The embedded service is chosen before the pinned listener applies Kcptun.
             if !options.uses_embedded_listener() {
                 options.kcptun = kcptun;
             }
             shadowsocks = Some(options);
-            NamedProxyProtocol::Shadowsocks {
-                udp,
-                extra_transport,
-            }
+            NamedProxyProtocol::Shadowsocks { udp }
         } else if is_snell {
             let psk = collect_error(&mut errors, decode_text(&fields, "psk", "psk")).into_bytes();
             let version = match collect_error(&mut errors, decode_int(&fields, "version")) {
@@ -713,13 +692,13 @@ impl NamedProxyConfig {
                 mode,
                 obfs_mode,
             });
-            NamedProxyProtocol::Snell {
-                extra_transport: unsupported_layer,
-            }
+            errors.extend(security_errors);
+            NamedProxyProtocol::Snell
         } else {
             NamedProxyProtocol::Http
         };
-        if !(is_shadowsocks
+        if !(is_anytls
+            || is_shadowsocks
             || is_snell
             || is_mieru
             || is_sudoku
@@ -809,15 +788,8 @@ impl NamedProxyConfig {
 }
 
 fn decode_snell_obfs(value: Option<&DynValue>) -> Result<String, String> {
-    let map = match value {
-        None | Some(DynValue::Null) => return Ok(String::new()),
-        Some(DynValue::Map(map)) => map,
-        value => {
-            return Err(format!(
-                "'obfs-opts' expected a map, got '{}'",
-                go_kind(value)
-            ));
-        }
+    let Some(map) = transport_options::map(value, "obfs-opts")? else {
+        return Ok(String::new());
     };
     let fields = StructureDecoder::new_proxy_or_inbound(map);
     let mut errors = Vec::new();
@@ -866,18 +838,6 @@ fn decode_shadowsocks_users(
             Ok((name.clone(), decode_text(&entries, name, &path)?))
         })
         .collect()
-}
-
-fn parse_simple_obfs(value: Option<&DynValue>) -> Result<Option<String>, ()> {
-    let map = match value {
-        None | Some(DynValue::Null) => return Ok(None),
-        Some(DynValue::Map(map)) => map,
-        _ => return Err(()),
-    };
-    let fields = StructureDecoder::new_proxy_or_inbound(map);
-    let enable = decode_flag(&fields, "enable", false).map_err(|_| ())?;
-    let mode = decode_text(&fields, "mode", "mode").map_err(|_| ())?;
-    Ok(enable.then_some(mode))
 }
 
 fn decode_tls(fields: &StructureDecoder<'_>, errors: &mut Vec<String>) -> RawTls {
@@ -1060,7 +1020,7 @@ mod tests {
 
     #[test]
     fn malformed_security_layers_fail_before_binding_even_when_disabled() {
-        for kind in ["trojan", "vless", "vmess"] {
+        for kind in ["trojan", "vless", "vmess", "anytls", "shadowsocks", "snell"] {
             for options in [
                 r#"{"shadow-tls":{"enable":false,"handshake":{}}}"#,
                 r#"{"res-tls":{"enable":1,"dest":"localhost:443"}}"#,
@@ -1070,7 +1030,19 @@ mod tests {
             ] {
                 let mut entry: IndexMap<String, DynValue> = serde_json::from_str(options).unwrap();
                 entry.insert("name".into(), DynValue::String("test".into()));
-                entry.insert("users".into(), DynValue::Seq(Vec::new()));
+                match kind {
+                    "anytls" => (),
+                    "shadowsocks" => {
+                        entry.insert("cipher".into(), DynValue::String("aes-128-gcm".into()));
+                        entry.insert("password".into(), DynValue::String("fixture".into()));
+                    }
+                    "snell" => {
+                        entry.insert("psk".into(), DynValue::String("fixture".into()));
+                    }
+                    _ => {
+                        entry.insert("users".into(), DynValue::Seq(Vec::new()));
+                    }
+                }
                 let error = NamedProxyConfig::parse(0, &entry, kind).unwrap_err();
                 assert!(error.to_string().contains("has unset fields:"), "{error}");
             }
