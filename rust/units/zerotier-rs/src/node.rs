@@ -25,6 +25,7 @@ use zerotier_bonding_rs::{
 };
 use zerotier_transport_rs::path_scope;
 
+mod credentials;
 mod handshake;
 mod network;
 pub use network::Failure;
@@ -297,6 +298,7 @@ impl Node {
         self.refresh_roots()
     }
     fn remove_peer(&mut self, address: u64) {
+        self.network.credentials.remove_peer(address);
         if let Some(peer) = self.peers.remove(&address)
             && !peer.bond.root
         {
@@ -492,6 +494,11 @@ impl Node {
                 let mut payload = reply_header(packet);
                 payload.extend_from_slice(packet.payload());
                 self.reply(path, source, verb::OK, &payload)?;
+            }
+            verb::NETWORK_CREDENTIALS => {
+                if !self.handle_credentials(source, packet.payload())? {
+                    return Ok(());
+                }
             }
             verb::NETWORK_CONFIG => self.config_chunk(path, packet, packet.payload(), true)?,
             verb::NETWORK_CONFIG_REQUEST => {

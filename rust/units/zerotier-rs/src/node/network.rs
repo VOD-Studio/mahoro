@@ -92,6 +92,7 @@ impl Authentication {
 
 #[derive(Default)]
 pub(super) struct Network {
+    pub(super) credentials: super::credentials::Credentials,
     pub(super) id: u64,
     pub(super) config: Option<Arc<Config>>,
     pub(super) failure: Option<Failure>,
@@ -150,6 +151,7 @@ impl Node {
     fn install(&mut self, config: Config) {
         let config = Arc::new(config);
         self.network.config = Some(config.clone());
+        self.network.credentials.sent.clear();
         self.network.failure = None;
         self.network.retrying = false;
         self.actions.push_back(Event::Configured(config));
@@ -206,6 +208,7 @@ impl Node {
         self.retry_updates();
     }
     pub(super) fn retry_updates(&mut self) {
+        self.retry_credentials();
         let ids = self.network.updates.ready().collect::<Vec<_>>();
         for update in ids {
             let _ = self.apply_update(update);
@@ -278,6 +281,9 @@ impl Node {
             issuer,
             self.now,
         )?;
+        if change.propagate {
+            self.propagate(packet.source(), verb::NETWORK_CONFIG, payload);
+        }
         let Some(update) = change.complete else {
             return Ok(());
         };
@@ -305,6 +311,9 @@ impl Node {
         if id != self.network.id || id == 0 {
             return Ok(());
         }
+        if code == 6 {
+            return self.send_credentials(source, true);
+        }
         if source == controller(id) {
             match code {
                 7 => self.fail(Failure::AccessDenied),
@@ -322,6 +331,7 @@ impl Node {
     pub(super) fn maintain_network(&mut self, contact: bool) {
         let now = self.now;
         self.network.updates.expire(now);
+        self.clean_credentials();
         if !contact || self.network.id == 0 {
             return;
         }

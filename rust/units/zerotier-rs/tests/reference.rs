@@ -737,4 +737,37 @@ fn controller_membership_denial_authentication_and_recovery() {
         ["https://controller.invalid/request"]
     );
     assert_eq!(submit(&mut node, verb::NETWORK_CONFIG, &body), ["ready:37"]);
+    // A signed revocation also invalidates an equally old membership credential.
+    let remote =
+        reference(&json!({"Case":"credentials","Local":fixture["local"],"Peer":fixture["local"]}));
+    let claim = |name: &str| hex::decode(remote["credentials"][name].as_str().unwrap()).unwrap();
+    let send_claim = |node: &mut Node, body: &[u8], secs: u64| {
+        let mut packet = Packet::new(
+            member.address,
+            controller.address,
+            verb::NETWORK_CREDENTIALS,
+            body,
+        )
+        .unwrap();
+        packet.seal(&keys, Protection::Salsa).unwrap();
+        node.process(
+            path,
+            packet.into_bytes(),
+            std::time::Instant::now() + std::time::Duration::from_secs(secs),
+        )
+        .unwrap();
+    };
+    assert!(!node.allows(controller.address));
+    let membership = claim("membership");
+    send_claim(&mut node, &membership, 0);
+    assert!(node.allows(controller.address));
+    let mut revocation = vec![0, 0, 0, 0, 0, 0, 1];
+    revocation.extend_from_slice(&claim("revocation"));
+    revocation.extend_from_slice(&[0; 2]);
+    send_claim(&mut node, &revocation, 0);
+    assert!(node.allows(controller.address));
+    send_claim(&mut node, &revocation, 2);
+    assert!(!node.allows(controller.address));
+    send_claim(&mut node, &membership, 4);
+    assert!(!node.allows(controller.address));
 }
