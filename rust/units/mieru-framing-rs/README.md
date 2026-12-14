@@ -334,6 +334,8 @@ done
 
 To check account changes, user hints, no-wait handshakes and TCP idle expiry, prepare the scratch module from the UDP carrier check and use absolute paths for `win` and `scratch`.
 
+The inbound case keeps both TCP ports busy during two additional account changes. For a longer Windows rebind stress run, set `MAHORO_MIERU_TCP_ROTATIONS=350` and increase the Go timeout to 30 minutes. Each successful rotation establishes new authenticated streams on both ports and checks that the previous carriers have closed.
+
 ```bash
 cp rust/app-cases/mieru-*_test.go "$scratch/reference/pkg/protocol/"
 export MAHORO_MIERU_WINE="$wine_bin"

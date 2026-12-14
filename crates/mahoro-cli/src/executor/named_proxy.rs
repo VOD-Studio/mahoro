@@ -542,35 +542,57 @@ impl ProxyListeners {
                     continue;
                 }
                 let address = named_endpoint(&base.listen, port);
-                let listener =
-                    match bind_endpoint(&address, transport, base.routing_mark, options).await {
-                        Ok(listener) => listener,
-                        Err(error) => {
-                            eprintln!("Listener {} listen err: {error}", base.name);
-                            if active.config.mieru.is_some() {
-                                let name = base.name.clone();
-                                if let Some(active) = self.entries.remove(&name) {
-                                    stop_listeners(active.tasks.into_values().collect()).await;
-                                }
-                                if let Some(previous) = replaced_configs.remove(&name) {
-                                    self.closed_configs.insert(name, previous);
-                                }
-                                continue 'listeners;
+                let bind = || bind_endpoint(&address, transport, base.routing_mark, options);
+                let result = bind().await;
+                #[cfg(windows)]
+                let result = if result
+                    .as_ref()
+                    .is_err_and(|error| error.kind() == io::ErrorKind::AddrInUse)
+                    && transport == ListenerTransport::Tcp
+                    && active.config.mieru.is_some()
+                    && replaced_configs.get(&base.name).is_some_and(|old| {
+                        old.mieru
+                            .as_ref()
+                            .is_some_and(|options| !options.packet_transport())
+                            && old.listener.listen == base.listen
+                            && old.listener.ports.iter().any(|range| range.contains(&port))
+                    }) {
+                    // Winsock can briefly retain a just-closed TCP carrier's
+                    // local address. Keep exclusive binding and retry once
+                    // only for a port owned by this listener before reload.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    bind().await
+                } else {
+                    result
+                };
+                let listener = match result {
+                    Ok(listener) => listener,
+                    Err(error) => {
+                        eprintln!("Listener {} listen err: {error}", base.name);
+                        if active.config.mieru.is_some() {
+                            let name = base.name.clone();
+                            if let Some(active) = self.entries.remove(&name) {
+                                stop_listeners(active.tasks.into_values().collect()).await;
                             }
-                            if matches!(auth, Authentication::Snell(_))
-                                || active.config.mkcp.is_some()
-                                || active.config.mekya.is_some()
-                                || active.config.shadowquic.is_some()
-                                || active.config.hysteria2.is_some()
-                                || active.config.tuic.is_some()
-                                || active.config.trusttunnel.is_some()
-                                || active.realm.is_some()
-                            {
-                                bound.clear();
+                            if let Some(previous) = replaced_configs.remove(&name) {
+                                self.closed_configs.insert(name, previous);
                             }
-                            break;
+                            continue 'listeners;
                         }
-                    };
+                        if matches!(auth, Authentication::Snell(_))
+                            || active.config.mkcp.is_some()
+                            || active.config.mekya.is_some()
+                            || active.config.shadowquic.is_some()
+                            || active.config.hysteria2.is_some()
+                            || active.config.tuic.is_some()
+                            || active.config.trusttunnel.is_some()
+                            || active.realm.is_some()
+                        {
+                            bound.clear();
+                        }
+                        break;
+                    }
+                };
                 bound.insert((port, transport), listener);
             }
             for ((port, transport), listener) in bound {

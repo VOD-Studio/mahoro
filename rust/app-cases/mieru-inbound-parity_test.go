@@ -3,6 +3,7 @@
 // into pkg/protocol of that module. Set MAHORO_MIERU_NAMED_DAEMON to each absolute
 // binary path and MAHORO_MIERU_NAMED_FLAVOR to go, native, or front, respectively.
 // For Windows executables on Linux, set MAHORO_MIERU_WINE to the Wine binary.
+// Set MAHORO_MIERU_TCP_ROTATIONS=350 for a longer same-port replacement run.
 // Run from reference/mihomo with that module file:
 //
 //	go test -mod=readonly -modfile "$scratch/mihomo.mod" -count=1 -timeout 45s -v \
@@ -122,7 +123,15 @@ func TestMahoroNamedMieruInbound(t *testing.T) {
 	if log, _ := os.ReadFile(fallbackLog); len(log) != 0 {
 		t.Fatalf("supported configuration used fallback: %s", log)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	rotations := 2
+	if value := os.Getenv("MAHORO_MIERU_TCP_ROTATIONS"); value != "" {
+		count, err := strconv.ParseUint(value, 10, 16)
+		if err != nil || count == 0 {
+			t.Fatalf("invalid TCP rotation count %q", value)
+		}
+		rotations = int(count)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second+time.Duration(rotations)*4*time.Second)
 	defer cancel()
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", ctl)
 	namedMieruWriteConfig(t, configPath, valid)
@@ -258,6 +267,30 @@ func TestMahoroNamedMieruInbound(t *testing.T) {
 		t.Fatalf("mandatory mismatched hint accepted: %d bytes, %v", n, err)
 	}
 	mahoroMuxEchoBytes(t, matched, 0xd1)
+
+	// Keep both ports busy with authenticated carriers during each account
+	// replacement. A transient bind failure used to leave both ports closed.
+	var previous []namedMieruLifetime
+	for i := 0; i < rotations; i++ {
+		password := fmt.Sprintf("rotated-fixture-%d", i)
+		namedMieruReload(t, httpClient, baseURL, configuration("TCP", password, "route-new"))
+		for _, carrier := range previous {
+			select {
+			case <-carrier.transportEnded:
+			case <-time.After(4 * time.Second):
+				t.Fatalf("rotation %d retained a previous TCP carrier", i+1)
+			}
+		}
+		first, _, firstDone := namedMieruCarrier(t, ctx, portA, namedMieruUser, password)
+		second, _, secondDone := namedMieruCarrier(t, ctx, portB, namedMieruOther, namedMieruOld)
+		previous = []namedMieruLifetime{firstDone, secondDone}
+		for _, carrier := range []*StreamUnderlay{first, second} {
+			stream := namedMieruOpen(t, carrier, 901, constant.Socks5ConnectCmd, destination)
+			mahoroMuxRead(t, stream, []byte("echo greeting"))
+			mahoroMuxEchoBytes(t, stream, 0xe1)
+		}
+	}
+	t.Logf("%d successful TCP account rotations over both listener ports", rotations)
 	if log, _ := os.ReadFile(fallbackLog); len(log) != 0 {
 		t.Fatalf("named TCP daemon used fallback: %s", log)
 	}
