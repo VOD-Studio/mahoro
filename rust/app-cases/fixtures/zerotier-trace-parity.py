@@ -30,6 +30,7 @@ def build(directory):
     leaf.chmod(0o700)
     shutil.copyfile(HERE / "zerotier-trace_test.go", leaf / "mahoro_trace_test.go")
     shutil.copyfile(HERE / "zerotier-trace-node_test.go", leaf / "mahoro_trace_node_test.go")
+    shutil.copyfile(HERE / "zerotier-trace-routing_test.go", leaf / "mahoro_trace_routing_test.go")
     for filename in ("go.mod", "go.sum"):
         shutil.copyfile(REFERENCE / filename, directory / filename)
     modfile = directory / "go.mod"
@@ -55,6 +56,10 @@ def build(directory):
         "TestPushDirectPathsForgetDoesNotDeleteAuthenticatedPath",
         "TestPushDirectPathsLimitsEachScopeAndFamily",
         "TestClusterRedirectsBypassOrdinaryScopeLimitAndUseHello", "TestPathProbeProtocolCompatibility",
+        "TestBroadcastSendRetainsOnlySuccessfulPendingPacketIDs",
+        "TestBroadcastPendingRequestAcceptsEverySuccessfulReply",
+        "TestProtocolErrorDoesNotConsumeBroadcastExpectation",
+        "TestFailedPathProbeCanRetryImmediately", "TestPendingRequestCapacityReplacesNextRingEntry",
     ])
     available = set(subprocess.check_output([binary, "-test.list", "^Test"], cwd=leaf, text=True).splitlines())
     if not tests or not available.issuperset(tests):
@@ -68,5 +73,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="mahoro-trace-") as tmp:
         executable = build(Path(tmp))
         subprocess.run(["cargo", "test", "--manifest-path", CRATE / "Cargo.toml",
-                        "--test", "trace", "--release", "--", "--include-ignored", "--nocapture"],
+                        "--lib", "--test", "trace", "--release", "--", "--include-ignored", "--nocapture"],
                        env=dict(ENV, MAHORO_ZEROTIER_TRACE=str(executable)), check=True)

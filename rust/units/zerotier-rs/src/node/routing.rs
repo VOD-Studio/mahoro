@@ -22,6 +22,7 @@ impl Node {
             priority,
             network,
             generation: 0,
+            replies: Vec::new(),
         }
     }
     fn track(&mut self, id: u64, mut pending: Pending) -> Result<()> {
@@ -43,6 +44,43 @@ impl Node {
         self.requests.push_back((id, self.generation));
         Ok(())
     }
+    /// Notify the node when a physical output could not be delivered. The
+    /// packet ID is the first eight network-order bytes of a datagram or fragment.
+    pub fn failed_send(&mut self, path: PathKey, id: u64) {
+        self.consume_reply(id, path, true);
+    }
+
+    pub(super) fn consume_reply(&mut self, id: u64, path: PathKey, failed: bool) {
+        let Some(request) = self.pending.get_mut(&id) else {
+            return;
+        };
+        // Transport fan-out on AnyLocalSocket can produce several valid
+        // replies for the same request ID, including full HELLO responses.
+        if !failed
+            && (request.verb == verb::HELLO
+                || request.path.is_some_and(|key| key.local_socket == ANY))
+        {
+            return;
+        }
+        if !request.replies.is_empty() {
+            let Some(index) = request.replies.iter().position(|key| *key == path) else {
+                return;
+            };
+            request.replies.swap_remove(index);
+            if !request.replies.is_empty() {
+                return;
+            }
+        }
+        if failed && let Some(peer) = self.peers.get_mut(&request.peer) {
+            peer.probes.retain(|key, when| {
+                *when != request.sent
+                    || key.endpoint != path.endpoint
+                    || (path.local_socket != ANY && *key != path)
+            });
+        }
+        self.pending.remove(&id);
+    }
+
     pub(super) fn reply(
         &mut self,
         path: PathKey,
@@ -59,9 +97,19 @@ impl Node {
     pub(super) fn send_at(
         &mut self,
         path: PathKey,
+        packet: Packet,
+        pending: Option<Pending>,
+    ) -> Result<()> {
+        self.send_paths(&[path], packet, pending)
+    }
+
+    fn send_paths(
+        &mut self,
+        paths: &[PathKey],
         mut packet: Packet,
         pending: Option<Pending>,
     ) -> Result<()> {
+        let (&last, others) = paths.split_last().ok_or(INVALID)?;
         let address = packet.destination();
         let peer = self.peers.get(&address).ok_or(UNKNOWN)?;
         let kind = packet.verb();
@@ -80,28 +128,40 @@ impl Node {
         };
         packet.seal(&peer.keys, protection)?;
         let id = packet.id();
-        self.peers
-            .get_mut(&address)
-            .ok_or(UNKNOWN)?
-            .bond
-            .record_outgoing(path, id, kind, self.now);
         let fragments = fragment::split(packet.into_bytes(), mtu)?;
-        if let Some(request) = pending {
+        if let Some(mut request) = pending {
+            if !others.is_empty() {
+                request.replies.extend_from_slice(paths);
+            }
             self.track(id, request)?;
         }
-        self.mark_wire(path, false);
-        for fragment in fragments {
-            self.actions.push_back(Event::Send(path, fragment));
+        // The embedding uses one physical MTU and armor suite per peer.
+        // All broadcast copies therefore share the sealed bytes and packet ID.
+        for &path in others {
+            self.enqueue_wire(address, path, id, kind, fragments.clone());
         }
-        if let Some(state) = self
-            .peers
-            .get_mut(&address)
-            .and_then(|p| p.bond.paths.get_mut(&path))
-        {
+        self.enqueue_wire(address, last, id, kind, fragments);
+        Ok(())
+    }
+
+    fn enqueue_wire(
+        &mut self,
+        address: u64,
+        path: PathKey,
+        id: u64,
+        kind: u8,
+        fragments: Vec<Vec<u8>>,
+    ) {
+        self.mark_wire(path, false);
+        let peer = self.peers.get_mut(&address).expect("sender verified peer");
+        peer.bond.record_outgoing(path, id, kind, self.now);
+        if let Some(state) = peer.bond.paths.get_mut(&path) {
             state.last_send = Some(self.now);
             state.last_wire_send = Some(self.now);
         }
-        Ok(())
+        for fragment in fragments {
+            self.actions.push_back(Event::Send(path, fragment));
+        }
     }
 
     fn dispatch(&mut self, transmit: Outgoing) -> Result<()> {
@@ -117,27 +177,14 @@ impl Node {
             self.now,
             best,
         );
-        match &*paths {
-            [] => {
-                if self.outgoing.len() >= 32 {
-                    self.outgoing.pop_front();
-                }
-                self.outgoing.push_back(transmit);
+        if paths.is_empty() {
+            if self.outgoing.len() >= 32 {
+                self.outgoing.pop_front();
             }
-            [path] => self.send_at(*path, transmit.packet, transmit.pending)?,
-            paths => {
-                let mut sent = false;
-                for &path in paths {
-                    // The broadcast bonding policy applies only to user frames.
-                    let pending = if sent { None } else { transmit.pending };
-                    sent |= self.send_at(path, transmit.packet.clone(), pending).is_ok();
-                }
-                if !sent {
-                    return Err(INVALID.into());
-                }
-            }
+            self.outgoing.push_back(transmit);
+            return Ok(());
         }
-        Ok(())
+        self.send_paths(&paths, transmit.packet, transmit.pending)
     }
     pub(super) fn send(&mut self, packet: Packet, pending: Option<Pending>) -> Result<()> {
         let flow = packet_flow_id(packet.verb(), packet.payload());
@@ -240,3 +287,6 @@ impl Node {
         self.network_error(packet.source(), kind, code, details)
     }
 }
+
+#[cfg(test)]
+mod tests;

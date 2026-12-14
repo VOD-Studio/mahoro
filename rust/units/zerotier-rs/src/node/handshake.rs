@@ -259,12 +259,13 @@ impl Node {
         let mut input = Reader::new(packet.payload());
         let kind = input.u8()?;
         let id = input.u64()?;
-        let Some(pending) = self.pending.get(&id).copied() else {
+        let Some(pending) = self.pending.get(&id) else {
             return Ok(false);
         };
         if pending.verb != kind || (pending.peer != 0 && pending.peer != address) {
             return Ok(false);
         }
+        let (network, priority) = (pending.network, pending.priority);
         let mut sent = None;
         match kind {
             verb::HELLO => {
@@ -310,20 +311,18 @@ impl Node {
             }
             verb::NETWORK_CONFIG_REQUEST => self.config_chunk(path, packet, input.rest(), false)?,
             verb::MULTICAST_GATHER | verb::MULTICAST_FRAME => self.gather_reply(kind, input)?,
-            verb::EXT_FRAME if input.u64()? != pending.network => return Err(INVALID.into()),
+            verb::EXT_FRAME if input.u64()? != network => return Err(INVALID.into()),
             _ => {}
         }
-        if !matches!(kind, verb::HELLO | verb::NETWORK_CONFIG_REQUEST)
-            && !pending.path.is_some_and(|p| p.local_socket == ANY)
-        {
-            self.pending.remove(&id);
+        if kind != verb::NETWORK_CONFIG_REQUEST {
+            self.consume_reply(id, path, false);
         }
         if packet.hops() == 0 {
-            self.observe(address, path, verb::OK, packet.id(), pending.network);
+            self.observe(address, path, verb::OK, packet.id(), network);
             let peer = self.peers.get_mut(&address).ok_or(UNKNOWN)?;
             if let Some(state) = peer.bond.paths.get_mut(&path) {
-                let raised = pending.priority > state.priority;
-                state.priority = state.priority.max(pending.priority);
+                let raised = priority > state.priority;
+                state.priority = state.priority.max(priority);
                 if let Some(millis) = sent
                     .and_then(|time| self.wall.checked_sub(time))
                     .filter(|&ms| ms <= (i64::MAX as u64) / 1_000_000)
@@ -338,10 +337,10 @@ impl Node {
                     state.latency = Duration::from_millis(value);
                     state.latency_measured = true;
                 }
-                if raised && pending.priority > 1 {
+                if raised && priority > 1 {
                     peer.bond.paths.retain(|key, p| {
                         *key == path
-                            || (p.priority >= pending.priority
+                            || (p.priority >= priority
                                 && !hints::same_cluster(path.endpoint.ip(), key.endpoint.ip()))
                     });
                     peer.bond.invalidate();

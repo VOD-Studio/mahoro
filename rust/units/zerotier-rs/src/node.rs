@@ -110,7 +110,6 @@ struct Peer {
     whois: Option<Instant>,
 }
 
-#[derive(Clone, Copy)]
 struct Pending {
     verb: u8,
     peer: u64,
@@ -119,6 +118,8 @@ struct Pending {
     priority: i32,
     network: u64,
     generation: u64,
+    // Only broadcast user frames require a separate reply per output path.
+    replies: Vec<PathKey>,
 }
 
 struct Outgoing {
