@@ -56,6 +56,7 @@ def cases():
     yield "mode: rule\n---\nmode: bad", True
     yield from proxy_cases()
     yield from group_cases()
+    yield from nameserver_cases()
 
 
 def proxy_cases():
@@ -146,6 +147,47 @@ def group_cases():
         yield json.dumps({"proxy-groups": groups}), True
 
 
+def nameserver_cases():
+    for address in (
+        " ", "system://a b", "system://bad:port", "NoSuch://X", "h3://a", "dns://localhost",
+        "https://::1/", "https://example.org/%xx", "https://example.org/a?%A#%xx",
+        "udp://:x", "tcp://[bad", "tcp://[bad]b", "tcp://[bad]", "tcp://[bad]:b",
+        "tcp://foo:53:bar", "tcp://foo:53:56", "udp://::1", "::1#test", "fe80::1%eth0",
+        "1.1.1.1 ", "127.0.0.1#%xx", "udp://foo%2Fbar", "udp://exa%mple.org",
+        "udp://not a name", "udp://[]", "udp://foo]", "udp://[::1]]", "rcode://unknown",
+        "ts://", "et://", "://", "1://foo", "https://localhost:bad#tag", "udp://x\t",
+        "udp://a%20b", "udp://x\\y", "foo:bar", " udp://x",
+    ):
+        yield json.dumps({"dns": {"nameserver": ["127.0.0.1", address]}}), False
+
+    for address in (
+        "", "udp://", "tcp://", "tls://abc:", "udp://:", "tcp://:53", "https:", "https://",
+        "https://:443", "https://example.org/a?%A", "https://example.org:70000/query",
+        "https://user:pass@example.org:99999/query", "udp://abc@host", "udp://[::1]:",
+        "udp://%25host", "[fe80::1%25eth0]", "::1", "127.0.0.1:99999", "1.1.1.1:0",
+        "localhost", "UDP://example.org", "system", "QUIC://x", "rcode://name_error",
+    ):
+        yield json.dumps({"dns": {"nameserver": [address]}}), True
+
+    for key in (
+        "fallback", "default-nameserver", "proxy-server-nameserver", "direct-nameserver",
+        "nameserver-policy", "proxy-server-nameserver-policy",
+    ):
+        for address in ("unknown://x", "tcp://[bad"):
+            value = {"example.org": [address]} if key.endswith("-policy") else [address]
+            yield json.dumps({"dns": {key: value}}), False
+    for address in ("udp://", "tcp://:53", "127.0.0.1:", "1.2.3.4:99999", "system://foo"):
+        yield json.dumps({"dns": {"default-nameserver": [address]}}), True
+    for bad in (
+        {"default-nameserver": ["https://"]},
+        {"nameserver": ["first://x"], "fallback": ["second://x"], "default-nameserver": []},
+        {"nameserver-policy": {"example.org": ["first://x"]}, "direct-nameserver": ["second://x"]},
+        {"proxy-server-nameserver": ["first://x"], "direct-nameserver": ["second://x"]},
+        {"direct-nameserver": ["first://x"], "default-nameserver": ["second://x"]},
+    ):
+        yield json.dumps({"dns": bad}), False
+
+
 def cli(binary, home, env, payload, valid):
     config = home / "test.yaml"
     config.write_text(payload, encoding="utf-8")
@@ -182,11 +224,16 @@ def verify(binary, expected):
                 message = cli(binary, home, env, payload, valid)
                 status, _, body = request(ctl, "PUT", "/configs", {"payload": payload})
                 assert status == (204 if valid else 400), (binary, payload, status, body)
+                # The CLI passes diagnostics through the Go formatter, whereas
+                # PUT returns literal percent escapes. Compare both independently.
                 if not valid:
-                    assert body == {"message": message}, (binary, payload, body, message)
+                    assert set(body) == {"message"} and isinstance(body["message"], str)
+                    if "%" not in body["message"]:
+                        assert body == {"message": message}, (binary, payload, body, message)
+                result = (message, None if valid else body["message"])
                 if expected is not None:
-                    assert message == expected[index], (binary, payload, message, expected[index])
-                results.append(message)
+                    assert result == expected[index], (binary, payload, result, expected[index])
+                results.append(result)
         assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: {len(results)} YAML cases through stdin, file, Base64 and PUT passed", flush=True)
     return results

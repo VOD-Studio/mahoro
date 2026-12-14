@@ -3,7 +3,8 @@
 //!
 //! Ported from `reference/mihomo/dns/` and `component/resolver/`.
 
-use std::borrow::Cow;
+mod nameserver;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
@@ -25,19 +26,16 @@ use hyper::header::HeaderValue;
 use ipnet::IpNet;
 use lru::LruCache;
 use mahoro_common::constant::DnsMode;
-use mahoro_common::http_path::escape_path;
 use mahoro_common::metadata::ScopedIpv6;
 use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_net::interfaces::{canonical_socket_address, scoped_ipv6_socket};
 use mahoro_rules::trie::DomainError;
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
-use percent_encoding::percent_decode_str;
 use rand::seq::{IndexedRandom, IteratorRandom};
 use tokio::io::AsyncWriteExt;
-use url::{Host, Url};
 
 use crate::dhcp::DhcpPool;
-use crate::doh::{DohPlainPool, DohRequest, DohResponse, DohTcpPool, basic_authorization};
+use crate::doh::{DohPlainPool, DohRequest, DohResponse, DohTcpPool};
 use crate::doh3::Doh3Pool;
 use crate::doq::DoqPool;
 use crate::dot::DotPool;
@@ -70,6 +68,10 @@ static SYSTEM_RESPONSE_CACHE: OnceLock<Arc<WireCache>> = OnceLock::new();
 pub enum DnsError {
     /// Upstream nameserver URL is invalid.
     InvalidNameServer(String),
+    /// net/url or address parser diagnostic.
+    NameServerUrl(String),
+    /// Unsupported scheme after validating the whole URL.
+    UnsupportedScheme(String),
     /// An EasyTier nameserver has no proxy name in its URL.
     MissingEasyTierProxyName,
     /// A Tailscale nameserver has no proxy name in its URL.
@@ -105,6 +107,8 @@ pub enum DnsError {
 impl fmt::Display for DnsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NameServerUrl(s) => f.write_str(s),
+            Self::UnsupportedScheme(s) => write!(f, "unsupport scheme: {s}"),
             Self::InvalidNameServer(s) => write!(f, "invalid nameserver: {s}"),
             Self::MissingEasyTierProxyName => f.write_str("missing EasyTier proxy name"),
             Self::MissingTailscaleProxyName => f.write_str("missing Tailscale proxy name"),
@@ -174,182 +178,10 @@ pub struct NameServer {
     quic_security: QuicSecurity,
     http_authorization: Option<HeaderValue>,
     disable_tls_reuse: bool,
+    invalid_endpoint: Option<Box<str>>,
 }
 
 impl NameServer {
-    /// Parses a mihomo DNS upstream string.
-    pub fn parse(raw: &str) -> Result<Self, DnsError> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(DnsError::InvalidNameServer(raw.to_string()));
-        }
-
-        let (base, fragment) = trimmed.split_once('#').unwrap_or((trimmed, ""));
-        let base = base.trim();
-        let (raw_scheme, rest) = base.split_once("://").unwrap_or(("", base));
-        let scheme = raw_scheme.to_ascii_lowercase();
-        let fragment = percent_decode_str(fragment).decode_utf8_lossy();
-        let mut tag = None;
-        let mut params = HashMap::new();
-        for part in fragment.split('&') {
-            if let Some((name, value)) = part.split_once('=') {
-                params.insert(name, value);
-            } else {
-                let part = part.trim();
-                tag = (!part.is_empty()).then(|| part.to_owned());
-            }
-        }
-        let ecs = EcsOptions::from_params(&params);
-        let h3_only = params.get("h3") == Some(&"true");
-        let disable_tls_reuse = params.get("disable-reuse") == Some(&"true");
-        let quic_security = QuicSecurity {
-            skip_cert_verify: params.get("skip-cert-verify") == Some(&"true"),
-            certificate_name: params
-                .get("name-cert-verify")
-                .filter(|name| !name.is_empty())
-                .map(|name| (*name).to_owned()),
-        };
-        let disabled_types = disabled_query_types(params);
-
-        if trimmed == "system" || scheme == "system" || (scheme == "dhcp" && rest == "system") {
-            if scheme == "system" {
-                // An explicit system URL uses the configured system resolver.
-                // Its authority, path, and query do not select another resolver.
-                Url::parse(base).map_err(|_| DnsError::InvalidNameServer(raw.to_owned()))?;
-            }
-            return Ok(Self {
-                tag,
-                disabled_types,
-                ecs,
-                ..Self::system()
-            });
-        }
-        if scheme == "rcode" {
-            let name = rest.split(['/', '?']).next().unwrap_or_default();
-            let code = match name {
-                "success" => ResponseCode::NoError,
-                "format_error" => ResponseCode::FormErr,
-                "server_failure" => ResponseCode::ServFail,
-                "name_error" => ResponseCode::NXDomain,
-                "not_implemented" => ResponseCode::NotImp,
-                "refused" => ResponseCode::Refused,
-                _ => return Err(DnsError::UnsupportedRcode(name.to_owned())),
-            };
-            return Ok(Self {
-                protocol: NameServerProtocol::Rcode(code),
-                host: name.to_owned(),
-                port: 0,
-                path: None,
-                tag,
-                disabled_types,
-                ecs,
-                quic_security: QuicSecurity::default(),
-                http_authorization: None,
-                disable_tls_reuse: false,
-            });
-        }
-        if matches!(scheme.as_str(), "easytier" | "et" | "tailscale" | "ts") {
-            let is_tailscale = matches!(scheme.as_str(), "tailscale" | "ts");
-            let authority = rest.split(['/', '?']).next().unwrap_or_default();
-            let host = authority
-                .rsplit_once('@')
-                .map_or(authority, |(_, host)| host);
-            if host.is_empty() {
-                return Err(if is_tailscale {
-                    DnsError::MissingTailscaleProxyName
-                } else {
-                    DnsError::MissingEasyTierProxyName
-                });
-            }
-            let host = overlay_proxy_name(host)
-                .ok_or_else(|| DnsError::InvalidNameServer(raw.to_owned()))?;
-            return Ok(Self {
-                protocol: if is_tailscale {
-                    NameServerProtocol::Tailscale
-                } else {
-                    NameServerProtocol::EasyTier
-                },
-                host,
-                port: 0,
-                path: None,
-                tag,
-                disabled_types,
-                ecs,
-                quic_security: QuicSecurity::default(),
-                http_authorization: None,
-                disable_tls_reuse: false,
-            });
-        }
-
-        let (protocol, rest, default_port) = match scheme.as_str() {
-            "udp" => (NameServerProtocol::Udp, rest, 53),
-            "tcp" => (NameServerProtocol::Tcp, rest, 53),
-            "tls" => (NameServerProtocol::Tls, rest, 853),
-            "http" => (NameServerProtocol::Http, rest, 80),
-            "https" if h3_only => (NameServerProtocol::Http3, rest, 443),
-            "https" => (NameServerProtocol::Https, rest, 443),
-            "quic" => (NameServerProtocol::Quic, rest, 853),
-            "h3" if raw_scheme == "h3" => (NameServerProtocol::Http3, rest, 443),
-            "dhcp" => {
-                return Ok(Self {
-                    protocol: NameServerProtocol::Dhcp,
-                    host: rest.to_owned(),
-                    port: 0,
-                    path: None,
-                    tag,
-                    disabled_types,
-                    ecs,
-                    quic_security: QuicSecurity::default(),
-                    http_authorization: None,
-                    disable_tls_reuse: false,
-                });
-            }
-            _ => (NameServerProtocol::Udp, base, 53),
-        };
-
-        let (host, port, path, http_authorization) = if matches!(
-            protocol,
-            NameServerProtocol::Http | NameServerProtocol::Https | NameServerProtocol::Http3
-        ) {
-            let url = Url::parse(base).map_err(|_| DnsError::InvalidNameServer(raw.to_owned()))?;
-            let host = match url.host() {
-                Some(Host::Ipv6(ip)) => ip.to_string(),
-                Some(host) => host.to_string(),
-                None => return Err(DnsError::InvalidNameServer(raw.to_owned())),
-            };
-            // Mihomo rebuilds the URL using its decoded path, without RawPath.
-            let path: Cow<'_, [u8]> = percent_decode_str(url.path()).into();
-            (
-                host,
-                url.port().unwrap_or(default_port),
-                Some(escape_path(&path).to_string()),
-                basic_authorization(&url),
-            )
-        } else {
-            let endpoint = rest.split_once('?').map_or(rest, |(endpoint, _)| endpoint);
-            let (authority, path) = match endpoint.split_once('/') {
-                Some((a, p)) => (a, Some(format!("/{p}"))),
-                None => (endpoint, None),
-            };
-            let (host, port) = parse_host_port(authority, default_port)
-                .ok_or_else(|| DnsError::InvalidNameServer(raw.to_string()))?;
-            (host, port, path, None)
-        };
-
-        Ok(Self {
-            protocol,
-            host,
-            port,
-            path,
-            tag,
-            disabled_types,
-            ecs,
-            quic_security,
-            http_authorization,
-            disable_tls_reuse: protocol == NameServerProtocol::Tls && disable_tls_reuse,
-        })
-    }
-
     fn system() -> Self {
         Self {
             protocol: NameServerProtocol::System,
@@ -362,48 +194,19 @@ impl NameServer {
             quic_security: QuicSecurity::default(),
             http_authorization: None,
             disable_tls_reuse: false,
+            invalid_endpoint: None,
         }
     }
 
     /// Returns the socket address if `host` is a literal IP address.
     #[must_use]
     pub fn socket_addr(&self) -> Option<SocketAddr> {
+        if self.invalid_endpoint.is_some() {
+            return None;
+        }
         let ip: IpAddr = self.host.parse().ok()?;
         Some(SocketAddr::new(ip, self.port))
     }
-}
-
-fn overlay_proxy_name(authority: &str) -> Option<String> {
-    // The entire URL host (including any port) is a case-sensitive proxy name.
-    let port = if authority.starts_with('[') {
-        &authority[authority.rfind(']')? + 1..]
-    } else {
-        authority.rfind(':').map_or("", |index| &authority[index..])
-    };
-    if !port.is_empty()
-        && !port
-            .strip_prefix(':')?
-            .bytes()
-            .all(|byte| byte.is_ascii_digit())
-    {
-        return None;
-    }
-    if authority
-        .bytes()
-        .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
-        || authority.split('%').skip(1).any(|part| {
-            part.get(..2)
-                .filter(|escape| escape.bytes().all(|byte| byte.is_ascii_hexdigit()))
-                .and_then(|escape| u8::from_str_radix(escape, 16).ok())
-                .is_none_or(|byte| byte < 0x80 && byte != b'%')
-        })
-    {
-        return None;
-    }
-    percent_decode_str(authority)
-        .decode_utf8()
-        .ok()
-        .map(|value| value.into_owned())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,35 +272,6 @@ fn disabled_query_types(params: HashMap<&str, &str>) -> Vec<RecordType> {
     types.sort_unstable();
     types.dedup();
     types.into_iter().map(RecordType::from).collect()
-}
-
-fn parse_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
-    if authority.is_empty() {
-        return None;
-    }
-    if let Some(rest) = authority.strip_prefix('[') {
-        let (ip, after) = rest.split_once(']')?;
-        let port = if let Some(p) = after.strip_prefix(':') {
-            p.parse::<u16>().ok()?
-        } else if after.is_empty() {
-            default_port
-        } else {
-            return None;
-        };
-        return Some((ip.to_string(), port));
-    }
-    // Bare IPv6 literal without brackets
-    if authority.parse::<std::net::Ipv6Addr>().is_ok() {
-        return Some((authority.to_string(), default_port));
-    }
-    match authority.rsplit_once(':') {
-        Some((host, port_str)) if !host.is_empty() => {
-            let port = port_str.parse::<u16>().ok()?;
-            Some((host.to_string(), port))
-        }
-        None => Some((authority.to_string(), default_port)),
-        _ => None,
-    }
 }
 
 /// Address family for a targeted DNS lookup.
@@ -1845,6 +1619,9 @@ async fn exchange_upstream(
     query: &[u8],
     options: &UpstreamOptions,
 ) -> Result<Message, DnsError> {
+    if let Some(endpoint) = &server.invalid_endpoint {
+        return Err(DnsError::InvalidNameServer(endpoint.to_string()));
+    }
     if matches!(
         server.protocol,
         NameServerProtocol::System

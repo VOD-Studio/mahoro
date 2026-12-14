@@ -11,7 +11,7 @@ use mahoro_common::structure::DynValue;
 use mahoro_dns::fakeip::{FakeIpFilter, FakeIpFilterMode, FakeIpRule};
 use mahoro_dns::fallback::{DnsFallback, GeoIpFilter};
 use mahoro_dns::policy::DnsPolicy;
-use mahoro_dns::resolver::{NameServer, NameServerProtocol};
+use mahoro_dns::resolver::{DnsError, NameServer, NameServerProtocol};
 use mahoro_dns::upstream::RESPECT_RULES_TAG;
 use mahoro_rules::geodata::loader::{
     LoaderKind, SiteMatcherKind, build_geoip_matcher_from_bytes, build_geosite_matcher_from_bytes,
@@ -293,6 +293,16 @@ pub(crate) async fn prepare_geodata(
     home: &Path,
     routing: &GeoRuleLists<'_>,
 ) -> Result<(), String> {
+    // A configured fallback can trigger an MMDB download. Validate the
+    // addresses first so a malformed URL never starts that download or has
+    // its diagnostic masked by an unrelated network error.
+    if !raw.dns.fallback.is_empty() {
+        primary_nameservers(&raw.dns)?;
+        parse_nameservers(
+            raw.dns.fallback.iter().map(String::as_str),
+            raw.dns.respect_rules,
+        )?;
+    }
     let settings = GeodataSettings::from(raw);
     for kind in required_geodata(raw, routing) {
         let _file = kind.lock(home).await;
@@ -354,8 +364,10 @@ pub(crate) fn parse_nameservers<'a>(
         .into_iter()
         .enumerate()
         .map(|(index, server)| {
-            let mut server = NameServer::parse(server)
-                .map_err(|error| format!("DNS NameServer[{index}] format error: {error}"))?;
+            let mut server = NameServer::parse(server).map_err(|error| match error {
+                DnsError::UnsupportedScheme(_) => format!("DNS NameServer[{index}] {error}"),
+                _ => format!("DNS NameServer[{index}] format error: {error}"),
+            })?;
             if server.protocol == NameServerProtocol::Tailscale
                 && !mahoro_outbound::TAILSCALE_ENABLED
             {
@@ -369,9 +381,7 @@ pub(crate) fn parse_nameservers<'a>(
         .collect()
 }
 
-pub(crate) fn primary_nameservers(
-    dns: &RawDns,
-) -> Result<(Vec<NameServer>, Vec<NameServer>), String> {
+pub(crate) fn primary_nameservers(dns: &RawDns) -> Result<Vec<NameServer>, String> {
     if dns.enable && dns.nameserver.is_empty() {
         return Err("if DNS configuration is turned on, NameServer cannot be empty".into());
     }
@@ -380,8 +390,10 @@ pub(crate) fn primary_nameservers(
             "if “respect-rules” is turned on, “proxy-server-nameserver” cannot be empty".into(),
         );
     }
-    let primary = parse_nameservers(dns.nameserver.iter().map(String::as_str), dns.respect_rules)?;
+    parse_nameservers(dns.nameserver.iter().map(String::as_str), dns.respect_rules)
+}
 
+pub(crate) fn bootstrap_nameservers(dns: &RawDns) -> Result<Vec<NameServer>, String> {
     if dns.default_nameserver.is_empty() {
         return Err("default nameserver should have at least one nameserver".into());
     }
@@ -392,11 +404,20 @@ pub(crate) fn primary_nameservers(
         | NameServerProtocol::Dhcp
         | NameServerProtocol::EasyTier
         | NameServerProtocol::Tailscale => true,
-        _ => server.socket_addr().is_none(),
+        NameServerProtocol::Http | NameServerProtocol::Https | NameServerProtocol::Http3 => {
+            server.host.parse::<std::net::IpAddr>().is_err()
+        }
+        _ => {
+            // For a non-IP host the pinned code also tries url.Parse(host:port).
+            // It rejects only successfully parsed URLs with no literal IP. In
+            // particular, ":53" has no scheme and does not reach that check.
+            server.host.parse::<std::net::IpAddr>().is_err()
+                && mahoro_common::go_url::parse(&format!("{}:{}", server.host, server.port)).is_ok()
+        }
     }) {
         return Err("default nameserver should be pure IP".into());
     }
-    Ok((primary, bootstrap))
+    Ok(bootstrap)
 }
 
 pub(crate) fn tls_options(raw: &RawConfig) -> TlsClientOptions {

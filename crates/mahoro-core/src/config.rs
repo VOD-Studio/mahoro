@@ -508,7 +508,8 @@ where
 impl RawDns {
     /// Validates the main and bootstrap nameservers without starting the daemon.
     pub fn validate_nameservers(&self) -> Result<(), String> {
-        crate::dns_config::primary_nameservers(self).map(|_| ())
+        crate::dns_config::primary_nameservers(self)?;
+        crate::dns_config::bootstrap_nameservers(self).map(|_| ())
     }
 
     pub fn uses_fake_ip(&self) -> bool {

@@ -414,14 +414,55 @@ impl Tunnel {
                 .chain(sub_rules.into_iter().flat_map(|map| map.values().flatten())),
         );
         let geo = Arc::new(GeoRuntime::new(raw, home, &geo_rules)?);
-        let (nameservers, default_nameservers) = crate::dns_config::primary_nameservers(&raw.dns)?;
-
         let hosts = crate::hosts_config::parse_hosts(raw, |message| eprintln!("{message}"))?;
 
+        let mut rule_providers = RuleProviders::new();
+        let rule_provider_updates = watch::Sender::new(());
+        for (name, definition) in &raw.rule_providers {
+            let provider = RuleProvider::from_config(
+                name,
+                definition,
+                home,
+                geo.clone(),
+                rule_provider_updates.clone(),
+            )?;
+            rule_providers.insert(name.clone(), Arc::new(provider));
+        }
+        // Keep the same diagnostic priority for primary, fallback, policy,
+        // proxy, direct and bootstrap resolvers as config.parseDNS.
+        let nameservers = crate::dns_config::primary_nameservers(&raw.dns)?;
+        let fallback = crate::dns_config::fallback(raw, &geo.sites, &geo.ips)?;
+        let fallback = if raw.dns.enable {
+            Arc::new(fallback)
+        } else {
+            Arc::default()
+        };
+        let policy = crate::dns_config::nameserver_policy(
+            &geo.sites,
+            &rule_providers,
+            &raw.dns.nameserver_policy,
+            "dns.nameserver-policy",
+            raw.dns.respect_rules,
+        )?;
+        let proxy_nameservers = crate::dns_config::parse_nameservers(
+            raw.dns.proxy_server_nameserver.iter().map(String::as_str),
+            false,
+        )?;
+        let proxy_policy = crate::dns_config::nameserver_policy(
+            &geo.sites,
+            &rule_providers,
+            &raw.dns.proxy_server_nameserver_policy,
+            "dns.proxy-server-nameserver-policy",
+            false,
+        )?;
+        if proxy_nameservers.is_empty() && !raw.dns.proxy_server_nameserver_policy.is_empty() {
+            return Err("disallow empty `proxy-server-nameserver` when `proxy-server-nameserver-policy` is set".into());
+        }
         let direct_nameservers = crate::dns_config::parse_nameservers(
             raw.dns.direct_nameserver.iter().map(String::as_str),
             false,
         )?;
+        let default_nameservers = crate::dns_config::bootstrap_nameservers(&raw.dns)?;
         let dns_mode = if raw.dns.enable {
             raw.dns.enhanced_mode
         } else {
@@ -451,38 +492,6 @@ impl Tunnel {
             .then(|| fakeip_pool(&raw.dns.fake_ip_range6, true))
             .transpose()
             .map_err(|error| error.to_string())?;
-        let fallback = crate::dns_config::fallback(raw, &geo.sites, &geo.ips)?;
-        let fallback = if raw.dns.enable {
-            Arc::new(fallback)
-        } else {
-            Arc::default()
-        };
-        let mut rule_providers = RuleProviders::new();
-        let rule_provider_updates = watch::Sender::new(());
-        for (name, definition) in &raw.rule_providers {
-            let provider = RuleProvider::from_config(
-                name,
-                definition,
-                home,
-                geo.clone(),
-                rule_provider_updates.clone(),
-            )?;
-            rule_providers.insert(name.clone(), Arc::new(provider));
-        }
-        let proxy_nameservers = crate::dns_config::parse_nameservers(
-            raw.dns.proxy_server_nameserver.iter().map(String::as_str),
-            false,
-        )?;
-        let proxy_policy = crate::dns_config::nameserver_policy(
-            &geo.sites,
-            &rule_providers,
-            &raw.dns.proxy_server_nameserver_policy,
-            "dns.proxy-server-nameserver-policy",
-            false,
-        )?;
-        if proxy_nameservers.is_empty() && !raw.dns.proxy_server_nameserver_policy.is_empty() {
-            return Err("disallow empty `proxy-server-nameserver` when `proxy-server-nameserver-policy` is set".into());
-        }
         let dialer = Self::dialer_for(raw);
         let dns = ResolverConfig {
             mode: dns_mode,
@@ -493,13 +502,7 @@ impl Tunnel {
             nameservers,
             fallback,
             default_nameservers,
-            policy: Arc::new(crate::dns_config::nameserver_policy(
-                &geo.sites,
-                &rule_providers,
-                &raw.dns.nameserver_policy,
-                "dns.nameserver-policy",
-                raw.dns.respect_rules,
-            )?),
+            policy: Arc::new(policy),
             hosts: Arc::new(hosts),
             use_hosts: raw.dns.use_hosts,
             fakeip_v4,
