@@ -6,6 +6,8 @@ mod nft;
 mod redirect;
 #[cfg(target_os = "linux")]
 mod resolved_dns;
+#[cfg(windows)]
+mod windows;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
@@ -268,63 +270,29 @@ impl TunRuntime {
         }
         options.congestion = mipstack_congestion(tun)?;
         let active = live.clone();
-        let listener = open_listener(
-            tun.file_descriptor,
-            &options,
-            Arc::new(move || active.borrow().running.tunnel.clone()),
-        )?;
+        let current: CurrentTunnel = Arc::new(move || active.borrow().running.tunnel.clone());
+        #[cfg(windows)]
+        let (listener, routing, interface_monitor) =
+            windows::start(tun, &options, current, &live).await?;
+        #[cfg(not(windows))]
+        let listener = open_listener(tun.file_descriptor, &options, current)?;
         #[cfg(any(
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
-            target_os = "ios",
-            windows
+            target_os = "ios"
         ))]
         let (routing, interface_monitor) = {
-            let monitor = if tun.auto_route || tun.auto_detect_interface {
-                let active = live.clone();
-                let notify = move |name: Option<&str>| {
-                    let live = active.borrow();
-                    let (level, message) = if let Some(name) = name {
-                        (
-                            LogLevel::Warning,
-                            format!("[TUN] default interface changed by monitor, => {name}"),
-                        )
-                    } else {
-                        (
-                            LogLevel::Error,
-                            "[TUN] default interface lost by monitor".to_owned(),
-                        )
-                    };
-                    log(&live.running.raw, level, &message);
-                    live.running.tunnel.resolver().reset_connections();
-                };
-                let monitor = match InterfaceMonitor::start(
-                    listener.name().to_owned(),
-                    tun.auto_detect_interface,
-                    notify,
-                )
-                .await
-                {
-                    Ok(monitor) => monitor,
-                    Err(error) => {
-                        listener.close().await;
-                        if error.kind() == std::io::ErrorKind::AlreadyExists {
-                            return Err(error.to_string());
-                        }
-                        return Err(format!("start NetworkUpdateMonitor: {error}"));
-                    }
-                };
-                Some(monitor)
-            } else {
-                None
+            let monitor = match start_monitor(tun, listener.name(), &live).await {
+                Ok(monitor) => monitor,
+                Err(error) => {
+                    listener.close().await;
+                    return Err(error);
+                }
             };
             let routing = if tun.file_descriptor == 0
-                && (tun.auto_route
-                    || cfg!(any(target_os = "linux", target_os = "android", windows)))
+                && (tun.auto_route || cfg!(any(target_os = "linux", target_os = "android")))
             {
-                #[cfg(windows)]
-                let setup = install_windows_network(&listener, &options, tun);
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 let setup = install_apple_routes(&listener, &options, tun);
                 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -548,38 +516,48 @@ fn install_apple_routes(
     listener.install_routes(routes)
 }
 
-#[cfg(windows)]
-fn install_windows_network(
-    listener: &TunListener,
-    options: &TunOptions,
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    windows
+))]
+async fn start_monitor(
     tun: &RawTun,
-) -> std::io::Result<TunRouting> {
-    use mahoro_inbound::tun::WindowsNetwork;
-    use mahoro_net::interfaces::{tun_dns_servers, windows_routes};
-
-    let inet4 = &options.inet4_address;
-    let inet6 = &options.inet6_address;
-    let dns = match tun.dns_mode.as_str() {
-        "disabled" => Vec::new(),
-        "" if !tun.auto_route => Vec::new(),
-        _ => tun_dns_servers(inet4, inet6)?,
+    name: &str,
+    live: &watch::Receiver<Arc<Live>>,
+) -> Result<Option<InterfaceMonitor>, String> {
+    if !tun.auto_route && !tun.auto_detect_interface {
+        return Ok(None);
+    }
+    let active = live.clone();
+    let notify = move |name: Option<&str>| {
+        let live = active.borrow();
+        let (level, message) = if let Some(name) = name {
+            (
+                LogLevel::Warning,
+                format!("[TUN] default interface changed by monitor, => {name}"),
+            )
+        } else {
+            (
+                LogLevel::Error,
+                "[TUN] default interface lost by monitor".to_owned(),
+            )
+        };
+        log(&live.running.raw, level, &message);
+        live.running.tunnel.resolver().reset_connections();
     };
-    let routes = if tun.auto_route {
-        let (include, exclude) = tun_route_prefixes(tun)?;
-        windows_routes(inet4, inet6, &include, &exclude)
-    } else {
-        Vec::new()
-    };
-    listener.install_windows_network(WindowsNetwork {
-        mtu: options.mtu,
-        ipv4: !inet4.is_empty(),
-        ipv6: !inet6.is_empty(),
-        auto_route: tun.auto_route,
-        strict_route: tun.strict_route,
-        hijack_dns: matches!(tun.dns_mode.as_str(), "" | "hijack"),
-        dns,
-        routes,
-    })
+    InterfaceMonitor::start(name.to_owned(), tun.auto_detect_interface, notify)
+        .await
+        .map(Some)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                error.to_string()
+            } else {
+                format!("start NetworkUpdateMonitor: {error}")
+            }
+        })
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

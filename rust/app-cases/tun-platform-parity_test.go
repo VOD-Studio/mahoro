@@ -135,6 +135,16 @@ func snapshot(t *testing.T, binary string, c failureCase) map[string]any {
 			if strings.Count(log, "Start TUN listening error: "+c.diagnostic()) >= count &&
 				strings.Contains(log, "Listener NamedTun listen err: "+c.diagnostic()) &&
 				strings.Contains(log, "RESTful API listening at:") {
+				if runtime.GOOS == "windows" && c.fd == 0 {
+					monitors := strings.Count(log, "[TUN] default interface lost by monitor")
+					expected := 0
+					if c.auto || c.detect {
+						expected = count + 1 // one named listener plus the top-level attempts
+					}
+					if monitors != expected || strings.Contains(log, "Start Tun interface timeout:") {
+						t.Fatalf("monitor starts before driver failures: got %d, want %d without slow retries", monitors, expected)
+					}
+				}
 				return
 			}
 			time.Sleep(25 * time.Millisecond)
