@@ -2847,7 +2847,7 @@ pub struct VmessAdapter {
     tls_layer: Arc<TlsLayer>,
     client_key_files: Option<ClientKeyFiles>,
     network: StreamNetwork,
-    mkcp: Option<mkcp::Config>,
+    mkcp: Option<(mkcp::Config, DirectIpPreference)>,
     mekya: Option<mekya::Client>,
     udp: bool,
     udp_mode: VmessUdpMode,
@@ -2987,8 +2987,8 @@ impl VmessAdapter {
             }
             None => None,
         };
-        if let Some(config) = &self.mkcp {
-            let stream = dial_mkcp(&self.server, self.port, config, ctx).await?;
+        if let Some((config, preference)) = &self.mkcp {
+            let stream = dial_mkcp(&self.server, self.port, config, *preference, ctx).await?;
             let peer = stream.peer_addr().ip();
             let mut stream: BoxedStream = Box::new(stream);
             if let Some(options) = options.as_deref() {
@@ -3042,32 +3042,52 @@ async fn dial_mkcp(
     server: &str,
     port: u16,
     config: &mkcp::Config,
+    preference: DirectIpPreference,
     ctx: &DialContext,
 ) -> io::Result<mkcp::Stream> {
-    let addrs = resolve_target_addrs(server, None, port, ctx.resolver.proxy_server()).await?;
-    let mut error = io::Error::other("VMess server has no addresses");
-    for address in addrs {
-        let address = SocketAddr::new(address.ip().to_canonical(), address.port());
-        let result = async {
-            if let Some(socket) = ctx.dial_datagram_via_proxy(address).await? {
-                let relay = DatagramRelay { socket, address };
-                return mkcp::Stream::connect_datagram(Box::new(relay), address, config);
+    enum Carrier {
+        Direct(UdpSocket),
+        Proxy(DatagramRelay),
+    }
+
+    let resolver = ctx.resolver.proxy_server();
+    let resolved = match preference.only() {
+        Some(family) => resolver.resolve_real_ip_family(server, family).await,
+        None => resolver.resolve_real_ip(server).await,
+    }
+    .map_err(io::Error::other)?;
+    let addresses: Vec<_> = resolved
+        .socket_addrs(port)
+        .map(canonical_socket_address)
+        .collect();
+    let prefer_v6 = preference.preferred().map(|family| family == IpFamily::V6);
+    // The Go dialer races the connected UDP sockets using the same policy
+    // as TCP. Start a conversation only on the winning socket.
+    let carrier = ctx
+        .dialer
+        .dial_tcp_with(&addresses, prefer_v6, |address| {
+            let ctx = ctx.clone();
+            async move {
+                if let Some(socket) = ctx.dial_datagram_via_proxy(address).await? {
+                    return Ok(Carrier::Proxy(DatagramRelay { socket, address }));
+                }
+                let local = match address {
+                    SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                    SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+                };
+                let socket = ctx.dialer.bind_udp_for(local, address, None)?;
+                socket.connect(address).await?;
+                Ok(Carrier::Direct(socket))
             }
-            let local = match address {
-                SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-                SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
-            };
-            let socket = ctx.dialer.bind_udp_for(local, address, None)?;
-            socket.connect(address).await?;
-            mkcp::Stream::connect(socket, config)
-        }
-        .await;
-        match result {
-            Ok(stream) => return Ok(stream),
-            Err(failure) => error = failure,
+        })
+        .await?;
+    match carrier {
+        Carrier::Direct(socket) => mkcp::Stream::connect(socket, config),
+        Carrier::Proxy(relay) => {
+            let address = relay.address;
+            mkcp::Stream::connect_datagram(Box::new(relay), address, config)
         }
     }
-    Err(error)
 }
 
 impl<IO: AsyncRead + AsyncWrite + Send + Unpin> DatagramSocket for VmessDatagrams<IO> {
@@ -4753,7 +4773,11 @@ fn parse_base_proxy(
             };
             if matches!(get_str(map, "network").as_deref(), Some("mkcp" | "kcp")) {
                 mkcp.validate().map_err(|error| error.to_string())?;
-                adapter.mkcp = Some(mkcp);
+                let preference = fields
+                    .get_string_opt("ip-version")
+                    .map_err(|error| error.to_string())?
+                    .unwrap_or_default();
+                adapter.mkcp = Some((mkcp, DirectIpPreference::from_config(&preference)));
             }
             adapter.configure_tls_layer(&fields, home)?;
             if matches!(adapter.network, StreamNetwork::Grpc { .. })
