@@ -17,6 +17,13 @@ use crate::resolver::{CacheAlgorithm, DnsError};
 
 type PendingResult = Result<Arc<Message>, Arc<DnsError>>;
 type PendingQuery = watch::Receiver<Option<PendingResult>>;
+type PendingSender = watch::Sender<Option<PendingResult>>;
+
+#[derive(Debug)]
+struct InFlight {
+    query: PendingQuery,
+    shared: bool,
+}
 
 #[derive(Debug)]
 struct Entry {
@@ -127,7 +134,7 @@ impl Entries {
 #[derive(Debug)]
 struct State {
     entries: Entries,
-    pending: HashMap<Query, PendingQuery>,
+    pending: HashMap<Query, InFlight>,
 }
 
 /// DNS responses and in-flight requests for one resolver instance.
@@ -168,6 +175,38 @@ impl WireCache {
     where
         F: Future<Output = Result<Message, DnsError>> + Send + 'static,
     {
+        self.exchange_inner(query, || (fetch(), None::<fn() -> F>))
+            .await
+    }
+
+    /// A single failed request gets one background retry in the reference
+    /// resolver. Coalesced callers all see the original result without a retry.
+    /// Build the reusable request only on a miss or a stale refresh.
+    pub async fn exchange_retrying<F, R>(
+        self: &Arc<Self>,
+        query: &Query,
+        prepare: impl FnOnce() -> R,
+    ) -> Result<(Message, bool), DnsError>
+    where
+        F: Future<Output = Result<Message, DnsError>> + Send + 'static,
+        R: Fn() -> F + Send + 'static,
+    {
+        self.exchange_inner(query, || {
+            let fetch = prepare();
+            (fetch(), Some(fetch))
+        })
+        .await
+    }
+
+    async fn exchange_inner<F, R>(
+        self: &Arc<Self>,
+        query: &Query,
+        prepare: impl FnOnce() -> (F, Option<R>),
+    ) -> Result<(Message, bool), DnsError>
+    where
+        F: Future<Output = Result<Message, DnsError>> + Send + 'static,
+        R: FnOnce() -> F + Send + 'static,
+    {
         let (answer, mut pending) = {
             let mut state = self.0.lock().expect("DNS cache lock");
             let answer = match state
@@ -183,24 +222,36 @@ impl WireCache {
             if state
                 .pending
                 .get(query)
-                .is_some_and(|pending| pending.has_changed().is_err())
+                .is_some_and(|pending| pending.query.has_changed().is_err())
             {
                 state.pending.remove(query);
             }
-            let pending = state.pending.entry(query.clone()).or_insert_with(|| {
-                let (result, pending) = watch::channel(None);
-                let cache = self.clone();
-                let key = query.clone();
-                let upstream = fetch();
-                let request = pending.clone();
-                tokio::spawn(async move {
-                    let answer = upstream.await.map(Arc::new).map_err(Arc::new);
-                    cache.finish(key, &request, &answer);
-                    result.send_replace(Some(answer));
+            let pending = state
+                .pending
+                .entry(query.clone())
+                .and_modify(|pending| pending.shared = true)
+                .or_insert_with(|| {
+                    let (result, pending) = watch::channel(None);
+                    let cache = self.clone();
+                    let key = query.clone();
+                    let (upstream, retry) = prepare();
+                    let request = pending.clone();
+                    tokio::spawn(async move {
+                        let answer = upstream.await.map(Arc::new).map_err(Arc::new);
+                        let next = cache.finish(&key, &request, &answer, retry.is_some());
+                        result.send_replace(Some(answer));
+                        if let (Some(fetch), Some((result, request))) = (retry, next) {
+                            let answer = fetch().await.map(Arc::new).map_err(Arc::new);
+                            cache.finish(&key, &request, &answer, false);
+                            result.send_replace(Some(answer));
+                        }
+                    });
+                    InFlight {
+                        query: pending,
+                        shared: false,
+                    }
                 });
-                pending
-            });
-            (answer, pending.clone())
+            (answer, pending.query.clone())
         };
         if let Some(answer) = answer {
             return Ok((answer, true));
@@ -217,18 +268,30 @@ impl WireCache {
             .map_err(|error| DnsError::Shared(error.clone()))
     }
 
-    fn finish(&self, key: Query, request: &PendingQuery, answer: &PendingResult) {
+    fn finish(
+        &self,
+        key: &Query,
+        request: &PendingQuery,
+        answer: &PendingResult,
+        may_retry: bool,
+    ) -> Option<(PendingSender, PendingQuery)> {
         let mut state = self.0.lock().expect("DNS cache lock");
-        if state
-            .pending
-            .get(&key)
-            .is_some_and(|pending| pending.same_channel(request))
-        {
-            state.pending.remove(&key);
-            if let Ok(answer) = answer {
-                state.entries.put(key, answer);
-            }
+        let pending = state.pending.get_mut(key)?;
+        if !pending.query.same_channel(request) {
+            return None;
         }
+        if may_retry && answer.is_err() && !pending.shared {
+            // Publish the new singleflight channel before waking the first
+            // caller. Any subsequent miss can then join the retry.
+            let (sender, query) = watch::channel(None);
+            pending.query = query.clone();
+            return Some((sender, query));
+        }
+        let (key, _) = state.pending.remove_entry(key)?;
+        if let Ok(answer) = answer {
+            state.entries.put(key, answer);
+        }
+        None
     }
 }
 
@@ -320,6 +383,68 @@ mod tests {
         assert_eq!(answer.metadata.id, 2);
         release.send(()).unwrap();
         assert_eq!(first.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_single_caller_returns_before_the_background_answer_is_cached() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let cache = Arc::new(WireCache::default());
+        let key = Query::query(Name::from_ascii("retry.test.").unwrap(), RecordType::A);
+        let count = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+        let failed = cache.exchange_retrying(&key, || {
+            let count = count.clone();
+            let release = release.clone();
+            move || {
+                let call = count.fetch_add(1, Ordering::Relaxed);
+                let release = release.clone();
+                async move {
+                    if call == 0 {
+                        return Err(DnsError::UpstreamFailure("SERVFAIL"));
+                    }
+                    release.notified().await;
+                    let mut answer = Message::query();
+                    answer.metadata.id = 73;
+                    Ok(answer)
+                }
+            }
+        });
+        assert!(failed.await.is_err());
+        release.notify_one();
+        let (response, hit) = cache
+            .exchange(&key, || async {
+                panic!("a subsequent query should join the background retry")
+            })
+            .await
+            .unwrap();
+        assert!(!hit);
+        assert_eq!(response.metadata.id, 73);
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_waiters_share_a_single_failure_without_retries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = Arc::new(WireCache::default());
+        let key = Query::query(Name::from_ascii("shared.test.").unwrap(), RecordType::A);
+        let count = Arc::new(AtomicUsize::new(0));
+        let first = cache.exchange_retrying(&key, || {
+            let count = count.clone();
+            move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                async { Err(DnsError::UpstreamFailure("SERVFAIL")) }
+            }
+        });
+        let other = cache.exchange(&key, || async {
+            panic!("the second client should coalesce with the first")
+        });
+        let (first, other) = tokio::join!(biased; first, other);
+        assert!(first.is_err() && other.is_err());
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert!(cache.0.lock().unwrap().pending.is_empty());
     }
 
     #[tokio::test]

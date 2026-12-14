@@ -1281,22 +1281,34 @@ impl DnsResolver {
         if !compare_fallback && let Some(response) = synthetic_response(servers, req) {
             return Ok((response, false));
         }
-        let upstream = || {
-            let primary = self.race_upstreams(servers, req);
-            let secondary =
-                compare_fallback.then(|| self.race_upstreams(&fallback.nameservers, req));
+        let prepare = || {
+            let primary = Arc::new(UpstreamRace::new(servers, req, self.upstream_options()));
+            let secondary = compare_fallback.then(|| {
+                Arc::new(UpstreamRace::new(
+                    &fallback.nameservers,
+                    req,
+                    self.upstream_options(),
+                ))
+            });
             let filter = fallback.clone();
-            async move {
-                match secondary {
-                    Some(secondary) => choose_fallback(&filter, primary, secondary).await,
-                    None => primary.await,
+            move || {
+                let primary = primary.clone();
+                let secondary = secondary.clone();
+                let filter = filter.clone();
+                async move {
+                    match secondary {
+                        Some(secondary) => {
+                            choose_fallback(&filter, primary.run(), secondary.run()).await
+                        }
+                        None => primary.run().await,
+                    }
                 }
             }
         };
         let (mut response, cached) = if req.signature.is_some() {
-            (upstream().await?, false)
+            (prepare()().await?, false)
         } else {
-            self.cache.exchange(question, upstream).await?
+            self.cache.exchange_retrying(question, prepare).await?
         };
         response.metadata.id = req.metadata.id;
         response.queries.clone_from(&req.queries);
@@ -1429,38 +1441,6 @@ impl DnsResolver {
         })
     }
 
-    fn race_upstreams(
-        &self,
-        servers: &[NameServer],
-        query: &Message,
-    ) -> impl Future<Output = Result<Message, DnsError>> + Send + use<> {
-        let synthetic = synthetic_response(servers, query);
-        let servers = servers.to_vec();
-        let query_bytes = query.to_bytes().map_err(|e| DnsError::Proto(e.to_string()));
-        let options = self.upstream_options();
-
-        async move {
-            if let Some(response) = synthetic {
-                return Ok(response);
-            }
-            let query_bytes = query_bytes?;
-            let mut set = Picker::with_timeout(options.timeout);
-            for server in servers {
-                let bytes = query_bytes.clone();
-                let options = options.clone();
-                set.spawn(async move {
-                    let (server, options) = (&server, &options);
-                    let message = exchange_with_options(server, bytes, |wire| async move {
-                        exchange_upstream(server, &wire, options).await
-                    })
-                    .await?;
-                    acceptable_upstream_answer(message)
-                });
-            }
-            first_upstream_answer(set).await
-        }
-    }
-
     fn upstream_options(&self) -> UpstreamOptions {
         let dial_options = self
             .bootstrap
@@ -1480,6 +1460,50 @@ impl DnsResolver {
             host_router: self.host_router.get().cloned(),
             system_dns: self.system_dns.clone(),
         }
+    }
+}
+
+/// The configured upstream list and the original wire query are shared by
+/// concurrent resolver tasks and the optional single background retry.
+struct UpstreamRace {
+    servers: Vec<NameServer>,
+    synthetic: Option<Message>,
+    wire: Result<Vec<u8>, String>,
+    options: UpstreamOptions,
+}
+
+impl UpstreamRace {
+    fn new(servers: &[NameServer], query: &Message, options: UpstreamOptions) -> Self {
+        Self {
+            synthetic: synthetic_response(servers, query),
+            servers: servers.to_vec(),
+            wire: query.to_bytes().map_err(|error| error.to_string()),
+            options,
+        }
+    }
+
+    async fn run(self: Arc<Self>) -> Result<Message, DnsError> {
+        if let Some(response) = self.synthetic.as_ref() {
+            return Ok(response.clone());
+        }
+        let wire = self
+            .wire
+            .as_ref()
+            .map_err(|error| DnsError::Proto(error.clone()))?;
+        let mut set = Picker::with_timeout(self.options.timeout);
+        for index in 0..self.servers.len() {
+            let race = self.clone();
+            let bytes = wire.clone();
+            set.spawn(async move {
+                let (server, options) = (&race.servers[index], &race.options);
+                let message = exchange_with_options(server, bytes, |wire| async move {
+                    exchange_upstream(server, &wire, options).await
+                })
+                .await?;
+                acceptable_upstream_answer(message)
+            });
+        }
+        first_upstream_answer(set).await
     }
 }
 
@@ -1706,29 +1730,33 @@ async fn bootstrap_lookup(
     let (response, _) = options
         .bootstrap
         .cache
-        .exchange(query, || {
+        .exchange_retrying(query, || {
             let mut options = options.clone();
             options.bootstrap_query = true;
-            async move {
-                let mut set = Picker::with_timeout(options.timeout);
-                for server in &options.bootstrap.servers {
-                    let addr = server.socket_addr();
-                    if addr.is_none() && server.protocol != NameServerProtocol::System {
-                        continue;
+            move || {
+                let options = options.clone();
+                let wire = wire.clone();
+                async move {
+                    let mut set = Picker::with_timeout(options.timeout);
+                    for server in &options.bootstrap.servers {
+                        let addr = server.socket_addr();
+                        if addr.is_none() && server.protocol != NameServerProtocol::System {
+                            continue;
+                        }
+                        let server = server.clone();
+                        let wire = wire.clone();
+                        let options = options.clone();
+                        set.spawn(async move {
+                            let (server, options) = (&server, &options);
+                            let message = exchange_with_options(server, wire, |wire| async move {
+                                exchange_upstream_at(server, &wire, options, addr.as_slice()).await
+                            })
+                            .await?;
+                            acceptable_upstream_answer(message)
+                        });
                     }
-                    let server = server.clone();
-                    let wire = wire.clone();
-                    let options = options.clone();
-                    set.spawn(async move {
-                        let (server, options) = (&server, &options);
-                        let message = exchange_with_options(server, wire, |wire| async move {
-                            exchange_upstream_at(server, &wire, options, addr.as_slice()).await
-                        })
-                        .await?;
-                        acceptable_upstream_answer(message)
-                    });
+                    first_upstream_answer(set).await
                 }
-                first_upstream_answer(set).await
             }
         })
         .await?;

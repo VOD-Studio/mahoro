@@ -2,12 +2,15 @@
 """Verify first successful upstream, cancellation and first-error DNS diagnostics."""
 
 import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import errno
 from pathlib import Path
 import runpy
 import socketserver
 import struct
+import threading
 import time
 
 
@@ -48,6 +51,67 @@ class Upstream(socketserver.BaseRequestHandler):
         except OSError as error:
             if error.errno != errno.EBADF:
                 raise
+
+
+class RetryUpstream(socketserver.BaseRequestHandler):
+    def handle(self):
+        wire, reply = self.request
+        name = wire[13:13 + wire[12]].decode()
+        with self.server.lock:
+            self.server.seen[name] += 1
+            count = self.server.seen[name]
+        if name == "shared":
+            self.server.shared.set()
+            assert self.server.release.wait(5)
+        if name == "retry" and count == 2:
+            answer = dns["response"](wire, FAST_A)
+        else:
+            end = wire.index(b"\0", 12) + 5
+            answer = wire[:2] + struct.pack("!5H", 0x8182, 1, 0, 0, 0) + wire[12:end]
+        reply.sendto(answer, self.client_address)
+
+
+def exercise_retries(binary):
+    ctl, mixed = free_ports(2)
+    server = socketserver.ThreadingUDPServer((LOOPBACK, 0), RetryUpstream)
+    server.seen = Counter()
+    server.lock = threading.Lock()
+    server.shared = threading.Event()
+    server.release = threading.Event()
+    config = f"""
+mixed-port: {mixed}
+mode: direct
+dns:
+  enable: true
+  nameserver: [{LOOPBACK}:{server.server_address[1]}]
+  default-nameserver: [{LOOPBACK}:{server.server_address[1]}]
+"""
+    with serving(server), daemon(binary, config, ctl, mixed):
+        def query(label):
+            return request(ctl, "GET", f"/dns/query?name={label}.example.test&type=A")
+
+        for label in ("retry", "always-fail"):
+            assert query(label)[0] == 500
+        # Observe the server before asking again. The retry is independent
+        # of later clients and a successful retry populates the cache.
+        for _ in range(100):
+            with server.lock:
+                if server.seen["retry"] == server.seen["always-fail"] == 2:
+                    break
+            time.sleep(0.02)
+        else:
+            raise AssertionError((binary, server.seen))
+        status, _, body = query("retry")
+        assert status == 200 and [record["data"] for record in body["Answer"]] == [FAST_A], body
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            waiters = [workers.submit(query, "shared") for _ in range(4)]
+            assert server.shared.wait(4)
+            time.sleep(0.25)
+            server.release.set()
+            assert all(waiter.result()[0] == 500 for waiter in waiters)
+        time.sleep(0.2)
+        with server.lock:
+            assert server.seen == {"retry": 2, "always-fail": 2, "shared": 1}, server.seen
 
 
 def exercise(binary, endpoints):
@@ -94,7 +158,8 @@ def main():
                              ("front door", args.front_door)):
             if binary is not None:
                 exercise(str(binary.resolve()), endpoints)
-                print(f"{name} DNS upstream selection: 6/6")
+                exercise_retries(str(binary.resolve()))
+                print(f"{name} DNS upstream selection and retries 9/9")
 
 
 if __name__ == "__main__":

@@ -408,11 +408,15 @@ impl RunningDevice {
         // nameserver. Scope cached answers to this device generation.
         let (response, _) = self
             .peer_dns
-            .exchange(&key, || {
+            .exchange_retrying(&key, || {
                 let runtime = self.clone();
-                let mut request = Message::query();
-                request.add_query(key.clone());
-                async move { Ok(runtime.exchange_dns(&request).await?) }
+                let key = key.clone();
+                move || {
+                    let runtime = runtime.clone();
+                    let mut request = Message::query();
+                    request.add_query(key.clone());
+                    async move { Ok(runtime.exchange_dns(&request).await?) }
+                }
             })
             .await
             .map_err(io::Error::other)?;
