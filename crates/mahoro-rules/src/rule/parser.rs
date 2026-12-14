@@ -142,8 +142,8 @@ pub fn parse_rule_with_subrules(
         "NETWORK" => Arc::new(NetworkTypeRule::new(payload, target)?),
         "UID" => Arc::new(UidRule::new(payload, target)?),
         "IN-TYPE" => Arc::new(InTypeRule::new(payload, target)?),
-        "IN-USER" => Arc::new(InUserRule::new(payload, target)),
-        "IN-NAME" => Arc::new(InNameRule::new(payload, target)),
+        "IN-USER" => Arc::new(InUserRule::new(payload, target)?),
+        "IN-NAME" => Arc::new(InNameRule::new(payload, target)?),
         "REMATCH-NAME" => Arc::new(RematchNameRule::new(payload, target)?),
         "SUB-RULE" => Arc::new(LogicRule::new_sub_rule(payload, target, sub_rules)?),
         "AND" => Arc::new(LogicRule::new_and(payload, target)?),
@@ -169,6 +169,33 @@ mod tests {
 
     use super::parse_rule_line;
     use crate::rule::{Rule, RuleMatchHelper, RuleWrapper};
+
+    #[test]
+    fn inbound_lists_preserve_display_payloads_and_trim_match_values() {
+        let mut metadata = Metadata {
+            in_name: "Bar".into(),
+            in_user: "Alice".into(),
+            ..Metadata::default()
+        };
+        let mut helper = RuleMatchHelper::default();
+        let kinds = parse_rule_line("IN-TYPE,socks / http,DIRECT", None).unwrap();
+        assert_eq!(kinds.payload(), "SOCKS / HTTP");
+        for kind in [InboundType::Socks4, InboundType::Socks5, InboundType::Http] {
+            metadata.inbound_type = kind;
+            assert!(kinds.matches(&mut metadata, &mut helper).0);
+        }
+        metadata.inbound_type = InboundType::Https;
+        assert!(!kinds.matches(&mut metadata, &mut helper).0);
+        for (kind, value) in [("NAME", "Foo / Bar"), ("USER", "Alice / Bob")] {
+            let rule = parse_rule_line(&format!("IN-{kind},{value},DIRECT"), None).unwrap();
+            assert_eq!(rule.payload(), value);
+            assert!(rule.matches(&mut metadata, &mut helper).0);
+        }
+        for field in ["type", "name", "user"] {
+            let err = parse_rule_line(&format!("in-{field},bad / / x,DIRECT"), None).unwrap_err();
+            assert_eq!(err.to_string(), format!("in {field} couldn't be empty"));
+        }
+    }
 
     #[test]
     fn parses_and_matches_all_core_and_logic_rule_types() {

@@ -21,8 +21,9 @@ use mahoro_outbound::outbound::{
     validate_ssh, validate_tailscale, validate_trusttunnel,
 };
 use mahoro_rules::cidr::IpPrefix;
-use mahoro_rules::rule::parser::parse_rule_line;
-use mahoro_rules::rule::{RuleError, RuleRef};
+use mahoro_rules::rule::RuleRef;
+use mahoro_rules::rule::logic::SubRulesMap;
+use mahoro_rules::rule::parser::{parse_rule_payload, parse_rule_with_subrules};
 use mahoro_transport::hysteria2::GeckoPacketSize;
 use serde::{Deserialize, Deserializer, de::Error as _};
 
@@ -1202,83 +1203,58 @@ fn parse_with_home(buf: &[u8], home: Option<&Path>) -> Result<ValidatedConfig, C
         }
     }
 
-    let check_rule_providers = |rule: &RuleRef, location: &str, index: usize, line: &str| {
-        for name in rule.provider_names() {
-            if !raw.rule_providers.contains_key(&name) {
-                return Err(ConfigError::Validation(format!(
-                    "{location}[{index}] [{line}] error: rule set [{name}] not found"
-                )));
+    // The default group is synthesized after the user-supplied proxies and
+    // groups. It is available as a target even without a GLOBAL declaration.
+    adapters.insert("GLOBAL".to_owned());
+    let compile = |lines: &[String], location: &str, chains: Option<&SubRulesMap>| {
+        let mut rules = Vec::with_capacity(lines.len());
+        for (index, line) in lines.iter().enumerate() {
+            let diagnostic = |message: String| {
+                ConfigError::ReferenceDiagnostic(format!(
+                    "{location}[{index}] [{line}] error: {message}"
+                ))
+            };
+            let (kind, payload, target, params) = parse_rule_payload(line, true);
+            if target.is_empty() {
+                return Err(diagnostic("format invalid".into()));
             }
+            // Mihomo checks the target before parsing the payload. A
+            // SUB-RULE can reference a chain declared later in the file.
+            if !adapters.contains(&target) {
+                if kind != "SUB-RULE" {
+                    return Err(diagnostic(format!("proxy [{target}] not found")));
+                }
+                if !raw.sub_rules.contains_key(&target) {
+                    return Err(diagnostic(format!("sub-rule [{target}] not found")));
+                }
+            }
+            let rule = parse_rule_with_subrules(&kind, &payload, &target, &params, chains.cloned())
+                .map_err(|e| diagnostic(e.to_string()))?;
+            for name in rule.provider_names() {
+                if !raw.rule_providers.contains_key(&name) {
+                    return Err(diagnostic(format!("rule set [{name}] not found")));
+                }
+            }
+            rules.push(rule);
         }
-        Ok(())
+        Ok(rules)
     };
-
-    // Compile sub-rules first so top-level SUB-RULE entries can reference them.
-    let mut sub_map: HashMap<String, Vec<RuleRef>> = HashMap::new();
+    let mut sub_map = HashMap::new();
     for (name, lines) in &raw.sub_rules {
         if name.is_empty() {
             return Err(ConfigError::ReferenceDiagnostic(
                 "sub-rule name is empty".to_owned(),
             ));
         }
-        let mut parsed_chain = Vec::with_capacity(lines.len());
-        for (index, line) in lines.iter().enumerate() {
-            let rule = parse_rule_line(line, None).map_err(|error| match error {
-                RuleError::EmptyRematchName
-                | RuleError::InvalidRange(_)
-                | RuleError::UidUnsupported => ConfigError::ReferenceDiagnostic(format!(
-                    "sub-rules[{name}][{index}] [{line}] error: {error}"
-                )),
-                _ => ConfigError::Validation(format!("sub-rule [{name}] {line}: {error}")),
-            })?;
-            let target = rule.adapter();
-            if rule.rule_type() == mahoro_common::constant::RuleType::SubRules
-                && !raw.sub_rules.contains_key(target)
-            {
-                return Err(ConfigError::ReferenceDiagnostic(format!(
-                    "sub-rules[{name}][{index}] [{line}] error: sub-rule [{target}] not found"
-                )));
-            }
-            check_rule_providers(&rule, name, index, line)?;
-            parsed_chain.push(rule);
-        }
-        sub_map.insert(name.clone(), parsed_chain);
+        let chain = compile(lines, &format!("sub-rules[{name}]"), None)?;
+        sub_map.insert(name.clone(), chain);
     }
     validate_sub_rule_references(&sub_map)?;
     let sub_rules = Arc::new(sub_map);
-
-    // Compile & validate top-level rules.
-    let mut rules = Vec::with_capacity(raw.rules.len());
-    for (index, line) in raw.rules.iter().enumerate() {
-        let rule =
-            parse_rule_line(line, Some(Arc::clone(&sub_rules))).map_err(|error| match error {
-                RuleError::EmptyRematchName
-                | RuleError::InvalidRange(_)
-                | RuleError::UidUnsupported => ConfigError::ReferenceDiagnostic(format!(
-                    "rules[{index}] [{line}] error: {error}"
-                )),
-                _ => ConfigError::Validation(format!("rule [{line}]: {error}")),
-            })?;
-        if rule.rule_type() == mahoro_common::constant::RuleType::SubRules {
-            if !sub_rules.contains_key(rule.adapter()) {
-                return Err(ConfigError::Validation(format!(
-                    "sub-rule [{}] not found",
-                    rule.adapter()
-                )));
-            }
-        } else if !adapters.contains(rule.adapter()) {
-            return Err(ConfigError::Validation(format!(
-                "Proxy [{}] not found",
-                rule.adapter()
-            )));
-        }
-        check_rule_providers(&rule, "rules", index, line)?;
-        rules.push(rule);
-    }
+    let rules = compile(&raw.rules, "rules", Some(&sub_rules))?;
 
     for tunnel in &tunnels {
-        if !tunnel.proxy.is_empty() && tunnel.proxy != "GLOBAL" && !adapters.contains(&tunnel.proxy)
-        {
+        if !tunnel.proxy.is_empty() && !adapters.contains(&tunnel.proxy) {
             return Err(ConfigError::ReferenceDiagnostic(format!(
                 "tunnel proxy {} not found",
                 tunnel.proxy
@@ -1322,7 +1298,7 @@ fn validate_sub_rule_references(chains: &HashMap<String, Vec<RuleRef>>) -> Resul
             }
             let target = rule.adapter();
             if !chains.contains_key(target) {
-                return Err(ConfigError::Validation(format!(
+                return Err(ConfigError::ReferenceDiagnostic(format!(
                     "sub-rule[{index}:{name}] error: [{target}] not found"
                 )));
             }
@@ -1350,6 +1326,36 @@ fn validate_sub_rule_references(chains: &HashMap<String, Vec<RuleRef>>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::parse_and_validate;
+
+    #[test]
+    fn validate_rule_targets_before_payloads_in_both_scopes() {
+        for (line, message) in [
+            ("MATCH", "format invalid"),
+            ("UNKNOWN,broken,Missing", "proxy [Missing] not found"),
+            ("UNKNOWN,broken,DIRECT", "unsupported rule type: UNKNOWN"),
+            ("RULE-SET,Absent,GLOBAL", "rule set [Absent] not found"),
+            ("IN-USER,alice//bob,DIRECT", "in user couldn't be empty"),
+            (
+                "NETWORK,icmp,REJECT",
+                "unsupported network type, only TCP/UDP",
+            ),
+        ] {
+            for (yaml, location) in [
+                ("rules", "rules"),
+                ("sub-rules:\n  local", "sub-rules[local]"),
+            ] {
+                let data = format!("{yaml}: ['MATCH,REJECT', '{line}']");
+                let Err(err) = parse_and_validate(data.as_bytes()) else {
+                    panic!("{data}")
+                };
+                assert_eq!(
+                    err.to_string(),
+                    format!("{location}[1] [{line}] error: {message}")
+                );
+            }
+        }
+        parse_and_validate(b"rules: ['MATCH,GLOBAL']").unwrap();
+    }
 
     #[test]
     fn listener_ports_decode_as_signed_integers_before_binding() {

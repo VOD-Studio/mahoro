@@ -278,7 +278,7 @@ impl IpCidrRule {
     ) -> Result<Self, RuleError> {
         let prefix: IpPrefix = payload
             .parse()
-            .map_err(|e| RuleError::InvalidPayload(format!("invalid ip-cidr {payload}: {e}")))?;
+            .map_err(|_| RuleError::InvalidPayload("payloadRule error".to_owned()))?;
         Ok(Self {
             raw: payload.to_owned(),
             range: prefix.to_range(),
@@ -343,7 +343,7 @@ impl IpSuffixRule {
     ) -> Result<Self, RuleError> {
         let prefix: IpPrefix = payload
             .parse()
-            .map_err(|_| RuleError::InvalidPayload(format!("invalid ip-suffix: {payload}")))?;
+            .map_err(|_| RuleError::InvalidPayload("payloadRule error".to_owned()))?;
         let ip_bytes = match prefix.addr() {
             IpAddr::V4(v4) => v4.octets().to_vec(),
             IpAddr::V6(v6) => v6.octets().to_vec(),
@@ -702,6 +702,22 @@ impl Rule for DscpRule {
     }
 }
 
+fn inbound_values<'a>(payload: &'a str, field: &str) -> Result<Vec<&'a str>, RuleError> {
+    payload
+        .split('/')
+        .map(|s| {
+            let value = s.trim();
+            if value.is_empty() {
+                Err(RuleError::InvalidPayload(format!(
+                    "in {field} couldn't be empty"
+                )))
+            } else {
+                Ok(value)
+            }
+        })
+        .collect()
+}
+
 /// `IN-USER,<user1/user2>,<adapter>`
 #[derive(Debug)]
 pub struct InUserRule {
@@ -711,14 +727,16 @@ pub struct InUserRule {
 }
 
 impl InUserRule {
-    #[must_use]
-    pub fn new(payload: &str, adapter: &str) -> Self {
-        let users = payload.split('/').map(str::to_owned).collect();
-        Self {
+    pub fn new(payload: &str, adapter: &str) -> Result<Self, RuleError> {
+        let users = inbound_values(payload, "user")?
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        Ok(Self {
             raw: payload.to_owned(),
             users,
             adapter: adapter.to_owned(),
-        }
+        })
     }
 }
 
@@ -754,14 +772,16 @@ pub struct InNameRule {
 }
 
 impl InNameRule {
-    #[must_use]
-    pub fn new(payload: &str, adapter: &str) -> Self {
-        let names = payload.split('/').map(str::to_owned).collect();
-        Self {
+    pub fn new(payload: &str, adapter: &str) -> Result<Self, RuleError> {
+        let names = inbound_values(payload, "name")?
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        Ok(Self {
             raw: payload.to_owned(),
             names,
             adapter: adapter.to_owned(),
-        }
+        })
     }
 }
 
@@ -799,12 +819,16 @@ pub struct InTypeRule {
 impl InTypeRule {
     pub fn new(payload: &str, adapter: &str) -> Result<Self, RuleError> {
         let mut types = Vec::new();
-        for part in payload.split('/') {
-            let parsed = InboundType::parse(part.trim()).map_err(RuleError::InvalidPayload)?;
-            types.push(parsed);
+        for part in inbound_values(payload, "type")? {
+            let upper = part.to_uppercase();
+            if upper == "SOCKS" {
+                types.extend([InboundType::Socks4, InboundType::Socks5]);
+            } else {
+                types.push(InboundType::parse(&upper).map_err(RuleError::InvalidPayload)?);
+            }
         }
         Ok(Self {
-            raw: payload.to_owned(),
+            raw: payload.to_uppercase(),
             types,
             adapter: adapter.to_owned(),
         })
@@ -922,9 +946,9 @@ impl NetworkTypeRule {
             "TCP" => Network::Tcp,
             "UDP" => Network::Udp,
             _ => {
-                return Err(RuleError::InvalidPayload(format!(
-                    "invalid network type: {payload}"
-                )));
+                return Err(RuleError::InvalidPayload(
+                    "unsupported network type, only TCP/UDP".to_owned(),
+                ));
             }
         };
         Ok(Self {
