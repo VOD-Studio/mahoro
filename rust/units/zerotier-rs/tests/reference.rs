@@ -373,3 +373,126 @@ fn network_config_interoperates_with_legacy_and_signed_fragmented_updates() {
         Change::default()
     );
 }
+
+#[test]
+#[ignore = "requires pinned local zerotier-reference fixture"]
+fn ethernet_rules_decisions_and_trace_nibbles_match_the_reference() {
+    use zerotier_rs::{
+        config::Config,
+        credential::Rule,
+        iplink::{Frame, Mac},
+        rules::Context,
+    };
+    let mut vectors = Vec::new();
+    let mut v4 = vec![0; 40];
+    v4[..2].copy_from_slice(&[0x45, 8]);
+    v4[9] = 6;
+    v4[12..20].copy_from_slice(&[192, 0, 2, 103, 198, 51, 100, 5]);
+    v4[20..24].copy_from_slice(&[1, 187, 0, 80]);
+    v4[33] = 2;
+    let mut v6 = vec![0; 72];
+    v6[..2].copy_from_slice(&[0x60, 128]);
+    v6[8..24].copy_from_slice(
+        &"2001:db8::1"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap()
+            .octets(),
+    );
+    v6[40] = 17;
+    v6[48..52].copy_from_slice(&[1, 187, 0, 80]);
+    let mut ndp = v6.clone();
+    ndp[6] = 58;
+    ndp[40] = 135;
+    let frames = [
+        (0x0800, v4),
+        (0x86dd, v6),
+        (0x86dd, ndp),
+        (0x806, vec![0; 28]),
+        (0x86dd, vec![0; 4]),
+    ];
+    for kind in 0..=63u8 {
+        let value = match kind {
+            2..=4 => vec![0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 17],
+            6 => vec![6],
+            24 | 25 => vec![0, 0, 0, 0, 1],
+            26 => vec![0, 0],
+            27 | 28 => vec![0],
+            29 | 30 => vec![2, 3, 4, 5, 6, 7],
+            31 | 32 => vec![192, 0, 2, 0, 24],
+            33 | 34 => vec![0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64],
+            35 => vec![0xff, 8, 8],
+            36 => vec![6],
+            37 => vec![8, 0],
+            38 => vec![135, 0, 1],
+            39 | 40 | 42 => vec![0, 50, 0, 90],
+            41 => vec![0x10, 0, 0, 0, 0, 0, 0, 0],
+            43 => vec![255; 4],
+            44..=50 => vec![0, 0, 0, 12, 0, 0, 0, 45],
+            51 => vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0x87],
+            _ => vec![],
+        };
+        for (ether, data) in &frames {
+            for variant in 0..8 {
+                let mut rules = vec![kind | ((variant & 3) << 6), value.len() as u8];
+                rules.extend_from_slice(&value);
+                rules.extend_from_slice(if variant & 2 == 0 {
+                    &[0, 0, 1, 0]
+                } else {
+                    &[1, 0, 5, 0]
+                });
+                vectors.push(json!({"Rules":hex::encode(rules),"Data":hex::encode(data),"EtherType":ether,"Remote":variant&1!=0,"Inbound":variant&2!=0,"Grant":variant&4!=0,"Expired":variant==7}));
+            }
+        }
+    }
+    let fixture = reference(&json!({"Case":"config","Rules":vectors}));
+    let cfg = &fixture["config"];
+    let mut config =
+        Config::parse(&hex::decode(cfg["dictionary"].as_str().unwrap()).unwrap()).unwrap();
+    let expected = fixture["rules"].as_array().unwrap();
+    assert_eq!(expected.len(), vectors.len());
+    for (v, expected) in vectors.iter().zip(expected) {
+        let bytes = |key: &str| hex::decode(v[key].as_str().unwrap()).unwrap();
+        config.rules = Rule::parse(&bytes("Rules")).unwrap();
+        config.timestamp = if v["Expired"] == true { 200 } else { 100 };
+        let frame = Frame {
+            network_id: config.link.network_id,
+            source: Mac(0x020304050607),
+            destination: Mac::BROADCAST,
+            ether_type: v["EtherType"].as_u64().unwrap() as u16,
+            payload: bytes("Data"),
+        };
+        let ctx = Context {
+            inbound: v["Inbound"] == true,
+            trace: true,
+            source: 1,
+            destination: 2,
+            ownership: &config.ownership,
+            local_tags: &config.tags,
+            remote_tags: if v["Remote"] == true {
+                &config.tags
+            } else {
+                &[]
+            },
+            capabilities: if v["Grant"] == true {
+                &config.capabilities
+            } else {
+                &[]
+            },
+            super_accept: false,
+        };
+        let d = config.filter(&frame, ctx);
+        let tee = d.tees.first();
+        let actual = json!([
+            d.action as u8,
+            d.super_accept,
+            tee.map_or(0, |t| t.target),
+            tee.map_or(0, |t| t.length),
+            tee.is_some_and(|t| t.watch),
+            d.redirect,
+            d.priority,
+            hex::encode(&d.log[..4]),
+            d.capability.unwrap_or(0)
+        ]);
+        assert_eq!(actual, *expected, "{v}");
+    }
+}

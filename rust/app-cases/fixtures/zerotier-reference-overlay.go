@@ -120,3 +120,42 @@ func MahoroConfig(issuer, member Identity) map[string]string {
 	}
 	return result
 }
+
+type MahoroRule struct {
+	Data, Rules                     string
+	EtherType                       uint16
+	Inbound, Remote, Grant, Expired bool
+}
+
+func MahoroRules(issuer, member Identity, vectors []MahoroRule) []any {
+	fixture := MahoroConfig(issuer, member)
+	raw, _ := hex.DecodeString(fixture["dictionary"])
+	cfg, err := ParseNetworkConfig(raw)
+	if err != nil {
+		panic(err)
+	}
+	result := make([]any, 0, len(vectors))
+	for _, vector := range vectors {
+		rules, _ := hex.DecodeString(vector.Rules)
+		cfg.Rules, err = ParseNetworkRules(rules)
+		if err != nil {
+			panic(err)
+		}
+		cfg.Timestamp = 100
+		if vector.Expired {
+			cfg.Timestamp = 200
+		}
+		payload, _ := hex.DecodeString(vector.Data)
+		frame := Frame{NetworkID: cfg.NetworkID, Source: NewMAC(0x020304050607), Destination: NewMAC(0xffffffffffff), EtherType: vector.EtherType, Payload: payload}
+		ctx := frameRuleContext{inbound: vector.Inbound, traceRules: true, sourceZT: NewAddress(1), destinationZT: NewAddress(2), ownership: cfg.Ownership, localTags: cfg.Tags}
+		if vector.Remote {
+			ctx.remoteTags = cfg.Tags
+		}
+		if vector.Grant {
+			ctx.capabilities = cfg.Capabilities
+		}
+		d := cfg.filterFrame(frame, ctx)
+		result = append(result, []any{d.result, d.super, d.tee.Uint64(), d.teeLength, d.watch, d.redirect.Uint64(), d.qosBucket, hex.EncodeToString(d.ruleLog[:4]), d.matchingCapabilityID})
+	}
+	return result
+}

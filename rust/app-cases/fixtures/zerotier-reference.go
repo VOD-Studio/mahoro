@@ -32,6 +32,7 @@ func identity(text string) zt.Identity {
 func main() {
 	var request struct {
 		Local, Peer, Message, Case string
+		Rules                      []zt.MahoroRule
 		Fragments                  []struct {
 			Data string
 			MTU  int
@@ -60,6 +61,9 @@ func main() {
 	}
 	if request.Case == "config" {
 		results["config"] = zt.MahoroConfig(local, peer)
+	}
+	if len(request.Rules) > 0 {
+		results["rules"] = zt.MahoroRules(local, peer, request.Rules)
 	}
 	if request.Case == "world" {
 		builtin, err := zt.DefaultPlanet()
