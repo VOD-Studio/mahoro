@@ -1,4 +1,5 @@
 mod kcptun;
+mod transport_options;
 
 pub use kcptun::{KcptunServerOptions, NamedKcptun};
 
@@ -356,11 +357,15 @@ pub enum ShadowTls {
     V1(ShadowTlsHandshake),
     V2(ShadowTlsV2),
     V3(ShadowTlsV3),
+    Unsupported(i64),
 }
 
 impl ShadowTls {
     pub fn validate(&self) -> Result<(), String> {
         let (handshake, by_server_name, requires_default) = match self {
+            Self::Unsupported(version) => {
+                return Err(format!("shadow-tls: unknown protocol version: {version}"));
+            }
             Self::V1(handshake) => (handshake, None, true),
             Self::V2(options) => (&options.handshake, Some(&options.by_server_name), true),
             Self::V3(options) => {
@@ -401,7 +406,6 @@ pub enum NamedProxyProtocol {
     },
     Trojan {
         allow_insecure: bool,
-        extra_transport: bool,
     },
     AnyTls {
         allow_insecure: bool,
@@ -409,11 +413,8 @@ pub enum NamedProxyProtocol {
     },
     Vless {
         allow_insecure: bool,
-        extra_transport: bool,
     },
-    Vmess {
-        extra_transport: bool,
-    },
+    Vmess,
     Shadowsocks {
         udp: bool,
         extra_transport: bool,
@@ -456,13 +457,12 @@ impl NamedProxyConfig {
         let is_tuic = kind == "tuic";
         let is_trusttunnel = kind == "trusttunnel";
         let is_realm = kind == "hysteria2-realm";
-        let supports_reality = matches!(
-            kind,
-            "http" | "socks" | "mixed" | "trojan" | "vless" | "vmess"
-        );
         let mut errors = Vec::new();
-        let reality = if supports_reality {
-            collect_error(&mut errors, decode_reality(fields.get("reality-config")))
+        let mut reality = if matches!(kind, "http" | "socks" | "mixed") {
+            collect_error(
+                &mut errors,
+                transport_options::reality(fields.get("reality-config")),
+            )
         } else {
             None
         };
@@ -497,9 +497,29 @@ impl NamedProxyConfig {
         let mut mkcp = None;
         let mut mekya = None;
         let mut mux = MuxOptions::default();
-        let mut shadow_tls = None;
-        let mut jls = None;
-        let mut restls = None;
+        let mut tls = RawTls::default();
+        let mut security_errors = Vec::new();
+        let (shadow_tls, restls, jls) =
+            if trojan || is_vless || is_vmess || is_anytls || is_shadowsocks || is_snell {
+                (
+                    collect_error(
+                        &mut security_errors,
+                        transport_options::shadow_tls(fields.get("shadow-tls")),
+                    ),
+                    collect_error(
+                        &mut security_errors,
+                        transport_options::restls(fields.get("res-tls")),
+                    ),
+                    collect_error(
+                        &mut security_errors,
+                        transport_options::jls(fields.get("jls-config")),
+                    ),
+                )
+            } else {
+                (None, None, None)
+            };
+        let unsupported_layer =
+            !security_errors.is_empty() || matches!(shadow_tls, Some(ShadowTls::Unsupported(_)));
         let mut tlsmirror = None;
         let mut shadowsocks = None;
         let mut snell = None;
@@ -556,30 +576,70 @@ impl NamedProxyConfig {
         } else if is_realm {
             realm = collect_error(&mut errors, super::NamedRealm::decode(&fields).map(Some));
             NamedProxyProtocol::Realm
-        } else if trojan {
-            trojan_ss = collect_error(
-                &mut errors,
-                TrojanSsOptions::parse(fields.get("ss-option"), "ss-option"),
-            );
-            let allow_insecure =
-                collect_error(&mut errors, decode_flag(&fields, "allow-insecure", false));
+        } else if trojan || is_vless || is_vmess {
+            // Match the declaration order of the three proxy listener options,
+            // including validation of nested options when the layer is disabled.
+            if is_vless {
+                let entries = collect_error(
+                    &mut errors,
+                    decode_user_fields(
+                        fields.get("users"),
+                        ["username", "uuid", "flow"],
+                        &["uuid"],
+                    ),
+                );
+                for [username, uuid, flow] in entries.unwrap_or_default() {
+                    vless_users.push(NamedVlessUser {
+                        uuid: *map_uuid(&uuid).as_bytes(),
+                        username,
+                        flow,
+                    });
+                }
+                vless_decryption = collect_error(
+                    &mut errors,
+                    decode_text(&fields, "decryption", "decryption"),
+                );
+            } else if is_vmess {
+                vmess_users = collect_error(&mut errors, decode_vmess_users(fields.get("users")));
+            }
             websocket_path = collect_error(&mut errors, decode_text(&fields, "ws-path", "ws-path"));
+            if is_vless {
+                xhttp = collect_error(
+                    &mut errors,
+                    transport_options::xhttp(fields.get("xhttp-config")),
+                );
+            }
             grpc_service_name = collect_error(
                 &mut errors,
                 decode_text(&fields, "grpc-service-name", "grpc-service-name"),
             );
+            tls = decode_tls(&fields, &mut errors);
+            let allow_insecure = !is_vmess
+                && collect_error(&mut errors, decode_flag(&fields, "allow-insecure", false));
+            errors.extend(security_errors);
+            reality = collect_error(
+                &mut errors,
+                transport_options::reality(fields.get("reality-config")),
+            );
+            if is_vmess {
+                tlsmirror = collect_error(
+                    &mut errors,
+                    decode_tlsmirror(fields.get("tlsmirror-config")),
+                );
+                mekya = collect_error(&mut errors, decode_mekya(fields.get("mekya-config")));
+                mkcp = collect_error(&mut errors, decode_mkcp(fields.get("mkcp-config")));
+            }
             mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
-            shadow_tls = parse_shadow_tls(fields.get("shadow-tls"));
-            jls = parse_jls(fields.get("jls-config"));
-            restls = parse_restls(fields.get("res-tls"));
-            NamedProxyProtocol::Trojan {
-                allow_insecure,
-                extra_transport: tls_proxy_needs_extra_transport(
-                    &fields,
-                    shadow_tls.is_some(),
-                    jls.is_some(),
-                    restls.is_some(),
-                ),
+            if trojan {
+                trojan_ss = collect_error(
+                    &mut errors,
+                    TrojanSsOptions::parse(fields.get("ss-option"), "ss-option"),
+                );
+                NamedProxyProtocol::Trojan { allow_insecure }
+            } else if is_vless {
+                NamedProxyProtocol::Vless { allow_insecure }
+            } else {
+                NamedProxyProtocol::Vmess
             }
         } else if is_anytls {
             let allow_insecure =
@@ -588,96 +648,9 @@ impl NamedProxyConfig {
                 &mut errors,
                 decode_text(&fields, "padding-scheme", "padding-scheme"),
             );
-            shadow_tls = parse_shadow_tls(fields.get("shadow-tls"));
-            jls = parse_jls(fields.get("jls-config"));
-            restls = parse_restls(fields.get("res-tls"));
             NamedProxyProtocol::AnyTls {
                 allow_insecure,
-                extra_transport: encrypted_transport_needed(
-                    &fields,
-                    shadow_tls.is_some(),
-                    jls.is_some(),
-                    restls.is_some(),
-                ),
-            }
-        } else if is_vless {
-            let allow_insecure =
-                collect_error(&mut errors, decode_flag(&fields, "allow-insecure", false));
-            let entries = collect_error(
-                &mut errors,
-                decode_user_fields(fields.get("users"), ["username", "uuid", "flow"], &["uuid"]),
-            );
-            for [username, uuid, flow] in entries.unwrap_or_default() {
-                vless_users.push(NamedVlessUser {
-                    uuid: *map_uuid(&uuid).as_bytes(),
-                    username,
-                    flow,
-                });
-            }
-            websocket_path = collect_error(&mut errors, decode_text(&fields, "ws-path", "ws-path"));
-            grpc_service_name = collect_error(
-                &mut errors,
-                decode_text(&fields, "grpc-service-name", "grpc-service-name"),
-            );
-            vless_decryption = collect_error(
-                &mut errors,
-                decode_text(&fields, "decryption", "decryption"),
-            );
-            mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
-            shadow_tls = parse_shadow_tls(fields.get("shadow-tls"));
-            jls = parse_jls(fields.get("jls-config"));
-            restls = parse_restls(fields.get("res-tls"));
-            let xhttp_enabled = !valid_optional_map(fields.get("xhttp-config"), |options| {
-                ["path", "host", "mode"].into_iter().all(|key| {
-                    options
-                        .get_string_opt(key)
-                        .is_ok_and(|value| value.is_none_or(|text| text.is_empty()))
-                })
-            });
-            if xhttp_enabled && let Some(DynValue::Map(options)) = fields.get("xhttp-config") {
-                xhttp = Some(collect_error(
-                    &mut errors,
-                    mahoro_transport::xhttp::Config::decode(
-                        &StructureDecoder::new_proxy_or_inbound(options),
-                        mahoro_transport::xhttp::Side::Server,
-                    )
-                    .map_err(|error| format!("xhttp-config: {error}")),
-                ));
-            }
-            NamedProxyProtocol::Vless {
-                allow_insecure,
-                extra_transport: (xhttp_enabled && xhttp.is_none())
-                    || tls_proxy_needs_extra_transport(
-                        &fields,
-                        shadow_tls.is_some(),
-                        jls.is_some(),
-                        restls.is_some(),
-                    ),
-            }
-        } else if is_vmess {
-            vmess_users = collect_error(&mut errors, decode_vmess_users(fields.get("users")));
-            mkcp = collect_error(&mut errors, decode_mkcp(fields.get("mkcp-config")));
-            mekya = collect_error(&mut errors, decode_mekya(fields.get("mekya-config")));
-            websocket_path = collect_error(&mut errors, decode_text(&fields, "ws-path", "ws-path"));
-            grpc_service_name = collect_error(
-                &mut errors,
-                decode_text(&fields, "grpc-service-name", "grpc-service-name"),
-            );
-            mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
-            shadow_tls = parse_shadow_tls(fields.get("shadow-tls"));
-            jls = parse_jls(fields.get("jls-config"));
-            restls = parse_restls(fields.get("res-tls"));
-            tlsmirror = collect_error(
-                &mut errors,
-                decode_tlsmirror(fields.get("tlsmirror-config")),
-            );
-            NamedProxyProtocol::Vmess {
-                extra_transport: tls_proxy_needs_extra_transport(
-                    &fields,
-                    shadow_tls.is_some(),
-                    jls.is_some(),
-                    restls.is_some(),
-                ),
+                extra_transport: unsupported_layer,
             }
         } else if is_shadowsocks {
             let method = collect_error(&mut errors, decode_text(&fields, "cipher", "cipher"));
@@ -688,17 +661,8 @@ impl NamedProxyConfig {
             let mut options = NamedShadowsocks::new(method, password.into_bytes(), users);
             let simple_obfs = parse_simple_obfs(fields.get("simple-obfs"));
             let kcptun = collect_error(&mut errors, NamedKcptun::decode(fields.get("kcp-tun")));
-            shadow_tls = parse_shadow_tls(fields.get("shadow-tls"));
-            jls = parse_jls(fields.get("jls-config"));
-            restls = parse_restls(fields.get("res-tls"));
-            let extra_transport = !options.is_supported()
-                || simple_obfs.is_err()
-                || encrypted_transport_needed(
-                    &fields,
-                    shadow_tls.is_some(),
-                    jls.is_some(),
-                    restls.is_some(),
-                );
+            let extra_transport =
+                !options.is_supported() || simple_obfs.is_err() || unsupported_layer;
             options.simple_obfs = simple_obfs.ok().flatten();
             // The embedded service is chosen before the pinned listener applies Kcptun.
             if !options.uses_embedded_listener() {
@@ -725,33 +689,23 @@ impl NamedProxyConfig {
                 mode,
                 obfs_mode,
             });
-            shadow_tls = parse_shadow_tls(fields.get("shadow-tls"));
-            jls = parse_jls(fields.get("jls-config"));
-            restls = parse_restls(fields.get("res-tls"));
             NamedProxyProtocol::Snell {
-                extra_transport: encrypted_transport_needed(
-                    &fields,
-                    shadow_tls.is_some(),
-                    jls.is_some(),
-                    restls.is_some(),
-                ),
+                extra_transport: unsupported_layer,
             }
         } else {
             NamedProxyProtocol::Http
         };
-        let mut text = |key| collect_error(&mut errors, decode_text(&fields, key, key));
-        let tls = if is_shadowsocks || is_snell || is_mieru || is_sudoku || is_shadowquic {
-            RawTls::default()
-        } else {
-            RawTls {
-                certificate: text("certificate"),
-                private_key: text("private-key"),
-                client_auth_type: text("client-auth-type"),
-                client_auth_cert: text("client-auth-cert"),
-                ech_key: text("ech-key"),
-                ..RawTls::default()
-            }
-        };
+        if !(is_shadowsocks
+            || is_snell
+            || is_mieru
+            || is_sudoku
+            || is_shadowquic
+            || trojan
+            || is_vless
+            || is_vmess)
+        {
+            tls = decode_tls(&fields, &mut errors);
+        }
         let required: &[&str] = if trojan || is_vless || is_vmess {
             &["name", "users"]
         } else if is_shadowquic {
@@ -927,339 +881,16 @@ fn parse_simple_obfs(value: Option<&DynValue>) -> Result<Option<String>, ()> {
     Ok(enable.then_some(mode))
 }
 
-fn tls_proxy_needs_extra_transport(
-    fields: &StructureDecoder<'_>,
-    native_shadow_tls: bool,
-    native_jls: bool,
-    native_restls: bool,
-) -> bool {
-    encrypted_transport_needed(fields, native_shadow_tls, native_jls, native_restls)
-}
-
-fn encrypted_transport_needed(
-    fields: &StructureDecoder<'_>,
-    native_shadow_tls: bool,
-    native_jls: bool,
-    native_restls: bool,
-) -> bool {
-    let unhandled_shadow_tls = !native_shadow_tls
-        && !valid_optional_map(fields.get("shadow-tls"), |shadow| {
-            disabled(shadow) && valid_shadow_tls(shadow)
-        });
-    unhandled_shadow_tls
-        || (!native_restls
-            && !valid_optional_map(fields.get("res-tls"), |restls| {
-                disabled(restls) && valid_restls(restls)
-            }))
-        || (!native_jls
-            && !valid_optional_map(fields.get("jls-config"), |jls| {
-                disabled(jls) && valid_jls(jls)
-            }))
-}
-
-// The reference validates the option's shape before deciding whether to start its
-// transport. Hand off enabled or malformed layers so they cannot become plain Trojan.
-fn disabled(fields: &StructureDecoder<'_>) -> bool {
-    fields.get("enable").is_some()
-        && matches!(fields.get_bool_opt("enable"), Ok(None | Some(false)))
-}
-
-fn parse_shadow_tls(value: Option<&DynValue>) -> Option<ShadowTls> {
-    let Some(DynValue::Map(layer)) = value else {
-        return None;
-    };
-    let fields = StructureDecoder::new_proxy_or_inbound(layer);
-    if !matches!(fields.get_bool_opt("enable"), Ok(Some(true))) || !valid_shadow_tls(&fields) {
-        return None;
+fn decode_tls(fields: &StructureDecoder<'_>, errors: &mut Vec<String>) -> RawTls {
+    let mut text = |key| collect_error(errors, decode_text(fields, key, key));
+    RawTls {
+        certificate: text("certificate"),
+        private_key: text("private-key"),
+        client_auth_type: text("client-auth-type"),
+        client_auth_cert: text("client-auth-cert"),
+        ech_key: text("ech-key"),
+        ..RawTls::default()
     }
-    let handshake = shadow_tls_handshake(fields.get("handshake"))?;
-    let version = fields.get_i64_opt("version").ok()?;
-    if version == Some(1) {
-        return Some(ShadowTls::V1(handshake));
-    }
-    let mut by_server_name = IndexMap::new();
-    if let Some(DynValue::Map(entries)) = fields.get("handshake-for-server-name") {
-        for (name, entry) in entries {
-            by_server_name.insert(name.clone(), shadow_tls_handshake(Some(entry))?);
-        }
-    }
-    match version {
-        Some(2) => Some(ShadowTls::V2(ShadowTlsV2 {
-            password: decode_text(&fields, "password", "password").ok()?,
-            handshake,
-            by_server_name,
-        })),
-        Some(3) => {
-            let mut users = Vec::new();
-            if let Some(DynValue::Seq(entries)) = fields.get("users") {
-                for user in entries {
-                    users.push(if let DynValue::Map(user) = user {
-                        let user = StructureDecoder::new_proxy_or_inbound(user);
-                        ShadowTlsUser {
-                            name: decode_text(&user, "name", "name").ok()?,
-                            password: decode_text(&user, "password", "password").ok()?,
-                        }
-                    } else {
-                        ShadowTlsUser::default()
-                    });
-                }
-            }
-            let wildcard = match fields.get_string_opt("wildcard-sni").ok()?.as_deref() {
-                Some("authed") => ShadowTlsWildcard::Authed,
-                Some("all") => ShadowTlsWildcard::All,
-                _ => ShadowTlsWildcard::Off,
-            };
-            Some(ShadowTls::V3(ShadowTlsV3 {
-                users,
-                handshake,
-                by_server_name,
-                strict: decode_flag(&fields, "strict-mode", false).ok()?,
-                wildcard,
-            }))
-        }
-        _ => None,
-    }
-}
-
-fn shadow_tls_handshake(value: Option<&DynValue>) -> Option<ShadowTlsHandshake> {
-    let Some(DynValue::Map(handshake)) = value else {
-        return Some(ShadowTlsHandshake::default());
-    };
-    let handshake = StructureDecoder::new_proxy_or_inbound(handshake);
-    Some(ShadowTlsHandshake {
-        destination: decode_text(&handshake, "dest", "dest").ok()?,
-        proxy: decode_text(&handshake, "proxy", "proxy").ok()?,
-    })
-}
-
-fn valid_shadow_tls(fields: &StructureDecoder<'_>) -> bool {
-    fields.get_i64_opt("version").is_ok()
-        && fields.get_bool_opt("strict-mode").is_ok()
-        && valid_text(fields, &["password", "wildcard-sni"])
-        && valid_optional_map(fields.get("handshake"), valid_shadow_tls_handshake)
-        && match fields.get("handshake-for-server-name") {
-            None | Some(DynValue::Null) => true,
-            Some(DynValue::Map(entries)) => entries
-                .values()
-                .all(|entry| valid_optional_map(Some(entry), valid_shadow_tls_handshake)),
-            _ => false,
-        }
-        && match fields.get("users") {
-            None | Some(DynValue::Null) => true,
-            Some(DynValue::Seq(users)) => users.iter().all(|user| {
-                valid_optional_map(Some(user), |user| valid_text(user, &["name", "password"]))
-            }),
-            _ => false,
-        }
-}
-
-fn valid_shadow_tls_handshake(fields: &StructureDecoder<'_>) -> bool {
-    fields.get("dest").is_some() && valid_text(fields, &["dest", "proxy"])
-}
-
-fn valid_restls(fields: &StructureDecoder<'_>) -> bool {
-    fields.get("dest").is_some()
-        && fields.get("password").is_some()
-        && valid_text(fields, &["dest", "password", "restls-script", "proxy"])
-        && fields.get_i64_opt("min-record-len").is_ok()
-        && fields.get_u64_opt("rate-limit").is_ok()
-}
-
-fn parse_restls(value: Option<&DynValue>) -> Option<RestlsListener> {
-    let Some(DynValue::Map(layer)) = value else {
-        return None;
-    };
-    let fields = StructureDecoder::new_proxy_or_inbound(layer);
-    if !matches!(fields.get_bool_opt("enable"), Ok(Some(true))) || !valid_restls(&fields) {
-        return None;
-    }
-    let text = |key| {
-        fields
-            .get_string_opt(key)
-            .ok()
-            .map(Option::unwrap_or_default)
-    };
-    Some(RestlsListener {
-        destination: text("dest")?,
-        proxy: text("proxy")?,
-        password: text("password")?,
-        script: text("restls-script")?,
-        min_record_len: fields
-            .get_i64_opt("min-record-len")
-            .ok()?
-            .unwrap_or_default(),
-        rate_limit: fields.get_u64_opt("rate-limit").ok()?.unwrap_or_default(),
-    })
-}
-
-fn valid_jls(fields: &StructureDecoder<'_>) -> bool {
-    fields.get("dest").is_some()
-        && fields.get("users").is_some()
-        && decode_users(fields.get("users"), &["username", "password"]).is_ok()
-        && valid_text(fields, &["dest", "sni", "proxy"])
-        && valid_text_list(fields, "alpn")
-        && fields.get_u64_opt("rate-limit").is_ok()
-}
-
-fn parse_jls(value: Option<&DynValue>) -> Option<JlsListener> {
-    let Some(DynValue::Map(layer)) = value else {
-        return None;
-    };
-    let fields = StructureDecoder::new_proxy_or_inbound(layer);
-    if !matches!(fields.get_bool_opt("enable"), Ok(Some(true))) || !valid_jls(&fields) {
-        return None;
-    }
-    let text = |key| {
-        fields
-            .get_string_opt(key)
-            .ok()
-            .map(Option::unwrap_or_default)
-    };
-    let alpn = fields
-        .get_string_slice_opt("alpn")
-        .ok()?
-        .unwrap_or_default();
-    Some(JlsListener {
-        destination: text("dest")?,
-        proxy: text("proxy")?,
-        sni: text("sni")?,
-        users: decode_users(fields.get("users"), &["username", "password"])
-            .ok()?
-            .unwrap_or_default(),
-        // The reference's inbound config builds a nil list when the input list is empty.
-        alpn: if alpn.is_empty() {
-            vec!["h2".to_owned(), "http/1.1".to_owned()]
-        } else {
-            alpn
-        },
-        rate_limit: fields.get_u64_opt("rate-limit").ok()?.unwrap_or_default(),
-    })
-}
-
-fn decode_reality(value: Option<&DynValue>) -> Result<Option<RealityListener>, String> {
-    let map = match value {
-        None | Some(DynValue::Null) => return Ok(None),
-        Some(DynValue::Map(map)) => map,
-        Some(other) => {
-            return Err(format!(
-                "'reality-config' expected a map, got '{}'",
-                go_kind(Some(other))
-            ));
-        }
-    };
-    let fields = StructureDecoder::new_proxy_or_inbound(map);
-    let mut errors = Vec::new();
-    let dest = collect_error(&mut errors, decode_text(&fields, "dest", "dest"));
-    let private_key = collect_error(
-        &mut errors,
-        decode_text(&fields, "private-key", "private-key"),
-    );
-    let short_ids = collect_error(&mut errors, decode_text_list(&fields, "short-id"));
-    let server_names = collect_error(&mut errors, decode_text_list(&fields, "server-names"));
-    let max_time_difference =
-        collect_error(&mut errors, decode_int(&fields, "max-time-difference"));
-    let proxy = collect_error(&mut errors, decode_text(&fields, "proxy", "proxy"));
-    let limit_fallback_upload = collect_error(
-        &mut errors,
-        decode_reality_limit(fields.get("limit-fallback-upload"), "limit-fallback-upload"),
-    );
-    let limit_fallback_download = collect_error(
-        &mut errors,
-        decode_reality_limit(
-            fields.get("limit-fallback-download"),
-            "limit-fallback-download",
-        ),
-    );
-    let unset: Vec<_> = ["dest", "private-key", "server-names", "short-id"]
-        .into_iter()
-        .filter(|key| fields.get(key).is_none())
-        .collect();
-    if !unset.is_empty() {
-        errors.push(format!(
-            "'reality-config' has unset fields: {}",
-            unset.join(", ")
-        ));
-    }
-    if !errors.is_empty() {
-        return Err(super::diagnostic::format_without_arguments(&errors.join(",")).into_owned());
-    }
-    if private_key.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(RealityListener {
-        destination: dest,
-        private_key,
-        short_ids,
-        server_names,
-        max_time_difference,
-        proxy,
-        limit_fallback_upload,
-        limit_fallback_download,
-    }))
-}
-
-fn decode_text_list(fields: &StructureDecoder<'_>, key: &str) -> Result<Vec<String>, String> {
-    match fields.get(key) {
-        None | Some(DynValue::Null) => Ok(Vec::new()),
-        Some(DynValue::Seq(_)) => fields
-            .get_string_slice_opt(key)
-            .map(Option::unwrap_or_default)
-            .map_err(|error| error.to_string()),
-        Some(other) => Err(format!(
-            "'{key}' expected a slice, got '{}'",
-            go_kind(Some(other))
-        )),
-    }
-}
-
-fn decode_reality_limit(
-    value: Option<&DynValue>,
-    field: &str,
-) -> Result<RealityFallbackLimit, String> {
-    let map = match value {
-        None | Some(DynValue::Null) => return Ok(RealityFallbackLimit::default()),
-        Some(DynValue::Map(map)) => map,
-        Some(other) => {
-            return Err(format!(
-                "'{field}' expected a map, got '{}'",
-                go_kind(Some(other))
-            ));
-        }
-    };
-    let fields = StructureDecoder::new_proxy_or_inbound(map);
-    let decode_u64 = |key| -> Result<u64, String> {
-        fields
-            .get_u64_opt(key)
-            .map(Option::unwrap_or_default)
-            .map_err(|error| error.to_string())
-    };
-    Ok(RealityFallbackLimit {
-        after_bytes: decode_u64("after-bytes")?,
-        bytes_per_sec: decode_u64("bytes-per-sec")?,
-        burst_bytes_per_sec: decode_u64("burst-bytes-per-sec")?,
-    })
-}
-
-fn valid_optional_map(
-    value: Option<&DynValue>,
-    validate: impl FnOnce(&StructureDecoder<'_>) -> bool,
-) -> bool {
-    match value {
-        None | Some(DynValue::Null) => true,
-        Some(DynValue::Map(mapping)) => validate(&StructureDecoder::new_proxy_or_inbound(mapping)),
-        _ => false,
-    }
-}
-
-fn valid_text(fields: &StructureDecoder<'_>, keys: &[&str]) -> bool {
-    keys.iter().all(|key| fields.get_string_opt(key).is_ok())
-}
-
-fn valid_text_list(fields: &StructureDecoder<'_>, key: &str) -> bool {
-    matches!(
-        fields.get(key),
-        None | Some(DynValue::Null | DynValue::Seq(_))
-    ) && fields.get_string_slice_opt(key).is_ok()
 }
 
 fn decode_mux(value: Option<&DynValue>) -> Result<MuxOptions, String> {
@@ -1479,28 +1110,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn trojan_hands_off_enabled_or_malformed_security_layers() {
-        for options in [
-            r#"{"shadow-tls":{"enable":true}}"#,
-            r#"{"shadow-tls":{"enable":false,"handshake":{}}}"#,
-            r#"{"res-tls":{"enable":1,"dest":"localhost:443"}}"#,
-            r#"{"res-tls":{"enable":false}}"#,
-            r#"{"jls-config":{"enable":true,"dest":"localhost:443","users":[{}]}}"#,
-            r#"{"jls-config":{"enable":false,"dest":"localhost:443","users":[{}]}}"#,
-        ] {
-            let entry = serde_json::from_str(options).unwrap();
-            let fields = StructureDecoder::new_proxy_or_inbound(&entry);
-            let shadow = parse_shadow_tls(fields.get("shadow-tls"));
-            let jls = parse_jls(fields.get("jls-config"));
-            let restls = parse_restls(fields.get("res-tls"));
-            assert!(
-                tls_proxy_needs_extra_transport(
-                    &fields,
-                    shadow.is_some(),
-                    jls.is_some(),
-                    restls.is_some()
-                ),
-                "{options}"
+    fn malformed_security_layers_fail_before_binding_even_when_disabled() {
+        for kind in ["trojan", "vless", "vmess"] {
+            for options in [
+                r#"{"shadow-tls":{"enable":false,"handshake":{}}}"#,
+                r#"{"res-tls":{"enable":1,"dest":"localhost:443"}}"#,
+                r#"{"res-tls":{"enable":false}}"#,
+                r#"{"jls-config":{"enable":true,"dest":"localhost:443","users":[{}]}}"#,
+                r#"{"jls-config":{"enable":false,"dest":"localhost:443","users":[{}]}}"#,
+            ] {
+                let mut entry: IndexMap<String, DynValue> = serde_json::from_str(options).unwrap();
+                entry.insert("name".into(), DynValue::String("test".into()));
+                entry.insert("users".into(), DynValue::Seq(Vec::new()));
+                let error = NamedProxyConfig::parse(0, &entry, kind).unwrap_err();
+                assert!(error.to_string().contains("has unset fields:"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_shadow_tls_versions_are_listener_errors() {
+        for version in [0, 4] {
+            let mut entry: IndexMap<String, DynValue> =
+                serde_json::from_str(r#"{"name":"test","users":[],"shadow-tls":{"enable":true}}"#)
+                    .unwrap();
+            let DynValue::Map(layer) = entry.get_mut("shadow-tls").unwrap() else {
+                unreachable!()
+            };
+            if version != 0 {
+                layer.insert("version".into(), DynValue::Int(version));
+            }
+            let config = NamedProxyConfig::parse(0, &entry, "trojan").unwrap();
+            assert_eq!(
+                config.shadow_tls.unwrap().validate().unwrap_err(),
+                format!("shadow-tls: unknown protocol version: {version}"),
             );
         }
     }

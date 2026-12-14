@@ -316,7 +316,7 @@ impl Authentication {
                 service: Arc::new(service),
                 current_tunnel: current_tunnel(),
             })
-        } else if matches!(config.protocol, NamedProxyProtocol::Vmess { .. }) {
+        } else if matches!(config.protocol, NamedProxyProtocol::Vmess) {
             Ok(Self::Vmess {
                 service: Arc::new(VmessService::with_alter_ids(
                     &config.vmess_users,
@@ -499,7 +499,7 @@ impl ProxyListeners {
                 | NamedProxyProtocol::Shadowsocks { udp: true, .. } => {
                     &[ListenerTransport::Tcp, ListenerTransport::Udp]
                 }
-                NamedProxyProtocol::Vmess { .. } if active.config.mkcp.is_some() => {
+                NamedProxyProtocol::Vmess if active.config.mkcp.is_some() => {
                     &[ListenerTransport::Udp]
                 }
                 NamedProxyProtocol::Mieru
@@ -853,13 +853,13 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
             NamedProxyProtocol::Trojan { .. }
                 | NamedProxyProtocol::AnyTls { .. }
                 | NamedProxyProtocol::Vless { .. }
-                | NamedProxyProtocol::Vmess { .. }
+                | NamedProxyProtocol::Vmess
         )
         && client_auth_mode != ClientAuthMode::None
     {
         return Err("client-auth requires certificate".to_owned());
     }
-    if let NamedProxyProtocol::Trojan { allow_insecure, .. } = config.protocol
+    if let NamedProxyProtocol::Trojan { allow_insecure } = config.protocol
         && missing_cert
         && !allow_insecure
         && config.trojan_ss.is_none()
@@ -870,7 +870,7 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
     {
         return Err("disallow using Trojan without any certificates/shadow-tls/res-tls/jls/reality/ss/allow-insecure config".to_owned());
     }
-    if let NamedProxyProtocol::Vless { allow_insecure, .. } = config.protocol
+    if let NamedProxyProtocol::Vless { allow_insecure } = config.protocol
         && missing_cert
         && !allow_insecure
         && !config.has_vless_decryption()
@@ -1361,6 +1361,8 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             }
         }
         None => match &config.shadow_tls {
+            // Invalid versions are rejected while preparing the listener.
+            Some(ShadowTls::Unsupported(_)) => {}
             Some(ShadowTls::V1(handshake)) => {
                 if relay_shadow_tls_v1(&mut stream, handshake, current.running.tunnel.clone())
                     .await
@@ -1573,7 +1575,7 @@ where
         NamedProxyProtocol::Trojan { .. }
         | NamedProxyProtocol::AnyTls { .. }
         | NamedProxyProtocol::Vless { .. }
-        | NamedProxyProtocol::Vmess { .. }
+        | NamedProxyProtocol::Vmess
         | NamedProxyProtocol::Shadowsocks { .. }
         | NamedProxyProtocol::Snell { .. }
         | NamedProxyProtocol::Mieru

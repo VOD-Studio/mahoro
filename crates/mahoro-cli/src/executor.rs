@@ -1565,17 +1565,6 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
     if config.named_proxy.iter().any(|proxy| {
         matches!(
             proxy.protocol,
-            NamedProxyProtocol::Trojan {
-                extra_transport: true,
-                ..
-            }
-        )
-    }) {
-        return Err("requested Trojan inbound transport is unavailable".to_owned());
-    }
-    if config.named_proxy.iter().any(|proxy| {
-        matches!(
-            proxy.protocol,
             NamedProxyProtocol::AnyTls {
                 extra_transport: true,
                 ..
@@ -1583,27 +1572,6 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
         )
     }) {
         return Err("requested AnyTLS inbound transport is unavailable".to_owned());
-    }
-    if config.named_proxy.iter().any(|proxy| {
-        matches!(
-            proxy.protocol,
-            NamedProxyProtocol::Vless {
-                extra_transport: true,
-                ..
-            }
-        )
-    }) {
-        return Err("requested VLESS inbound transport is unavailable".to_owned());
-    }
-    if config.named_proxy.iter().any(|proxy| {
-        matches!(
-            proxy.protocol,
-            NamedProxyProtocol::Vmess {
-                extra_transport: true
-            }
-        )
-    }) {
-        return Err("requested VMess inbound transport is unavailable".to_owned());
     }
     if config.named_proxy.iter().any(|proxy| {
         matches!(
