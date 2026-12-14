@@ -26,7 +26,7 @@ impl RunningDevice {
         // Explicit empty routes and unsupported transports remain authoritative.
         let resolvers = split_resolvers(config, question.name()).unwrap_or(Resolvers {
             plain: &config.resolvers,
-            https: &config.https_resolvers,
+            doh: &config.doh_resolvers,
         });
         if resolvers.is_empty() {
             return Err(unsupported("no configured Tailscale DNS resolver"));
@@ -58,21 +58,7 @@ impl RunningDevice {
         Ok(response)
     }
 
-    async fn query_resolver(
-        self: &Arc<Self>,
-        resolver: Attempt,
-        query: &Message,
-        wire: &[u8],
-    ) -> io::Result<Message> {
-        let (address, delay) = match resolver {
-            Attempt::Https(url) => {
-                return validate_response(query, self.doh.exchange(&url, wire).await?);
-            }
-            Attempt::Plain(address, delay) => (address, delay),
-        };
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
-        }
+    pub(super) async fn resolver_uses_overlay(&self, address: SocketAddr) -> io::Result<bool> {
         if address.port() == 0 || address.ip().is_unspecified() {
             return Err(unsupported("invalid Tailscale DNS resolver address"));
         }
@@ -89,6 +75,25 @@ impl RunningDevice {
         {
             return Err(unsupported("Tailscale DNS resolver is not a tailnet peer"));
         }
+        Ok(overlay)
+    }
+
+    async fn query_resolver(
+        self: &Arc<Self>,
+        resolver: Attempt,
+        query: &Message,
+        wire: &[u8],
+    ) -> io::Result<Message> {
+        let (address, delay) = match resolver {
+            Attempt::Doh(url) => {
+                return validate_response(query, self.doh.exchange(self, &url, wire).await?);
+            }
+            Attempt::Plain(address, delay) => (address, delay),
+        };
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let overlay = self.resolver_uses_overlay(address).await?;
         let udp = self.query_udp(address, overlay, query, wire);
         let tcp = async {
             let framed = FramedDnsQuery::new(wire).map_err(io::Error::other)?;
@@ -169,22 +174,22 @@ impl RunningDevice {
 }
 
 enum Attempt {
-    Https(String),
+    Doh(String),
     Plain(SocketAddr, Duration),
 }
 
 pub(super) struct Resolvers<'a> {
     plain: &'a [DnsResolver],
-    https: &'a [String],
+    doh: &'a [String],
 }
 
 impl Resolvers<'_> {
     pub(super) fn is_empty(&self) -> bool {
-        self.plain.is_empty() && self.https.is_empty()
+        self.plain.is_empty() && self.doh.is_empty()
     }
 
     fn attempts(&self) -> Vec<Attempt> {
-        let mut attempts: Vec<_> = self.https.iter().cloned().map(Attempt::Https).collect();
+        let mut attempts: Vec<_> = self.doh.iter().cloned().map(Attempt::Doh).collect();
         let mut encrypted = HashSet::new();
         let mut families = HashSet::new();
         for resolver in self.plain {
@@ -192,7 +197,7 @@ impl Resolvers<'_> {
             let mut delay = Duration::ZERO;
             if let Some((url, exclusive)) = doh::upgrade(address.ip()) {
                 if encrypted.insert(url.clone()) {
-                    attempts.push(Attempt::Https(url.clone()));
+                    attempts.push(Attempt::Doh(url.clone()));
                 }
                 if exclusive {
                     continue;
@@ -219,7 +224,7 @@ pub(super) fn split_resolvers<'a>(config: &'a DnsConfig, name: &Name) -> Option<
         if let Some(resolvers) = config.routes.get(domain) {
             return Some(Resolvers {
                 plain: resolvers,
-                https: config.https_routes.get(domain).map_or(&[], Vec::as_slice),
+                doh: config.doh_routes.get(domain).map_or(&[], Vec::as_slice),
             });
         }
         suffix = suffix.base_name();

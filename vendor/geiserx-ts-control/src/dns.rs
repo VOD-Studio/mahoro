@@ -73,13 +73,14 @@ fn resolvers_from_serde(list: &[Option<ts_control_serde::DnsResolver<'_>>]) -> V
         .collect()
 }
 
-// Mahoro's forwarding layer handles HTTPS. Preserve the control-provided
+// Mahoro's forwarding layer handles HTTP over WireGuard and HTTPS. Preserve the control-provided
 // URLs separately so the built-in UDP responder retains its original behavior.
-fn https_from_serde(list: &[Option<ts_control_serde::DnsResolver<'_>>]) -> Vec<String> {
+fn doh_from_serde(list: &[Option<ts_control_serde::DnsResolver<'_>>]) -> Vec<String> {
     list.iter()
         .flatten()
         .filter_map(|resolver| match resolver.addr {
-            ts_control_serde::DnsResolverAddr::Https(url) => Some(String::from(url)),
+            ts_control_serde::DnsResolverAddr::Https(url)
+            | ts_control_serde::DnsResolverAddr::HttpWireguard(url) => Some(String::from(url)),
             _ => None,
         })
         .collect()
@@ -97,10 +98,10 @@ pub struct DnsConfig {
     /// Global upstream resolvers (Go `Resolvers`) used to recursively resolve non-overlay names
     /// when no split-DNS route and no fallback resolver matches.
     pub resolvers: Vec<Resolver>,
-    /// HTTPS endpoints from the global resolver list.
-    pub https_resolvers: Vec<String>,
-    /// HTTPS endpoints keyed by the same canonical suffix used in `routes`.
-    pub https_routes: BTreeMap<String, Vec<String>>,
+    /// DNS-over-HTTP(S) endpoints from the global resolver list.
+    pub doh_resolvers: Vec<String>,
+    /// DNS-over-HTTP(S) endpoints keyed by the same canonical suffix used in `routes`.
+    pub doh_routes: BTreeMap<String, Vec<String>>,
     /// Explicitly empty routes remain authoritative even when a more specific
     /// route has resolvers. Unsupported encrypted transports do not count as empty.
     pub local_domains: BTreeSet<String>,
@@ -156,12 +157,12 @@ impl DnsConfig {
                 })
                 .collect(),
             resolvers: resolvers_from_serde(&c.resolvers),
-            https_resolvers: https_from_serde(&c.resolvers),
-            https_routes: c
+            doh_resolvers: doh_from_serde(&c.resolvers),
+            doh_routes: c
                 .routes
                 .iter()
                 .filter_map(|(suffix, upstreams)| {
-                    let endpoints = https_from_serde(upstreams.as_deref()?);
+                    let endpoints = doh_from_serde(upstreams.as_deref()?);
                     let suffix = canon(suffix);
                     (!suffix.is_empty() && !endpoints.is_empty()).then_some((suffix, endpoints))
                 })

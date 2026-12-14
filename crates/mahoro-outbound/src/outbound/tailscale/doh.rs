@@ -1,11 +1,11 @@
-//! DNS-over-HTTPS for Tailscale's known endpoints. All bootstrap addresses
-//! come from the pinned publicdns table, without resolving the server name.
+//! DNS over HTTP for Tailscale's known HTTPS providers and peer API.
+//! Both use numeric bootstrap addresses without invoking the system resolver.
 
 use std::future::{Ready, ready};
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -16,11 +16,15 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{HttpConnector, dns::Name};
-use hyper_util::rt::{TokioExecutor, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use lru::LruCache;
 use mahoro_tls::ca::{default_crypto_provider, system_trust_roots};
+use mahoro_transport::http_connection::HttpConnection;
 use tower_service::Service;
 use url::Url;
+
+use super::{RunningDevice, unsupported};
+use crate::adapter::{BoxFuture, BoxedStream};
 
 const MEDIA_TYPE: &str = "application/dns-message";
 // version.Long() from the pinned Mihomo build.
@@ -149,7 +153,76 @@ fn client(url: &str) -> io::Result<Https> {
         .build(connector))
 }
 
-pub(super) struct Clients(Mutex<LruCache<String, Https>>);
+// Idle peer connections belong to the running device. Neither the connector
+// nor a pooled stream should keep that device (and its state lock) alive.
+#[derive(Clone)]
+struct PeerConnector(Weak<RunningDevice>);
+
+fn peer_address(uri: &Uri) -> io::Result<SocketAddr> {
+    let invalid = || unsupported("Tailscale peer DNS requires a numeric HTTP endpoint");
+    let authority = uri.authority().ok_or_else(invalid)?;
+    if uri.scheme_str() != Some("http") || authority.as_str().contains('@') {
+        return Err(invalid());
+    }
+    let host = authority.host();
+    let ip = host
+        .trim_matches(['[', ']'])
+        .parse::<IpAddr>()
+        .map_err(|_| invalid())?;
+    let port = if authority.as_str() == host {
+        80
+    } else {
+        authority.port_u16().ok_or_else(invalid)?
+    };
+    if port == 0 || ip.is_unspecified() {
+        return Err(invalid());
+    }
+    Ok(SocketAddr::new(ip.to_canonical(), port))
+}
+
+impl Service<Uri> for PeerConnector {
+    type Response = TokioIo<HttpConnection<BoxedStream>>;
+    type Error = io::Error;
+    type Future = BoxFuture<'static, io::Result<Self::Response>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let device = self.0.clone();
+        Box::pin(async move {
+            let address = peer_address(&uri)?;
+            let device = device
+                .upgrade()
+                .ok_or_else(|| io::Error::other("Tailscale device stopped"))?;
+            let stream: BoxedStream = if device.resolver_uses_overlay(address).await? {
+                Box::new(
+                    device
+                        .device()
+                        .tcp_connect(address)
+                        .await
+                        .map_err(io::Error::other)?,
+                )
+            } else {
+                Box::new(tokio::net::TcpStream::connect(address).await?)
+            };
+            Ok(TokioIo::new(HttpConnection::new(stream, false)))
+        })
+    }
+}
+
+type PeerHttp = Client<PeerConnector, Full<Bytes>>;
+
+enum Transport<'a> {
+    Peer(&'a PeerHttp),
+    Provider(Arc<Https>),
+}
+
+pub(super) struct Clients {
+    providers: Mutex<LruCache<String, Arc<Https>>>,
+    peer: OnceLock<PeerHttp>,
+}
 
 fn redirect_target(previous: &str, location: &str) -> io::Result<Uri> {
     let base = Url::parse(previous).map_err(io::Error::other)?;
@@ -157,36 +230,60 @@ fn redirect_target(previous: &str, location: &str) -> io::Result<Uri> {
     // Each provider has a single-host bootstrap table. Never resolve a
     // different host through that table or through the system resolver.
     if location.is_empty()
-        || next.scheme() != "https"
-        || next.host_str() != base.host_str()
+        || next.scheme() != base.scheme()
+        || (base.scheme() == "https" && next.host_str() != base.host_str())
         || !next.username().is_empty()
         || next.password().is_some()
     {
         return Err(super::unsupported("invalid Tailscale DoH redirect"));
     }
     next.set_fragment(None);
-    next.as_str().parse().map_err(io::Error::other)
+    let uri = next.as_str().parse().map_err(io::Error::other)?;
+    if base.scheme() == "http" {
+        peer_address(&uri)?;
+    }
+    Ok(uri)
 }
 
 impl Default for Clients {
     fn default() -> Self {
-        Self(Mutex::new(LruCache::new(NonZeroUsize::new(32).unwrap())))
+        Self {
+            providers: Mutex::new(LruCache::new(NonZeroUsize::new(32).unwrap())),
+            peer: OnceLock::new(),
+        }
     }
 }
 
 impl Clients {
-    pub(super) async fn exchange(&self, url: &str, wire: &[u8]) -> io::Result<Message> {
-        let http = {
-            let mut clients = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(cached) = clients.get(url) {
+    pub(super) async fn exchange(
+        &self,
+        device: &Arc<RunningDevice>,
+        url: &str,
+        wire: &[u8],
+    ) -> io::Result<Message> {
+        let mut uri = url.parse::<Uri>().map_err(io::Error::other)?;
+        let http = if uri.scheme_str() == Some("http") {
+            peer_address(&uri)?;
+            Transport::Peer(self.peer.get_or_init(|| {
+                Client::builder(TokioExecutor::new())
+                    .pool_timer(TokioTimer::new())
+                    .pool_idle_timeout(Duration::from_secs(90))
+                    .pool_max_idle_per_host(2)
+                    .build(PeerConnector(Arc::downgrade(device)))
+            }))
+        } else {
+            let mut clients = self
+                .providers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Transport::Provider(if let Some(cached) = clients.get(url) {
                 cached.clone()
             } else {
-                let fresh = client(url)?;
+                let fresh = Arc::new(client(url)?);
                 clients.put(url.to_owned(), fresh.clone());
                 fresh
-            }
+            })
         };
-        let mut uri = url.parse::<Uri>().map_err(io::Error::other)?;
         let mut referer = None::<String>;
         let mut post = Some(Bytes::copy_from_slice(wire));
         let mut remaining = 9;
@@ -206,7 +303,11 @@ impl Clients {
                 .header(header::USER_AGENT, USER_AGENT)
                 .body(Full::new(body))
                 .map_err(io::Error::other)?;
-            let response = http.request(request).await.map_err(io::Error::other)?;
+            let response = match &http {
+                Transport::Provider(client) => client.request(request).await,
+                Transport::Peer(client) => client.request(request).await,
+            }
+            .map_err(io::Error::other)?;
             match response.status().as_u16() {
                 301..=303 => post = None,
                 307 | 308 => {}
@@ -252,6 +353,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn peer_api_never_bootstraps_hostnames_or_accepts_invalid_ports() {
+        let v4 = "http://100.66.77.1/dns-query";
+        let v6 = "http://[fd7a:115c:a1e0:84::1]:15354/follow";
+        assert_eq!(
+            peer_address(&v4.parse().unwrap()).unwrap(),
+            "100.66.77.1:80".parse().unwrap()
+        );
+        assert_eq!(
+            peer_address(&redirect_target(v4, v6).unwrap()).unwrap(),
+            "[fd7a:115c:a1e0:84::1]:15354".parse().unwrap()
+        );
+        for endpoint in [
+            "http://hostname.example/query",
+            "http://[::1]:0/query",
+            "http://127.0.0.1:65536/query",
+            "http://0.0.0.0/query",
+            "http://[::]/query",
+            "http://user@127.0.0.1/query",
+            "https://100.66.77.1/query",
+        ] {
+            assert!(
+                peer_address(&endpoint.parse().unwrap()).is_err(),
+                "{endpoint}"
+            );
+            assert!(redirect_target(v4, endpoint).is_err(), "{endpoint}");
+        }
+    }
+
+    #[test]
     fn redirects_keep_the_providers_https_bootstrap_host() {
         let base = "https://dns.google/dns-query";
         assert_eq!(
@@ -273,9 +403,10 @@ mod tests {
     fn control_urls_keep_headscale_parameters_without_double_decoding() {
         let frame = br#"{
             "DNSConfig": {
-                "Resolvers":[{"Addr":"https://dns.google/dns-query"}],
+                "Resolvers":[{"Addr":"https://dns.google/dns-query"},{"Addr":"http://100.66.77.1/global"}],
                 "Routes":{
                     "Profile.TEST.":[{"Addr":"https://dns.nextdns.io/abc123?a=1\u0026b=2\u0026c=3"}],
+                    "PEER.test":[{"Addr":"http://[fd7a:115c:a1e0:84::1]/dns-query"}],
                     "blocked.test":null
                 }
             },
@@ -286,13 +417,20 @@ mod tests {
         let normalized = std::str::from_utf8(&normalized).unwrap();
         assert!(normalized.contains(r#""Unrelated":"\\u0026""#));
         let config = decoder.state_update(frame).unwrap().dns_config.unwrap();
-        assert_eq!(config.https_resolvers, ["https://dns.google/dns-query"]);
         assert_eq!(
-            config.https_routes["profile.test"],
+            config.doh_resolvers,
+            ["https://dns.google/dns-query", "http://100.66.77.1/global"]
+        );
+        assert_eq!(
+            config.doh_routes["peer.test"],
+            ["http://[fd7a:115c:a1e0:84::1]/dns-query"]
+        );
+        assert_eq!(
+            config.doh_routes["profile.test"],
             ["https://dns.nextdns.io/abc123?a=1&b=2&c=3"]
         );
         assert!(config.routes["blocked.test"].is_empty());
-        assert!(!config.https_routes.contains_key("blocked.test"));
+        assert!(!config.doh_routes.contains_key("blocked.test"));
     }
 
     #[test]

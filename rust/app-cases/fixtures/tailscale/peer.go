@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -55,6 +56,22 @@ func main() {
 		}
 		defer stop()
 	}
+	if os.Getenv("MAHORO_TAIL_PEER_DOH") == "1" {
+		listener, err := server.Listen("tcp", ":15354")
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer listener.Close()
+		go func() { _ = http.Serve(listener, http.HandlerFunc(peerDNS)) }()
+		for _, endpoint := range []string{"127.0.0.1:15354", "[::1]:15354"} {
+			local, err := net.Listen("tcp", endpoint)
+			if err != nil {
+				log.Fatal(err)
+			}
+			defer local.Close()
+			go func() { _ = http.Serve(local, http.HandlerFunc(peerDNS)) }()
+		}
+	}
 	result := map[string]string{
 		"host": os.Args[3], "ipv4": v4.String(), "ipv6": v6.String(),
 		"tcp": tcp.Addr().String(), "udp": udp.LocalAddr().String(),
@@ -93,6 +110,51 @@ func main() {
 		}
 	}()
 	echoDatagrams(udp)
+}
+
+func peerDNS(w http.ResponseWriter, req *http.Request) {
+	wire, err := io.ReadAll(io.LimitReader(req.Body, 65536))
+	var query dns.Msg
+	if err != nil || query.Unpack(wire) != nil || len(query.Question) != 1 {
+		http.Error(w, "invalid DNS request", 400)
+		return
+	}
+	question := query.Question[0]
+	trace, _ := json.Marshal(map[string]any{
+		"name": question.Name, "type": question.Qtype, "path": req.URL.RequestURI(),
+		"host": req.Host, "method": req.Method, "agent": req.UserAgent(), "proto": req.ProtoMajor,
+		"content-type": req.Header.Get("Content-Type"), "accept": req.Header.Get("Accept"),
+		"remote": req.RemoteAddr, "rd": query.RecursionDesired,
+	})
+	fmt.Fprintf(os.Stderr, "peer-doh %s\n", trace)
+	if strings.HasPrefix(question.Name, "redirect.") && req.URL.Path != "/follow" {
+		http.Redirect(w, req, "/follow", http.StatusTemporaryRedirect)
+		return
+	}
+	if strings.HasPrefix(question.Name, "dual-hop.") && req.URL.Path != "/moved" {
+		http.Redirect(w, req, "http://[fd7a:115c:a1e0:84::1]:15354/moved", http.StatusPermanentRedirect)
+		return
+	}
+	if strings.HasPrefix(question.Name, "unavailable.") {
+		http.Error(w, "offline", 503)
+		return
+	}
+	reply := new(dns.Msg).SetReply(&query)
+	reply.RecursionAvailable = true
+	header := dns.RR_Header{Name: question.Name, Rrtype: question.Qtype, Class: dns.ClassINET, Ttl: 45}
+	switch {
+	case strings.HasPrefix(question.Name, "absent."):
+		reply.Rcode = dns.RcodeNameError
+	case question.Qtype == dns.TypeA:
+		reply.Answer = []dns.RR{&dns.A{Hdr: header, A: net.IPv4(100, 66, 77, 1)}}
+	case question.Qtype == dns.TypeAAAA:
+		reply.Answer = []dns.RR{&dns.AAAA{Hdr: header, AAAA: net.ParseIP("fd7a:115c:a1e0:84::1")}}
+	}
+	w.Header().Set("Content-Type", "application/dns-message")
+	replyWire, err := reply.Pack()
+	if err == nil {
+		_, _ = w.Write(replyWire)
+	}
 }
 
 func echoDatagrams(udp net.PacketConn) {
