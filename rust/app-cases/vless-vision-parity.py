@@ -572,7 +572,7 @@ def bin_label(path, original):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--original", required=True, help="Pinned reference mihomo binary")
-    parser.add_argument("--ech", action="store_true", help="Exercise VLESS Vision over ECH (controller-ech build)")
+    parser.add_argument("--ech", action="store_true", help="Exercise VLESS Vision over ECH")
     parser.add_argument("binaries", nargs="+", help="Mahoro / Front Door binaries to test")
     args = parser.parse_args()
 

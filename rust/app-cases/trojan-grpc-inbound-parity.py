@@ -181,7 +181,7 @@ def main():
     parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--front-door", default="")
     parser.add_argument("--protocol", choices=("trojan", "vless"), default="trojan")
-    parser.add_argument("--ech", action="store_true", help="exercise ECH with feature-enabled binaries")
+    parser.add_argument("--ech", action="store_true", help="exercise ECH on the TLS listener")
     args = parser.parse_args()
     with ExitStack() as stack:
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-trojan-grpc-")))

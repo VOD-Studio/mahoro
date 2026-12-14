@@ -10,7 +10,6 @@ mod executor;
 mod firewall;
 mod flags;
 mod ntp;
-#[cfg(feature = "controller-ech")]
 mod tls_ech;
 mod tls_files;
 
@@ -650,11 +649,6 @@ fn daemon_error_code(error: &str) -> u8 {
 fn check_controller(raw: &RawConfig) -> Result<(), String> {
     if !cfg!(unix) && !raw.external_controller_unix.is_empty() {
         Err("Unix sockets are unavailable on this platform".to_owned())
-    } else if !cfg!(feature = "controller-ech")
-        && !raw.external_controller_tls.is_empty()
-        && !raw.tls.ech_key.is_empty()
-    {
-        Err("External Controller TLS ECH is unavailable".to_owned())
     } else {
         Ok(())
     }

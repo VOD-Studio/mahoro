@@ -7,12 +7,11 @@ use std::time::Duration;
 use axum_server::{Control, Handle, Server};
 use mahoro_api::Controller;
 use mahoro_core::config::RawConfig;
-use mahoro_tls::openssl_ech::{ServerEchKeys, ServerIdentity as OpenSslIdentity, server_context};
-use openssl::ssl::SslContext;
 use tokio::task::JoinSet;
 
 use super::{CertificateReload, Pem, ServerIdentity, bind_tcp};
-use crate::tls_ech::EchAcceptor;
+use crate::tls_ech::backend::{ServerEchKeys, ServerIdentity as EchIdentity, server_context};
+use crate::tls_ech::{EchAcceptor, EchContext};
 
 struct Source {
     home: PathBuf,
@@ -21,10 +20,10 @@ struct Source {
 }
 
 impl Source {
-    fn identity(&self) -> Result<OpenSslIdentity, String> {
+    fn identity(&self) -> Result<EchIdentity, String> {
         match &self.pair.key_pair {
-            Some((cert, key)) => OpenSslIdentity::from_pem(&cert.read()?, &key.read()?),
-            None => OpenSslIdentity::ephemeral(),
+            Some((cert, key)) => EchIdentity::from_pem(&cert.read()?, &key.read()?),
+            None => EchIdentity::ephemeral(),
         }
         .map_err(|error| error.to_string())
     }
@@ -42,18 +41,14 @@ impl Source {
         ServerEchKeys::from_pem(&bytes).map_err(|error| error.to_string())
     }
 
-    fn context(
-        &self,
-        identity: &OpenSslIdentity,
-        keys: &ServerEchKeys,
-    ) -> Result<SslContext, String> {
+    fn context(&self, identity: &EchIdentity, keys: &ServerEchKeys) -> Result<EchContext, String> {
         server_context(identity, keys, self.pair.mode, &self.pair.client_ca)
             .map_err(|error| error.to_string())
     }
 }
 
 struct Active {
-    identity: OpenSslIdentity,
+    identity: EchIdentity,
     keys: ServerEchKeys,
 }
 

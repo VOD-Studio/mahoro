@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 
-use mahoro_tls::openssl_ech::{ServerEchKeys, ServerIdentity, proxy_server_context};
+use crate::tls_ech::backend::{ServerEchKeys, ServerIdentity, proxy_server_context};
 
 use super::{Acceptor, IdentitySource, Pem, ProxyTls, watch};
 use crate::tls_ech::EchAcceptor;
@@ -23,7 +23,10 @@ pub(super) fn load(source: IdentitySource, ech_key: &str) -> Result<ProxyTls, St
             keys,
             source.mode,
             &source.client_ca,
+            #[cfg(feature = "controller-ech")]
             source.protocols.alpn_wire(),
+            #[cfg(not(feature = "controller-ech"))]
+            source.protocols.alpn(),
         )
     };
 
@@ -57,6 +60,7 @@ pub(super) fn load(source: IdentitySource, ech_key: &str) -> Result<ProxyTls, St
     })
 }
 
+#[cfg(feature = "controller-ech")]
 pub(super) fn load_quic(
     home: &std::path::Path,
     options: &mahoro_core::config::RawTls,

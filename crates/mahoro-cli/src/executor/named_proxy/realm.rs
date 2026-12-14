@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(feature = "controller-ech")]
 use axum_server::accept::Accept;
 use mahoro_core::config::NamedRealm;
 use mahoro_inbound::realm::RealmServer;
@@ -54,7 +53,6 @@ pub(super) async fn serve(
                                 let _ = realm.serve(stream, peer).await;
                             }
                         }
-                        #[cfg(feature = "controller-ech")]
                         Some(Acceptor::Ech(acceptor)) => {
                             if let Ok(Ok((stream, ()))) = timeout(handshake_timeout, acceptor.accept(stream, ())).await {
                                 let _ = realm.serve(stream, peer).await;

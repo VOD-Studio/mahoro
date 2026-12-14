@@ -1,4 +1,3 @@
-#[cfg(feature = "controller-ech")]
 mod ech;
 
 use std::borrow::Cow;
@@ -159,7 +158,6 @@ pub(super) enum Acceptor {
     Reality(Arc<RealityService>),
     Restls(Arc<RestlsService>),
     TlsMirror(Arc<TlsMirrorListener>),
-    #[cfg(feature = "controller-ech")]
     Ech(crate::tls_ech::EchAcceptor),
 }
 
@@ -269,7 +267,6 @@ impl ProxyTls {
             mode,
             protocols,
         };
-        #[cfg(feature = "controller-ech")]
         if !options.ech_key.is_empty() {
             return ech::load(source, &options.ech_key).map(Some);
         }

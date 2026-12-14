@@ -2,30 +2,76 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
-use std::task::{Context, Poll, Waker, ready};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use axum_server::accept::Accept;
 use mahoro_transport::vless::vision::{ERR_NOT_TLS13, VisionCarrier};
-use openssl::ssl::{Ssl, SslContext, SslVersion};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio_openssl::SslStream;
+
+#[cfg(feature = "controller-ech")]
+pub(crate) use mahoro_tls::openssl_ech as backend;
+#[cfg(not(feature = "controller-ech"))]
+pub(crate) use mahoro_tls::server_ech as backend;
+
+#[cfg(feature = "controller-ech")]
+pub(crate) type EchContext = openssl::ssl::SslContext;
+#[cfg(not(feature = "controller-ech"))]
+pub(crate) type EchContext = backend::ServerContext;
+
+#[cfg(feature = "controller-ech")]
+type EchStream<IO> = tokio_openssl::SslStream<IO>;
+#[cfg(not(feature = "controller-ech"))]
+type EchStream<IO> = backend::TlsStream<IO>;
+
+pub(crate) fn selected_alpn<IO>(stream: &EchStream<IO>) -> Option<&[u8]> {
+    #[cfg(feature = "controller-ech")]
+    return stream.ssl().selected_alpn_protocol();
+    #[cfg(not(feature = "controller-ech"))]
+    stream.get_ref().1.alpn_protocol()
+}
+
+#[cfg(feature = "controller-ech")]
+async fn handshake<IO: AsyncRead + AsyncWrite + Unpin>(
+    context: EchContext,
+    transport: IO,
+) -> io::Result<EchStream<IO>> {
+    let mut ssl = openssl::ssl::Ssl::new(&context).map_err(io::Error::other)?;
+    if mahoro_common::ntp::offset() != 0 {
+        let time = chrono::DateTime::<chrono::Utc>::from(mahoro_common::ntp::now());
+        ssl.param_mut().set_time(time.timestamp() as _);
+    }
+    let mut stream = EchStream::new(ssl, transport).map_err(io::Error::other)?;
+    Pin::new(&mut stream)
+        .accept()
+        .await
+        .map_err(io::Error::other)?;
+    Ok(stream)
+}
+
+#[cfg(not(feature = "controller-ech"))]
+async fn handshake<IO: AsyncRead + AsyncWrite + Unpin>(
+    context: EchContext,
+    transport: IO,
+) -> io::Result<EchStream<IO>> {
+    backend::TlsAcceptor::from(context).accept(transport).await
+}
 
 #[derive(Clone)]
 pub(crate) struct EchAcceptor {
-    context: Arc<RwLock<SslContext>>,
+    context: Arc<RwLock<EchContext>>,
     handshake_timeout: Option<Duration>,
 }
 
 impl EchAcceptor {
-    pub(crate) fn new(context: SslContext, handshake_timeout: Option<Duration>) -> Self {
+    pub(crate) fn new(context: EchContext, handshake_timeout: Option<Duration>) -> Self {
         Self {
             context: Arc::new(RwLock::new(context)),
             handshake_timeout,
         }
     }
 
-    pub(crate) fn replace_context(&self, context: SslContext) {
+    pub(crate) fn replace_context(&self, context: EchContext) {
         *self
             .context
             .write()
@@ -50,7 +96,7 @@ where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     S: Send + 'static,
 {
-    type Stream = SslStream<IO>;
+    type Stream = EchStream<IO>;
     type Service = S;
     type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, S)>> + Send>>;
 
@@ -62,23 +108,16 @@ where
             .clone();
         let timeout = self.handshake_timeout;
         Box::pin(async move {
-            let mut ssl = Ssl::new(&context).map_err(io::Error::other)?;
-            if mahoro_common::ntp::offset() != 0 {
-                let time = chrono::DateTime::<chrono::Utc>::from(mahoro_common::ntp::now());
-                ssl.param_mut().set_time(time.timestamp() as _);
-            }
-            let mut stream = SslStream::new(ssl, transport).map_err(io::Error::other)?;
-            let handshake = Pin::new(&mut stream).accept();
-            let result = if let Some(timeout) = timeout {
+            let handshake = handshake(context, transport);
+            let stream = if let Some(timeout) = timeout {
                 tokio::time::timeout(timeout, handshake)
                     .await
                     .map_err(|_| {
                         io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out")
-                    })?
+                    })??
             } else {
-                handshake.await
+                handshake.await?
             };
-            result.map_err(io::Error::other)?;
             Ok((stream, service))
         })
     }
@@ -90,8 +129,8 @@ enum GatedState {
     Passthrough,
 }
 
-/// Transport adapter that feeds OpenSSL strictly one TLS record at a time so no
-/// post-Direct raw bytes are ever over-read into OpenSSL's BIO buffer.
+/// Feed the TLS backend one record at a time to leave bytes after Direct
+/// available to the underlying transport.
 pub(crate) struct RecordGatedIo<IO> {
     io: IO,
     state: GatedState,
@@ -203,11 +242,20 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for RecordGatedIo<IO> {
     }
 }
 
-/// OpenSSL ECH server stream supporting independent Vision direct-copy handoff.
+/// ECH server stream supporting independent Vision direct-copy handoff.
 pub(crate) struct EchVisionStream<IO> {
-    stream: SslStream<RecordGatedIo<IO>>,
+    stream: EchStream<RecordGatedIo<IO>>,
     read_direct: bool,
     write_direct: bool,
+}
+
+impl<IO> EchVisionStream<IO> {
+    fn transport_mut(&mut self) -> &mut RecordGatedIo<IO> {
+        #[cfg(feature = "controller-ech")]
+        return self.stream.get_mut();
+        #[cfg(not(feature = "controller-ech"))]
+        self.stream.get_mut().0
+    }
 }
 
 impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for EchVisionStream<IO> {
@@ -218,7 +266,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for EchVisionStream<IO> {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if this.read_direct {
-            return Pin::new(&mut this.stream.get_mut().io).poll_read(cx, buf);
+            return Pin::new(&mut this.transport_mut().io).poll_read(cx, buf);
         }
         Pin::new(&mut this.stream).poll_read(cx, buf)
     }
@@ -232,7 +280,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for EchVisionStream<IO> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         if this.write_direct {
-            return Pin::new(&mut this.stream.get_mut().io).poll_write(cx, buf);
+            return Pin::new(&mut this.transport_mut().io).poll_write(cx, buf);
         }
         Pin::new(&mut this.stream).poll_write(cx, buf)
     }
@@ -240,7 +288,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for EchVisionStream<IO> {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if this.write_direct {
-            return Pin::new(&mut this.stream.get_mut().io).poll_flush(cx);
+            return Pin::new(&mut this.transport_mut().io).poll_flush(cx);
         }
         Pin::new(&mut this.stream).poll_flush(cx)
     }
@@ -251,7 +299,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for EchVisionStream<IO> {
             if !this.write_direct {
                 ready!(Pin::new(&mut this.stream).poll_flush(cx))?;
             }
-            return Pin::new(&mut this.stream.get_mut().io).poll_shutdown(cx);
+            return Pin::new(&mut this.transport_mut().io).poll_shutdown(cx);
         }
         Pin::new(&mut this.stream).poll_shutdown(cx)
     }
@@ -259,12 +307,29 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for EchVisionStream<IO> {
 
 impl<IO: AsyncRead + AsyncWrite + Unpin + Send> VisionCarrier for EchVisionStream<IO> {
     fn check_vision_supported(&self) -> io::Result<()> {
-        if self.stream.ssl().version2() != Some(SslVersion::TLS1_3) {
+        #[cfg(feature = "controller-ech")]
+        let supported = self.stream.ssl().version2() == Some(openssl::ssl::SslVersion::TLS1_3);
+        #[cfg(not(feature = "controller-ech"))]
+        let supported = self.stream.get_ref().1.protocol_version()
+            == Some(quinn_jls::rustls::ProtocolVersion::TLSv1_3);
+        if !supported {
             return Err(io::Error::new(io::ErrorKind::InvalidData, ERR_NOT_TLS13));
         }
         Ok(())
     }
 
+    #[cfg(not(feature = "controller-ech"))]
+    fn drain_tls_plaintext(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        if dst.is_empty() || self.read_direct {
+            return Ok(0);
+        }
+        match io::Read::read(&mut self.stream.get_mut().1.reader(), dst) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(0),
+            result => result,
+        }
+    }
+
+    #[cfg(feature = "controller-ech")]
     fn drain_tls_plaintext(&mut self, dst: &mut [u8]) -> io::Result<usize> {
         let pending = self.stream.ssl().pending();
         if pending == 0 || dst.is_empty() || self.read_direct {
@@ -272,7 +337,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> VisionCarrier for EchVisionStrea
         }
         let limit = dst.len().min(pending);
         let mut rbuf = ReadBuf::new(&mut dst[..limit]);
-        let mut cx = Context::from_waker(Waker::noop());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
         match Pin::new(&mut self.stream).poll_read(&mut cx, &mut rbuf) {
             Poll::Ready(Ok(())) => Ok(rbuf.filled().len()),
             Poll::Ready(Err(err)) => Err(err),
@@ -290,16 +355,16 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> VisionCarrier for EchVisionStrea
         }
         ready!(Pin::new(&mut self.stream).poll_flush(cx))?;
         self.write_direct = true;
-        self.stream.get_mut().block_writes = true;
+        self.transport_mut().block_writes = true;
         Poll::Ready(Ok(()))
     }
 
     fn enable_bulk_tls(&mut self) {
         if matches!(
-            self.stream.get_ref().state,
+            self.transport_mut().state,
             GatedState::Header { filled: 0, .. }
         ) {
-            self.stream.get_mut().state = GatedState::Passthrough;
+            self.transport_mut().state = GatedState::Passthrough;
         }
     }
 }

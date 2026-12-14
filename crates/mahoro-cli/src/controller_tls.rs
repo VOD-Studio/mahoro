@@ -1,4 +1,3 @@
-#[cfg(feature = "controller-ech")]
 mod ech;
 
 use std::collections::BTreeSet;
@@ -29,7 +28,6 @@ pub(crate) async fn serve(
     control: Control,
     tasks: &mut JoinSet<io::Result<()>>,
 ) -> Result<(), String> {
-    #[cfg(feature = "controller-ech")]
     if !raw.tls.ech_key.is_empty() {
         return ech::serve(home, raw, options, controller, control, tasks).await;
     }

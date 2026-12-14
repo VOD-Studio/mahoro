@@ -15,7 +15,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(feature = "controller-ech")]
 use axum_server::accept::Accept;
 use mahoro_common::constant::LogLevel;
 use mahoro_core::config::{
@@ -1037,7 +1036,6 @@ async fn serve_trusttunnel(
                         .await;
             }
         }
-        #[cfg(feature = "controller-ech")]
         Some(tls::Acceptor::Ech(acceptor)) => {
             if let Ok((stream, ())) = acceptor.accept(stream, ()).await {
                 let _ =
@@ -1225,7 +1223,6 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     handle_carrier(stream, connection, config, auth, current, "", sessions).await;
             }
         }
-        #[cfg(feature = "controller-ech")]
         Some(tls::Acceptor::Ech(acceptor)) => {
             if let Authentication::Vless {
                 service,
@@ -1250,7 +1247,7 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 return;
             }
             if let Ok((stream, ())) = acceptor.accept(stream, ()).await {
-                let connection = connection.with_alpn(stream.ssl().selected_alpn_protocol());
+                let connection = connection.with_alpn(crate::tls_ech::selected_alpn(&stream));
                 let _ =
                     handle_carrier(stream, connection, config, auth, current, "", sessions).await;
             }

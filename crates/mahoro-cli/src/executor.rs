@@ -1640,14 +1640,6 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
     }) {
         return Err("requested Snell inbound transport is unavailable".to_owned());
     }
-    if !cfg!(feature = "controller-ech")
-        && config.named_proxy.iter().any(|proxy| {
-            let tls = &proxy.tls;
-            !tls.certificate.is_empty() && !tls.private_key.is_empty() && !tls.ech_key.is_empty()
-        })
-    {
-        return Err("ECH is unavailable for named proxy listeners".to_owned());
-    }
     Ok(())
 }
 
