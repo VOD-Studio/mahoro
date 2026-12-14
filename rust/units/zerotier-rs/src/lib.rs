@@ -29,3 +29,4 @@ pub const PROTOCOL_VERSION: u8 = 13;
 pub const VERSION: (u8, u8, u16) = (1, 16, 2);
 pub mod config_updates;
 pub mod rules;
+pub mod state;

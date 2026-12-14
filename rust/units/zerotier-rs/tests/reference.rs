@@ -496,3 +496,30 @@ fn ethernet_rules_decisions_and_trace_nibbles_match_the_reference() {
         assert_eq!(actual, *expected, "{v}");
     }
 }
+
+#[test]
+#[ignore = "requires pinned local zerotier-reference fixture"]
+fn learned_peer_cache_is_interchangeable_and_preserves_only_public_identity() {
+    use zerotier_rs::state::{CachedPeer, Version};
+    let fixture = reference(&json!({"Case":"cache"}));
+    let member = Identity::parse(fixture["peer"].as_str().unwrap()).unwrap();
+    let bytes = hex::decode(fixture["cache"].as_str().unwrap()).unwrap();
+    let decoded = CachedPeer::parse(member.address, &bytes).unwrap();
+    let version = Version {
+        protocol: 13,
+        major: 1,
+        minor: 16,
+        revision: 2,
+    };
+    assert_eq!(decoded.version, version);
+    assert_eq!(decoded.endpoints.len(), 3);
+    assert!(!decoded.identity.has_private());
+    let paths = [
+        "[::1]:8888",
+        "127.0.0.1:9090",
+        "127.0.0.1:8080",
+        "[::1]:8888",
+    ]
+    .map(|s| s.parse().unwrap());
+    assert_eq!(CachedPeer::encode(&member, version, paths), bytes);
+}

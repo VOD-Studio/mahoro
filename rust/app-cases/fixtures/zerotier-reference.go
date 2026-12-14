@@ -65,6 +65,9 @@ func main() {
 	if len(request.Rules) > 0 {
 		results["rules"] = zt.MahoroRules(local, peer, request.Rules)
 	}
+	if request.Case == "cache" {
+		results["cache"] = zt.MahoroCache(peer)
+	}
 	if request.Case == "world" {
 		builtin, err := zt.DefaultPlanet()
 		check(err)

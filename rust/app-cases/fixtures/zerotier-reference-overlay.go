@@ -159,3 +159,18 @@ func MahoroRules(issuer, member Identity, vectors []MahoroRule) []any {
 	}
 	return result
 }
+
+func MahoroCache(id Identity) string {
+	store := NewMemoryStore()
+	n := Node{store: store}
+	cached := peer{identity: id, protocol: 13, major: 1, minor: 16, revision: 2, paths: map[pathKey]*peerPathState{}}
+	for i, addr := range []string{"[::1]:8888", "127.0.0.1:9090", "127.0.0.1:8080", "[::1]:8888"} {
+		cached.paths[pathKey{int64(i), netip.MustParseAddrPort(addr)}] = &peerPathState{}
+	}
+	n.savePeerLocked(&cached)
+	data, err := store.Get(peerCacheName(id.Address()))
+	if err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(data)
+}
