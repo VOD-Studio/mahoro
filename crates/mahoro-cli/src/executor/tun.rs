@@ -457,7 +457,8 @@ fn open_listener(
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
-            target_os = "ios"
+            target_os = "ios",
+            windows
         )),
         allow(unused_variables)
     )]
@@ -465,6 +466,10 @@ fn open_listener(
     options: &TunOptions,
     tunnel: CurrentTunnel,
 ) -> Result<TunListener, String> {
+    #[cfg(windows)]
+    if file_descriptor != 0 {
+        return Err("configure tun interface: invalid argument".to_owned());
+    }
     #[cfg(any(
         target_os = "linux",
         target_os = "android",
@@ -956,9 +961,6 @@ pub(crate) fn validate_route_indices(tun: &RawTun) -> Result<(), String> {
 /// Android, Windows and Apple platforms. It reports the failing startup step
 /// and keeps the daemon available for a controller retry.
 fn platform_error(tun: &RawTun) -> Option<&'static str> {
-    if cfg!(windows) && tun.file_descriptor != 0 {
-        return Some("configure tun interface: invalid argument");
-    }
     if cfg!(any(
         target_os = "linux",
         target_os = "android",

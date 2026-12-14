@@ -16,6 +16,16 @@ pub(super) async fn start(
     current: CurrentTunnel,
     live: &watch::Receiver<Arc<Live>>,
 ) -> Result<(TunListener, Option<TunRouting>, Option<InterfaceMonitor>), String> {
+    if tun.file_descriptor > 0 {
+        log(
+            &live.borrow().running.raw,
+            LogLevel::Warning,
+            &format!(
+                "[TUN] get tun name failed for fd {}, fallback to use tun interface name {}",
+                tun.file_descriptor, tun.device,
+            ),
+        );
+    }
     let monitor = start_monitor(tun, &options.device, live).await?;
     let mut attempt = 0;
     let error = loop {

@@ -43,8 +43,11 @@ func (c failureCase) config() map[string]any {
 }
 
 func (c failureCase) diagnostic() string {
-	if runtime.GOOS == "windows" && c.fd == 0 {
-		return "configure tun interface: error loading DLL: wintun.dll"
+	if runtime.GOOS == "windows" {
+		if c.fd == 0 {
+			return "configure tun interface: error loading DLL: wintun.dll"
+		}
+		return "configure tun interface: invalid argument"
 	}
 	if c.auto || c.detect {
 		return "create NetworkUpdateMonitor: invalid argument"
@@ -135,8 +138,12 @@ func snapshot(t *testing.T, binary string, c failureCase) map[string]any {
 			if strings.Count(log, "Start TUN listening error: "+c.diagnostic()) >= count &&
 				strings.Contains(log, "Listener NamedTun listen err: "+c.diagnostic()) &&
 				strings.Contains(log, "RESTful API listening at:") {
-				if runtime.GOOS == "windows" && c.fd == 0 {
-					monitors := strings.Count(log, "[TUN] default interface lost by monitor")
+				if runtime.GOOS == "windows" {
+					if c.fd > 0 && strings.Count(log, "[TUN] get tun name failed for fd 42, fallback to use tun interface name ") != count+1 {
+						t.Fatal("expected descriptor-name fallback for every listener attempt")
+					}
+					monitors := strings.Count(log, "[TUN] default interface lost by monitor") +
+						strings.Count(log, "[TUN] default interface changed by monitor, => ")
 					expected := 0
 					if c.auto || c.detect {
 						expected = count + 1 // one named listener plus the top-level attempts
@@ -169,6 +176,10 @@ func TestUnsupportedTun(t *testing.T) {
 	cases := []failureCase{{name: "descriptor", fd: 42}}
 	switch runtime.GOOS {
 	case "windows":
+		cases = append(cases,
+			failureCase{name: "descriptor-detect", detect: true, fd: 42},
+			failureCase{name: "descriptor-route", auto: true, fd: 42},
+			failureCase{name: "descriptor-both", auto: true, detect: true, fd: 42})
 	case "freebsd", "openbsd", "netbsd", "dragonfly":
 		cases = append(cases, failureCase{name: "manual"}, failureCase{name: "route", auto: true}, failureCase{name: "detect", detect: true})
 	default:
