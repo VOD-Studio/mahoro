@@ -6,6 +6,7 @@
 //! once a call returns.
 
 mod c_api;
+mod java;
 
 use std::io;
 use std::net::SocketAddr;

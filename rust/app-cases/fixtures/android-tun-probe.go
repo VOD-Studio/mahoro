@@ -199,7 +199,7 @@ func denySocket(home string) {
 
 func main() {
 	home, binary, flavor, mode := os.Args[1], os.Args[2], os.Args[3], os.Args[4]
-	embedded = mode == "c"
+	embedded = mode == "c" || mode == "jni"
 	channel := openTun()
 	defer channel.Close()
 	other, err := os.Open("/dev/null")
@@ -228,11 +228,16 @@ func main() {
 	check(os.WriteFile(path, data, 0600))
 	fallback := filepath.Join(home, "fallback")
 	command := exec.Command(binary, "-d", home, "-f", path)
-	if embedded {
+	if mode == "c" {
 		command = exec.Command(binary, home, path)
+	} else if mode == "jni" {
+		command = exec.Command("/system/bin/app_process", "/system/bin", "AndroidCmfaProbe", binary, home, path)
 	}
 	command.ExtraFiles = []*os.File{channel, other}
 	command.Env = append(os.Environ(), "RUST_ANYTHING_FALLBACK_LOG="+fallback, "HOME="+home, "TMPDIR="+home)
+	if mode == "jni" {
+		command.Env = append(command.Env, "CLASSPATH="+filepath.Join(filepath.Dir(binary), "probe.jar"))
+	}
 	var output bytes.Buffer
 	command.Stdout, command.Stderr = &output, &output
 	check(command.Start())

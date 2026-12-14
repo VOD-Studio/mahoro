@@ -23,9 +23,14 @@ def main():
     parser.add_argument("--front-door", type=Path)
     parser.add_argument("--cmfa", action="store_true", help="test the embedded controller policy")
     parser.add_argument("--library", type=Path, help="libmahoro_cli.so built with android-cmfa")
+    parser.add_argument("--android-jar", type=Path, help="Android SDK platform android.jar for JNI")
+    parser.add_argument("--d8", type=Path, help="Android SDK build-tools d8 for JNI")
     args = parser.parse_args()
     if args.library and not args.cmfa:
         parser.error("--library requires --cmfa")
+    if args.android_jar or args.d8:
+        if not (args.library and args.android_jar and args.d8):
+            parser.error("JNI requires --library, --android-jar and --d8")
     device = transparent["Device"](args.serial)
     if device.shell("id", "-u") != "0" or device.shell("getprop", "ro.kernel.qemu") != "1":
         raise SystemExit("requires adb root on a disposable Android emulator")
@@ -51,9 +56,13 @@ def main():
             return install(path, name)
 
         peer, driver = build("transparent"), build("tun")
-        candidates = [("go", args.original), ("native", args.build), ("front", args.front_door)]
+        modes = ("cmfa",) if args.cmfa else ("startup", "patch")
+        candidates = []
+        for flavor, path in (("go", args.original), ("native", args.build), ("front", args.front_door)):
+            if path:
+                candidates.append((flavor, install(path, flavor), modes))
         if args.library:
-            install(args.library, "libmahoro_cli.so")
+            library = install(args.library, "libmahoro_cli.so")
             probe = work / "c-probe"
             subprocess.run(
                 [args.cc, "-Wall", "-Wextra", "-Werror", "-std=c11", "-o", probe,
@@ -61,13 +70,26 @@ def main():
                  "-L", args.library.parent, "-lmahoro_cli", "-Wl,-rpath,$ORIGIN"],
                 check=True,
             )
-            candidates.append(("c", probe))
-        for flavor, path in candidates:
-            if not path:
-                continue
-            binary = install(path, flavor)
-            modes = ("cmfa",) if args.cmfa else ("startup", "patch")
-            for mode in (("c",) if flavor == "c" else modes):
+            candidates.append(("embedded", install(probe, "c-probe"), ("c",)))
+            if args.android_jar:
+                classes = work / "classes"
+                classes.mkdir()
+                subprocess.run(
+                    ["javac", "--release", "8", "-Xlint:-options", "-cp", args.android_jar,
+                     "-d", classes, ROOT / "crates/mahoro-cli/android/java/org/mahoro/android/Mahoro.java",
+                     CASES / "fixtures/AndroidCmfaProbe.java"],
+                    check=True,
+                )
+                archive = work / "probe.jar"
+                subprocess.run(
+                    [args.d8, "--lib", args.android_jar, "--min-api", "28", "--output",
+                     archive, *sorted(classes.rglob("*.class"))],
+                    check=True,
+                )
+                device.shell("chmod", "400", install(archive, "probe.jar"))
+                candidates.append(("embedded", library, ("jni",)))
+        for flavor, binary, checks in candidates:
+            for mode in checks:
                 home = base / f"{flavor}-{mode}"
                 device.shell("mkdir", home)
                 with ExitStack() as processes:

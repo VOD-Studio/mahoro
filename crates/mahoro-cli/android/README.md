@@ -32,6 +32,28 @@ Keep the callbacks alive until `mahoro_android_stop()` returns. Stop waits
 for workers and can be repeated. The library leaves process signal handlers
 under the host's control.
 
+## Java host
+
+Include [Mahoro.java](java/org/mahoro/android/Mahoro.java) in the application
+and apply [consumer-rules.pro](consumer-rules.pro) when shrinking the app.
+Load the library once and call the blocking methods from the VPN service's
+background thread. For an established `ParcelFileDescriptor` named `tun`,
+the following starts the daemon and returns its numeric status.
+
+```java
+System.loadLibrary("mahoro_cli");
+int status = Mahoro.start(getFilesDir().getAbsolutePath(), configBytes,
+                          tun.getFd(), new Mahoro.VpnHost(this));
+```
+
+Release the service with `Mahoro.stop()` before discarding the callbacks.
+The default host calls `VpnService.protect(int)` on each outbound socket.
+On Android 10 or later it asks `ConnectivityManager` for the owning UID
+and uses the first package the app can see for that UID. Override
+`connectionOwnerUid` or `packageName` for another attribution policy.
+An unavailable UID leaves the flow unattributed. A false result or Java
+exception from `protect` blocks the socket.
+
 ## Emulator check
 
 Use a disposable rooted emulator with `adb root`, a pinned Android Mihomo
@@ -42,10 +64,13 @@ repository root, run
 ```sh
 python3 rust/app-cases/tun-android-parity.py --serial "$ANDROID_SERIAL" \
     --cc "$CC_x86_64_linux_android" --cmfa --original "$GO_REFERENCE" \
-    --build "$MAHORO" --front-door "$FRONT_DOOR" --library "$LIBMAHORO"
+    --build "$MAHORO" --front-door "$FRONT_DOOR" --library "$LIBMAHORO" \
+    --android-jar "$ANDROID_JAR" --d8 "$D8"
 ```
 
 The probe creates a temporary TUN in a private network namespace and sends
 IPv4 and IPv6 traffic to a local echo peer. It checks the controller, owner
-metadata, protection failures, descriptor lifetime and restart. It does not
-establish a device-wide VPN.
+metadata, protection failures, descriptor lifetime and restart. The Java
+fixture uses the framework's `VpnService.protect(int)` and supplies a known
+test identity for the private namespace. It does not establish a device-wide
+VPN. Omit both SDK flags to run only the daemon and C checks.
