@@ -11,7 +11,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-use super::super::{BoundListener, ListenerTransport, bind_endpoint};
+use super::super::{BoundListener, ListenerTransport, bind_endpoint, share_udp_port};
 use super::{Live, tls};
 
 const GLOBAL_TUIC_NAME: &str = "DEFAULT-TUIC";
@@ -161,7 +161,7 @@ impl GlobalTuic {
             else {
                 unreachable!("UDP bind returned TCP")
             };
-            super::share_udp_port(&socket);
+            share_udp_port(&socket);
             sockets.push(socket);
         }
 

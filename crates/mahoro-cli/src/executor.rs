@@ -179,6 +179,13 @@ enum BoundListener {
     Udp(UdpSocket),
 }
 
+// Preserve the initial exclusive bind, then allow compatible peers to share it.
+fn share_udp_port(socket: &UdpSocket) {
+    if let Err(error) = mahoro_net::listener::configure_udp_listener_reuse(socket) {
+        eprintln!("Failed to Reuse UDP Address: {error}");
+    }
+}
+
 impl BoundListener {
     fn bind(key: ListenerKey, mark: i32, options: TcpListenOptions) -> io::Result<Self> {
         // net.Listen and net.ListenPacket use a dual-stack socket for either
@@ -606,52 +613,62 @@ impl Drop for TunnelListeners {
 
 #[derive(Default)]
 struct DnsListeners {
-    address: Option<SocketAddr>,
+    address: String,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl DnsListeners {
-    async fn update(&mut self, live: watch::Receiver<Arc<Live>>) {
-        let config = live.borrow().running.raw.clone();
-        let address = if config.dns.enable && !config.dns.listen.is_empty() {
-            match dns_listen_address(&config.dns.listen).await {
-                Ok(address) => address,
-                Err(error) => {
-                    eprintln!("DNS listener {}: {error}", config.dns.listen);
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        if self.address == address {
+    async fn release_changed(&mut self, config: &RawConfig) {
+        if config.dns.enable && config.dns.listen == self.address {
             return;
         }
         for task in self.tasks.drain(..) {
             task.abort();
             let _ = task.await;
         }
-        self.address = address;
-        let Some(address) = address else {
+        self.address.clear();
+    }
+
+    async fn update(&mut self, live: watch::Receiver<Arc<Live>>) {
+        let config = live.borrow().running.raw.clone();
+        self.release_changed(&config).await;
+        let address = &config.dns.listen;
+        if !config.dns.enable || address.is_empty() || !self.address.is_empty() {
+            return;
+        }
+        let Some((_, port)) = split_tunnel_address(address) else {
+            eprintln!("Start DNS server error: invalid network address: {address}");
             return;
         };
+        if matches!(port, "" | "0") {
+            return;
+        }
+        // ReCreateServer identifies an existing listener by its configured
+        // spelling, even when only one network was successfully bound.
+        self.address.clone_from(address);
         for transport in [ListenerTransport::Tcp, ListenerTransport::Udp] {
-            let key = ListenerKey {
+            let listener = match bind_endpoint(
                 address,
                 transport,
-                mode: ListenerSocket::Regular,
-            };
-            let listener = match BoundListener::bind(
-                key,
                 config.dns.listen_routing_mark,
                 config.tcp_listen_options(),
-            ) {
+            )
+            .await
+            {
                 Ok(listener) => listener,
                 Err(error) => {
-                    eprintln!("DNS listener {key}: {error}");
+                    let network = match transport {
+                        ListenerTransport::Tcp => "TCP",
+                        ListenerTransport::Udp => "UDP",
+                    };
+                    eprintln!("Start DNS server({network}) error: {address}: {error}");
                     continue;
                 }
             };
+            if let BoundListener::Udp(socket) = &listener {
+                share_udp_port(socket);
+            }
+            let address = address.clone();
             let live = live.clone();
             self.tasks.push(tokio::spawn(async move {
                 let resolver = move || live.borrow().running.tunnel.resolver().clone();
@@ -660,7 +677,7 @@ impl DnsListeners {
                     BoundListener::Udp(socket) => server::serve_udp(socket, resolver).await,
                 };
                 if let Err(error) = result {
-                    eprintln!("DNS listener {key}: {error}");
+                    eprintln!("DNS listener {address}: {error}");
                 }
             }));
         }
@@ -673,32 +690,6 @@ impl Drop for DnsListeners {
             task.abort();
         }
     }
-}
-
-async fn dns_listen_address(address: &str) -> io::Result<Option<SocketAddr>> {
-    let wildcard;
-    let address = if address.starts_with(':') {
-        wildcard = format!("[::]{address}");
-        wildcard.as_str()
-    } else {
-        address
-    };
-    let Some((_, port)) = address.rsplit_once(':') else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "missing DNS port",
-        ));
-    };
-    if matches!(port, "" | "0") {
-        return Ok(None);
-    }
-    let address = tokio::net::lookup_host(address)
-        .await?
-        .next()
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::AddrNotAvailable, "no DNS listener address")
-        })?;
-    Ok((address.port() != 0).then_some(address))
 }
 
 #[derive(Clone)]
@@ -961,6 +952,13 @@ impl Executor {
         let named = if firewall {
             Some(named)
         } else {
+            // Retire DNS before handing the same port to a named or global
+            // listener. New DNS tasks start once the new resolver is live.
+            self.dns
+                .lock()
+                .await
+                .release_changed(&live.running.raw)
+                .await;
             self.update_named_proxies(named, &live.running.raw).await;
             None
         };
