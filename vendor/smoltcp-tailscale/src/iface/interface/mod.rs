@@ -1319,6 +1319,13 @@ impl InterfaceInner {
                             tx_len += EthernetFrame::<&[u8]>::header_len();
                         }
 
+                        // Tailscale's small MTU can require fragmentation even
+                        // for ordinary UDP payloads. Only grow on a larger IPv4
+                        // packet, and keep the allocation for subsequent sends.
+                        #[cfg(feature = "alloc")]
+                        if total_ip_len > frag.buffer.len() && total_ip_len <= u16::MAX as usize {
+                            frag.buffer.resize(total_ip_len, 0);
+                        }
                         if frag.buffer.len() < total_ip_len {
                             net_debug!(
                                 "Fragmentation buffer is too small, at least {} needed. Dropping",

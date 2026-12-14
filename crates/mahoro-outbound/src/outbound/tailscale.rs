@@ -11,6 +11,7 @@ use std::time::Duration;
 use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::{DNSClass, Name, RData, RecordType};
 use indexmap::IndexMap;
+use mahoro_common::buffer_pool::UDP_RECEIVE_BUFFER_SIZE;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::safe_path::SafePath;
 use mahoro_common::structure::{DynValue, StructureDecoder};
@@ -664,10 +665,13 @@ impl DatagramSocket for TailnetDatagram {
         buffer: &'a mut [u8],
     ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
         Box::pin(async move {
+            // tsnet wraps net.PacketConn, so the reference reads into a
+            // fixed pool buffer after the overlay has reassembled the packet.
+            let limit = buffer.len().min(UDP_RECEIVE_BUFFER_SIZE);
             let (source, count) = self
                 .transport
                 .socket
-                .recv_from(buffer)
+                .recv_from(&mut buffer[..limit])
                 .await
                 .map_err(io::Error::other)?;
             Ok((count, source))

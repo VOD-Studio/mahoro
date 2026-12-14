@@ -832,7 +832,7 @@ def validate_only(label, binary):
         assert_no_fallback(fallback)
 
 
-def run_in_namespace(args):
+def setup_network(ipv6_control=False):
     assert os.readlink("/proc/self/ns/net") != os.environ["MAHORO_TAIL_PARENT_NET"]
     for command_argv in (
         ["ip", "link", "set", "lo", "up"],
@@ -841,12 +841,15 @@ def run_in_namespace(args):
         ["ip", "link", "set", "probe-peer", "up"],
         ["ip", "addr", "add", f"{LOCAL_IP}/24", "dev", "probe-net"],
         *([["ip", "-6", "addr", "add", "fd53:ad00:f77::1/64", "dev", "probe-net", "nodad"]]
-          if args.ipv6_overlay == "ipv6" else []),
+          if ipv6_control else []),
     ):
         command(command_argv, timeout=4)
     assert not subprocess.check_output(["ip", "route", "show", "default"], text=True)
     assert not subprocess.check_output(["ip", "-6", "route", "show", "default"], text=True)
 
+
+def run_in_namespace(args):
+    setup_network(args.ipv6_overlay == "ipv6")
     os.umask(0o077)
     work = Path(tempfile.mkdtemp(prefix="tailnet-parity-", dir=args.work))
     print(f"Private replay files in {work}", flush=True)

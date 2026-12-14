@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -95,11 +96,24 @@ func main() {
 }
 
 func echoDatagrams(udp net.PacketConn) {
-	payload := make([]byte, 4096)
+	payload := make([]byte, 65536)
 	for {
 		n, from, err := udp.ReadFrom(payload)
 		if err != nil {
 			log.Fatal(err)
+		}
+		if os.Getenv("MAHORO_PACKET_PROBE") == "1" && bytes.HasPrefix(payload[:n], []byte("window ")) {
+			// A small request elicits an independently sized response, so
+			// listener truncation cannot hide the outbound receive boundary.
+			var size, delay int
+			var value byte
+			if _, err := fmt.Sscanf(string(payload[:n]), "window %d %d %d", &size, &value, &delay); err == nil &&
+				size >= 0 && size <= 65507 && delay >= 0 && delay <= 10000 {
+				time.AfterFunc(time.Duration(delay)*time.Millisecond, func() {
+					_, _ = udp.WriteTo(bytes.Repeat([]byte{value}, size), from)
+				})
+			}
+			continue
 		}
 		if _, err := udp.WriteTo(payload[:n], from); err != nil {
 			log.Fatal(err)

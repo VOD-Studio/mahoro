@@ -185,5 +185,8 @@ impl crate::Netstack {
             vec![udp::PacketMetadata::EMPTY; self.config.udp_message_count],
             vec![0; self.config.udp_buffer_size],
         )
+        // Keep the small initial allocation. Large reassembled tailnet
+        // datagrams must reach the reader before it truncates the payload.
+        .with_payload_limit(u16::MAX)
     }
 }

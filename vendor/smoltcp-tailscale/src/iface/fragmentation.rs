@@ -274,6 +274,9 @@ impl Fragmenter {
 #[cfg(feature = "_proto-fragmentation")]
 pub(crate) struct Fragmenter {
     /// The buffer that holds the unfragmented 6LoWPAN packet.
+    #[cfg(feature = "alloc")]
+    pub buffer: alloc::vec::Vec<u8>,
+    #[cfg(not(feature = "alloc"))]
     pub buffer: [u8; FRAGMENTATION_BUFFER_SIZE],
     /// The size of the packet without the IEEE802.15.4 header and the fragmentation headers.
     pub packet_len: usize,
@@ -320,6 +323,9 @@ pub(crate) struct SixlowpanFragmenter {
 impl Fragmenter {
     pub(crate) fn new() -> Self {
         Self {
+            #[cfg(feature = "alloc")]
+            buffer: alloc::vec![0; FRAGMENTATION_BUFFER_SIZE],
+            #[cfg(not(feature = "alloc"))]
             buffer: [0u8; FRAGMENTATION_BUFFER_SIZE],
             packet_len: 0,
             sent_bytes: 0,
