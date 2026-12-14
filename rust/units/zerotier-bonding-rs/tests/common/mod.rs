@@ -30,11 +30,17 @@ impl Oracle {
         }
     }
     pub fn check(&mut self, request: Value, actual: Value) {
+        let expected = self.exchange(&request);
+        self.compare(request, actual, expected)
+    }
+    pub fn exchange(&mut self, request: &Value) -> Value {
         writeln!(self.child.stdin.as_mut().unwrap(), "{request}").unwrap();
         let mut line = String::new();
         self.out.read_line(&mut line).unwrap();
-        let expected: Value = serde_json::from_str(&line)
-            .unwrap_or_else(|_| panic!("Go oracle failed on {request}: {line}"));
+        serde_json::from_str(&line)
+            .unwrap_or_else(|_| panic!("Go oracle failed on {request}: {line}"))
+    }
+    pub fn compare(&mut self, request: Value, actual: Value, expected: Value) {
         assert_eq!(actual, expected, "request {request}");
         self.count += 1;
     }

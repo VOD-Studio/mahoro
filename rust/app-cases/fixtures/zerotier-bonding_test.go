@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"net/netip"
@@ -32,11 +33,13 @@ type bondInput struct {
 		Latency, Jitter time.Duration
 		Loss, Error     float64
 	}
-	At          time.Duration
-	ID          uint64
-	Flow        int32
-	Path        int
-	Touch, Wire []int
+	At            time.Duration
+	ID            uint64
+	Flow          int32
+	Path          int
+	Touch, Wire   []int
+	Fail          bool
+	Local, Remote uint64
 }
 
 func (in bondInput) run(t *testing.T, probe *bondProbe) any {
@@ -138,6 +141,7 @@ func (p *bondProbe) step(t *testing.T, in bondInput) any {
 		Payload string
 	}
 	sent := map[int]emission{}
+	var id *uint64
 	n.sender = WireSenderFunc(func(socket int64, remote netip.AddrPort, data []byte) error {
 		packet, err := ParsePacket(data)
 		if err != nil {
@@ -151,6 +155,11 @@ func (p *bondProbe) step(t *testing.T, in bondInput) any {
 			t.Fatal("duplicate control packet")
 		}
 		sent[index] = emission{uint8(packet.Verb()), hex.EncodeToString(packet.Payload())}
+		packetID := packet.PacketID()
+		id = &packetID
+		if in.Fail {
+			return errors.New("fixture send failure")
+		}
 		return nil
 	})
 	for _, i := range in.Touch {
@@ -162,7 +171,9 @@ func (p *bondProbe) step(t *testing.T, in bondInput) any {
 	var selected []pathKey
 	switch in.Kind {
 	case "start":
-	case "incoming", "qos":
+	case "negotiate":
+		n.processBondNegotiationLocked(peer, n.bondingOptionsForPeerLocked(peer), now)
+	case "incoming", "qos", "reply":
 		payload, err := hex.DecodeString(in.Payload)
 		if err != nil {
 			t.Fatal(err)
@@ -177,6 +188,12 @@ func (p *bondProbe) step(t *testing.T, in bondInput) any {
 		}
 		if in.Kind == "incoming" {
 			n.recordIncomingBondPacketLocked(peer, p.keys[in.Path], packet, in.Flow, now)
+		} else if in.Kind == "reply" {
+			n.identity.address = NewAddress(in.Local)
+			peer.identity.address = NewAddress(in.Remote)
+			if err = n.handlePathNegotiationLocked(peer, p.keys[in.Path], packet, now); err != nil {
+				t.Fatal(err)
+			}
 		} else if err = n.handleQoSMeasurementLocked(peer, p.keys[in.Path], packet, now); err != nil {
 			t.Fatal(err)
 		}
@@ -203,8 +220,13 @@ func (p *bondProbe) step(t *testing.T, in bondInput) any {
 			sinceStart(state.lastQoSSent), sinceStart(state.lastQoSReceive),
 		})
 	}
-	return []any{p.indices(selected), p.indices(peer.bondPaths), p.index(peer.bondActive),
-		p.indices(peer.bondFailover), len(peer.bondFlows), paths, sent}
+	state := []any{p.indices(selected), p.indices(peer.bondPaths), p.index(peer.bondActive),
+		p.indices(peer.bondFailover), len(peer.bondFlows), paths, sent,
+		p.index(peer.bondNegotiated), peer.bondLocalUtility, peer.bondNegotiationTries}
+	if in.Kind == "negotiate" {
+		return map[string]any{"ID": id, "State": state}
+	}
+	return state
 }
 
 func (p *bondProbe) index(key pathKey) int {

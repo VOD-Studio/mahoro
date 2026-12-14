@@ -5,6 +5,8 @@
 //! Compare the same sequence of timestamped actions with both engines.
 
 mod common;
+#[path = "scenarios/negotiation.rs"]
+mod negotiation;
 #[path = "scenarios/qos.rs"]
 mod qos;
 #[path = "scenarios/selection.rs"]
@@ -95,6 +97,10 @@ impl<'a> Scenario<'a> {
     }
 
     fn check_sent(&mut self, request: Value, selected: &[PathKey], sent: Value) {
+        self.go.check(request, self.snapshot(selected, sent));
+    }
+
+    fn snapshot(&self, selected: &[PathKey], sent: Value) -> Value {
         let since = |at: Option<Instant>| at.map(|t| (t - self.start).as_nanos());
         let index = |path: &PathKey| self.keys.iter().position(|k| k == path).unwrap();
         let indices = |paths: &[PathKey]| paths.iter().map(index).collect::<Vec<_>>();
@@ -127,18 +133,18 @@ impl<'a> Scenario<'a> {
                 ])
             })
             .collect::<Vec<_>>();
-        self.go.check(
-            request,
-            json!([
-                indices(selected),
-                indices(self.bond.bonded()),
-                active,
-                indices(self.bond.failover()),
-                self.bond.flow_count(),
-                paths,
-                sent
-            ]),
-        );
+        json!([
+            indices(selected),
+            indices(self.bond.bonded()),
+            active,
+            indices(self.bond.failover()),
+            self.bond.flow_count(),
+            paths,
+            sent,
+            self.bond.negotiated().map_or(-1, |k| index(&k) as i64),
+            self.bond.utility(),
+            self.bond.negotiation_tries()
+        ])
     }
 
     fn select(&mut self, at_ms: u64, verb: u8, flow: i32, id: u64, best: Option<PathKey>) {

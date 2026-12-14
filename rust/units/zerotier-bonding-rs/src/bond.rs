@@ -6,6 +6,7 @@
 //! embedding node can share its scheduler and physical receive observations.
 
 mod active;
+mod negotiation;
 mod qos;
 mod quality;
 
@@ -168,6 +169,7 @@ pub struct Bond {
     active: Option<PathKey>,
     failover: Vec<PathKey>,
     negotiated: Option<PathKey>,
+    negotiation: negotiation::Negotiation,
     last_active_change: Option<Instant>,
     last_maintenance: Option<Instant>,
     bonded: Vec<PathKey>,
@@ -198,6 +200,7 @@ impl Bond {
             active: None,
             failover: Vec::new(),
             negotiated: None,
+            negotiation: negotiation::Negotiation::default(),
             last_active_change: None,
             last_maintenance: None,
             bonded: Vec::new(),
