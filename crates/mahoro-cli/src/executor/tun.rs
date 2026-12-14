@@ -115,13 +115,15 @@ impl TunSlot {
     pub(super) fn controller_config(&self) -> Option<RunningTunConfig> {
         let (config, inet4) = self.last.as_ref()?;
         let device = self.device()?;
+        let mut raw = config.clone();
+        raw.auto_redirect = uses_redirect(config);
         Some(RunningTunConfig {
             device: if config.file_descriptor == 0 {
                 device
             } else {
                 config.device.clone()
             },
-            raw: config.clone(),
+            raw,
             inet4_address: inet4.clone(),
         })
     }
@@ -242,6 +244,9 @@ impl TunRuntime {
                     })
             })
             .transpose()?;
+        if let Some(error) = platform_error(tun) {
+            return Err(error.to_owned());
+        }
         options.congestion = mipstack_congestion(tun)?;
         let active = live.clone();
         let listener = open_listener(
@@ -348,7 +353,7 @@ impl TunRuntime {
             go_list(&options.inet6_address),
             options.mtu,
             tun.auto_route,
-            tun.auto_redirect,
+            uses_redirect(tun),
             tun.stack_name(),
             tun.dns_mode,
         );
@@ -847,9 +852,39 @@ pub(crate) fn validate_route_indices(tun: &RawTun) -> Result<(), String> {
     Ok(())
 }
 
+/// The reference has no network monitor or device backend outside Linux,
+/// Android, Windows and Apple platforms. It reports the failing startup step
+/// and keeps the daemon available for a controller retry.
+fn platform_error(tun: &RawTun) -> Option<&'static str> {
+    if cfg!(windows) && tun.file_descriptor != 0 {
+        return Some("configure tun interface: invalid argument");
+    }
+    if cfg!(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        windows
+    )) {
+        return None;
+    }
+    if tun.auto_route || tun.auto_detect_interface {
+        Some("create NetworkUpdateMonitor: invalid argument")
+    } else {
+        Some("configure tun interface: invalid argument")
+    }
+}
+
+fn uses_redirect(tun: &RawTun) -> bool {
+    cfg!(any(target_os = "linux", target_os = "android")) && tun.auto_redirect
+}
+
 /// Checks the TUN options this build serves. Unsupported options go to the reference backend.
 pub(crate) fn ensure_supported(tun: &RawTun, raw: &RawConfig) -> Result<(), String> {
     if !tun.enable {
+        return Ok(());
+    }
+    if platform_error(tun).is_some() {
         return Ok(());
     }
     let apple_device = cfg!(any(target_os = "macos", target_os = "ios"))
@@ -862,7 +897,7 @@ pub(crate) fn ensure_supported(tun: &RawTun, raw: &RawConfig) -> Result<(), Stri
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     validate_route_indices(tun)?;
-    if tun.auto_redirect && redirect_config_error(tun, raw).is_none() && !supports_redirect() {
+    if uses_redirect(tun) && redirect_config_error(tun, raw).is_none() && !supports_redirect() {
         return Err("TUN auto-redirect is unavailable".to_owned());
     }
     Ok(())
