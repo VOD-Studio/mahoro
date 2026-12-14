@@ -23,6 +23,7 @@ hickory-proto.workspace = true
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+indexmap = "2"
 ipnet = "2"
 lru.workspace = true
 mahoro-common.workspace = true

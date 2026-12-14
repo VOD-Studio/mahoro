@@ -11,8 +11,7 @@ use mahoro_common::structure::DynValue;
 use mahoro_dns::fakeip::{FakeIpFilter, FakeIpFilterMode, FakeIpRule};
 use mahoro_dns::fallback::{DnsFallback, GeoIpFilter};
 use mahoro_dns::policy::DnsPolicy;
-use mahoro_dns::resolver::{DnsError, NameServer, NameServerProtocol};
-use mahoro_dns::upstream::RESPECT_RULES_TAG;
+use mahoro_dns::resolver::{NameServer, NameServerProtocol};
 use mahoro_rules::geodata::loader::{
     LoaderKind, SiteMatcherKind, build_geoip_matcher_from_bytes, build_geosite_matcher_from_bytes,
     load_ip_from_path, load_site_from_path,
@@ -360,25 +359,15 @@ pub(crate) fn parse_nameservers<'a>(
     servers: impl IntoIterator<Item = &'a str>,
     respect_rules: bool,
 ) -> Result<Vec<NameServer>, String> {
-    servers
-        .into_iter()
-        .enumerate()
-        .map(|(index, server)| {
-            let mut server = NameServer::parse(server).map_err(|error| match error {
-                DnsError::UnsupportedScheme(_) => format!("DNS NameServer[{index}] {error}"),
-                _ => format!("DNS NameServer[{index}] format error: {error}"),
-            })?;
-            if server.protocol == NameServerProtocol::Tailscale
-                && !mahoro_outbound::TAILSCALE_ENABLED
-            {
-                return Err("Tailscale nameserver is unavailable".to_owned());
-            }
-            if respect_rules && server.tag.is_none() {
-                server.tag = Some(RESPECT_RULES_TAG.to_owned());
-            }
-            Ok(server)
-        })
-        .collect()
+    let servers = NameServer::parse_list(servers, respect_rules)?;
+    if !mahoro_outbound::TAILSCALE_ENABLED
+        && servers
+            .iter()
+            .any(|server| server.protocol == NameServerProtocol::Tailscale)
+    {
+        return Err("Tailscale nameserver is unavailable".to_owned());
+    }
+    Ok(servers)
 }
 
 pub(crate) fn primary_nameservers(dns: &RawDns) -> Result<Vec<NameServer>, String> {

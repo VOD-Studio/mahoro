@@ -148,7 +148,7 @@ impl From<std::io::Error> for DnsError {
 }
 
 /// Supported mihomo upstream DNS transport schemes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NameServerProtocol {
     Udp,
     Tcp,
@@ -165,7 +165,7 @@ pub enum NameServerProtocol {
 }
 
 /// Parsed mihomo upstream nameserver entry (e.g. `8.8.8.8`, `tcp://1.1.1.1:53#PROXY`, `https://dns.google/dns-query`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NameServer {
     pub protocol: NameServerProtocol,
     pub host: String,
@@ -209,7 +209,7 @@ impl NameServer {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct EcsOptions {
     subnet: ClientSubnet,
     replace: bool,

@@ -52,13 +52,11 @@ struct Route {
 impl Route {
     fn new(server: String, port: u16, fields: &StructureDecoder<'_>) -> Result<Self, String> {
         let nameservers = if flag(fields, "remote-dns-resolve")? {
-            fields
+            let dns = fields
                 .get_string_slice_opt("dns")
                 .map_err(|error| error.to_string())?
-                .unwrap_or_default()
-                .iter()
-                .map(|value| NameServer::parse(value).map_err(|error| error.to_string()))
-                .collect::<Result<Vec<_>, _>>()?
+                .unwrap_or_default();
+            NameServer::parse_list(dns.iter().map(String::as_str), false)?
         } else {
             Vec::new()
         };

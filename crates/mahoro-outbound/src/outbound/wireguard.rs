@@ -68,10 +68,7 @@ struct PeerConfig {
 impl WireGuard {
     pub(super) fn from_config(name: String, config: &StructureDecoder<'_>) -> Result<Self, String> {
         let nameservers = if flag(config, "remote-dns-resolve")? {
-            list(config, "dns")?
-                .iter()
-                .map(|server| NameServer::parse(server).map_err(|error| error.to_string()))
-                .collect::<Result<Vec<_>, _>>()?
+            NameServer::parse_list(list(config, "dns")?.iter().map(String::as_str), false)?
         } else {
             Vec::new()
         };

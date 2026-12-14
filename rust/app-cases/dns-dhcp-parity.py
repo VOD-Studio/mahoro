@@ -151,17 +151,17 @@ def mock_server(parent, dhcp_handler=Dhcp, dns_handler=Dns, dns_tcp_handler=TcpD
 
 
 @contextmanager
-def start_server(server_script=__file__):
+def start_server(server_script=__file__, client_iface=CLIENT_IFACE):
     kind = namespace()
     ip("link", "set", "lo", "up")
-    ip("link", "add", CLIENT_IFACE, "type", "veth", "peer", "name", SERVER_IFACE)
-    ip("link", "set", CLIENT_IFACE, "address", "02:00:00:00:00:02")
-    ip("addr", "add", f"{CLIENT}/24", "dev", CLIENT_IFACE)
-    ip("link", "set", CLIENT_IFACE, "up")
+    ip("link", "add", client_iface, "type", "veth", "peer", "name", SERVER_IFACE)
+    ip("link", "set", client_iface, "address", "02:00:00:00:00:02")
+    ip("addr", "add", f"{CLIENT}/24", "dev", client_iface)
+    ip("link", "set", client_iface, "up")
     ip("link", "add", ALT_IFACE, "type", "veth", "peer", "name", ALT_PEER)
     ip("addr", "add", f"{ALT_CLIENT}/24", "dev", ALT_IFACE)
     ip("link", "set", ALT_IFACE, "up")
-    broadcast_route(CLIENT_IFACE)
+    broadcast_route(client_iface)
     with subprocess.Popen(
         ["unshare", "--net", sys.executable, server_script, "--server", kind],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,

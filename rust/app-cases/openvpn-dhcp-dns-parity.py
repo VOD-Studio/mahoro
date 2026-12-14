@@ -26,7 +26,7 @@ IFACE, CLIENT, SERVER = (DHCP[name] for name in ("CLIENT_IFACE", "CLIENT", "SERV
 TUNNEL_ADDRESS = "10.42.9.1"
 GLOBAL_MARK, PROXY_MARK = 0x336C, 0x557C
 TABLE = "mahoro_openvpn_dhcp"
-PROFILES = ("interface", "named-proxy", "tunneled")
+PROFILES = ("interface", "named-proxy", "tunneled", "fragment")
 
 
 class Offer(socketserver.BaseRequestHandler):
@@ -71,7 +71,7 @@ class TcpDns(socketserver.BaseRequestHandler):
         self.request.sendall(struct.pack("!H", len(reply)) + reply)
 
 
-def observer():
+def observer(iface):
     rules = []
     for protocol in ("udp", "tcp"):
         predicate = f"ip daddr {SERVER} {protocol} dport 53"
@@ -79,7 +79,7 @@ def observer():
             predicate += " tcp flags & (syn | ack) == syn"
         rules.append(f'{predicate} counter comment "{protocol}:total";')
         for mark in (GLOBAL_MARK, PROXY_MARK):
-            rules.append(f'{predicate} oifname "{IFACE}" meta mark {mark} counter comment "{protocol}:{mark}";')
+            rules.append(f'{predicate} oifname "{iface}" meta mark {mark} counter comment "{protocol}:{mark}";')
     lines = "\n".join(rules)
     subprocess.run(
         ["nft", "-f", "-"], check=True, text=True, timeout=5,
@@ -97,7 +97,7 @@ def check_config(binary, config, home, env):
     )
 
 
-def exercise(binary, flavor, fixture, kind, transport, events, guard):
+def exercise(binary, flavor, fixture, kind, transport, events, guard, iface):
     with ExitStack() as stack:
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-openvpn-dhcp-")))
         peer, details = stack.enter_context(VPN["peer"](fixture, transport, home, "dns"))
@@ -114,7 +114,7 @@ def exercise(binary, flavor, fixture, kind, transport, events, guard):
             "default-nameserver": [ISOLATION["GLOBAL_GUARD"]],
         }
         discovered = kind != "tunneled"
-        upstream = f"dhcp://{IFACE}" if discovered else f"udp://{v4['ip']}:{details['dns']}#DIRECT"
+        upstream = f"dhcp://{iface}" if discovered else f"udp://{v4['ip']}:{details['dns']}#DIRECT"
         option = config["proxies"][0]
         option.update({
             "remote-dns-resolve": True, "ip-version": "ipv4", "ping": 0, "ping-restart": 0,
@@ -131,12 +131,9 @@ def exercise(binary, flavor, fixture, kind, transport, events, guard):
             option["dns"] = [f"dhcp://{IFACE}#DIRECT"]
             fragment_fallback = home / "fragment-fallback.log"
             fragment = check_config(binary, config, home, {"RUST_ANYTHING_FALLBACK_LOG": str(fragment_fallback)})
-            if flavor == "native":
-                assert fragment.returncode == 1 and "OpenVPN Dhcp nameserver is unavailable" in fragment.stdout + fragment.stderr, fragment
-            else:
-                assert fragment.returncode == 0, fragment
+            assert fragment.returncode == 0, fragment
             used_fallback = fragment_fallback.exists() and bool(fragment_fallback.stat().st_size)
-            assert used_fallback == (flavor == "front"), fragment_fallback
+            assert not used_fallback, fragment_fallback
             option["dns"] = [upstream]
         wire = json.dumps(config)
         result = check_config(binary, config, home, env)
@@ -182,7 +179,7 @@ def exercise(binary, flavor, fixture, kind, transport, events, guard):
             }, queries
         assert not guard.queries, guard.queries
         assert not fallback.exists() or not fallback.stat().st_size, fallback
-    route = f"host {IFACE} mark={mark:#x}" if discovered else "inside tunnel only"
+    route = f"host {iface} mark={mark:#x}" if discovered else "inside tunnel only"
     print(f"{flavor}: outer {transport.upper()}, {kind}, DNS {route}, UDP and TCP retry", flush=True)
 
 
@@ -195,9 +192,12 @@ def isolated(args):
         resolv = directory / "resolv.conf"
         resolv.write_text(f"nameserver {ISOLATION['GLOBAL_GUARD']}\n")
         subprocess.run(["mount", "--bind", str(resolv), "/etc/resolv.conf"], check=True, timeout=5)
-        events, _, _ = stack.enter_context(DHCP["start_server"](str(Path(__file__).resolve())))
+        # An actual veth with '#' in its name proves that the URL tail made it
+        # to the DHCP client. Stripping the fragment would select a missing link.
+        iface = f"{IFACE}#raw" if args.case == ["fragment"] else IFACE
+        events, _, _ = stack.enter_context(DHCP["start_server"](str(Path(__file__).resolve()), iface))
         DHCP["ip"]("route", "replace", f"{SERVER}/32", "via", DHCP["ALT_SERVER"], "dev", DHCP["ALT_IFACE"])
-        observer()
+        observer(iface)
         guard = socketserver.UDPServer((ISOLATION["GLOBAL_GUARD"], 53), ISOLATION["SYSTEM"]["UdpDns"])
         guard.queries = Counter()
         stack.enter_context(ISOLATION["SYSTEM"]["serving"](guard))
@@ -206,7 +206,7 @@ def isolated(args):
                 for transport in ("tcp", "udp"):
                     for kind in args.case or PROFILES:
                         exercise(str(binary.resolve()), flavor, str(args.peer.resolve()), kind,
-                                 transport, events, guard)
+                                 transport, events, guard, iface)
 
 
 def main():
@@ -227,10 +227,20 @@ def main():
     if args.isolated:
         isolated(args)
         return
-    subprocess.run([
-        "unshare", "--user", "--map-root-user", "--mount", "--propagation", "private", "--net",
-        sys.executable, __file__, *sys.argv[1:], "--isolated", *ISOLATION["SYSTEM"]["namespaces"](),
-    ], check=True, timeout=110)
+    cases = args.case or PROFILES
+    for selected in ([c for c in cases if c != "fragment"], [c for c in cases if c == "fragment"]):
+        if not selected:
+            continue
+        options = ["--peer", args.peer, "--original", args.original]
+        for name, path in (("--build", args.build), ("--front-door", args.front_door)):
+            if path:
+                options.extend((name, path))
+        for case in selected:
+            options.extend(("--case", case))
+        subprocess.run([
+            "unshare", "--user", "--map-root-user", "--mount", "--propagation", "private", "--net",
+            sys.executable, __file__, *options, "--isolated", *ISOLATION["SYSTEM"]["namespaces"](),
+        ], check=True, timeout=110)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import errno
+import json
 from pathlib import Path
 import runpy
 import socketserver
@@ -69,6 +70,50 @@ class RetryUpstream(socketserver.BaseRequestHandler):
             end = wire.index(b"\0", 12) + 5
             answer = wire[:2] + struct.pack("!5H", 0x8182, 1, 0, 0, 0) + wire[12:end]
         reply.sendto(answer, self.client_address)
+
+
+class CountingUpstream(socketserver.BaseRequestHandler):
+    def handle(self):
+        wire, reply = self.request
+        name = wire[13:13 + wire[12]].decode()
+        with self.server.lock:
+            self.server.seen[name] += 1
+        # Keep all racers alive until the request fan-out can be observed.
+        time.sleep(0.2)
+        reply.sendto(dns["response"](wire, FAST_A), self.client_address)
+
+
+def exercise_duplicates(binary):
+    ctl, mixed = free_ports(2)
+    server = socketserver.ThreadingUDPServer((LOOPBACK, 0), CountingUpstream)
+    server.seen = Counter()
+    server.lock = threading.Lock()
+    addr = f"{LOOPBACK}:{server.server_address[1]}"
+    cases = {
+        "normalized": ([addr, f"udp://{addr}", f"UDP://{addr}/ignored?ignored"], 1),
+        "params": ([f"{addr}#a=1&b=2", f"{addr}#b=2&a=1"], 1),
+        "last": ([f"{addr}#a=old&a=new", f"{addr}#a=new"], 1),
+        "escaped": ([f"{addr}#key=a%20b", f"{addr}#key=a b"], 1),
+        "values": ([f"{addr}#a=1", f"{addr}#a=2"], 2),
+        "tag": ([f"{addr}#DIRECT", addr, f"{addr}#D%49RECT"], 2),
+        "ports": ([addr, f"{LOOPBACK}:0{server.server_address[1]}"], 2),
+    }
+    config = json.dumps({
+        "mixed-port": mixed, "mode": "direct",
+        "dns": {
+            "enable": True, "nameserver": cases["normalized"][0],
+            "default-nameserver": [addr],
+            "nameserver-policy": {f"{name}.test": entries
+                                  for name, (entries, _) in cases.items() if name != "normalized"},
+        },
+    })
+    with serving(server), daemon(binary, config, ctl, mixed):
+        for name in cases:
+            status, _, body = request(ctl, "GET", f"/dns/query?name={name}.test&type=A")
+            assert status == 200 and [record["data"] for record in body["Answer"]] == [FAST_A], body
+        expected = {name: count for name, (_, count) in cases.items()}
+        with server.lock:
+            assert server.seen == expected, (binary, server.seen, expected)
 
 
 def exercise_retries(binary):
@@ -159,7 +204,8 @@ def main():
             if binary is not None:
                 exercise(str(binary.resolve()), endpoints)
                 exercise_retries(str(binary.resolve()))
-                print(f"{name} DNS upstream selection and retries 9/9")
+                exercise_duplicates(str(binary.resolve()))
+                print(f"{name} DNS upstream selection, retries and duplicates 16/16")
 
 
 if __name__ == "__main__":

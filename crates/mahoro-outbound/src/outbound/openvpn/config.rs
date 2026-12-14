@@ -135,49 +135,20 @@ impl Config {
         .prepare()
         .map_err(|error| error.to_string())?;
         let remote_dns = flag("remote-dns-resolve")?;
-        let mut nameservers = Vec::new();
-        for (index, value) in list("dns")?.iter().enumerate().filter(|_| remote_dns) {
-            let (scheme, tail) = value.split_once("://").unwrap_or(("", ""));
+        let dns = list("dns")?;
+        let nameservers = if remote_dns {
+            let entries = NameServer::parse_list(dns.iter().map(String::as_str), false)?;
             if !crate::TAILSCALE_ENABLED
-                && (scheme.eq_ignore_ascii_case("tailscale") || scheme.eq_ignore_ascii_case("ts"))
+                && entries
+                    .iter()
+                    .any(|ns| ns.protocol == NameServerProtocol::Tailscale)
             {
                 return Err("OpenVPN Tailscale nameserver is unavailable".to_owned());
             }
-            let server = NameServer::parse(value)
-                .map_err(|error| format!("DNS NameServer[{index}] format error: {error}"))?;
-            let supported = match server.protocol {
-                NameServerProtocol::Udp
-                | NameServerProtocol::Tcp
-                | NameServerProtocol::Tls
-                | NameServerProtocol::Http
-                | NameServerProtocol::Https
-                | NameServerProtocol::Quic
-                | NameServerProtocol::EasyTier
-                | NameServerProtocol::Tailscale
-                | NameServerProtocol::Rcode(_) => true,
-                // Go only rewrites the exact bare aliases to system DNS. In
-                // particular, system#... itself denotes a tunneled UDP hostname.
-                NameServerProtocol::System => {
-                    value == "system"
-                        || (scheme.eq_ignore_ascii_case("dhcp") && tail == "system")
-                        || scheme.eq_ignore_ascii_case("system")
-                }
-                // The reference uses the raw DHCP URL tail as the interface name.
-                NameServerProtocol::Dhcp => {
-                    scheme.eq_ignore_ascii_case("dhcp") && tail == server.host
-                }
-                NameServerProtocol::Http3 => scheme.trim_start().eq_ignore_ascii_case("https"),
-            };
-            if !supported {
-                return Err(format!(
-                    "OpenVPN {:?} nameserver is unavailable",
-                    server.protocol
-                ));
-            }
-            if !nameservers.contains(&server) {
-                nameservers.push(server);
-            }
-        }
+            entries
+        } else {
+            Vec::new()
+        };
         // The Go adapter advertises UDP independently of the decoded setting.
         flag("udp")?;
         let preferred = list("data-ciphers")?;

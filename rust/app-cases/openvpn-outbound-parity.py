@@ -111,24 +111,24 @@ def echo_udp(mixed, targets):
             assert client.recv(4096) == header + payload, destination
 
 
-def validate(binary, flavor, configured, home):
+def validate(binary, configured, home):
     fixture_key = subprocess.run(
         ["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"],
         check=True, capture_output=True, text=True, timeout=5,
     ).stdout
-    unsupported_system = "OpenVPN System nameserver is unavailable" if flavor == "native" else ""
-    fallback_cases = {"remote-dns-system-host", "remote-dns-dhcp-interface"}
     for name, changes, error in (
         ("valid", {}, ""),
         ("defer-identity-check", {"cert": configured["ca"], "key": fixture_key}, ""),
         ("ca", {"ca": ""}, "openvpn config requires inline <ca> block"),
         ("timeout", {"handshake-timeout": -1}, "openvpn handshake timeout must be non-negative"),
         ("transition", {"tran-window": -1}, "openvpn tran-window must be non-negative"),
+        ("remote-dns-format", {"remote-dns-resolve": True, "dns": ["system", "system", "bad://x"]},
+         "DNS NameServer[2] unsupport scheme: bad"),
         ("remote-dns-empty", {"remote-dns-resolve": True}, ""),
         ("remote-dns", {"remote-dns-resolve": True, "dns": ["10.42.9.1"]}, ""),
         ("remote-dns-system", {"remote-dns-resolve": True, "dns": ["system"]}, ""),
-        ("remote-dns-system-host", {"remote-dns-resolve": True, "dns": ["system#DIRECT"]}, unsupported_system),
-        ("remote-dns-dhcp-interface", {"remote-dns-resolve": True, "dns": ["dhcp://system#DIRECT"]}, unsupported_system),
+        ("remote-dns-system-host", {"remote-dns-resolve": True, "dns": ["system#DIRECT"]}, ""),
+        ("remote-dns-dhcp-interface", {"remote-dns-resolve": True, "dns": ["dhcp://system#DIRECT"]}, ""),
     ):
         proxies = [configured | changes]
         config = home / f"{name}.yaml"
@@ -140,7 +140,7 @@ def validate(binary, flavor, configured, home):
         )
         assert result.returncode == bool(error) and error in result.stdout + result.stderr, (name, result)
         used_fallback = fallback.exists() and bool(fallback.stat().st_size)
-        assert used_fallback == (name in fallback_cases and flavor == "front"), (name, result)
+        assert not used_fallback, (name, result)
 
 
 def exercise(binary, flavor, original, fixture, transport, proxied):
@@ -149,7 +149,7 @@ def exercise(binary, flavor, original, fixture, transport, proxied):
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-openvpn-")))
         process, details = stack.enter_context(peer(fixture, transport, directory))
         if transport == "tcp" and not proxied:
-            validate(binary, flavor, options(details, transport), directory)
+            validate(binary, options(details, transport), directory)
         if proxied:
             relay = {"mixed-port": relay_mixed, "mode": "rule", "log-level": "warning",
                      "rules": ["MATCH,DIRECT"]}
