@@ -1070,7 +1070,14 @@ fn parse_with_home(buf: &[u8], home: Option<&Path>) -> Result<ValidatedConfig, C
 
     // Collect known adapter names (built-in + declared proxies + declared proxy-groups).
     let mut adapters: HashSet<String> = BUILTIN_ADAPTERS.iter().map(|s| (*s).to_owned()).collect();
-    for (index, proxy) in raw.proxies.iter().enumerate() {
+    let effective_routing_mark = raw.effective_routing_mark();
+    for (index, proxy) in raw.proxies.iter_mut().enumerate() {
+        if matches!(proxy.get("type"), Some(DynValue::String(kind)) if kind.eq_ignore_ascii_case("mieru"))
+        {
+            named_mieru::prepare_proxy(proxy).map_err(|error| {
+                ConfigError::ReferenceDiagnostic(format!("proxy {index}: {error}"))
+            })?;
+        }
         if let Some(DynValue::String(name)) = proxy.get("name") {
             if let Some(DynValue::String(kind)) = proxy.get("type") {
                 let diagnostic =
@@ -1094,7 +1101,7 @@ fn parse_with_home(buf: &[u8], home: Option<&Path>) -> Result<ValidatedConfig, C
                     validate_tailscale(proxy, home).map_err(diagnostic)?;
                     let needs_underlay_hooks = raw.tun.enable
                         || !raw.interface_name.is_empty()
-                        || raw.effective_routing_mark() != 0
+                        || effective_routing_mark != 0
                         || raw.disable_keep_alive
                         || raw.keep_alive_idle != 0
                         || raw.keep_alive_interval != 0
