@@ -105,11 +105,18 @@ impl TunDevice {
         {
             builder = builder.name(config.name.clone()).offload(config.offload);
         }
+        #[cfg(not(windows))]
         for address in &config.addresses {
             builder = builder.address(*address);
         }
         #[cfg(windows)]
         let (device, queues) = builder.build().map_err(windows::adapter_error)?;
+        #[cfg(windows)]
+        windows::configure_addresses(
+            &config.addresses,
+            |address| device.set_address(address),
+            |address| device.add_address(address),
+        )?;
         #[cfg(windows)]
         if !config.addresses.is_empty() {
             device.set_dns_servers(&[])?;
