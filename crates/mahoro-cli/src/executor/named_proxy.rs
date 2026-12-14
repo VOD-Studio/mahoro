@@ -1076,8 +1076,10 @@ async fn serve(
     mut stop: Option<oneshot::Receiver<()>>,
 ) {
     let (listener_lifetime, listener_shutdown) =
-        (matches!(&tls, Some(tls::Acceptor::Jls(_) | tls::Acceptor::Restls(_)))
-            || matches!(&config.shadow_tls, Some(ShadowTls::V3(_)))
+        (matches!(
+            &tls,
+            Some(tls::Acceptor::Jls(_) | tls::Acceptor::Restls(_) | tls::Acceptor::Reality(_))
+        ) || matches!(&config.shadow_tls, Some(ShadowTls::V3(_)))
             || matches!(&auth, Authentication::TrustTunnel(_)))
         .then(|| watch::channel(()))
         .unzip();
@@ -1342,6 +1344,15 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 .accept(stream, current.running.tunnel.clone())
                 .await
             {
+                // Go finishes the in-flight TLS handshake, but its listener
+                // can no longer accept a new authenticated connection. Existing
+                // streams and ordinary TLS forwarding outlive the listener.
+                if listener_shutdown
+                    .as_ref()
+                    .is_some_and(|closing| closing.has_changed().is_err())
+                {
+                    return;
+                }
                 if let Authentication::Vless {
                     service,
                     current_tunnel,
