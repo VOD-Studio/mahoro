@@ -382,7 +382,8 @@ impl Function {
         }
         let value = string_input(input, name)?;
         let pattern = args.string(0)?;
-        let regex = super::regexp::compile(pattern)?;
+        let regex = crate::go_regexp::compile(pattern)
+            .map_err(|error| format!("invalid regular expression: {error}"))?;
         Ok(if name == "test" {
             DynValue::Bool(regex.is_match(value))
         } else {

@@ -4,7 +4,6 @@ mod functions;
 mod lexer;
 mod parser;
 mod path;
-mod regexp;
 mod value;
 mod yaml_output;
 

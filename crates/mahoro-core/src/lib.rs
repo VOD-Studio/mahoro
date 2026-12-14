@@ -8,6 +8,7 @@ mod dial_retry;
 mod dns_config;
 mod geo_rules;
 mod geo_runtime;
+pub mod go_regexp;
 mod hosts_config;
 pub mod inner;
 pub mod process;

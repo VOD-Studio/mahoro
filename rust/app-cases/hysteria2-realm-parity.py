@@ -603,6 +603,40 @@ def exercise_real_endpoints(binary, original, env, *, client_binary=None, server
           flush=True)
 
 
+def startup_error(log, offset, name):
+    prefix = f"Listener {name} listen err: "
+    until = time.monotonic() + 4
+    while time.monotonic() < until:
+        for line in log.read_bytes()[offset:].decode().splitlines():
+            if prefix not in line:
+                continue
+            if ' msg="' in line:
+                line = json.loads(line.split(" msg=", 1)[1])
+            return line.split(prefix, 1)[1]
+        time.sleep(0.01)
+    raise AssertionError(log.read_text())
+
+
+def rejected_patterns():
+    yield "[", "missing closing ]", "["
+    yield "prefix[a-z", "missing closing ]", "[a-z"
+    yield "(", "missing closing )", "("
+    yield ")", "unexpected )", ")"
+    yield "(?=abc)", "invalid or unsupported Perl syntax", "(?="
+    yield "(?<=abc)", "invalid named capture", "(?<=abc)"
+    yield "(?x)", "invalid or unsupported Perl syntax", "(?x"
+    yield r"\q", "invalid escape sequence", r"\q"
+    yield r"\1", "invalid escape sequence", r"\1"
+    yield "\\", "trailing backslash at end of expression", ""
+    yield "[z-a]", "invalid character class range", "z-a"
+    yield "[[:bogus:]]", "invalid character class range", "[:bogus:]"
+    yield r"\p{unknown}", "invalid character class range", r"\p{unknown}"
+    yield "x{1001}", "invalid repeat count", "{1001}"
+    yield "x{2,1}", "invalid repeat count", "{2,1}"
+    yield "x*+", "invalid nested repetition operator", "*+"
+    yield "*?", "missing argument to repetition operator", "*?"
+
+
 def exercise_config(binary, home, env):
     ctl, mixed, port = free_ports(3)
     for opts, expected in (({}, 0), ({"realm-name-pattern": "["}, 0), ({"token": ""}, 0), ({"token": None}, 1)):
@@ -616,16 +650,32 @@ def exercise_config(binary, home, env):
         assert result.returncode == expected, (opts, result)
         if expected:
             assert "has unset fields: token" in result.stdout + result.stderr
-    raw = config(port, mixed, **{"realm-name-pattern": "["})
+    patterns = list(rejected_patterns())
+    raw = config(port, mixed, **{"realm-name-pattern": patterns[0][0]})
     with daemon(binary, json.dumps(raw), ctl, mixed, env=env) as running:
         log = running / "process.log"
-        deadline = time.monotonic() + 5
-        while "invalid realm name pattern" not in log.read_text() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert "invalid realm name pattern" in log.read_text()
-        with socket.socket() as stream:
-            stream.bind((LOOPBACK, port))
-    print(f"{binary}: Realm configuration checks passed", flush=True)
+
+        def replace(pattern):
+            updated = config(port, mixed, **{"realm-name-pattern": pattern})
+            status, _, data = controller["request"](ctl, "PUT", "/configs", {"payload": json.dumps(updated)})
+            assert status == 204, (binary, pattern, status, data)
+
+        for index, (pattern, error_type, token) in enumerate(patterns):
+            offset = 0
+            if index:
+                offset = log.stat().st_size
+                replace(pattern)
+            actual = startup_error(log, offset, "REALM")
+            expected = f"invalid realm name pattern {json.dumps(pattern)}: error parsing regexp: {error_type}: `{token}`"
+            assert actual == expected, (binary, pattern, actual, expected)
+            with socket.socket() as stream:
+                stream.bind((LOOPBACK, port))
+        replace(r"^zone-[[:digit:]]+-\141{1,2}$")
+        session = register(port, "zone-25-aa")
+        assert request(port, "DELETE", "/v1/zone-25-aa", token=session) == (204, None)
+        assert request(port, "POST", "/v1/zone-25-aaa", {"addresses": ADDRESS_A}, TOKEN) == error(
+            400, "bad_request", "invalid realm name")
+    print(f"{binary}: Realm configuration, {len(patterns)} regexp errors and recovery passed", flush=True)
 
 
 def exercise_outbound_configuration(binary, home, env):

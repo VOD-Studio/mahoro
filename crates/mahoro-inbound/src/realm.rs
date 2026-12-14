@@ -17,7 +17,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use mahoro_core::config::NamedRealm;
+use mahoro_core::config::{NamedRealm, quote_diagnostic};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use regex::Regex;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
@@ -57,10 +57,10 @@ pub struct RealmServer {
 impl RealmServer {
     pub fn new(options: NamedRealm) -> Result<Self, String> {
         let pattern =
-            Regex::new(&normalize_pattern(&options.realm_name_pattern)).map_err(|error| {
+            mahoro_core::go_regexp::compile(&options.realm_name_pattern).map_err(|error| {
                 format!(
-                    "invalid realm name pattern {:?}: {error}",
-                    options.realm_name_pattern
+                    "invalid realm name pattern {}: {error}",
+                    quote_diagnostic(&options.realm_name_pattern)
                 )
             })?;
         Ok(Self {
@@ -439,40 +439,6 @@ enum Action<'a> {
     Heartbeat,
     Connect,
     Reply(&'a str),
-}
-
-fn normalize_pattern(pattern: &str) -> String {
-    let mut output = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            output.push(ch);
-            continue;
-        }
-        match chars.next() {
-            Some('d') => output.push_str("[0-9]"),
-            Some('D') => output.push_str("[^0-9]"),
-            Some('w') => output.push_str("[0-9A-Za-z_]"),
-            Some('W') => output.push_str("[^0-9A-Za-z_]"),
-            Some('s') => output.push_str(r"[\t\n\f\r ]"),
-            Some('S') => output.push_str(r"[^\t\n\f\r ]"),
-            Some('b') => output.push_str(r"(?-u:\b)"),
-            Some('B') => output.push_str(r"(?-u:\B)"),
-            Some('Q') => {
-                let (literal, rest) = chars
-                    .as_str()
-                    .split_once(r"\E")
-                    .unwrap_or((chars.as_str(), ""));
-                output.push_str(&regex::escape(literal));
-                chars = rest.chars();
-            }
-            escape => {
-                output.push('\\');
-                output.extend(escape);
-            }
-        }
-    }
-    output
 }
 
 fn routing_path(path: &str) -> Cow<'_, str> {
