@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+pub mod android_packages;
 #[cfg(any(
     target_os = "macos",
     all(target_os = "freebsd", target_arch = "x86_64"),

@@ -1,7 +1,7 @@
 //! Process identity and package resolution hooks for embedders.
 
 use std::io;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use mahoro_common::metadata::Metadata;
 
@@ -11,7 +11,19 @@ use mahoro_common::metadata::Metadata;
 /// It runs on a blocking worker and may be called concurrently.
 pub type PackageNameResolver = dyn Fn(&mut Metadata) -> io::Result<String> + Send + Sync;
 
-static PACKAGE_NAME_RESOLVER: RwLock<Option<Arc<PackageNameResolver>>> = RwLock::new(None);
+static PACKAGE_NAME_RESOLVER: LazyLock<RwLock<Option<Arc<PackageNameResolver>>>> =
+    LazyLock::new(|| {
+        #[cfg(all(target_os = "android", not(feature = "android-cmfa")))]
+        let resolver: Option<Arc<PackageNameResolver>> = Some(Arc::new(|metadata| {
+            mahoro_net::process::android_packages::current()?
+                .name(metadata.uid)
+                .map(str::to_owned)
+                .ok_or_else(|| io::ErrorKind::NotFound.into())
+        }));
+        #[cfg(not(all(target_os = "android", not(feature = "android-cmfa"))))]
+        let resolver = None;
+        RwLock::new(resolver)
+    });
 
 /// Installs a process-wide package resolver and returns the previous resolver.
 ///

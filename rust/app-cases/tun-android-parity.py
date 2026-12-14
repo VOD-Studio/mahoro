@@ -21,11 +21,14 @@ def main():
     parser.add_argument("--original", type=Path, required=True)
     parser.add_argument("--build", type=Path)
     parser.add_argument("--front-door", type=Path)
+    parser.add_argument("--case", action="append", choices=("startup", "patch", "device", "gso", "packages"))
     parser.add_argument("--cmfa", action="store_true", help="test the embedded controller policy")
     parser.add_argument("--library", type=Path, help="libmahoro_cli.so built with android-cmfa")
     parser.add_argument("--android-jar", type=Path, help="Android SDK platform android.jar for JNI")
     parser.add_argument("--d8", type=Path, help="Android SDK build-tools d8 for JNI")
     args = parser.parse_args()
+    if args.cmfa and args.case:
+        parser.error("--case selects normal daemon cases only")
     if args.library and not args.cmfa:
         parser.error("--library requires --cmfa")
     if args.android_jar or args.d8:
@@ -56,7 +59,7 @@ def main():
             return install(path, name)
 
         peer, driver = build("transparent"), build("tun")
-        modes = ("cmfa",) if args.cmfa else ("startup", "patch", "device", "gso")
+        modes = ("cmfa",) if args.cmfa else (args.case or ("startup", "patch", "device", "gso", "packages"))
         candidates = []
         for flavor, path in (("go", args.original), ("native", args.build), ("front", args.front_door)):
             if path:

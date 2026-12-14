@@ -13,6 +13,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -151,9 +153,12 @@ func state(enabled bool) {
 	}
 }
 
-func traffic() {
+func traffic(uid int, packageName string) {
 	for _, p := range pairs {
 		for _, network := range []string{"tcp", "udp"} {
+			if !embedded && uid != 0 && os.Getuid() != uid {
+				panic(fmt.Sprintf("actor uid changed: %d, expected %d", os.Getuid(), uid))
+			}
 			dial := net.Dialer{Timeout: timeout}
 			source := net.ParseIP(p.source)
 			if network == "tcp" {
@@ -190,6 +195,7 @@ func traffic() {
 						Network       string
 						InboundName   string
 						SourceIP      string
+						SourcePort    string
 						DestinationIP string
 						UID           int
 						Process       string
@@ -197,12 +203,14 @@ func traffic() {
 				}
 			}
 			check(json.Unmarshal(required("GET", "connections", nil, 200), &table))
+			_, port, err := net.SplitHostPort(conn.LocalAddr().String())
+			check(err)
 			found := false
 			for _, row := range table.Connections {
 				meta := row.Metadata
-				if meta.Network == network && meta.InboundName == "DEFAULT-TUN" && meta.SourceIP == p.source && meta.DestinationIP == p.target {
-					if embedded && (meta.UID != 12345 || meta.Process != "org.mahoro.fixture") {
-						panic(fmt.Sprintf("missing owner in controller metadata: %+v", meta))
+				if meta.Network == network && meta.InboundName == "DEFAULT-TUN" && meta.SourceIP == p.source && meta.SourcePort == port && meta.DestinationIP == p.target {
+					if packageName != "" && (meta.UID != uid || meta.Process != packageName) {
+						panic(fmt.Sprintf("expected %d/%s in controller metadata: %+v", uid, packageName, meta))
 					}
 					found = true
 				}
@@ -232,9 +240,17 @@ func denySocket(home string) {
 }
 
 func main() {
+	if os.Args[1] == "actor" {
+		runtime.LockOSThread()
+		uid, err := strconv.Atoi(os.Args[2])
+		check(err)
+		check(syscall.Setuid(uid))
+		traffic(uid, os.Args[3])
+		return
+	}
 	home, binary, flavor, mode := os.Args[1], os.Args[2], os.Args[3], os.Args[4]
 	embedded = mode == "c" || mode == "jni"
-	managed = mode == "device" || mode == "gso"
+	managed = mode == "device" || mode == "gso" || mode == "packages"
 	var files []*os.File
 	if !managed {
 		channel := openTun()
@@ -254,7 +270,9 @@ func main() {
 			"file-descriptor": 3, "mtu": 1600, "auto-route": false, "auto-detect-interface": false,
 			"dns-mode": "disabled", "inet6-address": []string{pairs[1].source + "/126"}},
 	}
+	exchange := func() { traffic(0, "") }
 	if embedded {
+		exchange = func() { traffic(12345, "org.mahoro.fixture") }
 		config["find-process-mode"] = "always"
 		config["rules"] = []string{"PROCESS-NAME,org.mahoro.fixture,DIRECT", "MATCH,REJECT"}
 		tun := config["tun"].(map[string]any)
@@ -264,6 +282,17 @@ func main() {
 		config["dns"] = map[string]any{"fake-ip-range": pairs[0].source + "/16"}
 		tun := config["tun"].(map[string]any)
 		tun["file-descriptor"], tun["gso"] = 0, mode == "gso"
+		if mode == "packages" {
+			config["find-process-mode"] = "strict"
+			config["rules"] = []string{"PROCESS-NAME,android.uid.shell,DIRECT", "MATCH,REJECT"}
+			exchange = func() {
+				for _, uid := range []int{2000, 102000} {
+					command := exec.Command(os.Args[0], "actor", strconv.Itoa(uid), "android.uid.shell")
+					command.Stdout, command.Stderr = os.Stdout, os.Stderr
+					check(command.Run())
+				}
+			}
+		}
 	}
 	data, err := json.Marshal(config)
 	check(err)
@@ -339,10 +368,15 @@ func main() {
 		required("PATCH", "configs", action(true, 3), 204)
 	}
 	state(true)
+	if flavor == "go" {
+		// The reference publishes /configs before starting its compatible
+		// provider and switching the tunnel from Inner to Running.
+		time.Sleep(100 * time.Millisecond)
+	}
 	if managed {
 		routeToTun(configured)
 	}
-	traffic()
+	exchange()
 	if mode == "cmfa" || embedded {
 		required("PATCH", "configs", action(false, 3), 405)
 		required("PUT", "configs", map[string]any{"payload": string(data)}, 405)
@@ -350,12 +384,12 @@ func main() {
 		if embedded {
 			denySocket(home)
 		}
-		traffic()
+		exchange()
 	} else {
 		if startup {
 			required("PUT", "configs?force=true", map[string]any{"payload": string(data)}, 204)
 			state(true)
-			traffic()
+			exchange()
 		}
 		fd := 3
 		if managed {
@@ -368,7 +402,7 @@ func main() {
 			state(false)
 			required("PATCH", "configs", action(true, 3), 204)
 			state(true)
-			traffic()
+			exchange()
 		}
 	}
 	fmt.Printf("%s %s: dual-stack TUN TCP and UDP, controller and device ownership\n", flavor, mode)
