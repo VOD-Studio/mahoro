@@ -64,14 +64,14 @@ pub(super) fn spawn(
     if !PATH_MTU_DISCOVERY_AVAILABLE {
         transport.mtu_discovery_config(None);
     }
-    let masquerade = match &options.masquerade {
+    let masquerade = match options.masquerade().map_err(io::Error::other)? {
         Some(Hysteria2Masquerade::Files(path)) => {
-            Some(mahoro_inbound::hysteria2::file_masquerade(path.clone()))
+            Some(mahoro_inbound::hysteria2::file_masquerade(path))
         }
         Some(Hysteria2Masquerade::Upstream(url)) => {
             let live = live.clone();
             Some(mahoro_inbound::hysteria2::reverse_masquerade(
-                url.clone(),
+                url,
                 move || live.borrow().running.tunnel.clone(),
             )?)
         }

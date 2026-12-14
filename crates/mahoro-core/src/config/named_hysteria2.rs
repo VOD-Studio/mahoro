@@ -1,15 +1,17 @@
+mod masquerade;
+
 use std::fmt;
 use std::path::PathBuf;
 
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_transport::hysteria2::Obfuscation;
+use mahoro_transport::sing_mux::MuxOptions;
 
 use super::RawTls;
 use super::named_proxy::{decode_tls, transport_options};
 use super::named_tunnel::{
     collect_error, decode_flag, decode_int, decode_string_list, decode_text,
 };
-use mahoro_transport::sing_mux::MuxOptions;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct NamedHysteria2 {
@@ -30,7 +32,7 @@ pub struct NamedHysteria2 {
     pub max_stream_window: u64,
     pub initial_connection_window: u64,
     pub max_connection_window: u64,
-    pub masquerade: Option<Hysteria2Masquerade>,
+    masquerade: String,
     pub realm: Hysteria2RealmOptions,
 }
 
@@ -79,7 +81,9 @@ impl Hysteria2RealmOptions {
 #[derive(Clone, PartialEq, Eq)]
 pub enum Hysteria2Masquerade {
     Files(PathBuf),
-    Upstream(url::Url),
+    /// A parsed HTTP(S) target. A Go URL with no usable authority returns
+    /// 502 on a request while authenticated streams remain available.
+    Upstream(Option<url::Url>),
 }
 
 impl fmt::Debug for NamedHysteria2 {
@@ -112,8 +116,7 @@ impl NamedHysteria2 {
             errors,
             decode_flag(fields, "ignore-client-bandwidth", false),
         );
-        let masquerade =
-            collect_error(errors, text("masquerade").and_then(Self::decode_masquerade));
+        let masquerade = collect_error(errors, text("masquerade"));
         let cwnd = collect_error(errors, decode_int(fields, "cwnd"));
         let bbr_profile = collect_error(errors, text("bbr-profile"));
         let udp_mtu = collect_error(errors, decode_int(fields, "udp-mtu"));
@@ -154,23 +157,9 @@ impl NamedHysteria2 {
         )
     }
 
-    fn decode_masquerade(masquerade: String) -> Result<Option<Hysteria2Masquerade>, String> {
-        Ok(if masquerade.is_empty() {
-            None
-        } else {
-            let url = url::Url::parse(&masquerade)
-                .map_err(|error| format!("parse masquerade URL: {error}"))?;
-            match url.scheme() {
-                "file" => {
-                    let path = percent_encoding::percent_decode_str(url.path())
-                        .decode_utf8()
-                        .map_err(|error| format!("parse masquerade URL: {error}"))?;
-                    Some(Hysteria2Masquerade::Files(PathBuf::from(path.as_ref())))
-                }
-                "http" | "https" => Some(Hysteria2Masquerade::Upstream(url)),
-                scheme => return Err(format!("unknown masquerade URL scheme: {scheme}")),
-            }
-        })
+    /// Resolves the URL after TLS and obfuscation checks at listener startup.
+    pub fn masquerade(&self) -> Result<Option<Hysteria2Masquerade>, String> {
+        masquerade::parse(&self.masquerade)
     }
 
     /// Resolves the configured obfuscation when the listener starts.

@@ -17,9 +17,12 @@ use crate::http::{forward::TunnelConnector, strip_hop_headers};
 type UpstreamClient = Client<TunnelConnector, MasqueradeBody>;
 
 pub fn reverse_masquerade(
-    url: Url,
+    url: impl Into<Option<Url>>,
     current_tunnel: impl Fn() -> Arc<Tunnel> + Send + Sync + 'static,
 ) -> io::Result<MasqueradeHandler> {
+    let Some(url) = url.into() else {
+        return Ok(Arc::new(|_| Box::pin(async { bad_gateway() })));
+    };
     let target = Uri::builder()
         .scheme(url.scheme())
         .authority(&url[Position::BeforeHost..Position::AfterPort])
