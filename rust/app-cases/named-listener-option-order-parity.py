@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Compare declaration-order diagnostics for named listeners and rejected reloads."""
+
+import argparse
+import base64
+from contextlib import closing
+import http.client
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+
+
+options = runpy.run_path(str(Path(__file__).with_name("named-proxy-transport-options-parity.py")))
+LOOPBACK, daemon, free_ports, request = (options[key] for key in ("LOOPBACK", "daemon", "free_ports", "request"))
+TLS = {"certificate": False, "private-key": False, "client-auth-type": False, "client-auth-cert": False, "ech-key": False}
+
+
+def cases():
+    for protocol in ("http", "socks", "mixed"):
+        yield protocol, {"reality-config": False, **TLS, "users": False, "udp": "bad"}
+        yield protocol, {"reality-config": {}, "certificate": False, "users": [{}], "routing-mark": "bad"}
+        yield protocol, {"users": [{"password": False}], "client-auth-type": False, "reality-config": []}
+    yield "trusttunnel", {"network": False, "bbr-profile": False, "congestion-controller": False, "cwnd": False,
+                          "users": False, **TLS}
+    yield "trusttunnel", {"network": [False], "certificate": False, "cwnd": "oops", "users": [{}]}
+
+
+def check(binary, directory, env, raw):
+    config = Path(directory, "config.yaml")
+    config.write_bytes(raw)
+    message = None
+    for source, args, stdin in (
+        ("file", ["-f", config], None),
+        ("stdin", ["-f", "-"], raw),
+        ("base64", ["-config", base64.b64encode(raw).decode()], None),
+    ):
+        result = subprocess.run([binary, "-t", "-d", directory, *args], input=stdin, capture_output=True,
+                                env={**os.environ, **env}, timeout=10)
+        output = (result.stdout + result.stderr).decode()
+        details = [json.loads(line.split(" msg=", 1)[1]) for line in output.splitlines() if ' msg="listener 0:' in line]
+        assert result.returncode == 1 and len(details) == 1, (binary, source, raw, output)
+        if message is not None:
+            assert message == details[0], (source, raw, message, details)
+        message, = details
+    return message
+
+
+def verify(binary, expected=None):
+    ctl, mixed, port = free_ports(3)
+    base = {"mixed-port": mixed, "rules": ["MATCH,DIRECT"], "log-level": "warning"}
+    good = {"type": "vless", "allow-insecure": True, "name": "Keep", "listen": LOOPBACK, "port": port,
+            "users": [options["USER"]], "ws-path": "/ws"}
+    results = []
+    with tempfile.TemporaryDirectory(prefix="mahoro-listener-order-") as directory:
+        fallback = Path(directory, "fallback.log")
+        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        with daemon(binary, json.dumps(base | {"listeners": [good]}), ctl, mixed, env=env):
+            with closing(http.client.HTTPConnection(LOOPBACK, port, timeout=4)) as stream:
+                stream.connect()
+                held = stream.sock
+                for protocol, extras in cases():
+                    entry = {"type": protocol, "name": "Invalid", "listen": LOOPBACK, "port": port, **extras}
+                    payload = json.dumps(base | {"listeners": [entry]})
+                    message = check(binary, directory, env, payload.encode())
+                    if expected is not None:
+                        assert message == expected[len(results)], (binary, entry, expected[len(results)], message)
+                    options["reload_config"](ctl, payload, message)
+                    stream.request("GET", "/other")
+                    reply = stream.getresponse()
+                    assert reply.status == 404 and reply.read() == b"404 page not found\n"
+                    assert stream.sock is held
+                    results.append(message)
+        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+    print(f"{binary}: {len(results)} ordered errors matched through file, stdin, Base64 and /configs", flush=True)
+    return results
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
+    parser.add_argument("--build", default="target/debug/mahoro")
+    parser.add_argument("--front-door", default="target/debug/mihomo")
+    args = parser.parse_args()
+    expected = verify(str(Path(args.original).resolve(strict=True)))
+    for path in (args.build, args.front_door):
+        if path:
+            assert verify(str(Path(path).resolve(strict=True)), expected) == expected
+
+
+if __name__ == "__main__":
+    main()

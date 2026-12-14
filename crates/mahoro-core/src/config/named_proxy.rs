@@ -442,14 +442,7 @@ impl NamedProxyConfig {
         let is_trusttunnel = kind == "trusttunnel";
         let is_realm = kind == "hysteria2-realm";
         let mut errors = Vec::new();
-        let mut reality = if matches!(kind, "http" | "socks" | "mixed") {
-            collect_error(
-                &mut errors,
-                transport_options::reality(fields.get("reality-config")),
-            )
-        } else {
-            None
-        };
+        let mut reality = None;
         let user_fields: &[&str] = if trojan {
             &["password"]
         } else {
@@ -521,6 +514,7 @@ impl NamedProxyConfig {
                 NamedProxyProtocol::Mixed { udp }
             }
         } else if is_trusttunnel {
+            tls = decode_tls(&fields, &mut errors);
             trusttunnel = Some(NamedTrustTunnel {
                 network: collect_error(&mut errors, decode_string_list(&fields, "network"))
                     .unwrap_or_default(),
@@ -697,17 +691,17 @@ impl NamedProxyConfig {
         } else {
             NamedProxyProtocol::Http
         };
-        if !(is_anytls
-            || is_shadowsocks
-            || is_snell
-            || is_mieru
-            || is_sudoku
-            || is_shadowquic
-            || trojan
-            || is_vless
-            || is_vmess)
-        {
+        if matches!(
+            kind,
+            "http" | "socks" | "mixed" | "hysteria2" | "tuic" | "hysteria2-realm"
+        ) {
             tls = decode_tls(&fields, &mut errors);
+        }
+        if matches!(kind, "http" | "socks" | "mixed") {
+            reality = collect_error(
+                &mut errors,
+                transport_options::reality(fields.get("reality-config")),
+            );
         }
         let required: &[&str] = if trojan || is_vless || is_vmess {
             &["name", "users"]
@@ -1017,6 +1011,27 @@ fn decode_user_entries<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_tls_diagnostics_precede_reality_and_trusttunnel_network_fields() {
+        let entry: IndexMap<String, DynValue> = serde_json::from_str(
+            r#"{"name":"test","users":false,"certificate":false,"private-key":"test","network":false,"reality-config":false}"#,
+        ).unwrap();
+        for (kind, suffix) in [
+            ("http", "'reality-config' expected a map, got 'bool'"),
+            ("socks", "'reality-config' expected a map, got 'bool'"),
+            ("mixed", "'reality-config' expected a map, got 'bool'"),
+            ("trusttunnel", "'network' is not a slice"),
+        ] {
+            let error = NamedProxyConfig::parse(0, &entry, kind).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "listener 0: 'users' is not a slice,'certificate' expected type 'string', got unconvertible type 'bool',{suffix}"
+                )
+            );
+        }
+    }
 
     #[test]
     fn malformed_security_layers_fail_before_binding_even_when_disabled() {
