@@ -21,7 +21,6 @@ use super::named_tunnel::{
 };
 use super::{
     ConfigError, NamedHysteria2, NamedMieru, NamedShadowQuic, NamedSudoku, NamedTuic, RawTls,
-    named_hysteria2,
 };
 
 /// Proxy listener declared under `listeners:`.
@@ -448,10 +447,8 @@ impl NamedProxyConfig {
         } else {
             &["password", "username"]
         };
-        let mut users = if is_anytls {
+        let mut users = if is_anytls || is_hysteria2 {
             decode_account_map(fields.get("users"), &mut errors)
-        } else if is_hysteria2 {
-            collect_error(&mut errors, named_hysteria2::users(fields.get("users")))
         } else if is_shadowsocks
             || is_snell
             || is_mieru
@@ -548,11 +545,10 @@ impl NamedProxyConfig {
             );
             NamedProxyProtocol::ShadowQuic
         } else if is_hysteria2 {
-            mux = collect_error(
-                &mut errors,
-                transport_options::mux(fields.get("mux-option")),
-            );
-            hysteria2 = collect_error(&mut errors, NamedHysteria2::decode(&fields).map(Some));
+            let (options, security, multiplex) = NamedHysteria2::decode(&fields, &mut errors);
+            hysteria2 = Some(options);
+            tls = security;
+            mux = multiplex;
             NamedProxyProtocol::Hysteria2
         } else if is_tuic {
             let tokens = collect_error(&mut errors, decode_string_list(&fields, "token"));
@@ -569,7 +565,9 @@ impl NamedProxyConfig {
             );
             NamedProxyProtocol::Tuic
         } else if is_realm {
-            realm = collect_error(&mut errors, super::NamedRealm::decode(&fields).map(Some));
+            let (options, security) = super::NamedRealm::decode(&fields, &mut errors);
+            realm = Some(options);
+            tls = security;
             NamedProxyProtocol::Realm
         } else if trojan || is_vless || is_vmess {
             // Match the declaration order of the three proxy listener options,
@@ -698,13 +696,8 @@ impl NamedProxyConfig {
         } else {
             NamedProxyProtocol::Http
         };
-        if matches!(
-            kind,
-            "http" | "socks" | "mixed" | "hysteria2" | "hysteria2-realm"
-        ) {
-            tls = decode_tls(&fields, &mut errors);
-        }
         if matches!(kind, "http" | "socks" | "mixed") {
+            tls = decode_tls(&fields, &mut errors);
             reality = collect_error(
                 &mut errors,
                 transport_options::reality(fields.get("reality-config")),
@@ -841,7 +834,7 @@ fn decode_shadowsocks_users(
         .collect()
 }
 
-fn decode_tls(fields: &StructureDecoder<'_>, errors: &mut Vec<String>) -> RawTls {
+pub(super) fn decode_tls(fields: &StructureDecoder<'_>, errors: &mut Vec<String>) -> RawTls {
     let mut text = |key| collect_error(errors, decode_text(fields, key, key));
     RawTls {
         certificate: text("certificate"),

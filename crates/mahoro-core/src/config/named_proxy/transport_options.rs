@@ -105,7 +105,7 @@ impl Options<'_> {
         collect_error(&mut self.errors, result)
     }
 
-    pub(super) fn flag(&mut self, key: &str) -> bool {
+    pub(in crate::config) fn flag(&mut self, key: &str) -> bool {
         self.qualify(key, decode_flag(&self.fields, key, false))
     }
 
@@ -143,7 +143,7 @@ impl Options<'_> {
         collect_error(&mut self.errors, result)
     }
 
-    fn strings(&mut self, key: &str) -> Vec<String> {
+    pub(in crate::config) fn strings(&mut self, key: &str) -> Vec<String> {
         self.qualify(key, decode_string_list(&self.fields, key))
             .unwrap_or_default()
     }
@@ -177,7 +177,11 @@ impl Options<'_> {
     }
 }
 
-fn unsigned(value: Option<&DynValue>, path: &str, bits: u32) -> Result<u64, String> {
+pub(in crate::config) fn unsigned(
+    value: Option<&DynValue>,
+    path: &str,
+    bits: u32,
+) -> Result<u64, String> {
     use mahoro_common::structure::GoIntError;
     let mask = u64::MAX >> (64 - bits);
     match value {
@@ -392,7 +396,7 @@ pub(super) fn xhttp(
     }))
 }
 
-pub(super) fn mux(value: Option<&DynValue>) -> Result<MuxOptions, String> {
+pub(in crate::config) fn mux(value: Option<&DynValue>) -> Result<MuxOptions, String> {
     Ok(decode(value, "mux-option", &[], |fields| MuxOptions {
         padding: fields.flag("padding"),
         brutal: fields

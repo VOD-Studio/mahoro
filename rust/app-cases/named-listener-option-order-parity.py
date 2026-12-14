@@ -46,6 +46,27 @@ def cases():
             yield protocol, {"users": False, "up": {}, "max-datagram-frame-size": False, "recv-window-conn": []}
             yield protocol, {"jls-upstream": False, "zero-rtt": "bad", "cwnd": "9223372036854775808"}
 
+    invalid_realm = {"enable": "bad", "server-url": False, "token": False, "realm-id": False,
+                     "stun-servers": [1, False], "sni": False, "skip-cert-verify": "bad", "name-cert-verify": False,
+                     "fingerprint": False, "certificate": False, "private-key": False, "alpn": [False], "proxy": False}
+    yield "hysteria2", {"users": [], "obfs": False, "obfs-password": False, "obfs-min-packet-size": "bad",
+                        "obfs-max-packet-size": False, **TLS, "max-idle-time": False, "alpn": "h3",
+                        "up": False, "down": False, "ignore-client-bandwidth": "bad", "masquerade": False,
+                        "cwnd": False, "bbr-profile": False, "udp-mtu": False, "mux-option": [],
+                        "realm-opts": invalid_realm, "initial-stream-receive-window": False,
+                        "max-stream-receive-window": "bad", "initial-connection-receive-window": False,
+                        "max-connection-receive-window": "-1", "routing-mark": "bad"}
+    yield "hysteria2", {"realm-opts": {**invalid_realm, "enable": False}, "users": {"a": None}}
+    yield "hysteria2", {"realm-opts": [], "users": {"a": []}, "alpn": [1, False], "cwnd": "1.5"}
+    yield "hysteria2", {"realm-opts": {"enable": True, "stun-servers": "local", "alpn": "x"},
+                        "udp-mtu": "9223372036854775808", "max-connection-receive-window": "18446744073709551616"}
+    yield "hysteria2", {"realm-opts": {"SERVER_URL": False, "ALPN": [[]]}, "initial-stream-receive-window": "-1"}
+    yield "hysteria2-realm", {"token": False, "max-realms": False, "max-realms-per-ip": False,
+                              "trusted-proxy-header": False, "realm-name-pattern": False, **TLS, "alpn": False}
+    yield "hysteria2-realm", {"max-realms": "bad", "max-realms-per-ip": "9223372036854775808",
+                              "alpn": ["h2", {}], "certificate": False, "routing-mark": "oops"}
+    yield "hysteria2-realm", {"token": False, "realm-name-pattern": [], "alpn": "h2"}
+
 
 def check(binary, directory, env, raw):
     config = Path(directory, "config.yaml")
