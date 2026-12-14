@@ -55,6 +55,9 @@ impl Link {
             ETHERTYPE_IPV6
         };
         if destination.is_multicast() {
+            // Reports describe local interest even while network policy
+            // temporarily prevents multicast data from reaching peers.
+            self.observe_report(packet, now, sender);
             self.source_for(destination)?;
             let group =
                 MulticastGroup::from_ip(destination).ok_or("invalid IPv6 multicast destination")?;
@@ -122,7 +125,21 @@ impl Link {
         frame: Frame,
         sender: &mut impl FrameSender,
     ) -> Result<Option<Vec<u8>>, String> {
+        self.handle_at(frame, Instant::now(), sender)
+    }
+
+    fn handle_at(
+        &mut self,
+        frame: Frame,
+        now: Instant,
+        sender: &mut impl FrameSender,
+    ) -> Result<Option<Vec<u8>>, String> {
         if frame.network_id != self.network_id {
+            return Ok(None);
+        }
+        if matches!(frame.ether_type, ETHERTYPE_IPV4 | ETHERTYPE_IPV6)
+            && self.inspect_membership(&frame, now)
+        {
             return Ok(None);
         }
         match frame.ether_type {
@@ -149,7 +166,7 @@ impl Link {
         sender: &mut impl FrameSender,
     ) -> Result<(), String> {
         self.config()?;
-        let mut result = self.groups.retry(self.network_id, sender);
+        let mut result = self.groups.retry(now, self.network_id, sender);
         for probe in self.neighbors.due(now) {
             result = join(result, self.probe(probe, sender));
         }
@@ -239,3 +256,6 @@ impl Link {
         )
     }
 }
+
+#[cfg(test)]
+mod tests;

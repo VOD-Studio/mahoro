@@ -145,6 +145,10 @@ fn add_words(bytes: &[u8]) -> u32 {
     total
 }
 
+pub(super) fn checksum(bytes: &[u8]) -> u16 {
+    finish(add_words(bytes))
+}
+
 fn finish(mut sum: u32) -> u16 {
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);

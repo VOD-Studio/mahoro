@@ -4,7 +4,13 @@
 
 //! Link-level multicast groups and transactional subscription changes.
 
-use std::collections::BTreeSet;
+mod membership;
+mod report;
+
+use std::collections::{BTreeSet, HashMap};
+use std::time::Instant;
+
+use membership::Filter;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::{FrameSender, Mac};
@@ -43,18 +49,19 @@ impl MulticastGroup {
     }
 }
 
-fn automatic(assigned: &[IpNet]) -> BTreeSet<MulticastGroup> {
+const ALL_HOSTS: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 1);
+const ALL_NODES: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
+
+fn automatic(assigned: &[IpNet]) -> BTreeSet<IpAddr> {
     let mut groups = BTreeSet::new();
     for prefix in assigned {
         match prefix.addr() {
             IpAddr::V4(_) => {
-                groups.extend(MulticastGroup::from_ip(Ipv4Addr::new(224, 0, 0, 1).into()))
+                groups.insert(ALL_HOSTS.into());
             }
             IpAddr::V6(addr) => {
-                groups.extend(MulticastGroup::from_ip(
-                    Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1).into(),
-                ));
-                groups.extend(MulticastGroup::from_ip(solicited_node(addr).into()));
+                groups.insert(ALL_NODES.into());
+                groups.insert(solicited_node(addr).into());
             }
         }
     }
@@ -63,7 +70,8 @@ fn automatic(assigned: &[IpNet]) -> BTreeSet<MulticastGroup> {
 
 #[derive(Default)]
 pub(super) struct Subscriptions {
-    automatic: BTreeSet<MulticastGroup>,
+    automatic: BTreeSet<IpAddr>,
+    reported: HashMap<IpAddr, Filter>,
     active: BTreeSet<MulticastGroup>,
     dirty: bool,
 }
@@ -73,13 +81,18 @@ impl Subscriptions {
         &mut self,
         network_id: u64,
         assigned: &[IpNet],
+        interface_changed: bool,
         sender: &mut impl FrameSender,
     ) -> Result<(), String> {
         let previous = std::mem::replace(&mut self.automatic, automatic(assigned));
+        let previous_reports = interface_changed.then(|| std::mem::take(&mut self.reported));
         // A node can lose its multicast state during a controller update.
         // Reassert every subscription even when the addresses are unchanged.
         if let Err(mut error) = self.sync(network_id, true, sender) {
             self.automatic = previous;
+            if let Some(reports) = previous_reports {
+                self.reported = reports;
+            }
             if let Err(rollback) = self.sync(network_id, false, sender) {
                 error.push('\n');
                 error.push_str(&rollback);
@@ -91,10 +104,14 @@ impl Subscriptions {
 
     pub(super) fn retry(
         &mut self,
+        now: Instant,
         network_id: u64,
         sender: &mut impl FrameSender,
     ) -> Result<(), String> {
-        if self.dirty {
+        let previous = self.reported.len();
+        self.reported
+            .retain(|_, state| state.deadline.is_none_or(|deadline| now < deadline));
+        if previous != self.reported.len() || self.dirty {
             self.sync(network_id, false, sender)
         } else {
             Ok(())
@@ -107,7 +124,12 @@ impl Subscriptions {
         refresh: bool,
         sender: &mut impl FrameSender,
     ) -> Result<(), String> {
-        let desired = &self.automatic;
+        let desired: BTreeSet<_> = self
+            .automatic
+            .iter()
+            .chain(self.reported.keys())
+            .filter_map(|&ip| MulticastGroup::from_ip(ip))
+            .collect();
         if desired.len() > MAX_GROUPS {
             self.dirty = true;
             return Err("too many ZeroTier IP multicast groups".into());
@@ -126,7 +148,7 @@ impl Subscriptions {
                 false
             }
         });
-        for &group in desired {
+        for group in desired {
             if !refresh && self.active.contains(&group) {
                 continue;
             }

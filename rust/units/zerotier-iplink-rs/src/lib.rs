@@ -98,13 +98,18 @@ impl Link {
         sender: &mut impl FrameSender,
     ) -> Result<(), String> {
         let next = config.normalize(self.network_id)?;
+        let interface_changed = self
+            .config
+            .as_ref()
+            .is_some_and(|old| old.mtu != next.mtu || !same_members(&old.assigned, &next.assigned));
         self.groups
-            .configure(self.network_id, &next.assigned, sender)?;
-        if self.config.as_ref().is_none_or(|old| {
-            old.mtu != next.mtu
-                || !same_members(&old.assigned, &next.assigned)
-                || !same_members(&old.routes, &next.routes)
-        }) {
+            .configure(self.network_id, &next.assigned, interface_changed, sender)?;
+        if interface_changed
+            || self
+                .config
+                .as_ref()
+                .is_none_or(|old| !same_members(&old.routes, &next.routes))
+        {
             self.neighbors = neighbors::Neighbors::default();
         }
         self.config = Some(next);

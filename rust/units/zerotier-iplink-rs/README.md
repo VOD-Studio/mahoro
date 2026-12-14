@@ -14,9 +14,7 @@ check that the old addresses, routes and subscriptions survive. Reproduce them f
 
 ```sh
 unit=rust/units/zerotier-iplink-rs
-go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/zerotier-addresses.go | cmp - "$unit/tests/addresses.jsonl"
-go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/zerotier-routes.go | cmp - "$unit/tests/routes.jsonl"
-go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/zerotier-iplink.go | cmp - "$unit/tests/frames.jsonl"
+python3 -B rust/app-cases/zerotier-iplink-parity.py
 go -C reference/mihomo test -mod=readonly github.com/metacubex/zerotier-go/iplink
 cargo test --manifest-path "$unit/Cargo.toml"
 cargo clippy --manifest-path "$unit/Cargo.toml" --all-targets -- -D warnings
@@ -29,6 +27,14 @@ Rust scheduler tests use controlled instants for queue expiry, stale
 neighbor probes and eviction. The caller owns the link exclusively during
 a packet or configuration change and calls `process_background_tasks` once
 per second.
+
+The 69-step membership trace covers IGMPv1 through IGMPv3 and MLDv1 and
+MLDv2, including overlapping MAC addresses, split source reports, router
+queries, timeout renewal and configuration changes. A temporary Go module
+copy and a test-only overlay supply a deterministic clock. The script checks
+all four traces byte for byte without modifying the source or recordings.
+Rust tests also cover the 4,096-entry group and source limits, rollback,
+truncated packets and compressed response intervals.
 
 The Go constructor expects a `FrameSender` interface. The bridge cannot
 represent this interface, so the differential tests exercise the stateful
