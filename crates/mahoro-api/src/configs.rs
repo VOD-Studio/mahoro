@@ -66,11 +66,11 @@ impl TuicServerPatch {
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct ConfigPatch {
-    pub port: Option<u16>,
-    pub socks_port: Option<u16>,
-    pub mixed_port: Option<u16>,
-    pub redir_port: Option<u16>,
-    pub tproxy_port: Option<u16>,
+    pub port: Option<isize>,
+    pub socks_port: Option<isize>,
+    pub mixed_port: Option<isize>,
+    pub redir_port: Option<isize>,
+    pub tproxy_port: Option<isize>,
     pub allow_lan: Option<bool>,
     pub bind_address: Option<String>,
     pub skip_auth_prefixes: Option<Vec<String>>,

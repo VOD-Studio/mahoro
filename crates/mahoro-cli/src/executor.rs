@@ -98,8 +98,8 @@ struct Live {
 }
 
 impl Live {
-    async fn new(raw: RawConfig, tunnel: Arc<Tunnel>) -> Result<Self, String> {
-        let addresses = inbound_addresses(&raw).await?;
+    async fn new(mut raw: RawConfig, tunnel: Arc<Tunnel>) -> Result<Self, String> {
+        let addresses = inbound_addresses(&mut raw).await?;
         let sniffing_configured = raw.sniffer.enable;
         let auth = AuthStore::from_entries(raw.authentication.iter().map(String::as_str));
         let allowed = prefixes(&raw.lan_allowed_ips)?;
@@ -168,15 +168,27 @@ fn prefixes(values: &[String]) -> Result<Vec<IpRange>, String> {
         .collect()
 }
 
-async fn inbound_addresses(raw: &RawConfig) -> Result<BTreeMap<SocketAddr, Inbound>, String> {
+async fn inbound_addresses(raw: &mut RawConfig) -> Result<BTreeMap<SocketAddr, Inbound>, String> {
     let mut addresses = BTreeMap::new();
-    for (port, role) in [
-        (raw.port, Inbound::Http),
-        (raw.socks_port, Inbound::Socks),
-        (raw.mixed_port, Inbound::Mixed),
-        (raw.redir_port, Inbound::Redir),
-        (raw.tproxy_port, Inbound::TProxy),
+    for (requested, role, label) in [
+        (&mut raw.port, Inbound::Http, "HTTP"),
+        (&mut raw.socks_port, Inbound::Socks, "SOCKS"),
+        (&mut raw.mixed_port, Inbound::Mixed, "Mixed(http+socks)"),
+        (&mut raw.redir_port, Inbound::Redir, "Redir"),
+        (&mut raw.tproxy_port, Inbound::TProxy, "TProxy"),
     ] {
+        let Ok(port) = u16::try_from(*requested) else {
+            // As with a failed transparent bind, report no live port to the
+            // controller and keep binding the other listeners.
+            crate::log_line(
+                "error",
+                &format!(
+                    "Start {label} server error: listen tcp: address {requested}: invalid port"
+                ),
+            );
+            *requested = 0;
+            continue;
+        };
         if port == 0 {
             continue;
         }

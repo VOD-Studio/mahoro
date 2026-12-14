@@ -48,9 +48,10 @@ impl Plan {
         if raw.tun.enable {
             return Err("when tun is enabled, iptables cannot be set automatically".to_owned());
         }
-        if raw.tproxy_port == 0 {
-            return Err("tproxy-port must be greater than zero".to_owned());
-        }
+        let proxy_port = u16::try_from(raw.tproxy_port)
+            .ok()
+            .filter(|&port| port > 0)
+            .ok_or_else(|| "tproxy-port must be greater than zero".to_owned())?;
         let dns_port = if raw.iptables.dns_redirect {
             if !raw.dns.enable {
                 return Err("DNS server must be enable".to_owned());
@@ -85,7 +86,7 @@ impl Plan {
         Ok(Some(Self {
             interface,
             bypass,
-            proxy_port: raw.tproxy_port,
+            proxy_port,
             dns_port,
             dialer_mark: raw.effective_routing_mark(),
         }))
