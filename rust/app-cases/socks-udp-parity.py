@@ -16,6 +16,7 @@ controller = runpy.run_path(str(Path(__file__).with_name("controller-parity.py")
 daemon = controller["daemon"]
 free_ports = controller["free_ports"]
 request = controller["request"]
+read = controller["read_exact"]
 serving = controller["serving"]
 LOOPBACK = controller["LOOPBACK"]
 
@@ -72,15 +73,6 @@ class RelayEcho(socketserver.BaseRequestHandler):
         self.server.received.append((self.client_address, packet))
         reply = packet[:10] + struct.pack("!H", self.client_address[1]) + packet[10:]
         server.sendto(reply, self.client_address)
-
-
-def read(stream, size):
-    result = bytearray()
-    while len(result) < size:
-        part = stream.recv(size - len(result))
-        assert part, f"unexpected EOF after {result!r}"
-        result.extend(part)
-    return bytes(result)
 
 
 def target(address, port):

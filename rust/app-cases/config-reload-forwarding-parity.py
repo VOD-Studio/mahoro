@@ -50,7 +50,7 @@ class HeldProvider(http.server.BaseHTTPRequestHandler):
 def tcp_echo(stream):
     stream.settimeout(2)
     stream.sendall(ECHO)
-    reply = stream.recv(len(ECHO), socket.MSG_WAITALL)
+    reply = ctl["read_exact"](stream, len(ECHO), allow_eof=True)
     if not reply:
         return "EOF"
     assert reply == ECHO, reply

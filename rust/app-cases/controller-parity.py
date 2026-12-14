@@ -264,6 +264,19 @@ def set_dynamic_fields(response, key):
     return status, headers, body
 
 
+def read_exact(stream, size, *, allow_eof=False):
+    # A socket with a Python timeout uses nonblocking I/O. Winsock rejects
+    # MSG_WAITALL on these sockets. Loop until the complete frame arrives.
+    result = bytearray()
+    while len(result) < size:
+        part = stream.recv(size - len(result))
+        if allow_eof and not result and not part:
+            return b""
+        assert part, f"unexpected EOF after {result!r}"
+        result.extend(part)
+    return bytes(result)
+
+
 def proxy_client(port, target_port, protocol):
     client = socket.create_connection((LOOPBACK, port), timeout=5)
     try:
@@ -275,15 +288,15 @@ def proxy_client(port, target_port, protocol):
                 http.client.parse_headers(reader)
         elif protocol == "socks5":
             client.sendall(b"\x05\x01\x00")
-            assert client.recv(2, socket.MSG_WAITALL) == b"\x05\x00"
+            assert read_exact(client, 2) == b"\x05\x00"
             client.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(LOOPBACK) + struct.pack("!H", target_port))
-            header = client.recv(4, socket.MSG_WAITALL)
+            header = read_exact(client, 4)
             assert header[:2] == b"\x05\x00", header
             assert header[3] in (1, 4)
-            client.recv(6 if header[3] == 1 else 18, socket.MSG_WAITALL)
+            read_exact(client, 6 if header[3] == 1 else 18)
         else:
             client.sendall(b"\x04\x01" + struct.pack("!H", target_port) + socket.inet_aton(LOOPBACK) + b"test\x00")
-            assert client.recv(8, socket.MSG_WAITALL)[:2] == b"\x00\x5a"
+            assert read_exact(client, 8)[:2] == b"\x00\x5a"
         return client
     except BaseException:
         client.close()
@@ -448,9 +461,9 @@ rules:
                     with upstream:
                         upstream.settimeout(5)
                         client.sendall(b"up")
-                        assert upstream.recv(2, socket.MSG_WAITALL) == b"up"
+                        assert read_exact(upstream, 2) == b"up"
                         upstream.sendall(b"down")
-                        assert client.recv(4, socket.MSG_WAITALL) == b"down"
+                        assert read_exact(client, 4) == b"down"
                         deadline = time.monotonic() + 2
                         while True:
                             snapshot = request(port, "GET", "/connections")[2]
@@ -498,7 +511,7 @@ rules:
                     upstream, _ = backend.accept()
                     stack.enter_context(upstream).settimeout(5)
                     client.sendall(b"both")
-                    assert upstream.recv(4, socket.MSG_WAITALL) == b"both"
+                    assert read_exact(upstream, 4) == b"both"
                 active = request(port, "GET", "/connections")[2]["connections"]
                 assert len(active) == 2, active
                 by_source = {item["metadata"]["sourcePort"]: item["id"] for item in active}
@@ -509,7 +522,7 @@ rules:
                 remaining = request(port, "GET", "/connections")[2]["connections"]
                 assert len(remaining) == 1 and remaining[0]["id"] == second, remaining
                 clients[1].sendall(b"survives")
-                assert upstream.recv(8, socket.MSG_WAITALL) == b"survives"
+                assert read_exact(upstream, 8) == b"survives"
                 result = request(port, "DELETE", "/connections")
                 assert result[0] == 204, result
                 assert all(client.recv(1) == b"" for client in clients)
