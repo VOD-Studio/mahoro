@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 use futures_util::{Sink, Stream};
 use ipnet::IpNet;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_smoltcp::device::AsyncDevice;
 use tokio_smoltcp::smoltcp::{
     iface::Config,
@@ -55,8 +55,15 @@ enum Stack {
 }
 
 struct SmoltcpStack {
-    v4: Option<Net>,
-    v6: Option<Net>,
+    v4: Option<Network>,
+    v6: Option<Network>,
+}
+
+struct Network {
+    net: Net,
+    // tokio-smoltcp notifies only drivers already waiting for Net::drop.
+    // Pair each network with a persistent stop signal for late polls.
+    _lifetime: oneshot::Receiver<()>,
 }
 
 pub struct IpInput {
@@ -151,13 +158,16 @@ impl SmoltcpStack {
         stack
             .as_ref()
             .ok_or_else(no_address)?
+            .net
             .tcp_connect(address)
             .await
     }
 
     async fn bind_udp(&self) -> io::Result<SmoltcpDatagram> {
         let v4 = match &self.v4 {
-            Some(net) => Some(net.udp_bind((Ipv4Addr::UNSPECIFIED, 0).into()).await?),
+            Some(Network { net, .. }) => {
+                Some(net.udp_bind((Ipv4Addr::UNSPECIFIED, 0).into()).await?)
+            }
             None => None,
         };
         let port = v4
@@ -166,7 +176,9 @@ impl SmoltcpStack {
             .transpose()?
             .map_or(0, |addr| addr.port());
         let v6 = match &self.v6 {
-            Some(net) => Some(net.udp_bind((Ipv6Addr::UNSPECIFIED, port).into()).await?),
+            Some(Network { net, .. }) => {
+                Some(net.udp_bind((Ipv6Addr::UNSPECIFIED, port).into()).await?)
+            }
             None => None,
         };
         Ok(SmoltcpDatagram { v4, v6 })
@@ -253,12 +265,14 @@ fn open_network(
     network: IpNet,
     mtu: u16,
     output: mpsc::Sender<Vec<u8>>,
-) -> (Net, mpsc::Sender<Vec<u8>>) {
+) -> (Network, mpsc::Sender<Vec<u8>>) {
+    let (stop, lifetime) = oneshot::channel();
     let (tx, rx) = mpsc::channel(QUEUE);
     let mut capabilities = DeviceCapabilities::default();
     capabilities.medium = Medium::Ip;
     capabilities.max_transmission_unit = usize::from(mtu);
     let device = ChannelDevice {
+        stop,
         rx,
         tx: PollSender::new(output),
         capabilities,
@@ -269,10 +283,15 @@ fn open_network(
         IpCidr::new(address.into(), network.prefix_len()),
         vec![address.into()],
     );
-    (Net::new(device, config), tx)
+    let network = Network {
+        net: Net::new(device, config),
+        _lifetime: lifetime,
+    };
+    (network, tx)
 }
 
 struct ChannelDevice {
+    stop: oneshot::Sender<()>,
     rx: mpsc::Receiver<Vec<u8>>,
     tx: PollSender<Vec<u8>>,
     capabilities: DeviceCapabilities,
@@ -288,7 +307,10 @@ impl Stream for ChannelDevice {
     type Item = io::Result<Vec<u8>>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx).map(|packet| packet.map(Ok))
+        match self.rx.poll_recv(cx) {
+            Poll::Pending if self.stop.poll_closed(cx).is_ready() => Poll::Ready(None),
+            result => result.map(|packet| packet.map(Ok)),
+        }
     }
 }
 
@@ -296,7 +318,12 @@ impl Sink<Vec<u8>> for ChannelDevice {
     type Error = io::Error;
 
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.tx.poll_reserve(cx).map_err(|_| closed_link())
+        match self.tx.poll_reserve(cx) {
+            Poll::Pending if self.stop.poll_closed(cx).is_ready() => {
+                Poll::Ready(Err(closed_link()))
+            }
+            result => result.map_err(|_| closed_link()),
+        }
     }
 
     fn start_send(mut self: Pin<&mut Self>, packet: Vec<u8>) -> io::Result<()> {
@@ -304,11 +331,84 @@ impl Sink<Vec<u8>> for ChannelDevice {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // The reactor retries input EOF and ignores read errors, but checks
+        // the output flush on every iteration, including an empty batch.
+        if self.stop.is_closed() || self.rx.is_closed() {
+            return Poll::Ready(Err(closed_link()));
+        }
         Poll::Ready(Ok(()))
     }
 
     fn poll_close(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.tx.close();
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn dropping_stack_before_first_poll_closes_both_drivers() {
+        let addresses = [
+            "10.5.0.1/24".parse().unwrap(),
+            "fd00::1/64".parse().unwrap(),
+        ];
+        let (stack, input, mut output) = IpStack::open(&addresses, 1400, None).unwrap();
+        // A current-thread runtime has not polled either driver yet. Keep
+        // the input handles alive as an upstream packet pump would.
+        drop(stack);
+        assert_eq!(
+            timeout(Duration::from_secs(1), output.recv())
+                .await
+                .unwrap(),
+            None
+        );
+        for version in [4, 6] {
+            assert_eq!(
+                input.try_send(vec![version << 4]).unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_input_retires_the_output_queue() {
+        let addresses = ["10.5.0.1/24".parse().unwrap()];
+        let (_stack, input, mut output) = IpStack::open(&addresses, 1400, None).unwrap();
+        tokio::task::yield_now().await;
+        drop(input);
+        assert_eq!(
+            timeout(Duration::from_secs(1), output.recv())
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_stack_interrupts_a_full_output_queue() {
+        let (tx, mut output) = mpsc::channel(1);
+        tx.try_send(vec![0]).unwrap();
+        let (network, input) = open_network("10.5.0.1/24".parse().unwrap(), 1400, tx);
+        let socket = network
+            .net
+            .udp_bind("0.0.0.0:0".parse().unwrap())
+            .await
+            .unwrap();
+        socket
+            .send_to(b"queued", "10.5.0.2:53".parse().unwrap())
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        drop(network);
+        timeout(Duration::from_secs(1), input.closed())
+            .await
+            .unwrap();
+        assert_eq!(output.recv().await, Some(vec![0]));
+        assert_eq!(output.recv().await, None);
     }
 }
