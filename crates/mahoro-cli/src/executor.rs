@@ -251,8 +251,15 @@ enum BoundListener {
 
 impl BoundListener {
     fn bind(key: ListenerKey, mark: i32, options: TcpListenOptions) -> io::Result<Self> {
-        let address = key.address;
-        let dual_stack = address.ip() == IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
+        // net.Listen and net.ListenPacket use a dual-stack socket for either
+        // wildcard. TPROXY chooses its control messages from the configured
+        // address, so keep the original address family in the listener key.
+        let dual_stack = key.address.ip().is_unspecified();
+        let address = if dual_stack {
+            SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, key.address.port()))
+        } else {
+            key.address
+        };
         if key.transport == ListenerTransport::Tcp {
             let options = if key.mode == ListenerSocket::Regular {
                 options
@@ -261,7 +268,7 @@ impl BoundListener {
             };
             let listener = bind_tcp_listener(address, dual_stack, mark, options)?;
             if key.enable_tproxy() {
-                transparent::configure_listener(&SockRef::from(&listener), address.is_ipv6())?;
+                transparent::configure_listener(&SockRef::from(&listener), key.address.is_ipv6())?;
             }
             return Ok(Self::Tcp(listener));
         }
@@ -281,7 +288,7 @@ impl BoundListener {
         let _ = mark;
         socket.bind(&address.into())?;
         if key.enable_tproxy() {
-            transparent::configure_listener(&socket, address.is_ipv6())?;
+            transparent::configure_listener(&socket, key.address.is_ipv6())?;
         }
         socket.set_nonblocking(true)?;
         UdpSocket::from_std(socket.into()).map(Self::Udp)
@@ -520,7 +527,7 @@ async fn resolve_listener_endpoint(
         })?
     };
     let address = match host {
-        "" | "0.0.0.0" => SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
+        "" => SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
         "localhost" => SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
         host => match host.parse::<IpAddr>() {
             Ok(ip) => SocketAddr::new(ip, port),

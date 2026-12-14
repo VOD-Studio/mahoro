@@ -237,6 +237,22 @@ sub-rules:
             assert udp_echo(udp[version], target, version, b"reused UDP session") == udp_source[version]
             assert udp_echo(udp[version], target, version, b"") == udp_source[version]
 
+        # Go binds the default "0.0.0.0" on a dual-stack socket, but chooses
+        # original-destination control messages from the configured address.
+        target = destination("tcp", 6)
+        with intercepted("tcp", 6, target, proxy4) as client:
+            tcp_echo(client, b"\x06", b"IPv6 TCP on the IPv4 wildcard")
+            check_route(ctl, client, target, proxy4, "tcp", "Local", "ByRule", "InType")
+        with intercepted("udp", 6, destination("udp", 6), proxy4) as client:
+            client.settimeout(0.5)
+            client.send(b"IPv6 destination control is disabled")
+            try:
+                packet = client.recv(4096)
+            except TimeoutError:
+                pass
+            else:
+                raise AssertionError(f"IPv4 wildcard forwarded IPv6 UDP: {packet!r}")
+
         updated = [listeners[0] | {"port": replacement, "proxy": "Forced"}, listeners[1]]
         result = request(ctl, "PUT", "/configs", {"payload": config(updated)})
         assert result[0] == 204, result
