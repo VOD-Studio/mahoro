@@ -1,5 +1,10 @@
 //! YAML-only conversions for configuration fields with custom text unmarshaling.
 
+mod fields;
+mod port;
+
+pub(super) use port::listener_port;
+
 use mahoro_common::{constant::DnsMode, yaml};
 use serde::{Deserialize, Deserializer, de};
 
@@ -9,11 +14,15 @@ pub(super) fn enhanced_mode<'de, D: Deserializer<'de>>(input: D) -> Result<DnsMo
     let Some(value) = Option::<String>::deserialize(input)? else {
         return Ok(DnsMode::Mapping);
     };
+    parse_dns_mode(&value).map_err(de::Error::custom)
+}
+
+fn parse_dns_mode(value: &str) -> Result<DnsMode, &'static str> {
     match value.to_ascii_lowercase().as_str() {
         "normal" => Ok(DnsMode::Normal),
         "redir-host" => Ok(DnsMode::Mapping),
         "fake-ip" => Ok(DnsMode::FakeIp),
-        _ => Err(de::Error::custom("invalid mode")),
+        _ => Err("invalid mode"),
     }
 }
 
@@ -21,14 +30,21 @@ pub(super) fn fake_ip_filter_mode<'de, D: Deserializer<'de>>(input: D) -> Result
     let Some(value) = Option::<String>::deserialize(input)? else {
         return Ok("blacklist".to_owned());
     };
+    parse_filter_mode(&value).map_err(de::Error::custom)
+}
+
+fn parse_filter_mode(value: &str) -> Result<String, &'static str> {
     let mode = value.to_ascii_lowercase();
     match mode.as_str() {
         "blacklist" | "whitelist" | "rule" => Ok(mode),
-        _ => Err(de::Error::custom("invalid mode")),
+        _ => Err("invalid mode"),
     }
 }
 
-pub(super) fn diagnostic(_input: &str, error: &yaml::Error) -> Option<String> {
+pub(super) fn diagnostic(input: &str, error: &yaml::Error) -> Option<String> {
+    if let Some(message) = fields::diagnostic(input) {
+        return Some(message);
+    }
     let yaml::Error::Message { msg, .. } = error else {
         return None;
     };

@@ -14,7 +14,7 @@ use granit_parser::{Event, Parser};
 use serde::de::DeserializeOwned;
 use serde_saphyr::{DuplicateKeyPolicy, MergeKeyPolicy, Options};
 
-pub use serde_saphyr::{Error, to_string};
+pub use serde_saphyr::{Error, Spanned, to_string};
 
 mod diagnostic;
 
@@ -57,7 +57,18 @@ pub fn mihomo_yaml_options() -> Options {
 /// Mirrors `yaml.Unmarshal`: if multiple `---` documents are present, only the first
 /// document is decoded.
 pub fn from_str<T: DeserializeOwned>(input: &str) -> Result<T, Error> {
-    let opts = mihomo_yaml_options();
+    decode_first(input, mihomo_yaml_options())
+}
+
+/// Reads a failed document again for field diagnostics, retaining repeated
+/// mapping keys for a visitor that can report both declaration lines.
+pub fn diagnostic_fields<T: DeserializeOwned>(input: &str) -> Result<T, Error> {
+    let mut opts = mihomo_yaml_options();
+    opts.duplicate_keys = DuplicateKeyPolicy::PassThrough;
+    decode_first(input, opts)
+}
+
+fn decode_first<T: DeserializeOwned>(input: &str, opts: Options) -> Result<T, Error> {
     match serde_saphyr::from_str_with_options(input, opts.clone()) {
         Ok(value) => Ok(value),
         Err(error) if input.contains("---") || input.contains("...") => match first_document(input)

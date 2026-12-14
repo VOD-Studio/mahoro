@@ -161,15 +161,15 @@ pub enum StringOrVec {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RawConfig {
-    #[serde(deserialize_with = "listener_port")]
+    #[serde(deserialize_with = "yaml_input::listener_port")]
     pub port: isize,
-    #[serde(deserialize_with = "listener_port")]
+    #[serde(deserialize_with = "yaml_input::listener_port")]
     pub socks_port: isize,
-    #[serde(deserialize_with = "listener_port")]
+    #[serde(deserialize_with = "yaml_input::listener_port")]
     pub redir_port: isize,
-    #[serde(deserialize_with = "listener_port")]
+    #[serde(deserialize_with = "yaml_input::listener_port")]
     pub tproxy_port: isize,
-    #[serde(deserialize_with = "listener_port")]
+    #[serde(deserialize_with = "yaml_input::listener_port")]
     pub mixed_port: isize,
     pub ss_config: String,
     pub vmess_config: String,
@@ -237,25 +237,6 @@ pub struct RawConfig {
     pub sniffer: RawSniffer,
     pub tls: RawTls,
     pub clash_for_android: RawClashForAndroid,
-}
-
-// yaml.v3 decodes Go int fields at the target pointer width. A listener
-// checks its socket range only when it binds, after configuration testing.
-fn listener_port<'de, D: Deserializer<'de>>(deserializer: D) -> Result<isize, D::Error> {
-    let invalid = || D::Error::custom("expected listener port integer");
-    match DynValue::deserialize(deserializer)? {
-        DynValue::Null => Ok(0),
-        DynValue::Int(n) => isize::try_from(n).map_err(|_| invalid()),
-        DynValue::Uint(n) => isize::try_from(n).map_err(|_| invalid()),
-        DynValue::Float(n)
-            if n.is_finite()
-                && n.trunc() >= isize::MIN as f64
-                && n.trunc() < -(isize::MIN as f64) =>
-        {
-            Ok(n as isize)
-        }
-        _ => Err(invalid()),
-    }
 }
 
 impl Default for RawConfig {

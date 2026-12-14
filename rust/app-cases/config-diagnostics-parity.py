@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import struct
 import subprocess
 import tempfile
 
@@ -23,11 +24,26 @@ def cases():
         ("dns.enhanced-mode", ("normal", "redir-host", "Fake-IP")),
         ("dns.fake-ip-filter-mode", ("blacklist", "WhiteList", "Rule")),
     ):
-        for value in (*choices, None, "unrecognized", "", False, 0):
+        for value in (*choices, None, "unrecognized", "", False, 0, [], {}):
             fields = value
             for field in reversed(key.split(".")):
                 fields = {field: fields}
             yield json.dumps(fields), value is None or value in choices
+    for payload in (
+        "mode: []\nlog-level: {}\nfind-process-mode: [a]",
+        "tun:\n  stack:\n    x: y\ndns:\n  fake-ip-filter-mode:\n   - invalid",
+        "dns: []\ntun: 4", "port: \"42\"\nmixed-port: -2.9", "mode: bad\nmode: rule",
+        "dns:\n  enhanced-mode: bad\n  enhanced-mode: redir-host",
+        "mode: []\nlog-level: bad", "port: 1\nport: 2\nport: 3",
+        "port: 18446744073709551616",
+        "[direct]", "42", "dns:\n  listen: []\n  enhanced-mode: []",
+        "port: foo bar baz very long\nlog-level: unknown", "port: abc\nmode: []",
+        "bind-address: {}\nallow-lan: 1\nkeep-alive-idle: []\nproxy-groups: {}\nrules: 1",
+        "p: &a [b]\nmode: *a", "p: &a {mode: []}\n<<: *a", "mode: bad\nrules: [foo,bar",
+    ):
+        yield payload, False
+    for number in (-(2**63) - 1, -(2**64), 2**31, 2**63 - 1):
+        yield f"port: {number}", struct.calcsize("P") == 8
     yield "dns: {enhanced-mode: hosts}", False
     yield "tun: null\ndns: ~\nmode:", True
     yield "level: &a quiet\nlog-level: *a", False

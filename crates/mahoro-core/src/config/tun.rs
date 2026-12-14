@@ -25,10 +25,18 @@ pub const DEFAULT_TUN_MTU: u32 = 9000;
 pub const DEFAULT_TUN_GSO_MAX_SIZE: u32 = 65536;
 
 fn optional_stack<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
-    let stack = Option::<String>::deserialize(input)?.map(|name| name.to_ascii_lowercase());
-    match stack.as_deref() {
-        None | Some("gvisor" | "system" | "mixed" | "mips") => Ok(stack),
-        _ => Err(de::Error::custom("invalid tun stack")),
+    Option::<String>::deserialize(input)?
+        .as_deref()
+        .map(parse_stack)
+        .transpose()
+        .map_err(de::Error::custom)
+}
+
+pub(super) fn parse_stack(value: &str) -> Result<String, &'static str> {
+    let stack = value.to_ascii_lowercase();
+    match stack.as_str() {
+        "gvisor" | "system" | "mixed" | "mips" => Ok(stack),
+        _ => Err("invalid tun stack"),
     }
 }
 
