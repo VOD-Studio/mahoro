@@ -144,17 +144,18 @@ impl HealthSettings {
         let url = string(&decoder, "url")?;
         let mut expected = parse_expected_status(&string(&decoder, "expected-status")?)?;
         let timeout = decoder
-            .get_u64_opt("timeout")
+            .get_i64_opt("timeout")
             .map_err(|error| error.to_string())?;
         let enabled = decoder
             .get_bool_opt("enable")
             .map_err(|error| error.to_string())?
             .unwrap_or(false);
         let interval = decoder
-            .get_u64_opt("interval")
+            .get_i64_opt("interval")
             .map_err(|error| error.to_string())?
             .filter(|&seconds| seconds != 0)
-            .unwrap_or(300);
+            .unwrap_or(300)
+            .wrapping_mul(1_000_000_000);
         let lazy = decoder
             .get_bool_opt("lazy")
             .map_err(|error| error.to_string())?
@@ -163,12 +164,15 @@ impl HealthSettings {
             expected.clear();
         }
         Ok(Self {
-            interval: (enabled && !url.is_empty()).then(|| Duration::from_secs(interval)),
+            interval: (enabled && !url.is_empty() && interval > 0)
+                .then(|| Duration::from_nanos(interval as u64)),
             lazy,
             url,
             timeout: timeout
-                .filter(|&timeout| timeout > 0)
-                .map_or(DEFAULT_TEST_TIMEOUT, Duration::from_millis),
+                .filter(|&timeout| timeout != 0)
+                .map_or(DEFAULT_TEST_TIMEOUT, |ms| {
+                    Duration::from_nanos(ms.wrapping_mul(1_000_000).max(0) as u64)
+                }),
             expected,
         })
     }
@@ -523,21 +527,25 @@ impl ProxyProvider {
         if members.is_empty() {
             return;
         }
-        let mut probes = self
-            .extra_health
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .probes
-            .clone();
-        if !self.health.url.is_empty() {
-            probes.insert(
-                self.health.url.clone(),
+        let mut probes = Vec::new();
+        let url = self.health.url.trim();
+        if !url.is_empty() {
+            probes.push((
+                url.to_owned(),
                 HealthProbe {
                     expected: self.health.expected.clone(),
                     filters: Vec::new(),
                 },
-            );
+            ));
         }
+        probes.extend(
+            self.extra_health
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .probes
+                .iter()
+                .map(|(url, probe)| (url.clone(), probe.clone())),
+        );
         if probes.is_empty() {
             return;
         }
@@ -550,7 +558,7 @@ impl ProxyProvider {
         &self,
         context: &DialContext,
         members: ProxySnapshot,
-        probes: IndexMap<String, HealthProbe>,
+        probes: Vec<(String, HealthProbe)>,
     ) {
         let mut pending = tokio::task::JoinSet::new();
         for (url, probe) in probes {
@@ -628,8 +636,8 @@ impl ProxySource for ProxyProvider {
                 expected: expected.to_vec(),
                 filters: Vec::new(),
             });
-        if !filter.is_empty() {
-            probe.filters.push(filter.clone());
+        if let Some(filter) = filter.for_health_check() {
+            probe.filters.push(filter);
         }
     }
 
@@ -939,6 +947,25 @@ impl ProxyAdapter for ProviderProxy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_durations_follow_signed_go_units_and_defaults() {
+        let settings = |timeout, interval| {
+            let value = serde_json::from_value(serde_json::json!({
+                "url": "http://127.0.0.1/status", "enable": true,
+                "timeout": timeout, "interval": interval
+            }))
+            .unwrap();
+            HealthSettings::parse(Some(&value)).unwrap()
+        };
+        let defaults = settings("0", "0");
+        assert_eq!(defaults.timeout, DEFAULT_TEST_TIMEOUT);
+        assert_eq!(defaults.interval, Some(Duration::from_secs(300)));
+        let expired = settings("-1", "012");
+        assert_eq!(expired.timeout, Duration::ZERO);
+        assert_eq!(expired.interval, Some(Duration::from_secs(10)));
+        assert_eq!(settings("5", "1").timeout, Duration::from_millis(5));
+    }
 
     #[test]
     fn filters_see_earlier_overrides_but_keep_each_snapshot() {

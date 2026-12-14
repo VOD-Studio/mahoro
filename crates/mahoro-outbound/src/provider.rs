@@ -163,6 +163,26 @@ impl NameFilters {
             .any(|regex| regex.is_match(name).unwrap_or(false))
     }
 
+    /// Health checks trim each group filter and discard empty alternatives.
+    /// Membership continues to use the original expressions.
+    pub fn for_health_check(self: &Arc<Self>) -> Option<Arc<Self>> {
+        if self.is_empty() {
+            return None;
+        }
+        let patterns = self.0.iter().map(Regex::as_str);
+        if patterns.clone().all(|s| !s.is_empty() && s == s.trim()) {
+            return Some(self.clone());
+        }
+        let filters = Self(
+            patterns
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| provider_regex(s).ok())
+                .collect(),
+        );
+        (!filters.is_empty()).then(|| Arc::new(filters))
+    }
+
     pub(crate) fn match_count(&self, name: &str) -> usize {
         self.0
             .iter()

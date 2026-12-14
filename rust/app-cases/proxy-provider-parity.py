@@ -697,6 +697,46 @@ rules: ["MATCH,DIRECT"]
     return cases
 
 
+def spaced_probes(binary):
+    ctl, mixed = free_ports(2)
+    provider = f"http://{LOOPBACK}:80/default"
+    extra = f"http://{LOOPBACK}:80/filtered"
+    with serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), SocksRelay)) as socks:
+        config = {
+            "mixed-port": mixed, "log-level": "silent",
+            "proxy-providers": {"nodes": {
+                "type": "inline",
+                "payload": [{"name": name, "type": "socks5", "server": LOOPBACK, "port": socks}
+                            for name in ("one", "two", "ignored")],
+                "health-check": {"enable": True, "url": f"  {provider}  ", "expected-status": "204"},
+            }},
+            "proxy-groups": [
+                {"name": "filtered", "type": "fallback", "url": f" {extra} ", "expected-status": "200",
+                 "filter": "  ^one$ `   ` ^two$ `", "use": ["nodes"]},
+            ],
+            "rules": ["MATCH,DIRECT"],
+        }
+        with daemon(binary, json.dumps(config), ctl, mixed):
+            def read_results():
+                status, _, result = request(ctl, "GET", "/providers/proxies/nodes")
+                assert status == 200 and result["testUrl"] == f"  {provider}  "
+                return {proxy["name"]: {url: info["alive"] for url, info in proxy["extra"].items()}
+                        for proxy in result["proxies"]}
+
+            states = wait_until(
+                read_results,
+                lambda values: all(provider in state for state in values.values())
+                and all(extra in values[key] for key in ("one", "two")),
+                "provider did not use the trimmed probe addresses and filters",
+            )
+            assert states == {
+                "one": {provider: True, extra: False},
+                "two": {provider: True, extra: False},
+                "ignored": {provider: True},
+            }, states
+            return states
+
+
 def static_group_probes(binary):
     ctl, mixed, destination = free_ports(3)
     cases = {}
@@ -769,7 +809,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--case", choices=("inline", "file", "http", "reload", "health", "routing", "group-probes", "static"))
+    parser.add_argument("--case", choices=("inline", "file", "http", "reload", "health",
+                                          "routing", "group-probes", "spaced-probes", "static"))
     args = parser.parse_args()
     cases = {
         "inline": inline,
@@ -779,6 +820,7 @@ def main():
         "health": health_checks,
         "routing": health_routing,
         "group-probes": group_probes,
+        "spaced-probes": spaced_probes,
         "static": static_group_probes,
     }
     selected = (args.case,) if args.case else cases
