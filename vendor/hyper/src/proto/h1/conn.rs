@@ -60,6 +60,8 @@ where
                 h1_max_headers: None,
                 h1_max_header_size: None,
                 #[cfg(feature = "server")]
+                h1_go_request_errors: false,
+                #[cfg(feature = "server")]
                 h1_header_read_timeout: None,
                 #[cfg(feature = "server")]
                 h1_keep_alive_read_prefix: 0,
@@ -144,6 +146,11 @@ where
 
     pub(crate) fn set_http1_max_headers(&mut self, val: usize) {
         self.state.h1_max_headers = Some(val);
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn set_go_request_errors(&mut self, enabled: bool) {
+        self.state.h1_go_request_errors = enabled;
     }
 
     pub(crate) fn set_http1_max_header_size(&mut self, val: usize) {
@@ -289,6 +296,11 @@ where
         #[cfg(feature = "server")]
         {
             self.state.h1_header_read_timeout_running = false;
+            if self.state.h1_go_request_errors {
+                if let Err(err) = T::check_go_request(&msg.head) {
+                    return self.on_read_head_error(err.into());
+                }
+            }
         }
 
         // Note: don't deconstruct `msg` into local variables, it appears
@@ -879,6 +891,17 @@ where
             if self.has_h2_prefix() {
                 return Err(crate::Error::new_version_h2());
             }
+            #[cfg(feature = "server")]
+            if self.state.h1_go_request_errors {
+                if let Some(reply) = super::go::error_response(&err, self.io.read_buf()) {
+                    // Go writes a fixed, close-delimited reply before constructing
+                    // a response writer. Do not add Date or Content-Length.
+                    self.io.buffer(EncodedBuf::from_static(reply));
+                    self.close_write();
+                    self.state.error = Some(err);
+                    return Ok(());
+                }
+            }
             if let Some(msg) = T::on_error(&err) {
                 // Drop the cached headers so as to not trigger a debug
                 // assert in `write_head`...
@@ -1021,6 +1044,8 @@ struct State {
     h1_parser_config: ParserConfig,
     h1_max_headers: Option<usize>,
     h1_max_header_size: Option<usize>,
+    #[cfg(feature = "server")]
+    h1_go_request_errors: bool,
     #[cfg(feature = "server")]
     h1_header_read_timeout: Option<Duration>,
     #[cfg(feature = "server")]
@@ -1396,6 +1421,57 @@ mod tests {
             .expect("valid request");
         assert_eq!(head.subject, RequestLine(Method::GET, "/".parse().unwrap()));
         assert_eq!(body, DecodedLength::ZERO);
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn go_validation_is_opt_in_and_uses_close_delimited_diagnostics() {
+        for (raw, reason) in [
+            ("GET / HTTP/1.1\r\n\r\n", "missing required Host header"),
+            (
+                "GET / HTTP/1.1\r\nHost: a b\r\n\r\n",
+                "malformed Host header",
+            ),
+            ("GET /bad%2 HTTP/1.1\r\nHost: example.com\r\n\r\n", ""),
+            ("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", ""),
+        ] {
+            let io = tokio_test::io::Builder::new().read(raw.as_bytes()).build();
+            let mut normal = Conn::<_, Bytes, ServerTransaction>::new(Compat::new(io));
+            assert!(matches!(poll_head(&mut normal), Poll::Ready(Some(Ok(_)))));
+
+            let mut status = String::from("400 Bad Request");
+            if !reason.is_empty() {
+                status.push_str(": ");
+                status.push_str(reason);
+            }
+            let reply = format!("HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n{status}");
+            let io = tokio_test::io::Builder::new()
+                .read(raw.as_bytes())
+                .write(reply.as_bytes())
+                .build();
+            let mut conn = Conn::<_, Bytes, ServerTransaction>::new(Compat::new(io));
+            conn.set_go_request_errors(true);
+            assert!(poll_head(&mut conn).is_pending());
+            assert!(conn.is_read_closed() && conn.is_write_closed());
+            tokio_test::task::spawn(()).enter(|cx, _| ready(conn.poll_flush(cx)).unwrap());
+            assert!(conn.take_error().unwrap_err().is_parse());
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn go_validation_keeps_connect_http10_and_query_semantics() {
+        for raw in [
+            "GET / HTTP/1.0\r\n\r\n",
+            "CONNECT example.com:443 HTTP/1.1\r\n\r\n",
+            "GET /ok%20path?q=% HTTP/1.1\r\nHost: [fe80::1%25zone]:443\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: \r\n\r\n",
+        ] {
+            let io = tokio_test::io::Builder::new().read(raw.as_bytes()).build();
+            let mut conn = Conn::<_, Bytes, ServerTransaction>::new(Compat::new(io));
+            conn.set_go_request_errors(true);
+            assert!(matches!(poll_head(&mut conn), Poll::Ready(Some(Ok(_)))));
+        }
     }
 
     #[cfg(feature = "server")]

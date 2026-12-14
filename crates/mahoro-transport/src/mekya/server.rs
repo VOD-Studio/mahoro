@@ -19,9 +19,8 @@ use http_body::{Body, Frame};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::TokioIo;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -188,9 +187,14 @@ impl Sessions {
             };
             selection
         };
-        let service = service_fn(move |request: Request<Incoming>| {
+        let service = service_fn(move |mut request: Request<Incoming>| {
             let dispatcher = self.0.clone();
             async move {
+                if let Some(response) =
+                    grpc::http1::preflight(&mut request, || Full::new(Bytes::new()).boxed()).await
+                {
+                    return Ok::<_, Infallible>(response);
+                }
                 let head = request.method() == http::Method::HEAD;
                 let mut reply = dispatcher.handle(request, peer).await;
                 if h2 {
@@ -212,8 +216,7 @@ impl Sessions {
                 .serve_connection(io, service)
                 .await;
         } else {
-            let _ = http1::Builder::new()
-                .timer(TokioTimer::new())
+            let _ = grpc::http1::builder(HTTP_TIMEOUT)
                 .header_read_timeout(HTTP_TIMEOUT)
                 .serve_connection(io, service)
                 .await;

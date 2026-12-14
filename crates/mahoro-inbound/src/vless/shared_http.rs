@@ -54,7 +54,7 @@ impl SharedHttp {
     async fn respond(
         &self,
         server: &xhttp::Server,
-        request: Request<Incoming>,
+        mut request: Request<Incoming>,
         upgrade: Option<&Mutex<Option<PendingUpgrade>>>,
     ) -> Response<ResponseBody> {
         if server.handles_path(request.uri().path()) {
@@ -66,6 +66,15 @@ impl SharedHttp {
                     }
                 })
                 .await;
+        }
+        if let Some(response) = grpc::http1::preflight(&mut request, || {
+            Full::new(hyper::body::Bytes::new())
+                .map_err(|never| match never {})
+                .boxed_unsync()
+        })
+        .await
+        {
+            return response;
         }
         if let Some(path) = &self.grpc
             && grpc::matches_request(&request, path)

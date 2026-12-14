@@ -78,6 +78,7 @@ pub struct Builder {
     h1_preserve_header_case: bool,
     h1_max_headers: Option<usize>,
     h1_max_header_size: Option<usize>,
+    h1_go_request_errors: bool,
     h1_header_read_timeout: Dur,
     h1_keep_alive_read_prefix: usize,
     h1_writev: Option<bool>,
@@ -251,6 +252,7 @@ impl Builder {
             h1_preserve_header_case: false,
             h1_max_headers: None,
             h1_max_header_size: None,
+            h1_go_request_errors: false,
             h1_header_read_timeout: Dur::Default(Some(Duration::from_secs(30))),
             h1_keep_alive_read_prefix: 0,
             h1_writev: None,
@@ -357,6 +359,15 @@ impl Builder {
     /// Default is `None`.
     pub fn max_header_size(&mut self, val: usize) -> &mut Self {
         self.h1_max_header_size = Some(val);
+        self
+    }
+
+    /// Opt in to Go's Host and request-target validation and its fixed
+    /// connection-closing responses for HTTP/1 request parse errors.
+    ///
+    /// The standard parser and response behavior are used by default.
+    pub fn go_request_errors(&mut self, enabled: bool) -> &mut Self {
+        self.h1_go_request_errors = enabled;
         self
     }
 
@@ -493,6 +504,7 @@ impl Builder {
         let mut conn = proto::Conn::new(io);
         conn.set_h1_parser_config(self.h1_parser_config.clone());
         conn.set_timer(self.timer.clone());
+        conn.set_go_request_errors(self.h1_go_request_errors);
         if !self.h1_keep_alive {
             conn.disable_keep_alive();
         }

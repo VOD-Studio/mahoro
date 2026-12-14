@@ -24,7 +24,7 @@ use http_body_util::{BodyExt as _, combinators::UnsyncBoxBody};
 use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use percent_encoding::percent_decode_str;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc};
@@ -42,10 +42,6 @@ use super::{
 
 const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const ORPHAN_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
-/// Go's `http.DefaultMaxHeaderBytes`, which also bounds uplink data carried in headers.
-const MAX_HEADER_BYTES: usize = 1 << 20;
-/// Enough HTTP/1.1 header lines for header-placed uplink data in 64-byte chunks.
-const MAX_CHUNKED_HEADERS: usize = MAX_HEADER_BYTES / 64 + 128;
 const BODY_QUEUE: usize = 4;
 const WRITE_CHUNK: usize = 32 * 1024;
 const ERR_CLOSED_PIPE: &str = "io: read/write on closed pipe";
@@ -190,8 +186,6 @@ struct Limits {
 struct Inner {
     config: Config,
     path: String,
-    /// HTTP/1.1 header line limit, raised when uplink data can arrive in headers.
-    max_headers: Option<usize>,
     limits: Limits,
     max_buffered_posts: usize,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
@@ -214,11 +208,6 @@ impl Server {
         Ok(Self {
             inner: Arc::new(Inner {
                 path: config.normalized_path(),
-                max_headers: matches!(
-                    config.uplink_data_placement(),
-                    PLACEMENT_HEADER | PLACEMENT_AUTO
-                )
-                .then_some(MAX_CHUNKED_HEADERS),
                 config,
                 limits: Limits {
                     padding,
@@ -256,15 +245,7 @@ impl Server {
     }
 
     pub fn http1_builder(&self) -> http1::Builder {
-        let mut builder = http1::Builder::new();
-        builder
-            .timer(TokioTimer::new())
-            .keep_alive_read_timeout(HTTP_IDLE_TIMEOUT, 4)
-            .max_buf_size(MAX_HEADER_BYTES + 64 * 1024);
-        if let Some(count) = self.inner.max_headers {
-            builder.max_headers(count);
-        }
-        builder
+        grpc::http1::builder(HTTP_IDLE_TIMEOUT)
     }
 
     pub fn http2_builder(&self, http2_alpn: bool) -> http2::Builder<TokioExecutor> {
@@ -599,13 +580,16 @@ impl Inner {
 
     async fn handle<F, Fut>(
         self: Arc<Self>,
-        request: Request<Incoming>,
+        mut request: Request<Incoming>,
         handler: &F,
     ) -> Response<RequestBody>
     where
         F: Fn(ServerStream) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        if let Some(response) = grpc::http1::preflight(&mut request, || RequestBody::Empty).await {
+            return response;
+        }
         let h2 = request.version() == http::Version::HTTP_2;
         let head = request.method() == Method::HEAD;
         let mut reply = self.dispatch(request, handler).await;

@@ -109,6 +109,10 @@ pub(super) enum Parse {
 #[cfg(feature = "http1")]
 pub(super) enum Header {
     Token,
+    #[cfg(feature = "server")]
+    MissingHost,
+    #[cfg(feature = "server")]
+    MalformedHost,
     #[cfg(any(feature = "client", feature = "server"))]
     ContentLengthInvalid,
     #[cfg(feature = "server")]
@@ -517,6 +521,10 @@ impl Error {
             Kind::Parse(Parse::Header(Header::ContentLengthInvalid)) => {
                 "invalid content-length parsed"
             }
+            #[cfg(all(feature = "http1", feature = "server"))]
+            Kind::Parse(Parse::Header(Header::MissingHost)) => "missing required Host header",
+            #[cfg(all(feature = "http1", feature = "server"))]
+            Kind::Parse(Parse::Header(Header::MalformedHost)) => "malformed Host header",
             #[cfg(all(feature = "http1", feature = "server"))]
             Kind::Parse(Parse::Header(Header::TransferEncodingInvalid)) => {
                 "invalid transfer-encoding parsed"

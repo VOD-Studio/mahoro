@@ -137,13 +137,12 @@ pub(crate) enum Client {}
 pub(crate) enum Server {}
 
 #[cfg(feature = "server")]
-impl Http1Transaction for Server {
-    type Incoming = RequestLine;
-    type Outgoing = StatusCode;
-    #[cfg(feature = "tracing")]
-    const LOG: &'static str = "{role=server}";
-
-    fn parse(buf: &mut BytesMut, ctx: ParseContext<'_>) -> ParseResult<RequestLine> {
+impl Server {
+    fn parse_request(
+        buf: &mut BytesMut,
+        ctx: ParseContext<'_>,
+        cap: Option<usize>,
+    ) -> ParseResult<RequestLine> {
         debug_assert!(!buf.is_empty(), "parse called with empty buf");
 
         let mut keep_alive;
@@ -160,13 +159,13 @@ impl Http1Transaction for Server {
         // values into it. By not zeroing out the stack memory, this saves
         // a good ~5% on pipeline benchmarks.
         let mut headers_indices: SmallVec<[MaybeUninit<HeaderIndices>; DEFAULT_MAX_HEADERS]> =
-            match ctx.h1_max_headers {
+            match cap {
                 Some(cap) => smallvec![MaybeUninit::uninit(); cap],
                 None => smallvec_inline![MaybeUninit::uninit(); DEFAULT_MAX_HEADERS],
             };
         {
             let mut headers: SmallVec<[MaybeUninit<httparse::Header<'_>>; DEFAULT_MAX_HEADERS]> =
-                match ctx.h1_max_headers {
+                match cap {
                     Some(cap) => smallvec![MaybeUninit::uninit(); cap],
                     None => smallvec_inline![MaybeUninit::uninit(); DEFAULT_MAX_HEADERS],
                 };
@@ -207,6 +206,18 @@ impl Http1Transaction for Server {
                     headers_len = req.headers.len();
                 }
                 Ok(httparse::Status::Partial) => return Ok(None),
+                // A high configured limit need not allocate two large buffers
+                // on a normal request. Retry only when the inline arrays fill up.
+                Err(httparse::Error::TooManyHeaders)
+                    if cap.is_none() && ctx.h1_max_headers.is_some() =>
+                {
+                    drop(headers);
+                    // Count all complete and partial lines. A request with 101
+                    // headers should not reserve the full configured limit.
+                    let lines = buf.iter().filter(|&&b| b == b'\n').count() + 1;
+                    let max = ctx.h1_max_headers.map(|n| n.min(lines));
+                    return Self::parse_request(buf, ctx, max);
+                }
                 // if invalid Token, try to determine if for method or path
                 Err(httparse::Error::Token) => {
                     return Err({
@@ -385,6 +396,23 @@ impl Http1Transaction for Server {
             keep_alive,
             wants_upgrade,
         }))
+    }
+}
+
+#[cfg(feature = "server")]
+impl Http1Transaction for Server {
+    type Incoming = RequestLine;
+    type Outgoing = StatusCode;
+    #[cfg(feature = "tracing")]
+    const LOG: &'static str = "{role=server}";
+
+    fn parse(buf: &mut BytesMut, ctx: ParseContext<'_>) -> ParseResult<RequestLine> {
+        let cap = ctx.h1_max_headers.filter(|&n| n <= DEFAULT_MAX_HEADERS);
+        Self::parse_request(buf, ctx, cap)
+    }
+
+    fn check_go_request(head: &MessageHead<Self::Incoming>) -> Result<(), Parse> {
+        super::go::check(head)
     }
 
     fn encode(mut msg: Encode<'_, Self::Outgoing>, dst: &mut Vec<u8>) -> crate::Result<Encoder> {

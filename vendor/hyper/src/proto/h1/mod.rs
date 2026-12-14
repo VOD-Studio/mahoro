@@ -16,6 +16,8 @@ mod conn;
 mod decode;
 pub(crate) mod dispatch;
 mod encode;
+#[cfg(feature = "server")]
+mod go;
 mod io;
 mod role;
 
@@ -36,6 +38,11 @@ pub(crate) trait Http1Transaction {
     fn encode(enc: Encode<'_, Self::Outgoing>, dst: &mut Vec<u8>) -> crate::Result<Encoder>;
 
     fn on_error(err: &crate::Error) -> Option<MessageHead<Self::Outgoing>>;
+
+    #[cfg(feature = "server")]
+    fn check_go_request(_head: &MessageHead<Self::Incoming>) -> Result<(), crate::error::Parse> {
+        Ok(())
+    }
 
     fn is_switching_protocols(_head: &MessageHead<Self::Outgoing>) -> bool {
         false

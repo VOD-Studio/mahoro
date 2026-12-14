@@ -22,7 +22,7 @@ use hyper::http::uri::Authority;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::TokioIo;
 use mahoro_common::http_path::escape_path;
 use mahoro_transport::grpc;
 use mahoro_transport::sing_mux::MuxStream;
@@ -209,13 +209,19 @@ pub(crate) async fn serve<L: HttpListener>(
     let upgrade = Mutex::new(None);
     // Gun wraps the WebSocket handler and checks the request, not the HTTP version.
     // Mihomo hijacks the connection on a matched WebSocket route even without Upgrade.
-    let http1::Parts { io, read_buf, .. } = http1::Builder::new()
-        .timer(TokioTimer::new())
-        .keep_alive_read_timeout(Duration::from_secs(30), 4)
+    let http1::Parts { io, read_buf, .. } = grpc::http1::builder(Duration::from_secs(30))
         .serve_connection(
             TokioIo::new(stream),
-            service_fn(|request| async {
-                let response = if let Some((path, service)) = &gun
+            service_fn(|mut request| async {
+                let response = if let Some(response) = grpc::http1::preflight(&mut request, || {
+                    Full::new(Bytes::new())
+                        .map_err(|never| match never {})
+                        .boxed_unsync()
+                })
+                .await
+                {
+                    response
+                } else if let Some((path, service)) = &gun
                     && grpc::matches_request(&request, path)
                 {
                     grpc::handle_http_request(request, |stream| service.clone().handle(stream))
@@ -330,6 +336,18 @@ fn websocket_accept(key: &[u8]) -> HeaderValue {
 }
 
 fn route_response<T>(request: &Request<T>, route: Option<&Pattern>) -> Option<Response<Bytes>> {
+    if request.uri() == "*" {
+        let mut response = Response::new(Bytes::new());
+        if request.method() != Method::OPTIONS {
+            *response.status_mut() = StatusCode::BAD_REQUEST;
+            if request.version() == hyper::Version::HTTP_11 {
+                response
+                    .headers_mut()
+                    .insert(CONNECTION, HeaderValue::from_static("close"));
+            }
+        }
+        return Some(response);
+    }
     let original = request.uri().path();
     let connect = request.method() == Method::CONNECT;
     let path = if connect {
