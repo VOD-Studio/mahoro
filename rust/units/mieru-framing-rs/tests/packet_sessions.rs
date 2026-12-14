@@ -125,3 +125,44 @@ async fn packet_sessions_recover_loss_reordering_duplicates_and_large_no_wait_wr
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn stopping_a_packet_listener_releases_the_socket_while_sessions_are_alive() {
+    let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let peer = server.local_addr().unwrap();
+    let listener = SingleSessionListener::new("fixture", b"test-password").unwrap();
+    let proxy = SingleSessionClient::new("fixture", b"test-password").unwrap();
+    let (mux, driver) = proxy.multiplexed_packets(client, peer).unwrap();
+    let (stop, ending) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        listener
+            .serve_packet_sessions_until(
+                server,
+                async {
+                    let _ = ending.await;
+                },
+                |_, _, _, stream| async move {
+                    let _keep = stream;
+                    std::future::pending().await
+                },
+            )
+            .await
+    });
+    let task = tokio::spawn(driver);
+    let mut stream = mux.associate_udp().await.unwrap().into_stream();
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let n = timeout(Duration::from_secs(2), stream.read(&mut [0u8; 1]))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 0);
+    let replacement = UdpSocket::bind(peer).await.unwrap();
+    assert_eq!(replacement.local_addr().unwrap(), peer);
+    task.abort();
+}

@@ -19,6 +19,11 @@ pub struct NamedMieru {
 }
 
 impl NamedMieru {
+    #[must_use]
+    pub fn packet_transport(&self) -> bool {
+        self.transport == "UDP"
+    }
+
     pub fn traffic_pattern(&self) -> Result<TrafficPattern, String> {
         TrafficPattern::parse(&self.traffic_pattern)
     }
@@ -66,9 +71,6 @@ impl NamedMieru {
             ConfigError::ReferenceDiagnostic(format!(
                 "listener {index}: failed to store mieru server config: invalid server config: {error}"
             ))
-        };
-        let unavailable = |option| {
-            ConfigError::Validation(format!("listener {index}: Mieru {option} is unavailable"))
         };
         if !matches!(self.transport.as_str(), "TCP" | "UDP") {
             return Err(option_error("transport must be TCP or UDP"));
@@ -126,9 +128,6 @@ impl NamedMieru {
             return Err(server_error(&format!(
                 "TCP idle timeout {timeout} is invalid: time: invalid duration {timeout}"
             )));
-        }
-        if self.transport == "UDP" {
-            return Err(unavailable("UDP transport"));
         }
         Ok(())
     }

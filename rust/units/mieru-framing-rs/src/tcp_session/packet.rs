@@ -93,7 +93,7 @@ impl SingleSessionClient {
                         tokio::select! {
                             packet = &mut next => break packet?,
                             requested = requests.recv() => {
-                                let Some(open) = requested else { return Ok(()) };
+                                let Some(open) = requested else { registry.shutdown().await; return Ok(()) };
                                 if open.result.is_closed() {
                                     continue;
                                 }
@@ -154,6 +154,27 @@ impl SingleSessionListener {
             + 'static,
         Served: Future<Output = io::Result<()>> + Send + 'static,
     {
+        self.serve_packet_sessions_until(socket, std::future::pending(), serve)
+            .await
+    }
+
+    /// On shutdown, release every task's socket reference before the caller
+    /// rebinds this endpoint for a replacement listener.
+    pub async fn serve_packet_sessions_until<IO, Serve, Served>(
+        &self,
+        socket: IO,
+        shutdown: impl Future<Output = ()>,
+        serve: Serve,
+    ) -> io::Result<()>
+    where
+        IO: PacketIo,
+        Serve: Fn(SocketAddr, Arc<str>, SessionRequest, DuplexStream) -> Served
+            + Send
+            + Sync
+            + 'static,
+        Served: Future<Output = io::Result<()>> + Send + 'static,
+    {
+        let mut shutdown = pin!(shutdown);
         let serve = Arc::new(serve);
         let socket = Arc::new(socket);
         let mut registry = Registry::default();
@@ -163,6 +184,10 @@ impl SingleSessionListener {
                 let mut next = pin!(socket.recv_from(&mut buffer));
                 loop {
                     tokio::select! {
+                        _ = &mut shutdown => {
+                            registry.shutdown().await;
+                            return Ok(());
+                        }
                         packet = &mut next => break packet?,
                         Some(finished) = registry.tasks.join_next(), if !registry.tasks.is_empty() => {
                             registry.finish(finished)?;
@@ -226,6 +251,16 @@ struct Handle {
 }
 
 impl Registry {
+    async fn shutdown(&mut self) {
+        // Closing the dispatch queues lets each worker send its close control
+        // while the bound socket is still available. Bound slow handlers so a
+        // reload can always rebind the same port.
+        self.sessions.clear();
+        let drain = async { while self.tasks.join_next().await.is_some() {} };
+        let _ = timeout(CLOSE_TIMEOUT, drain).await;
+        self.tasks.shutdown().await;
+    }
+
     fn in_use(&mut self, id: u32) -> bool {
         let now = Instant::now();
         if self.reap.is_none_or(|at| now >= at) {

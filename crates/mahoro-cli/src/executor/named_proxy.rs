@@ -500,6 +500,15 @@ impl ProxyListeners {
                 NamedProxyProtocol::Vmess { .. } if active.config.mkcp.is_some() => {
                     &[ListenerTransport::Udp]
                 }
+                NamedProxyProtocol::Mieru
+                    if active
+                        .config
+                        .mieru
+                        .as_ref()
+                        .is_some_and(|options| options.packet_transport()) =>
+                {
+                    &[ListenerTransport::Udp]
+                }
                 NamedProxyProtocol::ShadowQuic
                 | NamedProxyProtocol::Hysteria2
                 | NamedProxyProtocol::Tuic => &[ListenerTransport::Udp],
@@ -635,6 +644,21 @@ impl ProxyListeners {
                             active.tls.as_ref().map(|tls| tls.acceptor.clone()),
                             closing,
                         ))
+                    }
+                    (BoundListener::Udp(socket), None, _)
+                        if let Authentication::Mieru(service) = &auth =>
+                    {
+                        let (close, closing) = oneshot::channel();
+                        stop = Some(close);
+                        let service = service.clone();
+                        let live = live.clone();
+                        let name = base.name.clone();
+                        tokio::spawn(async move {
+                            let tunnel = move || live.borrow().running.tunnel.clone();
+                            if let Err(error) = service.serve_udp(socket, tunnel, closing).await {
+                                eprintln!("Listener {name} receive err: {error}");
+                            }
+                        })
                     }
                     (BoundListener::Udp(socket), None, _) if active.shadowquic.is_some() => {
                         let server = active.shadowquic.as_ref().expect("ShadowQUIC options");

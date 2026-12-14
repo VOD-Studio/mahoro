@@ -296,3 +296,14 @@ export MAHORO_MIERU_UDP_SESSION_PEER="$scratch/target/debug/examples/session_udp
       -run '^TestMahoroMieruUDPOver(TCP|Packet)$' github.com/enfein/mieru/v3/pkg/protocol)
 cargo test --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scratch/target" --test packet_sessions
 ```
+
+### UDP daemon interoperability
+
+Named listeners bind only the configured carrier transport. Outbound pools can use direct sockets or a UDP-capable dialer proxy. The packet scheduler retires a carrier for new sessions after 60 seconds and keeps existing sessions alive. Listener shutdown closes active sessions before rebinding the endpoint.
+
+The daemon check exercises both Rust executables in both roles against pinned Go. It covers twelve simultaneous streams, port ranges, multiplexing off/default/high, a SOCKS5 hop, UDP target changes and reacquisition. A loopback relay also drops the first open, loses, duplicates and reorders data, observes profiled nonces and the 1400-byte MTU, and checks a no-wait transfer and same-port account replacement.
+
+```sh
+python3 rust/app-cases/mieru-packet-parity.py \
+  --build target/debug/mahoro --front-door target/debug/mihomo
+```

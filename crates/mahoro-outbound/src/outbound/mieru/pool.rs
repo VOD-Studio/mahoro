@@ -1,13 +1,13 @@
 use std::future::Future;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use mieru_framing_rs::tcp_session::{MultiplexClient, SingleSessionClient};
+use mieru_framing_rs::tcp_session::{MultiplexClient, PacketIo, SingleSessionClient};
 use mieru_framing_rs::traffic::TrafficPattern;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{self, Instant};
 
-use crate::adapter::BoxedStream;
+use crate::adapter::{BoxedStream, DatagramSocket};
 
 const CLEAN_INTERVAL: Duration = Duration::from_secs(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -35,6 +35,27 @@ fn idle_duration(hostname: &[u8]) -> Duration {
     let hash = hash.finalize();
     let sample = u32::from_be_bytes([hash[0] & 0x7f, hash[1], hash[2], hash[3]]);
     Duration::from_secs(120 + u64::from(sample % 61))
+}
+
+pub(super) enum Connection {
+    Stream(BoxedStream),
+    Packet {
+        socket: Box<dyn DatagramSocket>,
+        peer: SocketAddr,
+    },
+}
+
+fn spawn_driver(
+    driver: impl Future<Output = io::Result<()>> + Send + 'static,
+    stopping: oneshot::Receiver<()>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        tokio::pin!(driver);
+        tokio::select! {
+            _ = &mut driver => {}
+            _ = stopping => { let _ = time::timeout(CLOSE_TIMEOUT, &mut driver).await; }
+        }
+    })
 }
 
 pub(super) struct Pool {
@@ -61,7 +82,7 @@ impl Pool {
         })
     }
 
-    pub(super) async fn reserve<F: Future<Output = io::Result<BoxedStream>>>(
+    pub(super) async fn reserve<F: Future<Output = io::Result<Connection>>>(
         &self,
         dial: impl FnOnce() -> F,
     ) -> io::Result<Lease> {
@@ -69,21 +90,37 @@ impl Pool {
         if let Some(lease) = self.pick() {
             return Ok(lease);
         }
-        let socket = dial().await?;
-        let remote_ip = socket.as_ref().remote_ip();
+        let connection = dial().await?;
         let traffic = Arc::new(Traffic::default());
-        let (client, driver) = self.client.multiplexed(CountedStream {
-            socket,
-            traffic: traffic.clone(),
-        })?;
         let (shutdown, stopping) = oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            tokio::pin!(driver);
-            tokio::select! {
-                _ = &mut driver => {}
-                _ = stopping => { let _ = time::timeout(CLOSE_TIMEOUT, &mut driver).await; }
+        let (client, task, remote_ip, disabled_at) = match connection {
+            Connection::Stream(socket) => {
+                let remote_ip = socket.as_ref().remote_ip();
+                let (client, driver) = self.client.multiplexed(CountedStream {
+                    socket,
+                    traffic: traffic.clone(),
+                })?;
+                (client, spawn_driver(driver, stopping), remote_ip, None)
             }
-        });
+            Connection::Packet { socket, peer } => {
+                let (client, driver) = self.client.multiplexed_packets(
+                    CountedSocket {
+                        socket,
+                        traffic: traffic.clone(),
+                    },
+                    peer,
+                )?;
+                // The packet key is fixed for each carrier. Stop placing new
+                // sessions after half a Mieru key period, keeping active ones.
+                let expiration = Instant::now() + Duration::from_secs(60);
+                (
+                    client,
+                    spawn_driver(driver, stopping),
+                    Some(peer.ip()),
+                    Some(expiration),
+                )
+            }
+        };
         let carrier = Arc::new(Carrier {
             client,
             remote_ip,
@@ -91,7 +128,7 @@ impl Pool {
             schedule: Mutex::new(Schedule {
                 used: 1,
                 last_scheduled: Instant::now(),
-                disabled_at: None,
+                disabled_at,
             }),
             _shutdown: shutdown,
             task,
@@ -131,13 +168,13 @@ impl Pool {
         if self.factor == 0 {
             return None;
         }
+        let now = Instant::now();
         let eligible = |carrier: &&Arc<Carrier>| {
             carrier
                 .schedule
                 .lock()
                 .expect("Mieru schedule")
-                .disabled_at
-                .is_none()
+                .eligible(now)
         };
         let count = carriers.iter().filter(eligible).count();
         let pick = reuse_slot(
@@ -200,6 +237,10 @@ struct Schedule {
 }
 
 impl Schedule {
+    fn eligible(&self, now: Instant) -> bool {
+        self.disabled_at.is_none_or(|at| now < at)
+    }
+
     fn retain(&mut self, now: Instant, idle: Duration, exceeded_limit: bool) -> bool {
         let elapsed = now.saturating_duration_since(self.last_scheduled);
         if let Some(disabled) = self.disabled_at {
@@ -302,6 +343,25 @@ impl Traffic {
     }
 }
 
+struct CountedSocket {
+    socket: Box<dyn DatagramSocket>,
+    traffic: Arc<Traffic>,
+}
+
+impl PacketIo for CountedSocket {
+    async fn send_to(&self, bytes: &[u8], peer: SocketAddr) -> io::Result<usize> {
+        let n = self.socket.send_to(bytes, peer).await?;
+        self.traffic.written.fetch_add(n as u64, Relaxed);
+        Ok(n)
+    }
+
+    async fn recv_from(&self, bytes: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let (n, peer) = self.socket.recv_from(bytes).await?;
+        self.traffic.read.fetch_add(n as u64, Relaxed);
+        Ok((n, peer))
+    }
+}
+
 struct CountedStream {
     socket: BoxedStream,
     traffic: Arc<Traffic>,
@@ -363,6 +423,24 @@ mod tests {
             assert_eq!(slots, expected);
             assert_eq!(reuse_slot(factor, 0, 0), None);
         }
+    }
+
+    #[test]
+    fn packet_key_expiry_prevents_new_sessions_without_interrupting_active_ones() {
+        let now = Instant::now();
+        let expiration = now + Duration::from_secs(60);
+        let mut schedule = Schedule {
+            used: 1,
+            last_scheduled: now,
+            disabled_at: Some(expiration),
+        };
+        assert!(schedule.eligible(expiration - Duration::from_millis(1)));
+        assert!(!schedule.eligible(expiration));
+        let idle = Duration::from_secs(120);
+        let cleanup = expiration + idle + Duration::from_millis(1);
+        assert!(schedule.retain(cleanup, idle, false));
+        schedule.used = 0;
+        assert!(!schedule.retain(cleanup, idle, false));
     }
 
     #[test]

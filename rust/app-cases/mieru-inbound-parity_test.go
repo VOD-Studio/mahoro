@@ -109,6 +109,7 @@ func TestMahoroNamedMieruInbound(t *testing.T) {
 		namedMieruTestConfig(t, binary, home, configPath, fallbackLog, candidate, test.message)
 	}
 	namedMieruTestConfig(t, binary, home, configPath, fallbackLog, valid, "")
+	namedMieruTestConfig(t, binary, home, configPath, fallbackLog, configuration("UDP", namedMieruOld, "route-old"), "")
 	mandatory := configuration("TCP", namedMieruNew, "route-new")
 	mandatory["listeners"].([]map[string]any)[0]["user-hint-is-mandatory"] = true
 	namedMieruTestConfig(t, binary, home, configPath, fallbackLog, mandatory, "")
@@ -120,27 +121,6 @@ func TestMahoroNamedMieruInbound(t *testing.T) {
 	if log, _ := os.ReadFile(fallbackLog); len(log) != 0 {
 		t.Fatalf("supported configuration used fallback: %s", log)
 	}
-	for _, test := range []struct {
-		key     string
-		value   any
-		profile string
-	}{
-		{"transport", "UDP", "UDP transport"},
-	} {
-		advanced := configuration("TCP", namedMieruOld, "route-old")
-		advanced["listeners"].([]map[string]any)[0][test.key] = test.value
-		message := ""
-		if flavor == "native" {
-			message = "Mieru " + test.profile + " is unavailable"
-		}
-		path := filepath.Join(home, "fallback-advanced-"+test.key+".log")
-		namedMieruTestConfig(t, binary, home, configPath, path, advanced, message)
-		log, _ := os.ReadFile(path)
-		if (flavor == "front") != (len(log) > 0) {
-			t.Fatalf("configuration dispatch for %s: %q", test.key, log)
-		}
-	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", ctl)

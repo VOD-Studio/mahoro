@@ -1,4 +1,4 @@
-//! Ordinary Mieru CONNECT and UDP associations on authenticated TCP carriers.
+//! Mieru CONNECT and UDP associations on authenticated TCP or UDP carriers.
 
 mod pool;
 
@@ -9,6 +9,7 @@ use std::ops::RangeInclusive;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::{DnsResolver, IpFamily};
+use mahoro_net::datagram_queue::wildcard_addr;
 use mahoro_net::interfaces::{canonical_socket_address, scoped_ipv6_socket};
 use mieru_framing_rs::tcp_session::{ConnectTarget, udp};
 use mieru_framing_rs::traffic::TrafficPattern;
@@ -20,7 +21,7 @@ use crate::adapter::{
     DirectIpPreference, DnsService, ProxyAdapter, ProxyType, TrackedDatagram,
     with_pending_handshake, with_remote_ip,
 };
-use pool::{Lease, LeasedStream, Pool};
+use pool::{Connection, Lease, LeasedStream, Pool};
 
 pub(super) struct Config {
     server: String,
@@ -29,6 +30,7 @@ pub(super) struct Config {
     password: Vec<u8>,
     factor: usize,
     traffic_pattern: TrafficPattern,
+    packet_transport: bool,
     no_wait: bool,
     udp: bool,
     interface: Option<String>,
@@ -78,7 +80,6 @@ impl Config {
         let invalid = |error: &str| {
             format!("failed to build mieru client config: failed to validate mieru option: {error}")
         };
-        let unavailable = |profile| format!("Mieru {profile} is unavailable");
         if name.is_empty() {
             return Err(invalid("name is empty"));
         }
@@ -124,9 +125,6 @@ impl Config {
                 "failed to store mieru client config: invalid client config: user {field} exceeds 64 bytes"
             ));
         }
-        if transport == "UDP" {
-            return Err(unavailable("UDP transport"));
-        }
         let interface = text("interface-name")?;
         let routing_mark = number("routing-mark")? as u32;
         Ok(Self {
@@ -136,6 +134,7 @@ impl Config {
             password,
             factor,
             traffic_pattern,
+            packet_transport: transport == "UDP",
             no_wait: handshake_mode == "HANDSHAKE_NO_WAIT",
             udp: flag("udp")?,
             interface: (!interface.is_empty()).then_some(interface),
@@ -183,6 +182,7 @@ pub(super) struct Mieru {
     name: String,
     server: String,
     ports: RangeInclusive<u16>,
+    packet_transport: bool,
     no_wait: bool,
     udp: bool,
     interface: Option<String>,
@@ -206,6 +206,7 @@ impl Mieru {
             name,
             server: config.server,
             ports: config.ports,
+            packet_transport: config.packet_transport,
             no_wait: config.no_wait,
             udp: config.udp,
             interface: config.interface,
@@ -216,10 +217,12 @@ impl Mieru {
         })
     }
 
-    async fn dial_carrier(&self, ctx: &DialContext) -> io::Result<BoxedStream> {
+    async fn dial_carrier(&self, ctx: &DialContext) -> io::Result<Connection> {
         let port = rand::random_range(self.ports.clone());
-        if let Some(stream) = ctx.dial_via_proxy(&self.server, port).await? {
-            return Ok(stream);
+        if !self.packet_transport
+            && let Some(stream) = ctx.dial_via_proxy(&self.server, port).await?
+        {
+            return Ok(Connection::Stream(stream));
         }
         let resolver = ctx.resolver.proxy_server();
         let resolved = match self.preference.only() {
@@ -227,13 +230,32 @@ impl Mieru {
             None => resolver.resolve_real_ip(&self.server).await,
         }
         .map_err(io::Error::other)?;
+        let mut options = ctx.dialer.default_options().clone();
+        options.interface_name = self.interface.clone().or(options.interface_name);
+        options.routing_mark = self.routing_mark.or(options.routing_mark);
+        if self.packet_transport {
+            let peer = resolved
+                .choose_socket_addr(self.preference.preferred().unwrap_or(IpFamily::V4), port)
+                .map(canonical_socket_address)
+                .ok_or_else(|| io::Error::other("Mieru server did not resolve"))?;
+            let socket = if let Some(socket) = ctx.dial_datagram_via_proxy(peer).await? {
+                socket
+            } else {
+                let socket = ctx
+                    .dialer
+                    .bind_udp_for(wildcard_addr(peer), peer, Some(&options))?;
+                Box::new(super::DirectDatagram {
+                    _registration: None,
+                    socket,
+                    dual_stack: false,
+                })
+            };
+            return Ok(Connection::Packet { socket, peer });
+        }
         let targets: Vec<_> = resolved
             .socket_addrs(port)
             .map(canonical_socket_address)
             .collect();
-        let mut options = ctx.dialer.default_options().clone();
-        options.interface_name = self.interface.clone().or(options.interface_name);
-        options.routing_mark = self.routing_mark.or(options.routing_mark);
         let tcp = if let Some(family) = self.preference.preferred() {
             ctx.dialer
                 .dial_tcp_preferred(&targets, family == IpFamily::V6, Some(&options))
@@ -243,7 +265,7 @@ impl Mieru {
                 .dial_tcp_concurrent(&targets, Some(&options))
                 .await?
         };
-        Ok(Box::new(tcp))
+        Ok(Connection::Stream(Box::new(tcp)))
     }
 }
 

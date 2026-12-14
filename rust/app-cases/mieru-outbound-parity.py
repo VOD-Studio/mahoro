@@ -69,16 +69,14 @@ def check_profiles(binary, flavor, port):
         ("password", {"password": "p" * 65}, "user password exceeds 64 bytes"),
         ("multiplexing", {"multiplexing": "high"}, "invalid multiplexing level: high"),
         ("handshake", {"handshake-mode": "standard"}, "invalid handshake mode: standard"),
-        ("raw-udp", {"transport": "UDP"}, "Mieru UDP transport is unavailable"),
+        ("raw-udp", {"transport": "UDP"}, ""),
         ("no-wait", {"handshake-mode": "HANDSHAKE_NO_WAIT"}, ""),
     ]
     with tempfile.TemporaryDirectory(prefix="mahoro-mieru-outbound-config-") as home:
-        for name, options, expected in profiles:
-            advanced = name == "raw-udp"
+        for name, options, diagnostic in profiles:
             fallback = Path(home, f"{name}.fallback")
             config = Path(home, f"{name}.yaml")
             config.write_text(json.dumps({"proxies": [proxy(port) | options], "rules": [f"MATCH,{OUTBOUND}"]}))
-            diagnostic = "" if advanced and flavor != "native" else expected
             result = subprocess.run(
                 [binary, "-d", home, "-f", str(config), "-t"],
                 env=os.environ | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)},
@@ -87,7 +85,7 @@ def check_profiles(binary, flavor, port):
             assert result.returncode == int(bool(diagnostic)) and diagnostic in result.stdout + result.stderr, (
                 name, diagnostic, result,
             )
-            assert bool(fallback.exists() and fallback.stat().st_size) == (advanced and flavor == "front"), (
+            assert not fallback.exists() or not fallback.read_bytes(), (
                 name, flavor, fallback.read_text() if fallback.exists() else "",
             )
     print(f"{flavor}: {len(profiles)} Mieru configuration and dispatch checks", flush=True)
@@ -151,9 +149,9 @@ def check_udp(ctl, mixed, destinations, server):
         assert association["id"] != replacement["id"]
 
 
-def exercise(binary, flavor, backend_ctl, ports, echo, datagrams, profile, hop=None):
+def exercise(binary, flavor, backend_ctl, ports, echo, datagrams, profile, hop=None, *, transport="TCP"):
     ctl, mixed = free_ports(2)
-    entry = proxy(ports[0])
+    entry = proxy(ports[0]) | {"transport": transport}
     count = 12
     if profile == "off":
         entry.update({"port": 0, "port-range": f"{ports[0]}-{ports[1]}", "multiplexing": "MULTIPLEXING_OFF"})
@@ -161,10 +159,11 @@ def exercise(binary, flavor, backend_ctl, ports, echo, datagrams, profile, hop=N
         entry.update({"server": SERVER, "handshake-mode": "HANDSHAKE_STANDARD", "multiplexing": "MULTIPLEXING_HIGH", "dialer-proxy": "hop"})
     else:
         entry["server"] = SERVER
-    chain = [] if hop is None else [{"name": "hop", "type": "socks5", "server": LOCAL, "port": hop[1]}]
+    chain = [] if hop is None else [{"name": "hop", "type": "socks5", "server": LOCAL, "port": hop[1],
+                                      "udp": transport == "UDP"}]
     config = {
         "mixed-port": mixed, "mode": "rule", "log-level": "warning", "ipv6": True,
-        "hosts": {UDP_TARGET: LOCAL} | ({} if hop else {SERVER: CARRIER}),
+        "hosts": {UDP_TARGET: LOCAL} | ({} if hop and transport == "TCP" else {SERVER: CARRIER}),
         "proxies": [*chain, entry], "rules": [f"MATCH,{OUTBOUND}"],
     }
     with tempfile.TemporaryDirectory(prefix="mahoro-mieru-outbound-") as home:
@@ -216,7 +215,7 @@ def exercise(binary, flavor, backend_ctl, ports, echo, datagrams, profile, hop=N
             roundtrip(streams[-1], b"live after sibling closes")
             tracked(backend_ctl, time.monotonic() + 4, current_tcp, count - 1)
         assert not fallback.exists() or not fallback.read_bytes(), fallback
-    print(f"{flavor}: {profile} {len(links)}/{count} TCP carriers, 128 KiB, sibling closure, UDP A/B/A/B and reacquisition", flush=True)
+    print(f"{flavor}: {profile} {len(links)}/{count} {transport} carriers, 128 KiB, sibling closure, UDP A/B/A/B and reacquisition", flush=True)
 
 
 def main():
