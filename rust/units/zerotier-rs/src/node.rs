@@ -26,6 +26,7 @@ use zerotier_bonding_rs::{
 use zerotier_transport_rs::path_scope;
 
 mod credentials;
+mod frames;
 mod handshake;
 mod network;
 pub use network::Failure;
@@ -56,6 +57,7 @@ pub struct Options {
 }
 
 pub enum Event {
+    Frame(crate::iplink::Frame),
     Configured(Arc<crate::config::Config>),
     NetworkFailure(Failure),
     Send(PathKey, Vec<u8>),
@@ -494,6 +496,11 @@ impl Node {
                 let mut payload = reply_header(packet);
                 payload.extend_from_slice(packet.payload());
                 self.reply(path, source, verb::OK, &payload)?;
+            }
+            verb::FRAME | verb::EXT_FRAME => {
+                if !self.receive_frame(path, packet)? {
+                    return Ok(());
+                }
             }
             verb::NETWORK_CREDENTIALS => {
                 if !self.handle_credentials(source, packet.payload())? {

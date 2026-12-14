@@ -562,9 +562,9 @@ fn pinned_leaf_accepts_encrypted_and_plain_hello_then_aes_echo_and_whois() {
         }
         packets
     };
-    let exchange = |inputs: Vec<String>, known: bool| {
+    let exchange = |inputs: Vec<String>, known: bool, network: u64| {
         let go = reference(
-            &json!({"Case":"exchange","Local":fixture["local"],"Peer":local.public_string(),"Advertised":advertised.public_string(),"Exchange":inputs,"Known":known}),
+            &json!({"Case":"exchange","Local":fixture["local"],"Peer":local.public_string(),"Advertised":advertised.public_string(),"Exchange":inputs,"Known":known,"Network":network}),
         );
         go["exchange"]
             .as_array()
@@ -587,7 +587,7 @@ fn pinned_leaf_accepts_encrypted_and_plain_hello_then_aes_echo_and_whois() {
         assert!(!node.online());
         let hello = drain(&mut node);
         assert_eq!(hello.len(), 1);
-        let replies = exchange(hello, encrypted);
+        let replies = exchange(hello, encrypted, 0);
         assert!(replies.len() >= 2);
         for packet in replies {
             node.process(path, packet, now).unwrap();
@@ -600,7 +600,7 @@ fn pinned_leaf_accepts_encrypted_and_plain_hello_then_aes_echo_and_whois() {
         node.query(advertised.address);
         let echoes = drain(&mut node);
         assert_eq!(echoes.len(), 7);
-        let replies = exchange(echoes, true);
+        let replies = exchange(echoes, true, 0);
         assert!(replies.len() >= 3);
         let keys = Keys::new(local.agree(&root).unwrap());
         let mut reassembler = zerotier_rs::fragment::Reassembler::default();
@@ -625,6 +625,35 @@ fn pinned_leaf_accepts_encrypted_and_plain_hello_then_aes_echo_and_whois() {
         }
         assert!(confirmed);
         assert_eq!(node.peer(advertised.address), Some(&advertised));
+        use zerotier_rs::iplink::{Frame, Mac};
+        let nwid = 0xff0a000000000001;
+        node.join(nwid).unwrap();
+        let frame = Frame {
+            network_id: nwid,
+            source: Mac::for_address(local.address, nwid),
+            destination: Mac::for_address(root.address, nwid),
+            ether_type: 0x800,
+            payload: vec![0x45; 2500],
+        };
+        node.send_unicast(frame.clone()).unwrap();
+        let inputs = drain(&mut node);
+        for packet in exchange(inputs, true, nwid) {
+            node.process(path, packet, now).unwrap();
+        }
+        let mut inbound = Vec::new();
+        while let Some(event) = node.pop_event() {
+            if let Event::Frame(frame) = event {
+                inbound.push(frame);
+            }
+        }
+        assert_eq!(
+            inbound,
+            [Frame {
+                source: frame.destination,
+                destination: frame.source,
+                ..frame
+            }]
+        );
         node.tick(now + Duration::from_secs(501));
         assert!(!node.online());
     }

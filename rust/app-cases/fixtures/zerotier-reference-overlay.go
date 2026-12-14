@@ -178,11 +178,12 @@ func MahoroCache(id Identity) string {
 
 // MahoroExchange submits raw packets to a real reference leaf with a private
 // world and captures its wire responses without opening a network socket.
-func MahoroExchange(local, peer, advertised Identity, inputs []string, known bool) []string {
+func MahoroExchange(local, peer, advertised Identity, inputs []string, known bool, network uint64) []string {
 	result := []string{}
 	remote := netip.MustParseAddrPort("192.0.2.2:1234")
 	world := World{Type: WorldTypePlanet, ID: 42, Timestamp: 1, Roots: []WorldRoot{{Identity: local, Endpoints: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:9993")}}}}
-	node, err := NewNode(NodeConfig{Identity: local, Planet: &world, Sender: WireSenderFunc(func(_ int64, _ netip.AddrPort, packet []byte) error {
+	var frames []Frame
+	node, err := NewNode(NodeConfig{Identity: local, Planet: &world, OnFrame: func(frame Frame) { frames = append(frames, frame) }, Sender: WireSenderFunc(func(_ int64, _ netip.AddrPort, packet []byte) error {
 		result = append(result, hex.EncodeToString(packet))
 		return nil
 	})})
@@ -199,12 +200,24 @@ func MahoroExchange(local, peer, advertised Identity, inputs []string, known boo
 		}
 		node.peers[peer.Address()].protocol = ProtocolVersion
 	}
+	if network != 0 {
+		if err := node.Join(network); err != nil {
+			panic(err)
+		}
+		now := time.Now()
+		node.addPeerPathLocked(node.peers[peer.Address()], pathKey{7, remote}, &peerPathState{lastReceive: now, priority: 1}, now)
+	}
 	for _, input := range inputs {
 		wire, err := hex.DecodeString(input)
 		if err != nil {
 			panic(err)
 		}
 		if err = node.ProcessWirePacket(7, remote, wire, time.Now()); err != nil {
+			panic(err)
+		}
+	}
+	for _, frame := range frames {
+		if err := node.SendFrame(network, frame.Source, frame.EtherType, frame.Payload); err != nil {
 			panic(err)
 		}
 	}

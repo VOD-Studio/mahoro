@@ -92,6 +92,7 @@ impl Authentication {
 
 #[derive(Default)]
 pub(super) struct Network {
+    pub(super) frames: super::frames::Frames,
     pub(super) credentials: super::credentials::Credentials,
     pub(super) id: u64,
     pub(super) config: Option<Arc<Config>>,
@@ -209,6 +210,7 @@ impl Node {
     }
     pub(super) fn retry_updates(&mut self) {
         self.retry_credentials();
+        self.retry_frames(true);
         let ids = self.network.updates.ready().collect::<Vec<_>>();
         for update in ids {
             let _ = self.apply_update(update);
@@ -332,6 +334,7 @@ impl Node {
         let now = self.now;
         self.network.updates.expire(now);
         self.clean_credentials();
+        self.maintain_frames();
         if !contact || self.network.id == 0 {
             return;
         }
