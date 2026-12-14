@@ -40,7 +40,7 @@ impl Node {
         }
         true
     }
-    fn best_direct(&self, peer: &Peer, expired: bool) -> Option<PathKey> {
+    pub(super) fn best_direct(&self, peer: &Peer, expired: bool) -> Option<PathKey> {
         peer.bond
             .paths
             .iter()
@@ -130,7 +130,14 @@ impl Node {
         result.map(|_| true)
     }
 
-    pub(super) fn observe(&mut self, address: u64, path: PathKey, kind: u8, network: u64) {
+    pub(super) fn observe(
+        &mut self,
+        address: u64,
+        path: PathKey,
+        kind: u8,
+        packet_id: u64,
+        network: u64,
+    ) {
         let Some(peer) = self.peers.get_mut(&address) else {
             return;
         };
@@ -152,7 +159,12 @@ impl Node {
             return;
         }
         if kind != verb::OK {
-            let _ = self.probe(address, path, 1, network, true);
+            if let Ok(true) = self.probe(address, path, 1, network, true) {
+                self.trace_messages(
+                    self.trace
+                        .peer_confirming_path(network, address, path, packet_id, kind),
+                );
+            }
             return;
         }
         let peer = self.peers.get_mut(&address).unwrap();
@@ -178,6 +190,10 @@ impl Node {
         peer.bond.invalidate();
         peer.probes.remove(&path);
         self.actions.push_back(Event::PathLearned { address, path });
+        self.trace_messages(
+            self.trace
+                .peer_learned_path(network, address, path, packet_id),
+        );
     }
 
     fn contact_roots(&mut self) {
@@ -357,7 +373,11 @@ impl Node {
             self.actions.push_back(Event::Online(false));
         }
         let next = period.saturating_sub(elapsed(now, self.last_contact));
-        if self.incoming.is_empty() && self.outgoing.is_empty() {
+        if self.incoming.is_empty()
+            && self.outgoing.is_empty()
+            && !self.frame_work()
+            && self.trace.pending_targets().next().is_none()
+        {
             next
         } else {
             next.min(WHOIS_RETRY)

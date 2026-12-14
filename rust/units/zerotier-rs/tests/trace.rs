@@ -21,6 +21,9 @@ use zerotier_rs::{
     trace::{self, Credential, Trace},
 };
 
+#[path = "trace/node.rs"]
+mod node;
+
 const ID: u64 = 0x1234_5678_90ab_cdef;
 const SRC: u64 = 0xab_0123_4567;
 const DST: u64 = 0xef_9876_5432;
@@ -117,10 +120,13 @@ struct Oracle {
 
 impl Oracle {
     fn new() -> Self {
+        Self::named("^TestMahoroTraceOracle$")
+    }
+    fn named(test: &str) -> Self {
         let mut child = Command::new(
             std::env::var_os("MAHORO_ZEROTIER_TRACE").expect("run zerotier-trace-parity.py"),
         )
-        .args(["-test.run", "^TestMahoroTraceOracle$"])
+        .args(["-test.run", test])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

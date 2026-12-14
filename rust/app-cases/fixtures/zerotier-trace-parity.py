@@ -29,6 +29,7 @@ def build(directory):
     leaf = shutil.copytree(source, directory / "leaf")
     leaf.chmod(0o700)
     shutil.copyfile(HERE / "zerotier-trace_test.go", leaf / "mahoro_trace_test.go")
+    shutil.copyfile(HERE / "zerotier-trace-node_test.go", leaf / "mahoro_trace_node_test.go")
     for filename in ("go.mod", "go.sum"):
         shutil.copyfile(REFERENCE / filename, directory / filename)
     modfile = directory / "go.mod"
@@ -38,6 +39,14 @@ def build(directory):
     subprocess.run([*GO, "test", "-mod=readonly", "-modfile", modfile, "-c", "-o", binary, MODULE],
                    check=True, env=ENV)
     tests = re.findall(r"^func (Test\w+)\(", (leaf / "trace_test.go").read_text(), re.MULTILINE)
+    tests.extend([
+        "TestUserMessageAndRemoteTraceCallbacks", "TestUnknownPathRequiresAuthenticatedOK",
+        "TestUnsolicitedOKDoesNotConfirmPath", "TestHelloOKLearnsEveryRespondingLocalSocket",
+        "TestHelloIdentityCollisionDoesNotRequireValidCollidingIdentity",
+        "TestHelloCommitsPeerVersionBeforeReplayingQueuedPackets",
+        "TestEncryptedHelloConfirmsUnknownPath", "TestHelloProtocolRange",
+        "TestRecentPathProbeSuppressesDuplicate",
+    ])
     if not tests:
         raise RuntimeError("no Go trace tests found")
     subprocess.run([binary, "-test.run", "^(" + "|".join(tests) + ")$"], cwd=leaf, check=True)

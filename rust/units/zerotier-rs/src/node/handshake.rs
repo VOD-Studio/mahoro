@@ -96,44 +96,82 @@ impl Node {
         path: PathKey,
         packet: &mut Packet,
         authenticated: bool,
-    ) -> Result<()> {
+    ) -> IncomingResult {
+        // Version, timestamp and complete public identity precede optional fields.
+        if packet.payload().len() < 5 + 8 + 71 {
+            return Err(INVALID.into());
+        }
         let mut input = Reader::new(packet.payload());
         let version = Version::read(&mut input)?;
         if version.protocol < 4 {
-            return Err(INVALID.into());
+            return Err(self.reject_hello(
+                path,
+                packet,
+                "protocol version too old",
+                INVALID.into(),
+            ));
         }
         let sent = input.u64()?;
         let identity = input.identity()?;
         let address = identity.address;
         let position = input.position();
         if address != packet.source() {
-            return Err("invalid ZeroTier identity".into());
+            return Err(self.reject_hello(
+                path,
+                packet,
+                "identity/address mismatch",
+                "invalid ZeroTier identity".into(),
+            ));
         }
         let existing = self.lookup(address);
         let mut fresh = None;
         if !authenticated {
             if existing && self.peers[&address].identity.public_key() == identity.public_key() {
-                packet.open(&self.peers[&address].keys, &self.local)?;
+                if let Err(error) = packet.open(&self.peers[&address].keys, &self.local) {
+                    return Err(self.reject_auth(path, packet, "invalid MAC", error));
+                }
             } else {
                 if !self.allow_validation(path.endpoint.ip()) {
+                    if !existing {
+                        self.trace_messages(self.trace.dropped_hello(
+                            path,
+                            packet,
+                            "rate limit exceeded",
+                        ));
+                    }
                     return Ok(());
                 }
-                let keys = Keys::new(self.local.agree(&identity)?);
-                packet.open(&keys, &self.local)?;
+                let agreement = self
+                    .local
+                    .agree(&identity)
+                    .map_err(|error| self.reject_auth(path, packet, "invalid identity", error))?;
+                let keys = Keys::new(agreement);
+                if let Err(error) = packet.open(&keys, &self.local) {
+                    return Err(self.reject_auth(path, packet, "invalid MAC", error));
+                }
                 if existing {
+                    let rejection =
+                        self.reject_hello(path, packet, "address collision", COLLISION.into());
                     let mut payload = reply_header(packet);
                     payload.push(4);
                     let mut error = Packet::new(address, self.address(), verb::ERROR, &payload)?;
                     error.seal(&keys, Protection::Salsa)?;
                     self.actions
                         .push_back(Event::Send(path, error.into_bytes()));
-                    return Err(COLLISION.into());
+                    return Err(rejection);
                 }
-                identity.validate()?;
+                identity
+                    .validate()
+                    .map_err(|error| self.reject_hello(path, packet, "invalid identity", error))?;
                 fresh = Some(keys);
             }
         } else if !existing {
-            return Err(INVALID.into());
+            return Err(self.reject_hello(
+                path,
+                packet,
+                "illegal alreadyAuthenticated state",
+                INVALID.into(),
+            ));
         }
         let mut input = Reader::new(&packet.payload()[position..]);
         let _surface = if input.remaining() > 0 {
@@ -188,9 +226,20 @@ impl Node {
         let _ = self.reply(path, address, verb::OK, &payload);
         self.peers.get_mut(&address).ok_or(UNKNOWN)?.version = version;
         if !authenticated {
+            self.peers
+                .get_mut(&address)
+                .ok_or(UNKNOWN)?
+                .bond
+                .record_incoming(
+                    path,
+                    packet.id(),
+                    verb::HELLO,
+                    packet_flow_id(verb::HELLO, packet.payload()),
+                    self.now,
+                );
             self.received(address, verb::HELLO);
             if packet.hops() == 0 {
-                self.observe(address, path, verb::HELLO, 0);
+                self.observe(address, path, verb::HELLO, 0, 0);
             }
         }
         if !existing {
@@ -257,7 +306,7 @@ impl Node {
             self.pending.remove(&id);
         }
         if packet.hops() == 0 {
-            self.observe(address, path, verb::OK, pending.network);
+            self.observe(address, path, verb::OK, packet.id(), pending.network);
             let peer = self.peers.get_mut(&address).ok_or(UNKNOWN)?;
             if let Some(state) = peer.bond.paths.get_mut(&path) {
                 state.priority = state.priority.max(pending.priority);

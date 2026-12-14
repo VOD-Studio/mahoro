@@ -174,9 +174,10 @@ impl Node {
             ) {
                 self.incoming.push_back(item);
             } else {
-                let _ = self.receive(item);
+                let _ = self.receive(item, false);
             }
         }
+        self.retry_traces(address);
     }
     pub fn query(&mut self, address: u64) {
         if self.lookup(address)

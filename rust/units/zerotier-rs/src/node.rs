@@ -26,6 +26,8 @@ use zerotier_bonding_rs::{
 use zerotier_transport_rs::path_scope;
 
 mod credentials;
+mod diagnostics;
+use diagnostics::{IncomingResult, Rejection};
 mod frames;
 mod handshake;
 mod network;
@@ -54,6 +56,10 @@ pub struct Options {
     pub encrypted_hello: bool,
     pub physical_mtu: usize,
     pub bonding: Bond,
+    pub remote_trace_target: u64,
+    pub remote_trace_level: u64,
+    /// Queue incoming diagnostic records as events for the embedding application.
+    pub receive_remote_traces: bool,
 }
 
 pub enum Event {
@@ -63,6 +69,7 @@ pub enum Event {
     Send(PathKey, Vec<u8>),
     Online(bool),
     Collision,
+    RemoteTrace { origin: u64, data: Vec<u8> },
     PeerLearned { address: u64, root: bool },
     PathLearned { address: u64, path: PathKey },
 }
@@ -106,6 +113,7 @@ struct Incoming {
 }
 
 pub struct Node {
+    trace: crate::trace::Trace,
     network: Network,
     options: Options,
     local: Identity,
@@ -196,6 +204,11 @@ impl Node {
             }
         }
         let mut node = Self {
+            trace: crate::trace::Trace::new(
+                local.address,
+                options.remote_trace_target,
+                options.remote_trace_level,
+            )?,
             network: Network::default(),
             options,
             local,
@@ -412,37 +425,52 @@ impl Node {
             socket: path.local_socket,
             remote: path.endpoint,
         };
-        let Some(wire) = self.fragments.accept(self.address(), key, data, now)? else {
-            return Ok(());
+        // Reassembly consumes its input. Only a trace-enabled node needs
+        // to retain the wire header to describe a malformed fragment.
+        let header = if self.options.remote_trace_target != 0
+            && self.options.remote_trace_level >= crate::trace::DEBUG
+            && data.len() <= packet::MAX_SIZE
+        {
+            data.first_chunk::<{ packet::MIN_SIZE }>().copied()
+        } else {
+            None
+        };
+        let wire = match self.fragments.accept(self.address(), key, data, now) {
+            Ok(Some(wire)) => wire,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                if let Some(header) = header {
+                    self.trace_messages(self.trace.invalid_packet(path, &header, &error));
+                }
+                return Err(error);
+            }
         };
         let path = PathKey {
             local_socket: wire.path.socket,
             endpoint: wire.path.remote,
         };
         let packet = Packet::parse(wire.data)?;
-        self.receive(Incoming {
-            path,
-            packet,
-            received: wire.received_at,
-            tried: now,
-        })
+        self.receive(
+            Incoming {
+                path,
+                packet,
+                received: wire.received_at,
+                tried: now,
+            },
+            true,
+        )
     }
 
-    fn receive(&mut self, mut incoming: Incoming) -> Result<()> {
+    fn receive(&mut self, mut incoming: Incoming, initial: bool) -> Result<()> {
         let path = incoming.path;
-        let packet = &mut incoming.packet;
-        let source = packet.source();
-        if packet.destination() != self.address() || source == self.address() {
-            return Err(INVALID.into());
-        }
-        if packet.cipher() == 0 && !packet.extended() && packet.verb() == verb::HELLO {
-            return self.handle_hello(path, packet, false);
-        }
-        // Mihomo does not configure unencrypted trusted physical paths.
-        if packet.cipher() == 2 {
-            return Err(INVALID.into());
-        }
-        if !self.lookup(source) {
+        let error = match self.dispatch_incoming(path, &mut incoming.packet) {
+            Ok(()) => return Ok(()),
+            Err(Rejection::Reported(error)) => return Err(error),
+            Err(Rejection::Invalid(error)) => error,
+        };
+        if error == UNKNOWN {
+            let packet = &incoming.packet;
+            let source = packet.source();
             if self.incoming.len() < 32
                 && !self
                     .incoming
@@ -453,6 +481,28 @@ impl Node {
                 self.incoming.push_back(incoming);
                 self.query(source);
             }
+        } else if initial {
+            self.trace_messages(
+                self.trace
+                    .invalid_packet(path, incoming.packet.bytes(), &error),
+            );
+        }
+        Err(error)
+    }
+
+    fn dispatch_incoming(&mut self, path: PathKey, packet: &mut Packet) -> IncomingResult {
+        let source = packet.source();
+        if packet.destination() != self.address() || source == self.address() {
+            return Err(INVALID.into());
+        }
+        if packet.cipher() == 0 && !packet.extended() && packet.verb() == verb::HELLO {
+            return self.handle_hello(path, packet, false);
+        }
+        // Mihomo does not configure unencrypted trusted physical paths.
+        if packet.cipher() == 2 {
+            return Err(self.reject_auth(path, packet, "path not trusted", INVALID.into()));
+        }
+        if !self.lookup(source) {
             return Err(UNKNOWN.into());
         }
         if let Err(error) = packet.open(&self.peers[&source].keys, &self.local) {
@@ -462,7 +512,7 @@ impl Node {
             {
                 state.packet_error = state.packet_error * 0.984375 + 0.015625;
             }
-            return Err(error);
+            return Err(self.reject_auth(path, packet, "invalid MAC", error));
         }
         packet.uncompress()?;
         let kind = packet.verb();
@@ -515,6 +565,7 @@ impl Node {
                 self.reply(path, source, verb::ERROR, &payload)?;
             }
             verb::ERROR => self.handle_error(packet)?,
+            verb::REMOTE_TRACE => self.deliver_trace(packet),
             verb::ACK => return Ok(()),
             verb::QOS_MEASUREMENT => {
                 self.peers.get_mut(&source).ok_or(UNKNOWN)?.bond.handle_qos(
@@ -554,6 +605,7 @@ impl Node {
                 source,
                 path,
                 kind,
+                packet.id(),
                 packet_network_id(kind, packet.payload()),
             );
         }
