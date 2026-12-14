@@ -47,6 +47,16 @@ impl Device {
         let routes = RouteTable::new(&config.link).map_err(io::Error::other)?;
         let link = routes.config();
         let mtu = u16::try_from(link.mtu).map_err(io::Error::other)?;
+        // The single-address backend stores one network per family. Keep all
+        // controller assignments by selecting the multi-address backend when
+        // this configuration needs it.
+        let congestion = congestion.or_else(|| {
+            let addresses = &link.assigned;
+            (addresses.len() > 2
+                || (addresses.len() == 2
+                    && addresses[0].addr().is_ipv4() == addresses[1].addr().is_ipv4()))
+            .then_some(TcpCongestion::Cubic)
+        });
         let (stack, input, output) = IpStack::open(&link.assigned, mtu, congestion)?;
         let active = Active {
             stack: Arc::new(stack),
@@ -428,5 +438,22 @@ mod tests {
         let (r, w) = tokio::join!(read, write);
         assert_eq!(r.unwrap_err().kind(), io::ErrorKind::NotConnected);
         assert_eq!(w.unwrap_err().kind(), io::ErrorKind::NotConnected);
+    }
+    #[tokio::test]
+    async fn two_assigned_prefixes_keep_both_local_ipv4_addresses() {
+        let mut multi = config(1);
+        multi.link.assigned.push("10.20.0.1/24".parse().unwrap());
+        let (device, mut output) = Device::open(&multi, None).unwrap();
+        let socket = device
+            .bind_udp("10.5.0.2:53".parse().unwrap())
+            .await
+            .unwrap();
+        for subnet in [5, 20] {
+            let peer = format!("10.{subnet}.0.2:53").parse().unwrap();
+            socket.send_to(b"test", peer).await.unwrap();
+            let ip = packet(&mut output).await;
+            assert_eq!(&ip[12..16], &[10, subnet, 0, 1]);
+            assert_eq!(&ip[16..20], &[10, subnet, 0, 2]);
+        }
     }
 }
