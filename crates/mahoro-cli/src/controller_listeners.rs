@@ -24,6 +24,16 @@ pub(crate) struct ControllerListeners {
 }
 
 impl ControllerListeners {
+    #[cfg(all(target_os = "android", feature = "android-cmfa"))]
+    pub(crate) fn bound_all(&self, raw: &RawConfig) -> bool {
+        let requested = [
+            &raw.external_controller,
+            &raw.external_controller_tls,
+            &raw.external_controller_unix,
+        ];
+        self.tasks.len() == requested.iter().filter(|addr| !addr.is_empty()).count()
+    }
+
     pub(crate) async fn replace(
         &mut self,
         home: &Path,

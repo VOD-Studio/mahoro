@@ -22,7 +22,10 @@ def main():
     parser.add_argument("--build", type=Path)
     parser.add_argument("--front-door", type=Path)
     parser.add_argument("--cmfa", action="store_true", help="test the embedded controller policy")
+    parser.add_argument("--library", type=Path, help="libmahoro_cli.so built with android-cmfa")
     args = parser.parse_args()
+    if args.library and not args.cmfa:
+        parser.error("--library requires --cmfa")
     device = transparent["Device"](args.serial)
     if device.shell("id", "-u") != "0" or device.shell("getprop", "ro.kernel.qemu") != "1":
         raise SystemExit("requires adb root on a disposable Android emulator")
@@ -48,11 +51,23 @@ def main():
             return install(path, name)
 
         peer, driver = build("transparent"), build("tun")
-        for flavor, path in (("go", args.original), ("native", args.build), ("front", args.front_door)):
+        candidates = [("go", args.original), ("native", args.build), ("front", args.front_door)]
+        if args.library:
+            install(args.library, "libmahoro_cli.so")
+            probe = work / "c-probe"
+            subprocess.run(
+                [args.cc, "-Wall", "-Wextra", "-Werror", "-std=c11", "-o", probe,
+                 "-I", ROOT / "crates/mahoro-cli/android", CASES / "fixtures/android-cmfa-probe.c",
+                 "-L", args.library.parent, "-lmahoro_cli", "-Wl,-rpath,$ORIGIN"],
+                check=True,
+            )
+            candidates.append(("c", probe))
+        for flavor, path in candidates:
             if not path:
                 continue
             binary = install(path, flavor)
-            for mode in (("cmfa",) if args.cmfa else ("startup", "patch")):
+            modes = ("cmfa",) if args.cmfa else ("startup", "patch")
+            for mode in (("c",) if flavor == "c" else modes):
                 home = base / f"{flavor}-{mode}"
                 device.shell("mkdir", home)
                 with ExitStack() as processes:

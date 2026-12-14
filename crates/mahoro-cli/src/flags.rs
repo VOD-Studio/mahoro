@@ -106,6 +106,7 @@ impl FlagError {
     }
 }
 
+#[derive(Default)]
 pub struct Flags {
     values: BTreeMap<&'static str, OsString>,
     switches: BTreeMap<&'static str, bool>,

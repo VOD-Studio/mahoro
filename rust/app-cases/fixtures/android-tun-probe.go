@@ -31,6 +31,8 @@ var pairs = []struct{ version, source, target string }{
 	{"6", "fd00:27f::1", "fd00:27e::2"},
 }
 
+var embedded bool
+
 func check(err error) {
 	if err != nil {
 		panic(err)
@@ -100,7 +102,11 @@ func state(enabled bool) {
 	body := required("GET", "configs", nil, 200)
 	check(json.Unmarshal(body, &current))
 	tun := current.Tun
-	if tun.Enable != enabled || (enabled && (tun.FD != 3 || tun.Device != configured || tun.MTU != 1600)) {
+	fdOK := tun.FD == 3
+	if embedded {
+		fdOK = tun.FD > 4
+	}
+	if tun.Enable != enabled || (enabled && (!fdOK || tun.Device != configured || tun.MTU != 1600)) {
 		panic(fmt.Sprintf("unexpected /configs tun %#v, expected enable=%v", tun, enabled))
 	}
 	if info, err := net.InterfaceByName(device); err != nil || info.MTU != 1500 {
@@ -151,6 +157,8 @@ func traffic() {
 						InboundName   string
 						SourceIP      string
 						DestinationIP string
+						UID           int
+						Process       string
 					}
 				}
 			}
@@ -159,6 +167,9 @@ func traffic() {
 			for _, row := range table.Connections {
 				meta := row.Metadata
 				if meta.Network == network && meta.InboundName == "DEFAULT-TUN" && meta.SourceIP == p.source && meta.DestinationIP == p.target {
+					if embedded && (meta.UID != 12345 || meta.Process != "org.mahoro.fixture") {
+						panic(fmt.Sprintf("missing owner in controller metadata: %+v", meta))
+					}
 					found = true
 				}
 			}
@@ -170,8 +181,25 @@ func traffic() {
 	}
 }
 
+func denySocket(home string) {
+	marker := filepath.Join(home, "deny")
+	check(os.WriteFile(marker, nil, 0600))
+	dial := net.Dialer{Timeout: timeout, LocalAddr: &net.UDPAddr{IP: net.ParseIP(pairs[0].source)}}
+	conn, err := dial.Dial("udp4", net.JoinHostPort(pairs[0].target, "18080"))
+	check(err)
+	defer conn.Close()
+	check(conn.SetDeadline(time.Now().Add(500 * time.Millisecond)))
+	_, err = conn.Write([]byte("rejected socket"))
+	check(err)
+	if n, err := conn.Read(make([]byte, 128)); err == nil || n != 0 {
+		panic("traffic escaped a rejected protect callback")
+	}
+	check(os.Remove(marker))
+}
+
 func main() {
 	home, binary, flavor, mode := os.Args[1], os.Args[2], os.Args[3], os.Args[4]
+	embedded = mode == "c"
 	channel := openTun()
 	defer channel.Close()
 	other, err := os.Open("/dev/null")
@@ -187,19 +215,33 @@ func main() {
 			"file-descriptor": 3, "mtu": 1600, "auto-route": false, "auto-detect-interface": false,
 			"dns-mode": "disabled", "inet6-address": []string{pairs[1].source + "/126"}},
 	}
+	if embedded {
+		config["find-process-mode"] = "always"
+		config["rules"] = []string{"PROCESS-NAME,org.mahoro.fixture,DIRECT", "MATCH,REJECT"}
+		tun := config["tun"].(map[string]any)
+		// A service-provided descriptor takes precedence over the profile.
+		tun["enable"], tun["file-descriptor"], tun["auto-route"] = false, 4, true
+	}
 	data, err := json.Marshal(config)
 	check(err)
 	path := filepath.Join(home, "fixture.json")
 	check(os.WriteFile(path, data, 0600))
 	fallback := filepath.Join(home, "fallback")
 	command := exec.Command(binary, "-d", home, "-f", path)
+	if embedded {
+		command = exec.Command(binary, home, path)
+	}
 	command.ExtraFiles = []*os.File{channel, other}
 	command.Env = append(os.Environ(), "RUST_ANYTHING_FALLBACK_LOG="+fallback, "HOME="+home, "TMPDIR="+home)
 	var output bytes.Buffer
 	command.Stdout, command.Stderr = &output, &output
 	check(command.Start())
 	defer func() {
-		_ = command.Process.Signal(syscall.SIGTERM)
+		if embedded {
+			check(os.WriteFile(filepath.Join(home, "stop"), nil, 0600))
+		} else {
+			_ = command.Process.Signal(syscall.SIGTERM)
+		}
 		finished := make(chan struct{})
 		go func() { _ = command.Wait(); close(finished) }()
 		select {
@@ -212,7 +254,10 @@ func main() {
 			fmt.Fprint(os.Stderr, output.String())
 			panic(failure)
 		}
-		if !bytes.Contains(output.Bytes(), []byte("adapter listening at: "+device+"(fd=3)")) {
+		if embedded && (!command.ProcessState.Success() || !bytes.Contains(output.Bytes(), []byte("embedded callbacks and restart passed"))) {
+			panic(output.String())
+		}
+		if !embedded && !bytes.Contains(output.Bytes(), []byte("adapter listening at: "+device+"(fd=3)")) {
 			panic(output.String())
 		}
 		if data, _ := os.ReadFile(fallback); len(data) > 0 {
@@ -243,10 +288,13 @@ func main() {
 	}
 	state(true)
 	traffic()
-	if mode == "cmfa" {
+	if mode == "cmfa" || embedded {
 		required("PATCH", "configs", action(false, 3), 405)
 		required("PUT", "configs", map[string]any{"payload": string(data)}, 405)
 		state(true)
+		if embedded {
+			denySocket(home)
+		}
 		traffic()
 	} else {
 		if startup {

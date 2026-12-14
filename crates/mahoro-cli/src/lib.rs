@@ -1,5 +1,7 @@
 //! Mahoro command-line interface and daemon startup.
 
+#[cfg(all(target_os = "android", feature = "android-cmfa"))]
+pub mod android;
 mod command;
 mod controller_listeners;
 #[cfg(windows)]
@@ -709,7 +711,22 @@ fn run_daemon(
 }
 
 async fn serve(settings: Settings, config: ValidatedConfig) -> Result<Option<PathBuf>, String> {
-    let mut signals = DaemonSignals::new()?;
+    serve_controlled(settings, config, DaemonSignals::new()?).await
+}
+
+trait DaemonControl {
+    async fn ready(&mut self, _: &Executor, _: &ControllerListeners) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn next(&mut self) -> Result<DaemonSignal, String>;
+}
+
+async fn serve_controlled(
+    settings: Settings,
+    config: ValidatedConfig,
+    mut signals: impl DaemonControl,
+) -> Result<Option<PathBuf>, String> {
     std::fs::create_dir_all(&settings.home).map_err(|error| error.to_string())?;
     let cache = Arc::new(
         CacheStore::open(settings.home.join(DEFAULT_CACHE_FILENAME))
@@ -740,6 +757,12 @@ async fn serve(settings: Settings, config: ValidatedConfig) -> Result<Option<Pat
         )
         .await;
 
+    if let Err(error) = signals.ready(&executor, &servers).await {
+        stats.close_all();
+        servers.stop().await;
+        executor.stop_tun().await;
+        return Err(error);
+    }
     let mut background_tasks = JoinSet::new();
     let log_controller = controller.clone();
     background_tasks.spawn(async move {
@@ -848,7 +871,9 @@ impl DaemonSignals {
         #[cfg(not(unix))]
         Ok(Self {})
     }
+}
 
+impl DaemonControl for DaemonSignals {
     async fn next(&mut self) -> Result<DaemonSignal, String> {
         #[cfg(unix)]
         {
