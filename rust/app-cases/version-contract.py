@@ -82,15 +82,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", default=ARCH, help="expected GOARCH when testing under emulation")
     parser.add_argument("--low-memory", action="store_true", help="expect the with_low_memory tag")
-    parser.add_argument("--no-default-features", action="store_true", help="expect EasyTier disabled")
+    parser.add_argument("--no-default-features", action="store_true", help="expect FakeTCP and EasyTier disabled")
+    parser.add_argument("--proto-tailscale", action="store_true", help="expect native Tailscale enabled")
     parser.add_argument("binaries", nargs="*", default=["target/debug/mahoro", "rust/app/target/debug/mihomo"])
     args = parser.parse_args()
     check_baseline()
     tags = TAGS.copy()
     if args.no_default_features:
-        tags.insert(1, "no_easytier")
+        tags[1:1] = ["no_fake_tcp", "no_easytier"]
     if args.low_memory:
         tags.insert(1, "with_low_memory")
+    if args.proto_tailscale:
+        tags.remove("no_tailscale")
     for binary in args.binaries:
         check_version(str(Path(binary).resolve()), args.arch, tags)
 
