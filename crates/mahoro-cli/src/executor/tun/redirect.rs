@@ -1,24 +1,38 @@
-//! The TCP listener and firewall backends for Linux TUN automatic redirection.
+//! The TCP listener and firewall backends for Linux and Android TUN automatic redirection.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(target_os = "linux")]
+use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(target_os = "linux")]
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
 use ipnet::IpNet;
 use mahoro_common::constant::LogLevel;
 use mahoro_core::config::RawTun;
 use mahoro_inbound::tun::{INBOUND_NAME, TunListener, TunOptions};
 use mahoro_inbound::tunnel::{ForwardTarget, serve_tcp};
-use mahoro_net::interfaces::auto_route::{TunRedirectMarks, next_address_on_link};
+use mahoro_net::interfaces::auto_route::TunRedirectMarks;
+#[cfg(target_os = "linux")]
+use mahoro_net::interfaces::auto_route::next_address_on_link;
 use mahoro_net::listener::{TcpListenOptions, bind_tcp_listener};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::executor::Live;
+#[cfg(target_os = "linux")]
 use crate::firewall::Invocation;
 
-use super::{RouteFilters, log, nft, route_prefixes};
+use super::RouteFilters;
+#[cfg(target_os = "linux")]
+use super::{log, nft, route_prefixes};
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(target_os = "android")]
+use android::Invocation;
 
+#[cfg(target_os = "linux")]
 pub(super) fn use_iptables() -> bool {
     std::env::var("DISABLE_NFTABLES")
         .is_ok_and(|value| matches!(value.as_str(), "1" | "t" | "T" | "true" | "TRUE" | "True"))
@@ -31,6 +45,7 @@ pub(super) struct Redirect {
 
 enum Rules {
     Iptables(InstalledRules),
+    #[cfg(target_os = "linux")]
     Nftables(nft::Table),
 }
 
@@ -43,28 +58,34 @@ impl Redirect {
         marks: Option<TunRedirectMarks>,
         live: watch::Receiver<Arc<Live>>,
     ) -> Result<Self, String> {
-        let iptables = use_iptables();
-        let ipv4 = !options.inet4_address.is_empty();
-        if iptables && ipv4 && Invocation::new("iptables", &["-V"]).run().is_err() {
-            return Err("initialize auto redirect: iptables is required".to_owned());
-        }
-        let mut ipv6 = !options.inet6_address.is_empty();
-        if iptables && ipv6 && Invocation::new("ip6tables", &["-V"]).run().is_err() {
-            if !ipv4 {
-                return Err("initialize auto redirect: ip6tables is required".to_owned());
+        #[cfg(target_os = "linux")]
+        let (iptables, ipv4, ipv6, listen_address) = {
+            let iptables = use_iptables();
+            let ipv4 = !options.inet4_address.is_empty();
+            if iptables && ipv4 && Invocation::new("iptables", &["-V"]).run().is_err() {
+                return Err("initialize auto redirect: iptables is required".to_owned());
             }
-            log(
-                &live.borrow().running.raw,
-                LogLevel::Error,
-                "device has no ip6tables nat support",
-            );
-            ipv6 = false;
-        }
-        let listen_address = if ipv6 {
-            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
-        } else {
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            let mut ipv6 = !options.inet6_address.is_empty();
+            if iptables && ipv6 && Invocation::new("ip6tables", &["-V"]).run().is_err() {
+                if !ipv4 {
+                    return Err("initialize auto redirect: ip6tables is required".to_owned());
+                }
+                log(
+                    &live.borrow().running.raw,
+                    LogLevel::Error,
+                    "device has no ip6tables nat support",
+                );
+                ipv6 = false;
+            }
+            let listen_address = if ipv6 {
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            };
+            (iptables, ipv4, ipv6, listen_address)
         };
+        #[cfg(target_os = "android")]
+        let (ipv6, listen_address) = (false, IpAddr::V4(Ipv4Addr::LOCALHOST));
         let socket = bind_tcp_listener(
             SocketAddr::new(listen_address, 0),
             ipv6,
@@ -76,6 +97,23 @@ impl Redirect {
             .local_addr()
             .map_err(|error| error.to_string())?
             .port();
+        #[cfg(target_os = "android")]
+        let rules = {
+            // Android uses only the IPv4 NAT OUTPUT chain. The TUN route
+            // policy already selects the UIDs that reach this interface.
+            let _ = (tun, filters, marks);
+            let device = listener.name().to_owned();
+            let rules = tokio::task::spawn_blocking(move || {
+                let mut rules = InstalledRules::default();
+                rules.output("/system/bin/iptables", &device, &port.to_string())?;
+                Ok::<_, String>(rules)
+            })
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| format!("auto redirect: {error}"))?;
+            Rules::Iptables(rules)
+        };
+        #[cfg(target_os = "linux")]
         let rules = if iptables {
             let plan = Plan::new(tun, listener.name(), options, filters, port, ipv4, ipv6)?;
             let rules = tokio::task::spawn_blocking(move || plan.install())
@@ -119,12 +157,14 @@ impl Redirect {
             Rules::Iptables(rules) => {
                 let _ = tokio::task::spawn_blocking(move || drop(rules)).await;
             }
+            #[cfg(target_os = "linux")]
             Rules::Nftables(table) => table.close().await,
         }
         listener.shutdown().await;
     }
 }
 
+#[cfg(target_os = "linux")]
 struct Plan {
     device: String,
     port: String,
@@ -135,6 +175,7 @@ struct Plan {
     exclude_uid: Vec<RangeInclusive<u32>>,
 }
 
+#[cfg(target_os = "linux")]
 struct Family {
     program: &'static str,
     includes: Vec<IpNet>,
@@ -142,6 +183,7 @@ struct Family {
     dns: Option<IpAddr>,
 }
 
+#[cfg(target_os = "linux")]
 impl Plan {
     fn new(
         tun: &RawTun,
@@ -233,9 +275,7 @@ impl Plan {
             self.port.as_str(),
         ];
         let output = ["-o", self.device.as_str()];
-        installed.chain(program, "nat", "mihomo-output")?;
-        append(program, "nat", "mihomo-output", &output, &redirect)?;
-        installed.jump(program, "nat", "OUTPUT", "mihomo-output")?;
+        installed.output(program, &self.device, &self.port)?;
         for (parent, child) in [("INPUT", "mihomo-input"), ("FORWARD", "mihomo-forward")] {
             installed.chain(program, "filter", child)?;
             append(
@@ -323,6 +363,7 @@ impl Plan {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn uid_arg(uid: &RangeInclusive<u32>) -> String {
     if uid.start() == uid.end() {
         uid.start().to_string()
@@ -350,6 +391,18 @@ struct InstalledRules {
 }
 
 impl InstalledRules {
+    fn output(&mut self, program: &'static str, device: &str, port: &str) -> Result<(), String> {
+        self.chain(program, "nat", "mihomo-output")?;
+        append(
+            program,
+            "nat",
+            "mihomo-output",
+            &["-o", device],
+            &["-p", "tcp", "-j", "REDIRECT", "--to-ports", port],
+        )?;
+        self.jump(program, "nat", "OUTPUT", "mihomo-output")
+    }
+
     fn chain(&mut self, program: &'static str, table: &str, chain: &str) -> Result<(), String> {
         Invocation::new(program, &["-t", table, "-N", chain]).run()?;
         self.cleanup

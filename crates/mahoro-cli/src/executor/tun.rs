@@ -2,7 +2,7 @@
 
 #[cfg(target_os = "linux")]
 mod nft;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod redirect;
 #[cfg(target_os = "linux")]
 mod resolved_dns;
@@ -29,7 +29,7 @@ use mahoro_core::config::{
 };
 use mahoro_inbound::tun::{Congestion, CurrentTunnel, TunListener, TunOptions};
 use mahoro_inbound::tunnel::TunnelRoute;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use mahoro_net::dialer::TunDialMark;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use mahoro_net::interfaces::{
@@ -186,11 +186,11 @@ impl NamedTunListeners {
 struct TunRuntime {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     routing: Option<TunRouting>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     redirect: Option<redirect::Redirect>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     interface_monitor: Option<InterfaceMonitor>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     _dial_mark: Option<TunDialMark>,
     listener: TunListener,
 }
@@ -224,7 +224,7 @@ impl TunRuntime {
             })
             .transpose()
             .map_err(|error| error.to_string())?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let dial_mark = marks
             .map(|marks| {
                 let configured = live.borrow().running.raw.effective_routing_mark();
@@ -308,7 +308,7 @@ impl TunRuntime {
             };
             (routing, monitor)
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let redirect = if tun.auto_redirect {
             match redirect::Redirect::start(tun, &listener, &options, &filters, marks, live.clone())
                 .await
@@ -352,9 +352,9 @@ impl TunRuntime {
             routing,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             interface_monitor,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             _dial_mark: dial_mark,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             redirect,
             listener,
         };
@@ -362,7 +362,7 @@ impl TunRuntime {
     }
 
     async fn close(self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(redirect) = self.redirect {
             redirect.close().await;
         }
@@ -868,7 +868,7 @@ fn supports_redirect() -> bool {
     #[cfg(target_os = "linux")]
     return redirect::use_iptables() || nft::supports();
     #[cfg(not(target_os = "linux"))]
-    false
+    cfg!(target_os = "android")
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

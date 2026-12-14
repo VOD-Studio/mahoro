@@ -13,7 +13,7 @@ CASES = Path(__file__).resolve().parent
 ROOT = CASES.parents[1]
 transparent = runpy.run_path(str(CASES / "android-transparent-parity.py"))
 MODES = ("startup", "patch", "device", "gso", "packages", "route", "users", "exclude-users",
-         "vpn", "keep-vpn")
+         "vpn", "keep-vpn", "redirect")
 
 
 def main():

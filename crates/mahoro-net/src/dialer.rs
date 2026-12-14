@@ -7,9 +7,9 @@
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::num::NonZeroU32;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -33,16 +33,16 @@ pub const DEFAULT_KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
 pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const FAMILY_FALLBACK_DELAY: Duration = Duration::from_millis(300);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 static TUN_OUTPUT_MARK: AtomicU32 = AtomicU32::new(0);
 
-/// Owns the default outbound socket mark while a Linux TUN uses marked routing.
-#[cfg(target_os = "linux")]
+/// Owns the default outbound socket mark while a TUN uses marked routing.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub struct TunDialMark {
     _owned: (),
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl TunDialMark {
     /// Returns whether native underlay sockets currently need the TUN output mark.
     #[must_use]
@@ -58,7 +58,7 @@ impl TunDialMark {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl Drop for TunDialMark {
     fn drop(&mut self) {
         TUN_OUTPUT_MARK.store(0, Ordering::Release);
@@ -561,7 +561,7 @@ fn apply_platform_options(
     {
         if apply_mark {
             let mark = opts.routing_mark.filter(|&mark| mark != 0);
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             let mark = mark.or_else(|| {
                 let mark = TUN_OUTPUT_MARK.load(Ordering::Acquire);
                 (mark != 0).then_some(mark)

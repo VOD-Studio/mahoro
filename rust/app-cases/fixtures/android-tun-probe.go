@@ -38,6 +38,7 @@ var pairs = []struct{ version, source, target string }{
 
 var embedded bool
 var managed bool
+var redirect bool
 
 func check(err error) {
 	if err != nil {
@@ -171,7 +172,7 @@ func waitVPN(enabled, override bool) {
 }
 
 func verifyPolicy(enabled bool, selected map[int]bool) {
-	uidRange := regexp.MustCompile(`uidrange (\d+)-(\d+)`)
+	uidRange := regexp.MustCompile(`uidrange (\d+)-(\d+)[^\n]*goto 9010`)
 	for _, p := range pairs {
 		family := "-" + p.version
 		rules := ip(family, "rule", "show")
@@ -197,6 +198,32 @@ func verifyPolicy(enabled bool, selected map[int]bool) {
 			if include == bypass {
 				panic(fmt.Sprintf("uid %d expected include=%v: %s", uid, include, rules))
 			}
+		}
+	}
+}
+
+func verifyRedirect(enabled bool) {
+	for _, item := range []struct{ program, table string }{
+		{"iptables", "nat"}, {"iptables", "filter"}, {"ip6tables", "nat"}, {"ip6tables", "filter"},
+	} {
+		data, err := exec.Command("/system/bin/"+item.program, "-t", item.table, "-S").CombinedOutput()
+		// Some Android kernels omit IPv6 NAT altogether.
+		if item.program == "ip6tables" && item.table == "nat" && err != nil && bytes.Contains(data, []byte("Table does not exist")) {
+			continue
+		}
+		check(err)
+		rules := string(data)
+		if enabled && item.program == "iptables" && item.table == "nat" {
+			if strings.Count(rules, "-A OUTPUT -j mihomo-output") != 1 ||
+				strings.Count(rules, "-A mihomo-output ") != 1 ||
+				!strings.Contains(rules, "-o "+configured) ||
+				!strings.Contains(rules, "-p tcp") ||
+				!strings.Contains(rules, "-j REDIRECT --to-ports ") ||
+				strings.Contains(rules, "mihomo-prerouting") {
+				panic("unexpected redirect rules: " + rules)
+			}
+		} else if strings.Contains(rules, "mihomo-") {
+			panic("unexpected firewall rules: " + rules)
 		}
 	}
 }
@@ -320,8 +347,10 @@ func traffic(uid int, packageName string) {
 			var table struct {
 				Connections []struct {
 					Metadata struct {
+						Type          string
 						Network       string
 						InboundName   string
+						InboundIP     string
 						SourceIP      string
 						SourcePort    string
 						DestinationIP string
@@ -337,6 +366,13 @@ func traffic(uid int, packageName string) {
 			for _, row := range table.Connections {
 				meta := row.Metadata
 				if meta.Network == network && meta.InboundName == "DEFAULT-TUN" && meta.SourceIP == p.source && meta.SourcePort == port && meta.DestinationIP == p.target {
+					if redirect && network == "tcp" && p.version == "4" {
+						if meta.Type != "Redir" || meta.InboundIP != "127.0.0.1" {
+							panic(fmt.Sprintf("expected IPv4 redirect on loopback: %+v", meta))
+						}
+					} else if meta.Type != "Tun" {
+						panic(fmt.Sprintf("expected TUN traffic: %+v", meta))
+					}
 					if packageName != "" && (meta.UID != uid || meta.Process != packageName) {
 						panic(fmt.Sprintf("expected %d/%s in controller metadata: %+v", uid, packageName, meta))
 					}
@@ -370,6 +406,7 @@ func denySocket(home string) {
 func main() {
 	if os.Args[1] == "actor" {
 		runtime.LockOSThread()
+		redirect = os.Args[4] == "redirect"
 		uid, err := strconv.Atoi(os.Args[2])
 		check(err)
 		check(syscall.Setuid(uid))
@@ -378,8 +415,9 @@ func main() {
 	}
 	home, binary, flavor, mode := os.Args[1], os.Args[2], os.Args[3], os.Args[4]
 	embedded = mode == "c" || mode == "jni"
+	redirect = mode == "redirect"
 	monitor := mode == "vpn" || mode == "keep-vpn"
-	automatic := mode == "route" || mode == "users" || mode == "exclude-users" || monitor
+	automatic := mode == "route" || mode == "users" || mode == "exclude-users" || monitor || redirect
 	managed = mode == "device" || mode == "gso" || mode == "packages" || automatic
 	selected := map[int]bool{0: false, 2000: true, 2001: false, 102000: false, 202000: false}
 	var files []*os.File
@@ -414,12 +452,15 @@ func main() {
 		tun := config["tun"].(map[string]any)
 		tun["file-descriptor"], tun["gso"] = 0, mode == "gso"
 		if automatic {
-			defaultNetwork(monitor)
+			defaultNetwork(monitor || redirect)
 			tun["auto-route"] = true
 			tun["iproute2-table-index"] = 188
 			tun["route-address"] = []string{pairs[0].target + "/32", pairs[1].target + "/128"}
-			if mode == "route" || monitor {
+			if mode == "route" || monitor || redirect {
 				tun["include-uid"] = []int{2000}
+				if redirect {
+					tun["auto-detect-interface"], tun["auto-redirect"] = true, true
+				}
 				if monitor {
 					tun["auto-detect-interface"] = true
 					systemPolicy(true)
@@ -445,11 +486,14 @@ func main() {
 				if automatic {
 					verifyPolicy(true, selected)
 				}
+				if redirect {
+					verifyRedirect(true)
+				}
 				for _, uid := range []int{2000, 102000} {
 					if automatic && !selected[uid] {
 						continue
 					}
-					command := exec.Command(os.Args[0], "actor", strconv.Itoa(uid), "android.uid.shell")
+					command := exec.Command(os.Args[0], "actor", strconv.Itoa(uid), "android.uid.shell", mode)
 					command.Stdout, command.Stderr = os.Stdout, os.Stderr
 					check(command.Run())
 				}
@@ -577,6 +621,9 @@ func main() {
 		state(false)
 		if automatic {
 			verifyPolicy(false, selected)
+		}
+		if redirect {
+			verifyRedirect(false)
 		}
 		if !managed && flavor != "go" {
 			required("PATCH", "configs", action(true, 4), 204)
