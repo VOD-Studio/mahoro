@@ -101,6 +101,8 @@ mahoro/
    * 克隆 `metacubex/mihomo` `Meta` 分支锁定至 `0455d0d28c4526937380505153e65a843d8612e8` 到 `reference/mihomo/`，编译 `reference/mihomo/bin/mihomo`（`CGO_ENABLED=0 go build -tags with_gvisor`）。
 2. **治理配置**：
    * 创建 `rust/obligations-source.toml` 指向 `reference/mihomo/`（`lang = "go"`）。
+   * 在仓库根目录执行 `.codex/bin/rust-anything obligations . --check --json`。Git 继续忽略参考目录，`.ignore` 让扫描器读取完整的固定版 Go 源码，排除本地构建、审计输出和自指链接。若只扫描 `main.go`，会遗漏其他包的导出函数和错误路径。
+   * 用 `.codex/bin/rust-anything map reference/mihomo --crates rust/units --check` 核对桥接录制与原始源码。工具按源仓库匹配桥接单元，根目录的 `obligations --evidence` 不会自动计入这些独立目录中的差分及实机对照。
 3. **契约录制与 Front Door**：
    * 运行 `rust-anything app record` 录制 CLI（`-v`、`-t`、`-d`、`-f`、`-f -`、`-config`、`-m`、`-age-secret-key`、13 个 `CLASH_*` 环境变量、`convert-ruleset`、`generate`、`age`）与 External Controller HTTP 18 组路由；
    * 排查所有 `order`/`lines` 噪声，确认契约边界；
