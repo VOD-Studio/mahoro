@@ -196,6 +196,7 @@ def local_headscale(work, headscale, marker, socket_path, split=None, search_spl
                     {"name": f"{'static' if marker.endswith('.250') else 'second'}.{DOMAIN}",
                      "type": "A", "value": marker},
                     {"name": f"vpn.{DOMAIN}", "type": "A", "value": "10.42.9.1"},
+                    {"name": f"vpn6.{DOMAIN}", "type": "AAAA", "value": "fd42:9::1"},
                     *([{"name": f"retained.{SEARCH_SPLIT_DOMAIN}", "type": "A",
                        "value": "100.66.77.247"}] if search_split else []),
                 ]},
@@ -607,7 +608,7 @@ def exercise_ipv6(label, binary, work, first, identity, environment, logs, prefe
 
 
 def exercise_openvpn(label, binary, work, first, environment, peer_binary, transport, split,
-                     recursive_dns, ipv6_overlay=False):
+                     recursive_dns, ipv6_overlay=False, dual_targets=False):
     vpn = runpy.run_path(str(CASES / "openvpn-outbound-parity.py"))
     wg = runpy.run_path(str(CASES / "wireguard-parity.py"))
     ctl, mixed, bootstrap = vpn["free_ports"](3)
@@ -617,10 +618,14 @@ def exercise_openvpn(label, binary, work, first, environment, peer_binary, trans
     env = dict(os.environ) | environment | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
     with contextlib.ExitStack() as stack:
         process, details = stack.enter_context(vpn["peer"](peer_binary, transport, scratch, "dns"))
-        target = details["targets"][0]
-        assert target["ip"] == "10.42.9.1", target
+        v4, v6 = details["targets"]
+        assert (v4["ip"], v6["ip"]) == ("10.42.9.1", "fd42:9::1"), (v4, v6)
+        targets = [("vpn", v4)]
+        if dual_targets:
+            targets.append(("vpn6", v6))
         config = vpn["make_config"](mixed, details, transport, None)
-        config["proxies"][0].update({"remote-dns-resolve": True, "ip-version": "ipv4",
+        config["proxies"][0].update({"remote-dns-resolve": True,
+                                     "ip-version": "dual" if dual_targets else "ipv4",
                                      "ping": 0, "ping-restart": 0, "dns": ["ts://View"]})
         config["proxies"].append({
             "name": "View", "type": "tailscale", "hostname": f"{label}-vpn-{transport}",
@@ -628,17 +633,18 @@ def exercise_openvpn(label, binary, work, first, environment, peer_binary, trans
             "state-dir": "overlay-state", "ip-version": "ipv4", "accept-routes": False,
         })
         dns_guard = f"127.0.0.1:{bootstrap}"
-        config["dns"] = {"enable": True, "nameserver": [dns_guard], "default-nameserver": [dns_guard]}
+        config["dns"] = {"enable": True, "ipv6": dual_targets,
+                         "nameserver": [dns_guard], "default-nameserver": [dns_guard]}
         host_udp = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         host_udp.bind(("127.0.0.1", bootstrap))
         stack.enter_context(vpn["daemon"](binary, json.dumps(config), ctl, mixed, home=scratch, env=env))
         vpn["reload"](ctl, config)
 
-        def echo(hostname):
-            with vpn["socks_tcp"](mixed, hostname, target["tcp"]) as stream:
+        def echo(hostname, destination):
+            with vpn["socks_tcp"](mixed, hostname, destination["tcp"]) as stream:
                 vpn["echo_tcp"](stream, b"Tailscale authoritative DNS selects the OpenVPN endpoint")
 
-        echo(target["ip"])
+        echo(v4["ip"], v4)
         assert vpn["line"](process) == "authenticated"
         domains = [DOMAIN]
         if split:
@@ -647,21 +653,24 @@ def exercise_openvpn(label, binary, work, first, environment, peer_binary, trans
             domains.append(GLOBAL_DOMAIN)
         if ipv6_overlay:
             domains.append("v6split.mahoro.test")
-        for domain in domains:
-            name = f"vpn.{domain}"
-            if ipv6_overlay:
-                logs = [work / "seed.log", work / "seed-deep.log"]
-                positions = [log.stat().st_size for log in logs]
-            wait_until(lambda: echo(name), f"{label} OpenVPN {transport} Tailscale DNS")
-            wg["check_udp"](mixed, [dict(target, ip=name, answer=target["ip"])])
-            if ipv6_overlay:
-                expected = {DOMAIN: set(), SPLIT_DOMAIN: {0}, GLOBAL_DOMAIN: {1}, "v6split.mahoro.test": {0}}
-                check_split_traces(name, expected[domain], logs, positions)
+        for prefix, target in targets:
+            for domain in domains:
+                name = f"{prefix}.{domain}"
+                if ipv6_overlay:
+                    logs = [work / "seed.log", work / "seed-deep.log"]
+                    positions = [log.stat().st_size for log in logs]
+                wait_until(lambda: echo(name, target), f"{label} OpenVPN {transport} Tailscale DNS for {name}")
+                wg["check_udp"](mixed, [dict(target, ip=name, answer=target["ip"])])
+                if ipv6_overlay:
+                    expected = {DOMAIN: set(), SPLIT_DOMAIN: {0}, GLOBAL_DOMAIN: {1}, "v6split.mahoro.test": {0}}
+                    check_split_traces(name, expected[domain], logs, positions)
         peer_log = scratch / f"peer-{transport}.log"
         assert not any(line.startswith("dns ") for line in peer_log.read_text().splitlines())
         assert not select.select([host_udp], [], [], 0.1)[0], "host bootstrap DNS was contacted"
     assert not fallback.exists() or not fallback.read_text().strip(), (label, fallback.read_text())
-    print(f"{label}: {transport.upper()} OpenVPN resolves named Tailscale DNS for TCP/UDP without other DNS", flush=True)
+    families = "IPv4/IPv6" if dual_targets else "IPv4"
+    print(f"{label}: {transport.upper()} OpenVPN resolves named Tailscale DNS for {families} TCP/UDP "
+          "without other DNS", flush=True)
 
 
 def directory_locked(path):
@@ -869,7 +878,8 @@ def run_in_namespace(args):
                 if args.openvpn_peer:
                     for transport in ("tcp", "udp"):
                         exercise_openvpn(label, binary, work, first, env, args.openvpn_peer, transport,
-                                         args.split_dns, args.global_dns, args.ipv6_overlay)
+                                         args.split_dns, args.global_dns, args.ipv6_overlay,
+                                         dual_targets=bool(args.ipv6_overlay))
 
 
 def main():

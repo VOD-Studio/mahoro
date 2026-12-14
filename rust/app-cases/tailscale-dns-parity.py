@@ -240,8 +240,19 @@ def run_isolated(args):
             exercise(label, binary, work, context, env, path, not args.no_magic_dns)
             if args.openvpn_peer:
                 for carrier in ("tcp", "udp"):
+                    offset = path.stat().st_size
                     tail["exercise_openvpn"](label, binary, work, context, env, args.openvpn_peer,
-                                             carrier, True, True)
+                                             carrier, True, True, dual_targets=True)
+                    events = [json.loads(line[4:]) for line in path.read_bytes()[offset:].decode().splitlines()
+                              if line.startswith("doh ")]
+                    answers = {(item["name"], item["type"], item["host"], item["proto"]) for item in events}
+                    expected = {(f"{prefix}.{suffix}.mahoro.test.", kind, host, protocol)
+                                for prefix, kind in [("vpn", 1), ("vpn6", 28)]
+                                for suffix, host, protocol in [("split", "dns.google", 2),
+                                                               ("global", "cloudflare-dns.com", 1)]}
+                    assert expected <= answers, (answers, expected)
+                    assert all(item["name"].split(".", 1)[1] in {"split.mahoro.test.", "global.mahoro.test."}
+                               for item in events), events
 
 
 def main():

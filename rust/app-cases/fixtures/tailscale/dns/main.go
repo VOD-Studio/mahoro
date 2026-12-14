@@ -124,6 +124,14 @@ func answer(query *dns.Msg, last byte, udp bool) *dns.Msg {
 		}
 	case "vpn":
 		last = 1
+	case "vpn6":
+		if q.Qtype == dns.TypeAAAA {
+			response.Answer = []dns.RR{&dns.AAAA{
+				Hdr:  dns.RR_Header{Name: q.Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 15},
+				AAAA: net.ParseIP("fd42:9::1"),
+			}}
+		}
+		return response
 	}
 	ip := net.IPv4(100, 66, 77, last)
 	if last == 1 {

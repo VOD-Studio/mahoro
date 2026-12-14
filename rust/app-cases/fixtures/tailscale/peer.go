@@ -170,6 +170,15 @@ func serveDNS(server *tsnet.Server, ip string, deep bool) (func(), error) {
 					AAAA: net.ParseIP(ip),
 				}}
 			}
+		case "vpn6.v6split.mahoro.test.", "vpn6.split.mahoro.test.", "vpn6.global.mahoro.test.":
+			if strings.Contains(question.Name, ".v6split.") != strings.Contains(ip, ":") {
+				response.Rcode = dns.RcodeNameError
+			} else if question.Qtype == dns.TypeAAAA {
+				response.Answer = []dns.RR{&dns.AAAA{
+					Hdr:  dns.RR_Header{Name: question.Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 13},
+					AAAA: net.ParseIP("fd42:9::1"),
+				}}
+			}
 		case "vpn.v6split.mahoro.test.":
 			if strings.Contains(ip, ":") {
 				answer = net.IPv4(10, 42, 9, 1)
