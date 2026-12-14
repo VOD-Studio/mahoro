@@ -12,9 +12,9 @@ use std::fmt;
 
 use granit_parser::{Event, Parser};
 use serde::de::DeserializeOwned;
-use serde_saphyr::{DuplicateKeyPolicy, Error, MergeKeyPolicy, Options};
+use serde_saphyr::{DuplicateKeyPolicy, MergeKeyPolicy, Options};
 
-pub use serde_saphyr::to_string;
+pub use serde_saphyr::{Error, to_string};
 
 mod diagnostic;
 
@@ -23,6 +23,8 @@ mod diagnostic;
 pub enum ReadError {
     /// Syntax error with the reference diagnostic wording and line number.
     Syntax(String),
+    /// Application field error with reference wording.
+    Schema(String),
     /// Other decoding or deserialization error.
     Other(String),
 }
@@ -30,7 +32,9 @@ pub enum ReadError {
 impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Syntax(message) | Self::Other(message) => f.write_str(message),
+            Self::Syntax(message) | Self::Schema(message) | Self::Other(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -79,6 +83,15 @@ fn first_document(input: &str) -> Option<&str> {
 
 /// Deserializes YAML bytes encoded as UTF-8 or UTF-16 with a byte order mark.
 pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ReadError> {
+    from_slice_with_diagnostic(bytes, |_, _| None)
+}
+
+/// As [`from_slice`], with an optional schema-specific diagnostic on failure.
+/// Syntax errors in the complete first document take precedence, as in yaml.v3.
+pub fn from_slice_with_diagnostic<T: DeserializeOwned>(
+    bytes: &[u8],
+    diagnostic: impl FnOnce(&str, &Error) -> Option<String>,
+) -> Result<T, ReadError> {
     let input = match bytes {
         [0xff, 0xfe, content @ ..] => Cow::Owned(decode_utf16(content, u16::from_le_bytes)?),
         [0xfe, 0xff, content @ ..] => Cow::Owned(decode_utf16(content, u16::from_be_bytes)?),
@@ -88,8 +101,15 @@ pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ReadError> {
         ),
     };
     from_str(&input).map_err(|error| {
-        diagnostic::syntax_error(&input)
-            .map_or_else(|| ReadError::Other(error.to_string()), ReadError::Syntax)
+        if let Some(message) = diagnostic::syntax_error(&input) {
+            return ReadError::Syntax(message);
+        }
+        let mut cause = &error;
+        while let Error::AliasError { error, .. } | Error::WithSnippet { error, .. } = cause {
+            cause = error;
+        }
+        diagnostic(&input, cause)
+            .map_or_else(|| ReadError::Other(error.to_string()), ReadError::Schema)
     })
 }
 

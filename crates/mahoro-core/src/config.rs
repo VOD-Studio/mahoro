@@ -42,6 +42,7 @@ mod named_tuic;
 mod named_tun;
 mod named_tunnel;
 mod tun;
+mod yaml_input;
 
 pub use diagnostic::{format_without_arguments as format_diagnostic, quote as quote_diagnostic};
 pub use global_shadowsocks::GlobalShadowsocksConfig;
@@ -136,7 +137,7 @@ impl ConfigError {
     /// Returns a diagnostic ready for a reference-compatible entry point.
     pub fn compatibility_diagnostic(&self) -> Option<&str> {
         match self {
-            Self::Yaml(yaml::ReadError::Syntax(message))
+            Self::Yaml(yaml::ReadError::Syntax(message) | yaml::ReadError::Schema(message))
             | Self::ReferenceDiagnostic(message)
             | Self::NativeProfile(message) => Some(message),
             _ => None,
@@ -180,8 +181,10 @@ pub struct RawConfig {
     pub lan_disallowed_ips: Vec<String>,
     pub allow_lan: bool,
     pub bind_address: String,
+    #[serde(deserialize_with = "null_default")]
     pub mode: TunnelMode,
     pub unified_delay: bool,
+    #[serde(deserialize_with = "null_default")]
     pub log_level: LogLevel,
     pub ipv6: bool,
     pub external_controller: String,
@@ -204,6 +207,7 @@ pub struct RawConfig {
     pub geodata_loader: String,
     pub geosite_matcher: String,
     pub tcp_concurrent: bool,
+    #[serde(deserialize_with = "null_default")]
     pub find_process_mode: FindProcessMode,
     pub global_client_fingerprint: String,
     pub global_ua: String,
@@ -220,8 +224,10 @@ pub struct RawConfig {
     pub listeners: Vec<IndexMap<String, DynValue>>,
     #[serde(deserialize_with = "deserialize_hosts")]
     pub hosts: IndexMap<String, DynValue>,
+    #[serde(deserialize_with = "null_default")]
     pub dns: RawDns,
     pub ntp: RawNtp,
+    #[serde(deserialize_with = "null_default")]
     pub tun: RawTun,
     pub tuic_server: RawTuicServer,
     pub iptables: RawIpTables,
@@ -458,10 +464,12 @@ pub struct RawDns {
     pub fallback_lazy_query: bool,
     pub listen: String,
     pub listen_routing_mark: i32,
+    #[serde(deserialize_with = "yaml_input::enhanced_mode")]
     pub enhanced_mode: DnsMode,
     pub fake_ip_range: String,
     pub fake_ip_range6: String,
     pub fake_ip_filter: Vec<String>,
+    #[serde(deserialize_with = "yaml_input::fake_ip_filter_mode")]
     pub fake_ip_filter_mode: String,
     pub fake_ip_ttl: u32,
     pub default_nameserver: Vec<String>,
@@ -975,19 +983,12 @@ pub fn unmarshal_raw_config(buf: &[u8]) -> Result<RawConfig, ConfigError> {
     if decrypted.iter().all(u8::is_ascii_whitespace) {
         return Ok(RawConfig::default());
     }
-    let mut raw = yaml::from_slice::<Option<ConfigDocument>>(&decrypted)
-        .map(|document| document.map(|ConfigDocument(raw)| raw).unwrap_or_default())
-        .map_err(|error| match &error {
-            yaml::ReadError::Other(message)
-                if message
-                    .lines()
-                    .next()
-                    .is_some_and(|line| line.ends_with(": invalid log-level")) =>
-            {
-                ConfigError::ReferenceDiagnostic("invalid log-level".to_owned())
-            }
-            _ => ConfigError::Yaml(error),
-        })?;
+    let mut raw = yaml::from_slice_with_diagnostic::<Option<ConfigDocument>>(
+        &decrypted,
+        yaml_input::diagnostic,
+    )
+    .map(|document| document.map(|ConfigDocument(raw)| raw).unwrap_or_default())
+    .map_err(ConfigError::Yaml)?;
     raw.tun
         .canonicalize_route_prefixes()
         .map_err(ConfigError::ReferenceDiagnostic)?;

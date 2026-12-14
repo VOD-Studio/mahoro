@@ -29,7 +29,7 @@ macro_rules! tun_patch {
 
 tun_patch! {
     device: String,
-    #[serde(deserialize_with = "stack")]
+    #[serde(deserialize_with = "super::optional_stack")]
     stack: String,
     dns_mode: String,
     #[serde(deserialize_with = "list")]
@@ -110,14 +110,6 @@ impl TunPatch {
                 .map(|(key, value)| (key.to_ascii_lowercase(), value))
                 .collect(),
         ))
-    }
-}
-
-fn stack<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
-    let stack = Option::<String>::deserialize(input)?.map(|name| name.to_ascii_lowercase());
-    match stack.as_deref() {
-        None | Some("gvisor" | "system" | "mixed" | "mips") => Ok(stack),
-        _ => Err(de::Error::custom("invalid tun stack")),
     }
 }
 

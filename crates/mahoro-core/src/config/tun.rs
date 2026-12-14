@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 use std::net::{IpAddr, SocketAddr};
 
 use mahoro_common::structure::DynValue;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
 use serde_json::{Map, Value, json};
 
 use super::diagnostic::quote;
@@ -24,12 +24,25 @@ pub const DEFAULT_TUN_MTU: u32 = 9000;
 /// The segment size reported for a TUN interface that names none.
 pub const DEFAULT_TUN_GSO_MAX_SIZE: u32 = 65536;
 
+fn optional_stack<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    let stack = Option::<String>::deserialize(input)?.map(|name| name.to_ascii_lowercase());
+    match stack.as_deref() {
+        None | Some("gvisor" | "system" | "mixed" | "mips") => Ok(stack),
+        _ => Err(de::Error::custom("invalid tun stack")),
+    }
+}
+
+fn stack<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    Ok(optional_stack(input)?.unwrap_or_else(|| "mips".to_owned()))
+}
+
 /// `tun:` section.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RawTun {
     pub enable: bool,
     pub device: String,
+    #[serde(deserialize_with = "stack")]
     pub stack: String,
     pub dns_mode: String,
     #[serde(deserialize_with = "null_default")]
