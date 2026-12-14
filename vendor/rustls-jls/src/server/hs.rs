@@ -690,8 +690,15 @@ impl State<ServerConnectionData> for ExpectClientHello {
     where
         Self: 'm,
     {
-        let (client_hello, sig_schemes) =
-            process_client_hello(&m, self.previous_hello.is_some(), cx)?;
+        let retry = self.previous_hello.is_some();
+        let m = if let Some(keys) = &self.config.ech_keys {
+            super::ech::open(keys.as_ref(), &m, retry, &mut cx.data.ech)
+                .map_err(|error| cx.common.send_fatal_alert(AlertDescription::IllegalParameter, error))?
+                .unwrap_or(m)
+        } else {
+            m
+        };
+        let (client_hello, sig_schemes) = process_client_hello(&m, retry, cx)?;
         self.with_certified_key(sig_schemes, client_hello, &m, cx)
     }
 

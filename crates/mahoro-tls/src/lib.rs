@@ -27,6 +27,7 @@ pub mod quic;
 mod raw_dns_sni;
 pub mod reality;
 pub mod record_tls;
+pub mod server_ech;
 pub mod time;
 
 /// Compile-time feature tags exposed for `-v` and `/version`.

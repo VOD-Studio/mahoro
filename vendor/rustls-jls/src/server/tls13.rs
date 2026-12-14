@@ -257,6 +257,7 @@ mod client_hello {
                     client_hello.session_id,
                     cx.common,
                     selected_kxg.name(),
+                    cx.data.ech.as_ref().map(|ech| &ech.random),
                 );
                 emit_fake_ccs(cx.common);
 
@@ -614,27 +615,8 @@ mod client_hello {
             })
             .unwrap_or(randoms.server);
 
-        let sh = Message {
-            version: ProtocolVersion::TLSv1_2,
-            payload: MessagePayload::handshake(HandshakeMessagePayload(
-                HandshakePayload::ServerHello(ServerHelloPayload {
-                    legacy_version: ProtocolVersion::TLSv1_2,
-                    random: Random::from(fake_random),
-                    session_id: *session_id,
-                    cipher_suite: suite.common.suite,
-                    compression_method: Compression::Null,
-                    extensions,
-                }),
-            )),
-        };
-
         cx.common.check_aligned_handshake()?;
-
         let client_hello_hash = transcript.hash_given(&[]);
-
-        trace!("sending server hello {sh:?}");
-        transcript.add_message(&sh);
-        cx.common.send_msg(sh, false);
 
         // Start key schedule
         let key_schedule_pre_handshake = if let Some(psk) = resuming_psk {
@@ -652,7 +634,37 @@ mod client_hello {
         };
 
         // Do key exchange
-        let key_schedule = key_schedule_pre_handshake.into_handshake(ckx.secret);
+        let mut key_schedule = key_schedule_pre_handshake.into_handshake(ckx.secret);
+
+        let mut hello = ServerHelloPayload {
+            legacy_version: ProtocolVersion::TLSv1_2,
+            random: Random::from(fake_random),
+            session_id: *session_id,
+            cipher_suite: suite.common.suite,
+            compression_method: Compression::Null,
+            extensions,
+        };
+        if let Some(ech) = cx.data.ech.take() {
+            // RFC 9849 section 7.2 hashes the ServerHello with the last eight
+            // bytes of the random zeroed. Only the final message enters TLS.
+            hello.random.0[24..].fill(0);
+            let encoded = HandshakeMessagePayload(HandshakePayload::ServerHello(hello.clone()))
+                .get_encoding();
+            let confirmation = key_schedule.server_ech_confirmation_secret(
+                &ech.random,
+                transcript.hash_given(&encoded),
+            );
+            hello.random.0[24..].copy_from_slice(&confirmation);
+        }
+        let sh = Message {
+            version: ProtocolVersion::TLSv1_2,
+            payload: MessagePayload::handshake(HandshakeMessagePayload(
+                HandshakePayload::ServerHello(hello),
+            )),
+        };
+        trace!("sending server hello {sh:?}");
+        transcript.add_message(&sh);
+        cx.common.send_msg(sh, false);
 
         let handshake_hash = transcript.current_hash();
         let key_schedule = key_schedule.derive_server_handshake_secrets(
@@ -682,8 +694,9 @@ mod client_hello {
         session_id: SessionId,
         common: &mut CommonState,
         group: NamedGroup,
+        ech_random: Option<&[u8; 32]>,
     ) {
-        let req = HelloRetryRequest {
+        let mut req = HelloRetryRequest {
             legacy_version: ProtocolVersion::TLSv1_2,
             session_id,
             cipher_suite: suite.common.suite,
@@ -694,6 +707,18 @@ mod client_hello {
             },
         };
 
+        transcript.rollup_for_hrr();
+        if let Some(random) = ech_random {
+            req.extensions.encrypted_client_hello = Some(Payload::new(vec![0; 8]));
+            let encoded = HandshakeMessagePayload(HandshakePayload::HelloRetryRequest(req.clone()))
+                .get_encoding();
+            let confirmation = crate::tls13::key_schedule::server_ech_hrr_confirmation_secret(
+                suite.hkdf_provider,
+                random,
+                transcript.hash_given(&encoded),
+            );
+            req.extensions.encrypted_client_hello = Some(Payload::new(confirmation.to_vec()));
+        }
         let m = Message {
             version: ProtocolVersion::TLSv1_2,
             payload: MessagePayload::handshake(HandshakeMessagePayload(
@@ -702,7 +727,6 @@ mod client_hello {
         };
 
         trace!("Requesting retry {m:?}");
-        transcript.rollup_for_hrr();
         transcript.add_message(&m);
         common.send_msg(m, false);
         common.handshake_kind = Some(HandshakeKind::FullWithHelloRetryRequest);

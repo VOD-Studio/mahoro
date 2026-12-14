@@ -36,7 +36,14 @@ pub fn server_config(
         current: RwLock::new(QuicServerIdentity::load(cert, key, &provider)?),
         provider: provider.clone(),
     });
-    let config = build_server_config(identity.clone(), alpn, mode, client_ca, provider)?;
+    let config = build_server_config(
+        identity.clone(),
+        protocols(alpn),
+        mode,
+        client_ca,
+        provider,
+        &[&rustls_jls::version::TLS13],
+    )?;
     Ok((config, identity))
 }
 
@@ -52,22 +59,28 @@ pub fn ephemeral_server_config(
         .map_err(|error| CaError::Tls(error.to_string()))?;
     build_server_config(
         Arc::new(SingleCertAndKey::from(identity)),
-        alpn,
+        protocols(alpn),
         mode,
         client_ca,
         provider,
+        &[&rustls_jls::version::TLS13],
     )
 }
 
-fn build_server_config(
+fn protocols(alpn: &[String]) -> Vec<Vec<u8>> {
+    alpn.iter().map(|p| p.as_bytes().to_vec()).collect()
+}
+
+pub(crate) fn build_server_config(
     identity: Arc<dyn ResolvesServerCert>,
-    alpn: &[String],
+    alpn: Vec<Vec<u8>>,
     mode: ClientAuthMode,
     client_ca: &[u8],
     provider: Arc<CryptoProvider>,
+    versions: &[&'static rustls_jls::SupportedProtocolVersion],
 ) -> Result<QuicTlsServerConfig, CaError> {
     let builder = QuicTlsServerConfig::builder_with_details(provider.clone(), Arc::new(NtpTime))
-        .with_protocol_versions(&[&rustls_jls::version::TLS13])
+        .with_protocol_versions(versions)
         .map_err(|error| CaError::Tls(error.to_string()))?;
     let mut tls = if mode == ClientAuthMode::None {
         builder.with_no_client_auth()
@@ -78,17 +91,14 @@ fn build_server_config(
             .iter()
             .map(|name| DistinguishedName::from(name.as_ref().to_vec()))
             .collect();
-        builder.with_client_cert_verifier(Arc::new(QuicClientVerifier {
+        builder.with_client_cert_verifier(Arc::new(ClientVerifier {
             certificates,
             provider,
             hints,
         }))
     }
     .with_cert_resolver(identity);
-    tls.alpn_protocols = alpn
-        .iter()
-        .map(|protocol| protocol.as_bytes().to_vec())
-        .collect();
+    tls.alpn_protocols = alpn;
     Ok(tls)
 }
 
@@ -130,13 +140,13 @@ impl ResolvesServerCert for QuicServerIdentity {
 }
 
 #[derive(Debug)]
-struct QuicClientVerifier {
+struct ClientVerifier {
     certificates: Arc<dyn rustls::server::danger::ClientCertVerifier>,
     provider: Arc<CryptoProvider>,
     hints: Vec<DistinguishedName>,
 }
 
-impl ClientCertVerifier for QuicClientVerifier {
+impl ClientCertVerifier for ClientVerifier {
     fn client_auth_mandatory(&self) -> bool {
         self.certificates.client_auth_mandatory()
     }

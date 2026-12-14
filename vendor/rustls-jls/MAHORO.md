@@ -7,3 +7,9 @@ The pinned Go client [removes trailing dots](https://github.com/MetaCubeX/jls-tl
 The local changes preserve the original bytes during ClientHello serialization, transcript hashing and JLS authentication. The separate DNS identity used by Quinn and rustls must pass IDNA conversion and DNS validation. Only a QUIC server with JLS enabled accepts the UTF-8 variant. The TCP and non-JLS paths keep their DNS requirements.
 
 [Loopback comparison](../../rust/app-cases/shadowquic-unicode-sni-parity.py) · [TLS boundary test](../../crates/mahoro-tls/src/jls.rs)
+
+## Server ECH
+
+The server patch implements the [RFC 9849](https://www.rfc-editor.org/rfc/rfc9849.html) inner ClientHello reconstruction and the two acceptance confirmations used by Mihomo's pinned `metacubex/tls` v0.1.9. It reuses the client key schedule. The resolver in [mahoro-tls](../../crates/mahoro-tls/src/server_ech.rs) supplies the HPKE opener and owns key rotation. A HelloRetryRequest keeps the opener for the second ClientHello. Servers without a resolver keep their existing handshake path.
+
+[Controller comparison](../../rust/app-cases/controller-ech-parity.py) · [HTTP listener comparison](../../rust/app-cases/named-http-ech-parity.py)

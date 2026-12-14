@@ -18,10 +18,9 @@ use openssl::stack::Stack;
 use openssl::x509::{X509, store::X509StoreBuilder};
 use openssl_sys as ffi;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use zeroize::Zeroizing;
 
 use crate::ca::{CaError, ClientAuthMode, ephemeral_keypair, parse_pem_keypair};
-use crate::ech::{parse_ech_config, read_u16_vec};
+use crate::server_ech::parse_keys;
 
 impl From<ErrorStack> for CaError {
     fn from(error: ErrorStack) -> Self {
@@ -70,41 +69,16 @@ pub struct ServerEchKeys(Vec<EchKey>);
 
 impl ServerEchKeys {
     pub fn from_pem(bytes: &[u8]) -> Result<Self, CaError> {
-        let footer = b"-----END ECH KEYS-----";
-        let invalid = || CaError::Tls("invalid ECH keys pem".to_owned());
-        let end = bytes.windows(footer.len()).position(|part| part == footer);
-        if end.is_none_or(|end| !matches!(&bytes[end + footer.len()..], b"" | b"\n" | b"\r\n")) {
-            return Err(invalid());
-        }
-        let block = pem::parse(bytes).map_err(|_| invalid())?;
-        if block.tag() != "ECH KEYS" {
-            return Err(invalid());
-        }
-        let bytes = Zeroizing::new(block.into_contents());
-        let mut data: &[u8] = &bytes;
-        let mut keys = Vec::new();
-        while !data.is_empty() {
-            let private = read_u16_vec(&mut data, "private key").map_err(|_| {
-                CaError::Tls("parse ECH keys: error parsing private key".to_owned())
-            })?;
-            let raw = read_u16_vec(&mut data, "config")
-                .map_err(|_| CaError::Tls("parse ECH keys: error parsing config".to_owned()))?;
-            let (config, consumed) =
-                parse_ech_config(raw).map_err(|error| CaError::Tls(error.to_string()))?;
-            let config = config.filter(|_| consumed == raw.len()).ok_or_else(|| {
-                CaError::Tls("invalid ECHConfig in controller key bundle".to_owned())
-            })?;
+        parse_keys(bytes, |config, private| {
+            let raw = &config.raw;
             let key = private_key(config.kem_id, private)?;
             let size = u16::try_from(raw.len()).map_err(|error| CaError::Tls(error.to_string()))?;
             let mut list = size.to_be_bytes().to_vec();
             list.extend_from_slice(raw);
             let config_pem = pem::encode(&pem::Pem::new("ECHCONFIG", list));
-            keys.push(EchKey { key, config_pem });
-        }
-        if keys.is_empty() {
-            return Err(CaError::Tls("parse ECH keys: empty ECH keys".to_owned()));
-        }
-        Ok(Self(keys))
+            Ok(EchKey { key, config_pem })
+        })
+        .map(Self)
     }
 }
 

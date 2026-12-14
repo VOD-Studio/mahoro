@@ -398,6 +398,9 @@ pub struct ServerConfig {
     /// do any resumption.
     pub send_tls13_tickets: usize,
 
+    /// Optional server ECH decryption for integrated TLS and QUIC listeners.
+    pub ech_keys: Option<Arc<dyn super::ResolvesServerEch>>,
+
     /// JLS server configuration
     pub jls_config: Arc<crate::jls::JlsServerConfig>,
     /// Upper bound on the number of TLS 1.3 tickets sent in response to a
@@ -1268,6 +1271,7 @@ impl ConnectionCore<ServerConnectionData> {
 /// State associated with a server connection.
 #[derive(Default, Debug)]
 pub struct ServerConnectionData {
+    pub(super) ech: Option<super::ech::Accepted>,
     pub(super) sni: Option<DnsName<'static>>,
     pub(super) received_resumption_data: Option<Vec<u8>>,
     pub(super) resumption_data: Vec<u8>,

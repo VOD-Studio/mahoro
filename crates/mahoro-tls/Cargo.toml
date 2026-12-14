@@ -14,7 +14,7 @@ workspace = true
 [features]
 default = []
 utls-boring = []
-openssl-ech = ["dep:bytes", "dep:foreign-types", "dep:openssl", "dep:openssl-sys", "dep:pem", "dep:quinn-proto-jls"]
+openssl-ech = ["dep:bytes", "dep:foreign-types", "dep:openssl", "dep:openssl-sys", "dep:quinn-proto-jls"]
 [dependencies]
 aes = { version = "0.9", features = ["zeroize"] }
 aes-gcm = "0.11"
@@ -41,7 +41,7 @@ p224 = { version = "=0.14.0-rc.15", default-features = false, features = ["alloc
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8"] }
 p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8"] }
 p521 = { version = "0.14", default-features = false, features = ["alloc", "ecdh", "ecdsa", "pkcs8"] }
-pem = { version = "4", optional = true }
+pem = "4"
 quinn-proto-jls = { version = "=0.4.1", default-features = false, features = ["rustls-ring"], optional = true }
 rand = "0.10"
 rc4 = { version = "0.2", features = ["zeroize"] }
