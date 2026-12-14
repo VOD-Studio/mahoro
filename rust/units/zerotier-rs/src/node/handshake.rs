@@ -322,6 +322,7 @@ impl Node {
             self.observe(address, path, verb::OK, packet.id(), pending.network);
             let peer = self.peers.get_mut(&address).ok_or(UNKNOWN)?;
             if let Some(state) = peer.bond.paths.get_mut(&path) {
+                let raised = pending.priority > state.priority;
                 state.priority = state.priority.max(pending.priority);
                 if let Some(millis) = sent
                     .and_then(|time| self.wall.checked_sub(time))
@@ -337,10 +338,13 @@ impl Node {
                     state.latency = Duration::from_millis(value);
                     state.latency_measured = true;
                 }
-                if pending.priority > 1 {
-                    peer.bond
-                        .paths
-                        .retain(|key, p| *key == path || p.priority >= pending.priority);
+                if raised && pending.priority > 1 {
+                    peer.bond.paths.retain(|key, p| {
+                        *key == path
+                            || (p.priority >= pending.priority
+                                && !hints::same_cluster(path.endpoint.ip(), key.endpoint.ip()))
+                    });
+                    peer.bond.invalidate();
                 }
             }
         }

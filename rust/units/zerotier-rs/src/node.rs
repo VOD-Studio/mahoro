@@ -31,6 +31,7 @@ mod discovery;
 use diagnostics::{IncomingResult, Rejection};
 mod frames;
 mod handshake;
+mod hints;
 mod multicast;
 mod network;
 pub use network::Failure;
@@ -103,6 +104,7 @@ struct Peer {
     last_traffic: Option<Instant>,
     last_hello: Option<Instant>,
     last_path_push: Option<Instant>,
+    push_window: hints::PushWindow,
     probes: BTreeMap<PathKey, Instant>,
     echo: BTreeMap<PathKey, Instant>,
     whois: Option<Instant>,
@@ -381,6 +383,7 @@ impl Node {
                 last_traffic: None,
                 last_hello: None,
                 last_path_push: None,
+                push_window: hints::PushWindow::default(),
                 probes: BTreeMap::new(),
                 echo: BTreeMap::new(),
                 whois: None,
@@ -591,6 +594,8 @@ impl Node {
                 self.reply(path, source, verb::ERROR, &payload)?;
             }
             verb::ERROR => self.handle_error(packet)?,
+            verb::RENDEZVOUS => self.rendezvous(path, packet)?,
+            verb::PUSH_DIRECT_PATHS => self.pushed_paths(path, packet)?,
             verb::REMOTE_TRACE => self.deliver_trace(packet),
             verb::ACK => return Ok(()),
             verb::QOS_MEASUREMENT => {

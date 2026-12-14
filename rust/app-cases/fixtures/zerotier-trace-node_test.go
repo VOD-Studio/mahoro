@@ -20,7 +20,8 @@ import (
 func TestMahoroTraceNode(t *testing.T) {
 	dec, enc := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
 	var start struct {
-		Local, Peer, Endpoint string
+		Local, Peer           string
+		Endpoints             []netip.AddrPort
 		Level                 uint64
 		Receive, LowBandwidth bool
 		Direct                []netip.AddrPort
@@ -40,7 +41,7 @@ func TestMahoroTraceNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := WorldRoot{Identity: peer, Endpoints: []netip.AddrPort{netip.MustParseAddrPort(start.Endpoint)}}
+	root := WorldRoot{Identity: peer, Endpoints: start.Endpoints}
 	planet := World{Type: WorldTypePlanet, ID: 1, Timestamp: 1, UpdatesMustBeSignedBy: peer.PublicKey(), Roots: []WorldRoot{root}}
 	var sends, records, changes []any
 	config := NodeConfig{Identity: local, Planet: &planet,
@@ -53,6 +54,10 @@ func TestMahoroTraceNode(t *testing.T) {
 			}
 		},
 		Sender: WireSenderFunc(func(socket int64, endpoint netip.AddrPort, wire []byte) error {
+			if len(wire) == 4 {
+				sends = append(sends, []any{socket, endpoint.String(), "rendezvous", ""})
+				return nil
+			}
 			p, e := ParsePacket(wire)
 			if e != nil {
 				t.Fatal(e)

@@ -37,12 +37,17 @@ impl Pair {
             local_socket: 3,
             endpoint: "198.51.100.8:9993".parse().unwrap(),
         };
+        let endpoints = vec![
+            path.endpoint,
+            "[fd00::8]:9993".parse().unwrap(),
+            "[2001:db8::8]:9993".parse().unwrap(),
+        ];
         let keys = Keys::new(local.agree(&peer).unwrap());
         let mut oracle = Oracle::named("^TestMahoroTraceNode$");
         assert_eq!(
             oracle.response(&json!({
                 "Local":local.secret_string().unwrap().as_str(), "Peer":peer.public_string(),
-                "Endpoint":path.endpoint, "Level":level, "Receive":receive,
+                "Endpoints":endpoints, "Level":level, "Receive":receive,
                 "Direct":direct,"LowBandwidth":low_bandwidth,
             })),
             "ready"
@@ -55,7 +60,7 @@ impl Pair {
             signature: [0; 96],
             roots: vec![Root {
                 identity: peer.public(),
-                endpoints: vec![path.endpoint],
+                endpoints,
             }],
         };
         let mut node = Node::new(Options {
@@ -73,7 +78,9 @@ impl Pair {
         node.tick(start);
         let mut hello = 0;
         while let Some(event) = node.pop_event() {
-            if let Event::Send(_, wire) = event {
+            if let Event::Send(sent, wire) = event
+                && sent.endpoint == path.endpoint
+            {
                 let packet = Packet::parse(wire).unwrap();
                 assert_eq!(packet.verb(), verb::HELLO);
                 hello = packet.id();
@@ -135,6 +142,9 @@ impl Pair {
         let mut sends = Vec::new();
         while let Some(event) = self.node.pop_event() {
             match event {
+                Event::Send(path, wire) if wire.len() == 4 => {
+                    sends.push(json!([path.local_socket, path.endpoint, "rendezvous", ""]));
+                }
                 Event::Send(path, wire) => {
                     let mut packet = Packet::parse(wire).unwrap();
                     packet.open(&self.keys, &self.peer).unwrap();
@@ -360,4 +370,129 @@ fn advertisements_filter_deduplicate_split_and_respect_bandwidth() {
         }
         pair.oracle.finish();
     }
+}
+
+fn hint(payload: &mut Vec<u8>, flags: u8, endpoint: SocketAddr) {
+    let count = u16::from_be_bytes(payload[..2].try_into().unwrap()) + 1;
+    payload[..2].copy_from_slice(&count.to_be_bytes());
+    payload.extend([flags, 0, 2, 0xaa, 0x55]);
+    match endpoint.ip() {
+        std::net::IpAddr::V4(ip) => {
+            payload.extend([4, 6]);
+            payload.extend(ip.octets());
+        }
+        std::net::IpAddr::V6(ip) => {
+            payload.extend([6, 18]);
+            payload.extend(ip.octets());
+        }
+    }
+    payload.extend(endpoint.port().to_be_bytes());
+}
+
+#[test]
+#[ignore = "run zerotier-trace-parity.py"]
+fn direct_path_hints_validate_every_entry_then_limit_each_family_and_scope() {
+    let mut pair = Pair::new(false, trace::DEBUG);
+    let mut payload = vec![0, 0];
+    hint(&mut payload, 0, pair.path.endpoint);
+    hint(&mut payload, 1, pair.path.endpoint);
+    for endpoint in ["198.51.100.8:0", "127.0.0.1:123", "198.51.100.99:30000"] {
+        hint(&mut payload, 0, endpoint.parse().unwrap());
+    }
+    let wire = pair.wire(verb::PUSH_DIRECT_PATHS, &payload);
+    let result = pair.process(pair.path, 1, wire);
+    assert_eq!(result[1], json!([]));
+    assert_eq!(pair.node.best_path(pair.peer.address), Some(pair.path));
+
+    let mut payload = vec![0, 0];
+    for host in ["198.51.100.8", "[fd00::8]", "[2001:db8::8]"] {
+        for port in 21001..=21009 {
+            hint(&mut payload, 0, format!("{host}:{port}").parse().unwrap());
+        }
+    }
+    for port in 22001..=22009 {
+        hint(
+            &mut payload,
+            2,
+            format!("198.51.100.8:{port}").parse().unwrap(),
+        );
+    }
+    let mut truncated = payload.clone();
+    truncated.pop();
+    let wire = pair.wire(verb::PUSH_DIRECT_PATHS, &truncated);
+    let rejected = pair.process(pair.path, 2, wire);
+    assert_eq!(rejected[0], packet::INVALID);
+    assert_eq!(rejected[1].as_array().unwrap().len(), 1);
+    assert_eq!(rejected[1][0][2], verb::REMOTE_TRACE);
+    let wire = pair.wire(verb::PUSH_DIRECT_PATHS, &payload);
+    let accepted = pair.process(pair.path, 3, wire);
+    assert_eq!(accepted[0], "");
+    let sent = accepted[1].as_array().unwrap();
+    for (kind, wanted) in [(verb::ECHO, 24), (verb::HELLO, 9), (verb::REMOTE_TRACE, 9)] {
+        assert_eq!(sent.iter().filter(|out| out[2] == kind).count(), wanted);
+    }
+    assert_eq!(pair.node.best_path(pair.peer.address), Some(pair.path));
+    pair.oracle.finish();
+}
+
+#[test]
+#[ignore = "run zerotier-trace-parity.py"]
+fn push_cutoff_counts_consecutive_messages_and_ends_after_thirty_seconds() {
+    let mut pair = Pair::new(false, trace::DEBUG);
+    for i in 1..=12 {
+        let mut payload = vec![0, 0];
+        hint(
+            &mut payload,
+            0,
+            format!("198.51.100.8:{}", 23000 + i).parse().unwrap(),
+        );
+        let wire = pair.wire(verb::PUSH_DIRECT_PATHS, &payload);
+        let millis = match i {
+            11 => 30010,
+            12 => 60011,
+            _ => i,
+        };
+        let result = pair.process(pair.path, millis, wire);
+        assert_eq!(
+            result[1].as_array().unwrap().len(),
+            usize::from(i <= 8 || i == 12)
+        );
+    }
+    pair.oracle.finish();
+}
+
+#[test]
+#[ignore = "run zerotier-trace-parity.py"]
+fn rendezvous_checks_advice_and_waits_for_a_verified_reply() {
+    let mut pair = Pair::new(false, trace::DEBUG);
+    let mut payload = vec![0];
+    payload.extend(zerotier_rs::address_bytes(pair.peer.address));
+    payload.extend(25123u16.to_be_bytes());
+    payload.extend([4, 198, 51, 100, 8]);
+    for size in 0..payload.len() {
+        let wire = pair.wire(verb::RENDEZVOUS, &payload[..size]);
+        let result = pair.process(pair.path, size as u64 + 1, wire);
+        assert_eq!(result[0], packet::INVALID);
+    }
+    for (i, (port, size)) in [(0u16, 4), (1, 3), (9993, 6)].into_iter().enumerate() {
+        let mut ignored = payload.clone();
+        ignored[6..8].copy_from_slice(&port.to_be_bytes());
+        ignored[8] = size;
+        let wire = pair.wire(verb::RENDEZVOUS, &ignored);
+        let result = pair.process(pair.path, i as u64 + 20, wire);
+        assert_eq!(result[0], "");
+        assert_eq!(result[1], json!([]));
+    }
+    for (millis, count) in [(40, 2), (1040, 1), (1041, 2)] {
+        let wire = pair.wire(verb::RENDEZVOUS, &payload);
+        let result = pair.process(pair.path, millis, wire);
+        assert_eq!(result[1].as_array().unwrap().len(), count);
+        assert_eq!(result[1][0][2], "rendezvous");
+    }
+    payload[1..6].copy_from_slice(&zerotier_rs::address_bytes(0x1234));
+    let wire = pair.wire(verb::RENDEZVOUS, &payload);
+    let result = pair.process(pair.path, 1500, wire);
+    assert_eq!(result[1][0][2], verb::WHOIS);
+    assert_eq!(pair.node.best_path(pair.peer.address), Some(pair.path));
+    pair.oracle.finish();
 }

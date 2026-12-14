@@ -48,9 +48,17 @@ def build(directory):
         "TestRecentPathProbeSuppressesDuplicate", "TestLocalSurfaceChangeEventMatchesPathReset",
         "TestTrustedPeerReceivesParseableDirectPathPush", "TestEmptyDirectPathPushAttemptIsRateLimited",
         "TestLowBandwidthKeepsNoPathDirectPushInterval",
+        "TestRendezvousInvalidEndpointAndTruncation", "TestRendezvousPunchConfirmsDirectPath",
+        "TestMalformedPushDirectPathsHasNoPartialEffect", "TestPushDirectPathsOnlyStartsProbe",
+        "TestPushDirectPathsDoesNotReprobeUnexpiredAuthenticatedPath",
+        "TestPushDirectPathsAcceptsMoreThanPeerPathCapacity",
+        "TestPushDirectPathsForgetDoesNotDeleteAuthenticatedPath",
+        "TestPushDirectPathsLimitsEachScopeAndFamily",
+        "TestClusterRedirectsBypassOrdinaryScopeLimitAndUseHello", "TestPathProbeProtocolCompatibility",
     ])
-    if not tests:
-        raise RuntimeError("no Go trace tests found")
+    available = set(subprocess.check_output([binary, "-test.list", "^Test"], cwd=leaf, text=True).splitlines())
+    if not tests or not available.issuperset(tests):
+        raise RuntimeError(f"missing Go trace tests {set(tests) - available}")
     subprocess.run([binary, "-test.run", "^(" + "|".join(tests) + ")$"], cwd=leaf, check=True)
     print(f"Passed {len(tests)} upstream trace tests on {PIN}", flush=True)
     return binary
