@@ -32,7 +32,7 @@ impl fmt::Display for FakeIpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidCidr(s) => write!(f, "invalid fake-ip CIDR: {s}"),
-            Self::RangeTooSmall => f.write_str("fake-ip CIDR does not contain enough usable IPs"),
+            Self::RangeTooSmall => f.write_str("ipnet don't have valid ip"),
         }
     }
 }
@@ -279,6 +279,12 @@ pub struct FakeIpPool {
 }
 
 impl FakeIpPool {
+    /// Check the reserved address space without opening a persistent store
+    /// or allocating lease caches when DNS is disabled.
+    pub fn validate_range(cidr: &str) -> Result<(), FakeIpError> {
+        CidrBounds::parse(cidr).map(|_| ())
+    }
+
     /// Creates a new [`FakeIpPool`] for `cidr` with an optional maximum in-memory entry cap
     /// (`max_entries == 0` defaults to `1000`, matching mihomo's `fakeip.Options{Size: 1000}`).
     pub fn new(cidr: &str, max_entries: usize) -> Result<Self, FakeIpError> {

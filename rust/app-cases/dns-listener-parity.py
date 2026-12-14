@@ -201,6 +201,20 @@ dns:
                 else:
                     assert answers == expected, answers
 
+            # Empty suppresses the default IPv4 range. Retain the IPv6 lease
+            # and keep the old TCP stream attached to the new configuration.
+            only_v6 = fake + '  fake-ip-range: ""\n'
+            assert request(ctl, "PUT", "/configs", {"payload": only_v6})[0] == 204
+            assert decode(tcp_query(client, a), a)[:2] == (0x8580, [])
+            assert decode(udp_query(listen, a), a)[:2] == (0x8580, [])
+            _, answers, _ = decode(udp_query(listen, aaaa), aaaa)
+            assert len(answers) == 1 and answers[0][:3] == (28, 1, 47)
+            assert ipaddress.IPv6Address(answers[0][-1]) in ipaddress.ip_network("fd00:198:18::/96")
+            too_small = only_v6.replace("::1/96", "::1/126")
+            status, _, body = request(ctl, "PUT", "/configs", {"payload": too_small})
+            assert (status, body) == (400, {"message": "ipnet don't have valid ip"}), (status, body)
+            assert decode(tcp_query(client, aaaa), aaaa)[1] == answers
+
         moved = config.replace(f"listen: {LOOPBACK}:{listen}", f"listen: :{replacement}")
         assert request(ctl, "PUT", "/configs", {"payload": moved})[0] == 204
         assert_retired(listen)

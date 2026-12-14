@@ -506,10 +506,31 @@ where
 }
 
 impl RawDns {
-    /// Validates the main and bootstrap nameservers without starting the daemon.
+    /// Validates the main and bootstrap nameservers and FakeIP prefix syntax.
     pub fn validate_nameservers(&self) -> Result<(), String> {
         crate::dns_config::primary_nameservers(self)?;
-        crate::dns_config::bootstrap_nameservers(self).map(|_| ())
+        crate::dns_config::bootstrap_nameservers(self)?;
+        self.validate_fake_ip_prefixes()
+    }
+
+    pub(crate) fn validate_fake_ip_prefixes(&self) -> Result<(), String> {
+        for (cidr, ipv6) in [(&self.fake_ip_range, false), (&self.fake_ip_range6, true)] {
+            if cidr.is_empty() {
+                continue;
+            }
+            let prefix = cidr
+                .parse::<IpPrefix>()
+                .map_err(|_| tun::invalid_route_prefix(cidr))?;
+            if prefix.addr().is_ipv6() != ipv6 {
+                return Err(if ipv6 {
+                    "dns.fake-ip-range6 must be a IPv6 prefix"
+                } else {
+                    "dns.fake-ip-range must be a IPv4 prefix"
+                }
+                .to_owned());
+            }
+        }
+        Ok(())
     }
 
     pub fn uses_fake_ip(&self) -> bool {
@@ -1193,14 +1214,6 @@ fn parse_with_home(buf: &[u8], home: Option<&Path>) -> Result<ValidatedConfig, C
     if !raw.ipv6 || !system_has_ipv6() {
         raw.dns.fake_ip_range6.clear();
         raw.tun.inet6_address.clear();
-    }
-
-    // Validate DNS fake-ip-range CIDR if DNS is enabled.
-    if raw.dns.enable && !raw.dns.fake_ip_range.is_empty() {
-        raw.dns
-            .fake_ip_range
-            .parse::<IpPrefix>()
-            .map_err(|e| ConfigError::Validation(format!("invalid dns.fake-ip-range: {e}")))?;
     }
 
     let compile = |lines: &[String], location: &str, chains: Option<&SubRulesMap>| {

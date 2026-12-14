@@ -57,6 +57,39 @@ def cases():
     yield from proxy_cases()
     yield from group_cases()
     yield from nameserver_cases()
+    yield from fakeip_cases()
+
+
+def fakeip_cases():
+    for key, invalid, tiny, valid in (
+        ("fake-ip-range", ("foo", "10.0.0.1", "::1/64", "10.0.0.1/024", "10.0.0.1/+3",
+                           "10.0.0.1/-1", "10.0.0.1/33", "10.0.0.1/8/16", "001.2.3.4/24",
+                           "192.0.2.1/", "bad/0"), ("10.0.0.1/30", "10.0.0.1/31", "10.0.0.1/32"),
+         ("10.0.0.1/29", "1.2.3.4/0")),
+        ("fake-ip-range6", ("foo", "10.0.0.1/24", "::/129", "::/064", "fe80::1%lo/64"),
+         ("::1/126", "::1/127", "::1/128"), ("fd00::1/125", "2001:db8::/64")),
+    ):
+        for mode in ("normal", "fake-ip"):
+            for value in (*invalid, *tiny, *valid):
+                dns = {"enhanced-mode": mode, key: value}
+                yield json.dumps({"ipv6": True, "dns": dns}), (
+                    value in valid or (value in tiny and mode == "normal")
+                )
+    base = {"enhanced-mode": "fake-ip", "fake-ip-range": ""}
+    for enabled in (False, True):
+        dns = {**base, "enable": enabled, "nameserver": ["127.0.0.1"]}
+        yield json.dumps({"dns": dns}), False
+        dns["fake-ip-range6"] = "fd00::/96"
+        yield json.dumps({"ipv6": True, "dns": dns}), True
+        yield json.dumps({"ipv6": False, "dns": dns}), False
+        yield json.dumps({"ipv6": False, "dns": {**dns, "fake-ip-range": "192.0.2.1/29",
+                                                  "fake-ip-range6": "ignored"}}), True
+    for fields in (
+        {"nameserver": ["bad://dns"]}, {"default-nameserver": []},
+        {"enable": True, "nameserver": []}, {"fake-ip-range6": "192.0.2.1/24"},
+    ):
+        yield json.dumps({"dns": {**fields, "fake-ip-range": "invalid"}}), False
+    yield json.dumps({"dns": {"fake-ip-range": "invalid"}, "rules": ["BAD,rule,DIRECT"]}), False
 
 
 def proxy_cases():
@@ -217,7 +250,7 @@ def verify(binary, expected):
     with tempfile.TemporaryDirectory(prefix="mahoro-yaml-") as directory:
         home = Path(directory)
         fallback = home / "fallback.log"
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback), "SKIP_SYSTEM_IPV6_CHECK": "1"}
         ctl, mixed = free_ports(2)
         with daemon(binary, f"mixed-port: {mixed}\n", ctl, mixed, env=env):
             for index, (payload, valid) in enumerate(cases()):

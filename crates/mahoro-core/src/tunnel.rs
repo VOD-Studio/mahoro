@@ -19,7 +19,7 @@ use mahoro_common::buffer_pool::PooledBuffer;
 use mahoro_common::constant::{DnsMode, FindProcessMode, LogLevel, RuleType, TunnelMode};
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_common::structure::DynValue;
-use mahoro_dns::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpPool};
+use mahoro_dns::fakeip::FakeIpPool;
 use mahoro_dns::hosts::HostValue;
 use mahoro_dns::resolver::{CacheAlgorithm, DnsResolver, IpFamily, ResolverConfig};
 use mahoro_dns::upstream::{DnsDatagram, DnsIo, DnsStream, RESPECT_RULES_TAG, UpstreamRouter};
@@ -463,35 +463,40 @@ impl Tunnel {
             false,
         )?;
         let default_nameservers = crate::dns_config::bootstrap_nameservers(&raw.dns)?;
+        raw.dns.validate_fake_ip_prefixes()?;
+        let fakeip_filter = crate::dns_config::fakeip_filter(raw, &geo.sites, &rule_providers)?;
         let dns_mode = if raw.dns.enable {
             raw.dns.enhanced_mode
         } else {
             DnsMode::Normal
         };
-        let fakeip_pool = |cidr, ipv6| {
+        let fakeip_pool = |cidr: &str, ipv6| -> Result<_, String> {
+            if !raw.dns.uses_fake_ip() || cidr.is_empty() {
+                return Ok(None);
+            }
+            if !raw.dns.enable {
+                FakeIpPool::validate_range(cidr).map_err(|error| error.to_string())?;
+                return Ok(None);
+            }
             let pool = match cache.as_ref() {
                 Some(cache) if raw.profile.store_fake_ip => {
                     FakeIpPool::persistent(cidr, cache.persistent_fakeip(ipv6))
                 }
                 _ => FakeIpPool::new(cidr, 1000),
             };
-            pool.map(Arc::new)
+            pool.map(|pool| Some(Arc::new(pool)))
+                .map_err(|error| error.to_string())
         };
-        let fakeip_v4 = if dns_mode == DnsMode::FakeIp {
-            let cidr = if raw.dns.fake_ip_range.is_empty() {
-                DEFAULT_FAKEIP_RANGE_V4
-            } else {
-                raw.dns.fake_ip_range.as_str()
-            };
-            fakeip_pool(cidr, false).ok()
-        } else {
-            None
-        };
-
-        let fakeip_v6 = (dns_mode == DnsMode::FakeIp && !raw.dns.fake_ip_range6.is_empty())
-            .then(|| fakeip_pool(&raw.dns.fake_ip_range6, true))
-            .transpose()
-            .map_err(|error| error.to_string())?;
+        if raw.dns.uses_fake_ip()
+            && raw.dns.fake_ip_range.is_empty()
+            && raw.dns.fake_ip_range6.is_empty()
+        {
+            return Err(
+                "disallow `fake-ip-range` and `fake-ip-range6` both empty with fake-ip mode".into(),
+            );
+        }
+        let fakeip_v4 = fakeip_pool(&raw.dns.fake_ip_range, false)?;
+        let fakeip_v6 = fakeip_pool(&raw.dns.fake_ip_range6, true)?;
         let dialer = Self::dialer_for(raw);
         let dns = ResolverConfig {
             mode: dns_mode,
@@ -507,7 +512,7 @@ impl Tunnel {
             use_hosts: raw.dns.use_hosts,
             fakeip_v4,
             fakeip_v6,
-            fakeip_filter: crate::dns_config::fakeip_filter(raw, &geo.sites, &rule_providers)?,
+            fakeip_filter,
             fakeip_ttl: raw.dns.fake_ip_ttl,
             cache_max_size: raw.dns.cache_max_size,
             cache_algorithm: match raw.dns.cache_algorithm.as_str() {
