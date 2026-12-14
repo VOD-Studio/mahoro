@@ -296,6 +296,17 @@ impl TunRuntime {
             windows::start(tun, &options, current, &live).await?;
         #[cfg(not(windows))]
         let listener = open_listener(tun.file_descriptor, &options, current)?;
+        if tun.file_descriptor > 0 {
+            log(
+                &live.borrow().running.raw,
+                LogLevel::Debug,
+                &format!(
+                    "[TUN] use tun name {} for fd {}",
+                    listener.name(),
+                    tun.file_descriptor
+                ),
+            );
+        }
         #[cfg(any(
             target_os = "linux",
             target_os = "android",

@@ -75,6 +75,8 @@ def run(binary, parent, native):
             config = strict["config"](mixed, enabled=enabled, device=CONFIGURED_NAME, mtu=1600,
                                       **{"file-descriptor": fd, "inet6-address": [IPV6]})
             config["interface-name"] = base["VETH"]
+            if enabled:
+                config["log-level"] = "debug"
             with controller["daemon"](binary, json.dumps(config), ctl, mixed, env=env,
                                       pass_fds=(fd, other.fileno())) as home:
                 state = current(ctl)
@@ -87,11 +89,14 @@ def run(binary, parent, native):
                 assert base["device"](CONFIGURED_NAME) is None
                 log = (home / "process.log").read_text()
                 assert f"adapter listening at: {NAME}(fd={fd})" in log, log
+                resolved = f"[TUN] use tun name {NAME} for fd {fd}"
+                assert log.count(resolved) == int(enabled), log
                 paths.append(traffic())
 
                 if enabled:
                     unchanged = strict["update"](ctl, config)
                     assert unchanged == state
+                    assert (home / "process.log").read_text().count(resolved) == 1
                     assert strict["policy"]() == policy and query("addr", "show", "dev", NAME) == interface
                     paths.append(traffic())
 
