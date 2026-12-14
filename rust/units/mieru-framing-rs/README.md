@@ -23,7 +23,7 @@ cargo test --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$unit
 
 The second oracle emits seven metadata records using the pinned `pkg/protocol` Go encoders and checks native Go decoding with a live clock before fixing the recorded minute. It also verifies one authenticated TCP session over loopback with multiplexing off. This Go session is a reference check. The Rust check decodes and re-encodes the plaintext metadata.
 
-Run these commands from the repository root. The Go module copy gives the test access to the package-private codec without changing the module cache or reference checkout.
+Run these commands from the repository root. The Go module copy gives the test access to the package-private codec without changing the module cache or reference checkout. The module cache is read-only, so the setup makes the whole copy writable; otherwise `cargo clean` cannot remove the scratch directory.
 
 ```sh
 unit_root="$PWD/rust/units/mieru-framing-rs"
@@ -34,7 +34,7 @@ mkdir -p "$scratch/tmp" "$scratch/reference"
 export TMPDIR="$scratch/tmp" GOTMPDIR="$scratch/tmp" GOWORK=off GOPROXY=off GOSUMDB=off
 module=$(cd reference/mihomo && go list -m -mod=readonly -f '{{.Dir}}' github.com/enfein/mieru/v3)
 cp -R "$module/." "$scratch/reference/"
-chmod u+w "$scratch/reference/pkg/protocol"
+chmod -R u+w "$scratch/reference"
 cp "$unit_root/tests/reference_metadata_test.go" "$scratch/reference/pkg/protocol/mahoro_reference_metadata_test.go"
 cp reference/mihomo/go.mod "$scratch/mihomo.mod"
 cp reference/mihomo/go.sum "$scratch/mihomo.sum"
@@ -57,7 +57,6 @@ Seven fixed-clock transcripts from pinned Go cover the three adjacent key epochs
 Use the scratch module setup in the TCP metadata instructions above, then run these commands from the repository root.
 
 ```sh
-chmod u+w "$scratch/reference/pkg/cipher"
 cp "$unit_root/tests/reference_carrier_cipher_test.go" "$scratch/reference/pkg/cipher/mahoro_reference_cipher_test.go"
 cp "$unit_root/tests/reference_carrier_test.go" "$scratch/reference/pkg/protocol/mahoro_reference_carrier_test.go"
 cargo build --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scratch/target" --example carrier_peer
@@ -85,7 +84,6 @@ The pinned Go `apis/client` regression uses STANDARD with multiplexing off. It c
 Use the scratch module setup above, then run:
 
 ```sh
-chmod u+w "$scratch/reference/apis/client"
 cp "$unit_root/tests/reference_session_test.go" "$scratch/reference/apis/client/mahoro_reference_session_test.go"
 cargo build --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scratch/target" --example session_listener
 export MAHORO_MIERU_SESSION_PEER="$scratch/target/debug/examples/session_listener"
@@ -170,7 +168,6 @@ The pinned Go `apis/server` regression observes the selected username and IPv4 l
 Use the same scratch module and run:
 
 ```sh
-chmod u+w "$scratch/reference/apis/server"
 cp "$unit_root/tests/reference_client_session_test.go" "$scratch/reference/apis/server/mahoro_reference_client_session_test.go"
 cargo build --offline --manifest-path "$unit_root/Cargo.toml" --target-dir "$scratch/target" --example session_client
 export MAHORO_MIERU_CLIENT_SESSION_PEER="$scratch/target/debug/examples/session_client"
