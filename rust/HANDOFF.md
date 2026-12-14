@@ -1,8 +1,24 @@
 # Mahoro 迁移与验收记录
 
-整单元进度 **186 / 187（99.5%）**，其余 1 项（`dns/` 非 Linux 原生运行器实机验证）进行中。
+整单元进度 **187 / 187（100%）**，全部 187 个迁移单元均已结项并完成实机验收；Phase 5 工程门禁、性能基准与义务审阅包均已就绪，待用户审阅确认后再决定是否执行 `obligations attest`/`waive` 与 `rust-anything app lift`。
 
 REALITY（`listener/reality/` 及出/入站 `reality-opts` / `reality-config`）已以零 `unsafe` 纯 Rust 实现完成迁移，覆盖客户端 `X25519`/`X25519MLKEM768` 浏览器指纹、主动探测回落、服务端记录长度镜像与合并填充、限速透传回落、VLESS Vision 零拷贝直通以及 VLESS/VMess/Trojan 出入站与命名 HTTP/SOCKS/Mixed 入站。VLESS Encryption（`transport/vless/encryption/`）与 VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 实现完成迁移，并接入 VLESS 出站、命名入站、`vless://` 订阅与 Linux `controller-ech` ECH。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。VLESS XHTTP（`transport/xhttp/`）已完成迁移，HTTP/1.1、HTTP/2 和 HTTP/3 均接入 VLESS 出站，命名入站支持 HTTP/1.1 与 HTTP/2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+
+## 2026-12-14 原生 macOS / Windows DNS 与 Tailscale 实机结项（187 / 187 = 100%）及 Phase 5 准备
+
+- `dns/` 单元结项，整单元进度达到 **187 / 187（100%）**：
+  - 新增跨平台实机对照脚本 [native-dns-parity.py](app-cases/native-dns-parity.py)（并为 [control.go](app-cases/fixtures/tailscale/control.go) 补齐 `-ca` → `tsnet.Server.ExtraRootCAs` 与 WireGuard-only `preferred_endpoint_ip` 过滤，适配 macOS Security.framework / Windows CryptoAPI 与多网卡宿主机）。
+  - 在隔离临时分支 `codex/mahoro-dns-native-20261214` 上通过 [原生 macOS ARM64 与 Windows x64 CI 验收（Run 49278235957）](https://github.com/VOD-Studio/mahoro/actions/runs/49278235957)（未触碰远端 `origin/main`，验收完成后已删除远端与本地临时分支）：
+    - [macos-latest ARM64 任务（151613955371）](https://github.com/VOD-Studio/mahoro/actions/runs/49278235957/job/151613955371)：固定版 Go Mihomo、独立 Mahoro 与 Front Door 三入口全部通过 `version-contract.py --proto-tailscale`、`tailscale-private-parity.py --validate-only`、实机 `system`/`system://`/`dhcp://system` DNS（`192.168.64.1`）、实机 `dhcp://en0`（三入口均校验 2 帧 300 字节标准 DISCOVER 报文、缺失接口 500 报错与热重载）、4 组离线 Tailscale DNS/路由/WireGuard-only/明文 `http://` 对照（均无 Front Door 回退），以及 `cargo fmt`、严格 `clippy` 与全量工作区 / `proto-tailscale` 单元测试（50/50）。
+    - [windows-latest x64 任务（151613955800）](https://github.com/VOD-Studio/mahoro/actions/runs/49278235957/job/151613955800)：三入口全部通过版本契约与校验、实机 `system`/`system://`/`dhcp://system` DNS（`168.63.129.16`）、含空格网卡名 `dhcp://Ethernet 3` 报错一致校验与临时别名 `Ethernet3` 实机 `dhcp://`（校验 DISCOVER 报文、缺失接口报错与重载，并在 `finally` 中完整恢复原网卡别名 `Ethernet 3`）、4 组离线 Tailscale DNS/路由/WireGuard-only/明文 `http://` 对照（均无 Front Door 回退），以及 `cargo fmt`、严格 `clippy` 与全量单元测试。
+  - 实机推进中同步定位并修复 3 处真实缺陷（零 `unsafe`）：
+    1. `crates/mahoro-outbound/src/outbound/tailscale.rs`：`installed_route_covers` 排除回环地址，修复启用出口节点时本地回环非覆盖网 split DNS 被错误吸入覆盖网的问题。
+    2. `vendor/geiserx-ts-magicsock/src/sock.rs`：`WgOnlyPeer` 在首个入站报文确认路径前保留 `active = None` 并向全部候选端点扇出探测，修复多网卡宿主机 WireGuard-only 出口节点锁定不可达端点的问题。
+    3. `crates/mahoro-dns/src/server.rs`、`crates/mahoro-dns/src/dhcp.rs`、`crates/mahoro-inbound/src/udp.rs`、`crates/mahoro-outbound/src/outbound/tailscale/underlay.rs`、`vendor/geiserx-ts-magicsock/src/{receive_batch,underlay}.rs`：在无连接 UDP 接收循环中忽略 Windows ICMP Port Unreachable 触发的 `WSAECONNRESET`（`io::ErrorKind::ConnectionReset`，`os error 10054`），修复 Windows 上单个 DNS/UDP 客户端提前关闭导致监听循环退出的真实故障。
+- Phase 5 工程准备与门禁核验（未执行任何 `waive` / `attest` / `app lift`）：
+  - **4 个桥接单元 gate 全部通过（683/683 精确匹配）**：`murmur3-rs`（109/109）、`wildcard-rs`（272/272）、`ss-core-rs`（61/61）、`ssr-tools-rs`（241/241）；`rust-anything map . --check` 确认 0 处原始代码漂移；`rust/app-cases/` 含 0 条 `...` 模糊通配；带 `RUST_ANYTHING_FALLBACK_JOURNAL` 的 Front Door 回放 **20/20 通过，回退率 0.0%（日志 0 字节）**。
+  - **性能基准评测**：新增可复现脚本 [benchmark-vs-mihomo.py](app-cases/benchmark-vs-mihomo.py) 与完整报告 [docs/phase5-benchmark.md](../docs/phase5-benchmark.md)（Linux x86_64 Release vs 固定版 Go Mihomo：`-v` 快 3.0×、`-t` 快 2.1×、空闲 VmRSS 降 43.7%、负载后 VmRSS 降 26.2%、SOCKS5 建连 p50 降 15.9%、DNS Hosts 缓存 +7.8% QPS、未缓存 UDP 转发 +11.1% QPS、VMess AES-128-GCM 达 97.0% 吞吐）。
+  - **Obligations 逐项审阅包**：只读生成 [OBLIGATIONS-REVIEW.md](OBLIGATIONS-REVIEW.md)（含全部 6 个扫描受限类别、16 个顶层子系统与全部 175 个 Go 包明细；当前 2,463 项未覆盖 = 1,163 导出 + 1,300 错误路径，0 豁免、0 签认），供用户审阅确认后再决定是否签认/豁免并执行 `rust-anything app lift`。
 
 ## 2026-12-14 Tailscale 全量底层承载、WireGuard-only 直连与 `adapter/outbound/` 结项
 
