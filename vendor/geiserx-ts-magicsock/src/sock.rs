@@ -2167,8 +2167,8 @@ impl MagicSock {
                 .filter(|old| !eps.contains(old))
                 .collect();
             entry.endpoints = eps.clone();
-            if entry.active.is_none_or(|addr| !entry.endpoints.contains(&addr)) {
-                entry.active = entry.endpoints.first().copied();
+            if entry.active.is_some_and(|addr| !entry.endpoints.contains(&addr)) {
+                entry.active = None;
             }
             removed
         };
@@ -2210,24 +2210,49 @@ impl MagicSock {
     }
 
     /// Send a WireGuard datagram directly to a WireGuard-only peer (`IsWireGuardOnly`).
+    ///
+    /// Once an inbound datagram from one of the peer's advertised endpoints has confirmed the
+    /// active path, sends go unicast to that endpoint. Before confirmation, sends fan out across
+    /// all advertised endpoints (matching Go magicsock's WireGuard-only endpoint probing).
     pub async fn send_wireguard_only(
         &self,
         peer: &NodePublicKey,
         data: &[u8],
     ) -> Result<(), Error> {
-        let addr = self.wireguard_only_addr(peer).ok_or(Error::NoPath)?;
+        let targets: Vec<SocketAddr> = {
+            let wg_peers = lock(&self.wg_only_peers);
+            let entry = wg_peers.get(peer).ok_or(Error::NoPath)?;
+            if let Some(active) = entry.active {
+                vec![active]
+            } else if !entry.endpoints.is_empty() {
+                entry.endpoints.clone()
+            } else {
+                return Err(Error::NoPath);
+            }
+        };
         let m = crate::metrics::metrics();
-        match self.send_udp(data, addr).await {
-            Ok(true) => {
-                m.send_udp.inc();
-                m.send_udp_bytes.add(data.len() as i64);
-                Ok(())
+        let mut sent_any = false;
+        let mut last_err = None;
+        for addr in targets {
+            match self.send_udp(data, addr).await {
+                Ok(true) => {
+                    m.send_udp.inc();
+                    m.send_udp_bytes.add(data.len() as i64);
+                    sent_any = true;
+                }
+                Ok(false) => {
+                    sent_any = true;
+                }
+                Err(e) => {
+                    m.send_udp_error.inc();
+                    last_err = Some(e);
+                }
             }
-            Ok(false) => Ok(()),
-            Err(e) => {
-                m.send_udp_error.inc();
-                Err(e)
-            }
+        }
+        if sent_any {
+            Ok(())
+        } else {
+            Err(last_err.unwrap_or(Error::NoPath))
         }
     }
 

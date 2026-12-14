@@ -499,7 +499,7 @@ impl RunningDevice {
 
     pub(super) async fn installed_route_covers(&self, ip: IpAddr) -> io::Result<bool> {
         let ip = ip.to_canonical();
-        if is_service_ip(ip) {
+        if is_service_ip(ip) || ip.is_loopback() {
             return Ok(false);
         }
         let accept_routes = self.device().accept_routes();
