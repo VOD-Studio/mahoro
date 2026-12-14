@@ -16,7 +16,7 @@ use super::{
     ShadowTlsWildcard, TlsMirrorListener, TrojanSsOptions, mekya, mkcp,
 };
 
-struct Options<'a> {
+pub(super) struct Options<'a> {
     fields: StructureDecoder<'a>,
     path: &'a str,
     errors: Vec<String>,
@@ -40,7 +40,7 @@ pub(super) fn map<'a>(
     }
 }
 
-fn decode<T>(
+pub(super) fn decode<T>(
     value: Option<&DynValue>,
     path: &str,
     required: &[&str],
@@ -86,9 +86,16 @@ impl Options<'_> {
         collect_error(&mut self.errors, result)
     }
 
-    fn text(&mut self, key: &str) -> String {
+    pub(super) fn text(&mut self, key: &str) -> String {
         let result = decode_text(&self.fields, key, &self.field(key));
         collect_error(&mut self.errors, result)
+    }
+
+    pub(super) fn text_or_bytes(&mut self, key: &str) -> (String, Option<Vec<u8>>) {
+        match self.fields.get(key) {
+            Some(DynValue::ByteString(bytes)) => (String::new(), Some(bytes.clone())),
+            _ => (self.text(key), None),
+        }
     }
 
     fn qualify<T: Default>(&mut self, key: &str, result: Result<T, String>) -> T {
@@ -98,11 +105,11 @@ impl Options<'_> {
         collect_error(&mut self.errors, result)
     }
 
-    fn flag(&mut self, key: &str) -> bool {
+    pub(super) fn flag(&mut self, key: &str) -> bool {
         self.qualify(key, decode_flag(&self.fields, key, false))
     }
 
-    fn int(&mut self, key: &str) -> i64 {
+    pub(super) fn int(&mut self, key: &str) -> i64 {
         self.qualify(key, decode_int(&self.fields, key))
     }
 

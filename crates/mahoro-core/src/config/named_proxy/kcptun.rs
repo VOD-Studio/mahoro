@@ -4,7 +4,7 @@ use std::fmt;
 use kcptun_rs::Config;
 use kcptun_rs::carrier::{configured_fec_shards, effective_udp_mtu};
 use kcptun_rs::session::SessionSettings;
-use mahoro_common::structure::{DynValue, StructureDecoder};
+use mahoro_common::structure::DynValue;
 use mahoro_transport::smux::KcptunOptions;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -38,63 +38,39 @@ pub struct KcptunServerOptions {
 
 impl NamedKcptun {
     pub(super) fn decode(value: Option<&DynValue>) -> Result<Option<Self>, String> {
-        let fields = match value {
-            None | Some(DynValue::Null) => return Ok(None),
-            Some(DynValue::Map(fields)) => StructureDecoder::new_proxy_or_inbound(fields),
-            Some(_) => return Err("'kcp-tun' expected a map".to_owned()),
-        };
-        let decode_error = |error| format!("kcp-tun: {error}");
-        let number = |key| {
-            fields
-                .get_i64_opt(key)
-                .map(Option::unwrap_or_default)
-                .map_err(decode_error)
-        };
-        let flag = |key| {
-            fields
-                .get_bool_opt(key)
-                .map(Option::unwrap_or_default)
-                .map_err(decode_error)
-        };
-        let text = |key| {
-            fields
-                .get_string_opt(key)
-                .map(Option::unwrap_or_default)
-                .map_err(decode_error)
-        };
-        let enable = flag("enable")?;
-        let (key, binary_key) = match fields.get("key") {
-            Some(DynValue::ByteString(key)) => (String::new(), Some(key.clone())),
-            _ => (text("key")?, None),
-        };
-        let config = Config {
-            key,
-            crypt: text("crypt")?,
-            mode: text("mode")?,
-            conn: number("conn")?,
-            auto_expire: number("autoexpire")?,
-            scavenge_ttl: number("scavengettl")?,
-            mtu: number("mtu")?,
-            rate_limit: number("ratelimit")?,
-            snd_wnd: number("sndwnd")?,
-            rcv_wnd: number("rcvwnd")?,
-            data_shard: number("datashard")?,
-            parity_shard: number("parityshard")?,
-            dscp: number("dscp")?,
-            no_comp: flag("nocomp")?,
-            ack_no_delay: flag("acknodelay")?,
-            no_delay: number("nodelay")?,
-            interval: number("interval")?,
-            resend: number("resend")?,
-            no_congestion: number("nc")?,
-            sock_buf: number("sockbuf")?,
-            smux_ver: number("smuxver")?,
-            smux_buf: number("smuxbuf")?,
-            frame_size: number("framesize")?,
-            stream_buf: number("streambuf")?,
-            keep_alive: number("keepalive")?,
-        };
-        Ok(enable.then_some(Self { config, binary_key }))
+        super::transport_options::decode(value, "kcp-tun", &["enable"], |options| {
+            let enable = options.flag("enable");
+            let (key, binary_key) = options.text_or_bytes("key");
+            let config = Config {
+                key,
+                crypt: options.text("crypt"),
+                mode: options.text("mode"),
+                conn: options.int("conn"),
+                auto_expire: options.int("autoexpire"),
+                scavenge_ttl: options.int("scavengettl"),
+                mtu: options.int("mtu"),
+                rate_limit: options.int("ratelimit"),
+                snd_wnd: options.int("sndwnd"),
+                rcv_wnd: options.int("rcvwnd"),
+                data_shard: options.int("datashard"),
+                parity_shard: options.int("parityshard"),
+                dscp: options.int("dscp"),
+                no_comp: options.flag("nocomp"),
+                ack_no_delay: options.flag("acknodelay"),
+                no_delay: options.int("nodelay"),
+                interval: options.int("interval"),
+                resend: options.int("resend"),
+                no_congestion: options.int("nc"),
+                sock_buf: options.int("sockbuf"),
+                smux_ver: options.int("smuxver"),
+                smux_buf: options.int("smuxbuf"),
+                frame_size: options.int("framesize"),
+                stream_buf: options.int("streambuf"),
+                keep_alive: options.int("keepalive"),
+            };
+            enable.then_some(Self { config, binary_key })
+        })
+        .map(Option::flatten)
     }
 
     pub fn server_options(&self) -> Result<KcptunServerOptions, String> {
@@ -144,5 +120,42 @@ impl NamedKcptun {
                 stream_buffer: config.stream_buf,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_kcptun_validates_nested_fields_before_reporting_missing_keys() {
+        let value: DynValue =
+            serde_json::from_str(r#"{"mtu":"bad","key":false,"nocomp":"bad"}"#).unwrap();
+        assert_eq!(
+            NamedKcptun::decode(Some(&value)).unwrap_err(),
+            concat!(
+                "'kcp-tun.key' expected type 'string', got unconvertible type 'bool',",
+                "cannot parse 'kcp-tun.mtu' as int: strconv.ParseInt: parsing \"bad\": invalid syntax,",
+                "'kcp-tun.nocomp' expected type 'bool', got unconvertible type 'string',",
+                "'kcp-tun' has unset fields: enable",
+            )
+        );
+        let value: DynValue = serde_json::from_str(r#"{"enable":false,"crypt":false}"#).unwrap();
+        assert_eq!(
+            NamedKcptun::decode(Some(&value)).unwrap_err(),
+            "'kcp-tun.crypt' expected type 'string', got unconvertible type 'bool'"
+        );
+    }
+
+    #[test]
+    fn kcptun_preserves_binary_keys_and_weak_integer_decoding() {
+        let mut value: DynValue = serde_json::from_str(r#"{"enable":true,"mtu":"0x500"}"#).unwrap();
+        let DynValue::Map(fields) = &mut value else {
+            unreachable!()
+        };
+        fields.insert("key".into(), DynValue::ByteString(vec![255, 0, 253]));
+        let parsed = NamedKcptun::decode(Some(&value)).unwrap().unwrap();
+        assert_eq!(parsed.config.mtu, 1280);
+        assert_eq!(parsed.server_options().unwrap().key, vec![255, 0, 253]);
     }
 }

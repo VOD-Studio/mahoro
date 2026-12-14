@@ -73,6 +73,17 @@ def cases(protocol):
         yield {"password": False, "users": False, "cipher": False, "mux-option": False, "jls-config": {}}, ",".join((
             mismatch("password"), "'users' expected a map, got 'bool'", mismatch("cipher"),
             "'mux-option' expected a map, got 'bool'", missing("jls-config", "dest, enable, users")))
+        yield {"kcp-tun": False}, "'kcp-tun' expected a map, got 'bool'"
+        yield {"kcp-tun": []}, "'kcp-tun' expected a map, got 'slice'"
+        yield {"kcp-tun": {}}, missing("kcp-tun", "enable")
+        yield {"kcp-tun": {"enable": False, "mtu": "0x500"}}, None
+        yield {"kcp-tun": {"enable": False, "key": False, "nocomp": "bad", "mtu": "bad"}}, ",".join((
+            mismatch("kcp-tun.key"), integer("kcp-tun.mtu", "bad"), mismatch("kcp-tun.nocomp", "bool", "string")))
+        yield {"kcp-tun": {"crypt": False, "smuxver": False}, "simple-obfs": False}, ",".join((
+            mismatch("kcp-tun.crypt"), mismatch("kcp-tun.smuxver", "int"), missing("kcp-tun", "enable"),
+            "'simple-obfs' expected a map, got 'bool'"))
+        yield {"kcp-tun": {"enable": True, "ratelimit": "9223372036854775808"}}, integer(
+            "kcp-tun.ratelimit", "9223372036854775808", reason="value out of range")
         yield {"simple-obfs": False}, "'simple-obfs' expected a map, got 'bool'"
         yield {"simple-obfs": {"enable": "bad", "mode": False}}, ",".join((
             mismatch("simple-obfs.enable", "bool", "string"), mismatch("simple-obfs.mode")))
