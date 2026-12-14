@@ -149,3 +149,62 @@ fn packet_modes_are_bidirectionally_compatible_at_block_boundaries() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires the pinned Go fixture"]
+fn physical_fragmentation_matches_go_and_reassembles_in_reverse_order() {
+    use std::time::Instant;
+    use zerotier_rs::{
+        fragment::{self, Path, Reassembler},
+        packet::{MAX_SIZE, Packet, verb},
+    };
+    let mut vectors = Vec::new();
+    for mtu in [510, 600, 1432, 1500, 10324] {
+        for size in [
+            28,
+            mtu - 1,
+            mtu,
+            mtu + 1,
+            2 * mtu - 16,
+            2 * mtu - 15,
+            7 * mtu - 96,
+            7 * mtu - 95,
+            MAX_SIZE,
+        ] {
+            if size > MAX_SIZE {
+                continue;
+            }
+            let bytes: Vec<_> = (0..size - 28).map(|index| index as u8).collect();
+            let mut packet = Packet::new(42, 16, verb::FRAME, &bytes).unwrap();
+            packet.set_fragmented(size > mtu);
+            vectors.push(json!({"Data":hex::encode(packet.bytes()), "MTU":mtu}));
+        }
+    }
+    let result = reference(&json!({"Fragments":vectors}));
+    let returned = result["fragments"].as_array().unwrap();
+    assert_eq!(returned.len(), vectors.len());
+    for (vector, want) in vectors.iter().zip(returned) {
+        let mtu = vector["MTU"].as_u64().unwrap() as usize;
+        let data = hex::decode(vector["Data"].as_str().unwrap()).unwrap();
+        let actual = fragment::split(data.clone(), mtu);
+        if want.is_null() {
+            assert!(actual.is_err());
+            continue;
+        }
+        let mut receiver = Reassembler::default();
+        let path = Path {
+            socket: 37,
+            remote: "127.0.0.1:9993".parse().unwrap(),
+        };
+        let expected = want.as_array().unwrap();
+        let parts = actual.unwrap();
+        assert_eq!(parts.len(), expected.len());
+        let mut received = None;
+        for (index, piece) in parts.into_iter().enumerate().rev() {
+            assert!(hex::encode(&piece) == expected[index]);
+            received = receiver.accept(42, path, piece, Instant::now()).unwrap();
+            assert_eq!(received.is_some(), index == 0);
+        }
+        assert_eq!(received.unwrap().data, data);
+    }
+}

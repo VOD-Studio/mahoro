@@ -5,6 +5,7 @@
 //! Native Rust ZeroTier leaf protocol. Network I/O belongs to the embedding adapter.
 
 mod address;
+pub mod fragment;
 mod gmac_siv;
 mod identity;
 pub mod packet;

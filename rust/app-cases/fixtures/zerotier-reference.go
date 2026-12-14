@@ -31,7 +31,11 @@ func identity(text string) zt.Identity {
 func main() {
 	var request struct {
 		Local, Peer, Message string
-		Packets              []struct {
+		Fragments            []struct {
+			Data string
+			MTU  int
+		}
+		Packets []struct {
 			Plain, Wire, Mode string
 			Compress          bool
 		}
@@ -83,5 +87,19 @@ func main() {
 		})
 	}
 	results["packets"] = packets
+	var fragments [][]string
+	for _, vector := range request.Fragments {
+		data, err := hex.DecodeString(vector.Data)
+		check(err)
+		pieces, err := zt.MahoroSplitPacket(data, vector.MTU)
+		var encoded []string
+		if err == nil {
+			for _, piece := range pieces {
+				encoded = append(encoded, hex.EncodeToString(piece))
+			}
+		}
+		fragments = append(fragments, encoded)
+	}
+	results["fragments"] = fragments
 	check(json.NewEncoder(os.Stdout).Encode(results))
 }
