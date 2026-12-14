@@ -14,6 +14,7 @@ unit=rust/units/zerotier-transport-rs
 go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/zerotier-tcpfallback.go | cmp - "$unit/tests/records.jsonl"
 go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/zerotier-tcpfallback-session.go | cmp - "$unit/tests/session.jsonl"
 go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/zerotier-transport-config.go | cmp - "$unit/tests/config.jsonl"
+go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/zerotier-transport.go | cmp - "$unit/tests/transport.jsonl"
 bash rust/app-cases/fixtures/zerotier-transport-scope.sh | cmp - "$unit/tests/scope.jsonl"
 cargo test --locked --manifest-path "$unit/Cargo.toml"
 cargo clippy --locked --manifest-path "$unit/Cargo.toml" --all-targets -- -D warnings
@@ -28,3 +29,9 @@ truncation and remaining input bytes. Each compact byte vector holds a
 hexadecimal prefix followed by the specified number of raw 0xa5 bytes.
 Following ADR-003, the socket and callback APIs use direct Rust integration
 tests and pinned Go probes. The generated cgo bridge stays outside production.
+
+The adapter injects interface discovery, socket policy and a node callback.
+Call `start` once. On shutdown, call `close` and then await `wait` outside
+the callback before retiring the node. The socket-selection fixture uses a
+synthetic Go dialer. The network tests also use local loopback peers and a
+paused clock to check relay setup, port rotation and peer eviction.
