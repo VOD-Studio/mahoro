@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::{
     Arc, CurrentTunnel, InterfaceMonitor, Live, LogLevel, RawTun, TunListener, TunOptions,
-    TunRouting, log, open_listener, start_monitor, watch,
+    TunRouting, UdpSessions, log, open_listener, start_monitor, watch,
 };
 
 const ATTEMPTS: u8 = 3;
@@ -15,13 +15,14 @@ pub(super) async fn start(
     options: &TunOptions,
     current: CurrentTunnel,
     live: &watch::Receiver<Arc<Live>>,
+    sessions: &UdpSessions,
 ) -> Result<(TunListener, Option<TunRouting>, Option<InterfaceMonitor>), String> {
     let monitor = start_monitor(tun, &options.device, live).await?;
     let mut attempt = 0;
     let error = loop {
         attempt += 1;
         let started = Instant::now();
-        let error = match open_listener(tun.file_descriptor, options, current.clone()) {
+        let error = match open_listener(tun.file_descriptor, options, current.clone(), sessions) {
             Ok(listener) => match install_windows_network(&listener, options, tun) {
                 Ok(routing) => return Ok((listener, Some(routing), monitor)),
                 Err(error) => {

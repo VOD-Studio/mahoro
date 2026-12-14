@@ -38,7 +38,7 @@ use mahoro_core::config::{
 };
 #[cfg(any(target_os = "macos", target_os = "ios", windows))]
 use mahoro_inbound::tun::InstalledRoutes as TunRouting;
-use mahoro_inbound::tun::{Congestion, CurrentTunnel, TunListener, TunOptions};
+use mahoro_inbound::tun::{Congestion, CurrentTunnel, TunListener, TunOptions, UdpSessions};
 use mahoro_inbound::tunnel::TunnelRoute;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use mahoro_net::dialer::TunDialMark;
@@ -75,7 +75,12 @@ pub(super) struct TunSlot {
 impl TunSlot {
     /// Starts, restarts or stops the listener for `raw`. An unchanged configuration leaves the
     /// running listener alone; a failed start is logged and leaves TUN disabled.
-    pub(super) async fn update(&mut self, raw: &RawConfig, live: watch::Receiver<Arc<Live>>) {
+    pub(super) async fn update(
+        &mut self,
+        raw: &RawConfig,
+        live: watch::Receiver<Arc<Live>>,
+        sessions: &UdpSessions,
+    ) {
         let mut tun = raw.tun.sorted();
         let inet4 = tun_inet4_address(&raw.dns.fake_ip_range);
         if self
@@ -92,6 +97,7 @@ impl TunSlot {
                 std::slice::from_ref(&inet4),
                 TunnelRoute::default(),
                 live,
+                sessions,
             )
             .await
             {
@@ -157,6 +163,7 @@ impl NamedTunListeners {
         &mut self,
         configs: Vec<NamedTunConfig>,
         live: watch::Receiver<Arc<Live>>,
+        sessions: &UdpSessions,
     ) {
         let mut previous = std::mem::take(&mut self.active);
         for config in configs {
@@ -173,7 +180,15 @@ impl NamedTunListeners {
                 proxy: config.listener.proxy.clone(),
                 rule: config.listener.rule.clone(),
             };
-            match TunRuntime::start(&config.tun, &config.inet4_address, route, live.clone()).await {
+            match TunRuntime::start(
+                &config.tun,
+                &config.inet4_address,
+                route,
+                live.clone(),
+                sessions,
+            )
+            .await
+            {
                 Ok((active, address)) => {
                     log(
                         &live.borrow().running.raw,
@@ -233,6 +248,7 @@ impl TunRuntime {
         inet4: &[String],
         route: TunnelRoute,
         live: watch::Receiver<Arc<Live>>,
+        sessions: &UdpSessions,
     ) -> Result<(Self, String), String> {
         let mut options = listener_options(tun, inet4, route)?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -293,9 +309,9 @@ impl TunRuntime {
         let current: CurrentTunnel = Arc::new(move || active.borrow().running.tunnel.clone());
         #[cfg(windows)]
         let (listener, routing, interface_monitor) =
-            windows::start(tun, &options, current, &live).await?;
+            windows::start(tun, &options, current, &live, sessions).await?;
         #[cfg(not(windows))]
-        let listener = open_listener(tun.file_descriptor, &options, current)?;
+        let listener = open_listener(tun.file_descriptor, &options, current, sessions)?;
         if tun.file_descriptor > 0 {
             log(
                 &live.borrow().running.raw,
@@ -522,6 +538,7 @@ fn open_listener(
     file_descriptor: i64,
     options: &TunOptions,
     tunnel: CurrentTunnel,
+    sessions: &UdpSessions,
 ) -> Result<TunListener, String> {
     #[cfg(windows)]
     if file_descriptor != 0 {
@@ -536,9 +553,9 @@ fn open_listener(
     if file_descriptor != 0 {
         let fd = duplicate_descriptor(file_descriptor)
             .map_err(|error| format!("configure tun interface: {error}"))?;
-        return TunListener::start_from_fd(options, tunnel, fd);
+        return TunListener::start_from_fd_with_sessions(options, tunnel, fd, sessions.clone());
     }
-    TunListener::start(options, tunnel)
+    TunListener::start_with_sessions(options, tunnel, sessions.clone())
 }
 
 #[cfg(any(

@@ -814,9 +814,11 @@ impl Executor {
             .update(&raw.tuic_server, rx.clone(), &home)
             .await;
         let mut named_tun = tun::NamedTunListeners::default();
-        named_tun.update(config.named_tun, rx.clone()).await;
+        named_tun
+            .update(config.named_tun, rx.clone(), &udp_sessions)
+            .await;
         let mut tun = tun::TunSlot::default();
-        tun.update(&raw, rx.clone()).await;
+        tun.update(&raw, rx.clone(), &udp_sessions).await;
         let mut tunnels = TunnelListeners::default();
         tunnels.update(config.tunnels, rx, &udp_sessions).await;
         cache.set_store_selected(sender.borrow().running.raw.profile.store_selected);
@@ -999,7 +1001,7 @@ impl Executor {
         self.named_tun
             .lock()
             .await
-            .update(config.named_tun, self.live.subscribe())
+            .update(config.named_tun, self.live.subscribe(), &self.udp_sessions)
             .await;
         // Named listeners are applied before the top-level TUN on every reload.
         self.update_tun().await;
@@ -1061,7 +1063,7 @@ impl Executor {
         self.tun
             .lock()
             .await
-            .update(&raw, self.live.subscribe())
+            .update(&raw, self.live.subscribe(), &self.udp_sessions)
             .await;
     }
 

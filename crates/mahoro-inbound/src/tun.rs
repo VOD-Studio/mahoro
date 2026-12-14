@@ -37,7 +37,8 @@ use tokio::time::timeout;
 
 use crate::canonical_socket_addr;
 use crate::tunnel::TunnelRoute;
-use crate::udp::{UdpIngress, UdpSessions};
+use crate::udp::UdpIngress;
+pub use crate::udp::UdpSessions;
 
 /// The inbound name of the TUN listener.
 pub const INBOUND_NAME: &str = "DEFAULT-TUN";
@@ -78,6 +79,16 @@ pub struct TunListener {
 impl TunListener {
     /// Creates the interface and starts routing its traffic through the current tunnel.
     pub fn start(options: &TunOptions, tunnel: CurrentTunnel) -> Result<Self, String> {
+        Self::start_with_sessions(options, tunnel, UdpSessions::default())
+    }
+
+    /// Start with the daemon's UDP table. In Mihomo the tunnel owns each
+    /// source's association even if a new device takes over its replies.
+    pub fn start_with_sessions(
+        options: &TunOptions,
+        tunnel: CurrentTunnel,
+        sessions: UdpSessions,
+    ) -> Result<Self, String> {
         let device = TunDevice::open(&DeviceConfig {
             name: options.device.clone(),
             mtu: options.mtu,
@@ -90,7 +101,7 @@ impl TunListener {
             offload: options.gso,
             loopback_addresses: options.loopback_addresses.clone(),
         });
-        Self::serve(options, tunnel, device)
+        Self::serve(options, tunnel, device, sessions)
     }
 
     /// Routes traffic from an already configured interface through the current tunnel.
@@ -105,10 +116,27 @@ impl TunListener {
         tunnel: CurrentTunnel,
         fd: OwnedFd,
     ) -> Result<Self, String> {
+        Self::start_from_fd_with_sessions(options, tunnel, fd, UdpSessions::default())
+    }
+
+    /// Adopt a configured queue without resetting the daemon's UDP associations.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    pub fn start_from_fd_with_sessions(
+        options: &TunOptions,
+        tunnel: CurrentTunnel,
+        fd: OwnedFd,
+        sessions: UdpSessions,
+    ) -> Result<Self, String> {
         Self::serve(
             options,
             tunnel,
             TunDevice::from_fd(fd, options.mtu, &options.loopback_addresses),
+            sessions,
         )
     }
 
@@ -116,6 +144,7 @@ impl TunListener {
         options: &TunOptions,
         tunnel: CurrentTunnel,
         device: io::Result<TunDevice>,
+        sessions: UdpSessions,
     ) -> Result<Self, String> {
         let device = device.map_err(|error| format!("configure tun interface: {error}"))?;
         let addresses = options.inet4_address.iter().chain(&options.inet6_address);
@@ -141,7 +170,7 @@ impl TunListener {
         };
         let mut tasks = JoinSet::new();
         tasks.spawn(serve_tcp(tcp, handler.clone()));
-        tasks.spawn(serve_udp(udp, handler.clone()));
+        tasks.spawn(serve_udp(udp, handler.clone(), sessions));
         tasks.spawn(serve_pings(pings, handler));
         Ok(Self {
             system_dns_blacklist,
@@ -319,8 +348,7 @@ async fn relay_dns_stream(mut stream: TcpStream, tunnel: &Tunnel) {
     }
 }
 
-async fn serve_udp(socket: UdpSocket, handler: Handler) {
-    let sessions = UdpSessions::default();
+async fn serve_udp(socket: UdpSocket, handler: Handler, sessions: UdpSessions) {
     loop {
         let Ok(datagram) = socket.recv().await else {
             return;
