@@ -18,15 +18,16 @@ use http_body::{Body, Frame};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
+use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use hyper_util::server::conn::auto;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use mahoro_common::structure::{DynValue, StructureDecoder};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::time::{Instant, sleep, timeout};
 
 use super::{BUNDLE_OVERHEAD, append_packet};
+use crate::grpc;
 use crate::mkcp::{self, DatagramReply, RelayedPacket};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(240);
@@ -149,20 +150,44 @@ impl Sessions {
         stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         peer: SocketAddr,
     ) {
-        let mut server = auto::Builder::new(TokioExecutor::new());
-        server
-            .http1()
-            .timer(TokioTimer::new())
-            .header_read_timeout(HTTP_TIMEOUT);
-        let _ = server
-            .serve_connection(
-                TokioIo::new(stream),
-                service_fn(move |request| {
-                    let dispatcher = self.0.clone();
-                    async move { Ok::<_, Infallible>(dispatcher.handle(request, peer).await) }
-                }),
-            )
-            .await;
+        self.serve_with_alpn(stream, peer, false).await;
+    }
+
+    /// If the TLS handshake selected h2, send SETTINGS without waiting for the client preface.
+    pub async fn serve_with_alpn(
+        self,
+        mut stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        peer: SocketAddr,
+        http2_alpn: bool,
+    ) {
+        let (h2, prefix) = if http2_alpn {
+            (true, Vec::new())
+        } else {
+            let Ok(selection) = grpc::peek_http2(&mut stream).await else {
+                return;
+            };
+            selection
+        };
+        let service = service_fn(move |request| {
+            let dispatcher = self.0.clone();
+            async move { Ok::<_, Infallible>(dispatcher.handle(request, peer).await) }
+        });
+        let (reader, writer) = tokio::io::split(stream);
+        let io = TokioIo::new(tokio::io::join(
+            AsyncReadExt::chain(prefix.as_slice(), reader),
+            writer,
+        ));
+        if h2 {
+            let _ = grpc::http2_builder(http2_alpn, HTTP_TIMEOUT)
+                .serve_connection(io, service)
+                .await;
+        } else {
+            let _ = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HTTP_TIMEOUT)
+                .serve_connection(io, service)
+                .await;
+        }
     }
 }
 
@@ -222,14 +247,25 @@ impl Dispatcher {
                 );
             }
         }
-        let (send, receive) = mpsc::channel(1);
+        let (send, mut receive) = mpsc::channel(1);
         let window = Writer::start(session, self.options.max_simultaneous_write_connection);
         tokio::spawn(window.write(
             send,
             self.options.max_write_size,
             self.options.max_write_duration.min(HTTP_TIMEOUT),
         ));
-        Response::new(PollBody(receive).boxed())
+        // A poll only flushes the status with its first packet. An empty
+        // poll returns Content-Length: 0 when the write window closes.
+        let Some(first) = receive.recv().await else {
+            return Response::new(Full::new(Bytes::new()).boxed());
+        };
+        Response::new(
+            PollBody {
+                first: Some(first),
+                receive,
+            }
+            .boxed(),
+        )
     }
 
     fn session(&self, id: Vec<u8>, peer: SocketAddr) -> Arc<Session> {
@@ -276,7 +312,10 @@ fn http_error(status: StatusCode, message: &str) -> Response<ResponseBody> {
     response
 }
 
-struct PollBody(mpsc::Receiver<Bytes>);
+struct PollBody {
+    first: Option<Bytes>,
+    receive: mpsc::Receiver<Bytes>,
+}
 
 impl Body for PollBody {
     type Data = Bytes;
@@ -286,7 +325,10 @@ impl Body for PollBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        self.0
+        if let Some(first) = self.first.take() {
+            return Poll::Ready(Some(Ok(Frame::data(first))));
+        }
+        self.receive
             .poll_recv(cx)
             .map(|packet| packet.map(|data| Ok(Frame::data(data))))
     }
@@ -441,6 +483,49 @@ impl Drop for Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn mekya_http2_starts_after_alpn_and_allows_four_idle_minutes() {
+        use tokio::io::{AsyncWriteExt, duplex};
+
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        let server = Server::new(
+            addr,
+            ServerOptions {
+                kcp: mkcp::Config::default(),
+                max_write_size: 0,
+                max_write_duration: Duration::from_millis(100),
+                max_simultaneous_write_connection: 0,
+                packet_writing_buffer: 0,
+            },
+        )
+        .unwrap();
+        let (mut client, transport) = duplex(1024);
+        let task = tokio::spawn(server.sessions().serve_with_alpn(transport, addr, true));
+        let mut header = [0; 9];
+        client.read_exact(&mut header).await.unwrap();
+        assert_eq!(&header[..4], &[0, 0, 30, 4]);
+        let mut settings = [0; 30];
+        client.read_exact(&mut settings).await.unwrap();
+        client.write_all(grpc::H2_PREFACE).await.unwrap();
+        client
+            .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let start = Instant::now();
+        loop {
+            client.read_exact(&mut header).await.unwrap();
+            if header[3] == 7 {
+                assert_eq!(start.elapsed(), HTTP_TIMEOUT);
+                break;
+            }
+            let len = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+            client.read_exact(&mut vec![0; len]).await.unwrap();
+        }
+        drop(client);
+        task.await.unwrap();
+        server.shutdown().await;
+    }
 
     #[tokio::test]
     async fn newer_writer_replaces_the_oldest_http_response() {

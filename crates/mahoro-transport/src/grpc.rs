@@ -19,6 +19,8 @@ use http::{
 };
 use http_body_util::{BodyExt as _, Empty, StreamBody};
 use hyper::body::Incoming;
+use hyper::server::conn::http2;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 use percent_encoding::percent_decode_str;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::task::JoinSet;
@@ -210,6 +212,29 @@ pub(crate) const HTTP2_MAX_HEADER_LIST_SIZE: u32 = (1 << 20) + 10 * 32;
 pub(crate) const HTTP2_TLS_PREFACE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const HTTP2_INITIAL_SETTINGS_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const HTTP2_HEADER_TABLE_SIZE: u32 = 4096;
+
+/// The named XHTTP and Mekya listeners share the HTTP/2 handshake and settings.
+pub(crate) fn http2_builder(
+    http2_alpn: bool,
+    idle_timeout: Duration,
+) -> http2::Builder<TokioExecutor> {
+    let mut builder = http2::Builder::new(TokioExecutor::new());
+    builder
+        .max_concurrent_streams(HTTP2_MAX_CONCURRENT_STREAMS)
+        .initial_stream_window_size(HTTP2_RECEIVE_WINDOW)
+        .initial_connection_window_size(HTTP2_RECEIVE_WINDOW)
+        .max_frame_size(HTTP2_MAX_FRAME_SIZE)
+        .max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
+        .header_table_size(HTTP2_HEADER_TABLE_SIZE)
+        .go_settings_order(true)
+        .handshake_timeouts(
+            http2_alpn.then_some(HTTP2_TLS_PREFACE_TIMEOUT),
+            Some(HTTP2_INITIAL_SETTINGS_TIMEOUT),
+        )
+        .timer(TokioTimer::new())
+        .idle_timeout(idle_timeout);
+    builder
+}
 
 pub const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 

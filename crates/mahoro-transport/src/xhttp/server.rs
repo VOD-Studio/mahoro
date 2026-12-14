@@ -268,22 +268,7 @@ impl Server {
     }
 
     pub fn http2_builder(&self, http2_alpn: bool) -> http2::Builder<TokioExecutor> {
-        let mut builder = http2::Builder::new(TokioExecutor::new());
-        builder
-            .max_concurrent_streams(grpc::HTTP2_MAX_CONCURRENT_STREAMS)
-            .initial_stream_window_size(grpc::HTTP2_RECEIVE_WINDOW)
-            .initial_connection_window_size(grpc::HTTP2_RECEIVE_WINDOW)
-            .max_frame_size(grpc::HTTP2_MAX_FRAME_SIZE)
-            .max_header_list_size(grpc::HTTP2_MAX_HEADER_LIST_SIZE)
-            .header_table_size(grpc::HTTP2_HEADER_TABLE_SIZE)
-            .go_settings_order(true)
-            .handshake_timeouts(
-                http2_alpn.then_some(grpc::HTTP2_TLS_PREFACE_TIMEOUT),
-                Some(grpc::HTTP2_INITIAL_SETTINGS_TIMEOUT),
-            )
-            .timer(TokioTimer::new())
-            .idle_timeout(HTTP_IDLE_TIMEOUT);
-        builder
+        grpc::http2_builder(http2_alpn, HTTP_IDLE_TIMEOUT)
     }
 
     /// Serves HTTP/1.1 and HTTP/2 (with or without TLS) on one accepted connection. Each tunnel

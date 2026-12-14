@@ -1410,7 +1410,10 @@ async fn handle_carrier<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     sessions: Option<&mekya::Sessions>,
 ) -> io::Result<()> {
     if let Some(sessions) = sessions {
-        sessions.clone().serve(stream, connection.peer).await;
+        sessions
+            .clone()
+            .serve_with_alpn(stream, connection.peer, connection.http2_alpn())
+            .await;
         return Ok(());
     }
     handle_proxy(stream, connection, config, auth, current, transport_user).await

@@ -71,6 +71,11 @@ impl ProxyConnection {
         }
     }
 
+    /// Whether the outer TLS handshake selected HTTP/2.
+    pub fn http2_alpn(&self) -> bool {
+        self.http2_alpn
+    }
+
     /// Records whether TLS selected HTTP/2 before application bytes arrive.
     pub fn with_alpn(mut self, alpn: Option<&[u8]>) -> Self {
         self.http2_alpn = alpn == Some(b"h2");
