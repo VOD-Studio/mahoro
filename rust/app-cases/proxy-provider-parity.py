@@ -2,11 +2,12 @@
 """Compare proxy provider controller responses and actual routed connections."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import datetime
 import gzip
 import hashlib
 import http.server
+import json
 from pathlib import Path
 import runpy
 import socketserver
@@ -428,6 +429,73 @@ rules: ["MATCH,remote-group"]
     return cases
 
 
+def provider_reload(binary):
+    ctl, mixed, destination = free_ports(3)
+    server = http.server.ThreadingHTTPServer((LOOPBACK, 0), SubscriptionFeed)
+    server.requests = []
+    with (
+        serving(server) as upstream,
+        serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), SocksRelay)) as socks,
+    ):
+        info = {"Upload": 17, "Download": 20, "Total": 5000, "Expire": 1893456000}
+        header = "upload=17; download=20; total=5000; expire=1893456000"
+        server.responses = {
+            f"/{key}": (200, None, nodes_yaml(socks, key), header) for key in ("remote", "migrated")
+        }
+        providers = {
+            "disk": {"type": "file", "path": "disk.yaml"},
+            "broken": {"type": "file", "path": "broken.yaml"},
+            "local": {"type": "inline", "payload": [
+                {"name": "local", "type": "socks5", "server": LOOPBACK, "port": socks}
+            ]},
+        }
+        for key in ("remote", "migrated"):
+            providers[key] = {"type": "http", "url": f"http://{LOOPBACK}:{upstream}/{key}",
+                              "proxy": "DIRECT", "path": f"{key}.yaml"}
+        config = {
+            "mixed-port": mixed, "log-level": "silent", "proxy-providers": providers,
+            "proxy-groups": [{"name": "choose", "type": "select", "use": list(providers)}],
+            "rules": ["MATCH,choose"],
+        }
+        fixtures = {f"{name}.yaml": nodes_yaml(socks, name) for name in ("disk", "broken")}
+        cases = {}
+        with daemon(binary, json.dumps(config), ctl, mixed, fixtures), ExitStack() as stack:
+            wait_until(lambda: request(ctl, "GET", "/proxies/choose")[2]["all"],
+                       lambda members: members == list(providers), "provider routes did not initialize")
+            sockets = {}
+            for key in providers:
+                assert request(ctl, "PUT", "/proxies/choose", body={"name": key})[0] == 204
+                stream = stack.enter_context(proxy_client(mixed, destination, "http"))
+                stream.sendall(b"ping")
+                assert stream.recv(4) == b"pong"
+                sockets[key] = stream
+            ports = {str(stream.getsockname()[1]): key for key, stream in sockets.items()}
+
+            def active():
+                connections = request(ctl, "GET", "/connections")[2]["connections"] or []
+                return {ports[row["metadata"]["sourcePort"]]: row["providerChains"]
+                        for row in connections if row["metadata"]["sourcePort"] in ports}
+
+            cases["before reload"] = active()
+            assert cases["before reload"] == {key: [key, ""] for key in providers}
+            providers["broken"]["path"] = "not-present.yaml"
+            providers["migrated"] = {"type": "file", "path": "migrated.yaml"}
+            cases["reload"] = request(ctl, "PUT", "/configs", body={"payload": json.dumps(config)})
+            assert cases["reload"][0] == 204
+            cases["after reload"] = wait_until(
+                active, lambda values: set(values) == {"local", "broken"},
+                "successful provider initialization should close only matching provider chains",
+            )
+            for key in ("remote", "disk", "migrated"):
+                cases[f"closed {key} socket"] = sockets[key].recv(1) == b""
+                assert cases[f"closed {key} socket"]
+            for key in ("remote", "migrated"):
+                body = request(ctl, "GET", f"/providers/proxies/{key}")[2]
+                cases[f"cached header on {key}"] = body.get("subscriptionInfo")
+                assert cases[f"cached header on {key}"] == info
+        return cases
+
+
 def health_checks(binary):
     ctl, mixed, destination = free_ports(3)
     cases = {}
@@ -701,12 +769,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--case", choices=("inline", "file", "http", "health", "routing", "group-probes", "static"))
+    parser.add_argument("--case", choices=("inline", "file", "http", "reload", "health", "routing", "group-probes", "static"))
     args = parser.parse_args()
     cases = {
         "inline": inline,
         "file": file_providers,
         "http": http_providers,
+        "reload": provider_reload,
         "health": health_checks,
         "routing": health_routing,
         "group-probes": group_probes,

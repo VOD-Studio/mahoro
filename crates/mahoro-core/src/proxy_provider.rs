@@ -332,9 +332,13 @@ impl ProxyProvider {
         Ok(false)
     }
 
-    pub(crate) async fn initialize_local(&self) -> Result<(), String> {
+    pub(crate) async fn initialize_local(&self, tunnel: &Tunnel) -> Result<(), String> {
         match &self.source {
-            Source::File { file, parser } => self.load_file(file, parser, true).await.map(|_| ()),
+            Source::File { file, parser } => {
+                self.load_file(file, parser, true).await?;
+                self.finish_initialization(tunnel);
+                Ok(())
+            }
             Source::Http { resource, parser } => {
                 let _ = self.load_file(&resource.file, parser, true).await;
                 Ok(())
@@ -355,13 +359,21 @@ impl ProxyProvider {
         if self.snapshot().hash.is_none() {
             self.fetch(resource, parser, tunnel, settings).await?;
         }
+        self.finish_initialization(tunnel);
+        Ok(())
+    }
+
+    // Only a successful File/HTTP Initial() restores the provider's cached metadata
+    // and closes existing routes. Manual, watched and scheduled updates keep them open.
+    fn finish_initialization(&self, tunnel: &Tunnel) {
         if let Some(header) = tunnel
             .cache()
             .and_then(|cache| cache.get_subscription_info(&self.name).ok().flatten())
+            .filter(|header| !header.is_empty())
         {
             self.set_subscription_info(&header);
         }
-        Ok(())
+        tunnel.stats().close_for_provider(&self.name);
     }
 
     pub(crate) fn initial_refresh_delay(&self) -> Option<(Duration, bool)> {

@@ -285,9 +285,20 @@ impl ConnectionManager {
     /// Closes all currently tracked connections (`DELETE /connections`).
     /// Returns the number of connections closed.
     pub fn close_all(&self) -> usize {
+        self.close_matching(|_| true)
+    }
+
+    /// A reinitialized proxy provider retires connections that used any member of its chain.
+    pub(crate) fn close_for_provider(&self, name: &str) -> usize {
+        self.close_matching(|tracker| tracker.provider_chains.iter().any(|item| item == name))
+    }
+
+    fn close_matching(&self, matches: impl Fn(&ConnectionTracker) -> bool) -> usize {
+        // Closing a tracker removes it from this map, so release every shard before callbacks.
         let trackers: Vec<_> = self
             .connections
             .iter()
+            .filter(|entry| matches(entry.value()))
             .map(|entry| entry.value().clone())
             .collect();
         let count = trackers.len();
@@ -428,6 +439,31 @@ mod tests {
         assert_eq!(snapshot.upload_total, 200);
         assert_eq!(manager.close_all(), 200);
         assert!(manager.is_empty());
+    }
+
+    #[test]
+    fn provider_reload_only_closes_matching_provider_chains() {
+        let manager = ConnectionManager::new();
+        let track = |chain: &[&str]| {
+            manager.track(NewTrackerParams {
+                metadata: Metadata::default(),
+                chains: vec!["source".to_owned()],
+                provider_chains: chain.iter().map(|name| (*name).to_owned()).collect(),
+                rule: String::new(),
+                rule_payload: String::new(),
+                initial_upload: 0,
+                initial_download: 0,
+                push_to_manager: true,
+            })
+        };
+        let nested = track(&["relay", "source", ""]);
+        let direct = track(&["source"]);
+        let unrelated = track(&["source-other", ""]);
+        assert_eq!(manager.close_for_provider("source"), 2);
+        assert!(nested.is_closed() && direct.is_closed());
+        assert!(!unrelated.is_closed());
+        assert_eq!(manager.close_for_provider("source"), 0);
+        assert_eq!(manager.close_all(), 1);
     }
 
     #[test]

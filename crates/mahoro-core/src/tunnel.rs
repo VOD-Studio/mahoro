@@ -772,8 +772,9 @@ impl Tunnel {
             .values()
             .map(|provider| {
                 let provider = provider.clone();
+                let tunnel = self.clone();
                 async move {
-                    if let Err(error) = provider.initialize_local().await {
+                    if let Err(error) = provider.initialize_local(&tunnel).await {
                         eprintln!("initialize proxy provider {}: {error}", provider.name());
                     }
                 }
