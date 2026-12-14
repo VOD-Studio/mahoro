@@ -110,19 +110,21 @@ impl<'a> StructureDecoder<'a> {
         if let Some(v) = self.map.get(key) {
             return Some(v);
         }
-        let target = if self.replace_underscore {
-            key.replace('_', "-")
-        } else {
-            key.to_owned()
-        };
-        for (k, v) in self.map {
-            let norm = if self.replace_underscore {
-                k.replace('_', "-")
+        // Most optional fields are absent. Compare borrowed keys on a miss
+        // instead of allocating a normalized copy of every key in the map.
+        for (candidate, value) in self.map {
+            if candidate.len() != key.len() {
+                continue;
+            }
+            let matches = if self.replace_underscore {
+                candidate.bytes().zip(key.bytes()).all(|(a, b)| {
+                    a.eq_ignore_ascii_case(&b) || matches!((a, b), (b'_', b'-') | (b'-', b'_'))
+                })
             } else {
-                k.clone()
+                candidate.eq_ignore_ascii_case(key)
             };
-            if norm.eq_ignore_ascii_case(&target) {
-                return Some(v);
+            if matches {
+                return Some(value);
             }
         }
         None
@@ -452,6 +454,23 @@ mod tests {
     use super::{DynValue, StructureDecoder};
     use crate::yaml;
     use indexmap::IndexMap;
+
+    #[test]
+    fn option_keys_prefer_exact_spelling_and_fold_separators_only_for_proxies() {
+        let map = IndexMap::from([
+            ("Test_KEY".into(), DynValue::Int(1)),
+            ("test-key".into(), DynValue::Int(2)),
+            ("接口_Key".into(), DynValue::Int(3)),
+        ]);
+        let proxy = StructureDecoder::new_proxy_or_inbound(&map);
+        assert_eq!(proxy.get_i64("test-key").unwrap(), 2);
+        assert_eq!(proxy.get_i64("TEST-KEY").unwrap(), 1);
+        assert_eq!(proxy.get_i64("接口-key").unwrap(), 3);
+        assert_eq!(proxy.get("TEST-KE"), None);
+        let group = StructureDecoder::new_weak(&map);
+        assert_eq!(group.get_i64("TEST-KEY").unwrap(), 2);
+        assert_eq!(group.get("接口-key"), None);
+    }
 
     #[test]
     fn weak_coercion_and_key_replacement_match_mihomo() {
