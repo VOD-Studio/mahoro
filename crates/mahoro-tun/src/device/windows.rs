@@ -7,6 +7,8 @@ use md5::{Digest, Md5};
 
 #[cfg(windows)]
 pub(super) mod network;
+#[cfg(windows)]
+pub(super) mod strict;
 
 pub(super) fn adapter_guid(name: &str) -> u128 {
     // sing-tun reads the digest directly as a Windows GUID. xtun accepts

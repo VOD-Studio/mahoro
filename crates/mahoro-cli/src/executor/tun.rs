@@ -575,6 +575,8 @@ fn install_windows_network(
         ipv4: !inet4.is_empty(),
         ipv6: !inet6.is_empty(),
         auto_route: tun.auto_route,
+        strict_route: tun.strict_route,
+        hijack_dns: matches!(tun.dns_mode.as_str(), "" | "hijack"),
         dns,
         routes,
     })
@@ -1009,8 +1011,7 @@ pub(crate) fn ensure_supported(tun: &RawTun, raw: &RawConfig) -> Result<(), Stri
     }
     let apple = cfg!(any(target_os = "macos", target_os = "ios"))
         && (tun.file_descriptor != 0 || matches!(tun.dns_mode.as_str(), "" | "disabled"));
-    let windows = cfg!(windows) && !(tun.auto_route && tun.strict_route);
-    if !cfg!(any(target_os = "linux", target_os = "android")) && !apple && !windows {
+    if !cfg!(any(target_os = "linux", target_os = "android", windows)) && !apple {
         return Err("TUN is unavailable on this platform".to_owned());
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]

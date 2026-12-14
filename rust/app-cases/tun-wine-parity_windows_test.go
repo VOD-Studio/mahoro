@@ -68,6 +68,7 @@ func TestMissingWintun(t *testing.T) {
 		{name: "auto-detect", detect: true},
 		{name: "auto-route", auto: true},
 		{name: "both", auto: true, detect: true},
+		{name: "strict", auto: true, strict: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			want := snapshot(t, *original, c)

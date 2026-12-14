@@ -29,6 +29,8 @@ pub struct WindowsNetwork {
     pub ipv4: bool,
     pub ipv6: bool,
     pub auto_route: bool,
+    pub strict_route: bool,
+    pub hijack_dns: bool,
     pub dns: Vec<IpAddr>,
     pub routes: Vec<(IpNet, IpAddr)>,
 }
@@ -45,7 +47,7 @@ impl WindowsNetwork {
             // Like sing-tun, a failure to disable registration is nonfatal.
             disable_registration(&luid, tun.device.index());
         }
-        let installed = tun.install_routes(self.routes)?;
+        let mut installed = tun.install_routes(self.routes)?;
         for (enabled, family, label) in
             [(self.ipv4, AF_INET, "ipv4"), (self.ipv6, AF_INET6, "ipv6")]
         {
@@ -54,6 +56,14 @@ impl WindowsNetwork {
                     io::Error::new(error.kind(), format!("set {label} options: {error}"))
                 })?;
             }
+        }
+        if self.auto_route && self.strict_route {
+            installed.strict = Some(super::strict::StrictRoutes::install(
+                tun.device.index(),
+                self.ipv4,
+                self.ipv6,
+                self.hijack_dns,
+            )?);
         }
         Ok(installed)
     }

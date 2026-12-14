@@ -29,16 +29,16 @@ var (
 )
 
 type failureCase struct {
-	name         string
-	auto, detect bool
-	fd           int
+	name                 string
+	auto, detect, strict bool
+	fd                   int
 }
 
 func (c failureCase) config() map[string]any {
 	return map[string]any{
 		"enable": true, "stack": "gvisor", "device": "probe42",
 		"auto-route": c.auto, "auto-detect-interface": c.detect, "dns-mode": "disabled",
-		"auto-redirect": true, "file-descriptor": c.fd,
+		"strict-route": c.strict, "auto-redirect": true, "file-descriptor": c.fd,
 	}
 }
 
@@ -156,11 +156,11 @@ func TestUnsupportedTun(t *testing.T) {
 	if *original == "" {
 		t.Fatal("-original is required")
 	}
-	cases := []failureCase{{"descriptor", false, false, 42}}
+	cases := []failureCase{{name: "descriptor", fd: 42}}
 	switch runtime.GOOS {
 	case "windows":
 	case "freebsd", "openbsd", "netbsd", "dragonfly":
-		cases = append(cases, failureCase{"manual", false, false, 0}, failureCase{"route", true, false, 0}, failureCase{"detect", false, true, 0})
+		cases = append(cases, failureCase{name: "manual"}, failureCase{name: "route", auto: true}, failureCase{name: "detect", detect: true})
 	default:
 		t.Skip("requires Windows or a BSD guest")
 	}

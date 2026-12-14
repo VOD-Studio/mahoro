@@ -67,6 +67,8 @@ pub struct TunDevice {
 pub struct InstalledRoutes {
     device: xtun::Device,
     routes: Vec<(IpNet, IpAddr)>,
+    #[cfg(windows)]
+    strict: Option<windows::strict::StrictRoutes>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios", windows))]
@@ -196,6 +198,8 @@ impl TunDevice {
         let mut installed = InstalledRoutes {
             device: self.device.clone(),
             routes: Vec::with_capacity(routes.len()),
+            #[cfg(windows)]
+            strict: None,
         };
         for (prefix, gateway) in routes {
             self.device
