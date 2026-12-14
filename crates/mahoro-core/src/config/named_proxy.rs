@@ -9,7 +9,7 @@ use mahoro_common::trojan_ss::TrojanSsOptions;
 use mahoro_transport::shadowsocks::SsCipherKind;
 use mahoro_transport::shadowsocks::embedded::EmbeddedCipher;
 use mahoro_transport::simple_obfs::SimpleObfsMode;
-use mahoro_transport::sing_mux::{BrutalRates, MuxOptions};
+use mahoro_transport::sing_mux::MuxOptions;
 use mahoro_transport::snell::{SnellVersion, V6Mode, validate_v6_psk};
 use mahoro_transport::tlsmirror::{CarrierOptions, EnrollmentOptions};
 use mahoro_transport::vless::map_uuid;
@@ -558,19 +558,31 @@ impl NamedProxyConfig {
             NamedProxyProtocol::Mieru
         } else if is_sudoku {
             sudoku = Some(NamedSudoku::decode(&fields, &mut errors));
-            mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
+            mux = collect_error(
+                &mut errors,
+                transport_options::mux(fields.get("mux-option")),
+            );
             NamedProxyProtocol::Sudoku
         } else if is_shadowquic {
             let options = NamedShadowQuic::decode(&fields, &mut errors);
             shadowquic = collect_error(&mut errors, options.map(Some));
-            mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
+            mux = collect_error(
+                &mut errors,
+                transport_options::mux(fields.get("mux-option")),
+            );
             NamedProxyProtocol::ShadowQuic
         } else if is_hysteria2 {
-            mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
+            mux = collect_error(
+                &mut errors,
+                transport_options::mux(fields.get("mux-option")),
+            );
             hysteria2 = collect_error(&mut errors, NamedHysteria2::decode(&fields).map(Some));
             NamedProxyProtocol::Hysteria2
         } else if is_tuic {
-            mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
+            mux = collect_error(
+                &mut errors,
+                transport_options::mux(fields.get("mux-option")),
+            );
             tuic = collect_error(&mut errors, NamedTuic::decode(&fields).map(Some));
             NamedProxyProtocol::Tuic
         } else if is_realm {
@@ -624,16 +636,25 @@ impl NamedProxyConfig {
             if is_vmess {
                 tlsmirror = collect_error(
                     &mut errors,
-                    decode_tlsmirror(fields.get("tlsmirror-config")),
+                    transport_options::tlsmirror(fields.get("tlsmirror-config")),
                 );
-                mekya = collect_error(&mut errors, decode_mekya(fields.get("mekya-config")));
-                mkcp = collect_error(&mut errors, decode_mkcp(fields.get("mkcp-config")));
+                mekya = collect_error(
+                    &mut errors,
+                    transport_options::mekya(fields.get("mekya-config")),
+                );
+                mkcp = collect_error(
+                    &mut errors,
+                    transport_options::mkcp(fields.get("mkcp-config")),
+                );
             }
-            mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
+            mux = collect_error(
+                &mut errors,
+                transport_options::mux(fields.get("mux-option")),
+            );
             if trojan {
                 trojan_ss = collect_error(
                     &mut errors,
-                    TrojanSsOptions::parse(fields.get("ss-option"), "ss-option"),
+                    transport_options::trojan_ss(fields.get("ss-option")),
                 );
                 NamedProxyProtocol::Trojan { allow_insecure }
             } else if is_vless {
@@ -657,7 +678,10 @@ impl NamedProxyConfig {
             let password = collect_error(&mut errors, decode_text(&fields, "password", "password"));
             let users = collect_error(&mut errors, decode_shadowsocks_users(&fields));
             let udp = collect_error(&mut errors, decode_udp(&fields));
-            mux = collect_error(&mut errors, decode_mux(fields.get("mux-option")));
+            mux = collect_error(
+                &mut errors,
+                transport_options::mux(fields.get("mux-option")),
+            );
             let mut options = NamedShadowsocks::new(method, password.into_bytes(), users);
             let simple_obfs = parse_simple_obfs(fields.get("simple-obfs"));
             let kcptun = collect_error(&mut errors, NamedKcptun::decode(fields.get("kcp-tun")));
@@ -784,31 +808,6 @@ impl NamedProxyConfig {
     }
 }
 
-fn decode_tlsmirror(value: Option<&DynValue>) -> Result<Option<TlsMirrorListener>, String> {
-    let options = match value {
-        None | Some(DynValue::Null) => return Ok(None),
-        Some(DynValue::Map(options)) => StructureDecoder::new_proxy_or_inbound(options),
-        value => {
-            return Err(format!(
-                "'tlsmirror-config' expected a map, got '{}'",
-                go_kind(value)
-            ));
-        }
-    };
-    let carrier =
-        CarrierOptions::decode(&options).map_err(|error| format!("tlsmirror-config: {error}"))?;
-    let destination = decode_text(&options, "dest", "tlsmirror-config.Dest")?;
-    let proxy = decode_text(&options, "proxy", "tlsmirror-config.Proxy")?;
-    let connection_enrolment = EnrollmentOptions::decode(&options)
-        .map_err(|error| format!("tlsmirror-config: {error}"))?;
-    Ok(carrier.enabled().then_some(TlsMirrorListener {
-        carrier,
-        destination,
-        proxy,
-        connection_enrolment,
-    }))
-}
-
 fn decode_snell_obfs(value: Option<&DynValue>) -> Result<String, String> {
     let map = match value {
         None | Some(DynValue::Null) => return Ok(String::new()),
@@ -893,26 +892,6 @@ fn decode_tls(fields: &StructureDecoder<'_>, errors: &mut Vec<String>) -> RawTls
     }
 }
 
-fn decode_mux(value: Option<&DynValue>) -> Result<MuxOptions, String> {
-    let fields = match value {
-        None | Some(DynValue::Null) => return Ok(MuxOptions::default()),
-        Some(DynValue::Map(mapping)) => StructureDecoder::new_proxy_or_inbound(mapping),
-        _ => return Err("'mux-option' is not a map".to_owned()),
-    };
-    let padding = decode_flag(&fields, "padding", false)?;
-    let brutal = match fields.get("brutal") {
-        None | Some(DynValue::Null) => None,
-        Some(DynValue::Map(mapping)) => {
-            let brutal = StructureDecoder::new_proxy_or_inbound(mapping);
-            let up = decode_text(&brutal, "up", "up")?;
-            let down = decode_text(&brutal, "down", "down")?;
-            decode_flag(&brutal, "enabled", false)?.then(|| BrutalRates::new(&up, &down))
-        }
-        _ => return Err("'mux-option.brutal' is not a map".to_owned()),
-    };
-    Ok(MuxOptions { padding, brutal })
-}
-
 fn decode_anytls_users(
     value: Option<&DynValue>,
     errors: &mut Vec<String>,
@@ -978,36 +957,6 @@ fn decode_user_fields<const N: usize>(
         },
         || std::array::from_fn(|_| String::new()),
     )
-}
-
-fn decode_mkcp(value: Option<&DynValue>) -> Result<Option<mkcp::Config>, String> {
-    let fields = match value {
-        None | Some(DynValue::Null) => return Ok(None),
-        Some(DynValue::Map(fields)) => StructureDecoder::new_proxy_or_inbound(fields),
-        Some(_) => return Err("'mkcp-config' is not a map".to_owned()),
-    };
-    let config = mkcp::Config::decode(&fields).map_err(|error| format!("mkcp-config: {error}"))?;
-    if decode_flag(&fields, "enable", false)? {
-        config.validate().map_err(|error| error.to_string())?;
-        Ok(Some(config))
-    } else {
-        Ok(None)
-    }
-}
-
-fn decode_mekya(value: Option<&DynValue>) -> Result<Option<mekya::ServerOptions>, String> {
-    let fields = match value {
-        None | Some(DynValue::Null) => return Ok(None),
-        Some(DynValue::Map(fields)) => StructureDecoder::new_proxy_or_inbound(fields),
-        Some(_) => return Err("'mekya-config' is not a map".to_owned()),
-    };
-    let config =
-        mekya::ServerOptions::decode(&fields).map_err(|error| format!("mekya-config: {error}"))?;
-    if !decode_flag(&fields, "enable", false)? {
-        return Ok(None);
-    }
-    config.validate().map_err(|error| error.to_string())?;
-    Ok(Some(config))
 }
 
 fn decode_vmess_users(value: Option<&DynValue>) -> Result<Vec<NamedVmessUser>, String> {

@@ -50,6 +50,28 @@ impl fmt::Debug for CarrierOptions {
 }
 
 impl CarrierOptions {
+    /// Build a carrier after the listener has checked all nested fields.
+    #[must_use]
+    pub fn new(
+        primary_key: String,
+        explicit_nonce_cipher_suites: Vec<u16>,
+        padding: bool,
+        sequence_watermark: bool,
+        delay_base_ns: u64,
+        delay_range_ns: u64,
+    ) -> Self {
+        Self {
+            primary_key,
+            explicit_nonce_cipher_suites,
+            padding,
+            sequence_watermark,
+            delay: TimeSpec {
+                base: delay_base_ns,
+                range: delay_range_ns,
+            },
+        }
+    }
+
     pub fn decode(fields: &StructureDecoder<'_>) -> Result<Self, String> {
         let boolean = |fields: &StructureDecoder<'_>, key| {
             fields

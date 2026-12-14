@@ -53,8 +53,6 @@ impl ServerOptions {
                 .map(Option::unwrap_or_default)
                 .map_err(|error| error.to_string())
         };
-        let size =
-            |key| number(key).map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX));
         // The reference also accepts the client settings in the listener map.
         fields
             .get_string_opt("url")
@@ -78,17 +76,38 @@ impl ServerOptions {
             }
             Some(_) => return Err("'kcp' is not a map".to_owned()),
         };
-        let packet_writing_buffer = usize::try_from(number("packet-writing-buffer")?)
-            .map_err(|_| "'packet-writing-buffer' is outside the supported range".to_owned())?;
-        Ok(Self {
+        let buffer = number("packet-writing-buffer")?;
+        if usize::try_from(buffer).is_err() {
+            return Err("'packet-writing-buffer' is outside the supported range".to_owned());
+        }
+        Ok(Self::from_limits(
             kcp,
-            max_write_size: size("max-write-size")?,
-            max_write_duration: Duration::from_millis(
-                number("max-write-duration-ms")?.max(0) as u64
-            ),
-            max_simultaneous_write_connection: size("max-simultaneous-write-connection")?,
-            packet_writing_buffer,
-        })
+            number("max-write-size")?,
+            number("max-write-duration-ms")?,
+            number("max-simultaneous-write-connection")?,
+            buffer,
+        ))
+    }
+
+    /// Convert signed listener limits after decoding the configuration.
+    #[must_use]
+    pub fn from_limits(
+        kcp: mkcp::Config,
+        max_write_size: i64,
+        max_write_duration_ms: i64,
+        max_simultaneous_write_connection: i64,
+        packet_writing_buffer: i64,
+    ) -> Self {
+        let size = |n: i64| usize::try_from(n.max(0)).unwrap_or(usize::MAX);
+        let nanos = max_write_duration_ms.wrapping_mul(1_000_000);
+        Self {
+            kcp,
+            max_write_size: size(max_write_size),
+            max_write_duration: Duration::from_nanos(nanos.max(0) as u64),
+            max_simultaneous_write_connection: size(max_simultaneous_write_connection),
+            // Invalid channel capacities are rejected by validate() before binding.
+            packet_writing_buffer: usize::try_from(packet_writing_buffer).unwrap_or(usize::MAX),
+        }
     }
 
     pub fn validate(&self) -> io::Result<()> {

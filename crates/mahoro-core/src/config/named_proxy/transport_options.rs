@@ -8,9 +8,12 @@ use crate::config::named_tunnel::{
 use indexmap::IndexMap;
 use mahoro_common::structure::{DynValue, StructureDecoder, parse_go_uint};
 
+use mahoro_transport::sing_mux::{BrutalRates, MuxOptions};
+
 use super::{
-    JlsListener, RealityFallbackLimit, RealityListener, RestlsListener, ShadowTls,
-    ShadowTlsHandshake, ShadowTlsUser, ShadowTlsV2, ShadowTlsV3, ShadowTlsWildcard,
+    CarrierOptions, EnrollmentOptions, JlsListener, RealityFallbackLimit, RealityListener,
+    RestlsListener, ShadowTls, ShadowTlsHandshake, ShadowTlsUser, ShadowTlsV2, ShadowTlsV3,
+    ShadowTlsWildcard, TlsMirrorListener, TrojanSsOptions, mekya, mkcp,
 };
 
 struct Options<'a> {
@@ -105,6 +108,31 @@ impl Options<'_> {
 
     fn uint(&mut self, key: &str) -> u64 {
         let result = unsigned(self.fields.get(key), &self.field(key), 64);
+        collect_error(&mut self.errors, result)
+    }
+
+    fn uint32(&mut self, key: &str) -> u32 {
+        let result = unsigned(self.fields.get(key), &self.field(key), 32);
+        collect_error(&mut self.errors, result) as u32
+    }
+
+    fn uint16s(&mut self, key: &str) -> Vec<u16> {
+        let path = self.field(key);
+        let items = match self.fields.get(key) {
+            None | Some(DynValue::Null) => return Vec::new(),
+            Some(DynValue::Seq(items)) => items,
+            _ => {
+                self.errors.push(format!("'{path}' is not a slice"));
+                return Vec::new();
+            }
+        };
+        let result = items
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                unsigned(Some(value), &format!("{path}[{index}]"), 16).map(|n| n as u16)
+            })
+            .collect();
         collect_error(&mut self.errors, result)
     }
 
@@ -355,4 +383,189 @@ pub(super) fn xhttp(
     .filter(|options| {
         !options.path.is_empty() || !options.host.is_empty() || !options.mode.is_empty()
     }))
+}
+
+pub(super) fn mux(value: Option<&DynValue>) -> Result<MuxOptions, String> {
+    Ok(decode(value, "mux-option", &[], |fields| MuxOptions {
+        padding: fields.flag("padding"),
+        brutal: fields
+            .nested("brutal", &[], |fields| {
+                let enabled = fields.flag("enabled");
+                let up = fields.text("up");
+                let down = fields.text("down");
+                enabled.then(|| BrutalRates::new(&up, &down))
+            })
+            .flatten(),
+    })?
+    .unwrap_or_default())
+}
+
+pub(super) fn trojan_ss(value: Option<&DynValue>) -> Result<Option<TrojanSsOptions>, String> {
+    Ok(decode(value, "ss-option", &[], |fields| {
+        fields.flag("enabled").then_some(TrojanSsOptions {
+            method: fields.text("method"),
+            password: fields.text("password"),
+        })
+    })?
+    .flatten())
+}
+
+fn kcp(fields: &mut Options<'_>) -> (bool, mkcp::Config) {
+    let enabled = fields.flag("enable");
+    let config = mkcp::Config {
+        mtu: fields.uint32("mtu"),
+        tti: fields.uint32("tti"),
+        uplink_capacity: fields.uint32("uplink-capacity"),
+        downlink_capacity: fields.uint32("downlink-capacity"),
+        congestion: fields.flag("congestion"),
+        write_buffer: fields.uint32("write-buffer"),
+        read_buffer: fields.uint32("read-buffer"),
+        seed: fields.text("seed"),
+        header: fields.text("header"),
+    };
+    (enabled, config)
+}
+
+pub(super) fn mkcp(value: Option<&DynValue>) -> Result<Option<mkcp::Config>, String> {
+    Ok(decode(value, "mkcp-config", &[], kcp)?
+        .and_then(|(enabled, config)| enabled.then_some(config)))
+}
+
+pub(super) fn mekya(value: Option<&DynValue>) -> Result<Option<mekya::ServerOptions>, String> {
+    Ok(decode(value, "mekya-config", &[], |fields| {
+        let enabled = fields.flag("enable");
+        // Both sides use the same schema. Validate client-only options too.
+        fields.text("url");
+        for key in [
+            "h2-pool-size",
+            "max-write-delay",
+            "max-request-size",
+            "polling-interval-initial",
+        ] {
+            fields.int(key);
+        }
+        let size = fields.int("max-write-size");
+        let duration = fields.int("max-write-duration-ms");
+        let writers = fields.int("max-simultaneous-write-connection");
+        let buffer = fields.int("packet-writing-buffer");
+        let (_, kcp) = fields.nested("kcp", &[], kcp).unwrap_or_default();
+        enabled.then(|| mekya::ServerOptions::from_limits(kcp, size, duration, writers, buffer))
+    })?
+    .flatten())
+}
+
+pub(super) fn tlsmirror(value: Option<&DynValue>) -> Result<Option<TlsMirrorListener>, String> {
+    Ok(decode(value, "tlsmirror-config", &[], |fields| {
+        let primary_key = fields.text("primary-key");
+        let destination = fields.text("dest");
+        let proxy = fields.text("proxy");
+        let suites = fields.uint16s("explicit-nonce-ciphersuites");
+        let (base, range) = fields
+            .nested("defer-instance-derived-write-time", &[], |fields| {
+                (
+                    fields.uint("base-nanoseconds"),
+                    fields.uint("uniform-random-multiplier-nanoseconds"),
+                )
+            })
+            .unwrap_or_default();
+        let padding = fields
+            .nested("transport-layer-padding", &[], |fields| {
+                fields.flag("enabled")
+            })
+            .unwrap_or_default();
+        let connection_enrolment =
+            fields.nested("connection-enrolment", &[], |fields| EnrollmentOptions {
+                primary_ingress_outbound: fields.text("primary-ingress-outbound"),
+                primary_egress_outbound: fields.text("primary-egress-outbound"),
+            });
+        let watermark = fields.flag("sequence-watermarking-enabled");
+        let carrier = CarrierOptions::new(primary_key, suites, padding, watermark, base, range);
+        carrier.enabled().then_some(TlsMirrorListener {
+            carrier,
+            destination,
+            proxy,
+            connection_enrolment,
+        })
+    })?
+    .flatten())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn options(raw: &str) -> DynValue {
+        serde_json::from_str(raw).unwrap()
+    }
+
+    #[test]
+    fn invalid_mekya_and_mux_options_keep_field_paths_in_declaration_order() {
+        let invalid = options(
+            r#"{"enable":false,"kcp":{"header":false,"mtu":"oops","read-buffer":false},"url":false}"#,
+        );
+        assert_eq!(
+            mekya(Some(&invalid)).unwrap_err(),
+            concat!(
+                "'mekya-config.url' expected type 'string', got unconvertible type 'bool',",
+                "cannot parse 'mekya-config.kcp.mtu' as int: strconv.ParseUint: parsing \"oops\": invalid syntax,",
+                "'mekya-config.kcp.read-buffer' expected type 'uint32', got unconvertible type 'bool',",
+                "'mekya-config.kcp.header' expected type 'string', got unconvertible type 'bool'",
+            )
+        );
+        let invalid = options(r#"{"padding":"bad","brutal":{"enabled":"bad","up":false}}"#);
+        assert_eq!(
+            mux(Some(&invalid)).unwrap_err(),
+            concat!(
+                "'mux-option.padding' expected type 'bool', got unconvertible type 'string',",
+                "'mux-option.brutal.enabled' expected type 'bool', got unconvertible type 'string',",
+                "'mux-option.brutal.up' expected type 'string', got unconvertible type 'bool'",
+            )
+        );
+    }
+
+    #[test]
+    fn numeric_fields_wrap_at_their_declared_width_while_strings_are_checked() {
+        let raw = options(r#"{"enable":true,"tti":4294967297,"write-buffer":-1,"mtu":"0x540"}"#);
+        let config = mkcp(Some(&raw)).unwrap().unwrap();
+        assert_eq!(config.tti, 1);
+        assert_eq!(config.write_buffer, u32::MAX);
+        assert_eq!(config.mtu, 1344);
+        let raw = options(r#"{"tti":"4294967296","mtu":"-1"}"#);
+        assert_eq!(
+            mkcp(Some(&raw)).unwrap_err(),
+            concat!(
+                "cannot parse 'mkcp-config.mtu' as int: strconv.ParseUint: parsing \"-1\": invalid syntax,",
+                "cannot parse 'mkcp-config.tti' as int: strconv.ParseUint: parsing \"4294967296\": value out of range",
+            )
+        );
+        let raw = options(r#"{"explicit-nonce-ciphersuites":[0,"65536",false]}"#);
+        assert_eq!(
+            tlsmirror(Some(&raw)).unwrap_err(),
+            "cannot parse 'tlsmirror-config.explicit-nonce-ciphersuites[1]' as int: strconv.ParseUint: parsing \"65536\": value out of range",
+        );
+    }
+
+    #[test]
+    fn mekya_converts_writer_limits_without_allocating_invalid_buffers() {
+        let raw = options(
+            r#"{"enable":true,"max-write-size":"1024","max-write-duration-ms":"25",
+                "packet-writing-buffer":8,"max-simultaneous-write-connection":-1,
+                "kcp":{"mtu":"0x540","congestion":1}}"#,
+        );
+        let config = mekya(Some(&raw)).unwrap().unwrap();
+        assert_eq!(config.max_write_size, 1024);
+        assert_eq!(config.max_write_duration, Duration::from_millis(25));
+        assert_eq!(config.max_simultaneous_write_connection, 0);
+        assert_eq!(config.packet_writing_buffer, 8);
+        assert_eq!(config.kcp.mtu, 1344);
+        assert!(config.kcp.congestion);
+        config.validate().unwrap();
+
+        let raw = options(r#"{"packet-writing-buffer":-1}"#);
+        assert!(mekya(Some(&raw)).unwrap().is_none());
+        let raw = options(r#"{"enable":true,"packet-writing-buffer":-1}"#);
+        let config = mekya(Some(&raw)).unwrap().unwrap();
+        assert!(config.validate().is_err());
+    }
 }

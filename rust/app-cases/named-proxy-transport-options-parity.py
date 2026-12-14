@@ -67,6 +67,53 @@ def cases(protocol):
     yield {"users": False, "certificate": False, "ws-path": False, "jls-config": {}, "shadow-tls": {}}, ",".join((
         "'users' is not a slice", mismatch("ws-path"), mismatch("certificate"), missing("shadow-tls", "enable"),
         missing("jls-config", "dest, enable, users")))
+    yield {"mux-option": {"padding": 1, "brutal": {"enabled": 0, "up": 1, "down": 2}}}, None
+    yield {"mux-option": False}, "'mux-option' expected a map, got 'bool'"
+    yield {"mux-option": {"brutal": "bad"}}, "'mux-option.brutal' expected a map, got 'string'"
+    yield {"mux-option": {"padding": "bad", "brutal": {"enabled": "bad", "up": False, "down": {}}}}, ",".join((
+        mismatch("mux-option.padding", "bool", "string"), mismatch("mux-option.brutal.enabled", "bool", "string"),
+        mismatch("mux-option.brutal.up"), mismatch("mux-option.brutal.down", "string", "map[string]interface {}")))
+    if protocol == "trojan":
+        yield {"ss-option": {"enabled": 0, "method": "unused", "password": 123}}, None
+        yield {"ss-option": []}, "'ss-option' expected a map, got 'slice'"
+        yield {"ss-option": {"enabled": "bad", "method": False, "password": []}}, ",".join((
+            mismatch("ss-option.enabled", "bool", "string"), mismatch("ss-option.method"),
+            mismatch("ss-option.password", "string", "[]interface {}")))
+    if protocol == "vmess":
+        yield {"tlsmirror-config": {"explicit-nonce-ciphersuites": [None, -1, "0xffff", 65536]}}, None
+        yield {"tlsmirror-config": {"primary-key": False, "dest": False, "explicit-nonce-ciphersuites": [False],
+                                    "connection-enrolment": False}}, ",".join((
+            mismatch("tlsmirror-config.primary-key"), mismatch("tlsmirror-config.dest"),
+            mismatch("tlsmirror-config.explicit-nonce-ciphersuites[0]", "uint16"),
+            "'tlsmirror-config.connection-enrolment' expected a map, got 'bool'"))
+        yield {"tlsmirror-config": {"explicit-nonce-ciphersuites": ["65536", False]}}, integer(
+            "tlsmirror-config.explicit-nonce-ciphersuites[0]", "65536", True, "value out of range")
+        yield {"tlsmirror-config": {"explicit-nonce-ciphersuites": False}}, (
+            "'tlsmirror-config.explicit-nonce-ciphersuites' is not a slice")
+        yield {"tlsmirror-config": {"defer-instance-derived-write-time": {"base-nanoseconds": "-1"},
+                                    "transport-layer-padding": {"enabled": "bad"},
+                                    "connection-enrolment": {"primary-ingress-outbound": False},
+                                    "sequence-watermarking-enabled": "bad"}}, ",".join((
+            integer("tlsmirror-config.defer-instance-derived-write-time.base-nanoseconds", "-1", True),
+            mismatch("tlsmirror-config.transport-layer-padding.enabled", "bool", "string"),
+            mismatch("tlsmirror-config.connection-enrolment.primary-ingress-outbound"),
+            mismatch("tlsmirror-config.sequence-watermarking-enabled", "bool", "string")))
+        yield {"mekya-config": {"packet-writing-buffer": -1, "kcp": {"mtu": -1}}}, None
+        yield {"mekya-config": {"enable": "bad", "url": False, "max-request-size": False,
+                                "kcp": {"header": False, "mtu": "bad", "read-buffer": False}}}, ",".join((
+            mismatch("mekya-config.enable", "bool", "string"), mismatch("mekya-config.url"),
+            mismatch("mekya-config.max-request-size", "int"), integer("mekya-config.kcp.mtu", "bad", True),
+            mismatch("mekya-config.kcp.read-buffer", "uint32"), mismatch("mekya-config.kcp.header")))
+        yield {"mekya-config": {"kcp": False}}, "'mekya-config.kcp' expected a map, got 'bool'"
+        yield {"mkcp-config": {"enable": False, "tti": -1, "mtu": "0xff", "read-buffer": 4294967296}}, None
+        yield {"mkcp-config": {"tti": "4294967296", "mtu": "-1", "read-buffer": 4294967296}}, ",".join((
+            integer("mkcp-config.mtu", "-1", True),
+            integer("mkcp-config.tti", "4294967296", True, "value out of range")))
+        yield {"mkcp-config": {"congestion": "bad", "header": False}}, ",".join((
+            mismatch("mkcp-config.congestion", "bool", "string"), mismatch("mkcp-config.header")))
+        yield {"tlsmirror-config": False, "mekya-config": False, "mkcp-config": False, "mux-option": False}, ",".join(
+            f"'{key}' expected a map, got 'bool'" for key in (
+                "tlsmirror-config", "mekya-config", "mkcp-config", "mux-option"))
     if protocol == "vless":
         yield {"xhttp-config": False}, "'xhttp-config' expected a map, got 'bool'"
         yield {"xhttp-config": {"x-padding-key": False}}, mismatch("xhttp-config.x-padding-key")
