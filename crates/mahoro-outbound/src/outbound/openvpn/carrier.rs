@@ -168,24 +168,26 @@ async fn negotiate(
         .iter()
         .any(|prefix| prefix.addr().to_canonical().is_ipv6());
     let mtu = config.stack_mtu(ipv6)?;
-    let ipv6_mtu_limited = ipv6 && config.congestion.is_none() && mtu < 1280;
+    let gvisor_mtu = config.congestion.is_none().then_some(mtu);
     // sing-wireguard's gVisor device always selects CUBIC. Use the stack
     // with IP fragmentation and reassembly for both OpenVPN profiles.
     let congestion = config.congestion.unwrap_or(TcpCongestion::Cubic);
-    let (stack, input, output) = IpStack::open(prefixes, mtu, Some(congestion))?;
+    // Keep a valid local interface even if neither family can transmit.
+    // Link checks each destination against the actual negotiated limit.
+    let (stack, input, output) = IpStack::open(prefixes, mtu.max(68), Some(congestion))?;
     let nameservers = config.nameservers.clone();
     let closed = CancellationToken::new();
     let finish = closed.clone().drop_guard();
     let worker = tokio::spawn(async move {
         let _finish = finish;
-        if let Err(error) = exchange(client, &config, input, output, ipv6_mtu_limited).await {
+        if let Err(error) = exchange(client, &config, input, output).await {
             tracing::debug!(server = %config.server, %error, "OpenVPN link closed");
         }
     });
     Ok(Arc::new_cyclic(|link| Link {
         context: PooledDialContext::new(context),
         stack,
-        ipv6_mtu_limited,
+        gvisor_mtu,
         dns: (!nameservers.is_empty()).then(|| {
             context.resolver.for_routed_nameservers(
                 nameservers,
@@ -203,7 +205,6 @@ async fn exchange(
     config: &Config,
     input: IpInput,
     mut output: mpsc::Receiver<Vec<u8>>,
-    ipv6_mtu_limited: bool,
 ) -> io::Result<()> {
     let now = Instant::now();
     let mut sent = now;
@@ -244,10 +245,6 @@ async fn exchange(
                 let Some(packet) = packet else {
                     return Err(closed());
                 };
-                // gVisor keeps the link open and refuses individual IPv6 writes below 1280.
-                if ipv6_mtu_limited && packet.first().is_some_and(|byte| byte >> 4 == 6) {
-                    continue;
-                }
                 client.send_ip(&packet).await?;
                 sent = Instant::now();
             }

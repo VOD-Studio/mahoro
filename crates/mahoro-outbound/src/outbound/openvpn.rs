@@ -55,7 +55,7 @@ impl Drop for Starting {
 struct Link {
     context: PooledDialContext,
     stack: IpStack,
-    ipv6_mtu_limited: bool,
+    gvisor_mtu: Option<u16>,
     dns: Option<DnsResolver>,
     closed: CancellationToken,
     worker: JoinHandle<()>,
@@ -66,15 +66,29 @@ impl Link {
         tokio::select! {
             biased;
             _ = self.closed.cancelled() => Err(closed()),
-            result = self.stack.connect_tcp(target) => result,
+            // A gVisor link below the family minimum cannot transmit a SYN.
+            // The caller owns the dial deadline, while the link remains live.
+            result = self.stack.connect_tcp(target), if self.mtu_allows(target) => result,
         }
     }
 
+    fn mtu_allows(&self, target: SocketAddr) -> bool {
+        self.gvisor_mtu
+            .is_none_or(|mtu| match target.ip().to_canonical() {
+                IpAddr::V4(_) => mtu >= 68,
+                IpAddr::V6(_) => mtu >= 1280,
+            })
+    }
+
     fn check_udp_target(&self, target: SocketAddr) -> io::Result<()> {
-        if self.ipv6_mtu_limited && target.ip().to_canonical().is_ipv6() {
+        if !self.mtu_allows(target) {
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
-                "OpenVPN IPv6 requires a link MTU of at least 1280",
+                if target.ip().to_canonical().is_ipv6() {
+                    "OpenVPN IPv6 requires a link MTU of at least 1280"
+                } else {
+                    "OpenVPN IPv4 requires a link MTU of at least 68"
+                },
             ));
         }
         Ok(())

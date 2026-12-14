@@ -121,6 +121,64 @@ def exercise(binary, flavor, fixture, transport, mtu):
     print(f"{flavor}: gVisor mode, outer {transport.upper()}, MTU {effective_mtu}, {result}")
 
 
+def exercise_boundary(binary, flavor, fixture, transport, configured):
+    """The link stays authenticated when the IPv4 or IPv6 minimum is not met."""
+    effective = (configured or 1500) & 0xFFFFFFFF
+    ctl, mixed = VPN["free_ports"](2)
+    with ExitStack() as stack:
+        home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-openvpn-link-")))
+        peer, details = stack.enter_context(VPN["peer"](fixture, transport, home, "mtu-dual-stack"))
+        fallback = home / "fallback.log"
+        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        value = config(mixed, details, transport, configured)
+        validate(binary, value, home, env)
+        stack.enter_context(VPN["daemon"](binary, json.dumps(value), ctl, mixed, env=env))
+        VPN["reload"](ctl, value)
+
+        destination = details["targets"][0]
+        start = time.monotonic()
+        with VPN["socks_tcp"](mixed, destination["ip"], destination["tcp"]) as stream:
+            if effective < 68:
+                with suppress(ConnectionResetError, BrokenPipeError):
+                    stream.sendall(b"no IPv4 writes")
+                    assert not stream.recv(1), "unexpected IPv4 TCP echo below the link MTU minimum"
+                elapsed = time.monotonic() - start
+                assert 4.5 <= elapsed < 7.5, elapsed
+            else:
+                VPN["echo_tcp"](stream, STREAM[:512])
+        assert VPN["line"](peer) == "authenticated"
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.connect((VPN["LOCAL"], mixed))
+            for index, (target, minimum, headers) in enumerate(zip(details["targets"], [68, 1280], [28, 48])):
+                prefix = b"\0\0\0" + VPN["target"](target["ip"], target["udp"])
+                if effective < minimum:
+                    client.settimeout(0.3)
+                    client.send(prefix + b"cannot transmit")
+                    with suppress(socket.timeout):
+                        data = client.recv(8192)
+                        raise AssertionError((configured, target, data[:20]))
+                else:
+                    client.settimeout(3)
+                    # At small sizes compare the exact maximum and a datagram
+                    # requiring one extra fragment. Also cover wrapped jumbo links.
+                    for size in [min(2048, effective - headers), min(4096, effective - headers + 1)]:
+                        body = prefix + bytes([index]) + STREAM[:size - 1]
+                        client.send(body)
+                        assert client.recv(8192) == body, (configured, target, size)
+
+        trace = (home / f"peer-{transport}.log").read_text().splitlines()
+        packets = [line.split()[-2:] for line in trace if line.startswith("ip packet ")]
+        expected = {family for family, minimum in (("v4", 68), ("v6", 1280)) if effective >= minimum}
+        assert {family for family, _ in packets} == expected, (configured, packets[:10])
+        if packets:
+            maximum = max(int(size) for _, size in packets)
+            assert maximum <= effective, (effective, maximum)
+            if effective <= 1500:
+                assert maximum == effective, (effective, maximum)
+        assert not fallback.exists() or not fallback.stat().st_size, fallback
+    print(f"{flavor}: gVisor mode, outer {transport.upper()}, MTU {configured} normalized to {effective}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--peer", required=True, type=Path)
@@ -128,10 +186,16 @@ def main():
     parser.add_argument("--build", type=Path)
     parser.add_argument("--front-door", type=Path)
     parser.add_argument("--mtu", type=int, action="append")
+    parser.add_argument("--boundaries", action="store_true",
+                        help="Check the IPv4 minimum, oversized and wrapped link MTUs.")
     args = parser.parse_args()
     for flavor, candidate in (("go", args.original), ("native", args.build), ("front", args.front_door)):
         if candidate:
             for transport in ("tcp", "udp"):
+                if args.boundaries:
+                    for mtu in args.mtu or (0, 1, 67, 68, 99, 127, 65535, 65536, -1, 1 << 32, (1 << 32) + 68):
+                        exercise_boundary(str(candidate.resolve()), flavor, str(args.peer.resolve()), transport, mtu)
+                    continue
                 for mtu in args.mtu or (None, 1279, 1280):
                     exercise(str(candidate.resolve()), flavor, str(args.peer.resolve()), transport, mtu)
 
