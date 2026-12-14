@@ -98,6 +98,26 @@ pub enum Request {
     Udp(UdpRequest),
 }
 
+// quic-go requests 8 MiB for each kernel queue. Keep larger user-supplied
+// buffers, and let platforms with lower limits keep their best available size.
+const SOCKET_BUFFER: usize = 8 << 20;
+
+fn configure_socket_buffers(socket: &UdpSocket) {
+    let descriptor = socket2::SockRef::from(socket);
+    if descriptor
+        .recv_buffer_size()
+        .is_ok_and(|size| size < SOCKET_BUFFER)
+    {
+        let _ = descriptor.set_recv_buffer_size(SOCKET_BUFFER);
+    }
+    if descriptor
+        .send_buffer_size()
+        .is_ok_and(|size| size < SOCKET_BUFFER)
+    {
+        let _ = descriptor.set_send_buffer_size(SOCKET_BUFFER);
+    }
+}
+
 impl Server {
     pub fn bind(
         socket: UdpSocket,
@@ -105,6 +125,7 @@ impl Server {
         options: ServerOptions,
         users: &[(String, String)],
     ) -> io::Result<Self> {
+        configure_socket_buffers(&socket);
         let socket = match packet_codec(&options)? {
             Some(codec) => Box::new(ObfuscatedSocket::new(socket, codec)),
             None => TokioRuntime.wrap_udp_socket(socket.into_std()?)?,
@@ -118,6 +139,7 @@ impl Server {
         options: ServerOptions,
         users: &[(String, String)],
     ) -> io::Result<(Self, RealmSocket)> {
+        configure_socket_buffers(&socket);
         let realm = RealmSocket::new(socket)?;
         let socket = Box::new(ObfuscatedSocket::with_realm(
             &realm,
@@ -460,6 +482,29 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+
+    #[tokio::test]
+    async fn listener_buffers_request_the_quic_limits_subject_to_kernel_caps() {
+        let reference = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let expected = socket2::SockRef::from(&reference);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let actual = socket2::SockRef::from(&socket);
+        for descriptor in [&expected, &actual] {
+            descriptor.set_recv_buffer_size(32_768).unwrap();
+            descriptor.set_send_buffer_size(32_768).unwrap();
+        }
+        let _ = expected.set_recv_buffer_size(8 << 20);
+        let _ = expected.set_send_buffer_size(8 << 20);
+        configure_socket_buffers(&socket);
+        assert_eq!(
+            actual.recv_buffer_size().unwrap(),
+            expected.recv_buffer_size().unwrap()
+        );
+        assert_eq!(
+            actual.send_buffer_size().unwrap(),
+            expected.send_buffer_size().unwrap()
+        );
+    }
 
     #[tokio::test]
     #[ignore = "requires the pinned Go Hysteria peer executable in MAHORO_HYSTERIA_UDP_PEER"]
