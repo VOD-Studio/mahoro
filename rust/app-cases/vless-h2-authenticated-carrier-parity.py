@@ -44,10 +44,10 @@ def observe(stream, mode):
         quiet(stream, 12)
         return
     preface = PREFACE
-    if mode == "late-preface":
+    if mode in ("late-preface", "late-selection"):
         quiet(stream, 1)
         stream.sendall(preface[:12])
-        time.sleep(3)
+        time.sleep(31.5 if mode == "late-selection" else 3)
         preface = preface[12:]
     start = time.monotonic()
     stream.settimeout(2.8)
@@ -111,7 +111,7 @@ def verify(binary, peer, keys, cover, echo):
             assert request(control, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
             cases = [(port, layer, profile, mode)
                      for port, (layer, profile) in zip(ports, profiles, strict=True)
-                     for mode in ("no-preface", "no-settings", "late-preface", "relay")]
+                     for mode in ("no-preface", "no-settings", "late-preface", "late-selection", "relay")]
             with ThreadPoolExecutor(len(cases)) as pool:
                 trials = [pool.submit(attempt, peer, port, layer, mode, public, echo)
                           for port, layer, _, mode in cases]

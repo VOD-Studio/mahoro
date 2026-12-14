@@ -211,38 +211,30 @@ pub const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// Reads enough bytes to distinguish an H2 preface from HTTP/1 and returns those bytes.
 pub async fn peek_http2(io: &mut (impl AsyncRead + Unpin)) -> io::Result<(bool, Vec<u8>)> {
     let mut prefix = [0; H2_PREFACE.len()];
-    let mut count = 0;
-    while count < prefix.len() {
-        let read = io.read(&mut prefix[count..]).await?;
-        if read == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        count += read;
-        if !H2_PREFACE.starts_with(&prefix[..count]) {
-            return Ok((false, prefix[..count].to_vec()));
-        }
-    }
-    Ok((true, prefix.to_vec()))
+    let bytes = read_protocol_prefix(io, &mut prefix).await?;
+    Ok((bytes == H2_PREFACE, bytes.to_vec()))
 }
 
-async fn read_h2_preface(io: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
-    let mut preface = [0; H2_PREFACE.len()];
+// The Go HTTP server peeks the request line and then the entire preface.
+// Neither peek has an idle deadline before the protocol is selected.
+async fn read_protocol_prefix<'a>(
+    io: &mut (impl AsyncRead + Unpin),
+    prefix: &'a mut [u8; H2_PREFACE.len()],
+) -> io::Result<&'a [u8]> {
     let mut read = 0;
-    while read < preface.len() {
-        let count = io.read(&mut preface[read..]).await?;
-        if count == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+    for end in [b"PRI * HTTP/2.0".len(), H2_PREFACE.len()] {
+        while read < end {
+            let count = io.read(&mut prefix[read..end]).await?;
+            if count == 0 {
+                return Ok(&prefix[..read]);
+            }
+            read += count;
         }
-        let end = read + count;
-        if preface[read..end] != H2_PREFACE[read..end] {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid HTTP/2 preface",
-            ));
+        if prefix[..read] != H2_PREFACE[..read] {
+            break;
         }
-        read = end;
     }
-    Ok(())
+    Ok(&prefix[..read])
 }
 
 /// Serves independent Gun streams on one accepted HTTP/2 connection.
@@ -272,7 +264,12 @@ where
         &[]
     } else {
         // Verify cleartext prior knowledge before sending SETTINGS.
-        timeout(Duration::from_secs(30), read_h2_preface(&mut io)).await??;
+        if read_protocol_prefix(&mut io, &mut [0; H2_PREFACE.len()]).await? != H2_PREFACE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid HTTP/2 preface",
+            ));
+        }
         H2_PREFACE
     };
     let (reader, writer) = tokio::io::split(io);
@@ -677,6 +674,48 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn protocol_selection_waits_for_both_peeks_and_preserves_the_prefix() {
+        for (input, boundary) in [
+            (&b"GET /missing HTTP/1.1\r\n\r\n"[..], 14),
+            (&b"PRI * HTTP/2.0\r\n\r\nXX\r\n\r\nrest"[..], 24),
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(64);
+            client.write_all(&input[..boundary - 1]).await.unwrap();
+            let (is_h2, prefix) = {
+                let selection = peek_http2(&mut server);
+                tokio::pin!(selection);
+                assert!(
+                    timeout(Duration::from_secs(32), &mut selection)
+                        .await
+                        .is_err()
+                );
+                client.write_all(&input[boundary - 1..]).await.unwrap();
+                selection.await.unwrap()
+            };
+            assert!(!is_h2);
+            assert_eq!(prefix, input[..boundary]);
+            assert_eq!(server.read_u8().await.unwrap(), input[boundary]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gun_waits_for_cleartext_protocol_selection_before_starting_http2() {
+        let (mut client, server) = tokio::io::duplex(256);
+        let task = tokio::spawn(serve_grpc(server, "Gun", |_| async {}));
+        client.write_all(&H2_PREFACE[..12]).await.unwrap();
+        assert!(
+            timeout(Duration::from_secs(32), client.read_u8())
+                .await
+                .is_err()
+        );
+        client.write_all(&H2_PREFACE[12..]).await.unwrap();
+        let mut header = [0; 9];
+        client.read_exact(&mut header).await.unwrap();
+        assert_eq!(header[3], 4, "expected initial SETTINGS");
+        task.abort();
+    }
 
     #[tokio::test]
     async fn a_saturated_gun_transport_opens_another_carrier_and_reuses_the_first_available() {

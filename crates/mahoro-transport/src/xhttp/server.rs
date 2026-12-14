@@ -259,7 +259,7 @@ impl Server {
         let mut builder = http1::Builder::new();
         builder
             .timer(TokioTimer::new())
-            .header_read_timeout(Duration::from_secs(30))
+            .keep_alive_read_timeout(HTTP_IDLE_TIMEOUT, 4)
             .max_buf_size(MAX_HEADER_BYTES + 64 * 1024);
         if let Some(count) = self.inner.max_headers {
             builder.max_headers(count);

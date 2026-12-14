@@ -132,7 +132,7 @@ where
     } else if http2_alpn {
         (true, Vec::new())
     } else {
-        timeout(Duration::from_secs(30), grpc::peek_http2(&mut io)).await??
+        grpc::peek_http2(&mut io).await?
     };
     let stream = PrefixedStream::new(prefix, io);
     if h2 {
@@ -150,7 +150,7 @@ async fn serve(io: impl MuxStream + 'static, pattern: &str) -> io::Result<Option
     // Mihomo hijacks the connection on a matched route even without an Upgrade header.
     let http1::Parts { io, read_buf, .. } = http1::Builder::new()
         .timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(30))
+        .keep_alive_read_timeout(Duration::from_secs(30), 4)
         .serve_connection(
             TokioIo::new(io),
             service_fn(|request| {

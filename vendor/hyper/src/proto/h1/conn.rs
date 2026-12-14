@@ -62,6 +62,8 @@ where
                 #[cfg(feature = "server")]
                 h1_header_read_timeout: None,
                 #[cfg(feature = "server")]
+                h1_keep_alive_read_prefix: 0,
+                #[cfg(feature = "server")]
                 h1_header_read_timeout_fut: None,
                 #[cfg(feature = "server")]
                 h1_header_read_timeout_running: false,
@@ -149,8 +151,9 @@ where
     }
 
     #[cfg(feature = "server")]
-    pub(crate) fn set_http1_header_read_timeout(&mut self, val: Duration) {
+    pub(crate) fn set_http1_header_read_timeout(&mut self, val: Duration, idle_prefix: usize) {
         self.state.h1_header_read_timeout = Some(val);
+        self.state.h1_keep_alive_read_prefix = idle_prefix;
     }
 
     #[cfg(feature = "server")]
@@ -223,7 +226,9 @@ where
         trace!("Conn::read_head");
 
         #[cfg(feature = "server")]
-        if !self.state.h1_header_read_timeout_running {
+        if !self.state.h1_header_read_timeout_running
+            && (self.state.h1_keep_alive_read_prefix == 0 || self.state.is_idle())
+        {
             if let Some(h1_header_read_timeout) = self.state.h1_header_read_timeout {
                 let deadline = self.state.timer.now() + h1_header_read_timeout;
                 self.state.h1_header_read_timeout_running = true;
@@ -261,7 +266,10 @@ where
             Poll::Ready(Err(e)) => return self.on_read_head_error(e),
             Poll::Pending => {
                 #[cfg(feature = "server")]
-                if self.state.h1_header_read_timeout_running {
+                if self.state.h1_header_read_timeout_running
+                    && (self.state.h1_keep_alive_read_prefix == 0
+                        || self.io.read_buf().len() < self.state.h1_keep_alive_read_prefix)
+                {
                     if let Some(h1_header_read_timeout_fut) =
                         &mut self.state.h1_header_read_timeout_fut
                     {
@@ -1015,6 +1023,8 @@ struct State {
     h1_max_header_size: Option<usize>,
     #[cfg(feature = "server")]
     h1_header_read_timeout: Option<Duration>,
+    #[cfg(feature = "server")]
+    h1_keep_alive_read_prefix: usize,
     #[cfg(feature = "server")]
     h1_header_read_timeout_fut: Option<Pin<Box<dyn Sleep>>>,
     #[cfg(feature = "server")]

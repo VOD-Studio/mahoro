@@ -1,7 +1,6 @@
 use std::convert::Infallible;
 use std::io;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -13,7 +12,6 @@ use mahoro_transport::grpc;
 use mahoro_transport::sing_mux::MuxStream;
 use mahoro_transport::xhttp::{self, ResponseBody};
 use tokio::io::AsyncWriteExt;
-use tokio::time::timeout;
 
 use super::{CurrentTunnel, VlessService};
 use crate::brutal::Carrier;
@@ -113,7 +111,7 @@ pub(super) async fn serve(
     let (http2, prefix) = if http2_alpn {
         (true, Vec::new())
     } else {
-        timeout(Duration::from_secs(30), grpc::peek_http2(&mut stream)).await??
+        grpc::peek_http2(&mut stream).await?
     };
     let io = TokioIo::new(PrefixedStream::new(prefix, stream));
     if http2 {

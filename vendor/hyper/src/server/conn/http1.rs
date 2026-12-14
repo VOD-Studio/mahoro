@@ -79,6 +79,7 @@ pub struct Builder {
     h1_max_headers: Option<usize>,
     h1_max_header_size: Option<usize>,
     h1_header_read_timeout: Dur,
+    h1_keep_alive_read_prefix: usize,
     h1_writev: Option<bool>,
     max_buf_size: Option<usize>,
     pipeline_flush: bool,
@@ -251,6 +252,7 @@ impl Builder {
             h1_max_headers: None,
             h1_max_header_size: None,
             h1_header_read_timeout: Dur::Default(Some(Duration::from_secs(30))),
+            h1_keep_alive_read_prefix: 0,
             h1_writev: None,
             max_buf_size: None,
             pipeline_flush: false,
@@ -369,6 +371,19 @@ impl Builder {
     /// Default is 30 seconds.
     pub fn header_read_timeout(&mut self, read_timeout: impl Into<Option<Duration>>) -> &mut Self {
         self.h1_header_read_timeout = Dur::Configured(read_timeout.into());
+        self.h1_keep_alive_read_prefix = 0;
+        self
+    }
+
+    /// Time out idle keep-alive connections until the first `prefix_len` bytes
+    /// of the next request arrive. The initial request and the remainder of
+    /// each header have no read deadline. Replaces [`Builder::header_read_timeout`].
+    ///
+    /// Requires a [`Timer`] and a nonzero `prefix_len`.
+    pub fn keep_alive_read_timeout(&mut self, timeout: Duration, prefix_len: usize) -> &mut Self {
+        assert_ne!(prefix_len, 0, "empty keep-alive request prefix");
+        self.h1_header_read_timeout = Dur::Configured(Some(timeout));
+        self.h1_keep_alive_read_prefix = prefix_len;
         self
     }
 
@@ -500,7 +515,7 @@ impl Builder {
             .timer
             .check(self.h1_header_read_timeout, "header_read_timeout")
         {
-            conn.set_http1_header_read_timeout(dur);
+            conn.set_http1_header_read_timeout(dur, self.h1_keep_alive_read_prefix);
         }
         if let Some(writev) = self.h1_writev {
             if writev {

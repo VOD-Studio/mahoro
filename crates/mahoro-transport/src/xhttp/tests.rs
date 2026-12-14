@@ -170,6 +170,41 @@ fn tokenish_padding_stays_within_tolerance() {
     assert!(!padding::padding_is_valid("", 0, 10, ""));
 }
 
+#[tokio::test(start_paused = true)]
+async fn http1_idle_deadline_ends_after_four_bytes_of_the_next_request() {
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+    use std::time::Duration;
+
+    let (mut client, server) = tokio::io::duplex(4096);
+    let http = Server::new(Config::default()).unwrap().http1_builder();
+    let task = tokio::spawn(http.serve_connection(
+        TokioIo::new(server),
+        service_fn(|_| async {
+            Ok::<_, Infallible>(http::Response::new(
+                http_body_util::Empty::<bytes::Bytes>::new(),
+            ))
+        }),
+    ));
+    let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    for cut in [18, 4] {
+        client.write_all(&request[..cut]).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(32)).await;
+        client.write_all(&request[cut..]).await.unwrap();
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            header.push(client.read_u8().await.unwrap());
+        }
+        assert!(header.starts_with(b"HTTP/1.1 200 "));
+    }
+    client.write_all(&request[..3]).await.unwrap();
+    let start = tokio::time::Instant::now();
+    assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    assert_eq!(start.elapsed(), Duration::from_secs(30));
+    assert!(task.await.unwrap().unwrap_err().is_timeout());
+}
+
 async fn echo_server(config: Config) -> (std::net::SocketAddr, Server) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
