@@ -233,3 +233,20 @@ export MAHORO_MIERU_UDP_HEADER_PEER="$scratch/target/debug/examples/udp_header_p
 sed -n 's/^UDP_METADATA //p' "$scratch/udp-header-oracle.log" > "$scratch/go-udp-metadata.txt"
 cmp "$unit_root/go-udp-metadata.txt" "$scratch/go-udp-metadata.txt"
 ```
+
+## Low entropy data records
+
+The Go oracle covers each of the four modes and seven mask rotations with both uniform padding values. The data ends in a partial chunk in every mode. Rust also checks inconsistent masks, mixed padding, truncated records and exact maximum lengths. The body codec leaves the authentication tag untouched.
+
+Use the isolated module from the TCP metadata instructions above.
+
+```sh
+cp "$unit_root/tests/reference_low_entropy_test.go" "$scratch/reference/pkg/protocol/"
+(cd reference/mihomo &&
+    go test -mod=readonly -modfile "$scratch/mihomo.mod" -count=1 -v \
+      -run '^TestMahoroMieruLowEntropy$' github.com/enfein/mieru/v3/pkg/protocol) \
+    > "$scratch/entropy.log"
+sed -n 's/^LOW_ENTROPY //p' "$scratch/entropy.log" > "$scratch/go-low-entropy.txt"
+cmp "$unit_root/go-low-entropy.txt" "$scratch/go-low-entropy.txt"
+cargo test --manifest-path "$unit_root/Cargo.toml" low_entropy
+```

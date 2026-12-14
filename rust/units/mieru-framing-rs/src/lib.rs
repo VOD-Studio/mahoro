@@ -1,5 +1,6 @@
 //! Wire codecs for ordinary Mieru sessions and carrier records.
 
+pub mod low_entropy;
 pub mod tcp_carrier;
 pub mod tcp_metadata;
 pub mod tcp_mux;
