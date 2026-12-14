@@ -169,10 +169,15 @@ fn read_system_dns() -> io::Result<Vec<SocketAddr>> {
 
 #[cfg(not(any(windows, all(target_os = "android", feature = "android-cmfa"))))]
 fn read_system_dns() -> io::Result<Vec<SocketAddr>> {
+    let config = std::fs::read("/etc/resolv.conf")?;
+    Ok(parse_resolv_conf(&config))
+}
+
+#[cfg(not(any(windows, all(target_os = "android", feature = "android-cmfa"))))]
+fn parse_resolv_conf(config: &[u8]) -> Vec<SocketAddr> {
     use std::net::{Ipv6Addr, ToSocketAddrs};
 
-    let config = std::fs::read("/etc/resolv.conf")?;
-    let nameservers = String::from_utf8_lossy(&config)
+    String::from_utf8_lossy(config)
         .lines()
         .filter_map(|line| {
             let mut words = line.split_whitespace();
@@ -190,8 +195,7 @@ fn read_system_dns() -> io::Result<Vec<SocketAddr>> {
             }
             (address, DNS_PORT).to_socket_addrs().ok()?.next()
         })
-        .collect();
-    Ok(nameservers)
+        .collect()
 }
 
 #[cfg(windows)]
@@ -273,5 +277,30 @@ mod tests {
         assert!(!known.known.contains_key(&peer));
         known.refresh(vec![peer, other], &blacklist);
         assert_eq!(&*known.addresses, &[other]);
+    }
+
+    #[cfg(not(any(windows, all(target_os = "android", feature = "android-cmfa"))))]
+    #[test]
+    fn parse_resolv_conf_handles_comments_ipv4_ipv6_and_invalid_entries() {
+        let sample = b"\
+# comment line
+; semicolon comment
+search corp.example
+\tnameserver   1.1.1.1   # inline trailing token
+nameserver 2606:4700:4700::1111
+nameserver not-an-ip
+nameserver fe80::1%
+nameserver
+nameserver 8.8.8.8
+";
+        let parsed = parse_resolv_conf(sample);
+        assert_eq!(
+            parsed,
+            vec![
+                "1.1.1.1:53".parse().unwrap(),
+                "[2606:4700:4700::1111]:53".parse().unwrap(),
+                "8.8.8.8:53".parse().unwrap(),
+            ]
+        );
     }
 }

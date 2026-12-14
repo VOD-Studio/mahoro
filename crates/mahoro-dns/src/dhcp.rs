@@ -240,3 +240,90 @@ fn offer_dns(packet: &[u8], xid: [u8; 4]) -> Option<Result<Servers, DnsError>> {
 fn dns_option_not_found() -> DnsError {
     DnsError::ResolveFailed("DNS option not found".into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_offer(xid: [u8; 4], options: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0u8; DHCP_OPTIONS + options.len()];
+        packet[0] = 2; // BOOTREPLY
+        packet[4..8].copy_from_slice(&xid);
+        packet[236..DHCP_OPTIONS].copy_from_slice(&DHCP_COOKIE);
+        packet[DHCP_OPTIONS..].copy_from_slice(options);
+        packet
+    }
+
+    #[test]
+    fn discover_packet_sets_bootrequest_broadcast_mac_and_requested_options() {
+        let xid = [0x12, 0x34, 0x56, 0x78];
+        let mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+        let packet = discover_packet(xid, &mac);
+        assert_eq!(&packet[..3], &[1, 1, 6]);
+        assert_eq!(&packet[4..8], &xid);
+        assert_eq!(packet[10], 0x80);
+        assert_eq!(&packet[28..34], &mac);
+        assert_eq!(&packet[236..DHCP_OPTIONS], &DHCP_COOKIE);
+        assert_eq!(
+            &packet[DHCP_OPTIONS..DHCP_OPTIONS + 10],
+            &[53, 1, 1, 55, 4, 1, 3, 15, 6, 255]
+        );
+    }
+
+    #[test]
+    fn offer_dns_parses_single_and_multiple_servers_with_padding() {
+        let xid = [0xaa, 0xbb, 0xcc, 0xdd];
+        let packet = build_offer(
+            xid,
+            &[
+                0, // PAD
+                53, 1, 2, // DHCPOFFER
+                0, // PAD
+                1, 4, 255, 255, 255, 0, // subnet mask (ignored)
+                6, 8, 1, 1, 1, 1, 9, 9, 9, 9,   // two DNS servers
+                255, // END
+            ],
+        );
+        let servers = offer_dns(&packet, xid).unwrap().unwrap();
+        assert_eq!(
+            &*servers,
+            &[
+                SocketAddr::from(([1, 1, 1, 1], 53)),
+                SocketAddr::from(([9, 9, 9, 9], 53)),
+            ]
+        );
+    }
+
+    #[test]
+    fn offer_dns_ignores_mismatched_xid_bad_cookie_and_non_offer() {
+        let xid = [1, 2, 3, 4];
+        let wrong_xid = build_offer([1, 2, 3, 5], &[53, 1, 2, 6, 4, 8, 8, 8, 8, 255]);
+        assert!(offer_dns(&wrong_xid, xid).is_none());
+
+        let mut bad_cookie = build_offer(xid, &[53, 1, 2, 6, 4, 8, 8, 8, 8, 255]);
+        bad_cookie[236] = 0;
+        assert!(offer_dns(&bad_cookie, xid).is_none());
+
+        let ack = build_offer(xid, &[53, 1, 5, 6, 4, 8, 8, 8, 8, 255]);
+        assert!(offer_dns(&ack, xid).is_none());
+
+        let truncated = build_offer(xid, &[53, 1, 2, 6, 8, 1, 1, 1, 1]);
+        assert!(offer_dns(&truncated, xid).is_none());
+    }
+
+    #[test]
+    fn offer_dns_rejects_missing_or_malformed_dns_option() {
+        let xid = [9, 8, 7, 6];
+        let missing = build_offer(xid, &[53, 1, 2, 255]);
+        assert!(matches!(
+            offer_dns(&missing, xid),
+            Some(Err(DnsError::ResolveFailed(_)))
+        ));
+
+        let non_multiple_of_four = build_offer(xid, &[53, 1, 2, 6, 3, 8, 8, 8, 255]);
+        assert!(matches!(
+            offer_dns(&non_multiple_of_four, xid),
+            Some(Err(DnsError::ResolveFailed(_)))
+        ));
+    }
+}
