@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -99,7 +100,40 @@ func textFrame(reader io.Reader) ([]byte, error) {
 	return payload, err
 }
 
+// Compare the exact DACL returned for a new pipe on this OS. Windows maps
+// generic read/write rights when assigning the DACL, unlike Wine.
+func expectedSecurity(name, sddl string) error {
+	path, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return err
+	}
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return err
+	}
+	attr := windows.SecurityAttributes{SecurityDescriptor: sd}
+	attr.Length = uint32(unsafe.Sizeof(attr))
+	handle, err := windows.CreateNamedPipe(path, windows.PIPE_ACCESS_DUPLEX|windows.FILE_FLAG_FIRST_PIPE_INSTANCE,
+		windows.PIPE_TYPE_BYTE|windows.PIPE_REJECT_REMOTE_CLIENTS, 1, 4096, 4096, 0, &attr)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(handle)
+	return printSecurity(handle)
+}
+
+func printSecurity(handle windows.Handle) error {
+	sd, err := windows.GetSecurityInfo(handle, windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(os.Stdout).Encode(sd.String())
+}
+
 func run(args []string) error {
+	if len(args) == 3 && args[1] == "expected-security" {
+		return expectedSecurity(args[0], args[2])
+	}
 	if len(args) != 2 && len(args) != 4 {
 		return errors.New("expected <pipe> <security|method> [<path> <body>]")
 	}
@@ -110,11 +144,7 @@ func run(args []string) error {
 	defer pipe.Close()
 	encode := json.NewEncoder(os.Stdout)
 	if args[1] == "security" && len(args) == 2 {
-		sd, err := windows.GetSecurityInfo(windows.Handle(pipe.Fd()), windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION)
-		if err != nil {
-			return err
-		}
-		return encode.Encode(sd.String())
+		return printSecurity(windows.Handle(pipe.Fd()))
 	}
 	if len(args) != 4 {
 		return errors.New("expected an HTTP method, path and body")

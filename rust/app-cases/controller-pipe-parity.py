@@ -32,6 +32,12 @@ class Runner:
     def __init__(self, probe, wine):
         self.probe = probe
         self.prefix = [wine] if wine else []
+        self.default_acl = self.access(pipe_name(), "expected-security", DEFAULT_SDDL)
+        self.custom_acl = self.access(pipe_name(), "expected-security", CUSTOM_SDDL)
+        assert self.default_acl and self.custom_acl and self.default_acl != self.custom_acl
+        if wine:
+            assert (self.default_acl, self.custom_acl) == (DEFAULT_SDDL, CUSTOM_SDDL)
+        print(f"Local pipe ACLs {self.default_acl!r}, {self.custom_acl!r}", flush=True)
 
     def path(self, path):
         path = path.resolve()
@@ -114,7 +120,8 @@ def verify(runner, binary, home, *, front_door=False):
         assert response == {
             "status": 200, "body": {"hello": "mihomo"}, "origin": ORIGIN,
         }, response
-        assert runner.access(override, "security") == DEFAULT_SDDL
+        observed = runner.access(override, "security")
+        assert observed == runner.default_acl, (binary, observed, runner.default_acl)
         try:
             runner.access(pipe, "GET", "/", "")
         except subprocess.CalledProcessError:
@@ -141,9 +148,11 @@ def verify(runner, binary, home, *, front_door=False):
             assert REQUEST(second_port, "GET", "/configs")[2]["mode"] == "rule"
 
     with runner.daemon(binary, home / "custom", custom_port, override, sddl=CUSTOM_SDDL, env=env):
-        assert await_result(lambda: runner.access(override, "security")) == CUSTOM_SDDL
+        observed = await_result(lambda: runner.access(override, "security"))
+        assert observed == runner.custom_acl, (binary, observed, runner.custom_acl)
         assert request_pipe(runner, override, "GET", "/configs")["body"]["mode"] == "rule"
-        assert runner.access(override, "security") == CUSTOM_SDDL
+        observed = runner.access(override, "security")
+        assert observed == runner.custom_acl, (binary, observed, runner.custom_acl)
 
     for case_port, label, bad_pipe, sddl in (
         (invalid_path_port, "bad-address", "missing-pipe-prefix", ""),
