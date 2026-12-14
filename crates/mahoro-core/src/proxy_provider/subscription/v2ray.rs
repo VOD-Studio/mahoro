@@ -5,18 +5,18 @@ mod xhttp;
 use std::collections::HashMap;
 
 use super::{
-    BASE64, Definition, Endpoint, QueryValues, go_bool, grpc_options, insert_alpn, insert_text,
-    nonempty, proxy_definition, query_text, query_values, text, unescape, unique_name,
-    websocket_options,
+    Definition, Endpoint, QueryValues, USER_INFO, go_bool, grpc_options, insert_alpn, insert_text,
+    nonempty, proxy_definition, query_pairs, query_text, query_values, text, try_decode_base64,
+    unescape, unique_name, valid_url_escapes, websocket_options,
 };
-use base64::Engine;
 use mahoro_common::structure::DynValue;
 use mahoro_transport::ws::random_user_agent;
+use percent_encoding::{AsciiSet, percent_decode_str, percent_encode};
 use serde::Deserialize;
 use url::form_urlencoded;
 
 pub(super) fn vmess(body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> {
-    match BASE64.decode(body) {
+    match try_decode_base64(body.as_bytes()) {
         Ok(data) => v2rayn(&data, names),
         Err(_) => xray("vmess", body, names),
     }
@@ -37,9 +37,10 @@ fn v2rayn(data: &[u8], names: &mut HashMap<String, usize>) -> Option<Definition>
         ("skip-cert-verify".to_owned(), DynValue::Bool(false)),
     ]);
     for (key, field) in [("server", "add"), ("port", "port"), ("uuid", "id")] {
-        if let Some(value) = values.get(field) {
-            definition.insert(key.to_owned(), value.clone());
-        }
+        definition.insert(
+            key.to_owned(),
+            values.get(field).cloned().unwrap_or(DynValue::Null),
+        );
     }
     definition.insert(
         "alterId".to_owned(),
@@ -91,7 +92,14 @@ fn v2rayn(data: &[u8], names: &mut HashMap<String, usize>) -> Option<Definition>
             definition.insert("ws-opts".to_owned(), DynValue::Map(options));
         }
         "grpc" => {
-            definition.insert("grpc-opts".to_owned(), grpc_options(path));
+            let service = values.get("path").cloned().unwrap_or(DynValue::Null);
+            definition.insert(
+                "grpc-opts".to_owned(),
+                DynValue::Map(Definition::from([(
+                    "grpc-service-name".to_owned(),
+                    service,
+                )])),
+            );
         }
         _ => {}
     }
@@ -103,7 +111,13 @@ fn apply_vmess_early_data(options: &mut Definition, network: &str, path: &str) {
     let Some((path, raw_query)) = without_fragment.split_once('?') else {
         return;
     };
-    let mut query: Vec<_> = form_urlencoded::parse(raw_query.as_bytes()).collect();
+    if !valid_url_escapes(path)
+        || !valid_url_escapes(fragment)
+        || without_fragment.bytes().any(|b| b.is_ascii_control())
+    {
+        return;
+    }
+    let mut query: Vec<_> = query_pairs(raw_query).collect();
     let first = |key| {
         query
             .iter()
@@ -116,23 +130,43 @@ fn apply_vmess_early_data(options: &mut Definition, network: &str, path: &str) {
         set_early_data(options, network, size);
         query.retain(|(name, _)| name != "ed");
         query.sort_by(|(a, _), (b, _)| a.cmp(b));
-        let mut normalized = path.to_owned();
+        let mut normalized = escaped_component(path, false);
         if !query.is_empty() {
             normalized.push('?');
             let encoded = form_urlencoded::Serializer::new(String::new())
                 .extend_pairs(query)
                 .finish();
-            normalized.push_str(&encoded);
+            // Go's QueryEscape keeps tilde and escapes asterisks.
+            normalized.push_str(&encoded.replace('*', "%2A").replace("%7E", "~"));
         }
         if !fragment.is_empty() {
             normalized.push('#');
-            normalized.push_str(fragment);
+            normalized.push_str(&escaped_component(fragment, true));
         }
         options.insert("path".to_owned(), DynValue::String(normalized));
     }
     if let Some(header) = header {
         insert_text(options, "early-data-header-name", &header);
     }
+}
+
+// net/url keeps valid raw escapes, including their original hex case. When any
+// character needs escaping it instead renders the entire decoded component.
+fn escaped_component(value: &str, fragment: bool) -> String {
+    const PATH: &AsciiSet = &USER_INFO.remove(b'/').remove(b':').remove(b'@');
+    const FRAGMENT: &AsciiSet = &PATH
+        .remove(b'!')
+        .remove(b'(')
+        .remove(b')')
+        .remove(b'*')
+        .remove(b'?');
+    if value.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@[]%/".contains(&b) || fragment && b == b'?'
+    }) {
+        return value.to_owned();
+    }
+    let decoded: Vec<_> = percent_decode_str(value).collect();
+    percent_encode(&decoded, if fragment { FRAGMENT } else { PATH }).to_string()
 }
 
 pub(super) fn xray(
@@ -149,7 +183,7 @@ pub(super) fn xray(
     let endpoint;
     let address = if scheme == "vless"
         && original.port.is_empty()
-        && let Ok(authority) = BASE64.decode(original.server.as_bytes())
+        && let Ok(authority) = try_decode_base64(original.server.as_bytes())
     {
         decoded = authority;
         endpoint = Endpoint::parse(std::str::from_utf8(&decoded).ok()?)?;

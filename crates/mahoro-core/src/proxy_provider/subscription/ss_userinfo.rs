@@ -3,7 +3,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::GeneralPurpose;
 
-use super::{SSR_STANDARD_PADDED, SSR_STANDARD_RAW, SSR_URL_RAW};
+use super::{STANDARD_PADDED, STANDARD_RAW, URL_RAW};
 
 pub(super) fn decode(userinfo: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let encoded: Vec<_> = userinfo
@@ -11,9 +11,9 @@ pub(super) fn decode(userinfo: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         .copied()
         .filter(|byte| !matches!(byte, b'\r' | b'\n'))
         .collect();
-    let decoded = SSR_URL_RAW
+    let decoded = URL_RAW
         .decode(&encoded)
-        .unwrap_or_else(|_| decode_prefix(&SSR_STANDARD_PADDED, &encoded));
+        .unwrap_or_else(|_| decode_prefix(&STANDARD_PADDED, &encoded));
     let (method, password) = credentials(&decoded);
     let password = password?;
     if verify_method(method, password) {
@@ -22,7 +22,7 @@ pub(super) fn decode(userinfo: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 
     // The reference tries unpadded Standard Base64 again when method verification fails.
     // Go's decoder retains complete output quanta preceding a malformed input byte.
-    let decoded = decode_prefix(&SSR_STANDARD_RAW, &encoded);
+    let decoded = decode_prefix(&STANDARD_RAW, &encoded);
     let (method, password) = credentials(&decoded);
     Some((method.to_vec(), password.unwrap_or_default().to_vec()))
 }
@@ -75,7 +75,7 @@ fn verify_method(method: &[u8], password: &[u8]) -> bool {
             .copied()
             .filter(|byte| !matches!(byte, b'\r' | b'\n'))
             .collect();
-        SSR_STANDARD_PADDED
+        STANDARD_PADDED
             .decode(encoded)
             .is_ok_and(|key| key.len() >= key_size)
     })

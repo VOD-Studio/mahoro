@@ -19,22 +19,18 @@ use url::Url;
 
 use super::Definition;
 
-const BASE64: GeneralPurpose = GeneralPurpose::new(
-    &alphabet::STANDARD,
-    GeneralPurposeConfig::new()
-        .with_decode_allow_trailing_bits(true)
-        .with_decode_padding_mode(DecodePaddingMode::Indifferent),
-);
+const STANDARD_PADDED: GeneralPurpose =
+    base64_engine(&alphabet::STANDARD, DecodePaddingMode::RequireCanonical);
+const STANDARD_RAW: GeneralPurpose =
+    base64_engine(&alphabet::STANDARD, DecodePaddingMode::RequireNone);
+const URL_PADDED: GeneralPurpose =
+    base64_engine(&alphabet::URL_SAFE, DecodePaddingMode::RequireCanonical);
+const URL_RAW: GeneralPurpose = base64_engine(&alphabet::URL_SAFE, DecodePaddingMode::RequireNone);
 
-const SSR_STANDARD_PADDED: GeneralPurpose =
-    ssr_base64(&alphabet::STANDARD, DecodePaddingMode::RequireCanonical);
-const SSR_STANDARD_RAW: GeneralPurpose =
-    ssr_base64(&alphabet::STANDARD, DecodePaddingMode::RequireNone);
-const SSR_URL_PADDED: GeneralPurpose =
-    ssr_base64(&alphabet::URL_SAFE, DecodePaddingMode::RequireCanonical);
-const SSR_URL_RAW: GeneralPurpose = ssr_base64(&alphabet::URL_SAFE, DecodePaddingMode::RequireNone);
-
-const fn ssr_base64(alphabet: &alphabet::Alphabet, padding: DecodePaddingMode) -> GeneralPurpose {
+const fn base64_engine(
+    alphabet: &alphabet::Alphabet,
+    padding: DecodePaddingMode,
+) -> GeneralPurpose {
     GeneralPurpose::new(
         alphabet,
         GeneralPurposeConfig::new()
@@ -107,9 +103,16 @@ fn decode_base64(bytes: &[u8]) -> Cow<'_, [u8]> {
     } else {
         bytes
     };
-    BASE64
-        .decode(encoded)
-        .map_or(Cow::Borrowed(bytes), Cow::Owned)
+    try_decode_base64(encoded).map_or(Cow::Borrowed(bytes), Cow::Owned)
+}
+
+// Go tries RawStdEncoding and StdEncoding. A partially padded value fails both.
+fn try_decode_base64(encoded: &[u8]) -> Result<Vec<u8>, base64::DecodeError> {
+    if encoded.ends_with(b"=") {
+        STANDARD_PADDED.decode(encoded)
+    } else {
+        STANDARD_RAW.decode(encoded)
+    }
 }
 
 fn valid_url_escapes(body: &str) -> bool {
@@ -210,7 +213,7 @@ fn shadowsocks(body: &str, names: &mut HashMap<String, usize>) -> Option<Definit
     );
     let legacy;
     let endpoint = if endpoint.port.is_empty() {
-        legacy = SSR_STANDARD_RAW.decode(endpoint.server.as_bytes()).ok()?;
+        legacy = STANDARD_RAW.decode(endpoint.server.as_bytes()).ok()?;
         Endpoint::parse(std::str::from_utf8(&legacy).ok()?)?
     } else {
         endpoint
@@ -271,10 +274,10 @@ fn shadowsocks(body: &str, names: &mut HashMap<String, usize>) -> Option<Definit
 fn shadowsocksr(body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> {
     // The outer encoding chooses its padding mode by the original input length.
     let engine = match (body.contains(['-', '_']), body.len().is_multiple_of(4)) {
-        (true, true) => &SSR_URL_PADDED,
-        (true, false) => &SSR_URL_RAW,
-        (false, true) => &SSR_STANDARD_PADDED,
-        (false, false) => &SSR_STANDARD_RAW,
+        (true, true) => &URL_PADDED,
+        (true, false) => &URL_RAW,
+        (false, true) => &STANDARD_PADDED,
+        (false, false) => &STANDARD_RAW,
     };
     let decoded = decode_ssr_field(body, engine)?;
     let decoded = String::from_utf8_lossy(&decoded);
@@ -286,7 +289,7 @@ fn shadowsocksr(body: &str, names: &mut HashMap<String, usize>) -> Option<Defini
     }
     let query = query.replace('+', "-").replace('/', "_");
     let params = first_values(url::form_urlencoded::parse(query.as_bytes()));
-    let decode_raw = |value: &str| decode_ssr_field(value, &SSR_URL_RAW).unwrap_or_default();
+    let decode_raw = |value: &str| decode_ssr_field(value, &URL_RAW).unwrap_or_default();
     let remark = decode_raw(query_text(&params, "remarks"));
     let password = decode_raw(&password.replace('+', "-").replace('/', "_"));
     let mut definition = Definition::from([
@@ -759,12 +762,13 @@ type QueryValues<'a> = HashMap<Cow<'a, str>, Cow<'a, str>>;
 
 fn query_values(link: &Url) -> QueryValues<'_> {
     // Go parses RawQuery separately, skipping an invalid field and reading the rest.
-    let fields = link
-        .query()
-        .unwrap_or_default()
-        .split('&')
-        .filter(|field| !field.contains(';') && valid_url_escapes(field));
-    first_values(fields.flat_map(|field| url::form_urlencoded::parse(field.as_bytes())))
+    first_values(query_pairs(link.query().unwrap_or_default()))
+}
+
+fn query_pairs(raw: &str) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
+    raw.split('&')
+        .filter(|field| !field.contains(';') && valid_url_escapes(field))
+        .flat_map(|field| url::form_urlencoded::parse(field.as_bytes()))
 }
 
 fn first_values<'a>(
@@ -821,6 +825,13 @@ mod tests {
     fn xhttp_share_links_match_the_pinned_extra_and_download_options() {
         check_vectors(include_str!(
             "../../../../rust/app-cases/fixtures/subscription-xhttp-vectors.jsonl"
+        ));
+    }
+
+    #[test]
+    fn v2rayn_links_preserve_raw_fields_and_normalize_valid_websocket_queries() {
+        check_vectors(include_str!(
+            "../../../../rust/app-cases/fixtures/subscription-v2rayn-vectors.jsonl"
         ));
     }
 

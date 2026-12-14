@@ -571,10 +571,14 @@ rules: ["MATCH,DIRECT"]
         values.update(options)
         return b"vmess://" + base64.b64encode(json.dumps(values, ensure_ascii=False).encode())
 
+    partial = next(encoded[:-1] for suffix in ("", "x", "xx")
+                   if (encoded := link("Partial" + suffix, raw_tcp)).endswith(b"=="))
     feed = b"\n".join([
         link("直连 VMess", raw_tcp, scy="aes-128-gcm", net="tcp"),
         link("WebSocket VMess", str(websocket), net="ws", host="proxy.test", path="/bridge?ed=2048&mode=test"),
         link("Upgrade VMess", str(websocket), net="httpupgrade", path="/bridge?ed=64"),
+        link("Filtered query", str(websocket), net="ws", path="/bridge?ed=%ZZ&ed=0;ignored=true&ed=32"),
+        partial,
         b"vmess://bm90LWpzb24=",
     ])
     server = http.server.ThreadingHTTPServer((LOOPBACK, 0), SubscriptionFeed)
@@ -600,7 +604,7 @@ proxy-groups:
 rules: ["MATCH,choose"]
 """
         with daemon(binary, config, ctl, mixed) as home:
-            names = ["直连 VMess", "WebSocket VMess", "Upgrade VMess"]
+            names = ["直连 VMess", "WebSocket VMess", "Upgrade VMess", "Filtered query"]
             cases["HTTP provider loads Base64 JSON share links"] = provider_state(ctl, "nodes", names)
             assert (home / "vmess-cache.txt").read_bytes() == base64.b64encode(feed)
             for name in names:
