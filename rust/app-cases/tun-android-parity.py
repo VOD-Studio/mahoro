@@ -12,6 +12,7 @@ import tempfile
 CASES = Path(__file__).resolve().parent
 ROOT = CASES.parents[1]
 transparent = runpy.run_path(str(CASES / "android-transparent-parity.py"))
+MODES = ("startup", "patch", "device", "gso", "packages", "route", "users", "exclude-users")
 
 
 def main():
@@ -21,7 +22,7 @@ def main():
     parser.add_argument("--original", type=Path, required=True)
     parser.add_argument("--build", type=Path)
     parser.add_argument("--front-door", type=Path)
-    parser.add_argument("--case", action="append", choices=("startup", "patch", "device", "gso", "packages"))
+    parser.add_argument("--case", action="append", choices=MODES)
     parser.add_argument("--cmfa", action="store_true", help="test the embedded controller policy")
     parser.add_argument("--library", type=Path, help="libmahoro_cli.so built with android-cmfa")
     parser.add_argument("--android-jar", type=Path, help="Android SDK platform android.jar for JNI")
@@ -59,7 +60,7 @@ def main():
             return install(path, name)
 
         peer, driver = build("transparent"), build("tun")
-        modes = ("cmfa",) if args.cmfa else (args.case or ("startup", "patch", "device", "gso", "packages"))
+        modes = ("cmfa",) if args.cmfa else (args.case or MODES)
         candidates = []
         for flavor, path in (("go", args.original), ("native", args.build), ("front", args.front_door)):
             if path:

@@ -575,19 +575,19 @@ fn apply_platform_options(
                 .interface_name
                 .as_deref()
                 .filter(|name| !name.is_empty());
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             let automatic = configured
                 .is_none()
                 .then(|| crate::interfaces::auto_detect::find_interface(peer))
                 .flatten();
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             let configured = configured.or(automatic.as_deref());
             if let Some(iface) = configured {
                 sock.bind_device(Some(iface.as_bytes()))?;
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = peer;
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "fuchsia")))]
     let _ = (sock, opts, bind_interface, apply_mark);

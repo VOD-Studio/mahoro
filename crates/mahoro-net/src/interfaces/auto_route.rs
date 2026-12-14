@@ -1,5 +1,7 @@
 //! Linux TUN routing policy and ownership of the entries it installs.
 
+#[cfg(any(target_os = "android", test))]
+pub mod android;
 mod prefixes;
 mod uid;
 

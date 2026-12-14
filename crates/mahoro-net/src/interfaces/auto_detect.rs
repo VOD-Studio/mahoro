@@ -45,7 +45,9 @@ impl InterfaceMonitor {
         bind_outbound: bool,
         on_change: impl Fn(Option<&str>) + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        let groups = (libc::RTMGRP_LINK | libc::RTMGRP_IPV4_ROUTE | libc::RTMGRP_IPV6_ROUTE) as u32;
+        // Linux UAPI RTMGRP_LINK, RTMGRP_IPV4_ROUTE and RTMGRP_IPV6_ROUTE.
+        // The Android libc crate does not expose these group constants.
+        let groups = 0x001 | 0x040 | 0x400;
         let updates = route_socket(groups)?;
         let finder = Arc::new(Finder {
             tun_name,

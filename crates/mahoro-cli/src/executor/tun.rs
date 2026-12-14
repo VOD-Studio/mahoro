@@ -9,7 +9,7 @@ mod resolved_dns;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::ops::RangeInclusive;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
@@ -19,9 +19,9 @@ use std::time::Duration;
 use ipnet::IpNet;
 use mahoro_api::RunningTunConfig;
 use mahoro_common::constant::LogLevel;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use mahoro_common::structure::parse_go_uint32;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use mahoro_core::config::quote_diagnostic;
 use mahoro_core::config::{
     DEFAULT_TUN_DEVICE, DEFAULT_TUN_MTU, NamedTunConfig, RawConfig, RawTun, check_dns_mode,
@@ -31,7 +31,7 @@ use mahoro_inbound::tun::{Congestion, CurrentTunnel, TunListener, TunOptions};
 use mahoro_inbound::tunnel::TunnelRoute;
 #[cfg(target_os = "linux")]
 use mahoro_net::dialer::TunDialMark;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use mahoro_net::interfaces::{
     auto_detect::InterfaceMonitor,
     auto_route::{
@@ -184,11 +184,11 @@ impl NamedTunListeners {
 }
 
 struct TunRuntime {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     routing: Option<TunRouting>,
     #[cfg(target_os = "linux")]
     redirect: Option<redirect::Redirect>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     interface_monitor: Option<InterfaceMonitor>,
     #[cfg(target_os = "linux")]
     _dial_mark: Option<TunDialMark>,
@@ -203,15 +203,17 @@ impl TunRuntime {
         live: watch::Receiver<Arc<Live>>,
     ) -> Result<(Self, String), String> {
         let mut options = listener_options(tun, inet4, route)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let filters = RouteFilters::parse(tun)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "android", not(feature = "android-cmfa")))]
+        let filters = filters.with_android_packages(tun, &live).await?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         validate_mac_filters(tun)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(error) = redirect_config_error(tun, &live.borrow().running.raw) {
             return Err(error);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let marks = marked_redirect(tun)
             .then(|| {
                 TunRedirectMarks::new(
@@ -242,8 +244,8 @@ impl TunRuntime {
             &options,
             Arc::new(move || active.borrow().running.tunnel.clone()),
         )?;
-        #[cfg(target_os = "linux")]
-        let (routing, interface_monitor, redirect) = {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let (routing, interface_monitor) = {
             let monitor = if tun.auto_route || tun.auto_detect_interface {
                 let active = live.clone();
                 let notify = move |name: Option<&str>| {
@@ -296,33 +298,27 @@ impl TunRuntime {
             } else {
                 None
             };
-            let redirect = if tun.auto_redirect {
-                match redirect::Redirect::start(
-                    tun,
-                    &listener,
-                    &options,
-                    &filters,
-                    marks,
-                    live.clone(),
-                )
+            (routing, monitor)
+        };
+        #[cfg(target_os = "linux")]
+        let redirect = if tun.auto_redirect {
+            match redirect::Redirect::start(tun, &listener, &options, &filters, marks, live.clone())
                 .await
-                {
-                    Ok(redirect) => Some(redirect),
-                    Err(error) => {
-                        if let Some(routing) = routing {
-                            routing.close();
-                        }
-                        if let Some(monitor) = monitor {
-                            monitor.close().await;
-                        }
-                        listener.close().await;
-                        return Err(error);
+            {
+                Ok(redirect) => Some(redirect),
+                Err(error) => {
+                    if let Some(routing) = routing {
+                        routing.close();
                     }
+                    if let Some(monitor) = interface_monitor {
+                        monitor.close().await;
+                    }
+                    listener.close().await;
+                    return Err(error);
                 }
-            } else {
-                None
-            };
-            (routing, monitor, redirect)
+            }
+        } else {
+            None
         };
         if !tun.auto_detect_interface {
             live.borrow().running.tunnel.resolver().reset_connections();
@@ -344,9 +340,9 @@ impl TunRuntime {
             tun.dns_mode,
         );
         let active = Self {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             routing,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             interface_monitor,
             #[cfg(target_os = "linux")]
             _dial_mark: dial_mark,
@@ -362,11 +358,11 @@ impl TunRuntime {
         if let Some(redirect) = self.redirect {
             redirect.close().await;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(routing) = self.routing {
             routing.close();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(monitor) = self.interface_monitor {
             monitor.close().await;
         }
@@ -374,7 +370,7 @@ impl TunRuntime {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn validate_mac_filters(tun: &RawTun) -> Result<(), String> {
     for (field, addresses) in [
         ("include_mac_address", &tun.include_mac_address),
@@ -395,7 +391,7 @@ fn validate_mac_filters(tun: &RawTun) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn mac_address_digits(address: &str) -> Option<usize> {
     let bytes = address.as_bytes();
     let (separator, width) = match (bytes.get(2), bytes.get(4)) {
@@ -449,13 +445,14 @@ fn duplicate_descriptor(fd: i64) -> std::io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 struct TunRouting {
+    #[cfg(target_os = "linux")]
     dns: Option<ResolvedDns>,
     routes: Option<TunRoutes>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl TunRouting {
     fn start(
         listener: &TunListener,
@@ -471,6 +468,7 @@ impl TunRouting {
         } else {
             None
         };
+        #[cfg(target_os = "linux")]
         let dns = ResolvedDns::apply(
             listener.name(),
             &tun.dns_mode,
@@ -479,7 +477,11 @@ impl TunRouting {
             &options.inet6_address,
         )
         .map_err(|error| std::io::Error::other(format!("set search domain: {error}")))?;
-        Ok(Self { dns, routes })
+        Ok(Self {
+            #[cfg(target_os = "linux")]
+            dns,
+            routes,
+        })
     }
 
     fn install_routes(
@@ -535,6 +537,7 @@ impl TunRouting {
     }
 
     fn close(self) {
+        #[cfg(target_os = "linux")]
         drop(self.dns);
         if let Some(routes) = self.routes
             && let Err(error) = routes.close()
@@ -564,7 +567,7 @@ fn same_listener(last: &RawTun, requested: &RawTun) -> bool {
     compared(last) == compared(requested)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 struct RouteFilters {
     include_uids: Vec<RangeInclusive<u32>>,
     exclude_uids: Vec<RangeInclusive<u32>>,
@@ -572,8 +575,32 @@ struct RouteFilters {
     exclude_destination_ports: Vec<RangeInclusive<u16>>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl RouteFilters {
+    #[cfg(all(target_os = "android", not(feature = "android-cmfa")))]
+    async fn with_android_packages(
+        mut self,
+        tun: &RawTun,
+        live: &watch::Receiver<Arc<Live>>,
+    ) -> Result<Self, String> {
+        use mahoro_net::interfaces::auto_route::android::AndroidSelectors;
+
+        let users = tun.include_android_user.clone();
+        let include = tun.include_package.clone();
+        let exclude = tun.exclude_package.clone();
+        let selectors =
+            tokio::task::spawn_blocking(move || AndroidSelectors::load(&users, &include, &exclude))
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| format!("build android rules: read packages list: {error}"))?;
+        for message in selectors.diagnostics {
+            log(&live.borrow().running.raw, LogLevel::Warning, &message);
+        }
+        self.include_uids.extend(selectors.include);
+        self.exclude_uids.extend(selectors.exclude);
+        Ok(self)
+    }
+
     fn parse(tun: &RawTun) -> Result<Self, String> {
         Ok(Self {
             include_uids: number_ranges(&tun.include_uid, &tun.include_uid_range, |uid| uid)
@@ -596,7 +623,7 @@ impl RouteFilters {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn number_ranges<T: Copy>(
     values: &[T],
     ranges: &[String],
@@ -626,7 +653,7 @@ fn number_ranges<T: Copy>(
     Ok(result)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn route_prefixes(fields: [&[String]; 3]) -> std::io::Result<Vec<IpNet>> {
     fields
         .into_iter()
@@ -736,7 +763,7 @@ fn log(raw: &RawConfig, level: LogLevel, message: &str) {
 }
 
 /// Validates Linux policy indices before the daemon can install its TUN routes.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn validate_route_indices(tun: &RawTun) -> Result<(), String> {
     if !tun.enable || tun.file_descriptor != 0 {
         return Ok(());
@@ -755,12 +782,10 @@ pub(crate) fn ensure_supported(tun: &RawTun, raw: &RawConfig) -> Result<(), Stri
     if !tun.enable {
         return Ok(());
     }
-    let android_device = cfg!(target_os = "android")
-        && (tun.file_descriptor != 0 || !(tun.auto_route || tun.auto_detect_interface));
-    if !cfg!(target_os = "linux") && !android_device {
+    if !cfg!(any(target_os = "linux", target_os = "android")) {
         return Err("TUN is unavailable on this platform".to_owned());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     validate_route_indices(tun)?;
     if tun.auto_redirect && redirect_config_error(tun, raw).is_none() && !supports_redirect() {
         return Err("TUN auto-redirect is unavailable".to_owned());
@@ -796,7 +821,7 @@ fn supports_redirect() -> bool {
     false
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn marked_redirect(tun: &RawTun) -> bool {
     tun.auto_redirect
         && (!tun.route_address_set.is_empty() || !tun.route_exclude_address_set.is_empty())

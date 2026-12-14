@@ -122,7 +122,7 @@ impl TunDevice {
     }
 
     /// The kernel index of the open interface.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn index(&self) -> u32 {
         self.device.index()
     }

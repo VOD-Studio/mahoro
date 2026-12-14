@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net"
@@ -13,8 +14,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -70,6 +73,80 @@ func routeToTun(name string) {
 		// reach the synthetic peer directly over its isolated Ethernet pair.
 		ip("-"+p.version, "route", "add", p.target, "dev", name, "table", "188")
 		ip("-"+p.version, "rule", "add", "priority", "300", "from", p.source, "to", p.target, "lookup", "188")
+	}
+}
+
+func ordinaryPackage() (int, string) {
+	// Use the platform XML decoder as an independent source of per-image
+	// application IDs. Do not start or send traffic as an installed app.
+	list, err := exec.Command("/system/bin/abx2xml", "/data/system/packages.xml", "-").Output()
+	check(err)
+	decoder := xml.NewDecoder(bytes.NewReader(list))
+	for {
+		token, err := decoder.Token()
+		check(err)
+		entry, ok := token.(xml.StartElement)
+		if !ok || entry.Name.Local != "package" {
+			continue
+		}
+		var name string
+		var id int
+		for _, attr := range entry.Attr {
+			switch attr.Name.Local {
+			case "name":
+				name = attr.Value
+			case "userId":
+				id, err = strconv.Atoi(attr.Value)
+				check(err)
+			}
+		}
+		if id >= 10000 && name != "" {
+			return id, name
+		}
+	}
+}
+
+// Give the private network a default table like Android's. No more specific
+// route in the main table should take priority over the TUN's test routes.
+func defaultNetwork() {
+	for _, link := range []struct{ version, source, prefix string }{
+		{"-4", "198.18.0.1", "198.18.0.0/24"},
+		{"-6", "fd00:27e::1", "fd00:27e::/64"},
+	} {
+		ip(link.version, "route", "add", "table", "189", "default", "dev", "proxy0", "src", link.source)
+		ip(link.version, "rule", "add", "priority", "22000", "fwmark", "0/0xffff", "lookup", "189")
+		ip(link.version, "route", "del", link.prefix, "dev", "proxy0")
+	}
+}
+
+func verifyPolicy(enabled bool, selected map[int]bool) {
+	uidRange := regexp.MustCompile(`uidrange (\d+)-(\d+)`)
+	for _, p := range pairs {
+		family := "-" + p.version
+		rules := ip(family, "rule", "show")
+		if !enabled {
+			if strings.Contains(rules, "lookup 188") || strings.Contains(rules, "goto 9010") {
+				panic("stale TUN rules: " + rules)
+			}
+			continue
+		}
+		routes := ip(family, "route", "show", "table", "188")
+		if !strings.Contains(routes, p.target) || !strings.Contains(routes, "dev "+configured) {
+			panic("missing peer route: " + routes)
+		}
+		for uid, include := range selected {
+			bypass := false
+			for _, match := range uidRange.FindAllStringSubmatch(rules, -1) {
+				from, err := strconv.Atoi(match[1])
+				check(err)
+				to, err := strconv.Atoi(match[2])
+				check(err)
+				bypass = bypass || (from <= uid && uid <= to)
+			}
+			if include == bypass {
+				panic(fmt.Sprintf("uid %d expected include=%v: %s", uid, include, rules))
+			}
+		}
 	}
 }
 
@@ -250,7 +327,9 @@ func main() {
 	}
 	home, binary, flavor, mode := os.Args[1], os.Args[2], os.Args[3], os.Args[4]
 	embedded = mode == "c" || mode == "jni"
-	managed = mode == "device" || mode == "gso" || mode == "packages"
+	automatic := mode == "route" || mode == "users" || mode == "exclude-users"
+	managed = mode == "device" || mode == "gso" || mode == "packages" || automatic
+	selected := map[int]bool{0: false, 2000: true, 2001: false, 102000: false, 202000: false}
 	var files []*os.File
 	if !managed {
 		channel := openTun()
@@ -282,11 +361,38 @@ func main() {
 		config["dns"] = map[string]any{"fake-ip-range": pairs[0].source + "/16"}
 		tun := config["tun"].(map[string]any)
 		tun["file-descriptor"], tun["gso"] = 0, mode == "gso"
-		if mode == "packages" {
+		if automatic {
+			defaultNetwork()
+			tun["auto-route"] = true
+			tun["iproute2-table-index"] = 188
+			tun["route-address"] = []string{pairs[0].target + "/32", pairs[1].target + "/128"}
+			if mode == "route" {
+				tun["include-uid"] = []int{2000}
+			} else {
+				id, name := ordinaryPackage()
+				tun["include-android-user"] = []int{1, 0, 1}
+				selected[102000] = true
+				selected[id], selected[100000+id] = mode == "users", mode == "users"
+				if mode == "users" {
+					tun["include-package"] = []string{"android.uid.shell", name, name}
+				} else {
+					tun["exclude-uid"] = []int{0}
+					tun["exclude-package"] = []string{"android.uid.system", name}
+					selected[1000], selected[101000], selected[2001] = false, false, true
+				}
+			}
+		}
+		if mode == "packages" || automatic {
 			config["find-process-mode"] = "strict"
 			config["rules"] = []string{"PROCESS-NAME,android.uid.shell,DIRECT", "MATCH,REJECT"}
 			exchange = func() {
+				if automatic {
+					verifyPolicy(true, selected)
+				}
 				for _, uid := range []int{2000, 102000} {
+					if automatic && !selected[uid] {
+						continue
+					}
 					command := exec.Command(os.Args[0], "actor", strconv.Itoa(uid), "android.uid.shell")
 					command.Stdout, command.Stderr = os.Stdout, os.Stderr
 					check(command.Run())
@@ -373,7 +479,7 @@ func main() {
 		// provider and switching the tunnel from Inner to Running.
 		time.Sleep(100 * time.Millisecond)
 	}
-	if managed {
+	if managed && !automatic {
 		routeToTun(configured)
 	}
 	exchange()
@@ -397,6 +503,9 @@ func main() {
 		}
 		required("PATCH", "configs", action(false, fd), 204)
 		state(false)
+		if automatic {
+			verifyPolicy(false, selected)
+		}
 		if !managed && flavor != "go" {
 			required("PATCH", "configs", action(true, 4), 204)
 			state(false)
