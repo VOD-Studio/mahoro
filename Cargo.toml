@@ -4,6 +4,7 @@ exclude = [
     "rust/app",
     "rust/units",
     "vendor/crabtables",
+    "vendor/geiserx-ts-control",
     "vendor/geiserx-ts-netstack-smoltcp-core",
     "vendor/h2",
     "vendor/h3",
@@ -75,6 +76,8 @@ strip = "symbols"
 panic = "abort"
 
 [patch.crates-io]
+# Preserve HTTPS resolver URLs in the private Tailscale control map.
+geiserx_ts_control = { path = "vendor/geiserx-ts-control" }
 # Give Tailscale and EasyTier separate smoltcp assembler limits.
 geiserx_ts_netstack_smoltcp_core = { path = "vendor/geiserx-ts-netstack-smoltcp-core" }
 # Keep TCP data packets within small IPv4 tunnel MTUs.

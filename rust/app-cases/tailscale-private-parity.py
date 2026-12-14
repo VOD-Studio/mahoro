@@ -395,23 +395,32 @@ def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, pr
                     assert key_file.read_bytes() == old_keys
             print(f"{label}: same-config reload preserved live TCP/UDP and admitted new TCP/DNS", flush=True)
 
-        if label != "original" and not recursive_dns:
-            dns_query(dns, "ordinary.outside.test", 1, rcode=2)
+        if label != "original":
             if split_logs:
                 before = [log.read_text() for log in split_logs]
                 for name in [
-                    "forward.notsplit.mahoro.test",
-                    f"forward.outside.{SPLIT_DOMAIN}",
                     f"forward.encrypted.{SPLIT_DOMAIN}",
                     f"forward.invalid.{SPLIT_DOMAIN}",
-                    *([f"forward.outside.{SEARCH_SPLIT_DOMAIN}",
-                       f"forward.invalid.{SEARCH_SPLIT_DOMAIN}"] if search_split else []),
+                    *([f"forward.invalid.{SEARCH_SPLIT_DOMAIN}"] if search_split else []),
                 ]:
                     dns_query(dns, name, 1, rcode=2)
                     dns_query(dns, name, 16, rcode=2)
                 dns_query(dns, seed_name, 16, rcode=2)
-                assert [log.read_text() for log in split_logs] == before, "wrong tailnet resolver contacted"
                 assert not select.select(host_dns, [], [], 0.1)[0], "host split/global DNS was contacted"
+                # Explicit LAN resolvers are reachable through host sockets. Close
+                # the probes to exercise connection refusal without a DNS timeout.
+                for listener in host_dns:
+                    listener.close()
+                for name in [
+                    *([] if recursive_dns else ["forward.notsplit.mahoro.test"]),
+                    f"forward.outside.{SPLIT_DOMAIN}",
+                    *([f"forward.outside.{SEARCH_SPLIT_DOMAIN}"] if search_split else []),
+                ]:
+                    dns_query(dns, name, 1, rcode=2)
+                    dns_query(dns, name, 16, rcode=2)
+                assert [log.read_text() for log in split_logs] == before, "wrong tailnet resolver contacted"
+            if not recursive_dns:
+                dns_query(dns, "ordinary.outside.test", 1, rcode=2)
             assert not select.select([host_udp], [], [], 0.1)[0], "host bootstrap DNS was contacted"
             print(f"{label}: off-authority DNS failed without looping through host bootstrap", flush=True)
     assert not fallback.exists() or not fallback.read_text().strip(), (label, fallback.read_text())

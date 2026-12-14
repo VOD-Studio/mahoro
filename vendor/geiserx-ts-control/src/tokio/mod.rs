@@ -1,0 +1,53 @@
+pub use client::{AsyncControlClient, ControlHandle, LoginFlags, LoginPermit, SubmitError};
+use connect::connect;
+pub use connect::{
+    CONTROL_PROTOCOL_VERSION, fetch_control_key, read_challenge_packet, upgrade_ts2021,
+};
+pub use fold::{
+    ControlKnobs, DerpHomeParams, DisplayMessage, FilterChunk, FoldedDerpMap, FoldedMap,
+    GoDerpNode, GoDerpRegion, PacketFilterRules, PeerMap, resolve_peer_overlap,
+};
+pub use id_token::{IdTokenError, fetch_id_token};
+pub use logout::{LogoutError, LogoutInternalErrorKind, logout};
+pub use map_stream::{FilterUpdate, NetmapFrameDecoder, PeerUpdate, StateUpdate};
+pub use netmap_cache::{
+    NETMAP_CACHE_FILE, NODE_ATTR_CACHE_NETWORK_MAPS, NODE_ATTR_DISABLE_CACHE_NETWORK_MAPS,
+    NetmapCache, TKA_CHAIN_CACHE_FILE, netmap_caching_enabled,
+};
+pub use netmap_cache_writer::{NetmapCacheAck, NetmapCacheWriter};
+pub use rate_limit::wait_retry_after;
+use register::register;
+pub use status::{
+    AuthFailure, AuthKind, AuthOutcome, ControlTimeSample, Epoch, FoldCursor, LoginGen, MapChange,
+    MapUpdate, Persist, SessionId, SessionOpen, Sideband, Status, StatusError, StatusReceiver,
+    StatusSource,
+};
+// `set_dns` is a generic control RPC. It is exposed unconditionally because the `tailscale` facade
+// surfaces it as `Device::set_dns` (Go `LocalClient.SetDNS`), independent of the `acme` feature;
+// the (feature-gated) ACME DNS-01 engine is a second caller, not the only one.
+pub use set_dns::{SetDnsError, SetDnsInternalErrorKind, set_dns};
+pub use tka_mutation::{tka_disable, tka_init_begin, tka_init_finish, tka_submit_signature};
+pub use tka_sync::{
+    TkaSyncError, TkaSyncInternalErrorKind, tka_bootstrap, tka_sync_offer, tka_sync_send,
+};
+
+mod client;
+mod connect;
+#[cfg(test)]
+mod fake_control;
+mod fold;
+mod id_token;
+mod logout;
+mod map_stream;
+mod map_watchdog;
+mod netmap_aggregate;
+mod netmap_cache;
+mod netmap_cache_writer;
+mod ping;
+mod prefixed_reader;
+mod rate_limit;
+mod register;
+mod set_dns;
+mod status;
+mod tka_mutation;
+mod tka_sync;

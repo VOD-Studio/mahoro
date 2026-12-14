@@ -28,6 +28,7 @@ use crate::adapter::{
     ProxyType, TrackedDatagram, with_remote_ip,
 };
 
+mod doh;
 mod split_dns;
 
 const FIRST_EPHEMERAL_PORT: u16 = 49152;
@@ -244,6 +245,7 @@ impl Tailscale {
 
 struct RunningDevice {
     node: Option<(Device, File)>,
+    doh: doh::Clients,
     ports: Arc<Mutex<Ports>>,
 }
 
@@ -280,6 +282,7 @@ impl RunningDevice {
             .map_err(io::Error::other)?;
         let mut runtime = Self {
             node: Some((device, directory_lock)),
+            doh: doh::Clients::default(),
             ports: Arc::new(Mutex::new(Ports {
                 next: FIRST_EPHEMERAL_PORT,
                 active: HashSet::new(),
@@ -418,7 +421,9 @@ impl RunningDevice {
     ) -> io::Result<bool> {
         if split_dns::split_resolvers(config, name).is_none_or(|resolvers| resolvers.is_empty())
             || config.routes.iter().any(|(zone, resolvers)| {
-                resolvers.is_empty() && Name::from_ascii(zone).is_ok_and(|zone| zone.zone_of(name))
+                resolvers.is_empty()
+                    && !config.https_routes.contains_key(zone)
+                    && Name::from_ascii(zone).is_ok_and(|zone| zone.zone_of(name))
             })
             || config
                 .extra_records

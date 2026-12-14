@@ -1,0 +1,261 @@
+//! DNS-over-HTTPS for Tailscale's known endpoints. All bootstrap addresses
+//! come from the pinned publicdns table, without resolving the server name.
+
+use std::future::{Ready, ready};
+use std::io;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::num::NonZeroUsize;
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::Bytes;
+use hickory_proto::op::Message;
+use http::{Request, StatusCode, Uri, header};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::{HttpConnector, dns::Name};
+use hyper_util::rt::{TokioExecutor, TokioTimer};
+use lru::LruCache;
+use mahoro_tls::ca::{default_crypto_provider, system_trust_roots};
+use tower_service::Service;
+
+const MEDIA_TYPE: &str = "application/dns-message";
+// version.Long() from the pinned Mihomo build.
+const USER_AGENT: &str = "tailscaled/1.102.3-dev20261111-t0455d0d28";
+const NEXT_DNS: &str = "https://dns.nextdns.io/";
+const CONTROL_D: &str = "https://dns.controld.com/";
+
+struct Provider {
+    url: &'static str,
+    ips: Vec<IpAddr>,
+}
+
+// Generated from KnownDoHPrefixes and DoHIPsOfBase in the pinned
+// github.com/metacubex/tailscale/net/dns/publicdns at ff0ecd818181.
+static KNOWN: LazyLock<Vec<Provider>> = LazyLock::new(|| {
+    include_str!("known_doh.txt")
+        .lines()
+        .map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            Provider {
+                url: fields.next().expect("known resolver endpoint"),
+                ips: fields
+                    .map(|ip| ip.parse().expect("known resolver IP"))
+                    .collect(),
+            }
+        })
+        .collect()
+});
+
+fn addresses(url: &str) -> Option<Vec<IpAddr>> {
+    if let Some(provider) = KNOWN.iter().find(|entry| entry.url == url) {
+        return Some(provider.ips.clone());
+    }
+    if let Some(rest) = url.strip_prefix(NEXT_DNS) {
+        let profile = rest.split(['/', '?']).next()?;
+        if profile.is_empty()
+            || profile.len() > 24
+            || !profile.len().is_multiple_of(2)
+            || !profile.bytes().all(|digit| digit.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let id = u128::from_str_radix(profile, 16).ok()?;
+        return Some(vec![
+            IpAddr::from([45, 90, 28, 0]),
+            IpAddr::from([45, 90, 30, 0]),
+            Ipv6Addr::from_bits((0x2a07_a8c0u128 << 96) | id).into(),
+            Ipv6Addr::from_bits((0x2a07_a8c1u128 << 96) | id).into(),
+        ]);
+    }
+    url.starts_with(CONTROL_D).then(|| {
+        vec![
+            IpAddr::from([76, 76, 2, 22]),
+            IpAddr::from([76, 76, 10, 22]),
+            Ipv6Addr::new(0x2606, 0x1a40, 0, 0, 0, 0, 0, 0x22).into(),
+            Ipv6Addr::new(0x2606, 0x1a40, 1, 0, 0, 0, 0, 0x22).into(),
+        ]
+    })
+}
+
+/// Return the encrypted endpoint and whether plaintext fallback is disabled.
+pub(super) fn upgrade(ip: IpAddr) -> Option<(String, bool)> {
+    if let Some(provider) = KNOWN.iter().find(|entry| entry.ips.contains(&ip)) {
+        return Some((provider.url.to_owned(), false));
+    }
+    let IpAddr::V6(ip) = ip else { return None };
+    let [first, second, third, ..] = ip.segments();
+    if first != 0x2a07 || !matches!(second, 0xa8c0 | 0xa8c1) || third >= 0x8000 {
+        return None;
+    }
+    let id = ip.to_bits() & ((1u128 << 96) - 1);
+    let width = ((128 - id.leading_zeros()) as usize).div_ceil(8) * 2;
+    let url = if id == 0 {
+        NEXT_DNS.to_owned()
+    } else {
+        format!("{NEXT_DNS}{id:0width$x}")
+    };
+    Some((url, true))
+}
+
+#[derive(Clone)]
+struct Bootstrap(Vec<SocketAddr>);
+
+impl Service<Name> for Bootstrap {
+    type Response = std::vec::IntoIter<SocketAddr>;
+    type Error = io::Error;
+    type Future = Ready<io::Result<Self::Response>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: Name) -> Self::Future {
+        ready(Ok(self.0.clone().into_iter()))
+    }
+}
+
+type Https = Client<HttpsConnector<HttpConnector<Bootstrap>>, Full<Bytes>>;
+
+fn client(url: &str) -> io::Result<Https> {
+    let addresses =
+        addresses(url).ok_or_else(|| super::unsupported("unknown Tailscale DoH endpoint"))?;
+    let resolver = Bootstrap(
+        addresses
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, 443))
+            .collect(),
+    );
+    let mut tcp = HttpConnector::new_with_resolver(resolver);
+    tcp.enforce_http(false);
+    let config = rustls::ClientConfig::builder_with_provider(default_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(io::Error::other)?
+        .with_root_certificates(system_trust_roots())
+        .with_no_client_auth();
+    let connector = HttpsConnectorBuilder::new()
+        .with_tls_config(config)
+        .https_only()
+        .enable_http1()
+        .enable_http2()
+        .wrap_connector(tcp);
+    Ok(Client::builder(TokioExecutor::new())
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(Duration::from_secs(10))
+        .pool_max_idle_per_host(1)
+        .build(connector))
+}
+
+pub(super) struct Clients(Mutex<LruCache<String, Https>>);
+
+impl Default for Clients {
+    fn default() -> Self {
+        Self(Mutex::new(LruCache::new(NonZeroUsize::new(32).unwrap())))
+    }
+}
+
+impl Clients {
+    pub(super) async fn exchange(&self, url: &str, wire: &[u8]) -> io::Result<Message> {
+        let http = {
+            let mut clients = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(cached) = clients.get(url) {
+                cached.clone()
+            } else {
+                let fresh = client(url)?;
+                clients.put(url.to_owned(), fresh.clone());
+                fresh
+            }
+        };
+        let uri = url.parse::<Uri>().map_err(io::Error::other)?;
+        let request = Request::post(uri)
+            .header(header::ACCEPT, MEDIA_TYPE)
+            .header(header::CONTENT_TYPE, MEDIA_TYPE)
+            .header(header::USER_AGENT, USER_AGENT)
+            .body(Full::new(Bytes::copy_from_slice(wire)))
+            .map_err(io::Error::other)?;
+        let response = http.request(request).await.map_err(io::Error::other)?;
+        if response.status() != StatusCode::OK
+            || response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .is_none_or(|value| value != MEDIA_TYPE)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Tailscale DoH response",
+            ));
+        }
+        let body = Limited::new(response.into_body(), usize::from(u16::MAX))
+            .collect()
+            .await
+            .map_err(io::Error::other)?
+            .to_bytes();
+        Message::from_vec(&body).map_err(io::Error::other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_urls_keep_headscale_parameters_without_double_decoding() {
+        let frame = br#"{
+            "DNSConfig": {
+                "Resolvers":[{"Addr":"https://dns.google/dns-query"}],
+                "Routes":{
+                    "Profile.TEST.":[{"Addr":"https://dns.nextdns.io/abc123?a=1\u0026b=2\u0026c=3"}],
+                    "blocked.test":null
+                }
+            },
+            "Unrelated":"\\u0026"
+        }"#;
+        let mut decoder = ts_control::NetmapFrameDecoder::default();
+        let normalized = decoder.decompress(frame).unwrap();
+        let normalized = std::str::from_utf8(&normalized).unwrap();
+        assert!(normalized.contains(r#""Unrelated":"\\u0026""#));
+        let config = decoder.state_update(frame).unwrap().dns_config.unwrap();
+        assert_eq!(config.https_resolvers, ["https://dns.google/dns-query"]);
+        assert_eq!(
+            config.https_routes["profile.test"],
+            ["https://dns.nextdns.io/abc123?a=1&b=2&c=3"]
+        );
+        assert!(config.routes["blocked.test"].is_empty());
+        assert!(!config.https_routes.contains_key("blocked.test"));
+    }
+
+    #[test]
+    fn all_pinned_dns_addresses_upgrade_to_their_own_provider() {
+        assert_eq!(KNOWN.len(), 22);
+        assert_eq!(KNOWN.iter().map(|entry| entry.ips.len()).sum::<usize>(), 74);
+        for provider in KNOWN.iter() {
+            for ip in &provider.ips {
+                let (url, only) = upgrade(*ip).unwrap();
+                assert!(!only);
+                assert_eq!(url, provider.url);
+                assert!(addresses(&url).unwrap().contains(ip));
+            }
+        }
+        assert!(addresses("https://dns.google/unlisted").is_none());
+        assert!(addresses("https://100.66.77.1/dns-query").is_none());
+    }
+
+    #[test]
+    fn profile_endpoints_keep_path_but_bootstrap_only_from_the_profile_id() {
+        let ips = addresses("https://dns.nextdns.io/0abc01/device?q=x").unwrap();
+        assert_eq!(ips[2], "2a07:a8c0::a:bc01".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            upgrade(ips[3]),
+            Some(("https://dns.nextdns.io/0abc01".into(), true))
+        );
+        assert!(addresses("https://dns.nextdns.io/abc").is_none());
+        assert!(addresses("https://dns.nextdns.io/xyz123").is_none());
+        assert!(addresses("https://dns.nextdns.io/").is_none());
+        assert_eq!(
+            addresses("https://dns.controld.com/profile").unwrap().len(),
+            4
+        );
+    }
+}

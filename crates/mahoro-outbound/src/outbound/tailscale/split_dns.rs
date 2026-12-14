@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use hickory_proto::rr::Name;
 use mahoro_dns::upstream::FramedDnsQuery;
 use tailscale::{DnsConfig, DnsResolver};
 
-use super::{RunningDevice, tailnet_ipv4, unsupported};
+use super::{RunningDevice, doh, tailnet_ipv4, unsupported};
 
 const MAX_UDP_DNS_RESPONSE: usize = 4095;
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -23,16 +24,12 @@ impl RunningDevice {
     ) -> io::Result<Message> {
         // Only an absent route falls through to the configured global resolvers.
         // Explicit empty routes and unsupported transports remain authoritative.
-        let resolvers = split_resolvers(config, question.name()).unwrap_or(&config.resolvers);
-        let addresses: Vec<_> = resolvers.iter().map(DnsResolver::udp_addr).collect();
-        if addresses.is_empty()
-            || addresses.iter().any(|address| {
-                !matches!(address.ip(), IpAddr::V4(ip) if tailnet_ipv4(ip)) || address.port() == 0
-            })
-        {
-            return Err(unsupported(
-                "Tailscale DNS requires configured IPv4 tailnet resolvers",
-            ));
+        let resolvers = split_resolvers(config, question.name()).unwrap_or(Resolvers {
+            plain: &config.resolvers,
+            https: &config.https_resolvers,
+        });
+        if resolvers.is_empty() {
+            return Err(unsupported("no configured Tailscale DNS resolver"));
         }
 
         // LocalBackend.QueryDNS creates a fresh recursive query and treats it as TCP input.
@@ -40,9 +37,10 @@ impl RunningDevice {
         query.metadata.recursion_desired = true;
         query.add_query(question.clone());
         let wire = query.to_vec().map_err(io::Error::other)?;
-        let mut attempts = addresses
+        let mut attempts = resolvers
+            .attempts()
             .into_iter()
-            .map(|address| self.query_split_peer(address, &query, &wire))
+            .map(|resolver| self.query_resolver(resolver, &query, &wire))
             .collect::<FuturesUnordered<_>>();
         let mut response = tokio::time::timeout(FORWARD_TIMEOUT, async {
             let mut error = io::Error::other("Tailscale DNS had no answer");
@@ -60,36 +58,55 @@ impl RunningDevice {
         Ok(response)
     }
 
-    async fn query_split_peer(
+    async fn query_resolver(
         self: &Arc<Self>,
-        address: SocketAddr,
+        resolver: Attempt,
         query: &Message,
         wire: &[u8],
     ) -> io::Result<Message> {
-        if self
-            .device()
-            .peer_by_tailnet_ip(address.ip())
-            .await
-            .map_err(io::Error::other)?
-            .is_none()
-        {
-            return Err(unsupported(
-                "Tailscale split DNS resolver is not a tailnet peer",
-            ));
+        let (address, delay) = match resolver {
+            Attempt::Https(url) => {
+                return validate_response(query, self.doh.exchange(&url, wire).await?);
+            }
+            Attempt::Plain(address, delay) => (address, delay),
+        };
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
         }
-
-        let udp = self.query_split_udp(address, query, wire);
-        let tcp = async {
-            let mut stream = self
+        if address.port() == 0 || address.ip().is_unspecified() {
+            return Err(unsupported("invalid Tailscale DNS resolver address"));
+        }
+        // Tailnet resolvers must use the authenticated overlay. A separate system
+        // connection is only valid for non-overlay addresses advertised by control.
+        let overlay = match address.ip().to_canonical() {
+            IpAddr::V4(ip) => tailnet_ipv4(ip),
+            IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+        };
+        if overlay
+            && self
                 .device()
-                .tcp_connect(address)
+                .peer_by_tailnet_ip(address.ip())
                 .await
-                .map_err(io::Error::other)?;
-            let response = FramedDnsQuery::new(wire)
                 .map_err(io::Error::other)?
-                .exchange(&mut stream)
-                .await
-                .map_err(io::Error::other)?;
+                .is_none()
+        {
+            return Err(unsupported("Tailscale DNS resolver is not a tailnet peer"));
+        }
+        let udp = self.query_udp(address, overlay, query, wire);
+        let tcp = async {
+            let framed = FramedDnsQuery::new(wire).map_err(io::Error::other)?;
+            let response = if overlay {
+                let mut stream = self
+                    .device()
+                    .tcp_connect(address)
+                    .await
+                    .map_err(io::Error::other)?;
+                framed.exchange(&mut stream).await
+            } else {
+                let mut stream = tokio::net::TcpStream::connect(address).await?;
+                framed.exchange(&mut stream).await
+            }
+            .map_err(io::Error::other)?;
             validate_response(query, response)
         };
         tokio::pin!(udp, tcp);
@@ -106,44 +123,107 @@ impl RunningDevice {
         }
     }
 
-    async fn query_split_udp(
+    async fn query_udp(
         self: &Arc<Self>,
         address: SocketAddr,
+        overlay: bool,
         query: &Message,
         wire: &[u8],
     ) -> io::Result<Message> {
-        let transport = self.open_udp().await?;
-        let socket = &transport.socket;
-        socket
-            .send_to(address, wire)
-            .await
-            .map_err(io::Error::other)?;
         let mut buffer = [0; MAX_UDP_DNS_RESPONSE + 1];
-        loop {
-            let (source, count) = socket
-                .recv_from(&mut buffer)
+        let count = if overlay {
+            let transport = self.open_udp().await?;
+            let socket = &transport.socket;
+            socket
+                .send_to(address, wire)
                 .await
                 .map_err(io::Error::other)?;
-            if source == address {
-                if count > MAX_UDP_DNS_RESPONSE {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "oversize Tailscale DNS datagram",
-                    ));
+            loop {
+                let (source, count) = socket
+                    .recv_from(&mut buffer)
+                    .await
+                    .map_err(io::Error::other)?;
+                if source == address {
+                    break count;
                 }
-                let response = Message::from_vec(&buffer[..count]).map_err(io::Error::other)?;
-                return validate_response(query, response);
             }
+        } else {
+            let bind = if address.is_ipv4() {
+                "0.0.0.0:0"
+            } else {
+                "[::]:0"
+            };
+            let socket = tokio::net::UdpSocket::bind(bind).await?;
+            socket.connect(address).await?;
+            socket.send(wire).await?;
+            socket.recv(&mut buffer).await?
+        };
+        if count > MAX_UDP_DNS_RESPONSE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversize Tailscale DNS datagram",
+            ));
         }
+        validate_response(
+            query,
+            Message::from_vec(&buffer[..count]).map_err(io::Error::other)?,
+        )
     }
 }
 
-pub(super) fn split_resolvers<'a>(config: &'a DnsConfig, name: &Name) -> Option<&'a [DnsResolver]> {
+enum Attempt {
+    Https(String),
+    Plain(SocketAddr, Duration),
+}
+
+pub(super) struct Resolvers<'a> {
+    plain: &'a [DnsResolver],
+    https: &'a [String],
+}
+
+impl Resolvers<'_> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.plain.is_empty() && self.https.is_empty()
+    }
+
+    fn attempts(&self) -> Vec<Attempt> {
+        let mut attempts: Vec<_> = self.https.iter().cloned().map(Attempt::Https).collect();
+        let mut encrypted = HashSet::new();
+        let mut families = HashSet::new();
+        for resolver in self.plain {
+            let address = resolver.udp_addr();
+            let mut delay = Duration::ZERO;
+            if let Some((url, exclusive)) = doh::upgrade(address.ip()) {
+                if encrypted.insert(url.clone()) {
+                    attempts.push(Attempt::Https(url.clone()));
+                }
+                if exclusive {
+                    continue;
+                }
+                // The reference gives known encrypted resolvers 500 ms before
+                // trying port 53, plus 200 ms for each family's backup address.
+                delay = if families.insert((url, address.is_ipv4())) {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_millis(700)
+                };
+            }
+            attempts.push(Attempt::Plain(address, delay));
+        }
+        attempts
+    }
+}
+
+pub(super) fn split_resolvers<'a>(config: &'a DnsConfig, name: &Name) -> Option<Resolvers<'a>> {
     let mut suffix = name.to_lowercase();
     while !suffix.is_root() {
         let domain = suffix.to_ascii();
-        if let Some(resolvers) = config.routes.get(domain.trim_end_matches('.')) {
-            return Some(resolvers);
+        let domain = domain.trim_end_matches('.');
+        if let Some(resolvers) = config.routes.get(domain) {
+            return Some(Resolvers {
+                plain: resolvers,
+                https: config.https_routes.get(domain).map_or(&[], Vec::as_slice),
+            });
         }
         suffix = suffix.base_name();
     }

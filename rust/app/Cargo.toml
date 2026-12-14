@@ -28,6 +28,7 @@ mahoro-rules = { path = "../../crates/mahoro-rules" }
 [workspace]
 
 [patch.crates-io]
+geiserx_ts_control = { path = "../../vendor/geiserx-ts-control" }
 geiserx_ts_netstack_smoltcp_core = { path = "../../vendor/geiserx-ts-netstack-smoltcp-core" }
 tcpip = { path = "../../vendor/tcpip" }
 zstd = { path = "../../crates/mahoro-zstd" }
