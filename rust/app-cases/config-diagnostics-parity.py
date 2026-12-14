@@ -5,6 +5,7 @@ import argparse
 import base64
 import json
 import os
+import platform
 from pathlib import Path
 import runpy
 import struct
@@ -42,7 +43,11 @@ def cases():
         "p: &a [b]\nmode: *a", "p: &a {mode: []}\n<<: *a", "mode: bad\nrules: [foo,bar",
     ):
         yield payload, False
-    for number in (-(2**63) - 1, -(2**64), 2**31, 2**63 - 1):
+    yield "port: 0xffffffffffffffff", False
+    yield "port: 1.00e+50", False
+    # The Go runtime's 32-bit floating-point conversion differs on MIPS.
+    yield f"port: {-(2**64)}", struct.calcsize("P") == 8 or not platform.machine().startswith("mips")
+    for number in (-(2**63) - 1, 2**31, 2**63 - 1):
         yield f"port: {number}", struct.calcsize("P") == 8
     yield "dns: {enhanced-mode: hosts}", False
     yield "tun: null\ndns: ~\nmode:", True

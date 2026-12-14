@@ -15,6 +15,11 @@ pub(super) fn from_float(n: f64) -> Option<isize> {
     if n.is_nan() || n > i64::MAX as f64 {
         return None;
     }
+    // Go's software conversion in runtime/vlrt.go zeroes the high and low
+    // words on this overflow path on ARM and 386. MIPS instead overflows int.
+    if cfg!(any(target_arch = "arm", target_arch = "x86")) && n <= -(u64::MAX as f64) {
+        return Some(0);
+    }
     let signed = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) && n == i64::MAX as f64 {
         i64::MIN
     } else {

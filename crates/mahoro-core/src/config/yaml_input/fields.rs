@@ -101,7 +101,7 @@ impl<'de> Deserialize<'de> for Value {
 pub(super) fn diagnostic(input: &str) -> Option<String> {
     let root = yaml::diagnostic_fields::<Spanned<Value>>(input).ok()?;
     let mut messages = String::new();
-    match check(&root, "config.RawConfig", &mut messages) {
+    match check(input, &root, "config.RawConfig", &mut messages) {
         Err(message) => message.map(str::to_owned),
         Ok(()) if messages.is_empty() => None,
         Ok(()) => Some(format!("yaml: unmarshal errors:{messages}")),
@@ -112,14 +112,14 @@ pub(super) fn diagnostic(input: &str) -> Option<String> {
 // by UnmarshalText. A duplicate key rejects its mapping before its children.
 type Check = Result<(), Option<&'static str>>;
 
-fn check(node: &Spanned<Value>, expected: &str, messages: &mut String) -> Check {
+fn check(input: &str, node: &Spanned<Value>, expected: &str, messages: &mut String) -> Check {
     let tag = match &node.value {
         Value::Null => return Ok(()),
         Value::Mapping(entries) if expected.starts_with("config.Raw") => {
             if !duplicates(entries, messages)? {
                 for (key, item) in entries {
                     if let Some(field) = field_type(expected, &key.value) {
-                        check(item, field, messages)?;
+                        check(input, item, field, messages)?;
                     }
                 }
             }
@@ -159,10 +159,15 @@ fn check(node: &Spanned<Value>, expected: &str, messages: &mut String) -> Check 
                             .is_ok_and(|n| super::port::from_float(n).is_some()) => {}
                 _ => {
                     let line = node.defined.line();
+                    let value = if *tag == "str" {
+                        value.as_str()
+                    } else {
+                        numeric_spelling(input, node).unwrap_or(value)
+                    };
                     let preview = if value.len() > 10 {
                         format!("{}...", String::from_utf8_lossy(&value.as_bytes()[..7]))
                     } else {
-                        value.clone()
+                        value.to_owned()
                     };
                     write!(
                         messages,
@@ -181,6 +186,17 @@ fn check(node: &Spanned<Value>, expected: &str, messages: &mut String) -> Check 
     )
     .unwrap();
     Ok(())
+}
+
+// A typed visitor sees 255 for both 0xff and 255. Use the original token
+// in diagnostics, including its prefix, underscores and exponent if present.
+fn numeric_spelling<'a>(input: &'a str, node: &Spanned<Value>) -> Option<&'a str> {
+    let span = node.defined.span();
+    let start = usize::try_from(span.byte_offset()?).ok()?;
+    let length = usize::try_from(span.byte_len()?).ok()?;
+    input
+        .get(start..start.checked_add(length)?)
+        .filter(|s| !s.is_empty())
 }
 
 fn duplicates(fields: &[Entry], messages: &mut String) -> Result<bool, Option<&'static str>> {
@@ -284,6 +300,18 @@ mod tests {
     #[test]
     fn reports_collection_types_in_field_order_and_at_anchor_locations() {
         for (input, expected) in [
+            (
+                "port: 0xffffffffffffffff",
+                "line 1: cannot unmarshal !!int `0xfffff...` into int",
+            ),
+            (
+                "port: 1.00e+50",
+                "line 1: cannot unmarshal !!float `1.00e+50` into int",
+            ),
+            (
+                "port: 18446744073709551616",
+                "line 1: cannot unmarshal !!float `1844674...` into int",
+            ),
             (
                 "mode: []\nlog-level: {}",
                 "line 1: cannot unmarshal !!seq into tunnel.TunnelMode\n  line 2: cannot unmarshal !!map into log.LogLevel",
