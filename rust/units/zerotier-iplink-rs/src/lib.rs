@@ -23,6 +23,7 @@ pub use route::{
     DEFAULT_MTU, ENABLE_BROADCAST, ENABLE_NDP_EMULATION, LinkConfig, MAX_MTU, MIN_MTU, NetworkRoute,
 };
 use std::net::IpAddr;
+use std::sync::Arc;
 
 pub const ETHERTYPE_IPV4: u16 = 0x0800;
 pub const ETHERTYPE_IPV6: u16 = 0x86dd;
@@ -60,12 +61,40 @@ pub trait FrameSender {
     }
 }
 
+/// Immutable view of one successfully applied network configuration.
+/// A later update or rollback cannot change a snapshot held by a dialer.
+#[derive(Clone, Debug)]
+pub struct RouteTable(Arc<LinkConfig>);
+
+impl RouteTable {
+    /// Validate a controller configuration without opening a link or
+    /// subscribing to any multicast groups.
+    pub fn new(config: &LinkConfig) -> Result<Self, String> {
+        if config.network_id == 0 {
+            return Err("invalid ZeroTier network ID".into());
+        }
+        config.normalize(config.network_id).map(Arc::new).map(Self)
+    }
+
+    pub fn config(&self) -> &LinkConfig {
+        &self.0
+    }
+
+    pub fn source_for(&self, destination: IpAddr) -> Result<IpAddr, String> {
+        self.0.source_for(destination)
+    }
+
+    pub fn validate_destination(&self, destination: IpAddr) -> Result<(), String> {
+        self.source_for(destination).map(|_| ())
+    }
+}
+
 /// Managed configuration changes and packet transactions take exclusive
 /// access to this link. Read-only route checks can run concurrently.
 pub struct Link {
     network_id: u64,
     mac: Mac,
-    config: Option<LinkConfig>,
+    config: Option<Arc<LinkConfig>>,
     groups: Subscriptions,
     neighbors: neighbors::Neighbors,
 }
@@ -89,7 +118,16 @@ impl Link {
     }
 
     pub fn config(&self) -> Result<&LinkConfig, String> {
-        self.config.as_ref().ok_or_else(|| NOT_CONFIGURED.into())
+        self.config.as_deref().ok_or_else(|| NOT_CONFIGURED.into())
+    }
+
+    /// Snapshot the active controller routes without locking the link while
+    /// a caller validates a dial destination.
+    pub fn route_table(&self) -> Result<RouteTable, String> {
+        self.config
+            .clone()
+            .map(RouteTable)
+            .ok_or_else(|| NOT_CONFIGURED.into())
     }
 
     pub fn apply_network_config(
@@ -112,7 +150,7 @@ impl Link {
         {
             self.neighbors = neighbors::Neighbors::default();
         }
-        self.config = Some(next);
+        self.config = Some(Arc::new(next));
         Ok(())
     }
 

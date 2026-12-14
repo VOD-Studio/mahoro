@@ -90,9 +90,30 @@ fn source_and_destination_match_the_pinned_link() {
             })
             .collect();
         assert_eq!(serde_json::json!(groups), row[4]);
+        let snapshot = link.route_table();
+        let standalone = RouteTable::new(&config);
+        assert_eq!(standalone.as_ref().err().map_or("", String::as_str), row[3]);
+        assert_eq!(
+            standalone.as_ref().ok().map(RouteTable::config),
+            snapshot.as_ref().ok().map(RouteTable::config)
+        );
         for (dest, expected) in row[5].as_object().unwrap() {
             let dest: IpAddr = dest.parse().unwrap();
             let source = link.source_for(dest);
+            assert_eq!(
+                snapshot
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|routes| routes.source_for(dest)),
+                source
+            );
+            assert_eq!(
+                snapshot
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|routes| routes.validate_destination(dest)),
+                link.validate_destination(dest)
+            );
             assert_eq!(link.validate_destination(dest), source.clone().map(|_| ()));
             assert_eq!(
                 source
@@ -117,6 +138,8 @@ fn subscription_failure_restores_previous_routes_and_groups() {
         ..Default::default()
     };
     link.apply_network_config(&config, &mut sink).unwrap();
+    let snapshot = link.route_table().unwrap();
+    assert!(std::ptr::eq(snapshot.config(), link.config().unwrap()));
     let old = link.config().unwrap().clone();
     let groups = sink.active.clone();
     let fail_add = MulticastGroup {
@@ -141,6 +164,15 @@ fn subscription_failure_restores_previous_routes_and_groups() {
     assert_eq!(sink.active, groups);
     sink.fail_remove = None;
     link.apply_network_config(&config, &mut sink).unwrap();
+    assert_eq!(snapshot.config(), &old);
+    let old_peer = "192.0.2.5".parse().unwrap();
+    snapshot.validate_destination(old_peer).unwrap();
+    assert!(
+        link.route_table()
+            .unwrap()
+            .validate_destination(old_peer)
+            .is_err()
+    );
     assert_eq!(sink.active.len(), 2);
     assert!(sink.active.contains(&fail_add));
     let previous = sink.adds;
@@ -171,4 +203,12 @@ fn clamp_mtu_and_reject_foreign_config() {
         assert_eq!(current.mtu, actual);
         assert_eq!(current.assigned.len(), 1);
     }
+}
+
+#[test]
+fn standalone_table_rejects_an_empty_network_identifier() {
+    assert_eq!(
+        RouteTable::new(&LinkConfig::default()).unwrap_err(),
+        "invalid ZeroTier network ID"
+    );
 }
