@@ -20,6 +20,11 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 pub use crate::tcp::TcpConnection;
 
+#[cfg(all(unix, feature = "android-cmfa"))]
+mod protect;
+#[cfg(all(unix, feature = "android-cmfa"))]
+pub use protect::{SocketProtector, set_socket_protector};
+
 /// Default TCP connect timeout (5 seconds, matching mihomo's `DefaultTCPTimeout`).
 pub const DEFAULT_TCP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default TCP keepalive idle duration (`keep-alive-idle` default).
@@ -548,6 +553,10 @@ fn apply_platform_options(
     bind_interface: bool,
     apply_mark: bool,
 ) -> io::Result<()> {
+    #[cfg(all(unix, feature = "android-cmfa"))]
+    if let Some(protected) = protect::apply(sock) {
+        return protected;
+    }
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
     {
         if apply_mark {
