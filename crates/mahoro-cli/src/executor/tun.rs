@@ -1,5 +1,7 @@
 //! The top-level and named TUN listeners and their platform network state.
 
+#[cfg(target_os = "macos")]
+mod apple_dns;
 #[cfg(target_os = "linux")]
 mod nft;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -200,6 +202,8 @@ impl NamedTunListeners {
 }
 
 struct TunRuntime {
+    #[cfg(target_os = "macos")]
+    dns: Option<apple_dns::AppleDns>,
     #[cfg(any(
         target_os = "linux",
         target_os = "android",
@@ -336,6 +340,24 @@ impl TunRuntime {
             };
             (routing, monitor)
         };
+        #[cfg(target_os = "macos")]
+        let dns = match apple_dns::AppleDns::apply(
+            listener.name(),
+            tun.file_descriptor,
+            &tun.dns_mode,
+            &options.inet4_address,
+            &options.inet6_address,
+        ) {
+            Ok(dns) => dns,
+            Err(error) => {
+                drop(routing);
+                if let Some(monitor) = interface_monitor {
+                    monitor.close().await;
+                }
+                listener.close().await;
+                return Err(format!("configure tun interface: set DNS: {error}"));
+            }
+        };
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let redirect = if tun.auto_redirect {
             match redirect::Redirect::start(tun, &listener, &options, &filters, marks, live.clone())
@@ -376,6 +398,8 @@ impl TunRuntime {
             tun.dns_mode,
         );
         let active = Self {
+            #[cfg(target_os = "macos")]
+            dns,
             #[cfg(any(
                 target_os = "linux",
                 target_os = "android",
@@ -402,6 +426,8 @@ impl TunRuntime {
     }
 
     async fn close(self) {
+        #[cfg(target_os = "macos")]
+        drop(self.dns);
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(redirect) = self.redirect {
             redirect.close().await;
@@ -1005,8 +1031,9 @@ pub(crate) fn ensure_supported(tun: &RawTun, raw: &RawConfig) -> Result<(), Stri
     if platform_error(tun).is_some() {
         return Ok(());
     }
-    let apple = cfg!(any(target_os = "macos", target_os = "ios"))
-        && (tun.file_descriptor != 0 || matches!(tun.dns_mode.as_str(), "" | "disabled"));
+    let apple = cfg!(target_os = "macos")
+        || (cfg!(target_os = "ios")
+            && (tun.file_descriptor != 0 || matches!(tun.dns_mode.as_str(), "" | "disabled")));
     if !cfg!(any(target_os = "linux", target_os = "android", windows)) && !apple {
         return Err("TUN is unavailable on this platform".to_owned());
     }
