@@ -32,7 +32,7 @@ PASS1 = "tuic-pass-1"
 PASS2 = "tuic-pass-2"
 TOKEN1 = "tuic-token-1"
 TOKEN2 = "tuic-token-2"
-ECH_PUBLIC_NAME = "public.tuic.test"
+ECH_PUBLIC_NAME = hysteria2["ECH_PUBLIC_NAME"]
 
 
 class TcpEcho(socketserver.BaseRequestHandler):
@@ -613,7 +613,41 @@ def exercise_ech(binary, original, client_probe, tcp_port, udp_port):
             )
             assert proc.returncode == 0, (binary, proc.stdout, proc.stderr)
         assert_no_fallback(fallback)
-    print(f"{Path(binary).name}: TUIC QUIC ECH (v4 + v5) parity passed", flush=True)
+
+        reload = runpy.run_path(str(CASES / "controller-ech-parity.py"))
+        next_config, next_key = hysteria2["ech_material"](original)
+        keys = Path(directory, "ech.pem")
+        keys.write_text(ech_key)
+        ctl, mixed, port = free_ports(3)
+        config = json.loads(cfg)
+        config["mixed-port"] = mixed
+        config["listeners"][0].update({"port": port, "ech-key": keys.name})
+
+        def handshake(offer):
+            result = subprocess.run(
+                [client_probe, f"{LOOPBACK}:{port}", cert_hex],
+                env={**probe_env, "MAHORO_TUIC_ECH_ONLY": "1", "MAHORO_TUIC_ECH_CONFIG": offer},
+                capture_output=True, text=True, timeout=6,
+            )
+            assert result.returncode == 0, (binary, result.stdout, result.stderr)
+            return result.stdout.strip()
+
+        accepted, rejected = "accepted true h3", "rejected 0"
+        with daemon(binary, json.dumps(config), ctl, mixed, home=directory, env=env):
+            assert handshake(ech_config) == accepted
+            assert handshake(next_config) == rejected
+            reload["install_atomically"](keys, reload["join_keys"](ech_key, next_key).encode())
+            reload["await_reply"](lambda: handshake(next_config), accepted)
+            assert handshake(ech_config) == accepted
+            reload["install_atomically"](keys, b"invalid")
+            time.sleep(0.3)
+            assert handshake(next_config) == accepted
+            assert handshake(ech_config) == accepted
+            reload["install_atomically"](keys, next_key.encode())
+            reload["await_reply"](lambda: handshake(ech_config), rejected)
+            assert handshake(next_config) == accepted
+        assert_no_fallback(fallback)
+    print(f"{Path(binary).name}: TUIC QUIC ECH (v4 + v5), rejection and key rotation passed", flush=True)
 
 
 def main():

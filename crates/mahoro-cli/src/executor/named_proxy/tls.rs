@@ -41,49 +41,66 @@ pub(super) fn load_quic(
     } else {
         Vec::new()
     };
-    if !options.ech_key.is_empty() {
-        #[cfg(feature = "controller-ech")]
+    // The optional OpenSSL QUIC adapter has no early packet keys. Keep
+    // resumption on rustls for TUIC and TrustTunnel in both build profiles.
+    #[cfg(feature = "controller-ech")]
+    if !allow_0rtt && !options.ech_key.is_empty() {
         return ech::load_quic(home, options, alpn, mode, client_ca);
-        #[cfg(not(feature = "controller-ech"))]
-        return Err("QUIC ECH requires a controller-ech build".to_owned());
     }
-    let crypto = |mut config: quic::QuicTlsServerConfig| {
-        if allow_0rtt {
-            config.max_early_data_size = u32::MAX;
-        }
-        QuicServerConfig::try_from(config)
-            .map(|config| Arc::new(config) as Arc<dyn QuicCryptoConfig>)
-            .map_err(|error| error.to_string())
-    };
+
+    let mut paths = BTreeSet::new();
     let provider = quinn_jls::crypto::rustls::mihomo_quic_provider();
-    if options.certificate.is_empty() && options.private_key.is_empty() {
-        return quic::ephemeral_server_config(alpn, mode, &client_ca, provider)
-            .map_err(|error| error.to_string())
-            .and_then(crypto)
-            .map(|config| (config, None));
+    let (mut config, identity) = if options.certificate.is_empty() && options.private_key.is_empty()
+    {
+        let config = quic::ephemeral_server_config(alpn, mode, &client_ca, provider)
+            .map_err(|error| error.to_string())?;
+        (config, None)
+    } else {
+        let certificate = Pem::from_config(home, &options.certificate)?;
+        let private_key = Pem::from_config(home, &options.private_key)?;
+        let (config, identity) = quic::server_config(
+            &certificate.read(home)?,
+            &private_key.read(home)?,
+            alpn,
+            mode,
+            &client_ca,
+            provider,
+        )
+        .map_err(|error| error.to_string())?;
+        paths.extend(certificate.watched_path());
+        paths.extend(private_key.watched_path());
+        (config, Some((identity, certificate, private_key)))
+    };
+    let ech = if options.ech_key.is_empty() {
+        None
+    } else {
+        let file = Pem::from_config(home, &options.ech_key)?;
+        let keys = mahoro_tls::server_ech::ServerEchKeys::from_pem(&file.read(home)?)
+            .map_err(|error| error.to_string())?;
+        paths.extend(file.watched_path());
+        config.ech_keys = Some(Arc::new(keys.clone()));
+        Some((keys, file))
+    };
+    if allow_0rtt {
+        config.max_early_data_size = u32::MAX;
     }
-    let certificate = Pem::from_config(home, &options.certificate)?;
-    let private_key = Pem::from_config(home, &options.private_key)?;
-    let (config, identity) = quic::server_config(
-        &certificate.read(home)?,
-        &private_key.read(home)?,
-        alpn,
-        mode,
-        &client_ca,
-        provider,
-    )
-    .map_err(|error| error.to_string())?;
-    let paths = [certificate.watched_path(), private_key.watched_path()]
-        .into_iter()
-        .flatten()
-        .collect();
+    let crypto = QuicServerConfig::try_from(config).map_err(|error| error.to_string())?;
     let home = home.to_owned();
     let reload = watch(paths, move || {
-        if let (Ok(cert), Ok(key)) = (certificate.read(&home), private_key.read(&home)) {
+        // A partially written certificate must not prevent an independent
+        // ECH key update, and vice versa.
+        if let Some((identity, certificate, private_key)) = &identity
+            && let (Ok(cert), Ok(key)) = (certificate.read(&home), private_key.read(&home))
+        {
             let _ = identity.reload(&cert, &key);
         }
+        if let Some((keys, file)) = &ech
+            && let Ok(bytes) = file.read(&home)
+        {
+            let _ = keys.reload(&bytes);
+        }
     });
-    Ok((crypto(config)?, reload))
+    Ok((Arc::new(crypto), reload))
 }
 
 pub(super) fn load_realm_client(

@@ -13,6 +13,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -114,6 +115,20 @@ func main() {
 	dial := dialFn(addr, tlsConfig)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+
+	if os.Getenv("MAHORO_TUIC_ECH_ONLY") == "1" {
+		conn, err := quic.DialAddr(ctx, addr, tlsConfig, &quic.Config{EnableDatagrams: true})
+		var rejected *tls.ECHRejectionError
+		if errors.As(err, &rejected) {
+			fmt.Printf("rejected %d\n", len(rejected.RetryConfigList))
+			return
+		}
+		check(err)
+		defer conn.CloseWithError(0, "")
+		state := conn.ConnectionState().TLS
+		fmt.Printf("accepted %t %s\n", state.ECHAccepted, state.NegotiatedProtocol)
+		return
+	}
 
 	tcpMeta := &C.Metadata{Host: "echo.example", DstPort: 443}
 	if target := os.Getenv("MAHORO_TUIC_TCP_TARGET"); target != "" {
