@@ -5,6 +5,8 @@
 //! Compare the same sequence of timestamped actions with both engines.
 
 mod common;
+#[path = "scenarios/qos.rs"]
+mod qos;
 #[path = "scenarios/selection.rs"]
 mod selection;
 #[path = "common/wire.rs"]
@@ -89,6 +91,11 @@ impl<'a> Scenario<'a> {
     }
 
     fn check(&mut self, request: Value, selected: &[PathKey]) {
+        self.check_sent(request, selected, json!({}));
+    }
+
+    fn check_sent(&mut self, request: Value, selected: &[PathKey], sent: Value) {
+        let since = |at: Option<Instant>| at.map(|t| (t - self.start).as_nanos());
         let index = |path: &PathKey| self.keys.iter().position(|k| k == path).unwrap();
         let indices = |paths: &[PathKey]| paths.iter().map(index).collect::<Vec<_>>();
         let active = self.bond.active().map_or(-1, |k| index(&k) as i64);
@@ -106,7 +113,17 @@ impl<'a> Scenario<'a> {
                     p.score,
                     p.assigned_flows,
                     p.quality.to_bits(),
-                    p.capacity.to_bits()
+                    p.capacity.to_bits(),
+                    p.packets_in,
+                    p.packets_out,
+                    p.pending_incoming(),
+                    p.pending_outgoing(),
+                    p.bond_latency.as_nanos(),
+                    p.jitter.as_nanos(),
+                    p.loss.to_bits(),
+                    p.packet_error.to_bits(),
+                    since(p.last_qos_sent),
+                    since(p.last_qos_receive)
                 ])
             })
             .collect::<Vec<_>>();
@@ -118,7 +135,8 @@ impl<'a> Scenario<'a> {
                 active,
                 indices(self.bond.failover()),
                 self.bond.flow_count(),
-                paths
+                paths,
+                sent
             ]),
         );
     }

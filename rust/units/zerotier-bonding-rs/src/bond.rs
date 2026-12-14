@@ -6,6 +6,7 @@
 //! embedding node can share its scheduler and physical receive observations.
 
 mod active;
+mod qos;
 mod quality;
 
 use crate::{Link, LinkMode, NO_FLOW_ID, Options, Policy};
@@ -41,6 +42,8 @@ pub struct PathState {
     pub priority: i32,
 
     pub bond_latency: Duration,
+    timing: qos::Timing,
+    pub last_qos_sent: Option<Instant>,
     pub last_qos_receive: Option<Instant>,
     pub jitter: Duration,
     pub loss: f64,
@@ -159,6 +162,7 @@ pub struct Bond {
     policy: Policy,
     options: Options,
     flows: HashMap<i32, Flow>,
+    qos_rate: Rate,
     rr_index: u64,
     rr_packets: u64,
     active: Option<PathKey>,
@@ -188,6 +192,7 @@ impl Bond {
             policy,
             options: options.normalize()?,
             flows: HashMap::new(),
+            qos_rate: Rate::default(),
             rr_index: 0,
             rr_packets: 0,
             active: None,
@@ -473,5 +478,35 @@ impl Options {
                     .filter(|&key| !any_preferred || self.preferred(key)),
             );
         }
+    }
+}
+
+// Go time.Sub may be negative for a clock sample taken before a receive.
+fn elapsed_ns(now: Instant, earlier: Instant) -> i64 {
+    if now >= earlier {
+        i64::try_from((now - earlier).as_nanos()).unwrap_or(i64::MAX)
+    } else {
+        i64::try_from(-((earlier - now).as_nanos() as i128)).unwrap_or(i64::MIN)
+    }
+}
+
+#[derive(Debug, Default)]
+struct Rate {
+    last: Option<Instant>,
+    count: u16,
+}
+
+impl Rate {
+    fn accept(&mut self, now: Instant, interval: i64) -> bool {
+        self.count = if self
+            .last
+            .is_some_and(|last| elapsed_ns(now, last) <= interval)
+        {
+            self.count.wrapping_add(1)
+        } else {
+            0
+        };
+        self.last = Some(now);
+        usize::from(self.count) < MAX_PEER_PATHS * 2
     }
 }

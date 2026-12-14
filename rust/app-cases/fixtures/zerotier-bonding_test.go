@@ -6,6 +6,7 @@
 package zerotier
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -131,6 +132,27 @@ func (p *bondProbe) step(t *testing.T, in bondInput) any {
 		}
 	}
 	n, peer := p.node, p.peer
+	n.physicalMTU = DefaultPhysicalMTU
+	type emission struct {
+		Verb    uint8
+		Payload string
+	}
+	sent := map[int]emission{}
+	n.sender = WireSenderFunc(func(socket int64, remote netip.AddrPort, data []byte) error {
+		packet, err := ParsePacket(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = packet.Dearmor(peer.key[:]); err != nil {
+			t.Fatal(err)
+		}
+		index := p.index(pathKey{localSocket: socket, endpoint: remote})
+		if _, dup := sent[index]; dup {
+			t.Fatal("duplicate control packet")
+		}
+		sent[index] = emission{uint8(packet.Verb()), hex.EncodeToString(packet.Payload())}
+		return nil
+	})
 	for _, i := range in.Touch {
 		peer.paths[p.keys[i]].lastReceive = now
 	}
@@ -140,6 +162,28 @@ func (p *bondProbe) step(t *testing.T, in bondInput) any {
 	var selected []pathKey
 	switch in.Kind {
 	case "start":
+	case "incoming", "qos":
+		payload, err := hex.DecodeString(in.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		packet, err := NewPacket(NewAddress(1), NewAddress(2), Verb(in.Verb))
+		if err != nil {
+			t.Fatal(err)
+		}
+		binary.BigEndian.PutUint64(packet.data, in.ID)
+		if err = packet.Append(payload...); err != nil {
+			t.Fatal(err)
+		}
+		if in.Kind == "incoming" {
+			n.recordIncomingBondPacketLocked(peer, p.keys[in.Path], packet, in.Flow, now)
+		} else if err = n.handleQoSMeasurementLocked(peer, p.keys[in.Path], packet, now); err != nil {
+			t.Fatal(err)
+		}
+	case "outgoing":
+		n.recordOutgoingBondPacketLocked(peer, p.keys[in.Path], in.ID, 0, Verb(in.Verb), in.Flow, now)
+	case "send":
+		n.sendQoSMeasurementsLocked(peer, now)
 	case "maintain":
 		n.maintainBondLocked(peer, n.bondingPolicyForPeerLocked(peer), n.bondingOptionsForPeerLocked(peer), now)
 	case "select":
@@ -147,17 +191,20 @@ func (p *bondProbe) step(t *testing.T, in bondInput) any {
 	default:
 		t.Fatalf("unknown probe %q", in.Kind)
 	}
-	var paths []any
+	paths := make([]any, 0, len(p.keys))
 	for _, key := range p.keys {
 		state := peer.paths[key]
 		paths = append(paths, []any{
 			state.bondAlive, state.bondEligible, state.bondAvoid, state.bondNegotiated,
 			state.bondRefractory, state.bondScore, state.bondAssignedFlows,
 			math.Float64bits(state.bondQuality), math.Float64bits(state.bondCapacity),
+			state.bondPacketsIn, state.bondPacketsOut, len(state.qosIncoming), len(state.qosOutgoing),
+			state.bondLatency, state.jitter, math.Float64bits(state.loss), math.Float64bits(state.packetError),
+			sinceStart(state.lastQoSSent), sinceStart(state.lastQoSReceive),
 		})
 	}
 	return []any{p.indices(selected), p.indices(peer.bondPaths), p.index(peer.bondActive),
-		p.indices(peer.bondFailover), len(peer.bondFlows), paths}
+		p.indices(peer.bondFailover), len(peer.bondFlows), paths, sent}
 }
 
 func (p *bondProbe) index(key pathKey) int {
@@ -175,4 +222,11 @@ func (p *bondProbe) indices(keys []pathKey) []int {
 		list = append(list, p.index(key))
 	}
 	return list
+}
+
+func sinceStart(stamp time.Time) any {
+	if stamp.IsZero() {
+		return nil
+	}
+	return stamp.Sub(time.Unix(1000, 0))
 }
