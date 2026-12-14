@@ -6,7 +6,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
@@ -67,7 +67,7 @@ impl TunDevice {
     }
 
     /// Starts the stack on a queue whose interface was configured by its owner.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn from_fd(fd: OwnedFd, mtu: u32, loopback_addresses: &[IpAddr]) -> io::Result<Self> {
         let (device, queue) = xtun::Device::from_fd(fd)?;
         Self::start_stack(device, vec![queue], mtu, loopback_addresses)

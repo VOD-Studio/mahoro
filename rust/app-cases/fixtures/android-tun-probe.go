@@ -1,0 +1,268 @@
+// Run only in an isolated Android AVD network namespace. The controlling
+// process owns a real TUN descriptor and hands a copy to the daemon.
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	device     = "caller0"
+	configured = "configured0"
+	ctl        = "http://127.0.0.1:19090/"
+	timeout    = 4 * time.Second
+)
+
+var pairs = []struct{ version, source, target string }{
+	{"4", "10.237.91.1", "198.18.0.2"},
+	{"6", "fd00:27f::1", "fd00:27e::2"},
+}
+
+func check(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func ip(args ...string) string {
+	out, err := exec.Command("/system/bin/ip", args...).CombinedOutput()
+	if err != nil {
+		panic(fmt.Sprintf("ip %v: %v, %s", args, err, out))
+	}
+	return string(out)
+}
+
+func openTun() *os.File {
+	channel, err := os.OpenFile("/dev/tun", os.O_RDWR|syscall.O_NONBLOCK, 0)
+	check(err)
+	req, err := unix.NewIfreq(device)
+	check(err)
+	req.SetUint16(unix.IFF_TUN | unix.IFF_NO_PI)
+	check(unix.IoctlIfreq(int(channel.Fd()), unix.TUNSETIFF, req))
+	ip("addr", "add", pairs[0].source+"/30", "dev", device)
+	ip("-6", "addr", "add", pairs[1].source+"/126", "dev", device, "nodad")
+	ip("link", "set", "dev", device, "mtu", "1500", "up")
+	for _, p := range pairs {
+		// Only the source selected by the probe uses the TUN. The daemon can
+		// reach the synthetic peer directly over its isolated Ethernet pair.
+		ip("-"+p.version, "route", "add", p.target, "dev", device, "table", "188")
+		ip("-"+p.version, "rule", "add", "priority", "300", "from", p.source, "to", p.target, "lookup", "188")
+	}
+	return channel
+}
+
+func request(method, path string, body any) (int, []byte, error) {
+	raw, err := json.Marshal(body)
+	check(err)
+	req, err := http.NewRequest(method, ctl+path, bytes.NewReader(raw))
+	check(err)
+	req.Header.Set("Content-Type", "application/json")
+	response, err := (&http.Client{Timeout: timeout}).Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer response.Body.Close()
+	answer, err := io.ReadAll(response.Body)
+	return response.StatusCode, answer, err
+}
+
+func required(method, path string, body any, expected int) []byte {
+	code, response, err := request(method, path, body)
+	check(err)
+	if code != expected {
+		panic(fmt.Sprintf("%s %s -> %d, expected %d: %s", method, path, code, expected, response))
+	}
+	return response
+}
+
+func state(enabled bool) {
+	var current struct {
+		Tun struct {
+			Enable bool
+			Device string
+			MTU    int
+			FD     int `json:"file-descriptor"`
+		}
+	}
+	body := required("GET", "configs", nil, 200)
+	check(json.Unmarshal(body, &current))
+	tun := current.Tun
+	if tun.Enable != enabled || (enabled && (tun.FD != 3 || tun.Device != configured || tun.MTU != 1600)) {
+		panic(fmt.Sprintf("unexpected /configs tun %#v, expected enable=%v", tun, enabled))
+	}
+	if info, err := net.InterfaceByName(device); err != nil || info.MTU != 1500 {
+		panic(fmt.Sprintf("caller interface changed: %v %v", info, err))
+	}
+	if _, err := net.InterfaceByName(configured); err == nil {
+		panic("daemon created an extra TUN device")
+	}
+}
+
+func traffic() {
+	for _, p := range pairs {
+		for _, network := range []string{"tcp", "udp"} {
+			dial := net.Dialer{Timeout: timeout}
+			source := net.ParseIP(p.source)
+			if network == "tcp" {
+				dial.LocalAddr = &net.TCPAddr{IP: source}
+			} else {
+				dial.LocalAddr = &net.UDPAddr{IP: source}
+			}
+			conn, err := dial.Dial(network+p.version, net.JoinHostPort(p.target, "18080"))
+			if err != nil {
+				panic(fmt.Sprintf("%s%s dial: %v", network, p.version, err))
+			}
+			payload := []byte("TUN " + network + " " + p.target)
+			check(conn.SetDeadline(time.Now().Add(timeout)))
+			_, err = conn.Write(payload)
+			check(err)
+			reply := make([]byte, 128)
+			if network == "tcp" {
+				_, err = io.ReadFull(conn, reply[:len(payload)])
+				check(err)
+				if !bytes.Equal(reply[:len(payload)], payload) {
+					panic("TCP payload mismatch")
+				}
+			} else {
+				n, err := conn.Read(reply)
+				check(err)
+				digest := sha256.Sum256(payload)
+				if n != 34 || !bytes.Equal(reply[2:34], digest[:]) {
+					panic("UDP digest mismatch")
+				}
+			}
+			var table struct {
+				Connections []struct {
+					Metadata struct {
+						Network       string
+						InboundName   string
+						SourceIP      string
+						DestinationIP string
+					}
+				}
+			}
+			check(json.Unmarshal(required("GET", "connections", nil, 200), &table))
+			found := false
+			for _, row := range table.Connections {
+				meta := row.Metadata
+				if meta.Network == network && meta.InboundName == "DEFAULT-TUN" && meta.SourceIP == p.source && meta.DestinationIP == p.target {
+					found = true
+				}
+			}
+			if !found {
+				panic(fmt.Sprintf("untracked %s%s TUN traffic: %+v", network, p.version, table))
+			}
+			check(conn.Close())
+		}
+	}
+}
+
+func main() {
+	home, binary, flavor, mode := os.Args[1], os.Args[2], os.Args[3], os.Args[4]
+	channel := openTun()
+	defer channel.Close()
+	other, err := os.Open("/dev/null")
+	check(err)
+	defer other.Close()
+	startup := mode != "patch"
+	config := map[string]any{
+		"mode": "rule", "ipv6": true, "log-level": "info", "find-process-mode": "off",
+		"mixed-port":          17898,
+		"external-controller": "127.0.0.1:19090",
+		"rules":               []string{"IN-TYPE,TUN,DIRECT", "MATCH,REJECT"},
+		"tun": map[string]any{"enable": startup, "stack": "gvisor", "device": configured,
+			"file-descriptor": 3, "mtu": 1600, "auto-route": false, "auto-detect-interface": false,
+			"dns-mode": "disabled", "inet6-address": []string{pairs[1].source + "/126"}},
+	}
+	data, err := json.Marshal(config)
+	check(err)
+	path := filepath.Join(home, "fixture.json")
+	check(os.WriteFile(path, data, 0600))
+	fallback := filepath.Join(home, "fallback")
+	command := exec.Command(binary, "-d", home, "-f", path)
+	command.ExtraFiles = []*os.File{channel, other}
+	command.Env = append(os.Environ(), "RUST_ANYTHING_FALLBACK_LOG="+fallback, "HOME="+home, "TMPDIR="+home)
+	var output bytes.Buffer
+	command.Stdout, command.Stderr = &output, &output
+	check(command.Start())
+	defer func() {
+		_ = command.Process.Signal(syscall.SIGTERM)
+		finished := make(chan struct{})
+		go func() { _ = command.Wait(); close(finished) }()
+		select {
+		case <-finished:
+		case <-time.After(3 * time.Second):
+			_ = command.Process.Kill()
+			<-finished
+		}
+		if failure := recover(); failure != nil {
+			fmt.Fprint(os.Stderr, output.String())
+			panic(failure)
+		}
+		if !bytes.Contains(output.Bytes(), []byte("adapter listening at: "+device+"(fd=3)")) {
+			panic(output.String())
+		}
+		if data, _ := os.ReadFile(fallback); len(data) > 0 {
+			panic(string(data))
+		}
+	}()
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		code, body, err := request("GET", "configs", nil)
+		var current struct {
+			Mixed int `json:"mixed-port"`
+			Tun   struct{ Enable bool }
+		}
+		if err == nil && code == 200 && json.Unmarshal(body, &current) == nil && current.Mixed == 17898 && current.Tun.Enable == startup {
+			break
+		}
+		if time.Now().After(deadline) {
+			panic(fmt.Sprintf("controller did not apply the initial config: %+v", current))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	action := func(enabled bool, fd int) map[string]any {
+		return map[string]any{"tun": map[string]any{"enable": enabled, "file-descriptor": fd}}
+	}
+	if !startup {
+		state(false)
+		required("PATCH", "configs", action(true, 3), 204)
+	}
+	state(true)
+	traffic()
+	if mode == "cmfa" {
+		required("PATCH", "configs", action(false, 3), 405)
+		required("PUT", "configs", map[string]any{"payload": string(data)}, 405)
+		state(true)
+		traffic()
+	} else {
+		if startup {
+			required("PUT", "configs?force=true", map[string]any{"payload": string(data)}, 204)
+			state(true)
+			traffic()
+		}
+		required("PATCH", "configs", action(false, 3), 204)
+		state(false)
+		if flavor != "go" {
+			required("PATCH", "configs", action(true, 4), 204)
+			state(false)
+			required("PATCH", "configs", action(true, 3), 204)
+			state(true)
+			traffic()
+		}
+	}
+	fmt.Printf("%s %s: inherited TUN, dual-stack TCP and UDP, controller and descriptor ownership\n", flavor, mode)
+}

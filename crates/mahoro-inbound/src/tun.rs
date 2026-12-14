@@ -7,7 +7,7 @@
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::time::Duration;
@@ -85,7 +85,7 @@ impl TunListener {
     }
 
     /// Routes traffic from an already configured interface through the current tunnel.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn start_from_fd(
         options: &TunOptions,
         tunnel: CurrentTunnel,

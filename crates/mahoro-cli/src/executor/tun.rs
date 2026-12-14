@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
 #[cfg(target_os = "linux")]
 use std::ops::RangeInclusive;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::time::Duration;
@@ -416,11 +416,15 @@ fn mac_address_digits(address: &str) -> Option<usize> {
 }
 
 fn open_listener(
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] file_descriptor: i64,
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "android")),
+        allow(unused_variables)
+    )]
+    file_descriptor: i64,
     options: &TunOptions,
     tunnel: CurrentTunnel,
 ) -> Result<TunListener, String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if file_descriptor != 0 {
         let fd = duplicate_descriptor(file_descriptor)
             .map_err(|error| format!("configure tun interface: {error}"))?;
@@ -429,7 +433,7 @@ fn open_listener(
     TunListener::start(options, tunnel)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[expect(
     unsafe_code,
     reason = "duplication takes a raw descriptor number from the configuration"
@@ -751,7 +755,8 @@ pub(crate) fn ensure_supported(tun: &RawTun, raw: &RawConfig) -> Result<(), Stri
     if !tun.enable {
         return Ok(());
     }
-    if !cfg!(target_os = "linux") {
+    let inherited_android = cfg!(target_os = "android") && tun.file_descriptor != 0;
+    if !cfg!(target_os = "linux") && !inherited_android {
         return Err("TUN is unavailable on this platform".to_owned());
     }
     #[cfg(target_os = "linux")]
