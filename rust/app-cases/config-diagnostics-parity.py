@@ -57,7 +57,24 @@ def cases():
     yield from proxy_cases()
     yield from group_cases()
     yield from nameserver_cases()
+    yield from policy_cases()
     yield from fakeip_cases()
+
+
+def policy_cases():
+    for field in ("nameserver-policy", "proxy-server-nameserver-policy"):
+        base = {"proxy-server-nameserver": ["127.0.0.1"]}
+        for value in (False, 42, 2.5, {}, {"server": "127.0.0.1"}, [{}],
+                      ["127.0.0.1", {"key": True}], ["127.0.0.1", ["a", 42]], [[1.2]]):
+            yield json.dumps({"dns": {**base, field: {"example.org": value}}}), False
+        for value in ([], [None], [True, 42], "127.0.0.1", ["rcode://success", 42]):
+            yield json.dumps({"dns": {**base, field: {"example.org": value}}}), True
+        for value in (False, "bad://resolver"):
+            # Resolve all upstreams before checking the first domain.
+            policy = {"bad..domain": "127.0.0.1", "example.org": value}
+            yield json.dumps({"dns": {**base, field: policy}}), False
+        yield json.dumps({"dns": {**base, "nameserver": ["bad://first"],
+                                   field: {"example.org": False}}}), False
 
 
 def fakeip_cases():

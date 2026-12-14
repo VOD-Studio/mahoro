@@ -241,6 +241,44 @@ def exercise_json(binary, env):
     print(f"{binary}: JSON DNS policy duplicate values retain their original positions")
 
 
+def exercise_null(binary, env, *, pinned):
+    # Only run the pinned parser in a disposable process for these inputs.
+    # A scalar null reaches reflect.TypeOf(nil).Kind() in ToStringSlice.
+    ctl, mixed, listen = free_ports(3)
+    config = f"""
+mixed-port: {mixed}
+dns:
+  enable: true
+  listen: {LOOPBACK}:{listen}
+  nameserver: [rcode://success]
+  nameserver-policy:
+    '+.keep.test': rcode://refused
+"""
+    invalid = (
+        "hosts: {invalid.test: null}",
+        "dns: {nameserver-policy: {invalid.test: null}}",
+        "dns: {proxy-server-nameserver: [127.0.0.1], proxy-server-nameserver-policy: {invalid.test: null}}",
+    )
+    message = "value format error, must be string or array"
+    with daemon(binary, config, ctl, mixed, env=env) as home:
+        expect_dns(listen, "initial.keep.test", 5, ready=True)
+        for index, payload in enumerate(invalid):
+            result = subprocess.run(
+                [binary, "-t", "-d", home, "-f", "-"], input=payload,
+                capture_output=True, text=True, timeout=10, env={**os.environ, **env},
+            )
+            if pinned:
+                assert result.returncode == 2 and "panic:" in result.stderr, result
+                assert "ToStringSlice" in result.stderr, result.stderr
+                continue
+            assert result.returncode == 1 and message in result.stdout and not result.stderr, result
+            status, _, body = request(ctl, "PUT", "/configs", {"payload": payload})
+            assert (status, body) == (400, {"message": message}), (status, body)
+            # Avoid the resolver cache when checking the old policy and socket.
+            expect_dns(listen, f"after-{index}.keep.test", 5)
+    print(f"{binary}: scalar null {'reference panic isolated' if pinned else 'rejected with active DNS preserved'}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -250,13 +288,14 @@ def main():
     with tempfile.TemporaryDirectory(prefix="mahoro-dns-policy-") as work:
         fallback = Path(work, "fallback.log")
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        for binary in (args.original, args.build, args.front_door):
+        for index, binary in enumerate((args.original, args.build, args.front_door)):
             if binary:
                 binary = str(Path(binary).resolve())
                 exercise(binary, env)
                 exercise_download(binary, env)
                 exercise_yaml(binary, env)
                 exercise_json(binary, env)
+                exercise_null(binary, env, pinned=index == 0)
         if args.front_door:
             assert fallback.exists() and fallback.stat().st_size == 0
 

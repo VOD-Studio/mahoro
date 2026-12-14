@@ -28,7 +28,7 @@ use mahoro_rules::rule::RuleRef;
 use mahoro_rules::rule::logic::SubRulesMap;
 use mahoro_rules::rule::parser::{parse_rule_payload, parse_rule_with_subrules};
 use mahoro_transport::hysteria2::GeckoPacketSize;
-use serde::{Deserialize, Deserializer, de::Error as _};
+use serde::{Deserialize, Deserializer};
 
 mod global_listener;
 mod global_shadowsocks;
@@ -43,6 +43,7 @@ mod named_tuic;
 mod named_tun;
 mod named_tunnel;
 mod proxy_fields;
+pub(crate) mod string_list;
 mod tun;
 mod yaml_input;
 
@@ -155,6 +156,9 @@ pub enum StringOrVec {
     Single(String),
     /// Sequence of dynamic scalars stringified like Go's `utils.ToStringSlice`.
     List(Vec<DynValue>),
+    /// Reject only when the policy is parsed, after the preceding resolvers.
+    #[serde(skip)]
+    Invalid,
 }
 
 /// Complete 65-key mihomo `RawConfig` (`config/config.go:404-472`).
@@ -487,22 +491,22 @@ where
     let Some(LiteralMap(entries)) = Option::deserialize(deserializer)? else {
         return Ok(IndexMap::new());
     };
-    // Mihomo overwrites duplicate values in place before validating their types.
-    entries
+    // A repeated key replaces its value in place. Defer type errors to
+    // parseNameServerPolicy so earlier configuration errors take precedence.
+    Ok(entries
         .into_iter()
         .map(|(key, value)| {
             let value = match value {
                 DynValue::String(value) => StringOrVec::Single(value),
-                DynValue::Seq(values) => StringOrVec::List(values),
-                _ => {
-                    return Err(D::Error::custom(
-                        "value format error, must be string or array",
-                    ));
+                DynValue::ByteString(bytes) => {
+                    StringOrVec::Single(String::from_utf8_lossy(&bytes).into_owned())
                 }
+                DynValue::Seq(values) => StringOrVec::List(values),
+                _ => StringOrVec::Invalid,
             };
-            Ok((key, value))
+            (key, value)
         })
-        .collect()
+        .collect())
 }
 
 impl RawDns {

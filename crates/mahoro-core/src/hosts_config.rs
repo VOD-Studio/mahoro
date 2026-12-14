@@ -9,6 +9,7 @@ use mahoro_common::{metadata::ScopedIpv6, structure::DynValue};
 use mahoro_dns::hosts::{HostValue, HostsTable};
 
 use crate::config::RawConfig;
+use crate::config::string_list::{INVALID_VALUE, format_items, format_string};
 
 pub(crate) fn parse_hosts(
     raw: &RawConfig,
@@ -25,11 +26,8 @@ pub(crate) fn parse_hosts(
         let values = match raw_value {
             DynValue::String(text) => vec![Cow::Borrowed(text.as_str())],
             DynValue::ByteString(bytes) => vec![String::from_utf8_lossy(bytes)],
-            DynValue::Seq(items) => items
-                .iter()
-                .map(|item| go_format(item, Verb::Value))
-                .collect(),
-            _ => return Err("value format error, must be string or array".to_owned()),
+            DynValue::Seq(items) => format_items(items),
+            _ => return Err(INVALID_VALUE.to_owned()),
         };
         let hosts = if values.len() == 1 && values[0] == "lan" {
             let addresses = lan.get_or_insert_with(|| match interface_addresses() {
@@ -43,12 +41,8 @@ pub(crate) fn parse_hosts(
         } else {
             host_values(&values)
         };
-        let hosts = hosts.ok_or_else(|| {
-            format!(
-                "{} is not a valid value",
-                go_format(raw_value, Verb::String)
-            )
-        })?;
+        let hosts =
+            hosts.ok_or_else(|| format!("{} is not a valid value", format_string(raw_value)))?;
         if let [HostValue::Domain(alias)] = hosts.as_slice()
             && closes_alias_cycle(&table, domain, alias)
         {
@@ -122,74 +116,4 @@ fn closes_alias_cycle<'a>(table: &'a HostsTable, domain: &str, mut alias: &'a st
         alias = next;
     }
     false
-}
-
-#[derive(Clone, Copy)]
-enum Verb {
-    Value,
-    String,
-}
-
-fn go_format(value: &DynValue, verb: Verb) -> Cow<'_, str> {
-    let (kind, text) = match value {
-        DynValue::String(value) => return Cow::Borrowed(value),
-        DynValue::ByteString(bytes) => return String::from_utf8_lossy(bytes),
-        DynValue::Null => return Cow::Borrowed("<nil>"),
-        DynValue::Bool(value) => ("bool", value.to_string()),
-        DynValue::Int(value) => {
-            let kind = if isize::try_from(*value).is_ok() {
-                "int"
-            } else {
-                "int64"
-            };
-            (kind, value.to_string())
-        }
-        DynValue::Uint(value) => {
-            let kind = if isize::try_from(*value).is_ok() {
-                "int"
-            } else {
-                "uint64"
-            };
-            (kind, value.to_string())
-        }
-        DynValue::Float(value) => ("float64", go_float(*value)),
-        DynValue::Seq(values) => {
-            let elements = values
-                .iter()
-                .map(|value| go_format(value, verb))
-                .collect::<Vec<_>>();
-            return Cow::Owned(format!("[{}]", elements.join(" ")));
-        }
-        DynValue::Map(entries) => {
-            let mut entries = entries.iter().collect::<Vec<_>>();
-            entries.sort_unstable_by_key(|(key, _)| *key);
-            let elements = entries
-                .into_iter()
-                .map(|(key, value)| format!("{key}:{}", go_format(value, verb)))
-                .collect::<Vec<_>>();
-            return Cow::Owned(format!("map[{}]", elements.join(" ")));
-        }
-    };
-    Cow::Owned(match verb {
-        Verb::Value => text,
-        Verb::String => format!("%!s({kind}={text})"),
-    })
-}
-
-fn go_float(value: f64) -> String {
-    if value.is_infinite() {
-        return if value.is_sign_positive() {
-            "+Inf"
-        } else {
-            "-Inf"
-        }
-        .to_owned();
-    }
-    if value.is_nan() || value == 0.0 || (1e-4..1e6).contains(&value.abs()) {
-        return value.to_string();
-    }
-    let formatted = format!("{value:e}");
-    let (mantissa, exponent) = formatted.split_once('e').expect("scientific exponent");
-    let exponent = exponent.parse::<i32>().expect("numeric exponent");
-    format!("{mantissa}e{exponent:+03}")
 }

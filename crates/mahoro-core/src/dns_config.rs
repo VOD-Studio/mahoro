@@ -7,7 +7,6 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use indexmap::IndexMap;
 use mahoro_common::constant::RuleType;
 use mahoro_common::metadata::Metadata;
-use mahoro_common::structure::DynValue;
 use mahoro_dns::fakeip::{FakeIpFilter, FakeIpFilterMode, FakeIpRule};
 use mahoro_dns::fallback::{DnsFallback, GeoIpFilter};
 use mahoro_dns::policy::DnsPolicy;
@@ -24,6 +23,7 @@ use mahoro_rules::rule::parser::{parse_rule_payload, parse_rule_with_subrules};
 use mahoro_tls::{ca::build_root_store, client::TlsClientOptions};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
+use crate::config::string_list::{INVALID_VALUE, format_items};
 use crate::config::{RawConfig, RawDns, RawGeoXUrl, StringOrVec};
 use crate::geo_rules::{GeoIpRules, GeoRuleLists, GeoSiteRules};
 use crate::resource::ResourceFile;
@@ -317,20 +317,23 @@ pub(crate) fn nameserver_policy(
     field: &str,
     respect_rules: bool,
 ) -> Result<DnsPolicy, String> {
-    let mut policy = DnsPolicy::default();
-    let mut index = 0;
+    // Parse every resolver before checking domains and loading matchers.
+    // Errors in a later address take precedence over earlier selector errors.
+    let mut parsed = Vec::with_capacity(entries.len());
     for (key, servers) in entries {
         let servers = match servers {
-            StringOrVec::Single(server) => vec![server.as_str()],
-            StringOrVec::List(servers) => servers
-                .iter()
-                .filter_map(|server| match server {
-                    DynValue::String(server) => Some(server.as_str()),
-                    _ => None,
-                })
-                .collect(),
+            StringOrVec::Single(server) => parse_nameservers([server.as_str()], respect_rules)?,
+            StringOrVec::List(servers) => {
+                let formatted = format_items(servers);
+                parse_nameservers(formatted.iter().map(AsRef::as_ref), respect_rules)?
+            }
+            StringOrVec::Invalid => return Err(INVALID_VALUE.to_owned()),
         };
-        let servers: Arc<[NameServer]> = parse_nameservers(servers, respect_rules)?.into();
+        parsed.push((key, Arc::<[NameServer]>::from(servers)));
+    }
+    let mut policy = DnsPolicy::default();
+    let mut index = 0;
+    for (key, servers) in parsed {
         let (selector, list) = policy_selector(key);
         let list = if !matches!(selector, PolicySelector::Domain) && key.contains(',') {
             list.split_once(':').map_or(list, |(list, _)| list)
