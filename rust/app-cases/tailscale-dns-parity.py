@@ -117,6 +117,8 @@ def exercise(label, binary, work, context, env, log, magic):
                 ("static.peers.mahoro.test", "100.66.77.250"),
                 ("first.split.mahoro.test", "100.66.77.213"),
                 ("second.split.mahoro.test", "100.66.77.213"),
+                ("compressed.split.mahoro.test", "100.66.77.213"),
+                ("members.split.mahoro.test", "100.66.77.213"),
                 ("moved.split.mahoro.test", "100.66.77.213"),
                 ("temporary.split.mahoro.test", "100.66.77.213"),
                 ("see-other.split.mahoro.test", "100.66.77.213"),
@@ -127,6 +129,8 @@ def exercise(label, binary, work, context, env, log, magic):
                 ("forward.control.mahoro.test", "100.66.77.212"),
                 ("first.global.mahoro.test", "100.66.77.212"),
                 ("second.global.mahoro.test", "100.66.77.212"),
+                ("compressed.global.mahoro.test", "100.66.77.212"),
+                ("members.global.mahoro.test", "100.66.77.212"),
                 ("found.global.mahoro.test", "100.66.77.212"),
                 ("permanent.global.mahoro.test", "100.66.77.212"),
                 ("absent.global.mahoro.test", None),
@@ -138,6 +142,7 @@ def exercise(label, binary, work, context, env, log, magic):
                                    f"{label}: resolver {name}", timeout=15)
             check_local_records(dns, label, magic)
             for name in ["unavailable.split.mahoro.test", "wrong-type.global.mahoro.test",
+                         "bad-compression.global.mahoro.test", "bad-compression.split.mahoro.test",
                          "cycle.global.mahoro.test", "foreign.split.mahoro.test",
                          "blocked.name.mahoro.test", "blocked.legacy.mahoro.test",
                          "blocked.custom.mahoro.test", "blocked.tls.mahoro.test"]:
@@ -193,6 +198,7 @@ def exercise(label, binary, work, context, env, log, magic):
             assert not target.query, item
         assert item["content-type"] == ("application/dns-message" if method == "POST" else ""), item
         assert item["accept"] == "application/dns-message", item
+        assert item["encoding"] == "gzip", item
         assert item["tls"] == 0x304 and item["rd"], item
         assert item["agent"] == "tailscaled/1.102.3-dev20261111-t0455d0d28", item
         if item["name"].split(".")[0] in ("first", "second"):
@@ -201,7 +207,7 @@ def exercise(label, binary, work, context, env, log, magic):
     assert redirects == {"moved", "found", "see-other", "temporary", "permanent"}, redirects
     assert hops == set(range(10)), hops
     tail["assert_no_fallback"](fallback)
-    print(f"{label}: TLS 1.3 global and split DNS over HTTP/1.1 and HTTP/2, connection reuse, "
+    print(f"{label}: TLS 1.3 global and split DNS over HTTP/1.1 and HTTP/2, connection reuse, gzip, redirects, "
           "known IP upgrade and backup, NextDNS and ControlD profiles, local UDP/TCP, NXDOMAIN, bad status, "
           "media type, TLS version, hostname and unsupported endpoints passed", flush=True)
 

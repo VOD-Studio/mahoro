@@ -3,6 +3,7 @@
 package main
 
 import (
+	"compress/gzip"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -164,7 +165,7 @@ func serveHTTPS(w http.ResponseWriter, req *http.Request) {
 		"sni": req.TLS.ServerName, "path": req.URL.RequestURI(), "rd": query.RecursionDesired,
 		"tls": req.TLS.Version, "content-type": req.Header.Get("Content-Type"),
 		"accept": req.Header.Get("Accept"), "agent": req.UserAgent(), "remote": req.RemoteAddr,
-		"referer": req.Referer(),
+		"referer": req.Referer(), "encoding": req.Header.Get("Accept-Encoding"),
 	}
 	data, _ := json.Marshal(trace)
 	log.Printf("doh %s", data)
@@ -204,7 +205,25 @@ func serveHTTPS(w http.ResponseWriter, req *http.Request) {
 		last = 213
 	}
 	reply, err := answer(&query, last, false).Pack()
-	if err == nil {
+	if err != nil {
+		return
+	}
+	switch strings.SplitN(name, ".", 2)[0] {
+	case "compressed", "members":
+		w.Header().Set("Content-Encoding", "gzip")
+		output := gzip.NewWriter(w)
+		if strings.HasPrefix(name, "members.") {
+			_, _ = output.Write(reply[:12])
+			_ = output.Close()
+			output.Reset(w)
+			reply = reply[12:]
+		}
+		_, _ = output.Write(reply)
+		_ = output.Close()
+	case "bad-compression":
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(reply)
+	default:
 		_, _ = w.Write(reply)
 	}
 }

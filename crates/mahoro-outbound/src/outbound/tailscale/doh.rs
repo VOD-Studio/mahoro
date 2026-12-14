@@ -2,7 +2,7 @@
 //! Both use numeric bootstrap addresses without invoking the system resolver.
 
 use std::future::{Ready, ready};
-use std::io;
+use std::io::{self, Read};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
@@ -10,6 +10,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use flate2::read::MultiGzDecoder;
 use hickory_proto::op::Message;
 use http::{Request, StatusCode, Uri, header};
 use http_body_util::{BodyExt, Full, Limited};
@@ -26,6 +27,7 @@ use url::Url;
 use super::{RunningDevice, unsupported};
 use crate::adapter::{BoxFuture, BoxedStream};
 
+const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
 const MEDIA_TYPE: &str = "application/dns-message";
 // version.Long() from the pinned Mihomo build.
 const USER_AGENT: &str = "tailscaled/1.102.3-dev20261111-t0455d0d28";
@@ -254,6 +256,21 @@ impl Default for Clients {
     }
 }
 
+fn decode_gzip(body: &[u8]) -> io::Result<Vec<u8>> {
+    // A valid compressed DNS response can span multiple gzip members.
+    let mut decoded = Vec::new();
+    MultiGzDecoder::new(body)
+        .take((MAX_DNS_MESSAGE + 1) as u64)
+        .read_to_end(&mut decoded)?;
+    if decoded.len() > MAX_DNS_MESSAGE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversize Tailscale DoH message",
+        ));
+    }
+    Ok(decoded)
+}
+
 impl Clients {
     pub(super) async fn exchange(
         &self,
@@ -300,6 +317,7 @@ impl Clients {
             }
             let request = request
                 .header(header::ACCEPT, MEDIA_TYPE)
+                .header(header::ACCEPT_ENCODING, "gzip")
                 .header(header::USER_AGENT, USER_AGENT)
                 .body(Full::new(body))
                 .map_err(io::Error::other)?;
@@ -339,18 +357,52 @@ impl Clients {
                 "invalid Tailscale DoH response",
             ));
         }
-        let body = Limited::new(response.into_body(), usize::from(u16::MAX))
+        let compressed = response
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .is_some_and(|encoding| encoding.as_bytes().eq_ignore_ascii_case(b"gzip"));
+        // Bound both the compressed representation and the decoded DNS packet.
+        let limit = if compressed {
+            MAX_DNS_MESSAGE + 4096
+        } else {
+            MAX_DNS_MESSAGE
+        };
+        let body = Limited::new(response.into_body(), limit)
             .collect()
             .await
             .map_err(io::Error::other)?
             .to_bytes();
-        Message::from_vec(&body).map_err(io::Error::other)
+        let decoded;
+        let wire = if compressed {
+            decoded = decode_gzip(&body)?;
+            decoded.as_slice()
+        } else {
+            body.as_ref()
+        };
+        Message::from_vec(wire).map_err(io::Error::other)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gzip_checks_the_decoded_packet_limit_and_trailer() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let encode = |size| {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(&vec![42; size]).unwrap();
+            encoder.finish().unwrap()
+        };
+        let mut wire = encode(MAX_DNS_MESSAGE);
+        assert_eq!(decode_gzip(&wire).unwrap().len(), MAX_DNS_MESSAGE);
+        assert!(decode_gzip(&encode(MAX_DNS_MESSAGE + 1)).is_err());
+        wire.pop();
+        assert!(decode_gzip(&wire).is_err());
+    }
 
     #[test]
     fn peer_api_never_bootstraps_hostnames_or_accepts_invalid_ports() {
