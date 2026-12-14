@@ -1,14 +1,14 @@
 {
   "schema": "rust-anything/bridge@1",
-  "root": "/run/media/xfy/Plextor512/Developer/mahoro/reference/mihomo",
-  "unit": "common/murmur3/",
+  "root": "../../..",
+  "unit": "reference/mihomo/common/murmur3/",
   "language": "go",
   "kind": "ffi",
   "crate_name": "murmur3-rs",
   "exports": [
     {
       "name": "Sum32",
-      "file": "common/murmur3/murmur32.go",
+      "file": "reference/mihomo/common/murmur3/murmur32.go",
       "line": 99,
       "params": [
         {
@@ -29,7 +29,7 @@
     },
     {
       "name": "Sum32WithSeed",
-      "file": "common/murmur3/murmur32.go",
+      "file": "reference/mihomo/common/murmur3/murmur32.go",
       "line": 101,
       "params": [
         {
@@ -60,13 +60,13 @@
   "js_only": [
     {
       "name": "New32",
-      "file": "common/murmur3/murmur32.go",
+      "file": "reference/mihomo/common/murmur3/murmur32.go",
       "line": 29,
       "reason": "uses `hash.Hash32` from another package"
     },
     {
       "name": "New32WithSeed",
-      "file": "common/murmur3/murmur32.go",
+      "file": "reference/mihomo/common/murmur3/murmur32.go",
       "line": 32,
       "reason": "uses `hash.Hash32` from another package"
     }

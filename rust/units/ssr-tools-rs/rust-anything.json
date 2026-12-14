@@ -1,14 +1,14 @@
 {
   "schema": "rust-anything/bridge@1",
-  "root": "../../../reference/mihomo",
-  "unit": "transport/ssr/tools/",
+  "root": "../../..",
+  "unit": "reference/mihomo/transport/ssr/tools/",
   "language": "go",
   "kind": "ffi",
   "crate_name": "ssr-tools-rs",
   "exports": [
     {
       "name": "HmacMD5",
-      "file": "transport/ssr/tools/crypto.go",
+      "file": "reference/mihomo/transport/ssr/tools/crypto.go",
       "line": 11,
       "params": [
         {
@@ -36,7 +36,7 @@
     },
     {
       "name": "HmacSHA1",
-      "file": "transport/ssr/tools/crypto.go",
+      "file": "reference/mihomo/transport/ssr/tools/crypto.go",
       "line": 17,
       "params": [
         {
@@ -64,7 +64,7 @@
     },
     {
       "name": "MD5Sum",
-      "file": "transport/ssr/tools/crypto.go",
+      "file": "reference/mihomo/transport/ssr/tools/crypto.go",
       "line": 23,
       "params": [
         {
@@ -85,7 +85,7 @@
     },
     {
       "name": "SHA1Sum",
-      "file": "transport/ssr/tools/crypto.go",
+      "file": "reference/mihomo/transport/ssr/tools/crypto.go",
       "line": 29,
       "params": [
         {
@@ -109,7 +109,7 @@
   "js_only": [
     {
       "name": "AppendRandBytes",
-      "file": "transport/ssr/tools/bufPool.go",
+      "file": "reference/mihomo/transport/ssr/tools/bufPool.go",
       "line": 9,
       "reason": "takes or returns a pointer (`*bytes.Buffer`)"
     }

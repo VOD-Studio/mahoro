@@ -1,14 +1,14 @@
 {
   "schema": "rust-anything/bridge@1",
-  "root": "/run/media/xfy/Plextor512/Developer/mahoro/reference/mihomo",
-  "unit": "component/wildcard/",
+  "root": "../../..",
+  "unit": "reference/mihomo/component/wildcard/",
   "language": "go",
   "kind": "ffi",
   "crate_name": "wildcard-rs",
   "exports": [
     {
       "name": "Match",
-      "file": "component/wildcard/wildcard.go",
+      "file": "reference/mihomo/component/wildcard/wildcard.go",
       "line": 16,
       "params": [
         {

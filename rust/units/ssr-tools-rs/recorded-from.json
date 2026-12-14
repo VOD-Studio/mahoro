@@ -1,7 +1,7 @@
 {
-  "unit": "transport/ssr/tools/",
+  "unit": "reference/mihomo/transport/ssr/tools/",
   "files": 3,
-  "fingerprint": "ed92a61e269201fa",
+  "fingerprint": "99911eef169a6908",
   "loosened": {
     "float_tolerance": null,
     "ignore_key_order": false,
@@ -9,7 +9,7 @@
   },
   "cases": 241,
   "cases_hash": "6196517ac437d505",
-  "generated": 849,
+  "generated": 241,
   "dropped": 0,
-  "inapplicable": 608
+  "inapplicable": 0
 }

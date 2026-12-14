@@ -4,7 +4,7 @@
 
 ## 2026-12-14 传输层与监听器验收
 
-- [迁移地图](MAP.md)按完整单元计数。四个独立桥接单元的 gate 合计 683/683。独立程序及 Front Door [回放](app-cases/replay-report.md)均为 20/20，后者回退 0/20。按 [ADR-003](DECISIONS.md)核对完整的固定版 Go 树，`rust-anything obligations . --check` 仍报 1,172 个导出项、1,300 条错误路径和 6 个待确认类别。历史回放未覆盖这些项目，未做豁免或人工签认。
+- [迁移地图](MAP.md)按完整单元计数。四个独立桥接单元的 gate 合计 683/683。按仓库根目录重录后 683 条记录逐字节一致，覆盖清单直接匹配 9 个导出项。[自动报告](PORT_MAP.md)仅识别带桥接清单的实现。独立程序及 Front Door [回放](app-cases/replay-report.md)均为 20/20，后者回退 0/20。按 [ADR-003](DECISIONS.md)核对完整的固定版 Go 树，`rust-anything obligations . --check` 仍报 1,163 个导出项、1,300 条错误路径和 6 个待确认类别。历史回放未覆盖这些项目，未做豁免或人工签认。
 - 默认 TLS 服务端支持 ECH，控制器、HTTP/SOCKS/Mixed、AnyTLS、VMess、Trojan、VLESS、TUIC、Hysteria 2 和 TrustTunnel 已与固定版互通。默认和 `controller-ech` 构建均验证 QUIC ECH。支持早期数据的 QUIC 监听器使用 rustls。Hysteria 2 有一次固定版对自身的证书更新时序失败，在独立网络命名空间重跑三入口均通过。
 - 修复 tokio-rustls 写入背压下的重复提交。VMess mKCP 的 [双栈选择](app-cases/vmess-mkcp-address-parity.py)三入口各 6/6。`vmess-inbound-parity.py --mkcp --legacy` 及增加 `--ech` 两组均 136/136。命名 HTTP 的协议选择和保活超时三入口各 62/62，HTTP/1 Gun 与 WebSocket 共用入口仍在核查。
 - [内核速率](app-cases/sing-mux-kernel-brutal-parity.py)在仅回环的 Linux 虚拟机验证，使用 tcp-brutal v2.0.2，宿主未加载模块。三入口各通过 14 项 Trojan、10 项 VLESS，H2Mux、SMUX 和 YAMux 的 21 组实际速率均与协商值一致。
