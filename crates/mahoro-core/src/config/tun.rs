@@ -202,7 +202,7 @@ impl RawTun {
         {
             let prefix = value
                 .parse::<IpPrefix>()
-                .map_err(|_| invalid_route_prefix(value))?;
+                .map_err(|_| listen_address::invalid_prefix(value))?;
             *value = prefix.to_string();
         }
         Ok(())
@@ -572,32 +572,6 @@ where
         prefixes.push(prefix);
     }
     Ok(prefixes)
-}
-
-pub(super) fn invalid_route_prefix(value: &str) -> String {
-    let reason = match value.rsplit_once('/') {
-        None => "no '/'".to_owned(),
-        Some((address, _))
-            if address.split_once('%').is_some_and(|(ip, zone)| {
-                !zone.is_empty() && ip.parse::<std::net::Ipv6Addr>().is_ok()
-            }) =>
-        {
-            "IPv6 zones cannot be present in a prefix".to_owned()
-        }
-        Some((address, _)) if address.parse::<IpAddr>().is_err() => {
-            listen_address::validate(address)
-                .err()
-                .unwrap_or_else(|| format!("ParseAddr({}): unable to parse IP", quote(address)))
-        }
-        Some((_, bits))
-            if bits.parse::<i64>().is_err()
-                || (bits.len() > 1 && !matches!(bits.as_bytes()[0], b'1'..=b'9')) =>
-        {
-            format!("bad bits after slash: {}", quote(bits))
-        }
-        Some(_) => "prefix length out of range".to_owned(),
-    };
-    format!("netip.ParsePrefix({}): {reason}", quote(value))
 }
 
 fn parse_prefix(value: &str) -> Option<(IpAddr, u8)> {

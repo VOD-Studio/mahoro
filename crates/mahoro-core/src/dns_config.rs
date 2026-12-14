@@ -558,6 +558,7 @@ fn fakeip_rule(
 }
 
 pub(crate) fn fallback(
+    nameservers: Vec<NameServer>,
     raw: &RawConfig,
     sites: &Arc<GeoSiteRules>,
     ips: &Arc<GeoIpRules>,
@@ -565,21 +566,23 @@ pub(crate) fn fallback(
     if raw.dns.fallback.is_empty() {
         return Ok(DnsFallback::default());
     }
-    let nameservers = parse_nameservers(
-        raw.dns.fallback.iter().map(String::as_str),
-        raw.dns.respect_rules,
-    )?;
     let mut fallback = DnsFallback {
         nameservers,
         lazy: raw.dns.fallback_lazy_query,
         ..Default::default()
     };
     let filters = &raw.dns.fallback_filter;
+    if filters.geoip {
+        fallback.geoip = Some(
+            load_geoip(&filters.geoip_code, ips)
+                .map_err(|error| format!("load GeoIP dns fallback filter error, {error}"))?,
+        );
+    }
     for (index, prefix) in filters.ipcidr.iter().enumerate() {
-        fallback
-            .cidrs
-            .add_ip_cidr_str(prefix)
-            .map_err(|error| format!("DNS FallbackIP[{index}] format error: {error}"))?;
+        fallback.cidrs.add_ip_cidr_str(prefix).map_err(|_| {
+            let error = mahoro_common::ip_literal::invalid_prefix(prefix);
+            format!("DNS FallbackIP[{index}] format error: {error}")
+        })?;
     }
     fallback.cidrs.merge();
     for (index, domain) in filters.domain.iter().enumerate() {
@@ -587,12 +590,6 @@ pub(crate) fn fallback(
             .domains
             .insert(domain, ())
             .map_err(|error| format!("DNS FallbackDomain[{index}] format error: {error}"))?;
-    }
-    if filters.geoip {
-        fallback.geoip = Some(
-            load_geoip(&filters.geoip_code, ips)
-                .map_err(|error| format!("load GeoIP dns fallback filter error: {error}"))?,
-        );
     }
     if !filters.geosite.is_empty() {
         for (index, site) in filters.geosite.iter().enumerate() {

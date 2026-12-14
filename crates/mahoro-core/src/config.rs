@@ -524,7 +524,7 @@ impl RawDns {
             }
             let prefix = cidr
                 .parse::<IpPrefix>()
-                .map_err(|_| tun::invalid_route_prefix(cidr))?;
+                .map_err(|_| listen_address::invalid_prefix(cidr))?;
             if prefix.addr().is_ipv6() != ipv6 {
                 return Err(if ipv6 {
                     "dns.fake-ip-range6 must be a IPv6 prefix"

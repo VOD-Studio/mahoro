@@ -431,12 +431,10 @@ impl Tunnel {
         // Keep the same diagnostic priority for primary, fallback, policy,
         // proxy, direct and bootstrap resolvers as config.parseDNS.
         let nameservers = crate::dns_config::primary_nameservers(&raw.dns)?;
-        let fallback = crate::dns_config::fallback(raw, &geo.sites, &geo.ips)?;
-        let fallback = if raw.dns.enable {
-            Arc::new(fallback)
-        } else {
-            Arc::default()
-        };
+        let fallback_nameservers = crate::dns_config::parse_nameservers(
+            raw.dns.fallback.iter().map(String::as_str),
+            raw.dns.respect_rules,
+        )?;
         let policy = crate::dns_config::nameserver_policy(
             &geo.sites,
             &rule_providers,
@@ -497,6 +495,14 @@ impl Tunnel {
         }
         let fakeip_v4 = fakeip_pool(&raw.dns.fake_ip_range, false)?;
         let fakeip_v6 = fakeip_pool(&raw.dns.fake_ip_range6, true)?;
+        // parseDNS validates fallback filters only after policy and FakeIP.
+        let fallback =
+            crate::dns_config::fallback(fallback_nameservers, raw, &geo.sites, &geo.ips)?;
+        let fallback = if raw.dns.enable {
+            Arc::new(fallback)
+        } else {
+            Arc::default()
+        };
         let dialer = Self::dialer_for(raw);
         let dns = ResolverConfig {
             mode: dns_mode,

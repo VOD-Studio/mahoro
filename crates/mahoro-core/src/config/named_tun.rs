@@ -4,7 +4,6 @@ use mahoro_common::structure::{
 };
 
 use super::named_tunnel::{collect_error, decode_flag, decode_string_list, decode_text, go_kind};
-use super::tun::invalid_route_prefix;
 use super::{ConfigError, IpPrefix, NamedListenerConfig, RawTun, diagnostic, listen_address};
 
 /// A virtual network interface declared under `listeners:`.
@@ -196,7 +195,7 @@ fn prefixes(fields: &StructureDecoder<'_>, key: &str) -> Result<Vec<String>, Str
                 }
                 text.parse::<IpPrefix>()
                     .map(|prefix| prefix.to_string())
-                    .map_err(|_| invalid_route_prefix(text))
+                    .map_err(|_| listen_address::invalid_prefix(text))
             },
         )
     })

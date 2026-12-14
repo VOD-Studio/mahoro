@@ -59,6 +59,29 @@ def cases():
     yield from nameserver_cases()
     yield from policy_cases()
     yield from fakeip_cases()
+    yield from fallback_cases()
+
+
+def fallback_cases():
+    base = {"fallback": ["127.0.0.1"]}
+    for cidr in ("", "127.0.0.1", "*", "bad/32", "192.0.2.0/023", "10.0.0.0/-1",
+                 "10.0.0.0/+1", "1.2.3.4/33", "::1/129", "fe80::1%lo/64", "abc:def/5"):
+        filters = {"geoip": False, "ipcidr": ["192.0.2.1/24", cidr], "domain": ["bad..test"]}
+        yield json.dumps({"dns": {**base, "fallback-filter": filters}}), False
+    bad = {"geoip": False, "ipcidr": ["bad"]}
+    for earlier in (
+        {"nameserver-policy": {"test": False}},
+        {"direct-nameserver": ["bad://direct"]},
+        {"default-nameserver": ["invalid"]},
+        {"fake-ip-range": "invalid"},
+        {"enhanced-mode": "fake-ip", "fake-ip-range": "192.0.2.1/31"},
+        {"enhanced-mode": "fake-ip", "fake-ip-filter": ["bad..test"]},
+    ):
+        yield json.dumps({"dns": {**base, **earlier, "fallback-filter": bad}}), False
+    yield json.dumps({"dns": {"fallback-filter": bad}}), True
+    for domain in ("", "invalid..test", "+."):
+        filters = {"geoip": False, "ipcidr": ["::/0"], "domain": ["example.org", domain]}
+        yield json.dumps({"dns": {**base, "fallback-filter": filters}}), False
 
 
 def policy_cases():
