@@ -3,10 +3,11 @@
 //! the system firewall fails and the whole new configuration is rejected.
 use super::{
     BoundListener, Inbound, ListenerKey, ListenerTask, ListenerTasks, ListenerTransport, Live,
-    LogLevel, RawConfig, SocksUdpSessions, TcpListenOptions, mpsc, split_tunnel_address, watch,
+    LogLevel, RawConfig, SocksUdpSessions, TcpListenOptions, mpsc, resolve_listener_endpoint,
+    watch,
 };
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 impl Inbound {
@@ -64,20 +65,12 @@ async fn bind_host(raw: &RawConfig) -> io::Result<SocketAddr> {
     if matches!(raw.bind_address.as_str(), "" | "*") {
         return Ok((Ipv6Addr::UNSPECIFIED, 0).into());
     }
-    // genAddr concatenates the literal host and port before SplitHostPort.
-    // IPv6 literals therefore need brackets even though lookup_host does not.
+    // genAddr concatenates the literal host and port before preResolve.
+    // Only an IP literal or the exact host "localhost" is accepted.
     let endpoint = format!("{}:0", raw.bind_address);
-    let (host, _) = split_tunnel_address(&endpoint).ok_or(io::ErrorKind::InvalidInput)?;
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, 0));
-    }
-    let mut addresses = tokio::net::lookup_host((host, 0)).await?;
-    let first = addresses.next().ok_or(io::ErrorKind::AddrNotAvailable)?;
-    Ok(if first.is_ipv4() {
-        first
-    } else {
-        addresses.find(SocketAddr::is_ipv4).unwrap_or(first)
-    })
+    Ok(resolve_listener_endpoint(&endpoint, ListenerTransport::Tcp)
+        .await?
+        .address)
 }
 
 #[derive(Default)]
@@ -238,6 +231,22 @@ mod tests {
         assert!(bind_host(&raw).await.is_err());
         raw.bind_address = "[::1]".to_owned();
         assert_eq!(bind_host(&raw).await.unwrap().ip(), Ipv6Addr::LOCALHOST);
+    }
+
+    #[tokio::test]
+    async fn bind_address_accepts_only_the_exact_localhost_spelling() {
+        let mut raw = RawConfig {
+            allow_lan: true,
+            ..RawConfig::default()
+        };
+        for host in ["localhost", "[localhost]", "[127.0.0.1]"] {
+            raw.bind_address = host.to_owned();
+            assert_eq!(bind_host(&raw).await.unwrap().ip(), Ipv4Addr::LOCALHOST);
+        }
+        for host in ["LOCALHOST", "localhost.", "127.1", "127.0.0.01"] {
+            raw.bind_address = host.to_owned();
+            assert!(bind_host(&raw).await.is_err(), "{host}");
+        }
     }
 
     #[tokio::test]

@@ -145,6 +145,7 @@ def exercise(binary, fallback):
         change("PATCH", base)
         verify(base)
         for host, expected in (("::1", ()), ("[::1]", ("::1",)), ("localhost", (local,)),
+                               ("[localhost]", (local,)), ("LOCALHOST", ()), ("localhost.", ()), ("127.1", ()),
                                ("[127.0.0.1]", (local,)), ("bad host", ()), ("[broken", ()),
                                ("*", (local, "::1")), (local, (local,))):
             change("PATCH", base | {"allow-lan": True, "bind-address": host})
