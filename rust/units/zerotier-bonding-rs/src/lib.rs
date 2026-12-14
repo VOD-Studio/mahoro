@@ -8,3 +8,6 @@ mod flow;
 mod options;
 pub use flow::{NO_FLOW_ID, frame_flow_id, packet_flow_id, packet_network_id};
 pub use options::{Link, LinkMode, LinkSelectMethod, Options, Policy, Quality};
+
+mod bond;
+pub use bond::{Bond, MAX_PEER_PATHS, PATH_ACTIVE, PATH_EXPIRATION, PathKey, PathState, Selection};

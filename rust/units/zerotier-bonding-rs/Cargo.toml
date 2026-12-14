@@ -9,6 +9,7 @@ publish = false
 [workspace]
 
 [dependencies]
+getrandom = "0.4"
 unicode-general-category = "1"
 
 [dev-dependencies]
