@@ -112,11 +112,19 @@ impl Receiver {
         }
         #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
         {
-            let (n, from) = socket.recv_from(&mut self.buffers[0]).await?;
-            Ok(vec![(
-                ts_packet::PacketMut::from(&self.buffers[0][..n]),
-                remote.unwrap_or(from),
-            )])
+            loop {
+                match socket.recv_from(&mut self.buffers[0]).await {
+                    Ok((n, from)) => {
+                        return Ok(vec![(
+                            ts_packet::PacketMut::from(&self.buffers[0][..n]),
+                            remote.unwrap_or(from),
+                        )]);
+                    }
+                    // Windows reports ICMP port-unreachable on unconnected UDP sockets as WSAECONNRESET.
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                    Err(e) => return Err(e),
+                }
+            }
         }
     }
 

@@ -171,10 +171,12 @@ async fn discover(interface: Interface) -> Result<Servers, DnsError> {
     let receive = async {
         let mut reply = [0; 576];
         loop {
-            let size = socket
-                .recv(&mut reply)
-                .await
-                .map_err(|_| dns_option_not_found())?;
+            let size = match socket.recv(&mut reply).await {
+                Ok(size) => size,
+                // Windows reports ICMP port-unreachable on unconnected UDP sockets as WSAECONNRESET.
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
+                Err(_) => return Err(dns_option_not_found()),
+            };
             if let Some(servers) = offer_dns(&reply[..size], xid) {
                 return servers;
             }

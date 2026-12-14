@@ -79,9 +79,16 @@ impl BoundUdpSocket {
 
     /// Receive a datagram into `buf`.
     pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        match self {
-            Self::Os(sock) => sock.recv_from(buf).await,
-            Self::Packet(sock) => sock.recv_from(buf).await,
+        loop {
+            let result = match self {
+                Self::Os(sock) => sock.recv_from(buf).await,
+                Self::Packet(sock) => sock.recv_from(buf).await,
+            };
+            match result {
+                // Windows reports ICMP port-unreachable on unconnected UDP sockets as WSAECONNRESET.
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                other => return other,
+            }
         }
     }
 }

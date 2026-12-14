@@ -173,7 +173,12 @@ impl UdpSessions {
 
         loop {
             let (size, peer) = tokio::select! {
-                packet = socket.recv_from(&mut buffer) => packet?,
+                packet = socket.recv_from(&mut buffer) => match packet {
+                    Ok(received) => received,
+                    // Windows reports ICMP port-unreachable on a previous send_to as WSAECONNRESET.
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
+                    Err(error) => return Err(error),
+                },
                 Some((peer, payload, result)) = outgoing.recv() => {
                     let _ = result.send(socket.send_to(&payload, peer).await.map(|_| ()));
                     continue;

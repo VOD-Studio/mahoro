@@ -229,7 +229,11 @@ impl TailscaleUnderlay {
             // Leave headroom for proxy framing (e.g. SOCKS5 UDP headers decoded in place).
             let mut buffer = vec![0u8; max_len.saturating_add(32)];
             loop {
-                let (count, source) = proxy.recv_from(&mut buffer).await?;
+                let (count, source) = match proxy.recv_from(&mut buffer).await {
+                    Ok(received) => received,
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
+                    Err(error) => return Err(error),
+                };
                 if canonical_socket_address(source) == server {
                     buffer.truncate(count);
                     return Ok(buffer);

@@ -33,7 +33,12 @@ pub async fn serve_udp(
     loop {
         tokio::select! {
             result = socket.recv_from(&mut buffer) => {
-                let (size, peer) = result?;
+                let (size, peer) = match result {
+                    Ok(received) => received,
+                    // Windows reports ICMP port-unreachable on a previous send_to as WSAECONNRESET.
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
+                    Err(error) => return Err(error),
+                };
                 if queries.len() >= MAX_UDP_QUERIES {
                     continue;
                 }

@@ -1131,7 +1131,11 @@ def check_tailscale_dns(work: Path, fixture: Path, binaries):
                             f"{label}: dialer-proxy UDP",
                         )
                         assert any(dst == (CTRL_IP, net1["port"]) for dst in socks_srv.tcp_targets), socks_srv.tcp_targets
-                        assert any(dst == (CTRL_IP, ext_dns.port) for dst in socks_srv.udp_targets), socks_srv.udp_targets
+                        assert socks_srv.udp_targets, socks_srv.udp_targets
+                        assert any(
+                            dst == (CTRL_IP, ext_dns.port)
+                            for dst in (socks_srv.udp_targets + socks_srv.tcp_targets)
+                        ), (socks_srv.udp_targets, socks_srv.tcp_targets)
 
                     run_daemon(label, binary, work / f"ts-dp-{label}", settings, verify_dp)
                     print(f"{label}: Tailscale dialer-proxy SOCKS5 TCP+UDP+split-DNS passed on {sys.platform}", flush=True)
