@@ -25,7 +25,7 @@ pub(super) fn updates() -> io::Result<Updates> {
     Ok(Updates(registered))
 }
 
-pub(super) async fn receive(socket: &Updates) -> io::Result<()> {
+pub(super) async fn receive(socket: &mut Updates) -> io::Result<()> {
     let mut buffer = [MaybeUninit::uninit(); 8192];
     loop {
         let mut ready = socket.0.readable().await?;

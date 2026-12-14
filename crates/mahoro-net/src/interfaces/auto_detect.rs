@@ -6,6 +6,9 @@ mod platform;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 #[path = "auto_detect/darwin.rs"]
 mod platform;
+#[cfg(windows)]
+#[path = "auto_detect/windows.rs"]
+mod platform;
 #[cfg(target_os = "android")]
 pub use platform::override_android_vpn;
 
@@ -48,7 +51,7 @@ impl InterfaceMonitor {
         bind_outbound: bool,
         on_change: impl Fn(Option<&str>) + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        let updates = platform::updates()?;
+        let mut updates = platform::updates()?;
         let finder = Arc::new(Finder {
             tun_name,
             default: ArcSwapOption::const_empty(),
@@ -76,8 +79,8 @@ impl InterfaceMonitor {
         monitor.task = Some(tokio::spawn(async move {
             loop {
                 if !retry
-                    && let Err(error) = platform::receive(&updates).await
-                    && error.raw_os_error() != Some(libc::ENOBUFS)
+                    && let Err(error) = platform::receive(&mut updates).await
+                    && !events_lost(&error)
                 {
                     tracing::warn!(%error, "reading TUN route and link updates");
                 }
@@ -100,6 +103,16 @@ impl InterfaceMonitor {
             let _ = task.await;
         }
     }
+}
+
+#[cfg(unix)]
+fn events_lost(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::ENOBUFS)
+}
+
+#[cfg(windows)]
+fn events_lost(_: &io::Error) -> bool {
+    false
 }
 
 impl Drop for InterfaceMonitor {

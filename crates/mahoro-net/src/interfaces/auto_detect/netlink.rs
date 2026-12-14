@@ -110,7 +110,7 @@ async fn dump(
     message: RouteNetlinkMessage,
     mut inspect: impl FnMut(RouteNetlinkMessage),
 ) -> io::Result<()> {
-    let socket = route_socket(0)?;
+    let mut socket = route_socket(0)?;
     let mut request = NetlinkMessage::from(message);
     request.header.flags = NLM_F_REQUEST | NLM_F_DUMP;
     request.header.sequence_number = 1;
@@ -120,7 +120,7 @@ async fn dump(
     socket.send(&wire).await?;
 
     loop {
-        let wire = receive(&socket).await?;
+        let wire = receive(&mut socket).await?;
         let mut remaining = wire.as_slice();
         while !remaining.is_empty() {
             let msg = NetlinkMessage::<RouteNetlinkMessage>::deserialize(remaining)
@@ -175,7 +175,7 @@ fn route_socket(groups: u32) -> io::Result<TokioSocket> {
     Ok(socket)
 }
 
-pub(super) async fn receive(socket: &TokioSocket) -> io::Result<Vec<u8>> {
+pub(super) async fn receive(socket: &mut TokioSocket) -> io::Result<Vec<u8>> {
     loop {
         let (wire, sender) = socket.recv_from_full().await?;
         if sender.port_number() == 0 {

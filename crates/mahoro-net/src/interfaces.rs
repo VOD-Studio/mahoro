@@ -2,7 +2,8 @@
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
-    target_os = "ios"
+    target_os = "ios",
+    windows
 ))]
 pub mod auto_detect;
 #[cfg(any(target_os = "linux", target_os = "android"))]

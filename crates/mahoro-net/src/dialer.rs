@@ -24,6 +24,8 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout};
 
 pub use crate::tcp::TcpConnection;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(all(unix, feature = "android-cmfa"))]
 mod protect;
@@ -37,13 +39,14 @@ pub fn underlay_hooks_active() -> bool {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let routing = TunDialMark::is_active()
         || crate::interfaces::auto_detect::InterfaceMonitor::outbound_selection_active();
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", windows))]
     let routing = crate::interfaces::auto_detect::InterfaceMonitor::outbound_selection_active();
     #[cfg(not(any(
         target_os = "linux",
         target_os = "android",
         target_os = "macos",
-        target_os = "ios"
+        target_os = "ios",
+        windows
     )))]
     let routing = false;
     #[cfg(all(unix, feature = "android-cmfa"))]
@@ -602,7 +605,8 @@ fn apply_platform_options(
         target_os = "android",
         target_os = "macos",
         target_os = "ios",
-        target_os = "fuchsia"
+        target_os = "fuchsia",
+        windows
     ))]
     if bind_interface {
         let configured = opts
@@ -613,7 +617,8 @@ fn apply_platform_options(
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
-            target_os = "ios"
+            target_os = "ios",
+            windows
         ))]
         let automatic = configured
             .is_none()
@@ -623,10 +628,13 @@ fn apply_platform_options(
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
-            target_os = "ios"
+            target_os = "ios",
+            windows
         ))]
         let configured = configured.or(automatic.as_deref());
         if let Some(iface) = configured {
+            #[cfg(windows)]
+            windows::bind(sock, iface, peer)?;
             #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
             sock.bind_device(Some(iface.as_bytes()))?;
             #[cfg(any(target_os = "macos", target_os = "ios"))]
