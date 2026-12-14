@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/klauspost/reedsolomon"
 	"github.com/metacubex/kcp-go"
 	"github.com/metacubex/mihomo/transport/kcptun"
 )
@@ -236,7 +237,40 @@ func external(mode, address string) {
 		len(received), tap.outgoingParity.Load(), tap.incomingParity.Load(), snmp.FECRecovered, snmp.FECParityShards)
 }
 
+// Use the pinned codec directly at the largest group sizes. The loopback
+// captures above separately verify the KCP and UDP headers on both sides.
+func largeGroups() {
+	for _, profile := range [][3]int{
+		{2045, 3, 1408}, {4095, 1025, 128}, {3, 1024, 64},
+		{65535, 1, 64}, {65532, 4, 64}, {32768, 32768, 64},
+	} {
+		data, parity, width := profile[0], profile[1], profile[2]
+		encoder, err := reedsolomon.New(data, parity)
+		check(err)
+		shards := make([][]byte, data+parity)
+		for i := range shards {
+			shards[i] = make([]byte, width)
+			if i < data {
+				size := width - i*7%31
+				binary.LittleEndian.PutUint16(shards[i], uint16(size))
+				for j := 2; j < size; j++ {
+					shards[i][j] = byte((i*53 + i/173 + j*11 + 34) % 251)
+				}
+			}
+		}
+		check(encoder.Encode(shards))
+		for _, shard := range shards[data:] {
+			_, err = os.Stdout.Write(shard)
+			check(err)
+		}
+	}
+}
+
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "large-groups" {
+		largeGroups()
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "server" {
 		external("server", "")
 		return

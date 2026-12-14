@@ -256,14 +256,23 @@ fn pinned_go_wide_groups_match_native_parity_and_skip_unaligned_widths() {
 }
 
 #[test]
-fn larger_groups_share_the_previous_sender_work_budgets() {
+fn wide_groups_use_the_pinned_shard_limit_independent_of_the_carrier_mtu() {
     for (data, parity, datagram_limit, supported) in [
         (1022, 3, 62, true),
         (2045, 3, 62, true),
-        (2045, 3, 1492, false),
-        (2045, 3, 61, false),
-        (3, 1024, 62, false),
-        (32_000, 3, 62, false),
+        (2045, 3, 1492, true),
+        (2045, 3, 61, true),
+        (3, 1024, 62, true),
+        (32_000, 3, 62, true),
+        (65_535, 1, 1492, true),
+        (1, 65_535, 1492, true),
+        (65_536, 1, 62, false),
+        (1, 65_536, 62, false),
+        (usize::MAX, 1, 62, false),
+        (0, 256, 62, false),
+        (257, 0, 62, false),
+        (1022, 3, 1493, false),
+        (1022, 3, 23, false),
     ] {
         assert_eq!(
             Sender::with_datagram_limit(data, parity, datagram_limit).is_ok(),
@@ -275,11 +284,11 @@ fn larger_groups_share_the_previous_sender_work_budgets() {
     let envelope = PacketEnvelope::from_crypt("aes-128-gcm", b"ordinary wide FEC fixture").unwrap();
     let fec = Some((2045, 3));
     assert!(PacketSession::new(0x862c_0150, 98, 1024, 1024, envelope.clone(), fec).is_ok());
-    assert!(PacketSession::new(0x862c_0150, 1500, 1024, 1024, envelope, fec).is_err());
+    assert!(PacketSession::new(0x862c_0150, 1500, 1024, 1024, envelope, fec).is_ok());
 }
 
 #[test]
-fn configured_fec_sizes_follow_the_effective_mtu_and_sender_budget() {
+fn configured_fec_sizes_allow_the_full_pinned_range_at_each_effective_mtu() {
     let crypt = "aes-128-gcm";
     let envelope = PacketEnvelope::from_crypt(crypt, KEY).unwrap();
     assert_eq!(effective_fec_shards(crypt, 85, 10, 3), None);
@@ -289,9 +298,11 @@ fn configured_fec_sizes_follow_the_effective_mtu_and_sender_budget() {
         (99, 99, 1022, 3, true),
         (98, 98, 2045, 3, true),
         (99, 99, 2045, 3, true),
-        (1500, 1500, 2045, 3, false),
-        (85, 1400, 2045, 3, false),
-        (98, 98, 3, 1024, false),
+        (1500, 1500, 2045, 3, true),
+        (85, 1400, 2045, 3, true),
+        (98, 98, 3, 1024, true),
+        (1500, 1500, 65_532, 4, true),
+        (98, 98, 65_532, 5, false),
     ] {
         let udp_mtu = effective_udp_mtu(crypt, requested_mtu, true).unwrap();
         assert_eq!(udp_mtu, expected_mtu);
@@ -311,4 +322,55 @@ fn configured_fec_sizes_follow_the_effective_mtu_and_sender_budget() {
             supported
         );
     }
+}
+
+#[test]
+#[ignore = "needs KCPTUN_GO_WIDE_FEC_PEER built against the pinned Go source"]
+fn streaming_leopard_matches_every_pinned_parity_byte_through_65536_shards() {
+    let result = Command::new(env::var_os("KCPTUN_GO_WIDE_FEC_PEER").unwrap())
+        .arg("large-groups")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let mut expected = result.stdout.as_slice();
+    for (data, parity, width) in [
+        (2045, 3, 1408),
+        (4095, 1025, 128),
+        (3, 1024, 64),
+        (65_535, 1, 64),
+        (65_532, 4, 64),
+        (32_768, 32_768, 64),
+    ] {
+        let mut sender = Sender::with_datagram_limit(data, parity, width - 2).unwrap();
+        for i in 0..data {
+            let size = width - i * 7 % 31;
+            let datagram: Vec<_> = (2..size)
+                .map(|j| ((i * 53 + i / 173 + j * 11 + 34) % 251) as u8)
+                .collect();
+            let encoded = sender.push(i as u64, &datagram).unwrap();
+            assert_eq!(Packet::decode(&encoded.data).unwrap().sequence, i as u32);
+            if i + 1 < data {
+                assert!(encoded.parity.is_empty());
+                continue;
+            }
+            assert_eq!(encoded.parity.len(), parity);
+            for (index, packet) in encoded.parity.iter().enumerate() {
+                let (body, rest) = expected.split_at(width);
+                assert_eq!(
+                    Packet::decode(packet),
+                    Some(Packet {
+                        sequence: (data + index) as u32,
+                        shard: Shard::Parity(body),
+                    }),
+                    "{data}+{parity} at width {width}, parity shard {index}"
+                );
+                expected = rest;
+            }
+        }
+    }
+    assert!(expected.is_empty());
 }

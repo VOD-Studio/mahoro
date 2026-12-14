@@ -3,7 +3,6 @@
 
 import argparse
 from contextlib import ExitStack
-import json
 import os
 from pathlib import Path
 import runpy
@@ -21,6 +20,9 @@ PROFILES = (
     (254, 3, 162, 1), (254, 3, 163, 2),
     (1022, 3, 98, 1), (1022, 3, 99, 2),
     (2045, 3, 98, 1), (2045, 3, 99, 2),
+    (2045, 3, 1442, 1), (2045, 3, 1500, 1), (2045, 3, 85, 2),
+    (3, 1024, 86, 2), (65535, 1, 1500, 1),
+    (65536, 1, 78, 2), (1, 65536, 82, 1),
 )
 
 
@@ -58,18 +60,27 @@ def check_groups(log, mtu, data_shards, parity_shards):
 
 
 def exercise(server, client, endpoints, relay, work, profile):
-    data_shards, parity_shards, mtu, uot = profile
+    data_shards, parity_shards, requested, uot = profile
     tcp, udp, health = endpoints
-    options = OPTIONS | {"mtu": mtu, "datashard": data_shards, "parityshard": parity_shards}
-    # Send enough bytes for two groups of full data datagrams and the next group.
-    repeats = (2 * data_shards * (mtu - 60) + 1024) // 256 + 1
+    options = OPTIONS | {"mtu": requested, "datashard": data_shards, "parityshard": parity_shards}
+    fec = data_shards + parity_shards <= 65536
+    mtu = requested if requested >= (86 if fec else 78) else 1400
+    track_groups = fec and data_shards < 65535
+    # Two complete groups plus the next data slot. At the codec limit,
+    # check the headers here and all parity bytes in the direct Go replay.
+    repeats = (2 * data_shards * (mtu - 60) + 1024) // 256 + 1 if track_groups else 16
     log = work / "packets.log"
+    probe = {"limit": mtu, "window": not fec}
     with named["setup"](server, client, health, options, uot,
-                        udp_relay=lambda port: outbound["kcp_peer"](relay, port, {}, log)) as (
+                        udp_relay=lambda port: outbound["kcp_peer"](relay, port, probe, log)) as (
         ctl, _, mixed, port, _
     ), ExitStack() as stack:
         stream = stack.enter_context(named["proxy_client"](mixed, tcp, "socks5"))
-        named["exchange"](stream, bytes(range(256)) * repeats)
+        # Drain echoes while writing large groups to avoid a full TCP send buffer.
+        while repeats:
+            chunk = min(256, repeats)
+            named["exchange"](stream, bytes(range(256)) * chunk)
+            repeats -= chunk
         client_udp = socks["start_client"](stack, seconds=5)
         target = socks["target"](LOOPBACK, udp)
         first = socks["exchange"](client_udp, mixed, target, b"wide FEC UoT")
@@ -77,29 +88,22 @@ def exercise(server, client, endpoints, relay, work, profile):
         flows = named["wait_rows"](ctl, port, lambda rows: len(rows) == 2)
         assert {item["metadata"]["network"] for item in flows} == {"tcp", "udp"}
         assert len({item["metadata"]["sourcePort"] for item in flows}) == 1
-        groups = check_groups(log, mtu, data_shards, parity_shards)
-    parity = "emitted" if (mtu - 34) % 64 == 0 else "reserved"
-    print(f"{Path(server).name} <- {Path(client).name}: {data_shards}+{parity_shards} at MTU {mtu}, "
-          f"{groups} observed groups with {parity} parity slots, exact TCP and UoT v{uot}", flush=True)
-
-
-def reject_above_budget(binary, directory):
-    port, = named["free_ports"](1)
-    for mtu in (1500, 85):
-        options = OPTIONS | {"datashard": 2045, "parityshard": 3, "mtu": mtu}
-        cases = (
-            ({"listeners": [named["listener"](port, options)]}, [],
-             "Shadowsocks kcp-tun FEC shard count is unavailable"),
-            ({"proxies": [named["node"]("Kcptun", port, options)]}, ["-t"],
-             "Shadowsocks kcptun FEC shard count is unavailable"),
-        )
-        for config, mode, expected in cases:
-            path = directory / "outside-budget.json"
-            path.write_text(json.dumps(config))
-            result = subprocess.run([binary, "-d", directory, "-f", path, *mode], check=False,
-                                    capture_output=True, text=True, timeout=5)
-            assert result.returncode and expected in result.stdout + result.stderr, result
-        print(f"{Path(binary).name}: both roles reject 2045+3 at requested MTU {mtu}", flush=True)
+        if track_groups:
+            groups = check_groups(log, mtu, data_shards, parity_shards)
+            parity = "emitted" if (mtu - 34) % 64 == 0 else "reserved"
+            detail = f"{groups} observed groups with {parity} parity slots"
+        else:
+            packets = [row.split() for row in log.read_text().split("\n")[1:-1]]
+            if fec:
+                assert all(int(row[2]) == 0xf1 for row in packets), packets[:5]
+                assert {row[0] for row in packets if int(row[1]) == 0} == {"client", "server"}
+                detail = "FEC data at the codec limit"
+            else:
+                assert all(int(row[1]) in range(81, 85) for row in packets), packets[:5]
+                assert {row[0] for row in packets if int(row[1]) == 81} == {"client", "server"}
+                detail = "plain KCP above the codec limit"
+    print(f"{Path(server).name} <- {Path(client).name}: {data_shards}+{parity_shards} at MTU {requested}, "
+          f"{detail}, exact TCP and UoT v{uot}", flush=True)
 
 
 def main():
@@ -132,8 +136,6 @@ def main():
                 for profile in PROFILES:
                     exercise(candidate, original, endpoints, relay, work, profile)
                     exercise(original, candidate, endpoints, relay, work, profile)
-        if args.build:
-            reject_above_budget(str(args.build.resolve()), work)
 
 
 if __name__ == "__main__":

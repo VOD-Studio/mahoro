@@ -134,15 +134,17 @@ KCPTUN_GO_FEC_VECTORS="$scratch/fec-vectors.json" KCPTUN_GO_FEC_PEER="$scratch/f
 
 ## Wide FEC sender
 
-`fec::Sender` uses the Go-compatible GF(256) matrix for at most 256 total shards. Larger groups use the Leopard GF(2¹⁶) high-rate encoder from `reed-solomon-simd`. The default sender constructor caps groups at 1024 shards. The sender returns each original immediately. Parity uses the longest size-prefixed body only when that width is a multiple of 64 bytes and the final packet gap is under 500 ms. The sender reserves the parity sequence slots when either condition fails.
+`fec::Sender` uses the Go-compatible GF(256) matrix through 256 total shards and Leopard GF(2¹⁶) for larger groups through 65,536 total shards. Each original is sent immediately. The sender reserves parity sequence slots if the largest size-prefixed body is not a multiple of 64 bytes or the final gap reaches 500 ms. Named adapters disable outgoing FEC above 65,536 total shards, matching the pinned Reed–Solomon constructor's rejection. The MTU calculation then omits the eight FEC bytes.
 
-A sender with an explicit outgoing datagram limit can accept larger ratios within the existing limits on staged shards, descriptors, codec workspace and parity packets. `PacketSession` uses the local effective MTU after subtracting the packet envelope and FEC overhead. The limit is enforced on each outgoing datagram. Larger ratios require room for a 64-byte-aligned codeword and preserve the existing maximum of 1023 parity packets per group. The pinned Go encoder constructor allows up to 65,536 shards. Configurations outside the native working-memory budgets remain unsupported.
+The wide encoder folds original packets into inverse transform chunks using `reed-solomon-simd`. Each chunk holds the parity count rounded up to a power of two. The carrier retains one current chunk and one running sum. A final transform yields the parity bytes. For 65,532 originals and four parity shards at a 1,500-byte MTU this uses at most eight 1,472-byte working rows. Ratios whose padded parity and data counts exceed the 65,536-element field retain the FEC headers and reserve the sequence slots without generating parity. The pinned code indexes outside its transform table on aligned groups with this geometry.
+
+A direct Go comparison checks 2,298,432 parity bytes from six profiles, including 65,535+1, 65,532+4 and 32,768+32,768. A separate test compares the streaming implementation with the full-buffer encoder across changing widths, skipped groups and non-continuous input.
 
 An AES-128-GCM UDP loopback captures two complete 254+3 groups each with 128-byte and 129-byte codewords. The pinned Go session emits six parity packets with 128-byte codewords and skips the reserved parity slots with 129-byte codewords. A separate 252+5 replay with 64-byte codewords emits ten parity packets. Rust reproduces every observed parity byte and checks the next data sequence after both groups. The Go peers echo the original bytes and report zero shard recovery for these profiles. The 1022+3 and 2045+3 replays also match six parity shards each with 64-byte codewords. The 1022+3 profile reserves parity slots when the codeword is 65 bytes. The standalone wrap test verifies both outcomes at the sequence limit.
 
 A wide `PacketSession` starts receive ratio detection at 1+1 when the first FEC datagram arrives, matching the pinned Go receiver. The original KCP datagrams still reach the application's byte stream. Both peers exchange 52,118 exact bytes through the real UDP listener and connected stream in each endpoint role. Both emit parity and the pinned receiver reports zero wide parity recovery. The asymmetric regression also checks a wide sender receiving a 3+2 stream with one missing original. Its receiver recovers the same bytes as pinned Go while its outgoing acknowledgments stay wrapped as wide-profile data shards.
 
-Named Shadowsocks inbound and outbound profiles use the same effective-MTU budget. Named replays compare 254+3 at MTUs 162 and 163, and 1022+3 and 2045+3 at MTUs 98 and 99. Both application entry points verify transmitted or reserved parity slots and exact TCP and UDP-over-TCP. Both native roles report an explicit diagnostic when 2045+3 exceeds the budget at MTU 1500 or after a too-small request falls back to MTU 1400. [Named replay](../../app-cases/shadowsocks-kcptun-wide-fec-parity.py)
+Named Shadowsocks profiles compare aligned and unaligned groups of 254+3, 1022+3 and 2045+3. The 2045+3 tests include 1,442 and 1,500-byte packets and a request for MTU 85 that retains the 1,400-byte constructor setting. The 3+1024 test reserves parity when no aligned body fits. Both roles exchange authenticated TCP and UDP-over-TCP with 65,535+1 and use ordinary KCP at MTUs 78 and 82 above the total shard limit. [Named replay](../../app-cases/shadowsocks-kcptun-wide-fec-parity.py)
 
 Run with the pinned Go dependencies cached.
 
@@ -200,4 +202,4 @@ TMPDIR="$scratch" CARGO_TARGET_DIR="$scratch/rust-target" \
   cargo test --offline --manifest-path rust/units/kcptun-rs/Cargo.toml --test listener
 ```
 
-Future transport work includes send profiles above 1024 shards and out-of-band packets.
+The pinned Mihomo Kcptun client and server use stream mode. They do not register the underlying kcp-go library's out-of-band callback.

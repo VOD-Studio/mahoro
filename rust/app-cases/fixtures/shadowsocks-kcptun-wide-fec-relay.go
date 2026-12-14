@@ -21,6 +21,7 @@ type packetOpener interface {
 func main() {
 	forward := flag.String("forward", "", "IPv4 loopback Kcptun listener")
 	window := flag.Bool("window", false, "record KCP window headers without FEC")
+	limit := flag.Int("limit", 1500, "maximum configured UDP payload")
 	flag.Parse()
 	server, err := netip.ParseAddrPort(*forward)
 	if err != nil || !server.Addr().Is4() || !server.Addr().IsLoopback() {
@@ -60,6 +61,9 @@ func main() {
 			}
 			client = source
 			direction, target = "client", server
+		}
+		if size > *limit {
+			log.Fatalf("datagram length %d exceeds MTU %d", size, *limit)
 		}
 		packet := buffer[:size]
 		if size < nonceSize {

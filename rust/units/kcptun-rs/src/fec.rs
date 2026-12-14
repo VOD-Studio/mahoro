@@ -16,8 +16,8 @@ pub use send::{Encoded, Sender};
 const HEADER_LEN: usize = 6;
 const SIZE_LEN: usize = 2;
 pub const DATA_OVERHEAD: u16 = (HEADER_LEN + SIZE_LEN) as u16;
-/// Maximum combined count for a sender without an explicit datagram limit.
-pub const MAX_SEND_SHARDS: usize = 1024;
+/// The pinned Reed-Solomon constructor accepts at most one GF(2¹⁶) field.
+pub const MAX_SEND_SHARDS: usize = reed_solomon_simd::engine::GF_ORDER;
 const MAX_DATAGRAM: usize = 1500;
 const MAX_DATA_DATAGRAM: usize = MAX_DATAGRAM - DATA_OVERHEAD as usize;
 const MAX_SHARDS: usize = 256;

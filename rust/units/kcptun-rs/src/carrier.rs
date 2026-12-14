@@ -2,7 +2,7 @@
 
 use std::io;
 
-use crate::fec::{DATA_OVERHEAD, Packet as FecPacket, Receiver, Sender};
+use crate::fec::{DATA_OVERHEAD, MAX_SEND_SHARDS, Packet as FecPacket, Receiver, Sender};
 use crate::packet::{MAX_UDP_MTU, MIN_KCP_MTU, PacketEnvelope, overhead_for_crypt};
 use crate::session::{FlushMode, Session};
 
@@ -32,6 +32,16 @@ pub fn effective_udp_mtu(crypt: &str, configured_mtu: i64, fec: bool) -> Option<
     )
 }
 
+/// kcp-go uses an unwrapped KCP datagram if either count is disabled or
+/// the Reed-Solomon constructor rejects the ratio. Decide before subtracting
+/// header sizes so even the minimum acceptable UDP MTU matches that path.
+pub fn configured_fec_shards(data_shards: i64, parity_shards: i64) -> Option<(usize, usize)> {
+    let data = usize::try_from(data_shards).ok()?;
+    let parity = usize::try_from(parity_shards).ok()?;
+    (data > 0 && parity > 0 && data.saturating_add(parity) <= MAX_SEND_SHARDS)
+        .then_some((data, parity))
+}
+
 /// Validate an enabled FEC ratio for the effective UDP MTU and chosen packet envelope.
 pub fn effective_fec_shards(
     crypt: &str,
@@ -39,12 +49,7 @@ pub fn effective_fec_shards(
     data_shards: i64,
     parity_shards: i64,
 ) -> Option<(usize, usize)> {
-    let data = usize::try_from(data_shards)
-        .ok()
-        .filter(|&count| count != 0)?;
-    let parity = usize::try_from(parity_shards)
-        .ok()
-        .filter(|&count| count != 0)?;
+    let (data, parity) = configured_fec_shards(data_shards, parity_shards)?;
     let datagram_limit = kcp_datagram_mtu(PacketEnvelope::kcp_mtu_for_crypt(crypt, udp_mtu), true)
         .filter(|&mtu| mtu >= MIN_KCP_MTU)?;
     Sender::validate_datagram_limit(data, parity, usize::from(datagram_limit)).ok()?;

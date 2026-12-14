@@ -20,27 +20,24 @@ pub struct Sender {
     datagram_limit: usize,
     sequence_limit: u32,
     next_sequence: u32,
-    pending: Vec<Vec<u8>>,
+    group_count: usize,
     previous_at: Option<u64>,
 }
 
 enum ParityEncoder {
-    Standard(Box<GroupCodec>),
+    Standard {
+        codec: Box<GroupCodec>,
+        pending: Vec<Vec<u8>>,
+    },
     Wide(Box<WideEncoder>),
 }
 
 impl Sender {
     pub fn new(data_shards: usize, parity_shards: usize) -> io::Result<Self> {
-        if data_shards.saturating_add(parity_shards) > MAX_SEND_SHARDS {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid wide KCP FEC shard counts",
-            ));
-        }
         Self::with_datagram_limit(data_shards, parity_shards, MAX_DATA_DATAGRAM)
     }
 
-    /// Limit each outgoing KCP datagram and admit wider groups within the sender's work budgets.
+    /// Limit each outgoing KCP datagram and size the wide encoder to the carrier MTU.
     pub fn with_datagram_limit(
         data_shards: usize,
         parity_shards: usize,
@@ -48,9 +45,16 @@ impl Sender {
     ) -> io::Result<Self> {
         let total = Self::validate_datagram_limit(data_shards, parity_shards, datagram_limit)?;
         let encoder = if total > MAX_SHARDS {
-            ParityEncoder::Wide(Box::new(WideEncoder::new(data_shards, parity_shards)?))
+            ParityEncoder::Wide(Box::new(WideEncoder::new(
+                data_shards,
+                parity_shards,
+                datagram_limit,
+            )))
         } else {
-            ParityEncoder::Standard(Box::new(GroupCodec::new(data_shards, parity_shards)?))
+            ParityEncoder::Standard {
+                codec: Box::new(GroupCodec::new(data_shards, parity_shards)?),
+                pending: Vec::with_capacity(data_shards),
+            }
         };
         let total = total as u32;
         Ok(Self {
@@ -60,7 +64,7 @@ impl Sender {
             datagram_limit,
             sequence_limit: u32::MAX / total * total,
             next_sequence: 0,
-            pending: Vec::with_capacity(data_shards),
+            group_count: 0,
             previous_at: None,
         })
     }
@@ -77,9 +81,7 @@ impl Sender {
             ));
         }
         let total = data_shards.saturating_add(parity_shards);
-        if total > MAX_SEND_SHARDS
-            && !WideEncoder::within_budget(data_shards, parity_shards, datagram_limit)
-        {
+        if data_shards == 0 || parity_shards == 0 || total > MAX_SEND_SHARDS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid wide KCP FEC shard counts",
@@ -104,10 +106,14 @@ impl Sender {
 
         let data = data_packet(self.next_sequence, datagram);
         self.next_sequence = (self.next_sequence + 1) % self.sequence_limit;
-        self.pending.push(datagram.to_vec());
+        match &mut self.encoder {
+            ParityEncoder::Standard { pending, .. } => pending.push(datagram.to_vec()),
+            ParityEncoder::Wide(encoder) => encoder.push(datagram),
+        }
+        self.group_count += 1;
         let previous_at = self.previous_at.replace(now_ms);
         let parity =
-            if self.pending.len() == self.data_shards {
+            if self.group_count == self.data_shards {
                 self.finish_group(previous_at.is_some_and(|previous| {
                     now_ms.saturating_sub(previous) < MAX_ENCODE_LATENCY_MS
                 }))?
@@ -121,17 +127,20 @@ impl Sender {
         let first_parity = self.next_sequence;
         self.next_sequence = (first_parity + self.parity_shards) % self.sequence_limit;
 
-        let parity = if continuous {
-            let datagrams: Vec<_> = self.pending.iter().map(Vec::as_slice).collect();
-            match &mut self.encoder {
-                ParityEncoder::Standard(encoder) => encoder.encode_parity(first_parity, &datagrams),
-                ParityEncoder::Wide(encoder) => encoder.encode_parity(first_parity, &datagrams),
+        self.group_count = 0;
+        match &mut self.encoder {
+            ParityEncoder::Standard { codec, pending } => {
+                let parity = if continuous {
+                    let datagrams: Vec<_> = pending.iter().map(Vec::as_slice).collect();
+                    codec.encode_parity(first_parity, &datagrams)
+                } else {
+                    Ok(Vec::new())
+                };
+                pending.clear();
+                parity
             }
-        } else {
-            Ok(Vec::new())
-        };
-        self.pending.clear();
-        parity
+            ParityEncoder::Wide(encoder) => Ok(encoder.finish(first_parity, continuous)),
+        }
     }
 }
 
@@ -186,7 +195,7 @@ mod tests {
     #[test]
     fn wide_sender_bounds_shards_and_reserves_parity_through_sequence_wrap() {
         assert_eq!(
-            Sender::new(1024, 1).err().unwrap().kind(),
+            Sender::new(65_536, 1).err().unwrap().kind(),
             std::io::ErrorKind::InvalidInput
         );
         for width in [128, 129] {
