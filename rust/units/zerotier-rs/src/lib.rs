@@ -17,5 +17,7 @@ pub use identity::Identity;
 
 pub type Result<T> = std::result::Result<T, String>;
 
+pub mod credential;
+pub mod dictionary;
 pub mod wire;
 pub mod world;

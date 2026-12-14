@@ -233,3 +233,69 @@ fn world_updates_require_the_expected_signature_and_timestamp() {
         assert!(!current.accepts(&update));
     }
 }
+
+#[test]
+#[ignore = "requires pinned local zerotier-reference fixture"]
+fn controller_credentials_verify_and_reject_modified_claims() {
+    use zerotier_rs::{credential::*, wire::Reader};
+    let fixture = reference(&json!({"Case":"credentials"}));
+    let issuer = Identity::parse(fixture["public"].as_str().unwrap()).unwrap();
+    let member = Identity::parse(fixture["peer"].as_str().unwrap()).unwrap();
+    let encoded = &fixture["credentials"];
+    let bytes = |key: &str| hex::decode(encoded[key].as_str().unwrap()).unwrap();
+    let membership = Membership::legacy(encoded["legacy"].as_str().unwrap().as_bytes()).unwrap();
+    assert_eq!(membership.bytes(), bytes("membership"));
+    let certificate = Membership::read(&mut Reader::new(&bytes("membership"))).unwrap();
+    assert!(certificate.verify(&issuer));
+    assert!(certificate.agrees_with(&membership, &member));
+    assert!(!certificate.agrees_with(&membership, &issuer));
+    assert_eq!(certificate.timestamp(), 100);
+    assert_eq!(certificate.issued_to(), member.address);
+    let lookup = |id| {
+        if id == issuer.address {
+            Some(&issuer)
+        } else if id == member.address {
+            Some(&member)
+        } else {
+            None
+        }
+    };
+    for (name, kind) in [
+        ("capability", CAPABILITY),
+        ("tag", TAG),
+        ("ownership", OWNERSHIP),
+        ("revocation", REVOCATION),
+    ] {
+        let mut encoded = bytes(name);
+        for i in 0..encoded.len() {
+            assert!(Credential::read(&mut Reader::new(&encoded[..i]), kind).is_err());
+        }
+        let claim = Credential::read(&mut Reader::new(&encoded), kind).unwrap();
+        assert_eq!(claim.network_id, certificate.network_id());
+        assert_eq!(claim.bytes(), encoded);
+        assert_eq!(claim.issued_to(), member.address);
+        assert_eq!(claim.verify(lookup), Ok(true));
+        assert_eq!(claim.verify(|_| None), Err(issuer.address));
+        assert_eq!(claim.kind(), kind);
+        if kind == CAPABILITY {
+            assert_eq!(
+                claim.verify(|id| (id == issuer.address).then_some(&issuer)),
+                Err(member.address)
+            );
+        }
+        if kind == OWNERSHIP {
+            assert!(claim.owns_mac([2, 3, 4, 5, 6, 7]));
+            for ip in ["192.0.2.103", "::ffff:192.0.2.103", "2001:db8::1"] {
+                assert!(claim.owns_ip(ip.parse().unwrap()));
+            }
+            assert!(!claim.owns_ip("192.0.2.104".parse().unwrap()));
+        }
+        encoded[if kind == REVOCATION { 28 } else { 14 }] ^= 1;
+        assert_eq!(
+            Credential::read(&mut Reader::new(&encoded), kind)
+                .unwrap()
+                .verify(lookup),
+            Ok(false)
+        );
+    }
+}

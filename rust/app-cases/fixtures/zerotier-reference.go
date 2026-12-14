@@ -55,6 +55,9 @@ func main() {
 		"public_wire": hex.EncodeToString(local.AppendBinary(nil, false)),
 		"agreement":   hex.EncodeToString(key[:]), "signature": hex.EncodeToString(signature[:]),
 	}
+	if request.Case == "credentials" {
+		results["credentials"] = zt.MahoroCredentials(local, peer)
+	}
 	if request.Case == "world" {
 		builtin, err := zt.DefaultPlanet()
 		check(err)
