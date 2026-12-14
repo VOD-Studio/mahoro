@@ -36,7 +36,9 @@ fn format_error(input: &str, error: &ScanError, collection: Option<usize>) -> Op
         .unwrap_or(line)
         .saturating_sub(1);
     let (line, message) = match error.kind() {
-        ErrorKind::UnclosedFlowCollection { open } => flow_end(input, line, *open)?,
+        ErrorKind::UnclosedFlowCollection { open } => {
+            flow_end(input.get(marker.byte_offset()?..)?, line, *open)?
+        }
         ErrorKind::MismatchedFlowCollectionEnd { open, close } => {
             if line == 1
                 && !input
@@ -70,16 +72,35 @@ fn format_error(input: &str, error: &ScanError, collection: Option<usize>) -> Op
         }
         ErrorKind::SimpleKeyExpected => (scanner_line, "could not find expected ':'"),
         ErrorKind::UnknownQuotedScalarEscape => (scanner_line, "found unknown escape character"),
-        ErrorKind::UnclosedQuotedScalar => {
-            let end = if line > 1 {
-                line
+        ErrorKind::InvalidQuotedScalarHexEscape => {
+            // The misspelling is part of yaml.v3's public scanner diagnostic.
+            (scanner_line, "did not find expected hexdecimal number")
+        }
+        ErrorKind::MappingValueNotAllowed => (
+            scanner_line,
+            "mapping values are not allowed in this context",
+        ),
+        ErrorKind::UnclosedQuotedScalar => unclosed_quote(input, line),
+        ErrorKind::InvalidTrailingDoubleQuotedScalar
+        | ErrorKind::InvalidTrailingSingleQuotedScalar => {
+            // The reference scans adjacent scalars separately. A new quote
+            // without a matching terminator is reported before the parser
+            // has a chance to complain about the missing separator.
+            let suffix = input.get(marker.byte_offset()?..)?;
+            if suffix.starts_with(['"', '\''])
+                && Scanner::new(StrInput::new(suffix)).any(|token| {
+                    token.is_err_and(|err| matches!(err.kind(), ErrorKind::UnclosedQuotedScalar))
+                })
+            {
+                unclosed_quote(input, line)
             } else {
-                input.replace("\r\n", "\n").matches(LINE_BREAKS).count() + 1
-            };
-            (
-                if end > 1 { end } else { 0 },
-                "found unexpected end of stream",
-            )
+                let open = flow_context(input.get(..marker.byte_offset()?)?);
+                (
+                    parser_line,
+                    open.and_then(flow_message)
+                        .unwrap_or("did not find expected key"),
+                )
+            }
         }
         ErrorKind::UnknownAnchor => {
             let name = input
@@ -107,61 +128,82 @@ fn flow_message(open: char) -> Option<&'static str> {
     }
 }
 
+fn unclosed_quote(input: &str, line: usize) -> (usize, &'static str) {
+    let end = if line > 1 {
+        line
+    } else {
+        input.replace("\r\n", "\n").matches(LINE_BREAKS).count() + 1
+    };
+    (
+        if end > 1 { end } else { 0 },
+        "found unexpected end of stream",
+    )
+}
+
+fn flow_context(prefix: &str) -> Option<char> {
+    let mut flow = Vec::new();
+    for token in Scanner::new(StrInput::new(prefix)).map_while(Result::ok) {
+        match token.token_type() {
+            TokenType::FlowSequenceStart { .. } => flow.push('['),
+            TokenType::FlowMappingStart { .. } => flow.push('{'),
+            TokenType::FlowSequenceEnd { .. } | TokenType::FlowMappingEnd { .. } => {
+                flow.pop();
+            }
+            _ => {}
+        }
+    }
+    flow.pop()
+}
+
 fn flow_end(input: &str, opening_line: usize, open: char) -> Option<(usize, &'static str)> {
+    // Only scan the innermost unfinished collection. A surrounding flow
+    // collection can keep the scanner from emitting the final scalar.
     let normalized = input.replace("\r\n", "\n");
     let mut offset = 0;
-    let mut eof_line = 0;
+    let mut eof_line = opening_line.saturating_sub(1);
     for line in normalized.split_inclusive(LINE_BREAKS) {
-        eof_line += 1;
-        if eof_line > opening_line && is_document_marker(line) {
-            let mut prefix = normalized[..offset].to_owned();
-            prefix.push_str("  ");
-            let close_at = prefix.len();
-            prefix.push(match open {
-                '[' => ']',
-                '{' => '}',
-                _ => return None,
-            });
-            // A document marker can arrive when the parser expects a node or
-            // a separator. Close the collection for token lookahead only.
-            let last = Scanner::new(StrInput::new(&prefix))
-                .map_while(Result::ok)
-                .take_while(|token| {
-                    token
-                        .span()
-                        .start
-                        .byte_offset()
-                        .is_some_and(|start| start < close_at)
-                })
-                .filter(|token| !matches!(token.token_type(), TokenType::Comment { .. }))
-                .last()?;
-            let needs_node = matches!(
-                last.token_type(),
-                TokenType::FlowMappingStart { .. }
-                    | TokenType::FlowSequenceStart { .. }
-                    | TokenType::FlowEntry { .. }
-                    | TokenType::Value { .. }
-            );
-            let message = if needs_node {
-                "did not find expected node content"
-            } else {
-                flow_message(open)?
-            };
-            let context = if opening_line > 1 {
-                opening_line
-            } else {
-                eof_line
-            };
-            return Some((context - 1, message));
+        if eof_line >= opening_line && is_document_marker(line) {
+            break;
         }
         offset += line.len();
+        eof_line += 1;
     }
-    let problem_line = if opening_line > 1 {
+
+    // Close the collection on a fresh line for token lookahead only. This
+    // keeps the synthetic closer outside comments, including at physical EOF.
+    let mut prefix = normalized[..offset].to_owned();
+    prefix.push('\n');
+    prefix.push(match open {
+        '[' => ']',
+        '{' => '}',
+        _ => return None,
+    });
+    let last = Scanner::new(StrInput::new(&prefix))
+        .map_while(Result::ok)
+        .take_while(|token| {
+            token
+                .span()
+                .start
+                .byte_offset()
+                .is_some_and(|start| start < offset)
+        })
+        .filter(|token| !matches!(token.token_type(), TokenType::Comment { .. }))
+        .last()?;
+    if matches!(
+        last.token_type(),
+        TokenType::FlowMappingStart { .. }
+            | TokenType::FlowSequenceStart { .. }
+            | TokenType::FlowEntry { .. }
+            | TokenType::Value { .. }
+    ) {
+        return Some((eof_line, "did not find expected node content"));
+    }
+    let context = if opening_line > 1 {
         opening_line - 1
     } else {
         eof_line
     };
-    Some((problem_line, flow_message(open)?))
+    Some((context, flow_message(open)?))
 }
 
 fn is_document_marker(line: &str) -> bool {
@@ -170,4 +212,35 @@ fn is_document_marker(line: &str) -> bool {
         text.strip_prefix(marker)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::syntax_error;
+
+    #[test]
+    fn unfinished_flow_reports_the_expected_node_or_separator() {
+        for (input, line, message) in [
+            ("x: [", 1, "did not find expected node content"),
+            ("x: [a,\n# ]", 2, "did not find expected node content"),
+            ("x: [{a: 1\n", 1, "did not find expected ',' or '}'"),
+            ("x: [{a:\n", 1, "did not find expected node content"),
+            (
+                "# first\r\nx: [a\r\n",
+                1,
+                "did not find expected ',' or ']'",
+            ),
+            (
+                "# first\r\nx: [\r\n---\r\n",
+                2,
+                "did not find expected node content",
+            ),
+        ] {
+            assert_eq!(
+                syntax_error(input),
+                Some(format!("yaml: line {line}: {message}")),
+                "{input:?}"
+            );
+        }
+    }
 }
