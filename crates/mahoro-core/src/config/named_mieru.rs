@@ -12,7 +12,7 @@ pub struct NamedMieru {
     pub users: Vec<(String, String)>,
     transport: String,
     traffic_pattern: String,
-    user_hint_is_mandatory: bool,
+    pub user_hint_is_mandatory: bool,
     tcp_idle_timeout: i64,
     port: String,
 }
@@ -125,9 +125,6 @@ impl NamedMieru {
         }
         if self.transport == "UDP" {
             return Err(unavailable("UDP transport"));
-        }
-        if self.user_hint_is_mandatory {
-            return Err(unavailable("user-hint-is-mandatory"));
         }
         Ok(())
     }

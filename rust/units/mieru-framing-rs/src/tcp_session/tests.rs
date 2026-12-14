@@ -2,6 +2,45 @@ use super::*;
 use crate::tcp_carrier;
 
 #[test]
+fn mandatory_hint_filters_authenticated_records_before_replay_admission() {
+    use chacha20poly1305::AeadInOut;
+    let minute = current_minute().unwrap();
+    let accounts = [("first", b"one".as_slice()), ("second", b"two".as_slice())];
+    let listener = SingleSessionListener::from_accounts(accounts)
+        .unwrap()
+        .with_mandatory_hint(true);
+    let mut input = tcp_carrier::make_nonce("second").unwrap().to_vec();
+    let mut header = TcpMetadata {
+        minute,
+        session_id: 42,
+        sequence: 0,
+        payload_len: 0,
+        suffix_padding: 0,
+        kind: control_kind(SessionControl::OpenRequest),
+    }
+    .encode();
+    let cipher = tcp_carrier::current_cipher("first", b"one", minute).unwrap();
+    let nonce = input.first_chunk::<{ tcp_carrier::NONCE_LEN }>().unwrap();
+    let tag = cipher
+        .encrypt_inout_detached(nonce.into(), b"", header.as_mut_slice().into())
+        .unwrap();
+    input.extend_from_slice(&header);
+    input.extend_from_slice(&tag);
+    assert!(listener.admit_first(&input, minute).is_err());
+    let optional = listener.with_mandatory_hint(false);
+    assert_eq!(
+        optional
+            .admit_first(&input, minute)
+            .unwrap()
+            .unwrap()
+            .0
+            .as_ref(),
+        "first"
+    );
+    assert!(optional.admit_first(&input, minute).is_err());
+}
+
+#[test]
 fn rotates_all_accounts_without_replacing_existing_admissions() {
     const BEFORE: u32 = 30_000_000;
     const USERS: [(&str, &[u8]); 2] = [

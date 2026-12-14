@@ -45,7 +45,8 @@ impl MieruService {
                 .iter()
                 .map(|(name, password)| (name.as_str(), password.as_bytes())),
             replay,
-        )?;
+        )?
+        .with_mandatory_hint(config.user_hint_is_mandatory);
         Ok(Self {
             listener,
             route: Arc::new(route.clone()),

@@ -53,6 +53,7 @@ pub struct SingleSessionListener {
     accounts: Vec<ServerCredential>,
     admission: Mutex<Admission>,
     replay: ServerReplay,
+    mandatory_hint: bool,
 }
 
 struct Admission {
@@ -118,7 +119,16 @@ impl SingleSessionListener {
                 keys,
             }),
             replay,
+            mandatory_hint: false,
         })
+    }
+
+    /// Restrict first-record key trials to accounts matching the nonce hint.
+    /// A matching hint never replaces authentication of the header and payload.
+    #[must_use]
+    pub fn with_mandatory_hint(mut self, mandatory: bool) -> Self {
+        self.mandatory_hint = mandatory;
+        self
     }
 
     pub async fn accept<IO>(&self, mut io: IO) -> io::Result<ConnectSession<IO>>
@@ -204,6 +214,7 @@ impl SingleSessionListener {
         }
         let header = [true, false]
             .into_iter()
+            .take_while(|hinted| *hinted || !self.mandatory_hint)
             .find_map(|hinted| {
                 admission
                     .keys

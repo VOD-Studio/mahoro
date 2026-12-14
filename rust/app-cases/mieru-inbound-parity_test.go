@@ -109,6 +109,9 @@ func TestMahoroNamedMieruInbound(t *testing.T) {
 		namedMieruTestConfig(t, binary, home, configPath, fallbackLog, candidate, test.message)
 	}
 	namedMieruTestConfig(t, binary, home, configPath, fallbackLog, valid, "")
+	mandatory := configuration("TCP", namedMieruNew, "route-new")
+	mandatory["listeners"].([]map[string]any)[0]["user-hint-is-mandatory"] = true
+	namedMieruTestConfig(t, binary, home, configPath, fallbackLog, mandatory, "")
 	for _, seconds := range []int64{0, 60, 9223372036} {
 		candidate := configuration("TCP", namedMieruOld, "route-old")
 		candidate["listeners"].([]map[string]any)[0]["tcp-idle-timeout"] = seconds
@@ -123,7 +126,6 @@ func TestMahoroNamedMieruInbound(t *testing.T) {
 		profile string
 	}{
 		{"transport", "UDP", "UDP transport"},
-		{"user-hint-is-mandatory", true, "user-hint-is-mandatory"},
 	} {
 		advanced := configuration("TCP", namedMieruOld, "route-old")
 		advanced["listeners"].([]map[string]any)[0][test.key] = test.value
@@ -250,6 +252,32 @@ func TestMahoroNamedMieruInbound(t *testing.T) {
 	namedMieruExchange(t, freshUDP, a, []byte("rotated credentials"))
 	_ = namedMieruPeer(t, ctx, peerA)
 	namedMieruConnection(t, ctx, httpClient, baseURL, "udp", newSource, portA, namedMieruUser, "route-new")
+
+	// The same account can only use another account's nonce hint with optional hints.
+	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(portA))
+	destination := model.AddrSpec{IP: tcp.IP, Port: tcp.Port}
+	optional, _, _ := namedMieruHintedCarrier(t, ctx, address, namedMieruUser, namedMieruNew, namedMieruOther)
+	allowed := namedMieruOpen(t, optional, 801, constant.Socks5ConnectCmd, destination)
+	mahoroMuxRead(t, allowed, []byte("echo greeting"))
+	namedMieruReload(t, httpClient, baseURL, mandatory)
+	required, _, _ := namedMieruCarrier(t, ctx, portA, namedMieruUser, namedMieruNew)
+	matched := namedMieruOpen(t, required, 802, constant.Socks5ConnectCmd, destination)
+	mahoroMuxRead(t, matched, []byte("echo greeting"))
+	mismatch, _, _ := namedMieruHintedCarrier(t, ctx, address, namedMieruUser, namedMieruNew, namedMieruOther)
+	rejected := NewSession(803, true, commonpkg.DefaultMTU, nil, nil)
+	if err := mismatch.AddSession(rejected, nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = rejected.SetDeadline(time.Now().Add(2 * time.Second))
+	request := model.Request{Command: constant.Socks5ConnectCmd, DstAddr: destination}
+	if err := request.WriteToSocks5(rejected); err != nil {
+		t.Fatal(err)
+	}
+	var buf [1]byte
+	if n, err := rejected.Read(buf[:]); n != 0 || err == nil {
+		t.Fatalf("mandatory mismatched hint accepted: %d bytes, %v", n, err)
+	}
+	mahoroMuxEchoBytes(t, matched, 0xd1)
 	if log, _ := os.ReadFile(fallbackLog); len(log) != 0 {
 		t.Fatalf("named TCP daemon used fallback: %s", log)
 	}
@@ -385,6 +413,11 @@ func namedMieruCarrier(t *testing.T, ctx context.Context, port int, user, passwo
 
 func namedMieruCarrierTo(t *testing.T, ctx context.Context, address, user, password string) (*StreamUnderlay, int, namedMieruLifetime) {
 	t.Helper()
+	return namedMieruHintedCarrier(t, ctx, address, user, password, user)
+}
+
+func namedMieruHintedCarrier(t *testing.T, ctx context.Context, address, user, password, hint string) (*StreamUnderlay, int, namedMieruLifetime) {
+	t.Helper()
 	dialer := net.Dialer{Timeout: time.Second}
 	var socket net.Conn
 	lookup, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -399,7 +432,7 @@ func namedMieruCarrierTo(t *testing.T, ctx context.Context, address, user, passw
 		_ = socket.Close()
 		t.Fatal(err)
 	}
-	block.SetBlockContext(cipher.BlockContext{UserName: user})
+	block.SetBlockContext(cipher.BlockContext{UserName: hint})
 	carrier := &StreamUnderlay{
 		baseUnderlay: *newBaseUnderlay(true, commonpkg.DefaultMTU, nil), conn: socket, block: block,
 		sessionCleanTicker: time.NewTicker(sessionCleanInterval),
