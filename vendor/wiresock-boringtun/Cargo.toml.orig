@@ -1,0 +1,102 @@
+[package]
+name = "boringtun"
+description = "a userspace WireGuard® implementation with AmneziaWG and WireSock protocol extensions, forked from Cloudflare BoringTun"
+version = "0.10.0"
+# Upstream authorship retained; this fork's additions credited alongside it.
+authors = [
+    "Noah Kennedy <nkennedy@cloudflare.com>",
+    "Andy Grover <agrover@cloudflare.com>",
+    "Jeff Hiner <jhiner@cloudflare.com>",
+    "WireSock <support@wiresock.net>",
+]
+license = "BSD-3-Clause"
+readme = "../README.md"
+repository = "https://github.com/Wiresock-Foundation/wiresock-boringtun"
+documentation = "https://github.com/Wiresock-Foundation/wiresock-boringtun"
+edition = "2018"
+# The WireSock client builds the Win7 i686/x86_64 targets with Rust 1.75, the
+# last toolchain that supports Windows 7. Also keeps clippy from suggesting
+# std APIs newer than this.
+rust-version = "1.75"
+
+[features]
+default = []
+device = ["socket2", "thiserror"]
+jni-bindings = ["ffi-bindings", "jni"]
+ffi-bindings = ["tracing-subscriber"]
+# mocks std::time::Instant with mock_instant
+mock-instant = ["mock_instant"]
+
+[dependencies]
+base64 = "0.23"
+hex = "0.4"
+untrusted = "0.9.0"
+libc = "0.2"
+parking_lot = "0.12"
+portable-atomic = { version = "1.13.1", features = ["fallback"] }
+tracing = "0.1.40"
+tracing-subscriber = { version = "0.3", features = ["fmt"], optional = true }
+ip_network = "0.4.1"
+ip_network_table = "0.2.0"
+ring = "0.17"
+# Constant-time comparison for the handshake MACs and the peer static key.
+# `ring` deprecated its own `verify_slices_are_equal` with "no promises
+# regarding side channels", which is precisely the promise those call sites
+# need. Already in the tree via curve25519-dalek, digest and poly1305, so this
+# is a new edge rather than a new crate.
+subtle = { version = "2.6", default-features = false }
+x25519-dalek = { version = "2.0.1", features = [
+    "reusable_secrets",
+    "static_secrets",
+] }
+rand_core = { version = "0.6.4", features = ["getrandom"] }
+rand_chacha = { version = "0.3", default-features = false }
+# `aead` is not a direct dependency: its traits reach us through
+# `chacha20poly1305::aead`, so the two cannot drift into different major
+# versions of the same trait. Pinning it here separately is what made the
+# graph hold two `aead` (and two `crypto-common`) at once.
+#
+# "0.10", not the upstream-inherited "0.10.0-pre.1": a pre-release
+# requirement makes Dependabot treat pre-releases as update candidates,
+# and rc versions sort below the ignore floors meant to stop them --
+# which is how a chacha20poly1305 0.11.0-rc.3 bump (#27) got proposed
+# with green-but-vacuous CI after stable 0.11.0 (#21) was already
+# blocked. The stable 0.10.1 in the lockfile satisfies both spellings,
+# so nothing re-resolves.
+chacha20poly1305 = "0.10"
+# Raw ChaCha20 for AmneziaWG 3.0 header protection, which XORs an
+# unauthenticated keystream over the WireGuard header. Already in the graph via
+# chacha20poly1305, so this is a new edge rather than a new crate; declared
+# directly because we use it directly. 0.10 is the edition-2024 generation and
+# is pinned out in .github/dependabot.yml alongside the rest of that wave.
+chacha20 = { version = "0.9", default-features = false }
+blake2 = "0.10"
+hmac = "0.12"
+# AES-128 block cipher for the QUIC Initial header protection (RFC 9001 §5.4) in
+# the always-on QUIC imitation. AEAD/HKDF come from `ring`.
+aes = "0.8"
+jni = { version = "0.22", optional = true }
+mock_instant = { version = "0.6", optional = true }
+socket2 = { version = "0.6.5", features = ["all"], optional = true }
+thiserror = { version = "2", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", default-features = false, features = [
+    "time",
+    "user",
+] }
+
+[dev-dependencies]
+etherparse = "0.21"
+tracing-subscriber = "0.3"
+criterion = { version = "0.8.2", features = ["html_reports"] }
+# dev_lock's tests count the threads parked on its condvar without waking
+# them. Already in the tree through parking_lot.
+parking_lot_core = "0.9"
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bench]]
+name = "crypto_benches"
+harness = false

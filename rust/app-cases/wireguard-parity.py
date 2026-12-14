@@ -416,6 +416,61 @@ def verify_awg_timers(binary, fixture, fallback_log):
     print(f"{binary.name}: AmneziaWG retried after {gap:.3f}s with another packet queued", flush=True)
 
 
+def verify_awg_retry_budget(binary, fixture, fallback_log):
+    # Go gives up when the retransmission count is strictly greater than the
+    # configured limit. A data packet resets it even during the one-second
+    # throttle. Losing every attempt also tests queue cleanup before recovery.
+    for maximum, renewals, expected in ((1, (), 3), (1, (2,), 4), (1, (2, 3), 5), (None, (), 20)):
+        options = {"version": 3, "s1": 21, "h1": 100001, "rekey-timeout": 1}
+        if maximum is not None:
+            options["max-handshake-attempts"] = maximum
+        attempts = []
+        observed = threading.Condition()
+        recover = threading.Event()
+
+        def drop_initiation(packet):
+            if len(packet) != 169 or packet[21:25] != struct.pack("<I", 100001):
+                return False
+            with observed:
+                attempts.append(time.monotonic())
+                observed.notify_all()
+                return not recover.is_set()
+
+        with peer(fixture, "10.173.0.1", "fd73::1", awg=options) as first, \
+                relay((LOOPBACK, first["port"]), drop=drop_initiation) as (_, upstream):
+            mixed, controller_port = free_ports(2)
+            service = first["echo"][0]
+            body = json.loads(config(mixed, first, upstream=upstream, awg=options))
+            body["proxies"][0]["persistent-keepalive"] = 0
+            body["log-level"] = "error"
+            with daemon(str(binary), json.dumps(body), controller_port, mixed,
+                        env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}), \
+                    socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as trigger:
+                trigger.settimeout(5)
+                header = b"\0\0\0" + target(service["ip"], service["udp"])
+                with observed:
+                    # The mixed TCP listener can become ready before UDP.
+                    for _ in range(8):
+                        trigger.sendto(header + b"initial", (LOOPBACK, mixed))
+                        if observed.wait_for(lambda: attempts, timeout=0.25):
+                            break
+                    assert attempts, "AmneziaWG handshake never started"
+                    for at in renewals:
+                        assert observed.wait_for(lambda: len(attempts) >= at, timeout=4), attempts
+                        trigger.sendto(header + b"renew", (LOOPBACK, mixed))
+                    assert observed.wait_for(lambda: len(attempts) >= expected, timeout=expected * 1.6 + 2), attempts
+                    assert not observed.wait_for(lambda: len(attempts) > expected, timeout=1.9), attempts
+                    assert all(0.99 <= b - a < 1.8 for a, b in zip(attempts, attempts[1:])), attempts
+                    recover.set()
+                trigger.sendto(header + b"recovered", (LOOPBACK, mixed))
+                assert trigger.recvfrom(4096) == (header + b"recovered", (LOOPBACK, mixed))
+                check_tcp(mixed, service)
+                check_udp(mixed, first["echo"])
+        assert not fallback_log.exists() or not fallback_log.read_text(), "unexpected Front Door fallback"
+        print(f"{binary.name}: AmneziaWG limit={maximum or 'default'}, renewals={renewals}, "
+              f"{expected} initiations and recovery passed", flush=True)
+
+
 class EndpointForwarder(socketserver.BaseRequestHandler):
     def handle(self):
         data, udp = self.request
@@ -810,6 +865,8 @@ def main():
     selection.add_argument("--only-awg", action="store_true", help="only run AmneziaWG cases")
     selection.add_argument("--only-awg-templates", action="store_true", help="only run AmneziaWG template cases")
     selection.add_argument("--only-awg-timers", action="store_true", help="only run AmneziaWG timer cases")
+    selection.add_argument("--only-awg-retry-budget", action="store_true",
+                           help="run extended AmneziaWG loss and recovery cases")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-wireguard-") as directory:
         fixture = Path(directory, "peer")
@@ -819,7 +876,7 @@ def main():
                         str(CASES / "fixtures/wireguard-peer.go")], check=True)
         if not (args.only_literal_endpoints or args.only_dns or args.only_roaming or args.only_awg
                 or args.only_awg_templates
-                or args.only_awg_timers):
+                or args.only_awg_timers or args.only_awg_retry_budget):
             verify_bbr_v1_trace(directory)
         for binary in (Path(path).resolve() for path in (args.original, args.build, args.front_door) if path):
             if args.only_literal_endpoints:
@@ -830,6 +887,9 @@ def main():
                 continue
             if args.only_awg_timers:
                 verify_awg_timers(binary, fixture, fallback_log)
+                continue
+            if args.only_awg_retry_budget:
+                verify_awg_retry_budget(binary, fixture, fallback_log)
                 continue
             if args.only_awg_templates:
                 verify_awg_templates(binary, fixture, fallback_log)

@@ -18,6 +18,7 @@ exclude = [
     "vendor/smoltcp-tailscale",
     "vendor/tcpip",
     "vendor/tokio-rustls-jls",
+    "vendor/wiresock-boringtun",
 ]
 members = [
     "crates/mahoro-common",

@@ -29,7 +29,7 @@ anyhow = { version = "1", optional = true }
 async-trait = { version = "0.1", optional = true }
 base64 = "0.22"
 blake2 = { version = "0.10", optional = true }
-boringtun-awg = { package = "boringtun", git = "https://github.com/Wiresock-Foundation/wiresock-boringtun", rev = "93ee37da7f4a25a6813aace9d46c287b77cfce43", default-features = false, optional = true }
+boringtun-awg = { package = "boringtun", path = "../../vendor/wiresock-boringtun", default-features = false, optional = true }
 bytes = "1"
 chacha20 = { version = "0.9", optional = true }
 chrono = { version = "0.4", features = ["serde"] }

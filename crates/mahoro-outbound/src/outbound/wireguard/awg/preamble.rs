@@ -120,13 +120,6 @@ impl Config {
         };
         mac.chain_update(body).verify_slice(&macs[..16]).is_ok()
     }
-
-    pub(super) fn has_wait(&self) -> bool {
-        self.special
-            .iter()
-            .chain(&self.controlled)
-            .any(|template| !template.delay.is_zero())
-    }
 }
 
 pub(super) fn mac_key(public_key: &[u8; 32]) -> [u8; 32] {
@@ -154,12 +147,7 @@ pub(super) struct Sender {
 
 pub(super) struct Completion {
     pub(super) peer: usize,
-    pub(super) retry: Option<Retry>,
-}
-
-pub(super) struct Retry {
-    pub(super) deadline: Instant,
-    pub(super) data_eligible_at: Instant,
+    pub(super) retry: Option<Instant>,
 }
 
 impl Sender {
@@ -270,10 +258,7 @@ impl Sender {
                         deadline = deadline.min(keepalive);
                     }
                 }
-                completion.retry = Some(Retry {
-                    deadline,
-                    data_eligible_at,
-                });
+                completion.retry = Some(deadline);
             }
             completion
         })

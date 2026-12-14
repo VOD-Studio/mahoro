@@ -23,7 +23,7 @@ use super::socket::{Binding, Transport};
 use super::{PeerConfig, flag, number, string};
 
 const MAX_DATAGRAM: usize = 65_507;
-const LEGACY_MAX_HANDSHAKE_ATTEMPTS: u32 = 90 / 5;
+const DEFAULT_MAX_HANDSHAKE_ATTEMPTS: u32 = 90 / 5;
 
 pub(super) struct Config {
     framing: AmneziaConfig,
@@ -100,14 +100,14 @@ impl Config {
         framing.validate()?;
         let preamble =
             preamble::Config::parse(&config, version == 3, s1, trailers, header_key, headers)?;
-        if preamble
-            .as_ref()
-            .is_some_and(|preamble| preamble.has_wait())
-        {
-            // Template waits can put the Go attempt count beyond the
-            // backend's untuned 90-second handshake window.
-            timer.max_handshake_attempts =
-                (LEGACY_MAX_HANDSHAKE_ATTEMPTS, LEGACY_MAX_HANDSHAKE_ATTEMPTS);
+        if timer.max_handshake_attempts == (0, 0) {
+            // Both Go devices use the same default attempt count. Drawing
+            // this explicitly also avoids an independent 90-second cutoff
+            // during template waits and data-triggered retries.
+            timer.max_handshake_attempts = (
+                DEFAULT_MAX_HANDSHAKE_ATTEMPTS,
+                DEFAULT_MAX_HANDSHAKE_ATTEMPTS,
+            );
         }
         framing = framing.with_tunable_timers(timer);
         Ok(Some(Self {
@@ -187,8 +187,10 @@ impl Config {
                             None
                         }
                     }, if worker.preamble.as_ref().is_some_and(|preamble| !preamble.tasks.is_empty()) => {
-                        if let Some(completion) = completion {
-                            worker.complete_initiation(completion);
+                        if let Some(completion) = completion
+                            && let Some(index) = worker.complete_initiation(completion)
+                        {
+                            worker.handshake_for_queued_data(index, &mut buffer).await;
                         }
                         continue;
                     }
@@ -236,7 +238,7 @@ struct Session {
     roaming: Option<(SocketAddr, SocketAddr)>,
     initiation_mac_key: Option<[u8; 32]>,
     pending_initiation: Option<PendingInitiation>,
-    retry: Option<preamble::Retry>,
+    retry: Option<Instant>,
 }
 
 struct PendingInitiation {
@@ -287,10 +289,7 @@ impl Worker {
         for index in 0..self.sessions.len() {
             let session = &mut self.sessions[index];
             if session.pending_initiation.is_some()
-                || session
-                    .retry
-                    .as_ref()
-                    .is_some_and(|retry| now < retry.deadline)
+                || session.retry.is_some_and(|deadline| now < deadline)
             {
                 continue;
             }
@@ -302,7 +301,10 @@ impl Worker {
         }
     }
 
-    fn complete_initiation(&mut self, result: Result<(Id, preamble::Completion), JoinError>) {
+    fn complete_initiation(
+        &mut self,
+        result: Result<(Id, preamble::Completion), JoinError>,
+    ) -> Option<usize> {
         match result {
             Ok((id, completion)) => {
                 let session = &mut self.sessions[completion.peer];
@@ -311,12 +313,10 @@ impl Worker {
                     .as_ref()
                     .filter(|pending| pending.task.id() == id)
                 {
-                    // Packets queued during the template wait can demand a
-                    // new initiation once the formatting throttle has elapsed.
-                    session.retry = completion.retry.filter(|retry| {
-                        !pending.queued_data || Instant::now() < retry.data_eligible_at
-                    });
+                    let queued_data = pending.queued_data;
+                    session.retry = completion.retry;
                     session.pending_initiation = None;
+                    return queued_data.then_some(completion.peer);
                 }
             }
             Err(error) => {
@@ -330,6 +330,20 @@ impl Worker {
                 }
                 tracing::debug!(%error, "AmneziaWG initiation task stopped");
             }
+        }
+        None
+    }
+
+    async fn handshake_for_queued_data(&mut self, index: usize, buffer: &mut [u8]) {
+        let Ok(binding) = self.transport.current() else {
+            return;
+        };
+        let session = &mut self.sessions[index];
+        if let TunnResult::WriteToNetwork(packet) = session.tunnel.handshake_for_queued_data(buffer)
+        {
+            session.retry = None;
+            let endpoint = session.endpoint(binding.endpoint(index));
+            self.send_wire(&binding, index, endpoint, packet).await;
         }
     }
 
@@ -350,12 +364,8 @@ impl Worker {
             TunnResult::Done => {
                 if let Some(pending) = &mut session.pending_initiation {
                     pending.queued_data = true;
-                } else if session
-                    .retry
-                    .as_ref()
-                    .is_some_and(|retry| Instant::now() >= retry.data_eligible_at)
-                {
-                    session.retry = None;
+                } else {
+                    self.handshake_for_queued_data(index, buffer).await;
                 }
             }
             _ => {}
