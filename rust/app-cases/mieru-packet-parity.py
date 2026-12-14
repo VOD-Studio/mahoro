@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Exercise both sides of Mieru UDP carriers against the pinned Mihomo daemon."""
 
-import argparse
 import base64
 from contextlib import ExitStack
 import json
@@ -186,13 +185,7 @@ def run_faults(name, client, server, echo, *, require_close):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
-    parser.add_argument("--build")
-    parser.add_argument("--front-door")
-    args = parser.parse_args()
-    paths = {"go": args.original, "native": args.build, "front": args.front_door}
-    binaries = {name: str(Path(path).resolve()) for name, path in paths.items() if path}
+    binaries = shared["parse_binaries"](__doc__)
     with ExitStack() as stack:
         vision, udp = shared["vision"], shared["udp"]
         echo = stack.enter_context(serving(vision["ThreadedTCPServer"]((LOCAL, 0), vision["PlainEcho"])))

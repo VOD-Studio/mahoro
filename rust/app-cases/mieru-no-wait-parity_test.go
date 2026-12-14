@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -135,8 +134,7 @@ func TestMahoroMieruNoWait(t *testing.T) {
 		"rules": []string{"MATCH,no-wait"},
 	}
 	namedMieruTestConfig(t, binary, home, configPath, fallback, config, "")
-	process := exec.CommandContext(ctx, binary, "-d", home, "-f", configPath)
-	process.Env = append(os.Environ(), "RUST_ANYTHING_FALLBACK_LOG="+fallback)
+	process := namedMieruCommand(ctx, binary, home, configPath, fallback)
 	log, err := os.Create(filepath.Join(home, "daemon.log"))
 	if err != nil {
 		t.Fatal(err)

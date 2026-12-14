@@ -18,8 +18,8 @@ CASES = Path(__file__).resolve().parent
 controller = runpy.run_path(str(CASES / "controller-parity.py"))
 vision = runpy.run_path(str(CASES / "vless-vision-parity.py"))
 udp = runpy.run_path(str(CASES / "udp-receive-window-parity.py"))
-daemon, free_ports, request, serving = (
-    controller[key] for key in ("daemon", "free_ports", "request", "serving")
+free_ports, request, serving = (
+    controller[key] for key in ("free_ports", "request", "serving")
 )
 socks_tcp, read = vision["socks_tcp"], vision["read"]
 LOCAL = "127.0.0.1"
@@ -30,6 +30,50 @@ UDP_TARGET = "packets.mieru.fixture"
 USER, PASSWORD = "outbound-fixture", "local-fixture-password"
 OUTBOUND, INBOUND = "Mieru-client", "Mieru-peer"
 PREFIX = bytes(3)
+
+
+class Binary:
+    def __init__(self, path, wine):
+        self.path = str(Path(path).resolve())
+        self.prefix = (wine,) if wine else ()
+
+    def native_path(self, path):
+        if self.prefix:
+            return "Z:" + str(Path(path).resolve()).replace("/", "\\")
+        return os.fspath(path)
+
+    def environment(self, env):
+        result = dict(env or {})
+        if "RUST_ANYTHING_FALLBACK_LOG" in result:
+            result["RUST_ANYTHING_FALLBACK_LOG"] = self.native_path(result["RUST_ANYTHING_FALLBACK_LOG"])
+        return result
+
+    def test_config(self, home, config, fallback):
+        return subprocess.run(
+            [*self.prefix, self.path, "-d", self.native_path(home), "-f", self.native_path(config), "-t"],
+            env=os.environ | self.environment({"RUST_ANYTHING_FALLBACK_LOG": fallback}),
+            capture_output=True, text=True, timeout=12,
+        )
+
+
+def parse_binaries(description):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
+    parser.add_argument("--build")
+    parser.add_argument("--front-door")
+    parser.add_argument("--wine", help="run x86-64 Windows .exe files with this Wine executable")
+    args = parser.parse_args()
+    paths = {"go": args.original, "native": args.build, "front": args.front_door}
+    if args.wine and any(Path(path).suffix.lower() != ".exe" for path in paths.values() if path):
+        parser.error("--wine requires Windows .exe candidates")
+    return {name: Binary(path, args.wine) for name, path in paths.items() if path}
+
+
+def daemon(binary, config, ctl, mixed, *, env=None):
+    return controller["daemon"](
+        binary.path, config, ctl, mixed, env=binary.environment(env),
+        prefix=binary.prefix, native_path=binary.native_path,
+    )
 
 
 def nearby_ports():
@@ -77,11 +121,7 @@ def check_profiles(binary, flavor, port):
             fallback = Path(home, f"{name}.fallback")
             config = Path(home, f"{name}.yaml")
             config.write_text(json.dumps({"proxies": [proxy(port) | options], "rules": [f"MATCH,{OUTBOUND}"]}))
-            result = subprocess.run(
-                [binary, "-d", home, "-f", str(config), "-t"],
-                env=os.environ | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)},
-                capture_output=True, text=True, timeout=8,
-            )
+            result = binary.test_config(home, config, fallback)
             assert result.returncode == int(bool(diagnostic)) and diagnostic in result.stdout + result.stderr, (
                 name, diagnostic, result,
             )
@@ -219,12 +259,8 @@ def exercise(binary, flavor, backend_ctl, ports, echo, datagrams, profile, hop=N
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
-    parser.add_argument("--build")
-    parser.add_argument("--front-door")
-    args = parser.parse_args()
-    original = str(Path(args.original).resolve())
+    binaries = parse_binaries(__doc__)
+    original = binaries["go"]
     with ExitStack() as stack:
         echo = stack.enter_context(serving(vision["ThreadedTCPServer"]((LOCAL, 0), vision["PlainEcho"])))
         datagrams = [stack.enter_context(serving(udp["UdpServer"]((LOCAL, 0), udp["DatagramPeer"]))) for _ in range(2)]
@@ -244,10 +280,7 @@ def main():
                "hosts": {SERVER: CARRIER}, "rules": ["MATCH,DIRECT"]}
         stack.enter_context(daemon(original, json.dumps(hop), hop_ctl, hop_mixed))
         reload(hop_ctl, hop)
-        for flavor, path in [("go", original), ("native", args.build), ("front", args.front_door)]:
-            if not path:
-                continue
-            binary = str(Path(path).resolve())
+        for flavor, binary in binaries.items():
             check_profiles(binary, flavor, ports[0])
             for profile in ("off", "default", "high"):
                 exercise(binary, flavor, backend_ctl, ports, echo, datagrams, profile,

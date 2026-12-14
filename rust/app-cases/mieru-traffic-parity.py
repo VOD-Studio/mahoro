@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
 """Check Mieru traffic settings against both roles of the pinned Mihomo daemon."""
 
-import argparse
 import base64
 from contextlib import ExitStack
 import json
-import os
 from pathlib import Path
 import runpy
 import select
 import socket
 import socketserver
-import subprocess
 import tempfile
 
 shared = runpy.run_path(str(Path(__file__).with_name("mieru-outbound-parity.py")))
@@ -66,11 +63,7 @@ def check_config(flavor, binary):
         for key, entry in [("listeners", listener(30121)), ("proxies", proxy(30121))]:
             for pattern, diagnostic in cases:
                 config.write_text(json.dumps({key: [entry | {"traffic-pattern": pattern}]}))
-                result = subprocess.run(
-                    [binary, "-d", home, "-f", str(config), "-t"],
-                    env=os.environ | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)},
-                    capture_output=True, text=True, timeout=8,
-                )
+                result = binary.test_config(home, config, fallback)
                 assert result.returncode == int(bool(diagnostic)) and diagnostic in result.stdout + result.stderr, (
                     key, pattern, diagnostic, result,
                 )
@@ -147,13 +140,7 @@ def check_transfer(client, server, echo, mode, response_mode, rotation, no_wait)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
-    parser.add_argument("--build")
-    parser.add_argument("--front-door")
-    args = parser.parse_args()
-    paths = {"go": args.original, "native": args.build, "front": args.front_door}
-    binaries = {name: str(Path(path).resolve()) for name, path in paths.items() if path}
+    binaries = shared["parse_binaries"](__doc__)
     for name, binary in binaries.items():
         check_config(name, binary)
     cases = [(1, 4, 0, False), (2, 3, 7, True), (3, 2, 16, False), (4, 1, 240, True),

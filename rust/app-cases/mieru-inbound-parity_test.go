@@ -2,6 +2,7 @@
 // Copy this file and the unit's reference_{mux_trace,mux_server,mux_client,udp_session}_test.go
 // into pkg/protocol of that module. Set MAHORO_MIERU_NAMED_DAEMON to each absolute
 // binary path and MAHORO_MIERU_NAMED_FLAVOR to go, native, or front, respectively.
+// For Windows executables on Linux, set MAHORO_MIERU_WINE to the Wine binary.
 // Run from reference/mihomo with that module file:
 //
 //	go test -mod=readonly -modfile "$scratch/mihomo.mod" -count=1 -timeout 45s -v \
@@ -125,8 +126,7 @@ func TestMahoroNamedMieruInbound(t *testing.T) {
 	defer cancel()
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", ctl)
 	namedMieruWriteConfig(t, configPath, valid)
-	process := exec.CommandContext(ctx, binary, "-d", home, "-f", configPath)
-	process.Env = append(os.Environ(), "RUST_ANYTHING_FALLBACK_LOG="+fallbackLog)
+	process := namedMieruCommand(ctx, binary, home, configPath, fallbackLog)
 	daemonLog, err := os.Create(filepath.Join(home, "daemon.log"))
 	if err != nil {
 		t.Fatal(err)
@@ -274,13 +274,28 @@ func namedMieruWriteConfig(t *testing.T, path string, config map[string]any) {
 	}
 }
 
+func namedMieruCommand(ctx context.Context, binary, home, path, fallback string, extra ...string) *exec.Cmd {
+	var args []string
+	if wine := os.Getenv("MAHORO_MIERU_WINE"); wine != "" {
+		nativePath := func(name string) string {
+			return "Z:" + strings.ReplaceAll(name, "/", "\\")
+		}
+		home, path, fallback = nativePath(home), nativePath(path), nativePath(fallback)
+		args = append(args, binary)
+		binary = wine
+	}
+	args = append(args, "-d", home, "-f", path)
+	command := exec.CommandContext(ctx, binary, append(args, extra...)...)
+	command.Env = append(os.Environ(), "RUST_ANYTHING_FALLBACK_LOG="+fallback)
+	return command
+}
+
 func namedMieruTestConfig(t *testing.T, binary, home, path, fallback string, config map[string]any, message string) {
 	t.Helper()
 	namedMieruWriteConfig(t, path, config)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	command := exec.CommandContext(ctx, binary, "-d", home, "-f", path, "-t")
-	command.Env = append(os.Environ(), "RUST_ANYTHING_FALLBACK_LOG="+fallback)
+	command := namedMieruCommand(ctx, binary, home, path, fallback, "-t")
 	output, err := command.CombinedOutput()
 	if ctx.Err() != nil || (message == "") != (err == nil) || !strings.Contains(string(output), message) {
 		t.Fatalf("configuration test expected %q: (%v)\n%s", message, err, output)

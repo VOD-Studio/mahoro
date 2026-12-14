@@ -309,3 +309,38 @@ On account replacement, each Rust listener must send a matching close request an
 python3 rust/app-cases/mieru-packet-parity.py \
   --build target/debug/mahoro --front-door target/debug/mihomo
 ```
+
+### Windows executables under Wine
+
+The same loopback tests can launch three x86-64 Windows executables on a Linux host with Wine. Set `win` to the directory containing the pinned Go reference and the two Rust binaries. The harness uses Wine's default `Z:` mapping for temporary configurations and fallback logs. The Go test driver runs on the host. Record these results separately from native Windows runs.
+
+With MinGW, `CARGO_PROFILE_DEV_OPT_LEVEL=1` and `CARGO_PROFILE_DEV_DEBUG=0` keep the default-feature development build of EasyTier below the PE export ordinal limit.
+
+```bash
+wine_bin="$(command -v wine)"
+args=(--wine "$wine_bin" --original "$win/reference.exe"
+      --build "$win/mahoro.exe" --front-door "$win/mihomo.exe")
+for suite in outbound traffic packet; do
+    python3 "rust/app-cases/mieru-$suite-parity.py" "${args[@]}" || exit 1
+done
+```
+
+To check account changes, user hints, no-wait handshakes and TCP idle expiry, prepare the scratch module from the UDP carrier check and use absolute paths for `win` and `scratch`.
+
+```bash
+cp rust/app-cases/mieru-*_test.go "$scratch/reference/pkg/protocol/"
+export MAHORO_MIERU_WINE="$wine_bin"
+for flavor in go native front; do
+    case "$flavor" in
+        go) binary=reference ;;
+        native) binary=mahoro ;;
+        front) binary=mihomo ;;
+    esac
+    export MAHORO_MIERU_NAMED_DAEMON="$win/$binary.exe"
+    export MAHORO_MIERU_NAMED_FLAVOR="$flavor"
+    (cd reference/mihomo &&
+        go test -mod=readonly -modfile "$scratch/mihomo.mod" -count=1 -timeout 4m -v \
+          -run '^TestMahoro(NamedMieruInbound|MieruNoWait|NamedMieruTCPIdle)$' \
+          github.com/enfein/mieru/v3/pkg/protocol) || exit 1
+done
+```

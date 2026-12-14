@@ -13,7 +13,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -68,8 +67,7 @@ func TestMahoroNamedMieruTCPIdle(t *testing.T) {
 		"rules":               []string{"IN-USER," + namedMieruUser + ",DIRECT", "MATCH,REJECT"},
 	}
 	namedMieruWriteConfig(t, path, config)
-	process := exec.CommandContext(ctx, binary, "-d", home, "-f", path)
-	process.Env = append(os.Environ(), "RUST_ANYTHING_FALLBACK_LOG="+fallback)
+	process := namedMieruCommand(ctx, binary, home, path, fallback)
 	daemonLog, err := os.Create(filepath.Join(home, "daemon.log"))
 	if err != nil {
 		t.Fatal(err)
