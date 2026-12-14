@@ -98,3 +98,15 @@ Consequences: 版本号直接表明对齐的 mihomo 发行版。基线不变时�
 | FakeTCP 新连接无法设置 TTL 或建连中途失败 | 监听端可能崩溃，建连失败或进程退出时可能遗留套接字或连接规则。 | 跳过无法设置 TTL 的新连接，监听器继续工作。在失败或退出时释放本连接持有的资源。 |
 
 [DNS 重载对照](app-cases/dns-policy-parity.py)在拒绝每个输入后查询一个新域名，验证旧策略仍然生效。固定版的崩溃输入仅传给独立校验进程。其他三项的实现分别见 [订阅健康检查](../crates/mahoro-core/src/proxy_provider.rs)、[TUIC 分片](../crates/mahoro-transport/src/tuic/v5/frag.rs)和 [FakeTCP 连接管理](../crates/mahoro-transport/src/hysteria/faketcp.rs)。这些选择不改变迁移证据清单中的任何绑定、豁免或覆盖确认。
+
+## ADR-014 Windows TUN 使用旁置的 Wintun 库
+
+2026-12-14 用户批准。固定版通过 `sing-tun v0.4.29` 内嵌 Wintun 0.14.1。两个 Rust 入口使用 `xtun`，启动 Windows TUN 时从可执行文件所在目录或系统目录加载适配当前架构的 `wintun.dll`。继续保留这一分发方式。只运行普通代理监听器不需要安装 Wintun。
+
+使用 Windows TUN 时，从 [Wintun 官方下载页](https://www.wintun.net/)取得 [0.14.1 压缩包](https://www.wintun.net/builds/wintun-0.14.1.zip)，核对摘要和签名，将对应架构的原始 DLL 放在程序旁。仓库不提交 DLL。可从仓库根目录执行以下命令，仅校验文件，不加载驱动。
+
+```sh
+python3 rust/app-cases/tun-windows-parity.py --verify-archive /path/to/wintun-0.14.1.zip
+```
+
+压缩包 SHA-256 为 `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`。脚本还校验四种 DLL 的摘要。在一次性 Windows 运行器上，脚本先检查 Authenticode，再创建临时网卡。实机测试仅使用专用网段，不修改系统默认路由或其他网卡的 DNS。该决定未授权发布安装包或变更用户设备。
