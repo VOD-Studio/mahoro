@@ -10,6 +10,8 @@ name = "mihomo"
 path = "src/main.rs"
 
 [features]
+default = ["mahoro-cli/default"]
+low-memory = ["mahoro-cli/low-memory"]
 android-cmfa = ["mahoro-cli/android-cmfa"]
 controller-ech = ["mahoro-cli/controller-ech"]
 proto-ssh = ["mahoro-cli/proto-ssh"]
@@ -17,7 +19,7 @@ proto-tailscale = ["mahoro-cli/proto-tailscale"]
 
 [dependencies]
 clap = "4"
-mahoro-cli = { path = "../../crates/mahoro-cli" }
+mahoro-cli = { path = "../../crates/mahoro-cli", default-features = false }
 mahoro-common = { path = "../../crates/mahoro-common" }
 mahoro-core = { path = "../../crates/mahoro-core" }
 mahoro-crypto = { path = "../../crates/mahoro-crypto" }
