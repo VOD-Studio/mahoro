@@ -887,12 +887,12 @@ pub(crate) fn ensure_supported(tun: &RawTun, raw: &RawConfig) -> Result<(), Stri
     if platform_error(tun).is_some() {
         return Ok(());
     }
-    let apple_device = cfg!(any(target_os = "macos", target_os = "ios"))
-        && (tun.file_descriptor != 0
-            || (!tun.auto_route
-                && !tun.auto_detect_interface
-                && matches!(tun.dns_mode.as_str(), "" | "disabled")));
-    if !cfg!(any(target_os = "linux", target_os = "android")) && !apple_device {
+    let inherited_apple =
+        cfg!(any(target_os = "macos", target_os = "ios")) && tun.file_descriptor != 0;
+    let manual = !tun.auto_route
+        && !tun.auto_detect_interface
+        && matches!(tun.dns_mode.as_str(), "" | "disabled");
+    if !cfg!(any(target_os = "linux", target_os = "android")) && !inherited_apple && !manual {
         return Err("TUN is unavailable on this platform".to_owned());
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]

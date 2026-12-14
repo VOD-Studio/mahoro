@@ -43,6 +43,9 @@ func (c failureCase) config() map[string]any {
 }
 
 func (c failureCase) diagnostic() string {
+	if runtime.GOOS == "windows" && c.fd == 0 {
+		return "configure tun interface: error loading DLL: wintun.dll"
+	}
 	if c.auto || c.detect {
 		return "create NetworkUpdateMonitor: invalid argument"
 	}

@@ -23,6 +23,8 @@ pub use bytes::Bytes;
 pub use tcpip::{Datagram, Ping, Pings, TcpListener, TcpStream, UdpSocket};
 
 mod loopback;
+#[cfg(any(windows, test))]
+mod windows;
 
 /// How a TUN interface is created.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,13 +72,32 @@ impl TunDevice {
                 builder = builder.name(config.name.clone());
             }
         }
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(windows)]
+        {
+            builder = builder
+                .name(config.name.clone())
+                .tunnel_type("Meta")
+                .guid(windows::adapter_guid(&config.name))
+                .ring_capacity(0x800000)
+                .reuse(true);
+            if config.addresses.iter().any(|net| net.addr().is_ipv6()) {
+                builder = builder.mtu_v6(config.mtu);
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
         {
             builder = builder.name(config.name.clone()).offload(config.offload);
         }
         for address in &config.addresses {
             builder = builder.address(*address);
         }
+        #[cfg(windows)]
+        let (device, queues) = builder.build().map_err(windows::adapter_error)?;
+        #[cfg(windows)]
+        if !config.addresses.is_empty() {
+            device.set_dns_servers(&[])?;
+        }
+        #[cfg(not(windows))]
         let (device, queues) = builder.build()?;
         Self::start_stack(device, queues, config.mtu, &config.loopback_addresses)
     }
