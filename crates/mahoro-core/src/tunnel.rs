@@ -4,6 +4,12 @@
 //!
 //! Ported from `reference/mihomo/tunnel/tunnel.go`.
 
+mod config_test;
+mod registry;
+
+pub use config_test::{ConfigTest, TestProgress};
+use registry::ProxyRegistry;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -27,9 +33,7 @@ use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_outbound::adapter::{
     BoxFuture, DatagramSocket, DialContext, ProxyAdapter, ProxyDialer, ProxyInfo, ProxyType,
 };
-use mahoro_outbound::group::build_proxy_groups_with_providers;
-use mahoro_outbound::outbound::{DirectAdapter, RejectAdapter, parse_proxy_at};
-use mahoro_outbound::provider::ProxySource;
+use mahoro_outbound::outbound::DirectAdapter;
 use mahoro_rules::rule::logic::SubRulesMap;
 use mahoro_rules::rule::parser::parse_rule_line;
 use mahoro_rules::rule::{Rule, RuleMatchHelper, RuleRef, RuleWrapper};
@@ -40,7 +44,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::cache::CacheStore;
 use crate::config::{ConfigError, RawConfig, ValidatedConfig};
-use crate::dial_proxy::{RuntimeProxyDialer, validate_upstreams};
+use crate::dial_proxy::RuntimeProxyDialer;
 use crate::dial_retry::DialRetry;
 use crate::dns_config::Geodata;
 use crate::geo_rules::GeoRuleLists;
@@ -196,6 +200,10 @@ pub struct Tunnel {
 }
 
 enum TunnelContinuity<'a> {
+    ConfigTest {
+        proxies: Box<ProxyRegistry>,
+        warn: &'a mut dyn FnMut(String),
+    },
     New(Arc<ConnectionManager>),
     Reload {
         tunnel: &'a Tunnel,
@@ -237,23 +245,25 @@ impl Tunnel {
         stats: Arc<ConnectionManager>,
         cache: Option<Arc<CacheStore>>,
     ) -> Self {
-        let mut proxies: IndexMap<String, Arc<dyn ProxyAdapter>> = IndexMap::new();
-        proxies.insert("DIRECT".to_string(), Arc::new(DirectAdapter::new()));
-        proxies.insert("REJECT".to_string(), Arc::new(RejectAdapter::reject()));
-        proxies.insert(
-            "REJECT-DROP".to_string(),
-            Arc::new(RejectAdapter::reject_drop()),
-        );
-        proxies.insert("PASS".to_string(), Arc::new(RejectAdapter::pass()));
-        proxies.insert(
-            "COMPATIBLE".to_string(),
-            Arc::new(DirectAdapter::compatible()),
-        );
-        proxies.insert(
-            "PASS-RULE".to_string(),
-            Arc::new(RejectAdapter::pass_rule()),
-        );
+        Self::with_registry(
+            mode,
+            resolver,
+            dialer,
+            stats,
+            cache,
+            ProxyRegistry::default(),
+        )
+    }
 
+    fn with_registry(
+        mode: TunnelMode,
+        resolver: Arc<DnsResolver>,
+        dialer: Arc<Dialer>,
+        stats: Arc<ConnectionManager>,
+        cache: Option<Arc<CacheStore>>,
+        registry: ProxyRegistry,
+    ) -> Self {
+        let providers = Arc::new(registry.providers);
         Self {
             mode: AtomicU8::new(mode_to_u8(mode)),
             find_process_mode: AtomicU8::new(FindProcessMode::Strict as u8),
@@ -268,10 +278,10 @@ impl Tunnel {
             proxy_file_watcher: Mutex::new(None),
             provider_tasks: Mutex::new(tokio::task::JoinSet::new()),
             provider_http: HttpSettings::default(),
-            proxy_providers: Arc::default(),
+            proxy_providers: providers.clone(),
             proxy_dialer: Arc::new(RuntimeProxyDialer {
-                proxies: RwLock::new(proxies),
-                providers: Default::default(),
+                proxies: RwLock::new(registry.proxies),
+                providers: OnceLock::from(providers),
                 stats,
                 unified_delay: AtomicBool::new(false),
                 custom_trust_certificates: Default::default(),
@@ -405,8 +415,23 @@ impl Tunnel {
         let sub_rules = validated.map(|config| &config.sub_rules);
         let mode = raw.mode;
         let stats = match &continuity {
+            TunnelContinuity::ConfigTest { .. } => ConnectionManager::new(),
             TunnelContinuity::New(stats) => stats.clone(),
             TunnelContinuity::Reload { tunnel, .. } => tunnel.stats().clone(),
+        };
+        let mut stderr = |message: String| eprintln!("{message}");
+        let (registry, warn): (_, &mut dyn FnMut(String)) = match continuity {
+            TunnelContinuity::ConfigTest { proxies, warn } => (*proxies, warn),
+            lifecycle => (
+                ProxyRegistry::prepare(
+                    raw,
+                    validated.map(|config| &config.proxy_groups),
+                    cache.as_deref(),
+                    Some(&lifecycle),
+                    home,
+                )?,
+                &mut stderr,
+            ),
         };
         let geo_rules = GeoRuleLists::from_rules(
             rules
@@ -414,7 +439,6 @@ impl Tunnel {
                 .chain(sub_rules.into_iter().flat_map(|map| map.values().flatten())),
         );
         let geo = Arc::new(GeoRuntime::new(raw, home, &geo_rules)?);
-        let hosts = crate::hosts_config::parse_hosts(raw, |message| eprintln!("{message}"))?;
 
         let mut rule_providers = RuleProviders::new();
         let rule_provider_updates = watch::Sender::new(());
@@ -428,6 +452,7 @@ impl Tunnel {
             )?;
             rule_providers.insert(name.clone(), Arc::new(provider));
         }
+        let hosts = crate::hosts_config::parse_hosts(raw, warn)?;
         // Keep the same diagnostic priority for primary, fallback, policy,
         // proxy, direct and bootstrap resolvers as config.parseDNS.
         let nameservers = crate::dns_config::primary_nameservers(&raw.dns)?;
@@ -537,7 +562,7 @@ impl Tunnel {
             DnsResolver::new_system_default(dns)
         };
         let resolver = Arc::new(resolver);
-        let mut tunnel = Self::new(mode, resolver, dialer, stats, cache.clone());
+        let mut tunnel = Self::with_registry(mode, resolver, dialer, stats, cache, registry);
         tunnel
             .proxy_dialer
             .unified_delay
@@ -567,76 +592,6 @@ impl Tunnel {
             })
             .collect();
         tunnel.set_sniffer_enabled(raw.sniffer.enable);
-
-        // Parse proxies and proxy-groups
-        let mut registry = tunnel
-            .proxy_dialer
-            .proxies
-            .write()
-            .map_err(|_| "proxies lock poisoned")?
-            .clone();
-        for pmap in &raw.proxies {
-            let adapter = match continuity.preserved_proxy(pmap) {
-                Some(adapter) => adapter,
-                None => parse_proxy_at(pmap, home)
-                    .map_err(|error| ConfigError::from_proxy(pmap, error))?,
-            };
-            if registry.contains_key(adapter.name()) {
-                return Err(format!("proxy {} is the duplicate name", adapter.name()).into());
-            }
-            registry.insert(adapter.name().to_owned(), adapter);
-        }
-        let saved_selected = cache
-            .as_deref()
-            .and_then(|cache| cache.selected_map_for(raw.profile.store_selected).ok())
-            .unwrap_or_default();
-        let mut proxy_providers = ProxyProviders::new();
-        for (name, definition) in &raw.proxy_providers {
-            if name == "default" {
-                return Err("can not defined a provider called `default`".into());
-            }
-            let provider = ProxyProvider::from_config(name, definition, home).map_err(|error| {
-                let message = format!("parse proxy provider {name} error: {error}");
-                match error {
-                    ConfigError::NativeProfile(_) => ConfigError::NativeProfile(message),
-                    ConfigError::ReferenceDiagnostic(_) => {
-                        ConfigError::ReferenceDiagnostic(message)
-                    }
-                    _ => ConfigError::Validation(message),
-                }
-            })?;
-            proxy_providers.insert(name.clone(), Arc::new(provider));
-        }
-        let sources = proxy_providers
-            .iter()
-            .map(|(name, provider)| (name.clone(), provider.clone() as Arc<dyn ProxySource>))
-            .collect();
-        let compatible = match validated {
-            Some(config) => config
-                .proxy_groups
-                .build(&mut registry, &saved_selected, &sources),
-            None => build_proxy_groups_with_providers(
-                &raw.proxy_groups,
-                &mut registry,
-                &saved_selected,
-                &sources,
-            ),
-        }
-        .map_err(ConfigError::ReferenceDiagnostic)?;
-        for (name, group) in compatible {
-            proxy_providers.insert(
-                name.clone(),
-                Arc::new(ProxyProvider::compatible(name, group)),
-            );
-        }
-        tunnel.proxy_providers = Arc::new(proxy_providers);
-        tunnel
-            .proxy_dialer
-            .providers
-            .set(tunnel.proxy_providers.clone())
-            .map_err(|_| "proxy provider registry was already initialized")?;
-        validate_upstreams(&registry).map_err(ConfigError::ReferenceDiagnostic)?;
-        tunnel.update_proxies(registry);
 
         tunnel.update_rules(
             rules

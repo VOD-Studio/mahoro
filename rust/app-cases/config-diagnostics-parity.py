@@ -12,11 +12,22 @@ import struct
 import subprocess
 import tempfile
 
+normalized_output = runpy.run_path(str(Path(__file__).with_name("cli-flags-parity.py")))["normalized_output"]
 controller = runpy.run_path(str(Path(__file__).with_name("controller-parity.py")))
 daemon, free_ports, request = (controller[k] for k in ("daemon", "free_ports", "request"))
 
 
 def cases():
+    for loader, matcher in (
+        ("memc", "hybrid"), ("standard", "mph"), ("Standard", "MPH"), ("", ""),
+    ):
+        fields = {"geodata-loader": loader, "geosite-matcher": matcher}
+        yield json.dumps(fields), True
+        yield json.dumps(fields | {"rules": ["invalid"]}), False
+    invalid_host = {"hosts": {"bad..name": "127.0.0.1"}}
+    yield json.dumps(invalid_host), True
+    yield json.dumps(invalid_host | {"dns": {"enable": True, "nameserver": []}}), False
+    yield json.dumps({"listeners": [{"type": "unknown", "name": "none"}]}), False
     for key, choices in (
         ("mode", ("rUle", "Direct", "global")),
         ("log-level", ("debug", "INFO", "Warning", "error", "Silent")),
@@ -272,6 +283,7 @@ def cli(binary, home, env, payload, valid):
     config.write_text(payload, encoding="utf-8")
     encoded = base64.b64encode(payload.encode()).decode()
     messages = []
+    transcripts = []
     for flags, stdin in (
         (["-f", "-"], payload),
         (["-f", config], None),
@@ -287,8 +299,9 @@ def cli(binary, home, env, payload, valid):
                   for line in result.stdout.splitlines() if " level=error msg=" in line]
         assert len(errors) == int(not valid), (payload, result)
         messages.append(errors[0] if errors else None)
+        transcripts.append(normalized_output(result.stdout).replace(str(config), "<file>"))
     assert messages[0] == messages[1] == messages[2], (payload, messages)
-    return messages[0]
+    return messages[0], transcripts
 
 
 def verify(binary, expected):
@@ -300,7 +313,7 @@ def verify(binary, expected):
         ctl, mixed = free_ports(2)
         with daemon(binary, f"mixed-port: {mixed}\n", ctl, mixed, env=env):
             for index, (payload, valid) in enumerate(cases()):
-                message = cli(binary, home, env, payload, valid)
+                message, transcripts = cli(binary, home, env, payload, valid)
                 status, _, body = request(ctl, "PUT", "/configs", {"payload": payload})
                 assert status == (204 if valid else 400), (binary, payload, status, body)
                 # The CLI passes diagnostics through the Go formatter, whereas
@@ -309,7 +322,7 @@ def verify(binary, expected):
                     assert set(body) == {"message"} and isinstance(body["message"], str)
                     if "%" not in body["message"]:
                         assert body == {"message": message}, (binary, payload, body, message)
-                result = (message, None if valid else body["message"])
+                result = (transcripts, None if valid else body["message"])
                 if expected is not None:
                     assert result == expected[index], (binary, payload, result, expected[index])
                 results.append(result)

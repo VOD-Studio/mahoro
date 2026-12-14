@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 
 
+normalized_output = runpy.run_path(str(Path(__file__).with_name("cli-flags-parity.py")))["normalized_output"]
 CONTROLLER = runpy.run_path(str(Path(__file__).with_name("controller-parity.py")))
 PROXY = {"type": "inline", "payload": [{"type": "direct", "name": "D"}]}
 RULE = {"type": "inline", "behavior": "domain", "payload": ["test.local"]}
@@ -109,7 +110,7 @@ def check(binary, home, fallback, expected):
                 rejected += 1
             if fallback.exists() and fallback.stat().st_size:
                 raise AssertionError((binary, payload, "unexpected fallback"))
-            result = errors, body
+            result = normalized_output(out.stdout), body
             if expected is not None:
                 assert result == expected[index], (binary, payload, result, expected[index])
             results.append(result)

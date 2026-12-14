@@ -32,20 +32,20 @@ fn run_root(matches: &ArgMatches) -> Option<ExitCode> {
         Ok(flags) => flags,
         Err(error) => return Some(ExitCode::from(error.report())),
     };
-    mahoro_cli::try_run_version(&args)
-        .or_else(|| test_config::run(&args, &flags))
-        .or_else(|| {
-            if std::env::var_os("RUST_ANYTHING_UNIT_DAEMON").is_some_and(|mode| mode == "original")
-            {
-                return None;
-            }
-            if !flags.enabled("t") && flags.value_os("f") == "-" && flags.value("config").is_empty()
-            {
-                let mut bytes = Vec::new();
-                io::stdin().read_to_end(&mut bytes).ok()?;
-                return mahoro_cli::try_run_daemon_from_stdin(&args, &bytes)
-                    .or_else(|| Some(crate::original::run_with_stdin(&args, &bytes)));
-            }
-            mahoro_cli::try_run_daemon(&args)
-        })
+    if let Some(code) = mahoro_cli::try_run_version(&args) {
+        return Some(code);
+    }
+    if flags.enabled("t") {
+        return test_config::run(&args, flags);
+    }
+    if std::env::var_os("RUST_ANYTHING_UNIT_DAEMON").is_some_and(|mode| mode == "original") {
+        return None;
+    }
+    if flags.value_os("f") == "-" && flags.value_os("config").is_empty() {
+        let mut bytes = Vec::new();
+        io::stdin().read_to_end(&mut bytes).ok()?;
+        return mahoro_cli::try_run_daemon_from_stdin(&args, &bytes)
+            .or_else(|| Some(crate::original::run_with_stdin(&args, &bytes)));
+    }
+    mahoro_cli::try_run_daemon(&args)
 }

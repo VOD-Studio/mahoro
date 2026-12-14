@@ -36,6 +36,12 @@ CASES = [
 ]
 
 
+def normalized_output(stdout):
+    stdout = re.sub(r'(?m)^time="[^"]+"', 'time="<timestamp>"', stdout)
+    return re.sub(r"Initial configuration complete, total time: [0-9]+ms",
+                  "Initial configuration complete, total time: <elapsed>", stdout)
+
+
 def invocation(binary, arguments, home, env, data="mode: rule\n"):
     result = subprocess.run(
         [binary, *arguments],
@@ -48,9 +54,7 @@ def invocation(binary, arguments, home, env, data="mode: rule\n"):
         umask=0o022 if os.name == "posix" else -1,
     )
     stderr = re.sub(r"(?m)^Usage of .*:$", "Usage of <binary>:", result.stderr)
-    stdout = re.sub(r'time="[^"]+"', 'time="<timestamp>"', result.stdout)
-    stdout = re.sub(r"total time: [0-9]+ms", "total time: <elapsed>", stdout)
-    return result.returncode, stdout, stderr
+    return result.returncode, normalized_output(result.stdout), stderr
 
 
 def config_files(binary, home, env):

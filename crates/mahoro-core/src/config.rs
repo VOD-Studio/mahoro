@@ -1009,12 +1009,12 @@ pub fn unmarshal_raw_config(buf: &[u8]) -> Result<RawConfig, ConfigError> {
 
 /// Parses and validates a mihomo YAML configuration buffer (backing `mahoro -t`).
 pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
-    parse_with_home(buf, None)
+    parse_with_home(buf, None, &mut |_| Ok(()))
 }
 
 /// Parses and validates a configuration using its actual home for owned paths.
 pub fn parse_and_validate_at(buf: &[u8], home: &Path) -> Result<ValidatedConfig, ConfigError> {
-    parse_with_home(buf, Some(home))
+    parse_with_home(buf, Some(home), &mut |_| Ok(()))
 }
 
 fn validate_proxies(
@@ -1140,9 +1140,21 @@ fn validate_proxies(
     Ok((adapters, groups))
 }
 
-fn parse_with_home(buf: &[u8], home: Option<&Path>) -> Result<ValidatedConfig, ConfigError> {
+pub(crate) enum ParseStage<'a> {
+    Start,
+    Proxies(&'a RawConfig, &'a GroupPlan),
+    Rules(&'a RawConfig),
+}
+
+pub(crate) fn parse_with_home(
+    buf: &[u8],
+    home: Option<&Path>,
+    stage: &mut dyn FnMut(ParseStage<'_>) -> Result<(), ConfigError>,
+) -> Result<ValidatedConfig, ConfigError> {
     let mut raw = unmarshal_raw_config(buf)?;
+    stage(ParseStage::Start)?;
     let (adapters, proxy_groups) = validate_proxies(&mut raw, home)?;
+    stage(ParseStage::Proxies(&raw, &proxy_groups))?;
     let tunnels = raw
         .tunnels
         .iter()
@@ -1217,6 +1229,7 @@ fn parse_with_home(buf: &[u8], home: Option<&Path>) -> Result<ValidatedConfig, C
         }
     }
 
+    stage(ParseStage::Rules(&raw))?;
     provider_fields::rules(&raw).map_err(ConfigError::ReferenceDiagnostic)?;
 
     if !raw.ipv6 || !system_has_ipv6() {

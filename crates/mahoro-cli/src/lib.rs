@@ -3,6 +3,7 @@
 #[cfg(all(target_os = "android", feature = "android-cmfa"))]
 pub mod android;
 mod command;
+mod config_test;
 mod controller_listeners;
 #[cfg(windows)]
 mod controller_pipe;
@@ -20,7 +21,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine;
 use base64::alphabet;
@@ -36,6 +37,7 @@ use mahoro_crypto::{age, generator};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+pub use crate::config_test::try_run_config_test;
 use crate::controller_listeners::ControllerListeners;
 use crate::executor::{ConfigSource, Executor, ensure_supported_inbounds};
 pub use crate::flags::Flags;
@@ -154,40 +156,10 @@ fn run_command(args: &[impl AsRef<OsStr>]) -> Result<(), (u8, String)> {
             .map_err(|error| (1, format!("Parse config error: {error}")))?;
         return start(settings, config).map_err(|error| (daemon_error_code(&error), error));
     }
-    let start = Instant::now();
-    let display = match &settings.source {
-        ConfigSource::File(path) => Some(path.as_path()),
-        ConfigSource::Bytes(_) => None,
-    };
-    match settings
-        .load()
-        .map_err(|error| error.to_string())
-        .and_then(|config| {
-            validate_config_at(&config, &settings.home)?;
-            Ok(config)
-        }) {
-        Ok(config) => {
-            info("Start initial configuration in progress");
-            info(&format!(
-                "Geodata Loader mode: {}",
-                config.raw.geodata_loader
-            ));
-            info(&format!(
-                "Geosite Matcher implementation: {}",
-                config.raw.geosite_matcher
-            ));
-            info(&format!(
-                "Initial configuration complete, total time: {}ms",
-                start.elapsed().as_millis()
-            ));
-            print_config_test_result(Some(display.unwrap_or(Path::new("config.yaml"))), true);
-            Ok(())
-        }
-        Err(error) => {
-            log_config_test_failure(&error);
-            print_config_test_result(display, false);
-            Err((1, String::new()))
-        }
+    if config_test::run(&settings, false) == Some(true) {
+        Ok(())
+    } else {
+        Err((1, String::new()))
     }
 }
 
