@@ -353,3 +353,15 @@ for flavor in go native front; do
           github.com/enfein/mieru/v3/pkg/protocol) || exit 1
 done
 ```
+
+### Android emulator
+
+Use a disposable emulator with root ADB access, a matching NDK clang wrapper, the corresponding Rust target, and three Android binaries. The host needs Linux and CPython on the same CPU architecture as the emulator for the Python test driver. The driver stages its interpreter, standard library and supporting libraries in a private temporary directory. The Go probes and Rust unit tests cross-compile for Android. Each suite runs with a private loopback interface in a new network namespace and the launcher removes its files on exit.
+
+```sh
+python3 rust/app-cases/mieru-android-parity.py \
+  --serial "$ANDROID_SERIAL" --cc "$CC_x86_64_linux_android" \
+  --original "$android/reference" --build "$android/mahoro" --front-door "$android/mihomo"
+```
+
+Use `--suite unit named` for standalone tests and named listener checks. Use `--suite outbound traffic packet packet-lifetime` for the daemon comparisons. All six suites run by default.

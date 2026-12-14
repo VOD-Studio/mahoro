@@ -219,11 +219,22 @@ func TestMahoroNamedMieruInbound(t *testing.T) {
 	namedMieruReload(t, httpClient, baseURL, configuration("TCP", namedMieruNew, "route-new"))
 	closeWait, cancelClose := context.WithTimeout(ctx, 8*time.Second)
 	defer cancelClose()
-	for _, done := range []<-chan struct{}{carrierDone.closed, otherDone.closed} {
+	for _, lifetime := range []namedMieruLifetime{carrierDone, otherDone} {
 		select {
-		case <-done:
+		case <-lifetime.transportEnded:
 		case <-closeWait.Done():
 			t.Fatal("old TCP carrier stayed open after listener replacement")
+		}
+	}
+	// After the sockets close, Go waits for each logical session's worker
+	// goroutines in turn. Keep this local cleanup separate from the wire deadline.
+	cleanup, cancelCleanup := context.WithTimeout(ctx, 8*time.Second)
+	defer cancelCleanup()
+	for _, lifetime := range []namedMieruLifetime{carrierDone, otherDone} {
+		select {
+		case <-lifetime.closed:
+		case <-cleanup.Done():
+			t.Fatal("Go client did not finish closing the old sessions")
 		}
 	}
 	for _, established := range []*Session{stream, newTCP, otherTCP, udp2} {

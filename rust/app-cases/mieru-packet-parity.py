@@ -4,6 +4,7 @@
 import base64
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import runpy
 import socket
@@ -113,9 +114,11 @@ class Forward(socketserver.BaseRequestHandler):
 
 def check_close(relay):
     probe = Path(__file__).with_name("fixtures") / "mieru-packet-close.go"
+    # Android runs a cross-compiled copy of this same probe in the test namespace.
+    executable = os.environ.get("MAHORO_MIERU_CLOSE_PROBE")
     result = subprocess.run(
-        ["go", "run", "-mod=readonly", str(probe.resolve())],
-        cwd=shared["CASES"].parents[1] / "reference" / "mihomo",
+        [executable] if executable else ["go", "run", "-mod=readonly", str(probe.resolve())],
+        cwd=None if executable else shared["CASES"].parents[1] / "reference" / "mihomo",
         input=json.dumps({"Open": relay.open_header, "Received": relay.closing}),
         capture_output=True, text=True, timeout=60,
     )
