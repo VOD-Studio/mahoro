@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use reed_solomon_simd::engine::{DefaultEngine, Engine, GF_ORDER, ShardsRefMut, utils};
 
 use super::{PARITY, SIZE_LEN, packet_header};
@@ -16,6 +18,9 @@ pub(super) struct WideEncoder {
     current: Vec<[u8; LANE]>,
     sum: Vec<[u8; LANE]>,
     engine: Option<DefaultEngine>,
+    ready: Range<u32>,
+    encoded_size: usize,
+    encoded_lanes: usize,
 }
 
 impl WideEncoder {
@@ -38,6 +43,9 @@ impl WideEncoder {
             current: Vec::new(),
             sum: Vec::new(),
             engine: None,
+            ready: 0..0,
+            encoded_size: 0,
+            encoded_lanes: 0,
         }
     }
 
@@ -49,7 +57,7 @@ impl WideEncoder {
             return;
         }
         if self.current.len() == self.chunk * self.lanes {
-            self.fold_chunk();
+            self.fold_chunk(self.lanes);
         }
         let start = self.current.len();
         self.current.resize(start + self.lanes, [0; LANE]);
@@ -58,10 +66,10 @@ impl WideEncoder {
         body[SIZE_LEN..used].copy_from_slice(datagram);
     }
 
-    fn fold_chunk(&mut self) {
-        let count = self.current.len() / self.lanes;
-        self.current.resize(self.chunk * self.lanes, [0; LANE]);
-        let mut work = ShardsRefMut::new(self.chunk, self.lanes, &mut self.current);
+    fn fold_chunk(&mut self, lanes: usize) {
+        let count = self.current.len() / lanes;
+        self.current.resize(self.chunk * lanes, [0; LANE]);
+        let mut work = ShardsRefMut::new(self.chunk, lanes, &mut self.current);
         // As in the pinned Leopard encoder, offset names the first original
         // in this chunk. The skew always starts after the padded parity area.
         self.engine.get_or_insert_with(DefaultEngine::new).ifft(
@@ -80,12 +88,23 @@ impl WideEncoder {
         self.current.clear();
     }
 
-    pub(super) fn finish(&mut self, first_sequence: u32, continuous: bool) -> Vec<Vec<u8>> {
+    pub(super) fn finish(&mut self, first_sequence: u32, continuous: bool) {
         let size = std::mem::take(&mut self.max_size);
-        let mut packets = Vec::new();
         if continuous && size.is_multiple_of(LANE) && size <= self.lanes * LANE {
-            self.fold_chunk();
-            let mut work = ShardsRefMut::new(self.chunk, self.lanes, &mut self.sum);
+            // If all originals fit in one chunk its width is now known. Avoid
+            // padding thousands of parity slots to the maximum possible MTU.
+            let mut lanes = self.lanes;
+            if self.offset == 0 && size < lanes * LANE {
+                lanes = size / LANE;
+                let count = self.current.len() / self.lanes;
+                for i in 1..count {
+                    let start = i * self.lanes;
+                    self.current.copy_within(start..start + lanes, i * lanes);
+                }
+                self.current.truncate(count * lanes);
+            }
+            self.fold_chunk(lanes);
+            let mut work = ShardsRefMut::new(self.chunk, lanes, &mut self.sum);
             self.engine.get_or_insert_with(DefaultEngine::new).fft(
                 &mut work,
                 0,
@@ -93,17 +112,29 @@ impl WideEncoder {
                 self.parity,
                 0,
             );
-            packets.reserve_exact(self.parity);
-            for index in 0..self.parity {
-                let mut packet = packet_header(first_sequence + index as u32, PARITY, size);
-                packet.extend_from_slice(&work[index].as_flattened()[..size]);
-                packets.push(packet);
-            }
+            self.ready = first_sequence..first_sequence + self.parity as u32;
+            self.encoded_size = size;
+            self.encoded_lanes = lanes;
+        } else {
+            self.sum.clear();
         }
         self.current.clear();
-        self.sum.clear();
         self.offset = 0;
-        packets
+    }
+
+    pub(super) fn pending(&self) -> usize {
+        self.ready.len()
+    }
+
+    pub(super) fn next_parity(&mut self) -> Option<Vec<u8>> {
+        let start = (self.parity - self.ready.len()) * self.encoded_lanes;
+        let sequence = self.ready.next()?;
+        let mut packet = packet_header(sequence, PARITY, self.encoded_size);
+        packet.extend_from_slice(&self.sum[start..].as_flattened()[..self.encoded_size]);
+        if self.ready.is_empty() {
+            self.sum.clear();
+        }
+        Some(packet)
     }
 }
 
@@ -111,6 +142,27 @@ impl WideEncoder {
 mod tests {
     use super::*;
     use reed_solomon_simd::rate::{HighRateEncoder, RateEncoder};
+
+    #[test]
+    fn a_short_group_keeps_one_lane_per_wide_parity_slot_until_drained() {
+        let mut encoder = WideEncoder::new(3, 32768, 1492);
+        encoder.push(&[1; 59]);
+        encoder.push(&[2; 62]);
+        encoder.push(&[3; 47]);
+        encoder.finish(3, true);
+        assert_eq!(encoder.pending(), 32768);
+        assert_eq!(encoder.sum.len(), 32768);
+        for sequence in 3..32771 {
+            let packet = encoder.next_parity().unwrap();
+            assert_eq!(packet.len(), super::super::HEADER_LEN + LANE);
+            assert_eq!(
+                super::super::Packet::decode(&packet).unwrap().sequence,
+                sequence
+            );
+        }
+        assert!(encoder.sum.is_empty());
+        assert_eq!(encoder.pending(), 0);
+    }
 
     #[test]
     fn folds_in_chunks_and_clears_work_after_loss_or_unaligned_groups() {
@@ -145,7 +197,8 @@ mod tests {
                 assert!(encoder.current.len() <= 4 * 23);
                 assert!(encoder.sum.len() <= 4 * 23);
             }
-            let packets = encoder.finish(17, continuous);
+            encoder.finish(17, continuous);
+            let packets: Vec<_> = std::iter::from_fn(|| encoder.next_parity()).collect();
             assert!(encoder.current.is_empty());
             assert!(encoder.sum.is_empty());
             if produce {

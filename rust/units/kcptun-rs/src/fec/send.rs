@@ -28,6 +28,7 @@ enum ParityEncoder {
     Standard {
         codec: Box<GroupCodec>,
         pending: Vec<Vec<u8>>,
+        ready: std::vec::IntoIter<Vec<u8>>,
     },
     Wide(Box<WideEncoder>),
 }
@@ -54,6 +55,7 @@ impl Sender {
             ParityEncoder::Standard {
                 codec: Box::new(GroupCodec::new(data_shards, parity_shards)?),
                 pending: Vec::with_capacity(data_shards),
+                ready: Default::default(),
             }
         };
         let total = total as u32;
@@ -97,6 +99,31 @@ impl Sender {
     /// Emit a data shard immediately, followed by any parity generated for the completed group.
     /// Use millisecond timestamps from the same clock for all datagrams in this session.
     pub fn push(&mut self, now_ms: u64, datagram: &[u8]) -> io::Result<Encoded> {
+        let data = self.push_data(now_ms, datagram)?;
+        let mut parity = Vec::with_capacity(self.pending_parity());
+        while let Some(packet) = self.next_parity() {
+            parity.push(packet);
+        }
+        Ok(Encoded { data, parity })
+    }
+
+    pub(crate) fn pending_parity(&self) -> usize {
+        match &self.encoder {
+            ParityEncoder::Standard { ready, .. } => ready.len(),
+            ParityEncoder::Wide(encoder) => encoder.pending(),
+        }
+    }
+
+    pub(crate) fn next_parity(&mut self) -> Option<Vec<u8>> {
+        match &mut self.encoder {
+            ParityEncoder::Standard { ready, .. } => ready.next(),
+            ParityEncoder::Wide(encoder) => encoder.next_parity(),
+        }
+    }
+
+    // Drain pending parity before pushing the next datagram.
+    pub(crate) fn push_data(&mut self, now_ms: u64, datagram: &[u8]) -> io::Result<Vec<u8>> {
+        debug_assert_eq!(self.pending_parity(), 0);
         if datagram.len() > self.datagram_limit || !valid_datagram(datagram) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -112,24 +139,27 @@ impl Sender {
         }
         self.group_count += 1;
         let previous_at = self.previous_at.replace(now_ms);
-        let parity =
-            if self.group_count == self.data_shards {
-                self.finish_group(previous_at.is_some_and(|previous| {
+        if self.group_count == self.data_shards {
+            self.finish_group(
+                previous_at.is_some_and(|previous| {
                     now_ms.saturating_sub(previous) < MAX_ENCODE_LATENCY_MS
-                }))?
-            } else {
-                Vec::new()
-            };
-        Ok(Encoded { data, parity })
+                }),
+            )?;
+        }
+        Ok(data)
     }
 
-    fn finish_group(&mut self, continuous: bool) -> io::Result<Vec<Vec<u8>>> {
+    fn finish_group(&mut self, continuous: bool) -> io::Result<()> {
         let first_parity = self.next_sequence;
         self.next_sequence = (first_parity + self.parity_shards) % self.sequence_limit;
 
         self.group_count = 0;
         match &mut self.encoder {
-            ParityEncoder::Standard { codec, pending } => {
+            ParityEncoder::Standard {
+                codec,
+                pending,
+                ready,
+            } => {
                 let parity = if continuous {
                     let datagrams: Vec<_> = pending.iter().map(Vec::as_slice).collect();
                     codec.encode_parity(first_parity, &datagrams)
@@ -137,10 +167,11 @@ impl Sender {
                     Ok(Vec::new())
                 };
                 pending.clear();
-                parity
+                *ready = parity?.into_iter();
             }
-            ParityEncoder::Wide(encoder) => Ok(encoder.finish(first_parity, continuous)),
+            ParityEncoder::Wide(encoder) => encoder.finish(first_parity, continuous),
         }
+        Ok(())
     }
 }
 

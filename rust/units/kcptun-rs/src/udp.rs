@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout_at};
 
-use crate::carrier::PacketSession;
+use crate::carrier::{PacketSession, WirePackets};
 use crate::packet::MAX_UDP_MTU;
 use crate::wire::HEADER_LEN;
 
@@ -453,12 +453,7 @@ async fn drive_protocol(
         outgoing.start += accepted;
         if accepted != 0 {
             transmitter
-                .send(
-                    session.flush(now_ms())?,
-                    session.send_offsets().1,
-                    deadline,
-                    state,
-                )
+                .send(session.flush_packets(now_ms()), deadline, state)
                 .await?;
         }
         if incoming.is_empty() {
@@ -474,7 +469,7 @@ async fn drive_protocol(
         tokio::select! {
             _ = wait_idle(deadline) => return Err(idle_error()),
             _ = clock.tick() => {
-                transmitter.send(session.flush(now_ms())?, session.send_offsets().1, deadline, state).await?;
+                transmitter.send(session.flush_packets(now_ms()), deadline, state).await?;
             }
             read = app_read.read(&mut from_app), if !write_closed && outgoing.is_empty() => {
                 let size = read?;
@@ -487,7 +482,7 @@ async fn drive_protocol(
             received = input.recv(&mut datagram) => {
                 let result = match received? {
                     PacketInput::UdpPayload(size) if (HEADER_LEN..=MAX_UDP_MTU as usize).contains(&size) => {
-                        session.input(now_ms(), &datagram[..size])
+                        session.input_packets(now_ms(), &datagram[..size])
                     }
                     PacketInput::Decoded(datagram) => session.input_datagram(now_ms(), &datagram),
                     PacketInput::UdpPayload(_) => continue,
@@ -495,7 +490,7 @@ async fn drive_protocol(
                 match result {
                     Ok(packets) => {
                         deadline = next_deadline();
-                        transmitter.send(packets, session.send_offsets().1, deadline, state).await?;
+                        transmitter.send(packets, deadline, state).await?;
                     }
                     Err(error) if error.kind() == io::ErrorKind::InvalidData => (),
                     Err(error) => return Err(error),
@@ -524,8 +519,7 @@ enum Transmitter<'a> {
 impl Transmitter<'_> {
     async fn send(
         &self,
-        packets: Vec<Vec<u8>>,
-        transmitted: u64,
+        packets: WirePackets<'_>,
         deadline: Option<Instant>,
         state: &DriverState,
     ) -> io::Result<()> {
@@ -534,7 +528,9 @@ impl Transmitter<'_> {
         }
         match self {
             Self::Direct(endpoint) => {
+                let transmitted = packets.transmitted;
                 for packet in packets {
+                    let packet = packet?;
                     match deadline {
                         Some(deadline) => timeout_at(deadline, endpoint.send(&packet))
                             .await
@@ -545,7 +541,7 @@ impl Transmitter<'_> {
                 state.report_sent(transmitted);
                 Ok(())
             }
-            Self::Paced(queue) => pacing::enqueue(queue, packets, transmitted, deadline).await,
+            Self::Paced(queue) => pacing::enqueue(queue, packets, deadline).await,
         }
     }
 }

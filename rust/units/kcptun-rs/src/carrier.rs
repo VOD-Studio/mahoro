@@ -189,23 +189,41 @@ impl PacketSession {
 
     /// Process one UDP datagram and return the immediate outgoing packets in wire order.
     pub fn input(&mut self, now_ms: u64, packet: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+        self.input_packets(now_ms, packet)?.collect()
+    }
+
+    pub(crate) fn input_packets(
+        &mut self,
+        now_ms: u64,
+        packet: &[u8],
+    ) -> io::Result<WirePackets<'_>> {
         let mut buffer = std::mem::take(&mut self.receive_buffer);
         let result = self
             .outbound
             .envelope
             .decode(packet, &mut buffer)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid KCP UDP envelope"))
-            .and_then(|datagram| self.input_datagram(now_ms, datagram));
+            .and_then(|datagram| self.input_raw(now_ms, datagram));
         self.receive_buffer = buffer;
-        result
+        Ok(self.packets(now_ms, result?))
     }
 
     pub(crate) fn input_datagram(
         &mut self,
         now_ms: u64,
         datagram: &[u8],
-    ) -> io::Result<Vec<Vec<u8>>> {
+    ) -> io::Result<WirePackets<'_>> {
+        let output = self.input_raw(now_ms, datagram)?;
+        Ok(self.packets(now_ms, output))
+    }
+
+    fn input_raw(&mut self, now_ms: u64, datagram: &[u8]) -> io::Result<Vec<Vec<u8>>> {
         let mut output = Vec::new();
+        let mut flush = |session: &mut Session, mode: Option<FlushMode>| {
+            if let Some(mode) = mode {
+                output.extend(session.flush_with_mode(now_ms as u32, mode));
+            }
+        };
         if (self.receive_fec.is_some() || self.adaptive_receive_fec)
             && FecPacket::decode(datagram).is_some()
         {
@@ -222,62 +240,107 @@ impl PacketSession {
                 original_result = self
                     .session
                     .input(now_ms as u32, original)
-                    .and_then(|mode| {
-                        self.outbound
-                            .flush(&mut self.session, now_ms, mode, &mut output)
-                    });
+                    .map(|mode| flush(&mut self.session, mode));
             })?;
             original_result?;
             for packet in recovered {
                 let mode = self
                     .session
                     .input_recovered(now_ms as u32, &packet.datagram)?;
-                self.outbound
-                    .flush(&mut self.session, now_ms, mode, &mut output)?;
+                flush(&mut self.session, mode);
             }
         } else {
             let mode = self.session.input(now_ms as u32, datagram)?;
-            self.outbound
-                .flush(&mut self.session, now_ms, mode, &mut output)?;
+            flush(&mut self.session, mode);
         }
         Ok(output)
     }
 
     /// Run a full KCP flush using the same monotonic millisecond clock as `input`.
     pub fn flush(&mut self, now_ms: u64) -> io::Result<Vec<Vec<u8>>> {
-        let mut output = Vec::new();
-        self.outbound.flush(
-            &mut self.session,
+        self.flush_packets(now_ms).collect()
+    }
+
+    pub(crate) fn flush_packets(&mut self, now_ms: u64) -> WirePackets<'_> {
+        let output = self.session.flush(now_ms as u32);
+        self.packets(now_ms, output)
+    }
+
+    fn packets(&mut self, now_ms: u64, datagrams: Vec<Vec<u8>>) -> WirePackets<'_> {
+        WirePackets {
             now_ms,
-            Some(FlushMode::Full),
-            &mut output,
-        )?;
-        Ok(output)
+            datagrams: datagrams.into_iter(),
+            outbound: &mut self.outbound,
+            transmitted: self.session.send_offsets().1,
+        }
     }
 }
 
-impl OutboundPackets {
-    fn flush(
-        &mut self,
-        session: &mut Session,
-        now_ms: u64,
-        mode: Option<FlushMode>,
-        output: &mut Vec<Vec<u8>>,
-    ) -> io::Result<()> {
-        let Some(mode) = mode else {
-            return Ok(());
-        };
-        for datagram in session.flush_with_mode(now_ms as u32, mode) {
-            if let Some(sender) = &mut self.fec {
-                let encoded = sender.push(now_ms, &datagram)?;
-                output.push(self.envelope.encode_packet(encoded.data)?);
-                for parity in encoded.parity {
-                    output.push(self.envelope.encode_packet(parity)?);
-                }
+/// Keep KCP's original datagrams queued and produce parity as the endpoint
+/// accepts packets. One KCP flush can span many large FEC groups.
+pub(crate) struct WirePackets<'a> {
+    now_ms: u64,
+    datagrams: std::vec::IntoIter<Vec<u8>>,
+    outbound: &'a mut OutboundPackets,
+    pub(crate) transmitted: u64,
+}
+
+impl WirePackets<'_> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.datagrams.len() == 0
+            && self
+                .outbound
+                .fec
+                .as_ref()
+                .is_none_or(|sender| sender.pending_parity() == 0)
+    }
+}
+
+impl Iterator for WirePackets<'_> {
+    type Item = io::Result<Vec<u8>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let datagram = if let Some(sender) = &mut self.outbound.fec {
+            if let Some(packet) = sender.next_parity() {
+                packet
             } else {
-                output.push(self.envelope.encode_packet(datagram)?);
+                match sender.push_data(self.now_ms, &self.datagrams.next()?) {
+                    Ok(packet) => packet,
+                    Err(error) => return Some(Err(error)),
+                }
             }
-        }
-        Ok(())
+        } else {
+            self.datagrams.next()?
+        };
+        Some(self.outbound.envelope.encode_packet(datagram))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packet::PlaintextEnvelope;
+
+    #[test]
+    fn one_batch_does_not_expand_later_fec_groups_in_a_kcp_flight() {
+        let mut session =
+            PacketSession::new(7, 70, 32, 32, PlaintextEnvelope::Null, Some((1, 32768))).unwrap();
+        assert_eq!(session.write(&[0x42; 38 * 32]), 38 * 32);
+        let mut packets = session.flush_packets(11);
+        assert_eq!(packets.datagrams.len(), 32);
+        let batch = packets
+            .by_ref()
+            .take(64)
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap();
+        // The initial group reserves parity because no previous packet exists.
+        assert_eq!(FecPacket::decode(&batch[0]).unwrap().sequence, 0);
+        assert_eq!(FecPacket::decode(&batch[1]).unwrap().sequence, 32769);
+        assert_eq!(FecPacket::decode(&batch[63]).unwrap().sequence, 32831);
+        assert_eq!(packets.datagrams.len(), 30);
+        assert_eq!(
+            packets.outbound.fec.as_ref().unwrap().pending_parity(),
+            32768 - 62
+        );
     }
 }

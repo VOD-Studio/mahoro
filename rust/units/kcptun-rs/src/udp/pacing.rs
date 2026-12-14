@@ -6,6 +6,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use super::{DriverState, PacketWriter, idle_error};
+use crate::carrier::WirePackets;
 use crate::packet::MAX_UDP_MTU;
 
 const BATCH_PACKETS: usize = 64;
@@ -24,18 +25,17 @@ pub(super) fn channel() -> (mpsc::Sender<Batch>, mpsc::Receiver<Batch>) {
 
 pub(super) async fn enqueue(
     queue: &mpsc::Sender<Batch>,
-    packets: Vec<Vec<u8>>,
-    transmitted: u64,
+    mut packets: WirePackets<'_>,
     deadline: Option<Instant>,
 ) -> io::Result<()> {
-    let mut packets = packets.into_iter();
-    while let Some(first) = packets.next() {
-        let next = std::iter::once(first)
-            .chain(packets.by_ref().take(BATCH_PACKETS - 1))
-            .collect();
+    while !packets.is_empty() {
+        let next = packets
+            .by_ref()
+            .take(BATCH_PACKETS)
+            .collect::<io::Result<Vec<_>>>()?;
         let batch = Batch {
             packets: next,
-            transmitted: (packets.len() == 0).then_some(transmitted),
+            transmitted: packets.is_empty().then_some(packets.transmitted),
         };
         let enqueue = queue.send(batch);
         match deadline {
@@ -106,6 +106,34 @@ impl Bucket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::carrier::PacketSession;
+    use crate::packet::PlaintextEnvelope;
+
+    #[tokio::test]
+    async fn parity_crosses_bounded_batches_before_reporting_flush_completion() {
+        let session = || {
+            let mut session =
+                PacketSession::new(7, 70, 32, 32, PlaintextEnvelope::Null, Some((1, 256))).unwrap();
+            assert_eq!(session.write(&[0x42; 38 * 4]), 38 * 4);
+            session
+        };
+        let expected = session().flush(11).unwrap();
+        assert_eq!(expected.len(), 4 + 3 * 256);
+        let mut producer = session();
+        let (sender, mut batches) = mpsc::channel(1);
+        let consume = async {
+            for (count, chunk) in expected.chunks(BATCH_PACKETS).enumerate() {
+                let batch: Batch = batches.recv().await.unwrap();
+                let last = (count + 1) * BATCH_PACKETS >= expected.len();
+                assert_eq!(batch.packets, chunk);
+                assert_eq!(batch.transmitted, last.then_some(38 * 4));
+            }
+        };
+        let (result, ()) =
+            tokio::join!(enqueue(&sender, producer.flush_packets(11), None), consume,);
+        result.unwrap();
+        assert!(batches.is_empty());
+    }
 
     #[test]
     fn starts_with_a_full_burst_and_refills_at_the_configured_byte_rate() {
