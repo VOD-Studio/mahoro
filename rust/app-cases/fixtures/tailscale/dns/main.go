@@ -4,6 +4,7 @@ package main
 
 import (
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -148,6 +150,9 @@ func answer(query *dns.Msg, last byte, udp bool) *dns.Msg {
 
 func serveHTTPS(w http.ResponseWriter, req *http.Request) {
 	wire, err := io.ReadAll(io.LimitReader(req.Body, 65536))
+	if req.Method == http.MethodGet && req.URL.Path == "/follow" && len(wire) == 0 {
+		wire, err = base64.RawURLEncoding.DecodeString(req.URL.Query().Get("dns"))
+	}
 	var query dns.Msg
 	if err != nil || query.Unpack(wire) != nil || len(query.Question) != 1 {
 		http.Error(w, "invalid wire query", 400)
@@ -159,9 +164,32 @@ func serveHTTPS(w http.ResponseWriter, req *http.Request) {
 		"sni": req.TLS.ServerName, "path": req.URL.RequestURI(), "rd": query.RecursionDesired,
 		"tls": req.TLS.Version, "content-type": req.Header.Get("Content-Type"),
 		"accept": req.Header.Get("Accept"), "agent": req.UserAgent(), "remote": req.RemoteAddr,
+		"referer": req.Referer(),
 	}
 	data, _ := json.Marshal(trace)
 	log.Printf("doh %s", data)
+	if req.URL.Path == "/dns-query" {
+		switch strings.SplitN(name, ".", 2)[0] {
+		case "moved", "found", "see-other":
+			status := map[string]int{"moved": 301, "found": 302, "see-other": 303}
+			location := "/follow?dns=" + base64.RawURLEncoding.EncodeToString(wire)
+			http.Redirect(w, req, location, status[strings.SplitN(name, ".", 2)[0]])
+			return
+		case "temporary":
+			http.Redirect(w, req, "/follow", 307)
+			return
+		case "permanent":
+			http.Redirect(w, req, "https://"+req.Host+"/follow", 308)
+			return
+		case "cycle":
+			hop, _ := strconv.Atoi(req.URL.Query().Get("hop"))
+			http.Redirect(w, req, "/dns-query?hop="+strconv.Itoa(hop+1), 307)
+			return
+		case "foreign":
+			http.Redirect(w, req, "https://cloudflare-dns.com/follow", 307)
+			return
+		}
+	}
 	if strings.HasPrefix(name, "unavailable.") || strings.HasPrefix(name, "fallback.") {
 		http.Error(w, "temporary failure", 503)
 		return

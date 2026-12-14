@@ -20,6 +20,7 @@ use hyper_util::rt::{TokioExecutor, TokioTimer};
 use lru::LruCache;
 use mahoro_tls::ca::{default_crypto_provider, system_trust_roots};
 use tower_service::Service;
+use url::Url;
 
 const MEDIA_TYPE: &str = "application/dns-message";
 // version.Long() from the pinned Mihomo build.
@@ -150,6 +151,23 @@ fn client(url: &str) -> io::Result<Https> {
 
 pub(super) struct Clients(Mutex<LruCache<String, Https>>);
 
+fn redirect_target(previous: &str, location: &str) -> io::Result<Uri> {
+    let base = Url::parse(previous).map_err(io::Error::other)?;
+    let mut next = base.join(location).map_err(io::Error::other)?;
+    // Each provider has a single-host bootstrap table. Never resolve a
+    // different host through that table or through the system resolver.
+    if location.is_empty()
+        || next.scheme() != "https"
+        || next.host_str() != base.host_str()
+        || !next.username().is_empty()
+        || next.password().is_some()
+    {
+        return Err(super::unsupported("invalid Tailscale DoH redirect"));
+    }
+    next.set_fragment(None);
+    next.as_str().parse().map_err(io::Error::other)
+}
+
 impl Default for Clients {
     fn default() -> Self {
         Self(Mutex::new(LruCache::new(NonZeroUsize::new(32).unwrap())))
@@ -168,14 +186,47 @@ impl Clients {
                 fresh
             }
         };
-        let uri = url.parse::<Uri>().map_err(io::Error::other)?;
-        let request = Request::post(uri)
-            .header(header::ACCEPT, MEDIA_TYPE)
-            .header(header::CONTENT_TYPE, MEDIA_TYPE)
-            .header(header::USER_AGENT, USER_AGENT)
-            .body(Full::new(Bytes::copy_from_slice(wire)))
-            .map_err(io::Error::other)?;
-        let response = http.request(request).await.map_err(io::Error::other)?;
+        let mut uri = url.parse::<Uri>().map_err(io::Error::other)?;
+        let mut referer = None::<String>;
+        let mut post = Some(Bytes::copy_from_slice(wire));
+        let mut remaining = 9;
+        let response = loop {
+            let (mut request, body) = match &post {
+                Some(body) => (
+                    Request::post(uri.clone()).header(header::CONTENT_TYPE, MEDIA_TYPE),
+                    body.clone(),
+                ),
+                None => (Request::get(uri.clone()), Bytes::new()),
+            };
+            if let Some(previous) = referer.take() {
+                request = request.header(header::REFERER, previous);
+            }
+            let request = request
+                .header(header::ACCEPT, MEDIA_TYPE)
+                .header(header::USER_AGENT, USER_AGENT)
+                .body(Full::new(body))
+                .map_err(io::Error::other)?;
+            let response = http.request(request).await.map_err(io::Error::other)?;
+            match response.status().as_u16() {
+                301..=303 => post = None,
+                307 | 308 => {}
+                _ => break response,
+            }
+            if remaining == 0 {
+                return Err(io::Error::other("stopped after 10 Tailscale DoH requests"));
+            }
+            remaining -= 1;
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| io::Error::other("missing Tailscale DoH redirect location"))?;
+            let previous = uri.to_string();
+            uri = redirect_target(&previous, location)?;
+            referer = Some(previous);
+            // Drain small redirect bodies so HTTP/1.1 can reuse the connection.
+            let _ = Limited::new(response.into_body(), 2048).collect().await;
+        };
         if response.status() != StatusCode::OK
             || response
                 .headers()
@@ -199,6 +250,24 @@ impl Clients {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redirects_keep_the_providers_https_bootstrap_host() {
+        let base = "https://dns.google/dns-query";
+        assert_eq!(
+            redirect_target(base, "/private/dns?from=first#fragment").unwrap(),
+            "https://dns.google/private/dns?from=first"
+        );
+        for location in [
+            "",
+            "http://dns.google/follow",
+            "https://user@dns.google/follow",
+            "https://cloudflare-dns.com/follow",
+            "//100.66.77.1/dns-query",
+        ] {
+            assert!(redirect_target(base, location).is_err(), "{location}");
+        }
+    }
 
     #[test]
     fn control_urls_keep_headscale_parameters_without_double_decoding() {

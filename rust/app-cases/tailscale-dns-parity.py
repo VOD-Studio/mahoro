@@ -117,6 +117,9 @@ def exercise(label, binary, work, context, env, log, magic):
                 ("static.peers.mahoro.test", "100.66.77.250"),
                 ("first.split.mahoro.test", "100.66.77.213"),
                 ("second.split.mahoro.test", "100.66.77.213"),
+                ("moved.split.mahoro.test", "100.66.77.213"),
+                ("temporary.split.mahoro.test", "100.66.77.213"),
+                ("see-other.split.mahoro.test", "100.66.77.213"),
                 ("forward.search.mahoro.test", "100.66.77.213"),
                 ("auto.upgrade.mahoro.test", "100.66.77.213"),
                 ("fallback.upgrade.mahoro.test", "100.66.77.211"),
@@ -124,6 +127,8 @@ def exercise(label, binary, work, context, env, log, magic):
                 ("forward.control.mahoro.test", "100.66.77.212"),
                 ("first.global.mahoro.test", "100.66.77.212"),
                 ("second.global.mahoro.test", "100.66.77.212"),
+                ("found.global.mahoro.test", "100.66.77.212"),
+                ("permanent.global.mahoro.test", "100.66.77.212"),
                 ("absent.global.mahoro.test", None),
                 ("forward.lan.mahoro.test", "100.66.77.211"),
                 ("truncate.lan.mahoro.test", "100.66.77.211"),
@@ -133,6 +138,7 @@ def exercise(label, binary, work, context, env, log, magic):
                                    f"{label}: resolver {name}", timeout=15)
             check_local_records(dns, label, magic)
             for name in ["unavailable.split.mahoro.test", "wrong-type.global.mahoro.test",
+                         "cycle.global.mahoro.test", "foreign.split.mahoro.test",
                          "blocked.name.mahoro.test", "blocked.legacy.mahoro.test",
                          "blocked.custom.mahoro.test", "blocked.tls.mahoro.test"]:
                 tail["dns_query"](dns, name, 1, rcode=2)
@@ -149,7 +155,7 @@ def exercise(label, binary, work, context, env, log, magic):
     forwarded = {item["type"] for item in doh if item["name"] == "record.split.mahoro.test."}
     assert forwarded == {2, 5, 6, 13, 14, 15, 16, 28, 33, 41}, forwarded
     assert all(item["name"] != "static.peers.mahoro.test." for item in doh), doh
-    remotes = {}
+    remotes, redirects, hops = {}, set(), set()
     for item in doh:
         suffix = item["name"].split(".", 1)[1]
         host, major, path = {
@@ -163,20 +169,37 @@ def exercise(label, binary, work, context, env, log, magic):
         }[suffix]
         assert item["host"] == item["sni"] == host and item["proto"] == major, item
         target = urllib.parse.urlsplit(item["path"])
-        assert item["method"] == "POST" and target.path == path, item
+        key = item["name"].split(".", 1)[0]
+        method = "POST"
+        if target.path == "/follow":
+            redirects.add(key)
+            assert item["referer"] == f"https://{host}/dns-query", item
+            if key in ("moved", "found", "see-other"):
+                method = "GET"
+                assert urllib.parse.parse_qs(target.query)["dns"], item
+            else:
+                assert not target.query, item
+        elif key == "cycle":
+            hops.add(int(urllib.parse.parse_qs(target.query).get("hop", ["0"])[0]))
+        else:
+            assert target.path == path, item
+        assert item["method"] == method, item
         if host == "dns.nextdns.io":
             # Headscale personalizes this URL with the assigned node address.
             params = urllib.parse.parse_qs(target.query)
             assert params["device_name"] == [f"resolver-{label}"] and params["device_model"] == ["linux"], item
             assert params["device_ip"][0].startswith("100.66.77."), item
-        else:
+        elif target.path != "/follow" and key != "cycle":
             assert not target.query, item
-        assert item["content-type"] == item["accept"] == "application/dns-message", item
+        assert item["content-type"] == ("application/dns-message" if method == "POST" else ""), item
+        assert item["accept"] == "application/dns-message", item
         assert item["tls"] == 0x304 and item["rd"], item
         assert item["agent"] == "tailscaled/1.102.3-dev20261111-t0455d0d28", item
         if item["name"].split(".")[0] in ("first", "second"):
             remotes.setdefault(host, set()).add(item["remote"])
     assert len(remotes) == 2 and all(len(clients) == 1 for clients in remotes.values()), remotes
+    assert redirects == {"moved", "found", "see-other", "temporary", "permanent"}, redirects
+    assert hops == set(range(10)), hops
     tail["assert_no_fallback"](fallback)
     print(f"{label}: TLS 1.3 global and split DNS over HTTP/1.1 and HTTP/2, connection reuse, "
           "known IP upgrade and backup, NextDNS and ControlD profiles, local UDP/TCP, NXDOMAIN, bad status, "
