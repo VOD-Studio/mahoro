@@ -1,0 +1,6231 @@
+//! MagicDNS responder with a split-DNS / recursive forwarder.
+//!
+//! An in-netstack DNS server bound to `100.100.100.100:53`. It is authoritative for in-tailnet
+//! peer names and control-pushed [`ExtraRecord`][ts_control::ExtraRecord]s, answering `A`/`AAAA`/
+//! `PTR` for those directly — plus, for a peer control has marked with the `dns-subdomain-resolve`
+//! node attribute ([`Node::resolves_subdomains`]), every name *under* that peer's name
+//! ([`DnsView::subdomain_host_for`]). For names it is *not* authoritative for, it brings tsnet-style
+//! split-DNS and recursive resolution:
+//!
+//! - **Split DNS** ([`DnsConfig::routes`]): the longest matching suffix route forwards the query
+//!   to one of that route's upstream resolvers. A route with an **empty** upstream list is a
+//!   negative route — names under it are `NXDOMAIN` (Go keeps them on the built-in resolver; for
+//!   us that means fail-closed unless an overlay/extra record matched first).
+//! - **Recursive** ([`DnsConfig::fallback_resolvers`] / [`DnsConfig::resolvers`]): names matching
+//!   no route are forwarded to the fallback resolvers, else the global resolvers.
+//! - **Fail closed**: if no route and no resolver is configured, an unknown name is `NXDOMAIN`.
+//! - **A refusing upstream does not end a forward**: a `REFUSED` or `SERVFAIL` from one upstream is
+//!   a *soft* error — the next upstream on the route (or in the fallback list) is tried. A refusal
+//!   is relayed to the client only when every upstream refused; a mix of failures is a SERVFAIL
+//!   (see [`forward_query`]).
+//!
+//! Anti-leak / IPv6-off posture: upstream forwarding binds `0.0.0.0:0` on the overlay netstack —
+//! UDP for the query, TCP for the hop raced against it, IPv4 only either way — and never opens an
+//! IPv6 socket, nor a host socket. AAAA handling is gated on [`DnsView::enable_ipv6`] (default
+//! off): with the gate OFF an AAAA query for a tailnet/overlay/self name returns NoError with an
+//! empty answer (NODATA) rather than the overlay v6 address — answering a v6 the IPv4-only client
+//! can't route would only create dead connections and a fingerprint. With the gate ON, AAAA is
+//! answered from overlay data (the v6 overlay addr), as historically. AAAA for tailnet names is
+//! never forwarded to a recursive upstream regardless of the gate.
+//!
+//! - MagicDNS disabled (`dns_config == None` or `magic_dns == false`), OR the node does not accept
+//!   the tailnet DNS config ([`DnsView::accept_dns`] is `false`, i.e. `--accept-dns` / `CorpDNS`
+//!   off) => `REFUSED` for every query (the responder serves nothing, mirroring Go applying an empty
+//!   `dns.Config` when `CorpDNS` is off).
+//! - A qtype/class we don't serve authoritatively (anything but IN-class A/AAAA/PTR — TXT, SRV, MX,
+//!   HTTPS/SVCB, a CHAOS-class query, …) => NODATA (empty NOERROR) for a tailnet-authoritative name,
+//!   forwarded verbatim to upstream for an off-tailnet name — exactly like Go's resolver, NOT
+//!   `REFUSED` (a stub reads REFUSED as "won't serve me" and abandons the resolver). Tailnet reverse
+//!   zones (CGNAT `in-addr.arpa` / any `ip6.arpa`) still fail closed to NXDOMAIN for every qtype
+//!   (never forwarded — anti-leak).
+//! - A **negative** answer this node is authoritative for — an NXDOMAIN for a name inside a zone we
+//!   serve (a tailnet search domain, a negative split-DNS route, or the CGNAT reverse zone), or a
+//!   NODATA for such a name — carries that zone's `SOA` in the authority section, advertising a
+//!   10-second negative-caching bound (RFC 2308). Without one, macOS `mDNSResponder` keeps an
+//!   SOA-less negative answer on its own schedule, so a name queried shortly *before* a node was
+//!   renamed to it stays unresolvable until something flushes the cache. Positive answers carry a
+//!   5-second TTL for the same reason in the other direction. `SERVFAIL`, `REFUSED` and the blanket
+//!   `ip6.arpa` refusal claim no zone and carry no SOA.
+//! - Malformed query => dropped (no response).
+//! - A reply larger than the UDP payload size the query advertised — its EDNS(0) OPT record, or 512
+//!   bytes when it carried none or carried one this node will not act on (RFC 1035) — comes back
+//!   with the `TC` (truncated) bit set and its body intact, so the stub resolver knows to retry over
+//!   TCP ([`check_response_size_and_set_tc`]). This applies to forwarded replies, where the query is
+//!   relayed verbatim and so this is what catches an upstream that ignores the size its requestor
+//!   asked for, and equally to answers this node composes itself. The retry that bit asks for is served
+//!   by the `dns_over_tcp` server (TUN mode), which reaches the same [`decide`] through
+//!   the same view — and which is never handed a `TC` bit for size, since a TCP client has no
+//!   datagram to overflow (see [`ClientTransport`]).
+//! - The hop to the **upstream** resolver makes the same retry on the client's behalf: a forwarded
+//!   answer that comes back with `TC` set is re-asked of the same resolver over TCP, over the same
+//!   overlay netstack channel the UDP hop uses and never a host socket ([`ask_upstream`]). Without
+//!   it the client's own TCP retry lands back on a UDP hop and is answered with the same truncated
+//!   message, and a name whose answer does not fit a datagram simply does not resolve through this
+//!   node. The TCP hop is also **raced** against a slow or failed UDP hop, as Go's forwarder races
+//!   them: it joins after [`UDP_RACE_TIMEOUT`] (at once for a TCP client, or when the UDP hop has
+//!   already failed), so a resolver whose UDP path drops but whose TCP path answers still resolves.
+//!   Control's `dns-forwarder-disable-tcp-retries` node attribute is the *off* switch for all of it
+//!   ([`DnsView::upstream_tcp_retry`]); the TCP hop is on by default.
+
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+
+use kameo::{
+    actor::ActorRef,
+    message::{Context, Message},
+};
+use netstack::{CreateSocket, netcore::Channel};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::{Semaphore, watch},
+    task::JoinSet,
+    time::timeout,
+};
+use ts_control::{DnsConfig, DnsResolver, Node};
+use ts_dns_wire::{Name, QType, RData, Rcode, SoaZone, decode_query, encode_response};
+
+use crate::{
+    Error,
+    env::Env,
+    peer_tracker::{PeerDb, PeerState},
+};
+
+/// How long to wait for an upstream resolver to answer a forwarded query before giving up.
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
+/// Cap on concurrent in-flight forwarded queries on the local `100.100.100.100:53` responder.
+///
+/// Each forward is spawned onto a task that holds an overlay UDP socket until the upstream answers
+/// or [`UPSTREAM_TIMEOUT`] elapses. Without a cap, a local/tailnet client spraying distinct
+/// forwardable names opens unbounded concurrent overlay sockets + tasks (a resource-exhaustion DoS
+/// on a slow/black-holed upstream, since each lingers for the full timeout). Bound it the same way
+/// the peerAPI DoH server bounds its request handlers ([`crate::peerapi`]'s `MAX_INFLIGHT`): acquire
+/// a permit before spawning and drop the query fail-closed when saturated. A dropped DNS query is a
+/// benign outcome — the stub resolver simply retries or times out — and Go's resolver likewise
+/// bounds outstanding forwards rather than spawning without limit.
+const MAX_INFLIGHT_FORWARDS: usize = 512;
+/// Cap on how much of a forwarded upstream response we relay back to the stub resolver (a single
+/// UDP datagram).
+///
+/// This is Go's `maxResponseBytes` — `const maxResponseBytes = 4095`, defined in
+/// net/dns/resolver/tsdns.go @ 9ea7cba44591e0cd840c6c94d23274dd222059bf and used by the forwarder.
+/// The odd-looking 4095 is deliberate upstream: `sendUDP` reads into a `maxResponseBytes+1` buffer
+/// precisely so that a 4096-byte read is *detectable* as "the answer did not fit", and then cuts the
+/// reply back to 4095 and sets `TC`. A 4096-byte answer is a truncated answer everywhere else in a
+/// tailnet, so it has to be one here too: relaying it whole with `TC` clear is a message a Go peer
+/// would have handed its stub resolver as truncated.
+///
+/// *Where the bound applies differs from Go*: here it is not a read bound and it does not bound
+/// memory. [`forward_query`] reads with `recv_from_bytes`, which issues `Recv { max_len: None }`, so
+/// the netstack has already copied the whole queued datagram out before [`cap_response`] sees it.
+/// What bounds the read is the netstack UDP socket's receive ring —
+/// `netcore::Config::udp_buffer_size`, 4 KiB by default and not overridden by `ts_runtime` — and
+/// smoltcp drops a datagram larger than that ring at enqueue rather than delivering a chopped one.
+/// That ring is 4096 and this cap is 4095, so the ring plays exactly the part Go's `+1` byte plays:
+/// the one datagram size it can deliver and this cap cannot pass is the full-ring 4096-byte answer,
+/// which [`cap_response`] then chops to 4095 and marks `TC` (pinned by
+/// `full_ring_datagram_is_chopped_and_marked_truncated`).
+///
+/// The client's query is forwarded verbatim, so a client advertising a large EDNS UDP size can
+/// elicit a legitimately large (1300–4095 byte) UDP answer (big TXT sets, DNSSEC, many-record
+/// round-robins). Capping at the old 1232 truncated those and set TC, forcing a TCP retry — which
+/// nothing served at the time, so the large answer became unreachable. 4095 relays them intact.
+///
+/// It is a **datagram** bound, and since [`ask_upstream`] gained its TCP retry it is applied as one:
+/// an answer that came over the TCP hop and is going back to a TCP client never crossed a datagram
+/// and is not cut here (see [`cap_response`]). Every other combination is, because a UDP hop could
+/// not have delivered more than the receive ring anyway and a UDP client cannot be answered with
+/// more than one datagram. So an answer over 4095 bytes still reaches a UDP stub resolver as a
+/// `TC`-marked 4095 bytes — which is the retry RFC 1035 §4.2.1 asks it to make, and `dns_over_tcp`
+/// answers that retry whole.
+const MAX_UPSTREAM_RESPONSE: usize = 4095;
+
+/// The MagicDNS service IP. The netstack interface owns this address, so a `udp_bind` here
+/// receives the tailnet's DNS traffic.
+const MAGIC_DNS_IP: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
+/// The DNS service port.
+const MAGIC_DNS_PORT: u16 = 53;
+
+/// The latest view the answer loop resolves queries against.
+///
+/// Updated by the actor's message handlers (from control `StateUpdate` and peer `PeerState`
+/// updates) and read fresh by the answer loop for every packet.
+#[derive(Clone, Default)]
+pub(crate) struct DnsView {
+    /// The DNS configuration. `magic_dns == false` (the default) means serve nothing.
+    pub(crate) cfg: DnsConfig,
+    /// The current peer database, if we've seen a peer update.
+    pub(crate) peers: Option<Arc<PeerDb>>,
+    /// This node, if we've seen a self-node update.
+    pub(crate) self_node: Option<Node>,
+    /// The peerAPI DoH socket address of the currently-selected exit node, if one is active and can
+    /// proxy DNS ([`Node::peerapi_doh_addr`]). When set, the MagicDNS *client* serve loop delegates
+    /// recursive resolution to this address over the overlay instead of forwarding to the locally
+    /// configured upstream resolvers — so recursive DNS egresses from the exit node, not this host.
+    ///
+    /// Only consumed by the local MagicDNS responder's serve loop (the client side). The peerAPI
+    /// DoH *server* shares this same view but ignores this field: an exit-node DNS proxy resolves
+    /// recursively itself (gated by `forward_exit_egress`), it never re-delegates to its own exit
+    /// node. `None` means no active exit node / no DoH delegation — recursion stays local.
+    pub(crate) exit_doh: Option<SocketAddr>,
+    /// Whether IPv6 is enabled on the tailnet overlay (from [`Env::enable_ipv6`], default `false`).
+    ///
+    /// Governs the AAAA answer path only: with the gate OFF (default) an AAAA query for a
+    /// tailnet/overlay/self name is answered NoError-with-empty-answer (NODATA) instead of the
+    /// overlay v6 address; with it ON, AAAA is answered from overlay data as historically. Set once
+    /// from the runtime `Env` when the actor starts; never changes for the life of the runtime.
+    pub(crate) enable_ipv6: bool,
+    /// Whether the tailnet's DNS configuration is accepted (`--accept-dns` / `CorpDNS`, from
+    /// [`Env::accept_dns`]). When `false`, [`decide`] refuses every query (the responder serves
+    /// nothing), mirroring Go applying an empty `dns.Config` when `CorpDNS` is off — so a node can
+    /// join for connectivity without taking over DNS.
+    ///
+    /// Unlike [`enable_ipv6`](DnsView::enable_ipv6) (snapshotted once at actor spawn), this is
+    /// runtime-settable via `Device::set_accept_dns`, so it is re-read from the live
+    /// [`Env::accept_dns`] cell on **every** view rebuild (the `StateUpdate` and `PeerState`
+    /// handlers), not just at spawn — otherwise a runtime toggle would never reach the served view.
+    pub(crate) accept_dns: bool,
+}
+
+impl DnsView {
+    /// Find the node (peer or self) that answers to `name`, case/dot-insensitively.
+    fn node_by_name(&self, name: &str) -> Option<Node> {
+        if let Some(node) = self
+            .peers
+            .as_ref()
+            .and_then(|p| p.get(&name).map(|(_, n)| n.clone()))
+        {
+            return Some(node);
+        }
+
+        self.self_node
+            .as_ref()
+            .filter(|n| n.matches_name(name))
+            .cloned()
+    }
+
+    /// Find the node a **parent** of `canon` names, when that node is a *subdomain host* — a node
+    /// control has set the `dns-subdomain-resolve` attribute on
+    /// ([`Node::resolves_subdomains`]), meaning every name under it resolves to its addresses.
+    ///
+    /// Mirrors the miss path of Go's resolver (`net/dns/resolver/tsdns.go`): a name that matches no
+    /// host walks its parents (`util/dnsname`'s `Parent`) and answers from the first parent that is
+    /// a subdomain host. The walk is over *every* parent, not one level: for a node `machine`, both
+    /// `my.machine` and `be.my.machine` resolve to it.
+    ///
+    /// Two bounds keep the walk from becoming a wildcard:
+    ///
+    /// - It stops at a **tailnet search domain**. `user.ts.net` is the zone apex, not a host under
+    ///   it, so the walk never climbs past it into names this node is not authoritative for.
+    /// - A candidate parent must be **fully qualified** (at least two labels) and is matched
+    ///   *exactly*, with no search-domain qualification. Unlike [`DnsView::resolve_addr`]'s exact
+    ///   lookup, the walk must not expand a short name against the search list: the peer-name index
+    ///   also holds bare hostnames, so a peer named after a public suffix (`com`, `dev`) carrying
+    ///   the attribute would otherwise swallow every name under that suffix — a hijack Go cannot
+    ///   perform, because its resolver does no search-list expansion at all (the client stub does).
+    ///   A stub resolver qualifies a short name against the search list before asking, so the
+    ///   fully-qualified form is what arrives here anyway.
+    fn subdomain_host_for(&self, canon: &str) -> Option<Node> {
+        let mut parent = canon;
+        while let Some((_, rest)) = parent.split_once('.') {
+            parent = rest;
+            // A bare label is never a candidate (see the doc comment): nothing is left to walk.
+            if !parent.contains('.') {
+                return None;
+            }
+            // The tailnet zone apex itself: stop rather than climb out of the zone we serve.
+            if self.cfg.search_domains.iter().any(|zone| zone == parent) {
+                return None;
+            }
+            if let Some(node) = self.node_by_name(parent)
+                && node.resolves_subdomains()
+            {
+                return Some(node);
+            }
+        }
+        None
+    }
+
+    /// Resolve `canon` to an answer address of the requested family. A tailnet peer/self match
+    /// wins first — tried as written and then qualified by each tailnet search domain (so a
+    /// short/partially-qualified name like `host` or `host.user` still resolves to
+    /// `host.user.ts.net`). Failing that, a control-pushed [`ExtraRecord`] of the matching family
+    /// answers, matched as a fully-qualified name only (no search-domain expansion — like Go tsnet,
+    /// ExtraRecords are authoritative FQDN entries, not subject to client search-list qualification).
+    /// Only when nothing matched the name *exactly* does the subdomain-host parent walk run
+    /// ([`DnsView::subdomain_host_for`]) — so an exact name always beats a parent match, as it does
+    /// upstream, where the parent walk is the lookup-miss path.
+    /// Still fail-closed: only ever resolves to a known tailnet peer/self or an explicitly
+    /// control-pushed static record — never anything else.
+    fn resolve_addr(&self, canon: &str, want_v4: bool) -> Option<IpAddr> {
+        let addr_of = |node: Node| -> IpAddr {
+            if want_v4 {
+                IpAddr::from(node.tailnet_address.ipv4.addr())
+            } else {
+                IpAddr::from(node.tailnet_address.ipv6.addr())
+            }
+        };
+
+        if let Some(node) = self.node_by_name(canon) {
+            return Some(addr_of(node));
+        }
+        for suffix in &self.cfg.search_domains {
+            if let Some(node) = self.node_by_name(&format!("{canon}.{suffix}")) {
+                return Some(addr_of(node));
+            }
+        }
+
+        // Control-pushed static records match the fully-qualified query name only.
+        let mut named_by_extra_record = false;
+        for rec in &self.cfg.extra_records {
+            if rec.name != canon {
+                continue;
+            }
+            named_by_extra_record = true;
+            if matches!(
+                (rec.addr, want_v4),
+                (IpAddr::V4(_), true) | (IpAddr::V6(_), false)
+            ) {
+                return Some(rec.addr);
+            }
+        }
+        // An extra record for this exact name but of the other family means the name *exists* and
+        // simply holds no address of the queried type — Go's lookup found it, so the parent walk
+        // (its miss path) does not run and the answer stays NODATA.
+        if named_by_extra_record {
+            return None;
+        }
+
+        // Nothing answers this name exactly: fall back to a parent that resolves its subdomains.
+        self.subdomain_host_for(canon).map(addr_of)
+    }
+
+    /// Find the node (peer or self) that owns the tailnet IP `ip`.
+    fn node_by_ip(&self, ip: IpAddr) -> Option<Node> {
+        if let Some(node) = self
+            .peers
+            .as_ref()
+            .and_then(|p| p.get(&ip).map(|(_, n)| n.clone()))
+        {
+            return Some(node);
+        }
+
+        self.self_node
+            .as_ref()
+            .filter(|n| {
+                IpAddr::from(n.tailnet_address.ipv4.addr()) == ip
+                    || IpAddr::from(n.tailnet_address.ipv6.addr()) == ip
+            })
+            .cloned()
+    }
+
+    /// Decide how to resolve a non-overlay `name` against the split-DNS routes and recursive
+    /// resolvers, returning the upstreams to forward to.
+    ///
+    /// Longest-suffix wins among [`DnsConfig::routes`]: a route's suffix matches `name` if `name`
+    /// equals it or ends with `.suffix`. A matched route with a non-empty upstream list forwards
+    /// there; a matched route with an **empty** list is a negative route ([`Upstreams::Block`] =>
+    /// NXDOMAIN). With no route match, [`DnsConfig::fallback_resolvers`] (preferred) or
+    /// [`DnsConfig::resolvers`] resolve recursively; if neither is configured we stay fail-closed
+    /// ([`Upstreams::None`] => NXDOMAIN).
+    fn route_for(&self, name: &str) -> Upstreams<'_> {
+        let mut best: Option<(&str, &Vec<DnsResolver>)> = None;
+        for (suffix, upstreams) in &self.cfg.routes {
+            if suffix_matches(name, suffix) && best.is_none_or(|(b, _)| suffix.len() > b.len()) {
+                best = Some((suffix.as_str(), upstreams));
+            }
+        }
+
+        if let Some((_, upstreams)) = best {
+            return if upstreams.is_empty() {
+                Upstreams::Block
+            } else {
+                // A deliberately-configured split-DNS route: not eligible for exit-node DoH
+                // delegation — these upstreams (e.g. an internal resolver reachable over a subnet
+                // route) must keep receiving the query directly.
+                Upstreams::Route(upstreams)
+            };
+        }
+
+        if !self.cfg.fallback_resolvers.is_empty() {
+            return Upstreams::Recursive(&self.cfg.fallback_resolvers);
+        }
+        if !self.cfg.resolvers.is_empty() {
+            return Upstreams::Recursive(&self.cfg.resolvers);
+        }
+        Upstreams::None
+    }
+
+    /// Whether the forwarder may use TCP to an upstream resolver — to re-ask a truncated answer, or
+    /// to race a slow or failed UDP hop ([`ask_upstream`]).
+    ///
+    /// On unless control's `dns-forwarder-disable-tcp-retries` node attribute is set on the **self**
+    /// node ([`Node::disable_dns_forwarder_tcp_retries`]) — the attribute is the retry's *off*
+    /// switch, not its on switch, so a node with no self-node update yet (and every tailnet that
+    /// never set it) retries. Go reads the same knob at the same point:
+    /// `skipTCP := skipTCPRetry() || (f.controlKnobs != nil &&
+    /// f.controlKnobs.DisableDNSForwarderTCPRetries.Load())`, net/dns/resolver/forwarder.go:677 @
+    /// `023255e8a27ec9f6a21d24e3eda21c052ff72af3`.
+    ///
+    /// Go's other disjunct, `skipTCPRetry()`, is a process-level environment knob and has no
+    /// counterpart here: this tree carries no `envknob` equivalent, and the deployment switch a
+    /// tailnet operator actually reaches for is the node attribute.
+    pub(crate) fn upstream_tcp_retry(&self) -> TcpRetry {
+        match &self.self_node {
+            Some(node) if node.disable_dns_forwarder_tcp_retries() => TcpRetry::Disabled,
+            _ => TcpRetry::Enabled,
+        }
+    }
+}
+
+/// Whether the forwarder may ask an upstream over **TCP** at all — to re-ask a truncated answer, or
+/// to race a slow or failed UDP hop. Decided per query from the current view
+/// ([`DnsView::upstream_tcp_retry`]) and carried to [`ask_upstream`], which is the only thing that
+/// reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TcpRetry {
+    /// Race the TCP hop against the UDP hop, and retry a `TC`-marked UDP answer over TCP, to the
+    /// same resolver. The default.
+    Enabled,
+    /// UDP only, on every arm: relay whatever the UDP hop brings back, truncated or not, and never
+    /// open a TCP connection. Control's `dns-forwarder-disable-tcp-retries` attribute.
+    Disabled,
+}
+
+/// The upstreams a non-overlay query should be forwarded to (or why it should not be forwarded).
+enum Upstreams<'a> {
+    /// A split-DNS route matched: forward to these route-specific upstreams (never DoH-delegated).
+    Route(&'a [DnsResolver]),
+    /// No route matched: forward to these recursive (fallback/global) resolvers. Eligible for
+    /// exit-node DoH delegation in the client serve loop.
+    Recursive(&'a [DnsResolver]),
+    /// A negative split-DNS route matched: do not resolve (NXDOMAIN). The route's suffix is a zone
+    /// this node is authoritative for — Go's `localDomains` is exactly the set of routes configured
+    /// with no resolvers — so [`authoritative_zone_for`] finds it again when naming the negative
+    /// answer's SOA zone.
+    Block,
+    /// No route and no resolver configured: fail closed (NXDOMAIN).
+    None,
+}
+
+/// What the (sync) decision step concluded for a query: either a complete response to send back,
+/// or a request to forward the original query to an upstream resolver.
+pub(crate) enum Decision {
+    /// A fully-formed response is ready to send.
+    Reply(Vec<u8>),
+    /// Forward the original query datagram to one of these upstream UDP resolvers; on success
+    /// relay the upstream answer, on failure/timeout answer with the prebuilt `servfail` buffer
+    /// (an off-tailnet name we failed to forward is a soft failure, not a cacheable non-existence —
+    /// Go forwarder.go:1297-1307).
+    Forward {
+        /// UDP upstreams to try, in order.
+        upstreams: Vec<SocketAddr>,
+        /// The original query bytes to forward verbatim.
+        query: Vec<u8>,
+        /// Fallback SERVFAIL response if every upstream fails or times out.
+        servfail: Vec<u8>,
+        /// Whether this is a *recursive* (catch-all fallback/global resolver) forward, as opposed
+        /// to a deliberately-configured split-DNS route. Only recursive forwards are eligible for
+        /// exit-node DoH delegation in the client serve loop (see [`DnsView::exit_doh`]); split-DNS
+        /// routes always stay on their configured upstreams (typically subnet-reachable internal
+        /// resolvers). The peerAPI DoH *server* ignores this flag entirely.
+        recursive: bool,
+    },
+}
+
+/// Whether `name` is `suffix` or sits under it at a label boundary: `"a.corp"` matches `"corp"`,
+/// `"acorp"` does not. An **empty** suffix never matches (defense-in-depth: an empty suffix would
+/// otherwise make `ends_with("")` match every name and either over-route or treat everything as a
+/// tailnet name — both leak-prone).
+fn suffix_matches(name: &str, suffix: &str) -> bool {
+    if suffix.is_empty() {
+        return false;
+    }
+    name == suffix
+        || (name.len() > suffix.len()
+            && name.ends_with(suffix)
+            && name.as_bytes()[name.len() - suffix.len() - 1] == b'.')
+}
+
+/// Returns `true` if `name` falls under one of the tailnet search domains. Such names are
+/// authoritative MagicDNS names and are NEVER forwarded to an upstream resolver — anti-leak: a
+/// tailnet name (and the fact that it was queried) must not escape to a third-party resolver.
+fn is_tailnet_name(view: &DnsView, name: &str) -> bool {
+    view.cfg
+        .search_domains
+        .iter()
+        .any(|suffix| suffix_matches(name, suffix))
+}
+
+/// Whether `name` is an IPv6 reverse-DNS (`PTR`) name (ends in `ip6.arpa`). This fork is IPv4-only
+/// on the tailnet; an IPv6 reverse lookup must NEVER be forwarded to a third-party resolver
+/// (anti-leak: it would reveal that a tailnet v6 address — e.g. a ULA `fd7a:…` — was probed). All
+/// such queries fail closed to NXDOMAIN.
+fn is_ip6_arpa(name: &str) -> bool {
+    suffix_matches(name, "ip6.arpa")
+}
+
+/// Whether `ip` is in the Tailscale CGNAT range `100.64.0.0/10` (RFC 6598, the tailnet IPv4 space).
+/// Reverse (`PTR`) queries for these addresses are authoritative to MagicDNS: if no peer owns the
+/// IP we fail closed to NXDOMAIN rather than forwarding the probe to a third-party resolver.
+fn is_tailnet_cgnat(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (64..=127).contains(&o[1])
+}
+
+/// The zone this node is authoritative for that contains `canon`, or `None` when it is not
+/// authoritative for the name.
+///
+/// Mirrors Go `net/dns/resolver/tsdns.go` `authoritativeZoneFor`, which scans `Resolver.localDomains`.
+/// Go's `localDomains` is exactly the set of control-pushed routes with **no** resolvers
+/// (`net/dns/manager.go` `compileConfig`), so the equivalent set here is the union of:
+///
+/// - the tailnet search domains — what [`is_tailnet_name`] tests, and the zone a tailnet-suffix
+///   NXDOMAIN belongs to;
+/// - the negative split-DNS routes (a route with an empty upstream list), the literal shape of
+///   Go's `localDomains`;
+/// - the CGNAT reverse zone `<b>.100.in-addr.arpa` covering a `100.64.0.0/10` reverse name.
+///   Synthesized rather than read from the routes: this fork's reverse guard is structural
+///   ([`is_tailnet_cgnat`]) and holds whether or not control pushed the matching route, and the
+///   zone it names is the same per-/16 chunk real tailscaled advertises.
+///
+/// `ip6.arpa` is deliberately absent. This fork NXDOMAINs *every* `ip6.arpa` name as an anti-leak
+/// measure ([`is_ip6_arpa`]) rather than because it serves that zone, and an SOA naming `ip6.arpa`
+/// would claim authority over the whole IPv6 reverse tree — a claim we do not have and one that
+/// would have a client negative-cache far more than this node answers for.
+///
+/// The longest match wins. Go returns the first match from an unordered slice; longest gives the
+/// same answer whenever the zones nest (the usual case) and is a defensible tie-break when they
+/// do not.
+fn authoritative_zone_for(view: &DnsView, name: &Name, canon: &str) -> Option<String> {
+    if let Some(octets) = name.ptr_to_ipv4() {
+        let v4: Ipv4Addr = octets.into();
+        if is_tailnet_cgnat(v4) {
+            return Some(format!("{}.100.in-addr.arpa", v4.octets()[1]));
+        }
+    }
+
+    view.cfg
+        .search_domains
+        .iter()
+        .map(String::as_str)
+        .chain(
+            view.cfg
+                .routes
+                .iter()
+                .filter(|(_, upstreams)| upstreams.is_empty())
+                .map(|(suffix, _)| suffix.as_str()),
+        )
+        .filter(|zone| suffix_matches(canon, zone))
+        .max_by_key(|zone| zone.len())
+        .map(str::to_owned)
+}
+
+/// The SOA record to attach to an authoritative **negative** answer (NXDOMAIN, or NODATA for a
+/// name we serve), or `None` when this node is not authoritative for a zone containing the name.
+///
+/// Without it, a downstream cache decides for itself how long to remember the nonexistence: macOS
+/// `mDNSResponder` holds an SOA-less negative answer for a long time, so a name queried shortly
+/// *before* a node was renamed to it keeps failing until something flushes the cache. The SOA
+/// bounds that at 10 seconds (RFC 2308), which is what Go's resolver advertises.
+fn soa_for(view: &DnsView, name: &Name, canon: &str) -> Option<SoaZone> {
+    let zone = authoritative_zone_for(view, name, canon)?;
+    Some(SoaZone {
+        zone: Name(zone.split('.').map(str::to_owned).collect()),
+        serial: soa_serial(),
+    })
+}
+
+/// The SOA SERIAL to publish: the response time in unix seconds.
+///
+/// A serial is meant to change only when the zone data does, but nothing consumes ours — this node
+/// has no secondaries and serves no zone transfers — so Go uses the current time and so do we. It
+/// is monotonic, cheap, and fits in a `u32` until 2106. A clock before the epoch yields 0 rather
+/// than panicking; the value carries no meaning either way.
+fn soa_serial() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as u32)
+}
+
+/// Decide what to do with a single DNS query against `view`: either a complete response is ready
+/// ([`Decision::Reply`]), the query should be forwarded to upstream resolvers
+/// ([`Decision::Forward`]), or the packet should be dropped without answering (`None`).
+///
+/// Factored out of the socket loop so it can be unit-tested without a netstack: it does no I/O and
+/// reads no state but `view` and the wall clock (the SOA SERIAL of a negative answer, which nothing
+/// consumes — see [`soa_serial`]). It never panics and fails closed: an unknown, unroutable, or
+/// tailnet-suffix name resolves to NXDOMAIN rather than leaking to an upstream resolver.
+pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
+    // Malformed / non-query input is dropped: we never answer something we can't parse.
+    let query = decode_query(buf).ok()?;
+    let q = &query.question;
+    let id = query.id;
+    // Echo the query's RD bit (and set RA when set) on the response — Go derives the response header
+    // from the query header.
+    let rd = query.recursion_desired;
+
+    let reply = |rcode, answers: &[RData]| {
+        Decision::Reply(encode_response(id, q, rd, rcode, answers, None))
+    };
+    // A negative answer (NXDOMAIN, or NODATA) for a name inside a zone we serve carries that zone's
+    // SOA in the authority section, which bounds how long a downstream resolver may cache the
+    // nonexistence (RFC 2308). `soa_for` returns `None` when we are not authoritative for the name,
+    // in which case this is exactly `reply`.
+    let reply_negative = |rcode, canon: &str| {
+        Decision::Reply(encode_response(
+            id,
+            q,
+            rd,
+            rcode,
+            &[],
+            soa_for(view, &q.name, canon).as_ref(),
+        ))
+    };
+
+    // Fail closed: MagicDNS off, or the node doesn't accept the tailnet's DNS config
+    // (`--accept-dns` / `CorpDNS` is false) => serve nothing. The `accept_dns` gate mirrors Go
+    // applying an empty `dns.Config` when `CorpDNS` is off: the node ignores the control-pushed DNS
+    // config and refuses every query. This one read site covers the netstack responder, the peerAPI
+    // DoH server that shares the view, and (via `tun_actor::plan_intercept`) the TUN query path.
+    if !view.cfg.magic_dns || !view.accept_dns {
+        return Some(reply(Rcode::Refused, &[]));
+    }
+
+    let canon = q.name.to_canon();
+
+    // We only serve the internet (IN) class authoritatively. A non-IN class (CHAOS, HESIOD, the
+    // ANY/255 class, ...) is NOT refused outright: Go's local resolver does no class check and
+    // forwards such a query like any other name. Treat it as an unsupported authoritative type —
+    // NODATA for a tailnet name, forward for an off-tailnet name — so a `CH TXT version.bind`
+    // diagnostic or a `qclass=ANY` probe reaches upstream instead of getting REFUSED.
+    const CLASS_IN: u16 = 1;
+    if q.qclass != CLASS_IN {
+        return Some(forward_or_nodata(view, &canon, buf, id, q, rd));
+    }
+
+    Some(match &q.qtype {
+        QType::A => match view.resolve_addr(&canon, true) {
+            Some(IpAddr::V4(v4)) => reply(Rcode::NoError, &[RData::A(v4.octets())]),
+            // No overlay/extra-record answer: try split-DNS / recursive upstreams.
+            _ => forward_or_nxdomain(view, &canon, buf, id, q, rd),
+        },
+        QType::Aaaa => match view.resolve_addr(&canon, false) {
+            // A tailnet/overlay/self (or extra-record) AAAA match. Gate on IPv6: with IPv6 OFF
+            // (default) the client is IPv4-only, so answering with the overlay v6 address would
+            // only hand out an unroutable address — dead connections plus a fingerprint. Return
+            // NoError with an empty answer (NODATA) instead. With the gate ON, answer from overlay
+            // data as historically. We never forward this name to a recursive upstream either way:
+            // a positive overlay match is authoritative.
+            Some(IpAddr::V6(v6)) if view.enable_ipv6 => {
+                reply(Rcode::NoError, &[RData::Aaaa(v6.octets())])
+            }
+            // NODATA: the name exists but we hold no address of the queried family for it, so it
+            // takes the SOA — Go sets `SOAZone` on exactly this case (`rcode == RCodeSuccess &&
+            // !ip.IsValid()` for an A/AAAA/ALL question).
+            Some(IpAddr::V6(_)) => reply_negative(Rcode::NoError, &canon),
+            // No overlay/extra-record answer: split-DNS / recursive upstreams (off-tailnet names);
+            // tailnet names fail closed to NXDOMAIN inside `forward_or_nxdomain`.
+            _ => forward_or_nxdomain(view, &canon, buf, id, q, rd),
+        },
+        QType::Ptr => match q.name.ptr_to_ipv4() {
+            Some(octets) => {
+                let v4: Ipv4Addr = octets.into();
+                let ip = IpAddr::V4(v4);
+                match view.node_by_ip(ip) {
+                    Some(node) => {
+                        let fqdn = node.fqdn(false);
+                        let labels: Vec<String> = fqdn.split('.').map(str::to_owned).collect();
+                        reply(Rcode::NoError, &[RData::Ptr(Name(labels))])
+                    }
+                    // Anti-leak: a reverse query for an IP in the tailnet CGNAT range
+                    // (100.64.0.0/10) that misses the peer set is authoritative-but-unknown; fail
+                    // closed to NXDOMAIN rather than leaking the probed tailnet IP upstream. Only
+                    // genuinely off-tailnet reverse queries are forwarded.
+                    None if is_tailnet_cgnat(v4) => reply_negative(Rcode::NxDomain, &canon),
+                    None => forward_or_nxdomain(view, &canon, buf, id, q, rd),
+                }
+            }
+            // Anti-leak / IPv4-only-tailnet: an IPv6 reverse (`ip6.arpa`) PTR must never be
+            // forwarded — relaying it would reveal that a tailnet v6 address (e.g. a ULA `fd7a:…`)
+            // was probed. Fail closed to NXDOMAIN, exactly like the IPv4 CGNAT guard above. No SOA:
+            // this blanket refusal is anti-leak, not a claim to serve `ip6.arpa` (see
+            // [`authoritative_zone_for`]).
+            None if is_ip6_arpa(&canon) => reply(Rcode::NxDomain, &[]),
+            None => forward_or_nxdomain(view, &canon, buf, id, q, rd),
+        },
+        // Anything else (TXT, SRV, MX, HTTPS/SVCB, CNAME, ...): we hold no authoritative record of
+        // that type, so — like Go's resolver — forward it to upstream for an off-tailnet name and
+        // return NODATA (empty NOERROR) for a tailnet-authoritative name. NOT REFUSED: a stub reads
+        // REFUSED as "this server won't serve me" and abandons the resolver, which would break
+        // ordinary client lookups (notably HTTPS/SVCB type 65, issued routinely by browsers for
+        // HTTP/3 + ECH) for the same off-tailnet names whose A/AAAA already forward.
+        QType::Other(_) => forward_or_nodata(view, &canon, buf, id, q, rd),
+    })
+}
+
+/// For a name with no overlay answer, consult the split-DNS routes + recursive resolvers and
+/// either forward (to UDP upstreams), answer authoritatively absent (NXDOMAIN), or fail soft
+/// (SERVFAIL) when an off-tailnet name simply can't be forwarded.
+///
+/// Rcode parity with Go's resolver (`net/dns/resolver/tsdns.go` resolution order + `forwarder.go`):
+/// - A **tailnet-authoritative** name (search-domain suffix) or a **negative split-DNS route**
+///   (`Upstreams::Block` — a route configured with no resolvers, which Go answers authoritatively
+///   from Hosts, so an unmatched name under it is authoritatively absent) → **NXDOMAIN**.
+/// - An **off-tailnet** name we cannot forward — no route and no resolver configured
+///   (`Upstreams::None`), or a route whose resolvers are all filtered out (IPv6-only under the
+///   IPv4-only egress) → **SERVFAIL**, matching Go forwarder.go:1207 ("no upstream resolvers set,
+///   returning SERVFAIL"). A cacheable NXDOMAIN on a transient/structural inability to forward would
+///   make a downstream stub cache the *non-existence* of a real name; SERVFAIL is a soft failure the
+///   stub retries.
+///
+/// Anti-leak: a tailnet-suffix name is authoritative and is never forwarded — neither the name nor
+/// the query leaks to a third-party resolver. (The CGNAT `in-addr.arpa` / `ip6.arpa` reverse-zone
+/// NXDOMAIN guards live in the PTR arm of [`decide`] and are likewise unaffected.)
+fn forward_or_nxdomain(
+    view: &DnsView,
+    canon: &str,
+    buf: &[u8],
+    id: u16,
+    q: &ts_dns_wire::Question,
+    rd: bool,
+) -> Decision {
+    // NXDOMAIN for authoritative-absent names; SERVFAIL for an off-tailnet name we can't forward.
+    // An authoritative NXDOMAIN carries the zone's SOA so a downstream cache bounds how long it
+    // remembers the nonexistence (RFC 2308); a SERVFAIL never does — it asserts nothing to cache,
+    // and we are not authoritative for the name we failed to forward.
+    let nxdomain = |canon: &str| {
+        encode_response(
+            id,
+            q,
+            rd,
+            Rcode::NxDomain,
+            &[],
+            soa_for(view, &q.name, canon).as_ref(),
+        )
+    };
+    let servfail = servfail_for_query(buf, id, q);
+
+    if is_tailnet_name(view, canon) {
+        return Decision::Reply(nxdomain(canon));
+    }
+
+    let (resolvers, recursive) = match view.route_for(canon) {
+        Upstreams::Route(resolvers) => (resolvers, false),
+        Upstreams::Recursive(resolvers) => (resolvers, true),
+        // A negative split-DNS route is authoritative-absent (Go answers it from Hosts): NXDOMAIN.
+        // Go's `localDomains` *is* this route set, so the route's own suffix names the zone.
+        Upstreams::Block => return Decision::Reply(nxdomain(canon)),
+        // No route and no resolver: an off-tailnet name we have nowhere to forward — SERVFAIL, not
+        // a cacheable non-existence (Go forwarder.go:1207).
+        Upstreams::None => return Decision::Reply(servfail),
+    };
+
+    let upstreams: Vec<SocketAddr> = resolvers
+        .iter()
+        .map(DnsResolver::udp_addr)
+        // Anti-leak / IPv6-off: only forward over IPv4 upstreams; never open a v6 socket.
+        .filter(SocketAddr::is_ipv4)
+        .collect();
+    if upstreams.is_empty() {
+        // We had a route but every resolver was filtered out (IPv6-only): we cannot forward this
+        // off-tailnet name, so soft-fail rather than assert non-existence.
+        Decision::Reply(servfail)
+    } else {
+        Decision::Forward {
+            upstreams,
+            query: buf.to_vec(),
+            // All upstreams failing at runtime is also an inability to forward, not a non-existence
+            // (Go forwarder.go:1297-1307): hand the forwarder a SERVFAIL fallback, not NXDOMAIN.
+            servfail,
+            recursive,
+        }
+    }
+}
+
+/// The SERVFAIL this node synthesizes for an off-tailnet name it could not forward: no upstream to
+/// ask, or — as [`Decision::Forward`]'s fallback — every upstream failed without leaving a response
+/// [`forward_walk`] relays.
+///
+/// Go's `servfailResponse` (net/dns/resolver/forwarder.go @
+/// `e2ed432399c9b0fda7aa14e9eb27784d2d893c55`) builds it from the *query's* parsed header: ID,
+/// opcode, TC, RD, RA, AD and CD stay as the client sent them, and only QR, AA and RCODE are set.
+/// That is not [`encode_response`]'s header, which sets RA whenever RD is and clears the opcode and
+/// CD, so the flags words are copied here instead. For the RD=1, RA=0 query every stub resolver
+/// sends, the visible difference is RA: Go's SERVFAIL leaves it clear. Z is not copied, because
+/// `dnsmessage.Header` has no field to carry it. The question is echoed and nothing else is added
+/// — no OPT record, as in Go.
+fn servfail_for_query(buf: &[u8], id: u16, q: &ts_dns_wire::Question) -> Vec<u8> {
+    let mut resp = encode_response(id, q, false, Rcode::ServFail, &[], None);
+    if let ([_, _, hi, lo, ..], [_, _, query_hi, query_lo, ..]) = (resp.as_mut_slice(), buf) {
+        // QR | opcode (0x78) | AA | TC and RD (0x03) as sent.
+        *hi = 0x80 | (query_hi & 0x78) | 0x04 | (query_hi & 0x03);
+        // RA (0x80), AD (0x20) and CD (0x10) as sent; Z (0x40) dropped; RCODE = SERVFAIL.
+        *lo = (query_lo & 0xB0) | RCODE_SERVFAIL;
+    }
+    resp
+}
+
+/// The DNS query types Go's resolver explicitly leaves unimplemented for a tailnet-authoritative
+/// name, answering `RCodeNotImplemented` (NOTIMP) rather than NODATA (`net/dns/resolver/tsdns.go`
+/// `resolveLocal`: `case dns.TypeNS, dns.TypeSOA, dns.TypeAXFR, dns.TypeHINFO`). The numeric type
+/// codes: NS=2, SOA=6, HINFO=13, AXFR=252.
+fn is_unimplemented_tailnet_qtype(qtype: &ts_dns_wire::QType) -> bool {
+    matches!(qtype, ts_dns_wire::QType::Other(2 | 6 | 13 | 252))
+}
+
+/// For a query whose *qtype/qclass* we don't serve authoritatively (anything other than an IN-class
+/// A/AAAA/PTR — e.g. TXT, SRV, MX, HTTPS/SVCB, or a CHAOS-class query): forward it to upstream like
+/// any other name, but for a tailnet-authoritative name return an empty NOERROR (NODATA) instead of
+/// NXDOMAIN — except the NS/SOA/HINFO/AXFR types Go answers NOTIMP for
+/// ([`is_unimplemented_tailnet_qtype`]).
+///
+/// This mirrors Go's resolver: an authoritative name with no record of the requested type returns
+/// `RCodeSuccess` with no answers ("the name exists, but no records of that type"), NOT NXDOMAIN and
+/// NOT REFUSED; a non-authoritative name is forwarded verbatim regardless of qtype. The fork
+/// previously REFUSED every non-A/AAAA/PTR qtype (and every non-IN class) for *all* names, which a
+/// stub resolver reads as "this server won't serve me" — so it would abandon the resolver, breaking
+/// ordinary client lookups (HTTPS/SVCB type 65 issued routinely by browsers for HTTP/3 + ECH, plus
+/// MX/TXT/SRV) for off-tailnet names that A/AAAA queries already forward. Refusing these was never an
+/// anti-leak measure (the same name's A/AAAA already egresses); it was just broken interop.
+///
+/// Anti-leak is preserved: a tailnet-suffix name still never leaves this node (NODATA, not forward),
+/// exactly as the A/AAAA path keeps a positive overlay match authoritative.
+fn forward_or_nodata(
+    view: &DnsView,
+    canon: &str,
+    buf: &[u8],
+    id: u16,
+    q: &ts_dns_wire::Question,
+    rd: bool,
+) -> Decision {
+    // Authoritative tailnet name. For most unsupported types we answer NODATA (empty NOERROR) — the
+    // name exists, we just hold no record of that type. But a small set of types Go's resolver
+    // *explicitly* leaves unimplemented (`net/dns/resolver/tsdns.go` `resolveLocal`:
+    // `case dns.TypeNS, dns.TypeSOA, dns.TypeAXFR, dns.TypeHINFO: return RCodeNotImplemented`) must
+    // answer NOTIMP, not NODATA — a `dig NS`/`SOA`/`HINFO` against the tailnet zone is otherwise a
+    // clean fingerprint distinguishing this fork from real tailscaled. Off-tailnet names are
+    // unaffected (they forward below regardless of type); this NOTIMP applies only to a name we are
+    // authoritative for.
+    if is_tailnet_name(view, canon) {
+        let rcode = if is_unimplemented_tailnet_qtype(&q.qtype) {
+            Rcode::NotImpl
+        } else {
+            Rcode::NoError
+        };
+        // No SOA. Go sets `SOAZone` on a no-data answer only for an A/AAAA/ALL question; a TXT or
+        // SRV miss on a name we serve — and the NOTIMP types — go back bare, as they do upstream.
+        return Decision::Reply(encode_response(id, q, rd, rcode, &[], None));
+    }
+    // Anti-leak parity with the `QType::Ptr` arm: a reverse query for a tailnet CGNAT IPv4
+    // (100.64.0.0/10) or ANY `ip6.arpa` name must NEVER egress to an upstream resolver, regardless
+    // of qtype/class — forwarding it would reveal that a specific tailnet IP was probed. The PTR arm
+    // enforces this (NXDOMAIN) but its guards live only inside that arm; without re-checking here, an
+    // exotic-qtype (TXT/ANY/…) or non-IN-class query for a tailnet reverse name would slip through to
+    // the forward path below. Fail closed to NXDOMAIN, matching the PTR arm's disposition.
+    if is_ip6_arpa(canon) {
+        // No SOA: see the matching guard in [`decide`]'s PTR arm.
+        return Decision::Reply(encode_response(id, q, rd, Rcode::NxDomain, &[], None));
+    }
+    if let Some(octets) = q.name.ptr_to_ipv4()
+        && is_tailnet_cgnat(octets.into())
+    {
+        // Authoritative for the CGNAT reverse zone, so this NXDOMAIN carries its SOA — same
+        // disposition as the PTR arm, whatever the qtype or class that got us here.
+        return Decision::Reply(encode_response(
+            id,
+            q,
+            rd,
+            Rcode::NxDomain,
+            &[],
+            soa_for(view, &q.name, canon).as_ref(),
+        ));
+    }
+    // Off-tailnet, non-reverse-zone: forward verbatim. `forward_or_nxdomain` already forwards
+    // non-tailnet names and soft-fails (SERVFAIL) when no upstream is configured/routable; reuse it
+    // (the tailnet branch above is already handled, so its tailnet→NXDOMAIN and negative-route paths
+    // are unreachable here — this only exercises its off-tailnet forward / SERVFAIL dispositions).
+    forward_or_nxdomain(view, canon, buf, id, q, rd)
+}
+
+/// Client-side plan for a *recursive* forward: keep resolving over local UDP upstreams, or delegate
+/// the query to the active exit node's peerAPI DoH endpoint over the overlay.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RecursivePlan {
+    /// Forward over UDP to these upstreams. Used when no exit node is active, or when the config
+    /// has `use_with_exit_node` resolvers (kept local even with an exit node selected).
+    Udp(Vec<SocketAddr>),
+    /// Delegate the query to the exit node's peerAPI DoH server at this overlay address.
+    Doh(SocketAddr),
+}
+
+/// Decide whether a recursive forward should stay on local UDP upstreams or be delegated to the
+/// active exit node's DoH endpoint. Pure (no I/O) so the delegation rule is unit-testable.
+///
+/// - No active exit node ([`DnsView::exit_doh`] is `None`) => keep `default_upstreams` (UDP).
+/// - Exit node active, but the config has [`use_with_exit_node`][ts_control::DnsResolver::use_with_exit_node]
+///   resolvers => those resolvers stay local (Go keeps `UseWithExitNode` resolvers when an exit node
+///   is selected); forward to them over UDP, do NOT delegate.
+/// - Exit node active, no kept-local resolvers => delegate to the exit node's DoH. Recursive DNS
+///   then egresses from the exit node, not this host (the whole point of routing through an exit
+///   node: this node's real IP is never used to resolve the peer's public names).
+pub(crate) fn recursive_plan(view: &DnsView, default_upstreams: Vec<SocketAddr>) -> RecursivePlan {
+    let Some(doh) = view.exit_doh else {
+        return RecursivePlan::Udp(default_upstreams);
+    };
+    let kept: Vec<SocketAddr> = view
+        .cfg
+        .resolvers_with_exit_node()
+        .map(DnsResolver::udp_addr)
+        // Anti-leak / IPv6-off: only ever resolve over IPv4 upstreams; never open a v6 socket.
+        .filter(SocketAddr::is_ipv4)
+        .collect();
+    if kept.is_empty() {
+        RecursivePlan::Doh(doh)
+    } else {
+        RecursivePlan::Udp(kept)
+    }
+}
+
+/// Which transport the *client* we are answering reached us over.
+///
+/// The only thing it changes is whether an answer may be marked `TC` for exceeding the
+/// UDP payload size the query advertised. That limit describes the **datagram** we would answer in
+/// (RFC 1035 §4.2.1, RFC 6891 §6.2.3); a client that reached us over TCP has no such bound
+/// (RFC 7766 §8), and marking its answer truncated sends a stub resolver that already retried over
+/// TCP — the retry `TC` asked it to make — straight back into another retry. Go draws the same line:
+/// `checkResponseSizeAndSetTC` is applied on the UDP answer path, while the TCP DNS handler
+/// installed by `acceptTCP`'s `hittingDNS` case writes the answer under a 2-byte length prefix with
+/// no size check (wgengine/netstack/netstack.go, net/dns/resolver/tsdns.go @
+/// 9ea7cba44591e0cd840c6c94d23274dd222059bf).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClientTransport {
+    /// A UDP client: the EDNS(0)-advertised (or 512-byte) datagram limit applies.
+    Udp,
+    /// A TCP client: no datagram limit applies, so no `TC` bit is added for size.
+    ///
+    /// Two things reach for it: `dns_over_tcp` (compiled with the `tun` feature — the application
+    /// netstack has no TCP listener on `100.100.100.100:53` yet), and the peerAPI DoH *server*,
+    /// which answers as `"tcp"` because the datagram budget belongs to the peer that asked, not to
+    /// us (Go `Resolver.HandlePeerDNSQuery`, see `peerapi_doh::PEER_CLIENT_TRANSPORT`).
+    Tcp,
+}
+
+/// Turn a [`Decision::Forward`] into the plan that will carry it: a recursive forward consults
+/// [`recursive_plan`] (which may delegate to the active exit node's DoH endpoint), a split-DNS
+/// forward always goes to its route's own upstreams over UDP.
+///
+/// One line of logic, but it is the point where "recursive" becomes "may egress from the exit node
+/// instead of this host", so every caller — the UDP serve loop, the `query_dns` handler, the TUN
+/// datapath's `plan_intercept` and the DNS-over-TCP connection loop — reads it from here rather than
+/// spelling the branch out again.
+pub(crate) fn forward_plan(
+    view: &DnsView,
+    upstreams: Vec<SocketAddr>,
+    recursive: bool,
+) -> RecursivePlan {
+    if recursive {
+        recursive_plan(view, upstreams)
+    } else {
+        RecursivePlan::Udp(upstreams)
+    }
+}
+
+/// Cap a forwarded upstream response to a single UDP datagram ([`MAX_UPSTREAM_RESPONSE`]) before
+/// relaying it, then — for a [`ClientTransport::Udp`] client only — mark it truncated if it is
+/// bigger than what `query`'s sender said it can receive ([`check_response_size_and_set_tc`]).
+///
+/// The two checks **compose**; they are not alternatives. The [`MAX_UPSTREAM_RESPONSE`] cap is this
+/// forwarder's own relay bound: when the response is too large it is truncated mid-message, so we
+/// set the `TC` (truncation) flag in the DNS header (byte 2, bit `0x02`) telling the stub resolver
+/// to retry over TCP — relaying a chopped answer without `TC` would surface a
+/// malformed-but-"complete" message. That flag is only set when truncation actually occurs. The
+/// second check is the *client's* bound, and never chops the body.
+///
+/// The cap runs *after* the whole message has been read (see [`MAX_UPSTREAM_RESPONSE`]), so it
+/// bounds what we relay, not what we allocate. The netstack's UDP receive ring (4096) is one byte
+/// wider than the cap (4095), so on the UDP hop the truncating branch is reachable by exactly one
+/// deliverable datagram size — the full-ring 4096-byte answer — which is the same size Go's
+/// `maxResponseBytes+1` read buffer exists to catch.
+///
+/// `via` is the hop the answer came over, and it is why the cap is not unconditional.
+/// [`MAX_UPSTREAM_RESPONSE`] is a **datagram** bound, so it applies to any answer that has to cross
+/// a datagram in either direction: one fetched over the UDP hop ([`UpstreamTransport::Udp`]), or one
+/// relayed to a [`ClientTransport::Udp`] client, which leaves here as a single UDP datagram whatever
+/// it arrived on. The one combination exempt from it is TCP end to end — an answer
+/// [`ask_upstream`] fetched over the TCP hop ([`UpstreamTransport::Tcp`]) *and* handed to a TCP
+/// client, which is the retry path RFC 1035 §4.2.1 exists to provide and the whole point of the
+/// upstream TCP hop: chopping there at 4095 would hand the stub resolver the same truncated answer
+/// it retried over TCP to escape, and the name would still not resolve. Such an answer is bounded
+/// instead by the two-byte length prefix it arrived under (64 KiB), the same bound
+/// `dns_over_tcp`'s framing and [`crate::peerapi_doh`]'s `MAX_CLIENT_RESPONSE` already impose on the
+/// way back out.
+fn cap_response(
+    query: &[u8],
+    mut resp: Vec<u8>,
+    client: ClientTransport,
+    via: UpstreamTransport,
+) -> Vec<u8> {
+    let crosses_a_datagram = client == ClientTransport::Udp || via == UpstreamTransport::Udp;
+    if crosses_a_datagram && resp.len() > MAX_UPSTREAM_RESPONSE {
+        resp.truncate(MAX_UPSTREAM_RESPONSE);
+        // The header is 12 bytes; the TC bit lives in the second flags byte (header byte 2). A
+        // capped datagram is always >= the header length, but guard anyway to never panic.
+        if let Some(flags_hi) = resp.get_mut(2) {
+            *flags_hi |= 0x02;
+        }
+    }
+    check_response_size_and_set_tc(query, resp, client)
+}
+
+/// The RFC 1035 §4.2.1 maximum size of a DNS message carried over UDP by a requestor that did not
+/// advertise an EDNS(0) buffer size. Go's `defaultUDPSize` in `checkResponseSizeAndSetTC`
+/// (net/dns/resolver/forwarder.go @ 9ea7cba44591e0cd840c6c94d23274dd222059bf).
+///
+/// It is **not** a floor under an advertised size. RFC 6891 §6.2.3 says a value below 512 "MUST be
+/// treated as equal to 512", but Go takes the advertised number verbatim (`maxSize = int(ednsSize)`)
+/// and only reaches for this constant when the request carries no usable OPT record at all. A stub
+/// that advertises 200 is told a 300-byte answer is truncated, and a Rust node on the same tailnet
+/// has to say the same thing.
+const NO_EDNS_UDP_LIMIT: usize = 512;
+
+/// The RR TYPE of an EDNS(0) OPT pseudo-record (RFC 6891 §6.1.2). In an OPT record the CLASS field
+/// is repurposed to carry the requestor's UDP payload size.
+const OPT_RR_TYPE: u16 = 41;
+
+/// Wire size of an EDNS(0) OPT record carrying **no** options: NAME (1 byte, the root label) +
+/// TYPE (2) + CLASS (2) + TTL (4) + RDLEN (2). Go's `optFixedBytes`.
+const OPT_FIXED_BYTES: usize = 11;
+
+/// Set the `TC` (truncated) bit on `resp` when it is larger than the UDP payload size the client's
+/// `query` advertised — the size in its EDNS(0) OPT record, or 512 bytes when it carries none
+/// (RFC 1035). The body is left **intact**: `TC` tells the stub resolver the answer may not fit the
+/// datagram it asked for, so it should retry over TCP; it is not a claim that we chopped anything.
+///
+/// This is Go's `checkResponseSizeAndSetTC` (net/dns/resolver/forwarder.go @
+/// 9ea7cba44591e0cd840c6c94d23274dd222059bf), including its first statement — `if family != "udp"
+/// { return response }`. `client` is that `family`: it names the transport the client **we answer**
+/// used, never the hop we fetched the answer over. A [`ClientTransport::Tcp`] client has no
+/// datagram to overflow (RFC 7766 §8) and setting `TC` for it would only send its resolver into
+/// another retry of a transport that already has no size bound.
+///
+/// It runs on every path that returns an answer to a client, exactly as upstream does: the UDP and
+/// DoH forwards (via [`cap_response`] / `forward_doh`, Go's `forwarder.send`) **and** the answers
+/// this node builds itself (Go calls it in `Resolver.Query` right after `respond` succeeds). The
+/// local path is not exempt: `ts_dns_wire` caps an authoritative response at 512 bytes, which only
+/// bounds it below a *default* client limit — a client that advertised less than that can still be
+/// overflowed by an answer we composed.
+pub(crate) fn check_response_size_and_set_tc(
+    query: &[u8],
+    mut resp: Vec<u8>,
+    client: ClientTransport,
+) -> Vec<u8> {
+    if client == ClientTransport::Tcp {
+        return resp;
+    }
+    // The header is 12 bytes and the TC bit lives in the second flags byte (header byte 2); a
+    // response shorter than that is not something we can (or need to) mark. Re-setting a bit that
+    // is already set is a no-op, so upstream's `truncatedFlagSet` early return needs no analogue.
+    if resp.len() > client_udp_limit(query)
+        && let Some(flags_hi) = resp.get_mut(2)
+    {
+        *flags_hi |= 0x02;
+    }
+    resp
+}
+
+/// A short form of `resp` for a UDP client it cannot reach whole: `resp`'s 12-byte header with the
+/// `TC` bit set and the answer, authority and additional counts zeroed, then `resp`'s first
+/// question. A stub resolver matches a reply to its query by ID and question, so it accepts this
+/// one and retries over TCP (RFC 1035 §4.2.1). Without a readable question, only the header is
+/// kept, with a question count of zero.
+///
+/// Used where a response is too large for the UDP packet that has to carry it, which
+/// [`check_response_size_and_set_tc`] cannot fix: it sets `TC` and leaves the body intact.
+#[cfg(feature = "tun")]
+pub(crate) fn truncated_response(resp: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; DNS_HEADER_LEN];
+    let header_len = resp.len().min(DNS_HEADER_LEN);
+    out[..header_len].copy_from_slice(&resp[..header_len]);
+    out[2] |= 0x02;
+    out[4..12].fill(0);
+    if let Some(question) = question_range(resp) {
+        out[4..6].copy_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&resp[question]);
+    }
+    out
+}
+
+/// The largest UDP DNS response `query`'s sender is willing to receive: the EDNS(0) advertised size
+/// verbatim, or [`NO_EDNS_UDP_LIMIT`] when the query carries no valid OPT record. Go's
+/// `getEDNSBufferSize` plus the `hasEDNS` branch of `checkResponseSizeAndSetTC`.
+fn client_udp_limit(query: &[u8]) -> usize {
+    find_opt_record(query).map_or(NO_EDNS_UDP_LIMIT, usize::from)
+}
+
+/// Return the requestor's UDP payload size from `query`'s EDNS(0) OPT record, or [`None`] when the
+/// message carries no OPT record this node will act on.
+///
+/// A direct port of Go's `findOPTRecord` (net/dns/resolver/forwarder.go @
+/// 9ea7cba44591e0cd840c6c94d23274dd222059bf), and deliberately as narrow as it is: the OPT record
+/// must occupy the **final 11 bytes** of the message, and it must have a root NAME, TYPE `OPT`,
+/// EDNS version 0 and `RDLEN == 0`. Upstream states the restriction outright — "Only OPT records at
+/// the very end of the message with no option codes are addressed" — and everything else is
+/// `(0, nil)`, i.e. *no EDNS*, i.e. the 512-byte RFC 1035 limit.
+///
+/// That matters far more often than "malformed query" suggests. A query carrying **any** EDNS
+/// option — a DNS cookie (RFC 7873) or EDNS Client Subnet, both of which real stub resolvers send
+/// routinely — has `RDLEN != 0`, so upstream ignores the 4096 it advertises and caps the answer at
+/// 512. Walking the additional section properly and honouring that 4096 would leave `TC` clear on a
+/// 900-byte reply that every Go node on the tailnet marks truncated, and the two nodes would hand
+/// the same stub resolver different answers to the same question. Being generous here is the bug.
+fn find_opt_record(packet: &[u8]) -> Option<u16> {
+    /// The only EDNS version defined (RFC 6891 §6.1.3). Go: "Be conservative and don't touch
+    /// unknown versions."
+    const EDNS0_VERSION: u8 = 0;
+
+    if packet.len() < DNS_HEADER_LEN + OPT_FIXED_BYTES {
+        return None;
+    }
+    // OPT lives in the additional section, so no additional records means no OPT.
+    if u16::from_be_bytes([packet[10], packet[11]]) == 0 {
+        return None;
+    }
+
+    let opt = &packet[packet.len() - OPT_FIXED_BYTES..];
+    if opt[0] != 0 {
+        return None; // NAME must be the root domain (a single zero byte).
+    }
+    if u16::from_be_bytes([opt[1], opt[2]]) != OPT_RR_TYPE {
+        return None;
+    }
+    // CLASS is repurposed as the requestor's UDP payload size (RFC 6891 §6.1.2).
+    let requested_size = u16::from_be_bytes([opt[3], opt[4]]);
+    // opt[5] is the extended RCODE: ignored, as upstream ignores it.
+    if opt[6] != EDNS0_VERSION {
+        return None;
+    }
+    // opt[7..9] are the EDNS flags (DO bit and friends): ignored.
+    if u16::from_be_bytes([opt[9], opt[10]]) != 0 {
+        return None; // RDLEN must be 0 — the record carries no options.
+    }
+    Some(requested_size)
+}
+
+/// The byte length of a fixed DNS header.
+const DNS_HEADER_LEN: usize = 12;
+
+/// Return the byte range of the first question section (QNAME + QTYPE + QCLASS) within `msg`,
+/// starting just after the 12-byte header. Returns [`None`] if the name is malformed, uses a
+/// compression pointer (illegal in a question), or runs past the buffer. Used to byte-compare a
+/// forwarded query's question against the upstream response's question.
+fn question_range(msg: &[u8]) -> Option<std::ops::Range<usize>> {
+    let mut off = DNS_HEADER_LEN;
+    // Walk the QNAME label sequence to the terminating root label (0x00).
+    loop {
+        let len = *msg.get(off)? as usize;
+        // A compression pointer (top two bits set) is not valid in a question section.
+        if len & 0xC0 != 0 {
+            return None;
+        }
+        off += 1;
+        if len == 0 {
+            break; // root label: QNAME complete.
+        }
+        off = off.checked_add(len)?;
+        if off > msg.len() {
+            return None;
+        }
+    }
+    // QTYPE (2) + QCLASS (2) follow the name.
+    let end = off.checked_add(4)?;
+    if end > msg.len() {
+        return None;
+    }
+    Some(DNS_HEADER_LEN..end)
+}
+
+/// Whether `resp` is a plausible DNS response to `query`: same 16-bit transaction id, the QR
+/// (response) bit set, and a byte-identical question section (QNAME + QTYPE + QCLASS). Both buffers
+/// carry the DNS header in the first 12 bytes (id at [0..2], flags at [2..4], QR is the high bit of
+/// byte 2). Used to reject off-path/forged datagrams before relaying them back to the stub resolver
+/// as authoritative: matching only the id + QR lets an injector that guesses the id swap in an
+/// answer for a different question, so we also require the echoed question to match.
+fn response_matches_query(query: &[u8], resp: &[u8]) -> bool {
+    if query.len() < DNS_HEADER_LEN || resp.len() < DNS_HEADER_LEN {
+        return false;
+    }
+    let id_matches = query[0..2] == resp[0..2];
+    let is_response = resp[2] & 0x80 != 0;
+    if !id_matches || !is_response {
+        return false;
+    }
+    // The response must echo the exact question we asked. Parse both question sections and compare
+    // their bytes; a parse failure on either side is treated as a non-match (fail closed).
+    match (question_range(query), question_range(resp)) {
+        (Some(q), Some(r)) => query[q] == resp[r],
+        _ => false,
+    }
+}
+
+/// SERVFAIL (RCODE 2): the upstream could not process the query. A *soft* error to a forwarder — the
+/// name may still resolve through another resolver.
+const RCODE_SERVFAIL: u8 = 2;
+/// REFUSED (RCODE 5): the upstream will not answer this query (policy, an ACL, a view it has no
+/// data for). Soft for the same reason: another resolver may well serve it.
+const RCODE_REFUSED: u8 = 5;
+
+/// The RCODE `msg` carries: the low 4 bits of header byte 3 (RFC 1035 §4.1.1), or `None` when `msg`
+/// is too short to have a header. The EDNS(0) *extended* RCODE bits an OPT record can add are
+/// ignored, as they are in [`find_opt_record`] and in Go's forwarder, which reads the 4-bit
+/// `dnsmessage.Header.RCode`.
+fn response_rcode(msg: &[u8]) -> Option<u8> {
+    msg.get(3).map(|b| b & 0x0F)
+}
+
+/// Whether `msg` carries an RCODE a forwarder must treat as a **soft** error — one that means "this
+/// resolver could not answer", not "here is the answer": [`RCODE_SERVFAIL`] or [`RCODE_REFUSED`].
+/// See [`forward_query`] for what that changes.
+fn is_soft_error(msg: &[u8]) -> bool {
+    matches!(response_rcode(msg), Some(RCODE_SERVFAIL | RCODE_REFUSED))
+}
+
+/// Forward `query` to each upstream in order over the **overlay** netstack, returning the first
+/// well-formed response that is not a *soft* error, or — once every upstream has failed — the
+/// failure [`forward_walk`] chooses to relay, which is often the prebuilt `fallback` buffer.
+///
+/// Anti-leak: forwarding goes through the overlay netstack `channel` (a fresh `0.0.0.0:0` overlay
+/// UDP socket per query, and — whenever the TCP hop runs — a fresh `0.0.0.0:0` overlay TCP
+/// connection to the same resolver), NEVER a host socket: the real origin IP can't leak to the
+/// resolver, and split-DNS upstreams reachable only over the tailnet/subnet-router work. Each
+/// upstream is bounded by [`UPSTREAM_TIMEOUT`] per hop. `client` names the transport the *client* we
+/// answer used, not the one we fetched over — it sets how long the UDP hop runs alone before TCP
+/// joins it ([`UDP_RACE_TIMEOUT`]) as well as how the answer is capped; `retry` says whether the
+/// upstream hop may use TCP at all ([`DnsView::upstream_tcp_retry`]).
+///
+/// The socket work is all this function does; which response is relayed to the client is
+/// [`forward_walk`]'s decision.
+pub(crate) async fn forward_query(
+    channel: &Channel,
+    upstreams: &[SocketAddr],
+    query: &[u8],
+    fallback: Vec<u8>,
+    client: ClientTransport,
+    retry: TcpRetry,
+) -> Vec<u8> {
+    forward_walk(upstreams, query, fallback, client, |upstream| {
+        ask_upstream(channel, upstream, query, client, retry)
+    })
+    .await
+}
+
+/// Which transport an upstream answer was fetched over. Not a property of the client we answer
+/// (that is [`ClientTransport`]) — it is what [`cap_response`] needs in order to know whether the
+/// answer has already survived a datagram.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpstreamTransport {
+    /// The UDP hop: one datagram, bounded by the netstack's UDP receive ring.
+    Udp,
+    /// The TCP hop: a length-prefixed message, bounded only by its two-byte prefix. Reached only
+    /// through [`ask_upstream`]'s race: the retry of a truncated UDP answer, or the fallback from a
+    /// slow or failed UDP hop.
+    Tcp,
+}
+
+/// One upstream's answer as [`ask_upstream`] hands it to [`forward_walk`]: the bytes, the address
+/// they arrived from, and the hop they arrived over.
+#[derive(Debug)]
+struct UpstreamAnswer {
+    /// Where the answer came from, **unfiltered** — [`forward_walk`] is what checks it against the
+    /// upstream we asked.
+    from: SocketAddr,
+    /// The DNS response bytes, verbatim.
+    resp: Vec<u8>,
+    /// The hop that carried them (see [`UpstreamTransport`]).
+    via: UpstreamTransport,
+}
+
+/// How one upstream failed, both hops taken together: Go's per-resolver error, which `Race.Start`
+/// hands back as `errors.Join` of each hop's error, in the order the hops settled
+/// (util/race/race.go @ `e2ed432399c9b0fda7aa14e9eb27784d2d893c55`).
+///
+/// [`forward_walk`] asks two things of that joined error, and these are the two answers. Everything
+/// else a hop can fail with — a timeout, a connect or framing error, a message that does not answer
+/// the query — carries no bytes and no refusal, so it only ever leaves the default behind.
+#[derive(Debug, Default)]
+struct UpstreamFailure {
+    /// The first soft-error response (SERVFAIL or REFUSED, [`is_soft_error`]) either hop brought
+    /// back: what Go's `errors.AsType[rcodeResponseError]` finds first in the joined error.
+    first_soft: Option<UpstreamAnswer>,
+    /// Whether either hop was answered REFUSED: Go's `errors.Is(err, errRefused)`, which is true of
+    /// a joined error when any part of it refused.
+    refused: bool,
+}
+
+impl UpstreamFailure {
+    /// A failure whose first soft error is `soft`.
+    fn soft(soft: UpstreamAnswer) -> Self {
+        let mut failure = Self::default();
+        failure.note(soft);
+        failure
+    }
+
+    /// Add the soft error the next hop to settle came back with.
+    fn note(&mut self, soft: UpstreamAnswer) {
+        self.refused |= response_rcode(&soft.resp) == Some(RCODE_REFUSED);
+        self.first_soft.get_or_insert(soft);
+    }
+}
+
+/// How long the UDP hop has the upstream to itself before the TCP hop joins the race, when the
+/// client we answer asked over UDP. A client that asked over TCP gets no head start for UDP at all:
+/// both hops start together.
+///
+/// Go's `udpRaceTimeout` (net/dns/resolver/forwarder.go @
+/// `e2ed432399c9b0fda7aa14e9eb27784d2d893c55`). It is what lets a resolver whose UDP path drops or
+/// stalls, but whose TCP path answers, still resolve — in about two seconds rather than not at all.
+/// It is shorter than [`UPSTREAM_TIMEOUT`] on purpose: waiting that out first would spend the whole
+/// UDP budget before TCP was ever tried.
+const UDP_RACE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Ask one `upstream` for `query` over the overlay and return the answer that came back, or — when
+/// neither hop produced one — how the upstream failed ([`UpstreamFailure`]).
+///
+/// The query is **raced** over UDP and TCP to the same resolver, as Go's forwarder does: `send`
+/// hands a `firstUDP` and a `thenTCP` closure to `race.New(timeout, firstUDP, thenTCP)`, and
+/// `util/race`'s `Race.Start` runs the first at once and the second when the timeout elapses or
+/// the first fails, whichever comes first; the first good answer wins (net/dns/resolver/forwarder.go
+/// and util/race/race.go @ `e2ed432399c9b0fda7aa14e9eb27784d2d893c55`). [`race_udp_and_tcp`] is
+/// that race; what it means for one query:
+///
+/// - **A slow or failed UDP hop falls back to TCP.** The TCP hop starts after [`UDP_RACE_TIMEOUT`]
+///   for a [`ClientTransport::Udp`] client, at once for a [`ClientTransport::Tcp`] one, and at once
+///   whenever the UDP hop has already failed.
+/// - **A truncated answer is re-asked over TCP**, RFC 1035 §4.2.1. `firstUDP` maps it to an error so
+///   the race waits for the TCP hop.
+/// - **A SERVFAIL or REFUSED is a failed hop, not an answer**, on either hop. Go's `sendUDP` and
+///   `sendTCP` both turn RCODE 2 and 5 into an `rcodeResponseError`, so a soft error over UDP starts
+///   the TCP hop at once, and a soft error over TCP leaves the race to the UDP hop. The resolver
+///   answers if either hop does; only when neither does is it a failure, carrying both hops' soft
+///   errors for [`forward_walk`] to weigh.
+/// - **The same resolver, never the next one.** Walking on to the next upstream would send the
+///   query to a resolver the first one already answered — a second party learning a name it was
+///   never asked about. [`forward_walk`] does the walking; this function only ever talks to the
+///   `upstream` it was handed.
+/// - **A failed TCP hop returns the truncated UDP answer**, not `SERVFAIL`. A truncated answer is
+///   still an answer: its header and question are intact and a stub resolver can act on the `TC`
+///   bit. Replacing it with a synthesized failure would be strictly worse than what we already had.
+/// - **A TCP message that does not answer this query is a failed TCP hop**, not an answer. The
+///   race checks it with [`response_matches_query`] exactly as it checks the datagram, because the
+///   hop that loses the race is *dropped*: letting a mismatched message win would throw away the
+///   UDP answer — pending, or held truncated — that [`forward_walk`] would otherwise have relayed,
+///   and [`forward_walk`] would then discard the mismatch too and resolve nothing.
+/// - **An answer that fit wins.** Once the UDP hop has one, the TCP hop is dropped (or, before the
+///   head start runs out, never started) and its answer is never waited for.
+///
+/// One place differs from Go, deliberately: Go does **not** re-ask a truncated answer over TCP for
+/// a UDP client (`firstUDP` returns it as it came "because the client can retry over TCP itself").
+/// Here it is re-asked for every client, as before, because two of this tree's UDP-labelled clients
+/// cannot make that retry: the application netstack serves `100.100.100.100:53` over UDP only (the
+/// `dns_over_tcp` responder is TUN-mode), and `query_dns` is a programmatic caller with no TCP path
+/// at all. Dropping the retry for them would turn names that resolve today into truncated answers.
+///
+/// `retry` is [`DnsView::upstream_tcp_retry`], and [`TcpRetry::Disabled`] shuts the TCP hop out of
+/// the race entirely — no head-start timer, no fallback, no truncation retry — exactly as Go's
+/// `thenTCP` waits on the context and never dials under `skipTCP`.
+///
+/// Anti-leak: both hops ride the overlay netstack `channel` — the TCP one via `channel.tcp_connect`
+/// from `0.0.0.0:0`, exactly as the UDP one binds `0.0.0.0:0` there. A host socket would put this
+/// node's real origin IP in front of the resolver and would not reach a split-DNS upstream that
+/// only exists inside the tailnet, so the coupling is not a convenience.
+///
+/// This is the whole of [`forward_query`]'s I/O, split out from the walk so the policy above it —
+/// anti-poisoning, the soft-error rules, which response is relayed — is decided (and tested) on
+/// bytes rather than on sockets. It vouches for nothing about the answer it returns: the source
+/// address comes back unfiltered precisely so [`forward_walk`] can check it. The checks the race
+/// does make are not that check moved here — they only decide which hop *wins*, and every answer
+/// that wins is still handed to [`forward_walk`] to accept or discard on its own terms.
+async fn ask_upstream(
+    channel: &Channel,
+    upstream: SocketAddr,
+    query: &[u8],
+    client: ClientTransport,
+    retry: TcpRetry,
+) -> Result<UpstreamAnswer, UpstreamFailure> {
+    race_udp_and_tcp(
+        upstream,
+        query,
+        client,
+        retry,
+        || ask_upstream_udp(channel, upstream, query),
+        || ask_upstream_tcp(channel, upstream, query),
+    )
+    .await
+}
+
+/// What the UDP hop produced, as the race reads it.
+enum UdpOutcome {
+    /// A good answer: it wins the race.
+    Answer(UpstreamAnswer),
+    /// A genuine answer that did not fit the datagram ([`did_not_fit_the_datagram`]): the race
+    /// waits for the TCP hop, and falls back to this if that hop fails.
+    Truncated(UpstreamAnswer),
+    /// A SERVFAIL or REFUSED that does answer this query ([`is_soft_error`]). A failed hop, as Go's
+    /// `sendUDP` returns it as an `rcodeResponseError`: it starts the TCP hop at once, and it is
+    /// kept, because it is what [`forward_walk`] relays if the TCP hop does no better.
+    SoftError(UpstreamAnswer),
+    /// A datagram from the wrong source, or one that does not echo the question we asked. It is
+    /// not an answer, and it does not start the TCP hop either — see [`race_udp_and_tcp`].
+    Unmatched(UpstreamAnswer),
+    /// Nothing usable came back.
+    Failed,
+}
+
+/// Read the UDP hop's `(source address, datagram)` as a [`UdpOutcome`].
+fn classify_udp(
+    upstream: SocketAddr,
+    query: &[u8],
+    got: Option<(SocketAddr, Vec<u8>)>,
+) -> UdpOutcome {
+    let Some((from, resp)) = got else {
+        return UdpOutcome::Failed;
+    };
+    let answer = UpstreamAnswer {
+        from,
+        resp,
+        via: UpstreamTransport::Udp,
+    };
+    // This repeats `forward_walk`'s check rather than moving it — the answer still goes back
+    // unfiltered — so that an off-path injector cannot conscript this node into connecting to a
+    // resolver by spraying forged `TC` datagrams it could never have matched the question of.
+    if answer.from.ip() != upstream.ip() || !response_matches_query(query, &answer.resp) {
+        return UdpOutcome::Unmatched(answer);
+    }
+    // The RCODE is read before the TC bit, as Go's `sendUDP` returns on it before `firstUDP` ever
+    // looks for truncation: a truncated SERVFAIL is a SERVFAIL.
+    if is_soft_error(&answer.resp) {
+        UdpOutcome::SoftError(answer)
+    } else if did_not_fit_the_datagram(&answer.resp) {
+        UdpOutcome::Truncated(answer)
+    } else {
+        UdpOutcome::Answer(answer)
+    }
+}
+
+/// What the TCP hop produced, as the race reads it.
+enum TcpOutcome {
+    /// A good answer: it wins the race.
+    Answer(UpstreamAnswer),
+    /// A SERVFAIL or REFUSED that answers this query: a failed hop, as Go's `sendTCP` returns it as
+    /// an `rcodeResponseError`, kept for [`forward_walk`] as the UDP one is.
+    SoftError(UpstreamAnswer),
+    /// Nothing usable came back — including a message that does not answer this query.
+    Failed,
+}
+
+/// Close out a race no hop won. `failure` is what the hops failed with; `unmatched` is a datagram
+/// the UDP hop brought that does not answer the query, which goes back for [`forward_walk`] to
+/// discard, as it always has — unless a hop failed with a soft error, whose bytes the walk may
+/// relay and which the discard would throw away.
+fn race_lost(
+    failure: UpstreamFailure,
+    unmatched: Option<UpstreamAnswer>,
+) -> Result<UpstreamAnswer, UpstreamFailure> {
+    match unmatched {
+        Some(datagram) if failure.first_soft.is_none() => Ok(datagram),
+        _ => Err(failure),
+    }
+}
+
+/// The race [`ask_upstream`] runs, over the two hops as plain futures: `udp` returns the
+/// `(source address, datagram)` of the UDP hop, `tcp` the message body of the TCP hop. `tcp` is
+/// only called when the TCP hop actually starts, so "was a TCP connection opened" is "was `tcp`
+/// called".
+///
+/// The shape is Go's `Race.Start`, with the UDP hop's result classified as `firstUDP` classifies
+/// it and the TCP hop's as `sendTCP` does:
+///
+/// 1. The UDP hop starts at once. For a [`ClientTransport::Udp`] client it runs alone for
+///    [`UDP_RACE_TIMEOUT`]; if it settles inside that window, its answer is returned, except that a
+///    **failed** hop starts TCP straight away (Go closes `startFallback`) — a SERVFAIL or REFUSED
+///    being one — and a **truncated** one does too (Go's `truncatedResponseError`).
+/// 2. Otherwise — the head start ran out, or the client asked over TCP and there is none — the TCP
+///    hop starts and both run. The first good answer wins; a hop that fails leaves the race to the
+///    other; a truncated UDP answer is held and returned only if TCP does not produce one.
+///
+/// When neither hop answers, the result is an [`UpstreamFailure`] holding every soft error the
+/// hops brought back, in the order they settled — Go's `errors.Join` of the two hops' errors. A
+/// held truncated answer beats it, as Go's `send` returns a `truncatedResponseError` it finds in the
+/// joined error in place of the error.
+///
+/// A datagram that does not match the query ([`UdpOutcome::Unmatched`]) is the one divergence in
+/// how a failed UDP hop is treated. Go's `sendUDP` turns a transaction-id mismatch into an error,
+/// which starts the TCP hop at once; here it never *starts* the TCP hop, so a forged datagram buys
+/// no connection that silence would not have bought anyway. If the TCP hop is already running it
+/// is still waited for, and if it is not the datagram is handed on for [`forward_walk`] to discard,
+/// as it always was.
+///
+/// Split from the sockets for the same reason [`forward_walk`] is: the decision — when TCP starts,
+/// which answer wins — is the part that can regress silently, and here it is testable without a
+/// netstack.
+async fn race_udp_and_tcp<UdpFut, TcpFut>(
+    upstream: SocketAddr,
+    query: &[u8],
+    client: ClientTransport,
+    retry: TcpRetry,
+    udp: impl FnOnce() -> UdpFut,
+    tcp: impl FnOnce() -> TcpFut,
+) -> Result<UpstreamAnswer, UpstreamFailure>
+where
+    UdpFut: std::future::Future<Output = Option<(SocketAddr, Vec<u8>)>>,
+    TcpFut: std::future::Future<Output = Option<Vec<u8>>>,
+{
+    // The TCP hop's message as the race reads it. A message that does not echo this query is no
+    // more use than no message at all: `forward_walk` discards it either way. The difference is
+    // what it costs on the way, because the hop that loses this race is dropped unfinished: let a
+    // mismatched message win and the UDP answer it beat is gone, and a query that would have
+    // resolved resolves as SERVFAIL. So it is scored as a failed hop, which leaves the race to UDP
+    // — pending, or held truncated — exactly as a connect error would.
+    let over_tcp = |got: Option<Vec<u8>>| {
+        let Some(resp) = got else {
+            return TcpOutcome::Failed;
+        };
+        if !response_matches_query(query, &resp) {
+            tracing::debug!(%upstream, "magic dns dropping mismatched tcp response");
+            return TcpOutcome::Failed;
+        }
+        let answer = UpstreamAnswer {
+            // The TCP peer is the resolver we connected to, by construction of the handshake, so
+            // the source address is `upstream` itself and `forward_walk`'s source check passes on
+            // a fact rather than on a claim in a datagram header.
+            from: upstream,
+            resp,
+            via: UpstreamTransport::Tcp,
+        };
+        if is_soft_error(&answer.resp) {
+            TcpOutcome::SoftError(answer)
+        } else {
+            TcpOutcome::Answer(answer)
+        }
+    };
+    // The UDP hop has failed — `failure` is how, `unmatched` any datagram it brought that does not
+    // answer the query — and the race is the TCP hop's.
+    let then_tcp = |mut failure: UpstreamFailure,
+                    unmatched: Option<UpstreamAnswer>,
+                    got: Option<Vec<u8>>| match over_tcp(got) {
+        TcpOutcome::Answer(answer) => Ok(answer),
+        TcpOutcome::SoftError(soft) => {
+            failure.note(soft);
+            race_lost(failure, unmatched)
+        }
+        TcpOutcome::Failed => race_lost(failure, unmatched),
+    };
+    // The TCP hop has failed — `failure` is how — or is not in the race at all, and the race is the
+    // UDP hop's, whatever it brings: a truncated answer included, which Go returns in place of the
+    // error.
+    let then_udp =
+        |mut failure: UpstreamFailure, got: Option<(SocketAddr, Vec<u8>)>| match classify_udp(
+            upstream, query, got,
+        ) {
+            UdpOutcome::Answer(answer) | UdpOutcome::Truncated(answer) => Ok(answer),
+            UdpOutcome::SoftError(soft) => {
+                failure.note(soft);
+                Err(failure)
+            }
+            UdpOutcome::Unmatched(datagram) => race_lost(failure, Some(datagram)),
+            UdpOutcome::Failed => Err(failure),
+        };
+    // A truncated UDP answer is held while the TCP hop retries it; anything short of a TCP answer
+    // — a failed hop, a mismatched message, a SERVFAIL or REFUSED — returns the held answer.
+    let retry_truncated = |truncated: UpstreamAnswer, got: Option<Vec<u8>>| match over_tcp(got) {
+        TcpOutcome::Answer(answer) => answer,
+        TcpOutcome::SoftError(_) | TcpOutcome::Failed => {
+            tracing::debug!(
+                %upstream,
+                "magic dns upstream tcp hop failed, relaying the udp answer"
+            );
+            truncated
+        }
+    };
+
+    let udp = udp();
+    if retry == TcpRetry::Disabled {
+        // Control said no (`dns-forwarder-disable-tcp-retries`): the TCP hop never runs, on any
+        // arm, so whatever UDP gives us — an answer, truncated or not, a soft error, or nothing —
+        // is the whole result.
+        return then_udp(UpstreamFailure::default(), udp.await);
+    }
+    let mut udp = std::pin::pin!(udp);
+
+    // Step 1: the UDP hop's head start. A TCP client gets none.
+    if client == ClientTransport::Udp {
+        let settled = tokio::select! {
+            biased;
+            got = &mut udp => Some(classify_udp(upstream, query, got)),
+            () = tokio::time::sleep(UDP_RACE_TIMEOUT) => None,
+        };
+        match settled {
+            Some(UdpOutcome::Answer(answer) | UdpOutcome::Unmatched(answer)) => {
+                return Ok(answer);
+            }
+            Some(UdpOutcome::Truncated(truncated)) => {
+                tracing::debug!(%upstream, "magic dns upstream answer truncated, retrying over tcp");
+                return Ok(retry_truncated(truncated, tcp().await));
+            }
+            Some(UdpOutcome::SoftError(soft)) => {
+                tracing::debug!(
+                    %upstream,
+                    rcode = response_rcode(&soft.resp),
+                    "magic dns upstream udp soft error, trying tcp"
+                );
+                return then_tcp(UpstreamFailure::soft(soft), None, tcp().await);
+            }
+            Some(UdpOutcome::Failed) => {
+                tracing::debug!(%upstream, "magic dns upstream udp hop failed, trying tcp");
+                return then_tcp(UpstreamFailure::default(), None, tcp().await);
+            }
+            None => {
+                tracing::debug!(%upstream, "magic dns upstream udp hop slow, racing tcp");
+            }
+        }
+    }
+
+    // Step 2: both hops run; the first good answer wins.
+    let mut tcp = std::pin::pin!(tcp());
+    tokio::select! {
+        biased;
+        got = &mut udp => match classify_udp(upstream, query, got) {
+            UdpOutcome::Answer(answer) => Ok(answer),
+            UdpOutcome::Truncated(held) => Ok(retry_truncated(held, tcp.await)),
+            UdpOutcome::SoftError(soft) => {
+                then_tcp(UpstreamFailure::soft(soft), None, tcp.await)
+            }
+            UdpOutcome::Unmatched(held) => {
+                then_tcp(UpstreamFailure::default(), Some(held), tcp.await)
+            }
+            UdpOutcome::Failed => then_tcp(UpstreamFailure::default(), None, tcp.await),
+        },
+        got = &mut tcp => match over_tcp(got) {
+            TcpOutcome::Answer(answer) => Ok(answer),
+            TcpOutcome::SoftError(soft) => then_udp(UpstreamFailure::soft(soft), udp.await),
+            TcpOutcome::Failed => then_udp(UpstreamFailure::default(), udp.await),
+        },
+    }
+}
+/// Whether `msg` is an upstream answer that did not fit the datagram it came in — the thing the TCP
+/// retry exists for. Two ways to be one, and Go's forwarder retries on both:
+///
+/// - The resolver said so: the `TC` bit, header byte 2, bit `0x02` (RFC 1035 §4.1.1).
+/// - It is longer than this forwarder will relay in one datagram ([`MAX_UPSTREAM_RESPONSE`]), so
+///   [`cap_response`] is about to cut it and set `TC` itself. That is the same "did not fit" Go
+///   detects by reading `sendUDP` into a `maxResponseBytes+1` buffer and then setting `TC` on the
+///   reply it returns — which is the very bit its caller then tests. Retrying on it here keeps the
+///   one deliverable oversize datagram the netstack's 4096-byte receive ring can hand us from being
+///   a name that resolves only as a cut answer.
+///
+/// A message too short to hold a header is neither — it is garbage, and [`forward_walk`] discards
+/// it.
+fn did_not_fit_the_datagram(msg: &[u8]) -> bool {
+    msg.len() > MAX_UPSTREAM_RESPONSE || msg.get(2).is_some_and(|flags_hi| flags_hi & 0x02 != 0)
+}
+
+/// The UDP hop: one `0.0.0.0:0` overlay socket, one datagram out, the first datagram back as
+/// `(source address, bytes)`. `None` on bind/send/recv failure, [`UPSTREAM_TIMEOUT`], or an empty
+/// datagram.
+async fn ask_upstream_udp(
+    channel: &Channel,
+    upstream: SocketAddr,
+    query: &[u8],
+) -> Option<(SocketAddr, Vec<u8>)> {
+    let socket = match channel
+        .udp_bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(error = %e, %upstream, "magic dns upstream bind failed");
+            return None;
+        }
+    };
+
+    if let Err(e) = socket.send_to(upstream, query).await {
+        tracing::warn!(error = %e, %upstream, "magic dns upstream send failed");
+        return None;
+    }
+
+    match timeout(UPSTREAM_TIMEOUT, socket.recv_from_bytes()).await {
+        Ok(Ok((from, resp))) if !resp.is_empty() => Some((from, resp.to_vec())),
+        Ok(Ok(_)) => None,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, %upstream, "magic dns upstream recv failed");
+            None
+        }
+        Err(_) => {
+            tracing::debug!(%upstream, "magic dns upstream timed out");
+            None
+        }
+    }
+}
+
+/// The TCP hop: connect to `upstream` over the overlay from `0.0.0.0:0` and exchange one
+/// length-prefixed message (RFC 1035 §4.2.2). `None` on any failure — connect refused, framing
+/// error, EOF, or [`UPSTREAM_TIMEOUT`] over the whole exchange — which leaves [`race_udp_and_tcp`]
+/// with whatever the UDP hop brings, a truncated answer included.
+///
+/// The timeout covers connect **and** transfer together, so a resolver that accepts the connection
+/// and then stalls cannot hold the forward open for longer than a resolver that never answers at
+/// all.
+async fn ask_upstream_tcp(
+    channel: &Channel,
+    upstream: SocketAddr,
+    query: &[u8],
+) -> Option<Vec<u8>> {
+    let local = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+    let exchange = async {
+        let mut stream = channel
+            .tcp_connect(local, upstream)
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        tcp_exchange(&mut stream, query).await
+    };
+
+    match timeout(UPSTREAM_TIMEOUT, exchange).await {
+        Ok(Ok(resp)) if !resp.is_empty() => Some(resp),
+        Ok(Ok(_)) => None,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, %upstream, "magic dns upstream tcp retry failed");
+            None
+        }
+        Err(_) => {
+            tracing::debug!(%upstream, "magic dns upstream tcp retry timed out");
+            None
+        }
+    }
+}
+
+/// Write `query` and read one response on `stream`, both under the two-byte big-endian length
+/// prefix DNS-over-TCP frames messages with (RFC 1035 §4.2.2).
+///
+/// Generic over the stream so the framing that actually ships is the framing the tests exercise,
+/// without standing up a netstack — the same reason `dns_over_tcp::serve_conn`, which is this
+/// framing read from the other end, is generic.
+///
+/// The prefix and the query go out in **one** write, as RFC 7766 §8 asks, so the length does not
+/// leave as its own two-byte segment ahead of the body. The response allocation is bounded by the
+/// prefix itself: at most 64 KiB, which is every DNS message that can be framed at all.
+async fn tcp_exchange<S>(stream: &mut S, query: &[u8]) -> std::io::Result<Vec<u8>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let len = u16::try_from(query.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "query too long to frame over tcp",
+        )
+    })?;
+    let mut framed = Vec::with_capacity(2 + query.len());
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(query);
+    stream.write_all(&framed).await?;
+    stream.flush().await?;
+
+    let mut len_buf = [0u8; 2];
+    stream.read_exact(&mut len_buf).await?;
+    let len = usize::from(u16::from_be_bytes(len_buf));
+    if len == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "zero-length dns response over tcp",
+        ));
+    }
+    let mut resp = vec![0u8; len];
+    stream.read_exact(&mut resp).await?;
+    Ok(resp)
+}
+
+/// Walk `upstreams` in order, asking `ask` for each one's answer, and decide which response the
+/// client gets. [`forward_query`] is the only caller; `ask` is its overlay socket exchange
+/// ([`ask_upstream`]).
+///
+/// **REFUSED and SERVFAIL are soft errors, not answers** ([`is_soft_error`]). An upstream that
+/// answers `REFUSED` (RCODE 5) or `SERVFAIL` (RCODE 2) — on both of [`ask_upstream`]'s hops, since
+/// a soft error over UDP is first retried over TCP to the same resolver — does not end the forward:
+/// the walk continues to the next upstream, and how the first failure looked is remembered for when
+/// the list is exhausted with nothing better. Otherwise a broken or misconfigured resolver that
+/// refuses instantly beats a healthy one still doing the work, and the stub resolver is handed the
+/// refusal as though it were the answer — complete DNS failure exactly where a split-DNS route or a
+/// fallback list names more than one resolver, which is the shape control commonly pushes. Every
+/// other RCODE — including NXDOMAIN, which is a real answer — ends the walk on the spot.
+///
+/// The caller supplies `fallback` (a SERVFAIL response for a forwarded off-tailnet name — an
+/// all-upstream failure is a soft "couldn't resolve", not a cacheable non-existence, matching Go
+/// forwarder.go:1297-1307). Keeping it caller-supplied means this fn is rcode-agnostic. When every
+/// upstream failed, the client gets an upstream's own bytes — which can carry an RFC 8914 extended
+/// DNS error saying *why* it failed — in exactly the two cases Go's `forwardWithDestChan` relays
+/// them (net/dns/resolver/forwarder.go @ e2ed432399c9b0fda7aa14e9eb27784d2d893c55, `firstErr` /
+/// `sawNonRefused`, lines 1309-1383):
+///
+/// - **every** upstream was refused: the first failure's first soft error is relayed;
+/// - otherwise, the first failure's first soft error is relayed only if it is a SERVFAIL.
+///
+/// Anything else gets `fallback`. So a REFUSED followed by a SERVFAIL, or by an upstream that never
+/// answered, is a SERVFAIL — the refusal describes one resolver's policy, not why the forward as a
+/// whole failed. "Never answered" is every upstream that timed out, errored, or only ever sent
+/// datagrams the anti-poisoning check discarded; it counts as a failure that is not a refusal, as
+/// Go's transport errors (and its transaction-id mismatch) do.
+///
+/// An upstream's failure is both of its hops together ([`UpstreamFailure`]), read the way Go reads
+/// the joined error its race returns: the upstream *was refused* when either hop was answered
+/// REFUSED (`errors.Is(err, errRefused)`), and its soft error is whichever hop's settled first
+/// (`errors.AsType[rcodeResponseError]`). So a SERVFAIL over UDP and a REFUSED over TCP is a
+/// refusal whose relayed bytes are the SERVFAIL, as it is in Go.
+/// "First" upstream is the walk's order here; Go takes it by arrival, since it asks every resolver
+/// at once.
+///
+/// Every relayed answer goes through [`cap_response`], which caps it at [`MAX_UPSTREAM_RESPONSE`]
+/// unless it was TCP end to end, and — for a [`ClientTransport::Udp`] client — marks it truncated
+/// when it exceeds what `query` advertised it can receive. That is why an [`UpstreamAnswer`] carries
+/// the hop it arrived over all the way to here: the walk never inspects it, it only hands it on. A
+/// relayed soft error does not: Go hands it back as it was read ([`relay_soft_error`]).
+async fn forward_walk<F, Fut>(
+    upstreams: &[SocketAddr],
+    query: &[u8],
+    fallback: Vec<u8>,
+    client: ClientTransport,
+    mut ask: F,
+) -> Vec<u8>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = Result<UpstreamAnswer, UpstreamFailure>>,
+{
+    // How the first failing upstream failed: Go's `firstErr`.
+    let mut first_failure: Option<UpstreamFailure> = None;
+    // Whether any upstream failed other than by being refused: Go's `sawNonRefused`.
+    let mut saw_non_refused = false;
+
+    for upstream in upstreams {
+        let failure = match ask(*upstream).await {
+            // Anti-poisoning: only accept a datagram that came from the upstream we queried and
+            // whose DNS header matches this query (same transaction id, QR=response bit set). An
+            // off-path injector racing the real answer is otherwise relayed straight back to the
+            // stub resolver as authoritative — and this check runs FIRST, so an injected refusal is
+            // not even eligible to become the soft error a fully-refused forward ends up relaying.
+            Ok(UpstreamAnswer { from, resp, .. })
+                if from.ip() != upstream.ip() || !response_matches_query(query, &resp) =>
+            {
+                tracing::debug!(%upstream, %from, "magic dns dropping unsolicited/mismatched response");
+                UpstreamFailure::default()
+            }
+            // [`ask_upstream`] hands soft errors back as failures, but a soft error is not an
+            // answer however it arrives.
+            Ok(answer) if is_soft_error(&answer.resp) => UpstreamFailure::soft(answer),
+            Ok(UpstreamAnswer { resp, via, .. }) => return cap_response(query, resp, client, via),
+            Err(failure) => failure,
+        };
+
+        // A failure is not an answer: note how the first one looked and give the remaining
+        // upstreams their turn.
+        tracing::debug!(
+            %upstream,
+            refused = failure.refused,
+            rcode = failure.first_soft.as_ref().and_then(|soft| response_rcode(&soft.resp)),
+            "magic dns upstream failed, trying the next upstream"
+        );
+        saw_non_refused |= !failure.refused;
+        first_failure.get_or_insert(failure);
+    }
+
+    // Nothing better arrived. Relay an upstream's own bytes (extended DNS error and all) only where
+    // Go does: the first failure's soft error when every upstream was refused, or when that soft
+    // error is itself a SERVFAIL. A refusal mixed with any other failure, or nobody answering, is
+    // `fallback`.
+    match first_failure.and_then(|failure| failure.first_soft) {
+        Some(soft) if !saw_non_refused || response_rcode(&soft.resp) == Some(RCODE_SERVFAIL) => {
+            relay_soft_error(soft, client)
+        }
+        _ => fallback,
+    }
+}
+
+/// An upstream's own SERVFAIL or REFUSED, as [`forward_walk`] relays it when the forward failed.
+///
+/// Go relays `rcodeResponseError.res` as it was read. `sendUDP` and `sendTCP` return it from their
+/// RCODE switch, ahead of the `TC` fix-up, `checkResponseSizeAndSetTC` and `clampEDNSSize` that an
+/// answer goes through, and neither `forwardWithDestChan` nor `Resolver.Query` size-checks it
+/// afterwards (net/dns/resolver/forwarder.go and tsdns.go @
+/// `e2ed432399c9b0fda7aa14e9eb27784d2d893c55`). So, unlike [`cap_response`], this never sets `TC`
+/// — not for the client's advertised EDNS size, and not for anything else.
+///
+/// The one bound it keeps is [`MAX_UPSTREAM_RESPONSE`], applied without `TC`, to a response that
+/// crosses a datagram. Over the UDP hop that bound is Go's own: `sendUDP` cuts what it read to
+/// `maxResponseBytes` before it looks at the RCODE. Fetched over TCP for a UDP client, it is this
+/// node's datagram bound; Go would send the message whole.
+fn relay_soft_error(soft: UpstreamAnswer, client: ClientTransport) -> Vec<u8> {
+    let UpstreamAnswer { mut resp, via, .. } = soft;
+    let crosses_a_datagram = client == ClientTransport::Udp || via == UpstreamTransport::Udp;
+    if crosses_a_datagram && resp.len() > MAX_UPSTREAM_RESPONSE {
+        resp.truncate(MAX_UPSTREAM_RESPONSE);
+    }
+    resp
+}
+
+/// Run the receive/answer loop for the bound socket until it (or the netstack) goes away.
+///
+/// Authoritative answers are sent inline. Forwarded queries are handled on spawned tasks (each
+/// cloning the overlay `channel`) so a slow upstream never blocks other queries.
+async fn serve(
+    socket: netstack::netsock::UdpSocket,
+    rx: watch::Receiver<Arc<DnsView>>,
+    channel: Channel,
+) {
+    let socket = Arc::new(socket);
+    let mut forwards = JoinSet::new();
+    // Bounds concurrent in-flight forwards (see `MAX_INFLIGHT_FORWARDS`); a permit is held for the
+    // lifetime of each spawned forward task and released on completion.
+    let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_FORWARDS));
+    loop {
+        let (src, buf) = match socket.recv_from_bytes().await {
+            Ok(pkt) => pkt,
+            Err(e) => {
+                tracing::warn!(error = %e, "magic dns socket recv failed, stopping responder");
+                return;
+            }
+        };
+
+        // Read the freshest view per packet.
+        let view = rx.borrow().clone();
+
+        match decide(&view, &buf) {
+            // Malformed query: drop silently.
+            None => continue,
+            Some(Decision::Reply(resp)) => {
+                // Upstream runs the same size check on a locally-composed answer as on a forwarded
+                // one (Go `Resolver.Query` calls `checkResponseSizeAndSetTC` right after `respond`).
+                // An authoritative answer is capped at 512 bytes, but a client that advertised less
+                // than that is still owed the `TC` bit.
+                let resp = check_response_size_and_set_tc(&buf, resp, ClientTransport::Udp);
+                if let Err(e) = socket.send_to(src, &resp).await {
+                    tracing::warn!(error = %e, %src, "magic dns response send failed");
+                }
+            }
+            Some(Decision::Forward {
+                upstreams,
+                query,
+                servfail,
+                recursive,
+            }) => {
+                // A recursive forward is eligible for exit-node DoH delegation; a split-DNS route
+                // always stays on its configured upstreams. Decide the plan against the current
+                // view so a query routed while an exit node is active egresses from that exit node.
+                let plan = forward_plan(&view, upstreams, recursive);
+                // Fail closed at the in-flight cap: drop the query (the stub resolver retries or
+                // times out) rather than spawn an unbounded task that pins an overlay socket for up
+                // to UPSTREAM_TIMEOUT. The permit is moved into the task as a named `_permit` binding
+                // (NOT `let _ =`, which would drop it immediately) so it is released only when the
+                // task body completes.
+                let Ok(permit) = inflight.clone().try_acquire_owned() else {
+                    tracing::warn!(
+                        %src,
+                        max = MAX_INFLIGHT_FORWARDS,
+                        "magic dns drop: at max in-flight forwarded queries"
+                    );
+                    continue;
+                };
+                let socket = socket.clone();
+                let channel = channel.clone();
+                // Read the retry switch off the same view this query was decided against, before
+                // the spawn takes the query away from it.
+                let retry = view.upstream_tcp_retry();
+                forwards.spawn(async move {
+                    let _permit = permit;
+                    let resp = match plan {
+                        RecursivePlan::Udp(upstreams) => {
+                            forward_query(
+                                &channel,
+                                &upstreams,
+                                &query,
+                                servfail,
+                                ClientTransport::Udp,
+                                retry,
+                            )
+                            .await
+                        }
+                        RecursivePlan::Doh(doh_addr) => {
+                            crate::peerapi_doh::forward_doh(
+                                &channel,
+                                doh_addr,
+                                &query,
+                                servfail,
+                                ClientTransport::Udp,
+                            )
+                            .await
+                        }
+                    };
+                    if let Err(e) = socket.send_to(src, &resp).await {
+                        tracing::warn!(error = %e, %src, "magic dns forwarded response send failed");
+                    }
+                });
+            }
+        }
+
+        // Reap finished forward tasks without blocking. The unreaped completed-handle backlog is
+        // bounded by MAX_INFLIGHT_FORWARDS (a task spawns only after acquiring a permit, and there
+        // are at most that many), so this bounds JoinSet memory too — not just the reap cadence.
+        while forwards.try_join_next().is_some() {}
+    }
+}
+
+/// The MagicDNS responder actor.
+///
+/// Subscribes to control state (for the DNS config + self node) and peer state (for the peer
+/// database), keeping a [`DnsView`] that the spawned answer loop reads for every query.
+///
+/// The peerAPI server task it owns also needs the live packet filter for its DoH source gate. That
+/// one does **not** arrive on the bus: the `Args` carry a
+/// [`LiveFilterRx`](crate::packetfilter::LiveFilterRx) written by the packet-filter updater itself,
+/// because a fail-closed gate cannot use a lossy transport — see that alias for the two ways the bus
+/// loses a filter, and what each one costs the gate.
+pub struct MagicDnsActor {
+    /// Keeps the socket-serving task alive for the lifetime of the actor.
+    _joinset: JoinSet<()>,
+    /// The latest view, shared with the answer loop.
+    view_tx: watch::Sender<Arc<DnsView>>,
+    /// The runtime [`Env`], retained so each view rebuild (the `StateUpdate` / `PeerState` handlers)
+    /// can re-read the live [`Env::accept_dns`] cell. Unlike `enable_ipv6` (snapshotted once at
+    /// spawn), `accept_dns` is runtime-settable via `Device::set_accept_dns`, so it must be read at
+    /// rebuild time — not captured once — for a toggle to reach the served view.
+    env: Env,
+    /// The overlay channel, retained so the [`Query`] handler can run a query through the same
+    /// forward path the serve loop uses ([`forward_query`] / [`forward_doh`], both binding
+    /// `0.0.0.0:0` on this channel — never a host socket).
+    channel: Channel,
+}
+
+/// A programmatic DNS query routed through the live MagicDNS responder (the `100.100.100.100` path),
+/// for [`Device::query_dns`](crate::Device::query_dns). The handler synthesizes a query packet and
+/// drives it through the exact same [`decide`]/forward logic as an on-the-wire query, so the result
+/// (and its anti-leak posture) matches what a tailnet client would observe.
+pub struct Query {
+    /// The canonical name to resolve (e.g. `example.com`, no trailing dot).
+    pub name: String,
+    /// The DNS query type (`1`=A, `28`=AAAA, `12`=PTR, or any other RFC 1035 TYPE).
+    pub qtype: u16,
+}
+
+/// The outcome of a `Query`: the raw DNS response bytes, the RCODE, and which upstream resolvers
+/// (if any) were consulted. The response is returned as raw bytes (matching Go `LocalClient.QueryDNS`)
+/// rather than parsed records — this fork's wire codec has no answer-record decoder.
+///
+/// (`Query` is the crate-internal actor message; not linked here as it is a private item — a
+/// `pub` doc cannot intra-doc-link to it without erroring under the doc-lint gate.)
+#[derive(Debug, Clone, kameo::Reply)]
+pub struct DnsQueryResult {
+    /// The raw DNS response datagram (header + question + any answer records).
+    pub response: Vec<u8>,
+    /// The RCODE from the response header's low 4 bits (`0`=NoError, `2`=SERVFAIL, `3`=NXDOMAIN,
+    /// `5`=Refused, …).
+    pub rcode: u8,
+    /// The upstream resolver(s) the query was forwarded to. For a UDP forward this is the candidate
+    /// list tried in order (the forwarder returns on the first that answers); for an exit-node DoH
+    /// forward it is the single DoH endpoint. Empty for a locally-answered query (an authoritative
+    /// tailnet name, a NODATA, or a fail-closed NXDOMAIN — nothing egressed).
+    pub resolvers_consulted: Vec<SocketAddr>,
+}
+
+impl kameo::Actor for MagicDnsActor {
+    type Args = (Env, Channel, crate::packetfilter::LiveFilterRx);
+    type Error = Error;
+
+    /// `filter_rx` is the live compiled packet filter for the peerAPI DoH source gate
+    /// (`peerapi_doh::dns_source_allowed`, Go `isPeerAPIDNSAllowed`), handed in from
+    /// `Runtime::spawn` rather than subscribed to here. It is deliberately not part of [`DnsView`]:
+    /// it is not DNS data and it updates on its own cadence (a netmap can carry a new filter without
+    /// a new DNS config, and the other way round).
+    async fn on_start(
+        (env, channel, filter_rx): Self::Args,
+        slf: ActorRef<Self>,
+    ) -> Result<Self, Self::Error> {
+        env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
+        env.subscribe::<Arc<PeerState>>(&slf).await?;
+        env.subscribe::<crate::route_updater::ActiveExitNode>(&slf)
+            .await?;
+
+        // Seed the view with the runtime's IPv6 gate (default off) and the current accept-dns value.
+        // Subsequent control/peer updates clone-and-modify this view: `enable_ipv6` (set once here)
+        // is preserved, while `accept_dns` is re-read live from `Env` on every rebuild (it is
+        // runtime-settable). The seed value is moot — no query is served before the first
+        // StateUpdate — but seeding it keeps the pre-update view internally consistent.
+        let (view_tx, view_rx) = watch::channel(Arc::new(DnsView {
+            enable_ipv6: env.enable_ipv6,
+            accept_dns: env.accept_dns(),
+            ..DnsView::default()
+        }));
+
+        let mut joinset = JoinSet::new();
+
+        // Bind the MagicDNS socket. If the bind fails we still start (fail closed: the actor just
+        // never answers anything) so a transient bind error doesn't take down the runtime.
+        let addr = SocketAddr::from((MAGIC_DNS_IP, MAGIC_DNS_PORT));
+        match channel.udp_bind(addr).await {
+            Ok(socket) => {
+                tracing::debug!(%addr, "magic dns responder bound");
+                joinset.spawn(serve(socket, view_rx.clone(), channel.clone()));
+            }
+            Err(e) => {
+                tracing::error!(error = %e, %addr, "magic dns udp bind failed; responder inert");
+            }
+        }
+
+        // When this node advertises a peerAPI port, run the single peerAPI server on the same shared
+        // view. It routes `/dns-query` to the exit-node DoH handler (recursive resolution gated by
+        // `forward_exit_egress`, see `peerapi_doh`) and `/v0/put/<name>` to the Taildrop receive
+        // handler when a store is configured (access-gated, fail-closed, see `peerapi`).
+        if let Some(port) = env.peerapi_port {
+            let channel = channel.clone();
+            let view_rx = view_rx.clone();
+            let forward_exit_egress = env.forward_exit_egress;
+            let taildrop = env.taildrop_store.clone();
+            let funnel_ingress = env.funnel_ingress.clone();
+            joinset.spawn(crate::peerapi::serve(
+                channel,
+                port,
+                view_rx,
+                filter_rx,
+                forward_exit_egress,
+                env.exit_host_resolver(),
+                taildrop,
+                funnel_ingress,
+            ));
+        }
+
+        Ok(Self {
+            _joinset: joinset,
+            view_tx,
+            env,
+            channel,
+        })
+    }
+}
+
+/// A bare SERVFAIL response header for a [`Query`] whose name could not be encoded into a
+/// well-formed query (a non-ASCII label or an over-255-byte name). A 12-byte header with QR=1 (this
+/// is a response) and RCODE=2 (server failure); no question or answer section (we never produced a
+/// parseable question). Lets `query_dns` return a definite, honest RCODE instead of an empty buffer
+/// that would read back as a fabricated NoError.
+fn servfail_response() -> Vec<u8> {
+    let mut resp = vec![0u8; 12];
+    // Flags: QR=1 (byte 2, 0x80) + RCODE=2 (low nibble of byte 3). All other bits clear.
+    resp[2] = 0x80;
+    resp[3] = 0x02;
+    resp
+}
+
+impl Message<Query> for MagicDnsActor {
+    type Reply = DnsQueryResult;
+
+    async fn handle(&mut self, query: Query, _ctx: &mut Context<Self, Self::Reply>) -> Self::Reply {
+        // Synthesize a query packet and drive it through the SAME decide/forward path the serve loop
+        // uses, against the freshest view — so the result and its anti-leak posture exactly match an
+        // on-the-wire query. The id is fixed (0): a programmatic query has no concurrent-demux need,
+        // and `response_matches_query` validates the echoed id against this same buffer.
+        //
+        // Normalize the name into labels: strip a single trailing dot (an FQDN's root marker — Go's
+        // `dnsname.ToFQDN` does the same) and drop empty labels. An empty label would otherwise encode
+        // as a lone `0x00`, identical to the QNAME root terminator, truncating the wire query and
+        // corrupting the QTYPE/QCLASS that follow.
+        let trimmed = query.name.strip_suffix('.').unwrap_or(&query.name);
+        let labels: Vec<String> = trimmed
+            .split('.')
+            .filter(|label| !label.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let qtype = match query.qtype {
+            1 => ts_dns_wire::QType::A,
+            28 => ts_dns_wire::QType::Aaaa,
+            12 => ts_dns_wire::QType::Ptr,
+            other => ts_dns_wire::QType::Other(other),
+        };
+        // Class IN (1) — the only class the responder serves authoritatively (a non-IN class still
+        // forwards via `forward_or_nodata`, matching the on-the-wire path).
+        let buf = ts_dns_wire::encode_query(0, &ts_dns_wire::Name(labels), &qtype, 1);
+
+        let view = self.view_tx.borrow().clone();
+
+        let (response, resolvers_consulted) = match decide(&view, &buf) {
+            // `decide` returns `None` only when `decode_query` rejects the buffer we just built. With
+            // the name normalized above that can still happen for a name `encode_query` accepts but
+            // `decode_query` rejects — a non-ASCII/IDN label (the caller must pass punycode) or a name
+            // whose wire form exceeds 255 bytes. Surface a SERVFAIL (RCODE 2: "could not process")
+            // rather than an empty buffer that would read back as a fabricated NoError. The serve loop
+            // silently drops here (the on-wire client times out); a programmatic caller gets a
+            // definite, honest error instead.
+            None => (servfail_response(), Vec::new()),
+            Some(Decision::Reply(resp)) => (
+                check_response_size_and_set_tc(&buf, resp, ClientTransport::Udp),
+                Vec::new(),
+            ),
+            Some(Decision::Forward {
+                upstreams,
+                query,
+                servfail,
+                recursive,
+            }) => {
+                let plan = forward_plan(&view, upstreams, recursive);
+                match plan {
+                    RecursivePlan::Udp(upstreams) => {
+                        let resp = forward_query(
+                            &self.channel,
+                            &upstreams,
+                            &query,
+                            servfail,
+                            ClientTransport::Udp,
+                            view.upstream_tcp_retry(),
+                        )
+                        .await;
+                        (resp, upstreams)
+                    }
+                    RecursivePlan::Doh(doh_addr) => {
+                        let resp = crate::peerapi_doh::forward_doh(
+                            &self.channel,
+                            doh_addr,
+                            &query,
+                            servfail,
+                            ClientTransport::Udp,
+                        )
+                        .await;
+                        // The query egressed via the exit node's DoH endpoint, not a local UDP
+                        // upstream — report the DoH address as the resolver consulted.
+                        (resp, vec![doh_addr])
+                    }
+                }
+            }
+        };
+
+        // RCODE is the low 4 bits of the second flags byte (header byte 3).
+        let rcode = response_rcode(&response).unwrap_or(0);
+
+        DnsQueryResult {
+            response,
+            rcode,
+            resolvers_consulted,
+        }
+    }
+}
+
+impl Message<Arc<ts_control::StateUpdate>> for MagicDnsActor {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        update: Arc<ts_control::StateUpdate>,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        // Re-read the live accept-dns cell on every rebuild (it is runtime-settable via
+        // `Device::set_accept_dns`); `enable_ipv6` is preserved from the seed (set once at spawn).
+        let accept_dns = self.env.accept_dns();
+        self.view_tx.send_modify(|view| {
+            let mut next = (**view).clone();
+            // Most responses are deltas that carry neither the DNS config nor the self node; keep
+            // the last ones seen rather than resetting them (Go keeps both in its netmap until a
+            // response replaces them). Resetting dropped this node's own address, which the peerAPI
+            // Host check needs, and its MagicDNS config on every delta.
+            if let Some(cfg) = &update.dns_config {
+                next.cfg = cfg.clone();
+            }
+            if let Some(node) = &update.node {
+                next.self_node = Some(node.clone());
+            }
+            next.accept_dns = accept_dns;
+            *view = Arc::new(next);
+        });
+    }
+}
+
+impl Message<Arc<PeerState>> for MagicDnsActor {
+    type Reply = ();
+
+    async fn handle(&mut self, state: Arc<PeerState>, _ctx: &mut Context<Self, Self::Reply>) {
+        // Re-read the live accept-dns cell on every rebuild: `Device::set_accept_dns` triggers a
+        // `RepublishState` that lands here, so this is the path that re-applies the gate after a
+        // runtime toggle (covers the netstack responder AND the peerAPI DoH server sharing the view).
+        let accept_dns = self.env.accept_dns();
+        self.view_tx.send_modify(|view| {
+            let mut next = (**view).clone();
+            next.peers = Some(state.peers.clone());
+            next.accept_dns = accept_dns;
+            *view = Arc::new(next);
+        });
+    }
+}
+
+impl Message<crate::route_updater::ActiveExitNode> for MagicDnsActor {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        active: crate::route_updater::ActiveExitNode,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        // Cache the active exit node's DoH endpoint so the serve loop delegates recursive queries
+        // to it. `None` (no exit node, or one that can't proxy DNS) keeps recursion local. Resolving
+        // the address here — once, from the route updater's authoritative selection — means the
+        // serve loop never re-resolves the selector.
+        let exit_doh = active.node.as_ref().and_then(|n| n.peerapi_doh_addr());
+        self.view_tx.send_modify(|view| {
+            let mut next = (**view).clone();
+            next.exit_doh = exit_doh;
+            *view = Arc::new(next);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ts_control::{StableNodeId, TailnetAddress};
+
+    use super::*;
+
+    /// Test wrapper: run [`decide`] and extract the reply bytes. These tests configure no
+    /// upstream resolvers, so an unresolved name fails closed to a `Reply` (NXDOMAIN), never a
+    /// `Forward`; a `Forward` here is a bug and panics.
+    fn answer(view: &DnsView, buf: &[u8]) -> Option<Vec<u8>> {
+        match decide(view, buf)? {
+            Decision::Reply(resp) => Some(resp),
+            Decision::Forward { .. } => panic!("unexpected forward in authoritative-only test"),
+        }
+    }
+
+    /// Build a `Node` named `host.user.ts.net` with a known v4/v6 tailnet address.
+    fn test_node() -> Node {
+        Node {
+            id: 1,
+            stable_id: StableNodeId("n1".to_string()),
+            hostname: "host".to_string(),
+            user_id: 0,
+            tailnet: Some("user.ts.net".to_string()),
+            tags: vec![],
+            addresses: vec![
+                "100.64.0.1/32".parse().unwrap(),
+                "fd7a::1/128".parse().unwrap(),
+            ],
+            tailnet_address: TailnetAddress {
+                ipv4: "100.64.0.1/32".parse().unwrap(),
+                ipv6: "fd7a::1/128".parse().unwrap(),
+            },
+            node_key: [0u8; 32].into(),
+            node_key_expiry: None,
+            expired: false,
+            online: None,
+            last_seen: None,
+            key_signature: vec![],
+            machine_key: None,
+            disco_key: None,
+            accepted_routes: vec![],
+            underlay_addresses: vec![],
+            derp_region: None,
+            cap: Default::default(),
+            cap_map: Default::default(),
+            peerapi_port: None,
+            peerapi_dns_proxy: false,
+            is_wireguard_only: false,
+            exit_node_dns_resolvers: vec![],
+            stable_tailnet_id: None,
+            peer_relay: false,
+            ssh_host_keys: vec![],
+            service_vips: Default::default(),
+            unsigned_peer_api_only: false,
+            extra: Default::default(),
+        }
+    }
+
+    /// A view with MagicDNS on and a single peer in the db.
+    fn view_with_peer() -> DnsView {
+        let mut db = PeerDb::default();
+        db.upsert(&test_node());
+
+        DnsView {
+            cfg: DnsConfig {
+                magic_dns: true,
+                search_domains: vec!["user.ts.net".to_string()],
+                ..Default::default()
+            },
+            peers: Some(Arc::new(db)),
+            self_node: None,
+            exit_doh: None,
+            enable_ipv6: false,
+            accept_dns: true,
+        }
+    }
+
+    /// Build a raw DNS query buffer for `labels` with the given id, qtype, qclass.
+    fn build_query(id: u16, labels: &[&str], qtype: u16, qclass: u16) -> Vec<u8> {
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(&id.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes()); // flags: QR=0 (query)
+        buf.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+        buf.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT
+        buf.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+        buf.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+        for label in labels {
+            buf.push(label.len() as u8);
+            buf.extend_from_slice(label.as_bytes());
+        }
+        buf.push(0); // root label
+        buf.extend_from_slice(&qtype.to_be_bytes());
+        buf.extend_from_slice(&qclass.to_be_bytes());
+        buf
+    }
+
+    /// `build_query` plus an EDNS(0) OPT record in the additional section advertising `udp_size` as
+    /// the requestor's UDP payload size (RFC 6891: root NAME, TYPE 41, CLASS = the size), in the
+    /// only shape Go's `findOPTRecord` accepts: last record in the message, version 0, `RDLEN` 0.
+    fn build_edns_query(
+        id: u16,
+        labels: &[&str],
+        qtype: u16,
+        qclass: u16,
+        udp_size: u16,
+    ) -> Vec<u8> {
+        let mut buf = build_query(id, labels, qtype, qclass);
+        buf[11] = 1; // ARCOUNT = 1
+        buf.push(0); // NAME: root
+        buf.extend_from_slice(&41u16.to_be_bytes()); // TYPE: OPT
+        buf.extend_from_slice(&udp_size.to_be_bytes()); // CLASS: requestor's UDP payload size
+        buf.extend_from_slice(&0u32.to_be_bytes()); // TTL: extended rcode + flags
+        buf.extend_from_slice(&0u16.to_be_bytes()); // RDLENGTH: no options
+        buf
+    }
+
+    /// Like [`build_edns_query`] but with one EDNS option in the OPT record's RDATA, so `RDLEN` is
+    /// non-zero — the shape a stub resolver sending a DNS cookie (option code 10) produces.
+    fn build_edns_query_with_option(
+        id: u16,
+        labels: &[&str],
+        qtype: u16,
+        qclass: u16,
+        udp_size: u16,
+        option_code: u16,
+        option_data: &[u8],
+    ) -> Vec<u8> {
+        let mut buf = build_edns_query(id, labels, qtype, qclass, udp_size);
+        let rdata_len = 4 + option_data.len();
+        let rdlength_at = buf.len() - 2;
+        buf[rdlength_at..].copy_from_slice(&(rdata_len as u16).to_be_bytes());
+        buf.extend_from_slice(&option_code.to_be_bytes());
+        buf.extend_from_slice(&(option_data.len() as u16).to_be_bytes());
+        buf.extend_from_slice(option_data);
+        buf
+    }
+
+    /// Parse a response header: returns `(id, rcode, ancount)`.
+    fn parse_header(resp: &[u8]) -> (u16, u8, u16) {
+        let id = u16::from_be_bytes([resp[0], resp[1]]);
+        let flags = u16::from_be_bytes([resp[2], resp[3]]);
+        let ancount = u16::from_be_bytes([resp[6], resp[7]]);
+        (id, (flags & 0x000F) as u8, ancount)
+    }
+
+    #[test]
+    fn a_query_for_known_peer_answers_v4() {
+        let view = view_with_peer();
+        let buf = build_query(0x1234, &["host", "user", "ts", "net"], 1, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (id, rcode, ancount) = parse_header(&resp);
+        assert_eq!(id, 0x1234);
+        assert_eq!(rcode, 0, "NoError");
+        assert_eq!(ancount, 1);
+
+        // The trailing RDATA of the single A record is the peer's tailnet v4 octets.
+        let tail = &resp[resp.len() - 4..];
+        assert_eq!(tail, &[100, 64, 0, 1]);
+    }
+
+    #[test]
+    fn aaaa_query_for_known_peer_is_nodata_when_ipv6_off() {
+        // Gate OFF (default): an AAAA query for a known overlay peer must return NoError with an
+        // empty answer (NODATA) — NOT the overlay v6 address, which the IPv4-only client can't
+        // route. This is the anti-fingerprint / no-dead-connections posture.
+        let view = view_with_peer();
+        assert!(!view.enable_ipv6, "default gate is off");
+        let buf = build_query(0x5, &["host", "user", "ts", "net"], 28, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 0, "NoError (NODATA)");
+        assert_eq!(ancount, 0, "empty answer: no AAAA handed out with IPv6 off");
+    }
+
+    #[test]
+    fn a_query_still_resolves_when_ipv6_off() {
+        // Gate OFF must not touch the A (v4) path: the v4 answer is byte-for-byte unchanged.
+        let view = view_with_peer();
+        let buf = build_query(0x6, &["host", "user", "ts", "net"], 1, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 0, "NoError");
+        assert_eq!(ancount, 1);
+        let tail = &resp[resp.len() - 4..];
+        assert_eq!(tail, &[100, 64, 0, 1]);
+    }
+
+    #[test]
+    fn aaaa_query_for_known_peer_answers_v6_when_ipv6_on() {
+        // Gate ON: historical behavior — answer AAAA from the overlay v6 address.
+        let mut view = view_with_peer();
+        view.enable_ipv6 = true;
+        let buf = build_query(0x5, &["host", "user", "ts", "net"], 28, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 0, "NoError");
+        assert_eq!(ancount, 1);
+
+        let expected = "fd7a::1".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        let tail = &resp[resp.len() - 16..];
+        assert_eq!(tail, expected);
+    }
+
+    #[test]
+    fn aaaa_for_unknown_tailnet_name_is_nxdomain_not_forwarded_with_ipv6_off() {
+        // Anti-leak, unchanged by the gate: an AAAA for a name under the tailnet suffix that has no
+        // overlay match still fails closed to NXDOMAIN — never forwarded to a recursive upstream,
+        // even with resolvers configured. (Gate OFF only changes the *positive* overlay match into
+        // NODATA; a non-match still routes through `forward_or_nxdomain`.)
+        let mut db = PeerDb::default();
+        db.upsert(&test_node());
+        let view = DnsView {
+            cfg: DnsConfig {
+                magic_dns: true,
+                search_domains: vec!["user.ts.net".to_string()],
+                fallback_resolvers: vec![DnsResolver {
+                    transport: ts_control::ResolverTransport::Udp("9.9.9.9:53".parse().unwrap()),
+                    use_with_exit_node: false,
+                }],
+                ..Default::default()
+            },
+            peers: Some(Arc::new(db)),
+            self_node: None,
+            exit_doh: None,
+            enable_ipv6: false,
+            accept_dns: true,
+        };
+        let buf = build_query(0x5A, &["ghost", "user", "ts", "net"], 28, 1);
+
+        match decide(&view, &buf).expect("decides") {
+            Decision::Reply(resp) => {
+                let (_, rcode, _) = parse_header(&resp);
+                assert_eq!(rcode, 3, "NxDomain: tailnet AAAA not leaked upstream");
+            }
+            Decision::Forward { .. } => panic!("tailnet AAAA must never be forwarded"),
+        }
+    }
+
+    #[test]
+    fn bare_hostname_resolves() {
+        // The name index also stores the bare hostname.
+        let view = view_with_peer();
+        let buf = build_query(0x7, &["host"], 1, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 0);
+        assert_eq!(ancount, 1);
+    }
+
+    #[test]
+    fn unknown_off_tailnet_name_with_no_upstream_is_servfail() {
+        // An off-tailnet name with no resolver configured cannot be forwarded. Go answers SERVFAIL
+        // (a soft "couldn't resolve"), not NXDOMAIN — asserting non-existence of a real name we
+        // simply have no upstream for would poison a downstream stub's negative cache. (A *tailnet*
+        // name with no overlay match stays NXDOMAIN — see `tailnet_name_is_never_forwarded` — and a
+        // negative split-DNS route stays NXDOMAIN — see `negative_route_is_nxdomain_not_forwarded`.)
+        let view = view_with_peer();
+        let buf = build_query(0x9, &["nope", "example", "com"], 1, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(
+            rcode, 2,
+            "ServFail: off-tailnet name, nothing to forward to"
+        );
+        assert_eq!(ancount, 0);
+    }
+
+    #[test]
+    fn magic_dns_off_is_refused() {
+        // Fail closed: with MagicDNS disabled, even a known name is refused.
+        let mut view = view_with_peer();
+        view.cfg.magic_dns = false;
+        let buf = build_query(0xAB, &["host", "user", "ts", "net"], 1, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 5, "Refused");
+        assert_eq!(ancount, 0);
+    }
+
+    #[test]
+    fn accept_dns_false_refuses_otherwise_answerable_query() {
+        // The accept-dns gate (Go `CorpDNS`): with `accept_dns == false` the node ignores the
+        // tailnet DNS config, so even a known peer name that would normally answer authoritatively is
+        // REFUSED (the responder serves nothing) — mirroring Go applying an empty `dns.Config`.
+        let mut view = view_with_peer();
+        assert!(view.cfg.magic_dns, "MagicDNS itself is on");
+        view.accept_dns = false;
+        let buf = build_query(0xDD, &["host", "user", "ts", "net"], 1, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 5, "Refused: accept_dns off ⇒ serve nothing");
+        assert_eq!(ancount, 0);
+
+        // Flip accept_dns back ON (the config was never destroyed, only gated): the same query now
+        // answers authoritatively — proving the OFF→ON restore is automatic.
+        view.accept_dns = true;
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 0, "NoError: accept_dns on ⇒ the known peer answers");
+        assert_eq!(ancount, 1);
+        let tail = &resp[resp.len() - 4..];
+        assert_eq!(tail, &[100, 64, 0, 1], "the peer's tailnet v4 is served");
+    }
+
+    #[test]
+    fn default_view_serves_nothing() {
+        // The default (no dns_config seen) has magic_dns == false: fail closed.
+        let view = DnsView::default();
+        let buf = build_query(0x1, &["host", "user", "ts", "net"], 1, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, _) = parse_header(&resp);
+        assert_eq!(rcode, 5, "Refused");
+    }
+
+    #[test]
+    fn unsupported_qtype_on_tailnet_name_is_nodata_not_refused() {
+        // TXT (type 16) for a tailnet-authoritative name: the name exists but we hold no TXT, so —
+        // like Go — return NODATA (empty NOERROR), NOT REFUSED (which would make a stub abandon the
+        // resolver) and NOT NXDOMAIN (the name exists). The name is never forwarded (anti-leak).
+        let view = view_with_peer();
+        let buf = build_query(0x1, &["host", "user", "ts", "net"], 16, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 0, "NoError (NODATA), not Refused");
+        assert_eq!(ancount, 0, "no answer records (NODATA)");
+    }
+
+    #[test]
+    fn unsupported_qtype_off_tailnet_forwards_or_servfails() {
+        // A non-A/AAAA/PTR qtype for an OFF-tailnet name must be forwardable like A/AAAA — never
+        // REFUSED. With no upstream configured in this view it soft-fails to SERVFAIL (the same
+        // disposition an off-tailnet A query gets here), proving the qtype no longer short-circuits
+        // to REFUSED. HTTPS/SVCB is type 65 (the browser HTTP/3 + ECH case the old REFUSED broke).
+        let view = view_with_peer();
+        let buf = build_query(0x1, &["example", "com"], 65, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, _) = parse_header(&resp);
+        assert_eq!(
+            rcode, 2,
+            "off-tailnet, no upstream -> SERVFAIL (forwardable, not Refused)"
+        );
+    }
+
+    #[test]
+    fn unimplemented_qtype_on_tailnet_name_is_notimp() {
+        // NS (2), SOA (6), HINFO (13), AXFR (252) for a tailnet-authoritative name must answer NOTIMP
+        // (rcode 4), matching Go `resolveLocal`'s `case dns.TypeNS, dns.TypeSOA, dns.TypeAXFR,
+        // dns.TypeHINFO: return RCodeNotImplemented`. Returning NODATA (rcode 0) here was a clean
+        // fingerprint (a `dig SOA user.ts.net` answer differs from real tailscaled). The name is
+        // still never forwarded (anti-leak).
+        let view = view_with_peer();
+        for qtype in [2u16, 6, 13, 252] {
+            let buf = build_query(0x1, &["host", "user", "ts", "net"], qtype, 1);
+            let resp = answer(&view, &buf).expect("answers");
+            let (_, rcode, ancount) = parse_header(&resp);
+            assert_eq!(rcode, 4, "qtype {qtype} on a tailnet name must be NOTIMP");
+            assert_eq!(ancount, 0, "NOTIMP carries no answer records");
+        }
+    }
+
+    #[test]
+    fn unimplemented_qtype_off_tailnet_still_forwards_not_notimp() {
+        // The NOTIMP disposition is ONLY for a name we are authoritative for. An NS query for an
+        // off-tailnet name must still forward (here: SERVFAIL, no upstream) — NOT NOTIMP — exactly
+        // like the off-tailnet HTTPS/SVCB case above. Guards the NOTIMP change against over-reach.
+        let view = view_with_peer();
+        let buf = build_query(0x1, &["example", "com"], 2, 1); // NS, off-tailnet
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, _) = parse_header(&resp);
+        assert_eq!(
+            rcode, 2,
+            "off-tailnet NS -> SERVFAIL (forwardable), not NOTIMP"
+        );
+    }
+
+    #[test]
+    fn malformed_query_is_dropped() {
+        // A response (QR bit set) is not a query; we drop it (no answer).
+        let mut buf = build_query(0x1, &["host"], 1, 1);
+        buf[2] = 0x80; // set QR bit
+        assert!(answer(&view_with_peer(), &buf).is_none());
+    }
+
+    #[test]
+    fn ptr_for_known_ip_answers_fqdn() {
+        let view = view_with_peer();
+        // Reverse name for 100.64.0.1 => 1.0.64.100.in-addr.arpa
+        let buf = build_query(0x33, &["1", "0", "64", "100", "in-addr", "arpa"], 12, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 0, "NoError");
+        assert_eq!(ancount, 1);
+
+        // The PTR rdata encodes the peer's fqdn "host.user.ts.net" as length-prefixed labels.
+        let expected = {
+            let mut out = Vec::new();
+            for label in ["host", "user", "ts", "net"] {
+                out.push(label.len() as u8);
+                out.extend_from_slice(label.as_bytes());
+            }
+            out.push(0);
+            out
+        };
+        let tail = &resp[resp.len() - expected.len()..];
+        assert_eq!(tail, expected.as_slice());
+    }
+
+    #[test]
+    fn ptr_for_unknown_public_ip_off_tailnet_is_servfail() {
+        let view = view_with_peer();
+        // 9.9.9.9 is a public IP, not a known tailnet IP and not in the CGNAT reverse zone — so its
+        // reverse query is an ordinary off-tailnet name. With no upstream to forward it to, that is
+        // SERVFAIL (soft), not NXDOMAIN. (A CGNAT/ip6.arpa reverse for an unmatched tailnet IP still
+        // fails closed to NXDOMAIN as an anti-leak guard — see `ptr_for_unknown_tailnet_ip_*`.)
+        let buf = build_query(0x34, &["9", "9", "9", "9", "in-addr", "arpa"], 12, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, _) = parse_header(&resp);
+        assert_eq!(
+            rcode, 2,
+            "ServFail: off-tailnet public-IP reverse, no upstream"
+        );
+    }
+
+    #[test]
+    fn ptr_for_unknown_tailnet_ip_is_nxdomain_not_forwarded() {
+        // A view WITH an upstream resolver: an off-tailnet reverse query would forward, but a
+        // reverse query for an unmatched IP in the CGNAT range (100.64.0.0/10) must fail closed to
+        // NXDOMAIN — the probed tailnet IP must never leak upstream.
+        let mut db = PeerDb::default();
+        db.upsert(&test_node());
+        let view = DnsView {
+            cfg: DnsConfig {
+                magic_dns: true,
+                search_domains: vec!["user.ts.net".to_string()],
+                fallback_resolvers: vec![DnsResolver {
+                    transport: ts_control::ResolverTransport::Udp("9.9.9.9:53".parse().unwrap()),
+                    use_with_exit_node: false,
+                }],
+                ..Default::default()
+            },
+            peers: Some(Arc::new(db)),
+            self_node: None,
+            exit_doh: None,
+            enable_ipv6: false,
+            accept_dns: true,
+        };
+
+        // 100.64.0.9 is in CGNAT range but owned by no peer => NXDOMAIN, never a Forward.
+        let buf = build_query(0x35, &["9", "0", "64", "100", "in-addr", "arpa"], 12, 1);
+        match decide(&view, &buf).expect("decides") {
+            Decision::Reply(resp) => {
+                let (_, rcode, _) = parse_header(&resp);
+                assert_eq!(rcode, 3, "NxDomain");
+            }
+            Decision::Forward { .. } => {
+                panic!("tailnet CGNAT PTR must never be forwarded upstream")
+            }
+        }
+    }
+
+    /// Anti-leak regression for the exotic-qtype forward path: a NON-PTR query (TXT, type 16) for a
+    /// tailnet CGNAT reverse name, with an upstream configured, must STILL fail closed to NXDOMAIN —
+    /// never forward. The PTR arm guards this, but the `QType::Other` path routes through
+    /// `forward_or_nodata`, which must re-apply the reverse-zone guard or the tailnet IP leaks.
+    #[test]
+    fn exotic_qtype_for_tailnet_cgnat_reverse_is_nxdomain_not_forwarded() {
+        let mut db = PeerDb::default();
+        db.upsert(&test_node());
+        let view = DnsView {
+            cfg: DnsConfig {
+                magic_dns: true,
+                search_domains: vec!["user.ts.net".to_string()],
+                fallback_resolvers: vec![DnsResolver {
+                    transport: ts_control::ResolverTransport::Udp("9.9.9.9:53".parse().unwrap()),
+                    use_with_exit_node: false,
+                }],
+                ..Default::default()
+            },
+            peers: Some(Arc::new(db)),
+            self_node: None,
+            exit_doh: None,
+            enable_ipv6: false,
+            accept_dns: true,
+        };
+
+        // TXT (16) for a CGNAT reverse name => NXDOMAIN, never a Forward (no tailnet-IP leak).
+        let buf = build_query(0x36, &["9", "0", "64", "100", "in-addr", "arpa"], 16, 1);
+        match decide(&view, &buf).expect("decides") {
+            Decision::Reply(resp) => {
+                let (_, rcode, _) = parse_header(&resp);
+                assert_eq!(rcode, 3, "NxDomain");
+            }
+            Decision::Forward { .. } => {
+                panic!("a non-PTR query for a tailnet CGNAT reverse name must never forward")
+            }
+        }
+    }
+
+    /// Same anti-leak guard for an `ip6.arpa` reverse name under an exotic qtype: must NXDOMAIN, not
+    /// forward (revealing a tailnet ULA was probed).
+    #[test]
+    fn exotic_qtype_for_ip6_arpa_is_nxdomain_not_forwarded() {
+        let view = view_with_routes(
+            std::collections::BTreeMap::new(),
+            vec![udp("9.9.9.9:53")],
+            vec![],
+        );
+        // An ip6.arpa reverse name with a TXT (16) qtype must fail closed.
+        let buf = build_query(
+            0x37,
+            &[
+                "1", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0",
+                "a", "7", "d", "f", "ip6", "arpa",
+            ],
+            16,
+            1,
+        );
+        match decide(&view, &buf).expect("decides") {
+            Decision::Reply(resp) => {
+                let (_, rcode, _) = parse_header(&resp);
+                assert_eq!(rcode, 3, "NxDomain");
+            }
+            Decision::Forward { .. } => panic!("an ip6.arpa exotic-qtype query must never forward"),
+        }
+    }
+
+    #[test]
+    fn is_tailnet_cgnat_classifies_range() {
+        assert!(is_tailnet_cgnat("100.64.0.0".parse().unwrap()));
+        assert!(is_tailnet_cgnat("100.64.0.1".parse().unwrap()));
+        assert!(is_tailnet_cgnat("100.127.255.255".parse().unwrap()));
+        // Outside the /10:
+        assert!(!is_tailnet_cgnat("100.63.255.255".parse().unwrap()));
+        assert!(!is_tailnet_cgnat("100.128.0.0".parse().unwrap()));
+        assert!(!is_tailnet_cgnat("9.9.9.9".parse().unwrap()));
+        // The MagicDNS resolver IP 100.100.100.100 is itself inside the /10.
+        assert!(is_tailnet_cgnat("100.100.100.100".parse().unwrap()));
+    }
+
+    #[test]
+    fn response_matches_query_validates_id_and_qr() {
+        // query id 0x1234, QR=0
+        let query = build_query(0x1234, &["a", "com"], 1, 1);
+
+        // A well-formed response: same id, QR=1.
+        let mut good = query.clone();
+        good[2] |= 0x80;
+        assert!(response_matches_query(&query, &good));
+
+        // Same id but QR still 0 (not a response): rejected.
+        assert!(!response_matches_query(&query, &query));
+
+        // QR=1 but a different transaction id: rejected (off-path forgery).
+        let mut wrong_id = good.clone();
+        wrong_id[0] ^= 0xFF;
+        assert!(!response_matches_query(&query, &wrong_id));
+
+        // Too-short buffers: rejected.
+        assert!(!response_matches_query(&query, &[0u8; 2]));
+        assert!(!response_matches_query(&[0u8; 3], &good));
+    }
+
+    #[test]
+    fn self_node_resolves_when_no_peer_match() {
+        // With the peer db empty but a self node set, the self node answers for its own name.
+        let view = DnsView {
+            cfg: DnsConfig {
+                magic_dns: true,
+                search_domains: vec![],
+                ..Default::default()
+            },
+            peers: None,
+            self_node: Some(test_node()),
+            exit_doh: None,
+            enable_ipv6: false,
+            accept_dns: true,
+        };
+        let buf = build_query(0x44, &["host", "user", "ts", "net"], 1, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 0);
+        assert_eq!(ancount, 1);
+        let tail = &resp[resp.len() - 4..];
+        assert_eq!(tail, &[100, 64, 0, 1]);
+    }
+
+    #[test]
+    fn partially_qualified_name_resolves_via_search_domain() {
+        // "host.user" is not indexed directly, but the "user.ts.net" search domain qualifies it
+        // to "host.user.user.ts.net"... which does NOT match. The realistic case is "host" (bare,
+        // already indexed) and "host.user.ts.net" (fqdn). Verify a name needing suffix expansion:
+        // with search domain "ts.net" the partially-qualified "host.user" => "host.user.ts.net".
+        let mut view = view_with_peer();
+        view.cfg.search_domains = vec!["ts.net".to_string()];
+        let buf = build_query(0x55, &["host", "user"], 1, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 0, "NoError via search-domain expansion");
+        assert_eq!(ancount, 1);
+        let tail = &resp[resp.len() - 4..];
+        assert_eq!(tail, &[100, 64, 0, 1]);
+    }
+
+    #[test]
+    fn extra_record_a_answers_when_no_peer_match() {
+        // A control-pushed static A record answers for a non-peer name, fail-closed otherwise.
+        let mut view = view_with_peer();
+        view.cfg.extra_records = vec![ts_control::ExtraRecord {
+            name: "static.user.ts.net".to_string(),
+            addr: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 9)),
+        }];
+        let buf = build_query(0x77, &["static", "user", "ts", "net"], 1, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 0, "NoError from extra record");
+        assert_eq!(ancount, 1);
+        let tail = &resp[resp.len() - 4..];
+        assert_eq!(tail, &[100, 64, 0, 9]);
+    }
+
+    #[test]
+    fn extra_record_matches_query_case_insensitively() {
+        // The query name is canonicalized (lowercased) at decode time, so a mixed-case query
+        // matches a lowercase extra record.
+        let mut view = view_with_peer();
+        view.cfg.extra_records = vec![ts_control::ExtraRecord {
+            name: "static.user.ts.net".to_string(),
+            addr: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 9)),
+        }];
+        let buf = build_query(0x7A, &["Static", "User", "TS", "net"], 1, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 0, "NoError: case-insensitive match");
+        assert_eq!(ancount, 1);
+        let tail = &resp[resp.len() - 4..];
+        assert_eq!(tail, &[100, 64, 0, 9]);
+    }
+
+    #[test]
+    fn extra_record_not_expanded_by_search_domain() {
+        // Unlike peer names, an extra record is matched as an FQDN only: a bare query that would
+        // need search-domain expansion to reach the record name must NOT resolve.
+        let mut view = view_with_peer();
+        view.cfg.extra_records = vec![ts_control::ExtraRecord {
+            name: "static.user.ts.net".to_string(),
+            addr: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 9)),
+        }];
+        // "static" would only reach "static.user.ts.net" via the "user.ts.net" search domain.
+        let buf = build_query(0x7B, &["static"], 1, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, _) = parse_header(&resp);
+        // Not search-expanded → treated as the bare off-tailnet name "static", which has no upstream
+        // here, so SERVFAIL (soft). The point of the test — that the extra record is NOT reachable
+        // via search expansion — holds regardless of the failure rcode.
+        assert_eq!(
+            rcode, 2,
+            "ServFail: bare 'static' is not search-expanded to the extra record"
+        );
+    }
+
+    #[test]
+    fn extra_record_aaaa_family_is_isolated() {
+        // An A-only extra record must NOT answer an AAAA query for the same name (NxDomain).
+        let mut view = view_with_peer();
+        view.cfg.extra_records = vec![ts_control::ExtraRecord {
+            name: "v4only.user.ts.net".to_string(),
+            addr: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 9)),
+        }];
+        let buf = build_query(0x78, &["v4only", "user", "ts", "net"], 28, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, _) = parse_header(&resp);
+        assert_eq!(rcode, 3, "NxDomain: A record does not satisfy AAAA");
+    }
+
+    #[test]
+    fn extra_record_ignored_when_magic_dns_off() {
+        // Fail closed: extra records are never served while MagicDNS is disabled.
+        let mut view = view_with_peer();
+        view.cfg.magic_dns = false;
+        view.cfg.extra_records = vec![ts_control::ExtraRecord {
+            name: "static.user.ts.net".to_string(),
+            addr: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 9)),
+        }];
+        let buf = build_query(0x79, &["static", "user", "ts", "net"], 1, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, _) = parse_header(&resp);
+        assert_eq!(rcode, 5, "Refused");
+    }
+
+    /// The node attribute control sets to make every subdomain of a node resolve to it (Go
+    /// `tailcfg/nodecap`'s `NodeAttrDNSSubdomainResolve`).
+    const DNS_SUBDOMAIN_RESOLVE: &str = "dns-subdomain-resolve";
+
+    /// A view holding a single peer `host.user.ts.net` that carries the `dns-subdomain-resolve`
+    /// node attribute, so control has declared every name under it to resolve to its addresses.
+    fn view_with_subdomain_host() -> DnsView {
+        let mut node = test_node();
+        node.cap_map
+            .insert(DNS_SUBDOMAIN_RESOLVE.to_string(), vec![]);
+
+        let mut db = PeerDb::default();
+        db.upsert(&node);
+
+        let mut view = view_with_peer();
+        view.peers = Some(Arc::new(db));
+        view
+    }
+
+    #[test]
+    fn subdomain_of_a_subdomain_host_resolves_to_it() {
+        // `my.host.user.ts.net` has no record of its own; its parent `host.user.ts.net` carries the
+        // attribute, so it answers with the parent's address.
+        let view = view_with_subdomain_host();
+        let buf = build_query(0x90, &["my", "host", "user", "ts", "net"], 1, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 0, "NoError from the subdomain host");
+        assert_eq!(ancount, 1);
+        assert_eq!(&resp[resp.len() - 4..], &[100, 64, 0, 1]);
+    }
+
+    #[test]
+    fn a_multi_label_subdomain_of_a_subdomain_host_resolves() {
+        // The walk climbs every parent, not one level: `be.my.host` reaches `host` just as
+        // `my.host` does. One level of parent is not what upstream implements.
+        let view = view_with_subdomain_host();
+        let buf = build_query(0x91, &["be", "my", "host", "user", "ts", "net"], 1, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 0, "NoError: the walk is not depth-limited");
+        assert_eq!(ancount, 1);
+        assert_eq!(&resp[resp.len() - 4..], &[100, 64, 0, 1]);
+    }
+
+    #[test]
+    fn subdomain_of_a_peer_without_the_attribute_is_nxdomain() {
+        // The attribute is what turns the walk on. Without it — the default for every node — a
+        // subdomain of a peer name is still authoritatively absent.
+        let view = view_with_peer();
+        assert!(
+            !view
+                .node_by_name("host.user.ts.net")
+                .expect("peer is present")
+                .resolves_subdomains(),
+            "the plain test peer carries no node attribute"
+        );
+        let buf = build_query(0x92, &["my", "host", "user", "ts", "net"], 1, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 3, "NxDomain: no attribute, no subdomain resolution");
+        assert_eq!(ancount, 0);
+    }
+
+    #[test]
+    fn an_exact_match_beats_the_subdomain_host() {
+        // The walk is the *miss* path: a name that resolves exactly — here a control-pushed extra
+        // record — keeps its own answer, and never takes the parent's.
+        let mut view = view_with_subdomain_host();
+        view.cfg.extra_records = vec![ts_control::ExtraRecord {
+            name: "my.host.user.ts.net".to_string(),
+            addr: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 9)),
+        }];
+        let buf = build_query(0x93, &["my", "host", "user", "ts", "net"], 1, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 0, "NoError");
+        assert_eq!(ancount, 1);
+        assert_eq!(
+            &resp[resp.len() - 4..],
+            &[100, 64, 0, 9],
+            "the exact record answers, not the subdomain host's address"
+        );
+    }
+
+    #[test]
+    fn the_subdomain_walk_stops_at_the_tailnet_zone() {
+        // A node whose own FQDN *is* the search domain must not make the whole zone a wildcard:
+        // the walk stops at the zone apex rather than climbing into names we do not serve.
+        let mut zone_node = test_node();
+        zone_node.hostname = "user".to_string();
+        zone_node.tailnet = Some("ts.net".to_string());
+        zone_node
+            .cap_map
+            .insert(DNS_SUBDOMAIN_RESOLVE.to_string(), vec![]);
+        assert_eq!(zone_node.fqdn(false), "user.ts.net", "the zone apex itself");
+
+        let mut db = PeerDb::default();
+        db.upsert(&zone_node);
+        let mut view = view_with_peer();
+        view.peers = Some(Arc::new(db));
+
+        for labels in [
+            ["nothing", "user", "ts", "net"].as_slice(),
+            ["deeper", "nothing", "user", "ts", "net"].as_slice(),
+        ] {
+            let buf = build_query(0x94, labels, 1, 1);
+            let resp = answer(&view, &buf).expect("answers");
+            let (_, rcode, ancount) = parse_header(&resp);
+            assert_eq!(rcode, 3, "NxDomain: the walk stopped at {:?}", labels);
+            assert_eq!(ancount, 0);
+        }
+    }
+
+    #[test]
+    fn the_subdomain_walk_does_not_search_expand_a_bare_label() {
+        // The peer-name index also holds bare hostnames, so a peer named after a public suffix must
+        // not swallow every name under it: only a fully-qualified parent is a walk candidate. Go
+        // cannot do this at all — its resolver does no search-list expansion.
+        let mut suffix_node = test_node();
+        suffix_node.hostname = "com".to_string();
+        suffix_node
+            .cap_map
+            .insert(DNS_SUBDOMAIN_RESOLVE.to_string(), vec![]);
+
+        let mut db = PeerDb::default();
+        db.upsert(&suffix_node);
+        let mut view = view_with_peer();
+        view.peers = Some(Arc::new(db));
+
+        let buf = build_query(0x95, &["www", "example", "com"], 1, 1);
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(
+            rcode, 2,
+            "ServFail: an off-tailnet name with no upstream, NOT the peer named 'com'"
+        );
+        assert_eq!(ancount, 0, "no answer manufactured from a bare hostname");
+
+        // The qualified form of the same peer still resolves its subdomains: the bound rejects the
+        // bare label, not the subdomain host.
+        let buf = build_query(0x96, &["www", "com", "user", "ts", "net"], 1, 1);
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 0, "NoError from com.user.ts.net");
+        assert_eq!(ancount, 1);
+        assert_eq!(&resp[resp.len() - 4..], &[100, 64, 0, 1]);
+    }
+
+    #[test]
+    fn aaaa_for_a_subdomain_host_follows_the_ipv6_gate() {
+        // The subdomain answer is the parent node's address, so it takes the same AAAA gate an
+        // exact peer match does: NODATA with IPv6 off, the overlay v6 with it on.
+        let mut view = view_with_subdomain_host();
+        let buf = build_query(0x97, &["my", "host", "user", "ts", "net"], 28, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 0, "NoError (NODATA) with the gate off");
+        assert_eq!(ancount, 0);
+
+        view.enable_ipv6 = true;
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 0, "NoError");
+        assert_eq!(ancount, 1);
+        let expected = "fd7a::1".parse::<std::net::Ipv6Addr>().unwrap().octets();
+        assert_eq!(&resp[resp.len() - 16..], expected);
+    }
+
+    #[test]
+    fn a_subdomain_of_the_self_node_resolves_when_it_has_the_attribute() {
+        // The walk runs over the same name lookup the exact match uses, so the self node is a
+        // subdomain host too when control sets the attribute on it.
+        let mut self_node = test_node();
+        self_node.hostname = "me".to_string();
+        self_node
+            .cap_map
+            .insert(DNS_SUBDOMAIN_RESOLVE.to_string(), vec![]);
+
+        let mut view = view_with_peer();
+        view.peers = None;
+        view.self_node = Some(self_node);
+
+        let buf = build_query(0x98, &["a", "b", "me", "user", "ts", "net"], 1, 1);
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 0, "NoError from the self node");
+        assert_eq!(ancount, 1);
+        assert_eq!(&resp[resp.len() - 4..], &[100, 64, 0, 1]);
+    }
+
+    #[test]
+    fn non_in_class_on_tailnet_name_is_nodata_not_answered_as_in() {
+        // A CHAOS-class (3) query for a tailnet name must NOT be answered as IN (no overlay A), and
+        // must NOT be REFUSED (Go does no class check on the local path). It's an unsupported
+        // authoritative class -> NODATA (empty NOERROR), and never forwarded (tailnet name).
+        let view = view_with_peer();
+        let buf = build_query(0x66, &["host", "user", "ts", "net"], 1, 3);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(
+            rcode, 0,
+            "NoError (NODATA), not Refused and not an IN answer"
+        );
+        assert_eq!(
+            ancount, 0,
+            "must not hand out the overlay A for a non-IN class"
+        );
+    }
+
+    #[test]
+    fn non_in_class_off_tailnet_forwards_or_servfails() {
+        // A non-IN class for an OFF-tailnet name is forwardable (Go forwards it), never REFUSED.
+        // No upstream here -> SERVFAIL, proving the class gate no longer short-circuits to Refused.
+        let view = view_with_peer();
+        let buf = build_query(0x66, &["example", "com"], 1, 3);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, _) = parse_header(&resp);
+        assert_eq!(
+            rcode, 2,
+            "off-tailnet non-IN class, no upstream -> SERVFAIL, not Refused"
+        );
+    }
+
+    /// A view with MagicDNS on, the `user.ts.net` search domain, and the given split-DNS routes
+    /// + global resolvers.
+    fn view_with_routes(
+        routes: std::collections::BTreeMap<String, Vec<DnsResolver>>,
+        resolvers: Vec<DnsResolver>,
+        fallback: Vec<DnsResolver>,
+    ) -> DnsView {
+        DnsView {
+            cfg: DnsConfig {
+                magic_dns: true,
+                search_domains: vec!["user.ts.net".to_string()],
+                routes,
+                resolvers,
+                fallback_resolvers: fallback,
+                ..Default::default()
+            },
+            peers: None,
+            self_node: None,
+            exit_doh: None,
+            enable_ipv6: false,
+            accept_dns: true,
+        }
+    }
+
+    fn udp(addr: &str) -> DnsResolver {
+        DnsResolver {
+            transport: ts_control::ResolverTransport::Udp(addr.parse().unwrap()),
+            use_with_exit_node: false,
+        }
+    }
+
+    #[test]
+    fn split_dns_route_forwards_to_matching_upstream() {
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert("corp.example".to_string(), vec![udp("10.0.0.53:53")]);
+        let view = view_with_routes(routes, vec![], vec![]);
+        let buf = build_query(0x100, &["api", "corp", "example"], 1, 1);
+
+        match decide(&view, &buf).expect("decides") {
+            Decision::Forward { upstreams, .. } => {
+                assert_eq!(upstreams, vec!["10.0.0.53:53".parse().unwrap()]);
+            }
+            Decision::Reply(_) => panic!("expected forward to the split-DNS upstream"),
+        }
+    }
+
+    #[test]
+    fn exotic_qtype_off_tailnet_forwards_to_upstream() {
+        // The core of the fix: an HTTPS/SVCB (type 65) query for an off-tailnet name with a matching
+        // route must FORWARD to the upstream (verbatim), exactly like an A query would — not REFUSE
+        // and not NXDOMAIN. This is the browser HTTP/3 + ECH case the old blanket-REFUSE broke.
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert("corp.example".to_string(), vec![udp("10.0.0.53:53")]);
+        let view = view_with_routes(routes, vec![], vec![]);
+        let buf = build_query(0x102, &["api", "corp", "example"], 65, 1);
+
+        match decide(&view, &buf).expect("decides") {
+            Decision::Forward {
+                upstreams, query, ..
+            } => {
+                assert_eq!(upstreams, vec!["10.0.0.53:53".parse().unwrap()]);
+                assert_eq!(query, buf, "the exotic-qtype query is forwarded verbatim");
+            }
+            Decision::Reply(_) => {
+                panic!("an off-tailnet HTTPS-record query must forward, not reply")
+            }
+        }
+    }
+
+    #[test]
+    fn non_in_class_off_tailnet_forwards_to_upstream() {
+        // A non-IN class for an off-tailnet routed name forwards too (Go does no class check on the
+        // local path). Proves the class gate no longer short-circuits to REFUSED before routing.
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert("corp.example".to_string(), vec![udp("10.0.0.53:53")]);
+        let view = view_with_routes(routes, vec![], vec![]);
+        let buf = build_query(0x103, &["api", "corp", "example"], 1, 3);
+
+        match decide(&view, &buf).expect("decides") {
+            Decision::Forward { upstreams, .. } => {
+                assert_eq!(upstreams, vec!["10.0.0.53:53".parse().unwrap()]);
+            }
+            Decision::Reply(_) => {
+                panic!("an off-tailnet non-IN-class query must forward, not reply")
+            }
+        }
+    }
+
+    /// The local responder bounds concurrent in-flight forwards: `serve` acquires one
+    /// `MAX_INFLIGHT_FORWARDS` permit per spawned forward task and drops the query fail-closed when
+    /// the pool is exhausted (a client spraying forwardable names can't open unbounded overlay
+    /// sockets). This pins the gating semantics `serve` relies on — drained pool refuses a new
+    /// permit; releasing one restores capacity — and the cap constant itself. (The async `serve`
+    /// loop has no netstack-free test seam, so the semaphore behavior is exercised directly here, the
+    /// same `Arc<Semaphore>::try_acquire_owned` the loop uses.)
+    #[test]
+    fn forward_inflight_cap_fails_closed_when_saturated() {
+        use std::sync::Arc;
+
+        use tokio::sync::Semaphore;
+
+        let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_FORWARDS));
+
+        // Drain every permit (one per concurrently in-flight forward).
+        let mut held = Vec::with_capacity(MAX_INFLIGHT_FORWARDS);
+        for _ in 0..MAX_INFLIGHT_FORWARDS {
+            held.push(
+                inflight
+                    .clone()
+                    .try_acquire_owned()
+                    .expect("permits available below the cap"),
+            );
+        }
+
+        // At the cap, the next forward is refused — `serve` would drop the query, not spawn.
+        assert!(
+            inflight.clone().try_acquire_owned().is_err(),
+            "a saturated forward pool must refuse a new permit (fail closed)"
+        );
+
+        // Completing an in-flight forward releases its permit and restores capacity.
+        drop(held.pop());
+        assert!(
+            inflight.clone().try_acquire_owned().is_ok(),
+            "releasing a permit must let the next forward proceed"
+        );
+    }
+
+    /// A permit moved into a spawned forward task (the `let _permit = permit;` shape `serve` uses)
+    /// must stay held for the *whole* task body — across the `.await` on the upstream — and release
+    /// only when the task completes. This guards the regression the saturation test above can't see:
+    /// "tidying" `let _permit = permit;` to `let _ = permit;` would drop the permit immediately,
+    /// re-opening unbounded concurrency while leaving the synchronous drain/restore test green. Here a
+    /// 1-permit pool is consumed by a task that holds it across a yield; the pool must read empty
+    /// while the task runs and refill once it finishes.
+    #[tokio::test]
+    async fn forward_permit_is_held_for_the_task_lifetime_not_dropped_early() {
+        use std::sync::Arc;
+
+        use tokio::sync::Semaphore;
+
+        let inflight = Arc::new(Semaphore::new(1));
+        let permit = inflight
+            .clone()
+            .try_acquire_owned()
+            .expect("the sole permit is available");
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            // Same shape as `serve`'s spawned forward: the permit is a named binding moved into the
+            // task, so it lives until the body ends — not dropped at the `let`.
+            let _permit = permit;
+            started_tx.send(()).unwrap();
+            // Stand in for the `.await` on the upstream forward.
+            release_rx.await.unwrap();
+        });
+
+        started_rx.await.unwrap();
+        // While the task runs, the permit it moved in is still held — the pool is empty.
+        assert!(
+            inflight.clone().try_acquire_owned().is_err(),
+            "a permit moved into a running task must stay held across its await"
+        );
+
+        // Let the task finish; its permit drops with the body and capacity returns.
+        release_tx.send(()).unwrap();
+        task.await.unwrap();
+        assert!(
+            inflight.clone().try_acquire_owned().is_ok(),
+            "the permit must be released once the task body completes"
+        );
+    }
+
+    /// The address of the `n`th fake upstream resolver (RFC 5737 documentation range).
+    fn upstream_addr(n: u8) -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::new(198, 51, 100, n), 53))
+    }
+
+    /// Turn `query` into an upstream response: echo the header and question back with `QR` set and
+    /// `rcode` in the header's low nibble, then append `tail` verbatim, counted as `ancount` answer
+    /// records. The forwarder relays bytes and never parses past the question, so an opaque tail is
+    /// what tells two upstreams' responses apart — and stands in for the RFC 8914 extended DNS error
+    /// a real resolver puts in its own SERVFAIL/REFUSED.
+    fn upstream_response(query: &[u8], rcode: u8, ancount: u16, tail: &[u8]) -> Vec<u8> {
+        let mut resp = query.to_vec();
+        resp[2] |= 0x80; // QR = 1 (this is a response)
+        resp[3] = (resp[3] & 0xF0) | rcode;
+        resp[6..8].copy_from_slice(&ancount.to_be_bytes());
+        resp.extend_from_slice(tail);
+        resp
+    }
+
+    /// One scripted upstream for [`run_forward_walk`]: the upstream's address, and the
+    /// `(source address, datagram)` it hands back — `None` when nothing came back at all.
+    type ScriptedUpstream = (SocketAddr, Option<(SocketAddr, Vec<u8>)>);
+
+    /// Run the real [`forward_walk`] over a scripted set of upstreams: each entry is
+    /// `(upstream, answer)`, where `answer` is the `(source address, datagram)` that upstream hands
+    /// back (`None` = nothing came back — a timeout, a bind/send/recv failure). Returns the bytes
+    /// the client would get **and** the upstreams the walk actually asked, so a test can tell "the
+    /// second upstream answered" apart from "the walk stopped at the first".
+    ///
+    /// The script stands in for [`ask_upstream`]'s overlay socket exchange only; every decision
+    /// under test — the source/transaction-id check, the REFUSED/SERVFAIL soft-error rules, which
+    /// response is relayed — is made by the production code being called. Every scripted answer
+    /// arrives over the UDP hop, which is the hop the walk's own rules are about, and is read by the
+    /// production race with the TCP hop switched off ([`TcpRetry::Disabled`]), so a scripted soft
+    /// error reaches the walk as the failure [`ask_upstream`] would hand it. The TCP hop is
+    /// [`race_udp_and_tcp`]'s business and is tested there.
+    async fn run_forward_walk(
+        script: &[ScriptedUpstream],
+        query: &[u8],
+        fallback: Vec<u8>,
+    ) -> (Vec<u8>, Vec<SocketAddr>) {
+        let upstreams: Vec<SocketAddr> = script.iter().map(|(upstream, _)| *upstream).collect();
+        let asked = std::cell::RefCell::new(Vec::new());
+
+        let response = forward_walk(
+            &upstreams,
+            query,
+            fallback,
+            ClientTransport::Udp,
+            |upstream| {
+                asked.borrow_mut().push(upstream);
+                let datagram = script
+                    .iter()
+                    .find(|(scripted, _)| *scripted == upstream)
+                    .and_then(|(_, datagram)| datagram.clone());
+                race_udp_and_tcp(
+                    upstream,
+                    query,
+                    ClientTransport::Udp,
+                    TcpRetry::Disabled,
+                    move || std::future::ready(datagram),
+                    || std::future::ready(None),
+                )
+            },
+        )
+        .await;
+
+        (response, asked.into_inner())
+    }
+
+    /// A first upstream answering REFUSED must NOT end the forward. A broken or misconfigured
+    /// resolver refuses instantly and would otherwise beat a healthy one that is still working,
+    /// handing the stub resolver a refusal as though it were the answer — complete DNS failure
+    /// wherever a split-DNS route or a fallback list names more than one resolver.
+    #[tokio::test]
+    async fn refused_first_upstream_does_not_end_the_walk() {
+        let query = build_query(0x201, &["api", "example", "com"], 1, 1);
+        let (first, second) = (upstream_addr(1), upstream_addr(2));
+        let refusal = upstream_response(&query, RCODE_REFUSED, 0, b"refused");
+        let answer = upstream_response(&query, 0, 1, b"the real answer");
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        let (got, asked) = run_forward_walk(
+            &[
+                (first, Some((first, refusal))),
+                (second, Some((second, answer.clone()))),
+            ],
+            &query,
+            fallback,
+        )
+        .await;
+
+        assert_eq!(
+            asked,
+            vec![first, second],
+            "a REFUSED from the first upstream must not stop the walk"
+        );
+        assert_eq!(
+            got, answer,
+            "the healthy second upstream's answer is what reaches the client"
+        );
+    }
+
+    /// SERVFAIL is soft in the same way: the walk goes on and the healthy upstream's answer wins.
+    #[tokio::test]
+    async fn servfail_first_upstream_does_not_end_the_walk() {
+        let query = build_query(0x202, &["api", "example", "com"], 1, 1);
+        let (first, second) = (upstream_addr(1), upstream_addr(2));
+        let soft_fail = upstream_response(&query, RCODE_SERVFAIL, 0, b"servfail");
+        let answer = upstream_response(&query, 0, 1, b"the real answer");
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        let (got, asked) = run_forward_walk(
+            &[
+                (first, Some((first, soft_fail))),
+                (second, Some((second, answer.clone()))),
+            ],
+            &query,
+            fallback,
+        )
+        .await;
+
+        assert_eq!(asked, vec![first, second], "SERVFAIL is a soft error too");
+        assert_eq!(
+            got, answer,
+            "the second upstream's answer reaches the client"
+        );
+    }
+
+    /// An RCODE that is *not* soft is an answer: NXDOMAIN ends the walk where it is found, and the
+    /// upstreams after it are never asked. (Making everything soft would turn a legitimate
+    /// "no such name" into a needless extra round trip — and, with a second refusing upstream, into
+    /// a different answer entirely.)
+    #[tokio::test]
+    async fn nxdomain_ends_the_walk_at_the_first_upstream() {
+        let query = build_query(0x203, &["nope", "example", "com"], 1, 1);
+        let (first, second) = (upstream_addr(1), upstream_addr(2));
+        let nxdomain = upstream_response(&query, 3, 0, b"no such name");
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        let (got, asked) = run_forward_walk(
+            &[
+                (first, Some((first, nxdomain.clone()))),
+                (
+                    second,
+                    Some((second, upstream_response(&query, 0, 1, b"late"))),
+                ),
+            ],
+            &query,
+            fallback,
+        )
+        .await;
+
+        assert_eq!(asked, vec![first], "NXDOMAIN is an answer: stop asking");
+        assert_eq!(got, nxdomain, "and it is what the client gets");
+    }
+
+    /// When every upstream refuses, the client gets the FIRST refusal, byte for byte — not the
+    /// caller's synthesized SERVFAIL. The upstream's own bytes can carry an RFC 8914 extended DNS
+    /// error explaining the refusal; a locally built packet throws that away.
+    #[tokio::test]
+    async fn every_upstream_refusing_returns_the_first_refusal_verbatim() {
+        let query = build_query(0x204, &["api", "example", "com"], 1, 1);
+        let (first, second) = (upstream_addr(1), upstream_addr(2));
+        let first_refusal =
+            upstream_response(&query, RCODE_REFUSED, 0, b"first refusal + extended error");
+        let second_refusal = upstream_response(&query, RCODE_REFUSED, 0, b"second refusal");
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        let (got, asked) = run_forward_walk(
+            &[
+                (first, Some((first, first_refusal.clone()))),
+                (second, Some((second, second_refusal.clone()))),
+            ],
+            &query,
+            fallback.clone(),
+        )
+        .await;
+
+        assert_eq!(
+            asked,
+            vec![first, second],
+            "every upstream is given its turn"
+        );
+        assert_eq!(
+            got, first_refusal,
+            "an all-refused forward relays the first upstream's own REFUSED bytes"
+        );
+        assert_ne!(
+            got, fallback,
+            "the synthesized SERVFAIL must not replace an upstream's own response"
+        );
+        assert_ne!(got, second_refusal, "the FIRST refusal is the one kept");
+    }
+
+    /// The first *soft* response is the one kept whichever code it carried: a SERVFAIL followed by a
+    /// REFUSED relays the upstream's own SERVFAIL, extended error and all, rather than the
+    /// synthesized one the caller supplied.
+    #[tokio::test]
+    async fn every_upstream_soft_failing_returns_the_upstream_servfail_not_the_fallback() {
+        let query = build_query(0x205, &["api", "example", "com"], 1, 1);
+        let (first, second) = (upstream_addr(1), upstream_addr(2));
+        let upstream_servfail = upstream_response(
+            &query,
+            RCODE_SERVFAIL,
+            0,
+            b"upstream servfail + extended error",
+        );
+        let refusal = upstream_response(&query, RCODE_REFUSED, 0, b"second refusal");
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        let (got, _asked) = run_forward_walk(
+            &[
+                (first, Some((first, upstream_servfail.clone()))),
+                (second, Some((second, refusal))),
+            ],
+            &query,
+            fallback.clone(),
+        )
+        .await;
+
+        assert_eq!(
+            got, upstream_servfail,
+            "the upstream's own SERVFAIL is relayed verbatim, keeping any extended DNS error"
+        );
+        assert_ne!(got, fallback, "not the locally synthesized SERVFAIL");
+    }
+
+    /// A first REFUSED is relayed only when every failure was a refusal. When a later upstream
+    /// answered SERVFAIL, Go's tally has seen a non-refusal and the first failure is not a SERVFAIL,
+    /// so the client gets the synthesized SERVFAIL — neither the refusal nor the later SERVFAIL.
+    #[tokio::test]
+    async fn refusal_then_servfail_returns_the_fallback_not_the_refusal() {
+        let query = build_query(0x20a, &["api", "example", "com"], 1, 1);
+        let (first, second) = (upstream_addr(1), upstream_addr(2));
+        let refusal = upstream_response(&query, RCODE_REFUSED, 0, b"first refusal");
+        let servfail = upstream_response(&query, RCODE_SERVFAIL, 0, b"second servfail");
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        let (got, asked) = run_forward_walk(
+            &[
+                (first, Some((first, refusal.clone()))),
+                (second, Some((second, servfail.clone()))),
+            ],
+            &query,
+            fallback.clone(),
+        )
+        .await;
+
+        assert_eq!(asked, vec![first, second]);
+        assert_eq!(
+            got, fallback,
+            "a SERVFAIL anywhere means the first REFUSED is not what the client is told"
+        );
+        assert_ne!(got, refusal);
+        assert_ne!(got, servfail, "only a FIRST failure's SERVFAIL is relayed");
+    }
+
+    /// The same when the later upstream said nothing at all: a timeout is a non-refusal failure, so
+    /// the first REFUSED gives way to the synthesized SERVFAIL.
+    #[tokio::test]
+    async fn refusal_then_silent_upstream_returns_the_fallback_not_the_refusal() {
+        let query = build_query(0x20b, &["api", "example", "com"], 1, 1);
+        let (first, second) = (upstream_addr(1), upstream_addr(2));
+        let refusal = upstream_response(&query, RCODE_REFUSED, 0, b"first refusal");
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        let (got, asked) = run_forward_walk(
+            &[(first, Some((first, refusal.clone()))), (second, None)],
+            &query,
+            fallback.clone(),
+        )
+        .await;
+
+        assert_eq!(asked, vec![first, second]);
+        assert_eq!(got, fallback, "a silent upstream is not a refusal");
+    }
+
+    /// When the first failure is a silence, a later upstream's SERVFAIL is not relayed either: Go
+    /// relays an upstream's bytes only when the FIRST error carries them.
+    #[tokio::test]
+    async fn silent_upstream_then_servfail_returns_the_fallback() {
+        let query = build_query(0x20c, &["api", "example", "com"], 1, 1);
+        let (first, second) = (upstream_addr(1), upstream_addr(2));
+        let servfail = upstream_response(&query, RCODE_SERVFAIL, 0, b"second servfail");
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        let (got, _asked) = run_forward_walk(
+            &[(first, None), (second, Some((second, servfail.clone())))],
+            &query,
+            fallback.clone(),
+        )
+        .await;
+
+        assert_eq!(got, fallback);
+        assert_ne!(got, servfail);
+    }
+
+    /// A lone upstream that refuses still has its refusal relayed: with nothing else to wait for,
+    /// treating REFUSED as soft changes nothing about what the client is told.
+    #[tokio::test]
+    async fn lone_refusing_upstream_still_has_its_refusal_relayed() {
+        let query = build_query(0x206, &["api", "example", "com"], 1, 1);
+        let only = upstream_addr(1);
+        let refusal = upstream_response(&query, RCODE_REFUSED, 0, b"refused");
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        let (got, asked) =
+            run_forward_walk(&[(only, Some((only, refusal.clone())))], &query, fallback).await;
+
+        assert_eq!(asked, vec![only]);
+        assert_eq!(
+            got, refusal,
+            "a single upstream's REFUSED is the client's answer"
+        );
+    }
+
+    /// The anti-poisoning check still runs BEFORE any of the soft-error handling: a datagram whose
+    /// transaction id is not the one we asked with is discarded outright and never remembered as
+    /// "the first REFUSED", so an off-path injector cannot plant the response an all-refused forward
+    /// ends up relaying.
+    #[tokio::test]
+    async fn wrong_transaction_id_response_is_discarded_not_remembered_as_a_soft_error() {
+        let query = build_query(0x207, &["api", "example", "com"], 1, 1);
+        let only = upstream_addr(1);
+        let mut poisoned = upstream_response(&query, RCODE_REFUSED, 0, b"injected");
+        poisoned[0] ^= 0xFF; // a transaction id we never asked with
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        let (got, _asked) = run_forward_walk(
+            &[(only, Some((only, poisoned.clone())))],
+            &query,
+            fallback.clone(),
+        )
+        .await;
+
+        assert_ne!(
+            got, poisoned,
+            "a mismatched transaction id must never be relayed"
+        );
+        assert_eq!(
+            got, fallback,
+            "with the datagram discarded nothing answered, so the synthesized fallback stands"
+        );
+    }
+
+    /// The same for the source check: a well-formed REFUSED that echoes the question and the
+    /// transaction id but arrives from an address we did not query is discarded before it can become
+    /// the forward's remembered soft error.
+    #[tokio::test]
+    async fn off_path_source_response_is_discarded_not_remembered_as_a_soft_error() {
+        let query = build_query(0x208, &["api", "example", "com"], 1, 1);
+        let (only, off_path) = (upstream_addr(1), upstream_addr(9));
+        let poisoned = upstream_response(&query, RCODE_REFUSED, 0, b"injected");
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        let (got, _asked) = run_forward_walk(
+            &[(only, Some((off_path, poisoned.clone())))],
+            &query,
+            fallback.clone(),
+        )
+        .await;
+
+        assert_ne!(
+            got, poisoned,
+            "a datagram from an unqueried source must never be relayed"
+        );
+        assert_eq!(
+            got, fallback,
+            "with the datagram discarded nothing answered, so the synthesized fallback stands"
+        );
+    }
+
+    /// An upstream that says nothing at all (timeout, bind/send/recv failure) is simply skipped, and
+    /// the next upstream's answer is what the client gets.
+    #[tokio::test]
+    async fn silent_upstream_is_skipped_for_the_next_one() {
+        let query = build_query(0x209, &["api", "example", "com"], 1, 1);
+        let (first, second) = (upstream_addr(1), upstream_addr(2));
+        let answer = upstream_response(&query, 0, 1, b"the real answer");
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        let (got, asked) = run_forward_walk(
+            &[(first, None), (second, Some((second, answer.clone())))],
+            &query,
+            fallback,
+        )
+        .await;
+
+        assert_eq!(asked, vec![first, second]);
+        assert_eq!(got, answer);
+    }
+
+    /// A REFUSED is relayed only when EVERY upstream refused. Once a later upstream SERVFAILs, the
+    /// forward did not fail by policy alone, and Go's forwarder answers SERVFAIL: its first error is
+    /// not a SERVFAIL response, so it synthesizes one rather than relaying the refusal.
+    #[tokio::test]
+    async fn refusal_then_servfail_is_the_fallback_not_the_refusal() {
+        let query = build_query(0x20A, &["api", "example", "com"], 1, 1);
+        let (first, second) = (upstream_addr(1), upstream_addr(2));
+        let refusal = upstream_response(&query, RCODE_REFUSED, 0, b"refused");
+        let servfail = upstream_response(&query, RCODE_SERVFAIL, 0, b"second servfail");
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        let (got, asked) = run_forward_walk(
+            &[
+                (first, Some((first, refusal.clone()))),
+                (second, Some((second, servfail.clone()))),
+            ],
+            &query,
+            fallback.clone(),
+        )
+        .await;
+
+        assert_eq!(asked, vec![first, second]);
+        assert_eq!(
+            got, fallback,
+            "a refusal mixed with a SERVFAIL is a SERVFAIL"
+        );
+        assert_ne!(got, refusal, "the first refusal must not be relayed");
+        assert_ne!(
+            got, servfail,
+            "nor a later SERVFAIL that was not the first failure"
+        );
+    }
+
+    /// The same when the later upstream never answers: a transport failure is not a refusal, so the
+    /// forward is no longer "every upstream refused" and the client gets the SERVFAIL fallback.
+    #[tokio::test]
+    async fn refusal_then_silence_is_the_fallback_not_the_refusal() {
+        let query = build_query(0x20B, &["api", "example", "com"], 1, 1);
+        let (first, second) = (upstream_addr(1), upstream_addr(2));
+        let refusal = upstream_response(&query, RCODE_REFUSED, 0, b"refused");
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        let (got, asked) = run_forward_walk(
+            &[(first, Some((first, refusal.clone()))), (second, None)],
+            &query,
+            fallback.clone(),
+        )
+        .await;
+
+        assert_eq!(asked, vec![first, second]);
+        assert_eq!(got, fallback, "a refusal then no answer is a SERVFAIL");
+    }
+
+    /// A datagram the anti-poisoning check discards counts as a non-refusal failure too (Go's
+    /// transaction-id mismatch is an error that is not `errRefused`), so it also stops an earlier
+    /// refusal from being relayed.
+    #[tokio::test]
+    async fn refusal_then_mismatched_response_is_the_fallback_not_the_refusal() {
+        let query = build_query(0x20C, &["api", "example", "com"], 1, 1);
+        let (first, second) = (upstream_addr(1), upstream_addr(2));
+        let refusal = upstream_response(&query, RCODE_REFUSED, 0, b"refused");
+        let mut mismatched = upstream_response(&query, RCODE_REFUSED, 0, b"wrong txid");
+        mismatched[0] ^= 0xFF;
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        let (got, _asked) = run_forward_walk(
+            &[
+                (first, Some((first, refusal))),
+                (second, Some((second, mismatched))),
+            ],
+            &query,
+            fallback.clone(),
+        )
+        .await;
+
+        assert_eq!(got, fallback);
+    }
+
+    /// An upstream SERVFAIL is relayed only when it was the FIRST failure. After an upstream that
+    /// never answered, Go's first error is a transport error, not a SERVFAIL response, so it
+    /// synthesizes the SERVFAIL rather than relaying the later upstream's.
+    #[tokio::test]
+    async fn silence_then_servfail_is_the_fallback_not_the_upstream_servfail() {
+        let query = build_query(0x20D, &["api", "example", "com"], 1, 1);
+        let (first, second) = (upstream_addr(1), upstream_addr(2));
+        let servfail = upstream_response(&query, RCODE_SERVFAIL, 0, b"second servfail");
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        let (got, asked) = run_forward_walk(
+            &[(first, None), (second, Some((second, servfail.clone())))],
+            &query,
+            fallback.clone(),
+        )
+        .await;
+
+        assert_eq!(asked, vec![first, second]);
+        assert_eq!(got, fallback);
+        assert_ne!(got, servfail);
+    }
+
+    /// The mirror of the case above, and the only branch that still relays an upstream's bytes once
+    /// a non-refusal has been seen: the FIRST failure is an upstream SERVFAIL and the second
+    /// upstream is silent. The held SERVFAIL is relayed verbatim, so its RFC 8914 extended DNS error
+    /// survives rather than being thrown away for the synthesized one.
+    ///
+    /// No other test reaches that branch with `saw_non_refused` set by an upstream that sent
+    /// nothing at all, so this one pins that a later failure carrying no bytes neither replaces the
+    /// held SERVFAIL nor demotes the forward to `fallback`.
+    #[tokio::test]
+    async fn servfail_then_silent_upstream_relays_the_upstream_servfail() {
+        let query = build_query(0x20e, &["api", "example", "com"], 1, 1);
+        let (first, second) = (upstream_addr(1), upstream_addr(2));
+        let servfail = upstream_response(&query, RCODE_SERVFAIL, 0, b"first servfail");
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        let (got, asked) = run_forward_walk(
+            &[(first, Some((first, servfail.clone()))), (second, None)],
+            &query,
+            fallback,
+        )
+        .await;
+
+        assert_eq!(
+            asked,
+            vec![first, second],
+            "the walk must ask both upstreams"
+        );
+        assert_eq!(
+            got, servfail,
+            "the first failure's own SERVFAIL bytes are relayed, not the synthesized fallback"
+        );
+    }
+
+    /// An upstream's own soft error is relayed as it was read, as Go relays `rcodeResponseError.res`:
+    /// no `TC` for the client's advertised size. This query advertises no EDNS size, so a client
+    /// limit of 512 applies to an *answer*; a REFUSED padded past it — as a long RFC 8914 extended
+    /// error text would pad it — still reaches the client whole and with `TC` clear.
+    #[tokio::test]
+    async fn a_relayed_soft_error_is_not_marked_truncated_for_the_client_size() {
+        let query = build_query(0x41A, &["example", "com"], 1, 1);
+        let only = upstream_addr(1);
+        let refusal = upstream_response(&query, RCODE_REFUSED, 0, &[0xEE; 700]);
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        let (got, _asked) = run_forward_walk(
+            &[(only, Some((only, refusal.clone())))],
+            &query,
+            fallback.clone(),
+        )
+        .await;
+
+        assert_eq!(got, refusal, "relayed byte for byte");
+        assert_eq!(got[2] & 0x02, 0, "TC clear, as Go sends it");
+
+        // The one bound kept is the datagram's, and it is Go's own for the UDP hop: `sendUDP` cuts
+        // what it read to `maxResponseBytes` before the RCODE switch returns — without setting TC.
+        let mut full_ring = upstream_response(&query, RCODE_SERVFAIL, 0, b"");
+        full_ring.resize(MAX_UPSTREAM_RESPONSE + 1, 0xEE);
+        let (got, _asked) =
+            run_forward_walk(&[(only, Some((only, full_ring.clone())))], &query, fallback).await;
+
+        assert_eq!(
+            got,
+            full_ring[..MAX_UPSTREAM_RESPONSE],
+            "cut to one datagram"
+        );
+        assert_eq!(got[2] & 0x02, 0, "and still not marked truncated");
+    }
+
+    /// Off a datagram entirely — fetched over TCP for a TCP client — a relayed soft error is not cut
+    /// at all.
+    #[test]
+    fn a_soft_error_fetched_over_tcp_for_a_tcp_client_is_relayed_whole() {
+        let query = build_query(0x41B, &["example", "com"], 1, 1);
+        let mut big = upstream_response(&query, RCODE_SERVFAIL, 0, b"");
+        big.resize(MAX_UPSTREAM_RESPONSE + 5000, 0xEE);
+
+        let out = relay_soft_error(
+            UpstreamAnswer {
+                from: upstream_addr(1),
+                resp: big.clone(),
+                via: UpstreamTransport::Tcp,
+            },
+            ClientTransport::Tcp,
+        );
+        assert_eq!(out, big);
+    }
+
+    /// A discarded datagram counts as a non-refusal failure whatever it claims to carry: a spoofed
+    /// NOERROR answer with a transaction id we never asked with is neither relayed nor mistaken for
+    /// the walk's end, and still stops an earlier refusal from being relayed.
+    #[tokio::test]
+    async fn refusal_then_discarded_answer_is_the_fallback_not_the_refusal() {
+        let query = build_query(0x20E, &["api", "example", "com"], 1, 1);
+        let (first, second) = (upstream_addr(1), upstream_addr(2));
+        let refusal = upstream_response(&query, RCODE_REFUSED, 0, b"first refusal");
+        let mut poisoned = upstream_response(&query, 0, 1, b"injected");
+        poisoned[0] ^= 0xFF; // a transaction id we never asked with
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        let (got, _asked) = run_forward_walk(
+            &[
+                (first, Some((first, refusal))),
+                (second, Some((second, poisoned))),
+            ],
+            &query,
+            fallback.clone(),
+        )
+        .await;
+
+        assert_eq!(got, fallback);
+    }
+
+    #[test]
+    fn longest_suffix_route_wins() {
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert("example".to_string(), vec![udp("10.0.0.1:53")]);
+        routes.insert("corp.example".to_string(), vec![udp("10.0.0.2:53")]);
+        let view = view_with_routes(routes, vec![], vec![]);
+        let buf = build_query(0x101, &["api", "corp", "example"], 1, 1);
+
+        match decide(&view, &buf).expect("decides") {
+            Decision::Forward { upstreams, .. } => {
+                assert_eq!(
+                    upstreams,
+                    vec!["10.0.0.2:53".parse().unwrap()],
+                    "longer suffix wins"
+                );
+            }
+            Decision::Reply(_) => panic!("expected forward"),
+        }
+    }
+
+    #[test]
+    fn negative_route_is_nxdomain_not_forwarded() {
+        // An empty upstream list is a negative route: fail closed, never forward.
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert("blocked.example".to_string(), vec![]);
+        let view = view_with_routes(routes, vec![udp("8.8.8.8:53")], vec![]);
+        let buf = build_query(0x102, &["x", "blocked", "example"], 1, 1);
+
+        match decide(&view, &buf).expect("decides") {
+            Decision::Reply(resp) => {
+                let (_, rcode, _) = parse_header(&resp);
+                assert_eq!(rcode, 3, "NxDomain: negative route is not forwarded");
+            }
+            Decision::Forward { .. } => panic!("negative route must not forward"),
+        }
+    }
+
+    #[test]
+    fn unrouted_name_forwards_to_fallback_then_global() {
+        // No route matches: fallback resolvers are preferred over global resolvers.
+        let view = view_with_routes(
+            std::collections::BTreeMap::new(),
+            vec![udp("8.8.8.8:53")],
+            vec![udp("1.1.1.1:53")],
+        );
+        let buf = build_query(0x103, &["example", "com"], 1, 1);
+
+        match decide(&view, &buf).expect("decides") {
+            Decision::Forward { upstreams, .. } => {
+                assert_eq!(
+                    upstreams,
+                    vec!["1.1.1.1:53".parse().unwrap()],
+                    "fallback preferred"
+                );
+            }
+            Decision::Reply(_) => panic!("expected forward to fallback"),
+        }
+    }
+
+    #[test]
+    fn unrouted_name_forwards_to_global_when_no_fallback() {
+        let view = view_with_routes(
+            std::collections::BTreeMap::new(),
+            vec![udp("8.8.8.8:53")],
+            vec![],
+        );
+        let buf = build_query(0x104, &["example", "com"], 1, 1);
+
+        match decide(&view, &buf).expect("decides") {
+            Decision::Forward { upstreams, .. } => {
+                assert_eq!(upstreams, vec!["8.8.8.8:53".parse().unwrap()]);
+            }
+            Decision::Reply(_) => panic!("expected forward to global resolver"),
+        }
+    }
+
+    #[test]
+    fn tailnet_name_is_never_forwarded() {
+        // Anti-leak: a name under a tailnet search domain that has no overlay match must fail
+        // closed to NXDOMAIN, never leak to an upstream resolver, even with resolvers configured.
+        let view = view_with_routes(
+            std::collections::BTreeMap::new(),
+            vec![udp("8.8.8.8:53")],
+            vec![udp("1.1.1.1:53")],
+        );
+        // "ghost.user.ts.net" is under the tailnet suffix but matches no peer.
+        let buf = build_query(0x105, &["ghost", "user", "ts", "net"], 1, 1);
+
+        match decide(&view, &buf).expect("decides") {
+            Decision::Reply(resp) => {
+                let (_, rcode, _) = parse_header(&resp);
+                assert_eq!(rcode, 3, "NxDomain: tailnet name not leaked upstream");
+            }
+            Decision::Forward { .. } => panic!("tailnet name must never be forwarded"),
+        }
+    }
+
+    #[test]
+    fn no_resolvers_off_tailnet_is_servfail_not_nxdomain() {
+        // No route, no resolvers: an OFF-tailnet name cannot be forwarded. Go answers SERVFAIL
+        // (forwarder.go:1207 "no upstream resolvers set, returning SERVFAIL"), NOT NXDOMAIN — a
+        // cacheable non-existence for a real name we merely couldn't forward would poison downstream
+        // stub caches. We still never forward (the name does not leak); we just soft-fail.
+        let view = view_with_routes(std::collections::BTreeMap::new(), vec![], vec![]);
+        let buf = build_query(0x106, &["example", "com"], 1, 1);
+
+        match decide(&view, &buf).expect("decides") {
+            Decision::Reply(resp) => {
+                let (_, rcode, _) = parse_header(&resp);
+                assert_eq!(
+                    rcode, 2,
+                    "ServFail: off-tailnet name with no upstream to forward to"
+                );
+            }
+            Decision::Forward { .. } => panic!("must not forward with no resolvers"),
+        }
+    }
+
+    #[test]
+    fn route_with_only_ipv6_upstreams_off_tailnet_is_servfail() {
+        // A split-DNS route exists but every resolver is IPv6 (filtered out under the IPv4-only
+        // egress): we have a route yet nowhere to forward. That is an inability to forward an
+        // off-tailnet name, so SERVFAIL (soft), not a fabricated NXDOMAIN.
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert("corp.example".to_string(), vec![udp("[2001:db8::53]:53")]);
+        let view = view_with_routes(routes, vec![], vec![]);
+        let buf = build_query(0x108, &["host", "corp", "example"], 1, 1);
+
+        match decide(&view, &buf).expect("decides") {
+            Decision::Reply(resp) => {
+                let (_, rcode, _) = parse_header(&resp);
+                assert_eq!(
+                    rcode, 2,
+                    "ServFail: route's resolvers all filtered out (IPv6-only), cannot forward"
+                );
+            }
+            Decision::Forward { .. } => panic!("must not forward when all upstreams are filtered"),
+        }
+    }
+
+    /// The SERVFAIL this node synthesizes is Go's `servfailResponse`: the query's own header with
+    /// QR, AA and RCODE set, and nothing else changed. RA stays as the client sent it — clear, for
+    /// the RD=1 query every stub resolver sends — where a locally built answer would set it; the
+    /// AD and CD bits and the opcode survive; Z is dropped. The same bytes stand in both for "no
+    /// upstream to ask" and, as the forward's fallback, for "every upstream failed".
+    #[test]
+    fn a_synthesized_servfail_copies_the_query_header_as_go_does() {
+        let mut buf = build_query(0x10A, &["example", "com"], 1, 1);
+        buf[2] = 0x01; // RD
+        buf[3] = 0x70; // Z | AD | CD, RA clear
+        let check = |resp: &[u8], what: &str| {
+            assert_eq!(&resp[..2], &buf[..2], "{what}: the query's id");
+            assert_eq!(
+                resp[2], 0x85,
+                "{what}: QR | AA | RD — nothing else in the high byte"
+            );
+            assert_eq!(
+                resp[3], 0x32,
+                "{what}: AD | CD as sent, RA not set, Z dropped, RCODE = SERVFAIL"
+            );
+            assert_eq!(&resp[4..6], &[0, 1], "{what}: one question, echoed");
+            assert_eq!(&resp[6..12], &[0; 6], "{what}: no other records");
+            assert_eq!(&resp[12..], &buf[12..], "{what}: the question as asked");
+        };
+
+        let view = view_with_routes(std::collections::BTreeMap::new(), vec![], vec![]);
+        match decide(&view, &buf).expect("decides") {
+            Decision::Reply(resp) => check(&resp, "no upstream"),
+            Decision::Forward { .. } => panic!("must not forward with no resolvers"),
+        }
+
+        let view = view_with_routes(
+            std::collections::BTreeMap::new(),
+            vec![udp("192.0.2.53:53")],
+            vec![],
+        );
+        match decide(&view, &buf).expect("decides") {
+            Decision::Forward { servfail, .. } => check(&servfail, "forward fallback"),
+            Decision::Reply(_) => panic!("an off-tailnet name with a resolver is forwarded"),
+        }
+
+        // A non-QUERY opcode and a TC bit on the query are copied too.
+        buf[2] = 0x13; // opcode 2 (STATUS) | TC | RD
+        let view = view_with_routes(std::collections::BTreeMap::new(), vec![], vec![]);
+        match decide(&view, &buf).expect("decides") {
+            Decision::Reply(resp) => assert_eq!(resp[2], 0x80 | 0x10 | 0x04 | 0x03),
+            Decision::Forward { .. } => panic!("must not forward with no resolvers"),
+        }
+    }
+
+    #[test]
+    fn overlay_match_wins_over_forwarding() {
+        // A known peer name resolves authoritatively even when upstream resolvers are configured.
+        let mut db = PeerDb::default();
+        db.upsert(&test_node());
+        let view = DnsView {
+            cfg: DnsConfig {
+                magic_dns: true,
+                search_domains: vec!["user.ts.net".to_string()],
+                resolvers: vec![udp("8.8.8.8:53")],
+                ..Default::default()
+            },
+            peers: Some(Arc::new(db)),
+            self_node: None,
+            exit_doh: None,
+            enable_ipv6: false,
+            accept_dns: true,
+        };
+        let buf = build_query(0x107, &["host", "user", "ts", "net"], 1, 1);
+
+        match decide(&view, &buf).expect("decides") {
+            Decision::Reply(resp) => {
+                let (_, rcode, ancount) = parse_header(&resp);
+                assert_eq!(rcode, 0, "authoritative answer wins");
+                assert_eq!(ancount, 1);
+            }
+            Decision::Forward { .. } => panic!("overlay match must not forward"),
+        }
+    }
+
+    #[test]
+    fn ipv6_reverse_ptr_is_nxdomain_not_forwarded() {
+        // Anti-leak: an `ip6.arpa` reverse PTR for a tailnet ULA (fd7a:…) must fail closed to
+        // NXDOMAIN, never be forwarded — even with an upstream resolver configured. This fork is
+        // IPv4-only on the tailnet; forwarding would reveal that a v6 address was probed.
+        let view = view_with_routes(
+            std::collections::BTreeMap::new(),
+            vec![udp("8.8.8.8:53")],
+            vec![udp("1.1.1.1:53")],
+        );
+        // Reverse name for fd7a::1 (nibble-reversed) under ip6.arpa. The exact nibble labels don't
+        // matter to the guard — any name ending in ip6.arpa must fail closed.
+        let labels = vec![
+            "1", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0",
+            "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "a", "7", "d", "f", "ip6",
+            "arpa",
+        ];
+        let buf = build_query(0x200, &labels, 12, 1);
+
+        match decide(&view, &buf).expect("decides") {
+            Decision::Reply(resp) => {
+                let (_, rcode, _) = parse_header(&resp);
+                assert_eq!(
+                    rcode, 3,
+                    "NxDomain: ip6.arpa reverse must not leak upstream"
+                );
+            }
+            Decision::Forward { .. } => panic!("ip6.arpa PTR must never be forwarded"),
+        }
+    }
+
+    /// Both transports a client can reach this node over, for the race rules that hold for either.
+    const BOTH_CLIENTS: [ClientTransport; 2] = [ClientTransport::Udp, ClientTransport::Tcp];
+
+    /// A UDP hop that hears nothing and gives up the way [`ask_upstream_udp`] does: after
+    /// [`UPSTREAM_TIMEOUT`], with `None`. A resolver whose UDP path drops or stalls.
+    async fn silent_udp_hop() -> Option<(SocketAddr, Vec<u8>)> {
+        tokio::time::sleep(UPSTREAM_TIMEOUT).await;
+        None
+    }
+
+    /// The retry this module exists for: an upstream answer with the `TC` bit set is re-asked over
+    /// TCP, and the TCP answer — not the truncated datagram — is what the walk relays.
+    ///
+    /// Two of Go's bounds are pinned here alongside it. The retry goes to the **same** resolver
+    /// (walking on would hand the query to a resolver the first one already answered), which is why
+    /// this asserts on `from`; and it re-sends the **same** query, which is why the TCP hop records
+    /// the bytes it was asked for.
+    #[tokio::test]
+    async fn a_truncated_udp_answer_is_retried_over_tcp_to_the_same_resolver() {
+        let query = build_query(0x400, &["big", "example", "com"], 16, 1);
+        let upstream = upstream_addr(1);
+        // What the UDP hop can carry: the resolver cut the record set and said so.
+        let mut truncated = upstream_response(&query, 0, 1, b"the part that fit");
+        truncated[2] |= 0x02; // TC
+        // What TCP can carry: the whole set, far past what any datagram here could hold.
+        let whole = upstream_response(&query, 0, 40, &[0xAB; 8000]);
+
+        for client in BOTH_CLIENTS {
+            let retries = std::cell::Cell::new(0);
+            let answer = race_udp_and_tcp(
+                upstream,
+                &query,
+                client,
+                TcpRetry::Enabled,
+                || std::future::ready(Some((upstream, truncated.clone()))),
+                || {
+                    retries.set(retries.get() + 1);
+                    std::future::ready(Some(whole.clone()))
+                },
+            )
+            .await
+            .expect("the upstream answered");
+
+            assert_eq!(
+                answer.resp, whole,
+                "{client:?}: the TCP answer replaces the truncated datagram"
+            );
+            assert_eq!(
+                answer.via,
+                UpstreamTransport::Tcp,
+                "{client:?}: and is labelled as having come over TCP, so the relay cap knows not to \
+                 chop it"
+            );
+            assert_eq!(
+                answer.from, upstream,
+                "{client:?}: the retry goes to the SAME resolver, never on to the next one"
+            );
+            assert_eq!(
+                retries.get(),
+                1,
+                "{client:?}: one retry, not one per upstream and not one per attempt"
+            );
+        }
+    }
+
+    /// Go falls back to the truncated UDP response when the TCP retry fails, rather than to
+    /// SERVFAIL. A truncated answer still has an intact header and question and a `TC` bit the stub
+    /// resolver can act on; a synthesized failure is strictly less than we already had.
+    #[tokio::test]
+    async fn a_failed_tcp_retry_relays_the_truncated_udp_answer() {
+        let query = build_query(0x401, &["big", "example", "com"], 16, 1);
+        let upstream = upstream_addr(1);
+        let mut truncated = upstream_response(&query, 0, 1, b"the part that fit");
+        truncated[2] |= 0x02; // TC
+
+        for client in BOTH_CLIENTS {
+            let answer = race_udp_and_tcp(
+                upstream,
+                &query,
+                client,
+                TcpRetry::Enabled,
+                || std::future::ready(Some((upstream, truncated.clone()))),
+                // The resolver refused the connection, reset it, or never framed an answer.
+                || std::future::ready(None),
+            )
+            .await
+            .expect("a failed retry must not lose the answer we already had");
+
+            assert_eq!(
+                answer.resp, truncated,
+                "{client:?}: the truncated UDP answer is relayed, not a synthesized failure"
+            );
+            assert_eq!(
+                answer.via,
+                UpstreamTransport::Udp,
+                "{client:?}: and it is still a datagram answer, so the relay cap still applies to it"
+            );
+        }
+    }
+
+    /// A reply that fit is never retried: the retry exists for the answer that did not, and for
+    /// nothing else. For a UDP client, whose UDP hop has the resolver to itself for
+    /// [`UDP_RACE_TIMEOUT`], a prompt answer that fit means no TCP connection at all — one per
+    /// forwarded query would double the work this node makes every upstream resolver do.
+    #[tokio::test]
+    async fn an_answer_that_is_not_truncated_is_never_retried() {
+        let query = build_query(0x402, &["example", "com"], 1, 1);
+        let upstream = upstream_addr(1);
+        let fits = upstream_response(&query, 0, 1, b"a small answer");
+
+        let retried = std::cell::Cell::new(false);
+        let answer = race_udp_and_tcp(
+            upstream,
+            &query,
+            ClientTransport::Udp,
+            TcpRetry::Enabled,
+            || std::future::ready(Some((upstream, fits.clone()))),
+            || {
+                retried.set(true);
+                std::future::ready(None)
+            },
+        )
+        .await
+        .expect("the upstream answered");
+
+        assert!(
+            !retried.get(),
+            "an untruncated answer must not open a TCP connection"
+        );
+        assert_eq!(answer.resp, fits);
+        assert_eq!(answer.via, UpstreamTransport::Udp);
+    }
+
+    /// A TCP client gets no UDP head start — Go's race timeout is 0 for it — so its TCP hop is
+    /// already running when the UDP answer lands. An answer that fit still wins: the TCP hop is
+    /// dropped, not waited for, and its answer never replaces the one UDP brought.
+    #[tokio::test(start_paused = true)]
+    async fn a_tcp_client_races_both_hops_and_an_answer_that_fit_still_wins() {
+        let query = build_query(0x409, &["example", "com"], 1, 1);
+        let upstream = upstream_addr(1);
+        let fits = upstream_response(&query, 0, 1, b"a small answer");
+        let started = tokio::time::Instant::now();
+
+        let tcp_started_at = std::cell::Cell::new(None);
+        let answer = race_udp_and_tcp(
+            upstream,
+            &query,
+            ClientTransport::Tcp,
+            TcpRetry::Enabled,
+            async || {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Some((upstream, fits.clone()))
+            },
+            || {
+                tcp_started_at.set(Some(started.elapsed()));
+                // A TCP hop still connecting when UDP answers.
+                std::future::pending()
+            },
+        )
+        .await
+        .expect("the upstream answered");
+
+        assert_eq!(
+            tcp_started_at.get(),
+            Some(Duration::ZERO),
+            "a TCP client's TCP hop starts alongside the UDP hop, not after a head start"
+        );
+        assert_eq!(answer.resp, fits, "the answer that fit wins the race");
+        assert_eq!(answer.via, UpstreamTransport::Udp);
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_millis(100),
+            "and the race ends when it lands, without waiting on the TCP hop"
+        );
+    }
+
+    /// Behaviour (1) of Go's race: a resolver that never answers over UDP but answers over TCP
+    /// still resolves — once the UDP hop's head start runs out, not once [`UPSTREAM_TIMEOUT`] does.
+    /// Before the race, the UDP hop was waited out in full and returned nothing, so the walk moved on
+    /// to the next resolver or ended in SERVFAIL without TCP ever being tried.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_udp_hop_falls_back_to_tcp_after_the_race_timeout() {
+        let query = build_query(0x40A, &["example", "com"], 1, 1);
+        let upstream = upstream_addr(1);
+        let over_tcp = upstream_response(&query, 0, 1, b"answered over tcp");
+
+        for (client, head_start) in [
+            (ClientTransport::Udp, UDP_RACE_TIMEOUT),
+            (ClientTransport::Tcp, Duration::ZERO),
+        ] {
+            let started = tokio::time::Instant::now();
+            let tcp_started_at = std::cell::Cell::new(None);
+            let answer = race_udp_and_tcp(
+                upstream,
+                &query,
+                client,
+                TcpRetry::Enabled,
+                silent_udp_hop,
+                || {
+                    tcp_started_at.set(Some(started.elapsed()));
+                    std::future::ready(Some(over_tcp.clone()))
+                },
+            )
+            .await
+            .expect("a resolver that answers over TCP resolves");
+
+            assert_eq!(answer.resp, over_tcp, "{client:?}");
+            assert_eq!(answer.via, UpstreamTransport::Tcp, "{client:?}");
+            assert_eq!(answer.from, upstream, "{client:?}: the same resolver");
+            assert_eq!(
+                tcp_started_at.get(),
+                Some(head_start),
+                "{client:?}: TCP joins the race when the UDP hop's head start runs out"
+            );
+            assert!(
+                started.elapsed() < UPSTREAM_TIMEOUT,
+                "{client:?}: the answer must not wait out the UDP hop's own timeout ({:?})",
+                started.elapsed()
+            );
+        }
+    }
+
+    /// A UDP hop that has already **failed** does not sit out its head start: Go's `Race.Start`
+    /// starts the fallback the moment the first function returns an error, and so does this.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_udp_hop_starts_tcp_at_once() {
+        let query = build_query(0x40B, &["example", "com"], 1, 1);
+        let upstream = upstream_addr(1);
+        let over_tcp = upstream_response(&query, 0, 1, b"answered over tcp");
+        let started = tokio::time::Instant::now();
+
+        let answer = race_udp_and_tcp(
+            upstream,
+            &query,
+            ClientTransport::Udp,
+            TcpRetry::Enabled,
+            // Bind or send failed: nothing will come back.
+            || std::future::ready(None),
+            || std::future::ready(Some(over_tcp.clone())),
+        )
+        .await
+        .expect("the TCP hop answered");
+
+        assert_eq!(answer.resp, over_tcp);
+        assert_eq!(answer.via, UpstreamTransport::Tcp);
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "no head start is waited out for a hop that already failed"
+        );
+
+        // And when both hops fail there is no answer, so the walk moves on.
+        let answer = race_udp_and_tcp(
+            upstream,
+            &query,
+            ClientTransport::Udp,
+            TcpRetry::Enabled,
+            || std::future::ready(None),
+            || std::future::ready(None),
+        )
+        .await;
+        assert!(answer.is_err(), "both hops failed: nothing to relay");
+    }
+
+    /// The race is symmetric: a TCP hop that fails first leaves it to the UDP hop, which is waited
+    /// for rather than abandoned.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_tcp_hop_leaves_the_race_to_the_udp_hop() {
+        let query = build_query(0x40C, &["example", "com"], 1, 1);
+        let upstream = upstream_addr(1);
+        let over_udp = upstream_response(&query, 0, 1, b"answered over udp");
+
+        let answer = race_udp_and_tcp(
+            upstream,
+            &query,
+            ClientTransport::Tcp,
+            TcpRetry::Enabled,
+            async || {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Some((upstream, over_udp.clone()))
+            },
+            || std::future::ready(None),
+        )
+        .await
+        .expect("the UDP hop answered after the TCP hop failed");
+
+        assert_eq!(answer.resp, over_udp);
+        assert_eq!(answer.via, UpstreamTransport::Udp);
+    }
+
+    /// The race sits inside the walk, not beside it: a first resolver that is silent over UDP but
+    /// answers over TCP is the resolver that answers. The walk never reaches the second one, and the
+    /// client has its answer after the head start, not after the UDP hop's full timeout.
+    #[tokio::test(start_paused = true)]
+    async fn a_resolver_silent_over_udp_answers_the_walk_over_tcp() {
+        let query = build_query(0x40D, &["example", "com"], 1, 1);
+        let first = upstream_addr(1);
+        let second = upstream_addr(2);
+        let over_tcp = upstream_response(&query, 0, 1, b"the first resolver over tcp");
+        let started = tokio::time::Instant::now();
+
+        let asked = std::cell::RefCell::new(Vec::new());
+        let response = forward_walk(
+            &[first, second],
+            &query,
+            servfail_response(),
+            ClientTransport::Udp,
+            |upstream| {
+                asked.borrow_mut().push(upstream);
+                let over_tcp = over_tcp.clone();
+                race_udp_and_tcp(
+                    upstream,
+                    &query,
+                    ClientTransport::Udp,
+                    TcpRetry::Enabled,
+                    silent_udp_hop,
+                    move || std::future::ready(Some(over_tcp)),
+                )
+            },
+        )
+        .await;
+
+        assert_eq!(response, over_tcp);
+        assert_eq!(
+            asked.into_inner(),
+            vec![first],
+            "the resolver that answered over TCP ends the walk"
+        );
+        assert_eq!(started.elapsed(), UDP_RACE_TIMEOUT);
+    }
+
+    /// The other way an answer did not fit: the upstream sent one this forwarder cannot relay in a
+    /// single datagram ([`MAX_UPSTREAM_RESPONSE`]), with `TC` clear because it fit the resolver's
+    /// own idea of a datagram. [`cap_response`] is about to cut it and set `TC` — so the retry has
+    /// to fire on it too, or that name resolves only ever as a cut answer. Go detects the same
+    /// case by reading into a `maxResponseBytes+1` buffer and setting `TC` on the reply it hands
+    /// its own truncation check.
+    #[tokio::test]
+    async fn an_oversize_answer_is_retried_even_with_tc_clear() {
+        let query = build_edns_query(0x407, &["big", "example", "com"], 16, 1, 4096);
+        let upstream = upstream_addr(1);
+        // The one oversize datagram the netstack's 4096-byte receive ring can deliver, TC clear.
+        let mut full_ring = upstream_response(&query, 0, 1, b"");
+        full_ring.resize(MAX_UPSTREAM_RESPONSE + 1, 0xAB);
+        assert_eq!(
+            full_ring[2] & 0x02,
+            0,
+            "the upstream did not mark it truncated"
+        );
+        let whole = upstream_response(&query, 0, 40, &[0xAB; 8000]);
+
+        for client in BOTH_CLIENTS {
+            let answer = race_udp_and_tcp(
+                upstream,
+                &query,
+                client,
+                TcpRetry::Enabled,
+                || std::future::ready(Some((upstream, full_ring.clone()))),
+                || std::future::ready(Some(whole.clone())),
+            )
+            .await
+            .expect("the upstream answered");
+
+            assert_eq!(
+                answer.resp, whole,
+                "{client:?}: an answer too big for one datagram is re-asked over TCP, TC bit or no \
+                 TC bit"
+            );
+            assert_eq!(answer.via, UpstreamTransport::Tcp);
+        }
+    }
+
+    /// `dns-forwarder-disable-tcp-retries` is the TCP hop's **off** switch, and the polarity is the
+    /// whole point: a node control never set it on keeps using TCP. Read from the self node through
+    /// the view, and honoured at the one place that would open the connection — on **every** arm of
+    /// the race: not for a truncated answer, not for a silent UDP hop once its head start runs out,
+    /// and not alongside UDP for a TCP client.
+    #[tokio::test(start_paused = true)]
+    async fn the_node_attribute_turns_the_tcp_retry_off() {
+        let mut view = view_with_peer();
+        assert_eq!(
+            view.upstream_tcp_retry(),
+            TcpRetry::Enabled,
+            "no self node yet ⇒ the retry is on, because on is the default"
+        );
+
+        let mut node = test_node();
+        view.self_node = Some(node.clone());
+        assert_eq!(
+            view.upstream_tcp_retry(),
+            TcpRetry::Enabled,
+            "a self node without the attribute ⇒ still on"
+        );
+
+        node.cap_map
+            .insert("dns-forwarder-disable-tcp-retries".to_string(), vec![]);
+        view.self_node = Some(node);
+        assert_eq!(
+            view.upstream_tcp_retry(),
+            TcpRetry::Disabled,
+            "the attribute control sets is what turns it off"
+        );
+
+        let query = build_query(0x403, &["big", "example", "com"], 16, 1);
+        let upstream = upstream_addr(1);
+        let mut truncated = upstream_response(&query, 0, 1, b"the part that fit");
+        truncated[2] |= 0x02; // TC
+
+        for client in BOTH_CLIENTS {
+            // With it off, a truncated answer is relayed as it came — no TCP connection at all.
+            let retried = std::cell::Cell::new(false);
+            let answer = race_udp_and_tcp(
+                upstream,
+                &query,
+                client,
+                view.upstream_tcp_retry(),
+                || std::future::ready(Some((upstream, truncated.clone()))),
+                || {
+                    retried.set(true);
+                    std::future::ready(None)
+                },
+            )
+            .await
+            .expect("the upstream answered");
+
+            assert!(
+                !retried.get(),
+                "{client:?}: the attribute must stop the TCP retry being made at all"
+            );
+            assert_eq!(
+                answer.resp, truncated,
+                "{client:?}: relayed truncated, as control asked"
+            );
+            assert_eq!(answer.via, UpstreamTransport::Udp);
+
+            // And a UDP hop that never answers is waited out, not raced: no fallback either.
+            let started = tokio::time::Instant::now();
+            let raced = std::cell::Cell::new(false);
+            let answer = race_udp_and_tcp(
+                upstream,
+                &query,
+                client,
+                view.upstream_tcp_retry(),
+                silent_udp_hop,
+                || {
+                    raced.set(true);
+                    std::future::ready(Some(truncated.clone()))
+                },
+            )
+            .await;
+
+            assert!(
+                !raced.get(),
+                "{client:?}: the attribute must keep the TCP hop out of the race too"
+            );
+            assert!(answer.is_err(), "{client:?}: UDP said nothing, so nothing");
+            assert_eq!(
+                started.elapsed(),
+                UPSTREAM_TIMEOUT,
+                "{client:?}: the UDP hop runs to its own timeout, as it did before the race"
+            );
+        }
+    }
+
+    /// App-connector attributes on the self node (capability versions 143 and 150) add no DNS
+    /// route: with each of them, every app domain is answered exactly as without, forwarded to
+    /// the tailnet's resolver rather than routed to the app (Go conn25's `tailscale-app:<name>`
+    /// route, `TestAppDNSRoutes` / `TestExtraDNSRoutesHook`). This client has no conn25, as Go's
+    /// `ts_omit_conn25` build; the control-side half is
+    /// `ts_control`'s `app_connector_attributes_change_nothing`.
+    #[test]
+    fn app_connector_attributes_add_no_dns_route() {
+        let magicip = r#"{"name":"app1","domains":["example.com","*.wild.example.com"],"connectors":["tag:woo"],"mode":"magicip"}"#;
+        let subnet = r#"{"name":"subnet-app","domains":["subnet.example.com"],"connectors":["tag:subnet-app"],"mode":"subnet"}"#;
+        let attributes: [&[(&str, &[&str])]; 4] = [
+            &[
+                ("tailscale.com/app-connectors", &[magicip, subnet]),
+                ("tailscale.com/app-connectors-experimental-ippools", &["{}"]),
+            ],
+            &[("tailscale.com/app-connectors-experimental", &[magicip])],
+            &[("tailscale.com/app-connectors", &[subnet])],
+            &[("tailscale.com/app-connectors", &[r#""bad""#])],
+        ];
+
+        let mut base = view_with_peer();
+        base.cfg.fallback_resolvers = vec![udp("192.0.2.53:53")];
+        base.cfg
+            .routes
+            .insert("corp.example".to_string(), vec![udp("192.0.2.54:53")]);
+        base.self_node = Some(test_node());
+
+        // A negative answer's SOA SERIAL is the time of the reply (`soa_serial`), so two replies
+        // a second apart differ there alone. It is zeroed before the replies are compared.
+        let summary = |view: &DnsView, buf: &[u8]| match decide(view, buf) {
+            Some(Decision::Reply(mut reply)) => {
+                if parse_header(&reply).2 == 0 && parse_soa(&reply).is_some() {
+                    // The SOA is the last record, and SERIAL is 20 bytes from its end.
+                    let serial = reply.len() - 20;
+                    reply[serial..serial + 4].fill(0);
+                }
+                (Some(reply), vec![], false)
+            }
+            Some(Decision::Forward {
+                upstreams,
+                recursive,
+                ..
+            }) => (None, upstreams, recursive),
+            None => panic!("no decision"),
+        };
+        let names: [&[&str]; 6] = [
+            &["example", "com"],
+            &["wild", "example", "com"],
+            &["a", "wild", "example", "com"],
+            &["subnet", "example", "com"],
+            &["host", "corp", "example"],
+            &["host", "user", "ts", "net"],
+        ];
+        for caps in attributes {
+            let mut node = test_node();
+            for (cap, values) in caps {
+                node.cap_map.insert(
+                    (*cap).to_string(),
+                    values.iter().map(|v| (*v).to_string()).collect(),
+                );
+            }
+            let mut view = base.clone();
+            view.self_node = Some(node);
+            for labels in names {
+                for qtype in [1, 28, 65] {
+                    let buf = build_query(0x501, labels, qtype, 1);
+                    assert_eq!(
+                        summary(&view, &buf),
+                        summary(&base, &buf),
+                        "{caps:?} {labels:?} {qtype}"
+                    );
+                }
+            }
+            let buf = build_query(0x502, &["example", "com"], 1, 1);
+            assert_eq!(
+                summary(&view, &buf).1,
+                vec!["192.0.2.53:53".parse::<SocketAddr>().unwrap()],
+                "forwarded to the tailnet's resolver"
+            );
+        }
+    }
+
+    /// An off-path injector must not be able to buy a TCP connection to a resolver with a datagram
+    /// it forged. A `TC`-marked datagram from the wrong source, or one that does not echo the
+    /// question we asked, is relayed to [`forward_walk`] exactly as before — which discards it — and
+    /// costs no connection on the way.
+    #[tokio::test]
+    async fn a_forged_truncated_datagram_does_not_buy_a_tcp_connection() {
+        let query = build_query(0x404, &["example", "com"], 1, 1);
+        let upstream = upstream_addr(1);
+
+        let retried = std::cell::Cell::new(false);
+        let mut tcp_hop = || {
+            retried.set(true);
+            std::future::ready(None)
+        };
+
+        let mut from_elsewhere = upstream_response(&query, 0, 1, b"injected");
+        from_elsewhere[2] |= 0x02; // TC
+        let answer = race_udp_and_tcp(
+            upstream,
+            &query,
+            ClientTransport::Udp,
+            TcpRetry::Enabled,
+            || std::future::ready(Some((upstream_addr(9), from_elsewhere.clone()))),
+            &mut tcp_hop,
+        )
+        .await
+        .expect("the datagram is still handed on for the walk to discard");
+        assert!(
+            !retried.get(),
+            "a datagram from the wrong source must not be retried"
+        );
+        assert_eq!(answer.via, UpstreamTransport::Udp);
+
+        let other_question = build_query(0x404, &["other", "example", "com"], 1, 1);
+        let mut wrong_question = upstream_response(&other_question, 0, 1, b"injected");
+        wrong_question[2] |= 0x02; // TC
+        let answer = race_udp_and_tcp(
+            upstream,
+            &query,
+            ClientTransport::Udp,
+            TcpRetry::Enabled,
+            || std::future::ready(Some((upstream, wrong_question.clone()))),
+            &mut tcp_hop,
+        )
+        .await
+        .expect("the datagram is still handed on for the walk to discard");
+        assert!(
+            !retried.get(),
+            "a datagram answering another question must not be retried"
+        );
+        assert_eq!(answer.via, UpstreamTransport::Udp);
+    }
+
+    /// Where the TCP hop is already running — a TCP client's, which starts with the UDP hop — a
+    /// forged datagram does not end the race either: it is not an answer, so the resolver's own
+    /// TCP answer is what comes back.
+    #[tokio::test]
+    async fn a_forged_datagram_does_not_cut_short_a_running_tcp_hop() {
+        let query = build_query(0x40E, &["example", "com"], 1, 1);
+        let upstream = upstream_addr(1);
+        let injected = upstream_response(&query, 0, 1, b"injected");
+        let over_tcp = upstream_response(&query, 0, 1, b"the resolver over tcp");
+
+        let answer = race_udp_and_tcp(
+            upstream,
+            &query,
+            ClientTransport::Tcp,
+            TcpRetry::Enabled,
+            || std::future::ready(Some((upstream_addr(9), injected.clone()))),
+            || std::future::ready(Some(over_tcp.clone())),
+        )
+        .await
+        .expect("the TCP hop answered");
+
+        assert_eq!(answer.resp, over_tcp);
+        assert_eq!(answer.via, UpstreamTransport::Tcp);
+    }
+
+    /// The TCP hop gets the same scrutiny as the datagram, and for a reason the datagram check does
+    /// not have: the hop that loses this race is **dropped**. A TCP message that does not echo the
+    /// query is one `forward_walk` will discard, so letting it win takes the UDP answer down with
+    /// it — the future is cancelled and the answer never arrives — and a query that resolves over
+    /// UDP comes back SERVFAIL instead. Scored as a failed hop, the race stays with UDP.
+    #[tokio::test(start_paused = true)]
+    async fn a_mismatched_tcp_answer_leaves_the_race_to_the_udp_hop() {
+        let query = build_query(0x410, &["example", "com"], 1, 1);
+        let upstream = upstream_addr(1);
+        let over_udp = upstream_response(&query, 0, 1, b"the resolver over udp");
+        // A resolver answering a question we never asked, framed over the connection we opened for
+        // this one: `response_matches_query` is what tells the two apart.
+        let other_question = build_query(0x410, &["other", "example", "com"], 1, 1);
+        let mismatched = upstream_response(&other_question, 0, 1, b"an answer to something else");
+
+        // A TCP client races both hops from the start, so the mismatched message is ready while the
+        // UDP hop is still in flight — the case where winning would cost the answer.
+        let answer = race_udp_and_tcp(
+            upstream,
+            &query,
+            ClientTransport::Tcp,
+            TcpRetry::Enabled,
+            async || {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Some((upstream, over_udp.clone()))
+            },
+            || std::future::ready(Some(mismatched.clone())),
+        )
+        .await
+        .expect("the UDP hop's answer must survive a mismatched TCP message");
+
+        assert_eq!(
+            answer.resp, over_udp,
+            "the mismatched TCP message must not win a race the UDP hop was still running"
+        );
+        assert_eq!(answer.via, UpstreamTransport::Udp);
+
+        // And with nothing else running, a mismatched message is no answer at all: the walk moves
+        // on to the next resolver rather than relaying it.
+        let answer = race_udp_and_tcp(
+            upstream,
+            &query,
+            ClientTransport::Udp,
+            TcpRetry::Enabled,
+            || std::future::ready(None),
+            || std::future::ready(Some(mismatched.clone())),
+        )
+        .await;
+
+        assert!(
+            answer.is_err(),
+            "a failed UDP hop plus a mismatched TCP message is not an answer"
+        );
+    }
+
+    /// The truncation retry has the same hole and the worst outcome of it: a truncated answer is a
+    /// real answer being *held*, and a mismatched TCP reply that replaced it would lose it outright
+    /// — the same loss a failed TCP retry is already careful not to cause.
+    #[tokio::test]
+    async fn a_mismatched_tcp_retry_relays_the_truncated_udp_answer() {
+        let query = build_query(0x411, &["big", "example", "com"], 16, 1);
+        let upstream = upstream_addr(1);
+        let mut truncated = upstream_response(&query, 0, 1, b"the part that fit");
+        truncated[2] |= 0x02; // TC
+        // Same question, wrong transaction id: a stale answer to the previous query on a reused
+        // connection is the everyday way to get one of these without an attacker.
+        let mut stale = upstream_response(&query, 0, 40, &[0xAB; 600]);
+        stale[0] ^= 0xFF;
+
+        for client in BOTH_CLIENTS {
+            let answer = race_udp_and_tcp(
+                upstream,
+                &query,
+                client,
+                TcpRetry::Enabled,
+                || std::future::ready(Some((upstream, truncated.clone()))),
+                || std::future::ready(Some(stale.clone())),
+            )
+            .await
+            .expect("a mismatched retry must not lose the answer we already had");
+
+            assert_eq!(
+                answer.resp, truncated,
+                "{client:?}: the truncated UDP answer is relayed, not the mismatched TCP message"
+            );
+            assert_eq!(answer.via, UpstreamTransport::Udp, "{client:?}");
+        }
+    }
+
+    /// The other side of the fallback, in the shape of Go's `TestForwarderNetstackUpstream`, which
+    /// bounds its elapsed time by `udpRaceTimeout`: a resolver whose UDP path works must be answered
+    /// over UDP, inside [`UDP_RACE_TIMEOUT`], with no TCP hop started. The race would otherwise hide
+    /// a broken UDP hop behind the right bytes arriving two seconds late over TCP — which is why the
+    /// clock is checked, not only the bytes.
+    #[tokio::test(start_paused = true)]
+    async fn a_working_udp_hop_answers_inside_the_race_timeout_without_tcp() {
+        let query = build_query(0x40F, &["example", "com"], 1, 1);
+        let upstream = upstream_addr(1);
+        let over_udp = upstream_response(&query, 0, 1, b"the resolver over udp");
+        let started = tokio::time::Instant::now();
+
+        let tcp_started = std::cell::Cell::new(false);
+        let answer = race_udp_and_tcp(
+            upstream,
+            &query,
+            ClientTransport::Udp,
+            TcpRetry::Enabled,
+            async || {
+                // A round trip to a resolver that is up.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Some((upstream, over_udp.clone()))
+            },
+            || {
+                tcp_started.set(true);
+                std::future::ready(Some(b"never wanted".to_vec()))
+            },
+        )
+        .await
+        .expect("the upstream answered");
+
+        assert_eq!(answer.resp, over_udp);
+        assert_eq!(answer.via, UpstreamTransport::Udp);
+        assert!(
+            started.elapsed() < UDP_RACE_TIMEOUT,
+            "a working UDP path answers before TCP would ever be tried ({:?})",
+            started.elapsed()
+        );
+        assert!(!tcp_started.get(), "and no TCP connection is opened");
+    }
+
+    /// A SERVFAIL or REFUSED over UDP is a failed hop, not an answer: Go's `sendUDP` returns it as
+    /// an `rcodeResponseError`, so `Race.Start` starts the TCP hop to the same resolver at once, and
+    /// that hop's answer is the resolver's answer. Before this, the datagram won the race and the TCP
+    /// hop was never tried, so a resolver that soft-fails over UDP but answers over TCP did not
+    /// resolve here.
+    #[tokio::test(start_paused = true)]
+    async fn a_udp_soft_error_starts_the_tcp_hop_at_once_and_its_answer_wins() {
+        let query = build_query(0x412, &["example", "com"], 1, 1);
+        let upstream = upstream_addr(1);
+        let over_tcp = upstream_response(&query, 0, 1, b"answered over tcp");
+
+        for rcode in [RCODE_SERVFAIL, RCODE_REFUSED] {
+            let soft = upstream_response(&query, rcode, 0, b"soft over udp");
+            for client in BOTH_CLIENTS {
+                let started = tokio::time::Instant::now();
+                let tcp_started_at = std::cell::Cell::new(None);
+                let answer = race_udp_and_tcp(
+                    upstream,
+                    &query,
+                    client,
+                    TcpRetry::Enabled,
+                    || std::future::ready(Some((upstream, soft.clone()))),
+                    || {
+                        tcp_started_at.set(Some(started.elapsed()));
+                        std::future::ready(Some(over_tcp.clone()))
+                    },
+                )
+                .await
+                .expect("the TCP hop answered");
+
+                assert_eq!(
+                    answer.resp, over_tcp,
+                    "rcode {rcode}, {client:?}: the TCP answer, not the soft error"
+                );
+                assert_eq!(answer.via, UpstreamTransport::Tcp);
+                assert_eq!(answer.from, upstream, "the same resolver");
+                assert_eq!(
+                    tcp_started_at.get(),
+                    Some(Duration::ZERO),
+                    "rcode {rcode}, {client:?}: no head start is waited out after a soft error"
+                );
+            }
+        }
+    }
+
+    /// When both hops soft-fail the resolver has failed, and the failure is Go's joined error read
+    /// the way `forwardWithDestChan` reads it: refused if EITHER hop refused, and carrying the soft
+    /// error of the hop that settled first.
+    #[tokio::test]
+    async fn both_hops_soft_failing_is_a_failure_carrying_the_first_soft_error() {
+        let query = build_query(0x413, &["example", "com"], 1, 1);
+        let upstream = upstream_addr(1);
+        let servfail = upstream_response(&query, RCODE_SERVFAIL, 0, b"servfail over udp");
+        let refused = upstream_response(&query, RCODE_REFUSED, 0, b"refused over tcp");
+
+        let failure = race_udp_and_tcp(
+            upstream,
+            &query,
+            ClientTransport::Udp,
+            TcpRetry::Enabled,
+            || std::future::ready(Some((upstream, servfail.clone()))),
+            || std::future::ready(Some(refused.clone())),
+        )
+        .await
+        .expect_err("neither hop answered");
+        assert!(
+            failure.refused,
+            "a REFUSED on either hop makes the resolver refused (errors.Is on the joined error)"
+        );
+        assert_eq!(
+            failure.first_soft.map(|soft| soft.resp),
+            Some(servfail.clone()),
+            "the soft error kept is the first to settle — the UDP hop's SERVFAIL"
+        );
+
+        // A soft error and a transport failure: the soft error is all there is to keep, and the
+        // resolver is refused only if that soft error is a refusal.
+        for (rcode, refused) in [(RCODE_SERVFAIL, false), (RCODE_REFUSED, true)] {
+            let soft = upstream_response(&query, rcode, 0, b"soft over udp");
+            let failure = race_udp_and_tcp(
+                upstream,
+                &query,
+                ClientTransport::Udp,
+                TcpRetry::Enabled,
+                || std::future::ready(Some((upstream, soft.clone()))),
+                || std::future::ready(None),
+            )
+            .await
+            .expect_err("neither hop answered");
+            assert_eq!(failure.refused, refused, "rcode {rcode}");
+            assert_eq!(failure.first_soft.map(|soft| soft.resp), Some(soft));
+        }
+    }
+
+    /// The same rule on the other hop: a SERVFAIL or REFUSED over TCP (Go's `sendTCP` returns it as
+    /// an `rcodeResponseError`) leaves the race to the UDP hop, which is waited for rather than
+    /// beaten by the soft error.
+    #[tokio::test(start_paused = true)]
+    async fn a_tcp_soft_error_leaves_the_race_to_the_udp_hop() {
+        let query = build_query(0x414, &["example", "com"], 1, 1);
+        let upstream = upstream_addr(1);
+        let over_udp = upstream_response(&query, 0, 1, b"answered over udp");
+        let soft = upstream_response(&query, RCODE_SERVFAIL, 0, b"servfail over tcp");
+
+        // A TCP client races both hops from the start, so the TCP soft error is in while the UDP
+        // hop is still in flight.
+        let answer = race_udp_and_tcp(
+            upstream,
+            &query,
+            ClientTransport::Tcp,
+            TcpRetry::Enabled,
+            async || {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Some((upstream, over_udp.clone()))
+            },
+            || std::future::ready(Some(soft.clone())),
+        )
+        .await
+        .expect("the UDP hop answered after the TCP hop soft-failed");
+
+        assert_eq!(answer.resp, over_udp);
+        assert_eq!(answer.via, UpstreamTransport::Udp);
+    }
+
+    /// A truncated answer held while TCP retries it is not given up for a soft error over TCP: Go's
+    /// `send` finds the `truncatedResponseError` in the joined error and returns its bytes.
+    #[tokio::test]
+    async fn a_soft_tcp_retry_relays_the_truncated_udp_answer() {
+        let query = build_query(0x415, &["big", "example", "com"], 16, 1);
+        let upstream = upstream_addr(1);
+        let mut truncated = upstream_response(&query, 0, 1, b"the part that fit");
+        truncated[2] |= 0x02; // TC
+        let soft = upstream_response(&query, RCODE_SERVFAIL, 0, b"servfail over tcp");
+
+        for client in BOTH_CLIENTS {
+            let answer = race_udp_and_tcp(
+                upstream,
+                &query,
+                client,
+                TcpRetry::Enabled,
+                || std::future::ready(Some((upstream, truncated.clone()))),
+                || std::future::ready(Some(soft.clone())),
+            )
+            .await
+            .expect("a soft-failed retry must not lose the answer we already had");
+
+            assert_eq!(answer.resp, truncated, "{client:?}");
+            assert_eq!(answer.via, UpstreamTransport::Udp, "{client:?}");
+        }
+    }
+
+    /// With the TCP hop switched off, a soft error over UDP is still a failure and not an answer —
+    /// and no connection is opened to find a better one.
+    #[tokio::test]
+    async fn with_tcp_off_a_udp_soft_error_is_a_failure_and_opens_no_connection() {
+        let query = build_query(0x416, &["example", "com"], 1, 1);
+        let upstream = upstream_addr(1);
+        let refused = upstream_response(&query, RCODE_REFUSED, 0, b"refused over udp");
+
+        for client in BOTH_CLIENTS {
+            let dialled = std::cell::Cell::new(false);
+            let failure = race_udp_and_tcp(
+                upstream,
+                &query,
+                client,
+                TcpRetry::Disabled,
+                || std::future::ready(Some((upstream, refused.clone()))),
+                || {
+                    dialled.set(true);
+                    std::future::ready(None)
+                },
+            )
+            .await
+            .expect_err("a REFUSED is not an answer");
+
+            assert!(!dialled.get(), "{client:?}: TCP is off");
+            assert!(failure.refused, "{client:?}");
+            assert_eq!(
+                failure.first_soft.map(|soft| soft.resp),
+                Some(refused.clone())
+            );
+        }
+    }
+
+    /// One scripted upstream for [`run_forward_walk_over_both_hops`]: its address, the datagram its
+    /// UDP hop brings back, and the message its TCP hop brings back (`None` = nothing came back).
+    type TwoHopUpstream = (SocketAddr, Option<Vec<u8>>, Option<Vec<u8>>);
+
+    /// Run the real [`forward_walk`] over the real [`race_udp_and_tcp`] for a UDP client, with both
+    /// hops of each upstream scripted. Returns the client's bytes and the upstreams asked.
+    async fn run_forward_walk_over_both_hops(
+        script: &[TwoHopUpstream],
+        query: &[u8],
+        fallback: Vec<u8>,
+    ) -> (Vec<u8>, Vec<SocketAddr>) {
+        let upstreams: Vec<SocketAddr> = script.iter().map(|(upstream, ..)| *upstream).collect();
+        let asked = std::cell::RefCell::new(Vec::new());
+
+        let response = forward_walk(
+            &upstreams,
+            query,
+            fallback,
+            ClientTransport::Udp,
+            |upstream| {
+                asked.borrow_mut().push(upstream);
+                let (_, over_udp, over_tcp) = script
+                    .iter()
+                    .find(|(scripted, ..)| *scripted == upstream)
+                    .cloned()
+                    .expect("a scripted upstream");
+                race_udp_and_tcp(
+                    upstream,
+                    query,
+                    ClientTransport::Udp,
+                    TcpRetry::Enabled,
+                    move || std::future::ready(over_udp.map(|resp| (upstream, resp))),
+                    move || std::future::ready(over_tcp),
+                )
+            },
+        )
+        .await;
+
+        (response, asked.into_inner())
+    }
+
+    /// Consequence (1) of the audit: a resolver that soft-fails over UDP but answers over TCP
+    /// resolves, and the walk never hands the query to a second resolver Go would not have asked.
+    #[tokio::test]
+    async fn a_resolver_that_soft_fails_over_udp_but_answers_over_tcp_ends_the_walk() {
+        let query = build_query(0x417, &["example", "com"], 1, 1);
+        let (first, second) = (upstream_addr(1), upstream_addr(2));
+        let over_tcp = upstream_response(&query, 0, 1, b"the first resolver over tcp");
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        for rcode in [RCODE_SERVFAIL, RCODE_REFUSED] {
+            let (got, asked) = run_forward_walk_over_both_hops(
+                &[
+                    (
+                        first,
+                        Some(upstream_response(&query, rcode, 0, b"soft over udp")),
+                        Some(over_tcp.clone()),
+                    ),
+                    (
+                        second,
+                        Some(upstream_response(&query, 0, 1, b"the second resolver")),
+                        None,
+                    ),
+                ],
+                &query,
+                fallback.clone(),
+            )
+            .await;
+
+            assert_eq!(
+                got, over_tcp,
+                "rcode {rcode}: the first resolver's TCP answer"
+            );
+            assert_eq!(
+                asked,
+                vec![first],
+                "rcode {rcode}: the second is never asked"
+            );
+        }
+    }
+
+    /// Consequence (2): the refused tally counts a refusal on either hop. The second resolver's UDP
+    /// SERVFAIL is followed by a TCP REFUSED, which Go counts as refused, so every resolver refused
+    /// and the first refusal is relayed. Scored on the UDP datagram alone, the SERVFAIL made it a
+    /// non-refusal and the client got the synthesized SERVFAIL instead.
+    #[tokio::test]
+    async fn a_refusal_on_either_hop_counts_toward_every_upstream_refusing() {
+        let query = build_query(0x418, &["example", "com"], 1, 1);
+        let (first, second) = (upstream_addr(1), upstream_addr(2));
+        let first_refusal = upstream_response(&query, RCODE_REFUSED, 0, b"first refusal");
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        let (got, asked) = run_forward_walk_over_both_hops(
+            &[
+                (first, Some(first_refusal.clone()), None),
+                (
+                    second,
+                    Some(upstream_response(
+                        &query,
+                        RCODE_SERVFAIL,
+                        0,
+                        b"servfail over udp",
+                    )),
+                    Some(upstream_response(
+                        &query,
+                        RCODE_REFUSED,
+                        0,
+                        b"refused over tcp",
+                    )),
+                ),
+            ],
+            &query,
+            fallback.clone(),
+        )
+        .await;
+
+        assert_eq!(asked, vec![first, second]);
+        assert_eq!(got, first_refusal, "every resolver was refused on some hop");
+        assert_ne!(got, fallback);
+    }
+
+    /// And the relayed bytes are the first soft error to settle, whatever its code: a lone resolver
+    /// that answers SERVFAIL over UDP and REFUSED over TCP is refused, and Go relays the SERVFAIL
+    /// it found first in the joined error.
+    #[tokio::test]
+    async fn an_all_refused_forward_relays_the_first_soft_error_to_settle() {
+        let query = build_query(0x419, &["example", "com"], 1, 1);
+        let only = upstream_addr(1);
+        let servfail = upstream_response(&query, RCODE_SERVFAIL, 0, b"servfail over udp");
+        let fallback = upstream_response(&query, RCODE_SERVFAIL, 0, b"synthesized");
+
+        let (got, _asked) = run_forward_walk_over_both_hops(
+            &[(
+                only,
+                Some(servfail.clone()),
+                Some(upstream_response(
+                    &query,
+                    RCODE_REFUSED,
+                    0,
+                    b"refused over tcp",
+                )),
+            )],
+            &query,
+            fallback,
+        )
+        .await;
+
+        assert_eq!(got, servfail);
+    }
+
+    /// The relay cap is a datagram bound, so the one path it must not chop is the one that never
+    /// touches a datagram: fetched over the TCP hop, handed to a TCP client. Chopping there would
+    /// hand the stub resolver the same truncated answer it retried over TCP to escape, and the name
+    /// would still not resolve through this node.
+    ///
+    /// The same answer on its way to a **UDP** client is still cut to one datagram and marked `TC`
+    /// — it has to fit the datagram it leaves in — which is what sends that client to
+    /// `dns_over_tcp`, where it is served whole.
+    #[test]
+    fn a_tcp_fetched_answer_is_relayed_whole_to_a_tcp_client() {
+        let query = build_edns_query(0x405, &["big", "example", "com"], 16, 1, 4096);
+        let mut big = query.clone();
+        big[2] |= 0x80; // QR = 1
+        big.resize(MAX_UPSTREAM_RESPONSE + 5000, 0xAB);
+
+        let out = cap_response(
+            &query,
+            big.clone(),
+            ClientTransport::Tcp,
+            UpstreamTransport::Tcp,
+        );
+        assert_eq!(
+            out, big,
+            "TCP end to end: the whole answer, unchopped and unmarked"
+        );
+
+        let out = cap_response(&query, big, ClientTransport::Udp, UpstreamTransport::Tcp);
+        assert_eq!(
+            out.len(),
+            MAX_UPSTREAM_RESPONSE,
+            "the same answer still has to fit the datagram a UDP client is answered in"
+        );
+        assert_ne!(
+            out[2] & 0x02,
+            0,
+            "and is marked truncated, which is what sends that client to the TCP responder"
+        );
+    }
+
+    /// The TCP hop's framing, driven end to end over an in-memory stream: the query goes out under
+    /// a two-byte big-endian length prefix (RFC 1035 §4.2.2) in ONE write, and the answer is read
+    /// back out from under its own prefix. Framing is what a DNS-over-TCP resolver rejects a
+    /// connection for, so it is checked against a reader rather than asserted about.
+    #[tokio::test]
+    async fn tcp_exchange_frames_the_query_and_reads_the_framed_answer() {
+        let query = build_query(0x406, &["big", "example", "com"], 16, 1);
+        let answer = upstream_response(&query, 0, 40, &[0xAB; 8000]);
+
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let resolver = {
+            let query = query.clone();
+            let answer = answer.clone();
+            tokio::spawn(async move {
+                let mut len_buf = [0u8; 2];
+                server.read_exact(&mut len_buf).await.unwrap();
+                let len = usize::from(u16::from_be_bytes(len_buf));
+                assert_eq!(len, query.len(), "the prefix declares the query's length");
+                let mut got = vec![0u8; len];
+                server.read_exact(&mut got).await.unwrap();
+                assert_eq!(got, query, "and the query follows it verbatim");
+
+                let mut framed = u16::try_from(answer.len()).unwrap().to_be_bytes().to_vec();
+                framed.extend_from_slice(&answer);
+                server.write_all(&framed).await.unwrap();
+            })
+        };
+
+        let got = tcp_exchange(&mut client, &query)
+            .await
+            .expect("a well-framed answer is read back");
+        resolver
+            .await
+            .expect("the resolver side saw a framed query");
+
+        assert_eq!(
+            got, answer,
+            "the answer comes back whole — 8000 bytes no datagram here could have carried"
+        );
+    }
+
+    /// The `TC` bit a truncated UDP answer sets is what sends a stub resolver to TCP (RFC 1035
+    /// §4.2.1). Setting it *again* on the TCP answer sends that resolver straight back into another
+    /// retry, so the client's advertised UDP payload size — a property of the datagram it would
+    /// have been answered in, and one RFC 7766 §8 gives a TCP client no equivalent of — is applied
+    /// only to a [`ClientTransport::Udp`] client. Same query, same answer, two transports.
+    #[test]
+    fn client_udp_limit_is_not_applied_to_a_tcp_client() {
+        // No EDNS OPT record, so the client's limit is the classic 512 bytes.
+        let query = build_query(0x310, &["example", "com"], 1, 1);
+        let mut answer = query.clone();
+        answer[2] |= 0x80; // make it a response (QR=1)
+        answer.resize(900, 0xAB); // over 512, under MAX_UPSTREAM_RESPONSE: only the client limit bites
+
+        let udp = cap_response(
+            &query,
+            answer.clone(),
+            ClientTransport::Udp,
+            UpstreamTransport::Udp,
+        );
+        assert_ne!(
+            udp[2] & 0x02,
+            0,
+            "a UDP client that advertised 512 bytes is told the 900-byte answer is truncated"
+        );
+        assert_eq!(udp.len(), 900, "and the body is left intact either way");
+
+        let tcp = cap_response(&query, answer, ClientTransport::Tcp, UpstreamTransport::Udp);
+        assert_eq!(
+            tcp[2] & 0x02,
+            0,
+            "the same answer over TCP is NOT marked: the client already did the TCP retry"
+        );
+        assert_eq!(tcp.len(), 900, "and is relayed whole");
+    }
+
+    /// The relay cap is a different claim from the client's datagram size, and for an answer that
+    /// crossed the UDP hop it holds on both client transports: when [`MAX_UPSTREAM_RESPONSE`] really
+    /// did cut the message, `TC` says so. Handing a TCP client a chopped body with `TC` clear would
+    /// be a malformed-but-"complete" answer.
+    #[test]
+    fn a_chopped_answer_is_marked_truncated_on_both_transports() {
+        let query = build_edns_query(0x311, &["example", "com"], 1, 1, 4096);
+        let mut big = query.clone();
+        big[2] |= 0x80;
+        big.resize(MAX_UPSTREAM_RESPONSE + 500, 0xAB);
+
+        let out = cap_response(&query, big, ClientTransport::Tcp, UpstreamTransport::Udp);
+        assert_eq!(out.len(), MAX_UPSTREAM_RESPONSE, "capped to one datagram");
+        assert_ne!(
+            out[2] & 0x02,
+            0,
+            "we really did chop the body, so TC is set for a TCP client too"
+        );
+    }
+
+    #[test]
+    fn cap_response_sets_tc_when_truncated() {
+        // An oversize upstream answer is capped to a single datagram AND marked truncated (TC bit)
+        // so the stub resolver retries over TCP rather than trusting a chopped message. The query
+        // advertises a big EDNS buffer so only the relay cap can be what fires here.
+        let query = build_edns_query(0x300, &["example", "com"], 1, 1, 4096);
+        let mut big = query.clone();
+        big[2] |= 0x80; // make it a response (QR=1)
+        big.resize(MAX_UPSTREAM_RESPONSE + 500, 0xAB);
+
+        let out = cap_response(&query, big, ClientTransport::Udp, UpstreamTransport::Udp);
+        assert_eq!(out.len(), MAX_UPSTREAM_RESPONSE, "capped to one datagram");
+        assert_ne!(out[2] & 0x02, 0, "TC bit set on truncation");
+    }
+
+    #[test]
+    fn cap_response_leaves_small_response_untouched() {
+        // A response that fits both bounds is returned verbatim with no TC bit forced on.
+        let query = build_query(0x301, &["example", "com"], 1, 1);
+        let mut small = query.clone();
+        small[2] |= 0x80;
+        let before = small.clone();
+
+        let out = cap_response(&query, small, ClientTransport::Udp, UpstreamTransport::Udp);
+        assert_eq!(out, before, "small response unchanged");
+        assert_eq!(out[2] & 0x02, 0, "TC bit not set when no truncation");
+    }
+
+    #[test]
+    fn cap_is_a_relay_bound_not_the_read_bound() {
+        // `forward_query` reads with `recv_from_bytes`, which issues `Recv { max_len: None }`, so
+        // the netstack has already copied the whole datagram out before `cap_response` runs: the
+        // cap bounds what we relay, not what we read or allocate. What bounds the read is the
+        // netstack UDP socket's receive ring (`udp_buffer_size`, which `ts_runtime` leaves at the
+        // `netcore` default) -- smoltcp drops a datagram larger than that ring at enqueue instead
+        // of delivering it, and hands us everything up to and including the ring whole. The ring
+        // being *wider* than the cap is what shows the two are different bounds: the read can put
+        // more bytes in front of `cap_response` than the cap will relay.
+        let ring = netstack::netcore::Config::default().udp_buffer_size;
+        assert!(
+            ring > MAX_UPSTREAM_RESPONSE,
+            "the netstack udp receive ring ({ring}) no longer exceeds the relay cap \
+             ({MAX_UPSTREAM_RESPONSE}): the cap would then be unreachable through this socket, and \
+             the doc describing it as a relay bound the read can overrun is wrong"
+        );
+
+        // The largest answer the cap passes is relayed byte-for-byte. Ask with an EDNS buffer that
+        // covers the whole datagram, so the client-limit check (the other half of `cap_response`)
+        // is not what we are measuring.
+        let query = build_edns_query(0x302, &["example", "com"], 1, 1, 4096);
+        let mut largest = query.clone();
+        largest[2] |= 0x80; // QR=1
+        largest.resize(MAX_UPSTREAM_RESPONSE, 0xAB);
+        let before = largest.clone();
+
+        let out = cap_response(
+            &query,
+            largest,
+            ClientTransport::Udp,
+            UpstreamTransport::Udp,
+        );
+        assert_eq!(out, before, "an answer at the cap must be relayed verbatim");
+        assert_eq!(
+            out[2] & 0x02,
+            0,
+            "TC must not be set on a datagram that was never chopped"
+        );
+    }
+
+    #[test]
+    fn full_ring_datagram_is_chopped_and_marked_truncated() {
+        // Upstream's bound is `const maxResponseBytes = 4095` (net/dns/resolver/tsdns.go @
+        // 9ea7cba44591e0cd840c6c94d23274dd222059bf). `sendUDP` reads into `maxResponseBytes+1`
+        // bytes exactly so a 4096-byte answer is detectable as "did not fit", then cuts it to 4095
+        // and sets TC. Here the netstack's 4096-byte receive ring plays the part of Go's `+1`: a
+        // full-ring datagram is the one deliverable size the cap does not pass, and it must come
+        // back with the same shape a Go forwarder would have produced. With the cap at 4096 this
+        // datagram was relayed whole with TC clear, while a Go client on the same tailnet answering
+        // the same query returned 4095 bytes marked truncated.
+        let ring = netstack::netcore::Config::default().udp_buffer_size;
+        let query = build_edns_query(0x303, &["example", "com"], 1, 1, 4096);
+        let mut full_ring = query.clone();
+        full_ring[2] |= 0x80; // QR=1
+        full_ring.resize(ring, 0xAB);
+
+        let out = cap_response(
+            &query,
+            full_ring,
+            ClientTransport::Udp,
+            UpstreamTransport::Udp,
+        );
+        assert_eq!(
+            out.len(),
+            4095,
+            "a full-ring answer must be cut to upstream's maxResponseBytes"
+        );
+        assert_ne!(out[2] & 0x02, 0, "TC bit set on the chopped answer");
+    }
+
+    #[test]
+    fn forwarded_reply_over_512_sets_tc_for_a_plain_query() {
+        // A query with no EDNS OPT record is limited to 512 bytes (RFC 1035), so a 900-byte
+        // forwarded reply -- well under the 4095 relay cap, and therefore relayed with TC clear
+        // before this check existed -- must come back marked truncated, body intact.
+        let query = build_query(0x400, &["example", "com"], 1, 1);
+        let mut reply = query.clone();
+        reply[2] |= 0x80; // QR=1
+        reply.resize(900, 0xAB);
+
+        let out = cap_response(
+            &query,
+            reply.clone(),
+            ClientTransport::Udp,
+            UpstreamTransport::Udp,
+        );
+
+        assert_ne!(
+            out[2] & 0x02,
+            0,
+            "a 900-byte reply to a non-EDNS query must have TC set"
+        );
+        assert_eq!(out.len(), 900, "the body is left intact, not chopped");
+        assert_eq!(
+            out[3..],
+            reply[3..],
+            "only the flags byte carrying TC may differ"
+        );
+    }
+
+    #[test]
+    fn forwarded_reply_under_advertised_edns_size_leaves_tc_clear() {
+        // The same 900-byte reply, but the client advertised a 4096-byte EDNS buffer: it fits, so
+        // TC must stay clear and the datagram must be relayed byte-for-byte.
+        let query = build_edns_query(0x401, &["example", "com"], 1, 1, 4096);
+        let mut reply = query.clone();
+        reply[2] |= 0x80; // QR=1
+        reply.resize(900, 0xAB);
+        let before = reply.clone();
+
+        let out = cap_response(&query, reply, ClientTransport::Udp, UpstreamTransport::Udp);
+
+        assert_eq!(
+            out, before,
+            "a reply within the advertised buffer is verbatim"
+        );
+        assert_eq!(out[2] & 0x02, 0, "TC must stay clear");
+    }
+
+    /// Go's `findOPTRecord` accepts an OPT record only in the final 11 bytes of the message, with a
+    /// root NAME, EDNS version 0 and `RDLEN == 0`; anything else is "no EDNS", i.e. the 512-byte
+    /// RFC 1035 limit. Every rejection below is a case where a laxer reader would honour a large
+    /// advertised buffer and leave `TC` clear on an answer a Go node marks truncated.
+    #[test]
+    fn client_udp_limit_reads_the_opt_record() {
+        // No OPT record => the RFC 1035 512-byte limit.
+        let plain = build_query(0x402, &["example", "com"], 1, 1);
+        assert_eq!(client_udp_limit(&plain), NO_EDNS_UDP_LIMIT);
+
+        // An OPT record's CLASS field carries the advertised size.
+        let edns = build_edns_query(0x403, &["example", "com"], 1, 1, 1232);
+        assert_eq!(client_udp_limit(&edns), 1232);
+
+        // A value below 512 is taken verbatim. RFC 6891 6.2.3 would floor it at 512, but Go does
+        // not (`maxSize = int(ednsSize)`), so a Rust node that did would leave `TC` clear where a
+        // Go node on the same tailnet sets it.
+        let tiny = build_edns_query(0x404, &["example", "com"], 1, 1, 64);
+        assert_eq!(client_udp_limit(&tiny), 64);
+
+        // An OPT record that is not the last record in the message is not read at all: upstream
+        // only ever looks at the final 11 bytes.
+        let mut trailing_rr = build_edns_query(0x405, &["example", "com"], 1, 1, 2048);
+        // A 1-byte-RDATA TXT (type 16) record for the root name, appended after the OPT.
+        trailing_rr.extend_from_slice(&[0, 0, 16, 0, 1, 0, 0, 0, 0, 0, 1, 0]);
+        trailing_rr[11] = 2; // ARCOUNT = 2
+        assert_eq!(client_udp_limit(&trailing_rr), NO_EDNS_UDP_LIMIT);
+
+        // An OPT record carrying options — a DNS cookie, EDNS Client Subnet — has RDLEN != 0 and is
+        // rejected. This is the common case, not a corner: stub resolvers send cookies routinely.
+        let cookie =
+            build_edns_query_with_option(0x406, &["example", "com"], 1, 1, 4096, 10, &[0; 8]);
+        assert_eq!(client_udp_limit(&cookie), NO_EDNS_UDP_LIMIT);
+
+        // An unknown EDNS version is left alone rather than guessed at.
+        let mut future_version = build_edns_query(0x407, &["example", "com"], 1, 1, 4096);
+        let ttl_at = future_version.len() - 6; // TTL = extended RCODE (1) | VERSION (1) | flags (2)
+        future_version[ttl_at + 1] = 1; // EDNS version 1
+        assert_eq!(client_udp_limit(&future_version), NO_EDNS_UDP_LIMIT);
+
+        // A non-root OPT NAME is rejected.
+        let mut named = build_edns_query(0x408, &["example", "com"], 1, 1, 4096);
+        let name_at = named.len() - 11;
+        named[name_at] = 0xC0; // a compression pointer where the root label must be
+        assert_eq!(client_udp_limit(&named), NO_EDNS_UDP_LIMIT);
+
+        // ARCOUNT == 0 means there is no additional section to hold an OPT, whatever the trailing
+        // bytes happen to look like.
+        let mut no_ar = build_edns_query(0x409, &["example", "com"], 1, 1, 4096);
+        no_ar[11] = 0;
+        assert_eq!(client_udp_limit(&no_ar), NO_EDNS_UDP_LIMIT);
+
+        // A truncated message falls back to the conservative limit, never a larger one.
+        let mut chopped = build_edns_query(0x40A, &["example", "com"], 1, 1, 4096);
+        chopped.truncate(chopped.len() - 8);
+        assert_eq!(client_udp_limit(&chopped), NO_EDNS_UDP_LIMIT);
+    }
+
+    /// The whole point of the narrow OPT reader, end to end: a stub resolver that advertises 4096
+    /// **and** sends a DNS cookie is capped at 512, so the 900-byte forwarded reply comes back with
+    /// `TC` set. A reader that walked the additional section properly would honour the 4096 and
+    /// leave `TC` clear — which is the answer no Go node on the tailnet would have produced.
+    #[test]
+    fn an_opt_record_carrying_options_is_not_honoured() {
+        let query =
+            build_edns_query_with_option(0x40B, &["example", "com"], 1, 1, 4096, 10, &[0; 8]);
+        let mut reply = query.clone();
+        reply[2] |= 0x80; // QR=1
+        reply.resize(900, 0xAB);
+
+        let out = cap_response(&query, reply, ClientTransport::Udp, UpstreamTransport::Udp);
+        assert_ne!(
+            out[2] & 0x02,
+            0,
+            "an OPT record with options is no EDNS at all upstream: the 512-byte limit applies"
+        );
+        assert_eq!(out.len(), 900, "the body is left intact, not chopped");
+    }
+
+    /// An advertised size below 512 is honoured as-is. Go floors nothing: `maxSize = int(ednsSize)`
+    /// whenever an OPT record is present, and only a request with no OPT record falls back to 512.
+    #[test]
+    fn an_advertised_size_below_512_is_not_floored() {
+        let query = build_edns_query(0x40C, &["example", "com"], 1, 1, 200);
+        let mut reply = query.clone();
+        reply[2] |= 0x80; // QR=1
+        reply.resize(300, 0xAB);
+
+        let out = cap_response(&query, reply, ClientTransport::Udp, UpstreamTransport::Udp);
+        assert_ne!(
+            out[2] & 0x02,
+            0,
+            "300 bytes overflows the 200 the client asked for, so TC is set"
+        );
+        assert_eq!(out.len(), 300, "the body is left intact, not chopped");
+    }
+
+    /// Upstream runs the size check on answers the resolver builds itself, not only on forwarded
+    /// ones (`Resolver.Query` calls `checkResponseSizeAndSetTC` right after `respond` succeeds). An
+    /// authoritative answer is capped at 512 bytes, which says nothing about a client that
+    /// advertised less than that.
+    #[test]
+    fn an_authoritative_answer_over_the_advertised_size_is_marked() {
+        let view = view_with_peer();
+        let buf = build_edns_query(0x40D, &["host", "user", "ts", "net"], 1, 1, 20);
+
+        let resp = answer(&view, &buf).expect("answers");
+        assert!(
+            resp.len() > 20,
+            "the fixture only works if the answer overflows the advertised 20 bytes"
+        );
+
+        let marked = check_response_size_and_set_tc(&buf, resp.clone(), ClientTransport::Udp);
+        assert_ne!(
+            marked[2] & 0x02,
+            0,
+            "an answer we composed ourselves can still overflow a small advertised buffer"
+        );
+        assert_eq!(marked.len(), resp.len(), "the body is left intact");
+        assert_eq!(
+            marked[3..],
+            resp[3..],
+            "only the flags byte carrying TC may differ"
+        );
+    }
+
+    #[test]
+    fn response_matches_query_rejects_mismatched_question() {
+        // id + QR match but the echoed question differs (different QNAME) => rejected. This guards
+        // against an off-path injector that guesses the id but answers a different question.
+        let query = build_query(0x1234, &["a", "com"], 1, 1);
+
+        let mut wrong_question = build_query(0x1234, &["b", "com"], 1, 1);
+        wrong_question[2] |= 0x80; // QR=1, same id
+        assert!(
+            !response_matches_query(&query, &wrong_question),
+            "different QNAME must be rejected"
+        );
+
+        // A different QTYPE with the same name is also rejected.
+        let mut wrong_qtype = build_query(0x1234, &["a", "com"], 28, 1);
+        wrong_qtype[2] |= 0x80;
+        assert!(
+            !response_matches_query(&query, &wrong_qtype),
+            "different QTYPE must be rejected"
+        );
+
+        // The exact echoed question with QR=1 is accepted.
+        let mut good = query.clone();
+        good[2] |= 0x80;
+        assert!(
+            response_matches_query(&query, &good),
+            "matching question accepted"
+        );
+    }
+
+    #[test]
+    fn suffix_matches_handles_boundaries_and_empty() {
+        // Exact and label-boundary matches.
+        assert!(suffix_matches("corp", "corp"));
+        assert!(suffix_matches("a.corp", "corp"));
+        assert!(suffix_matches("a.b.corp", "corp"));
+        // Not a label boundary.
+        assert!(!suffix_matches("acorp", "corp"));
+        // Empty suffix never matches (defense-in-depth against `ends_with("")`).
+        assert!(!suffix_matches("anything.example", ""));
+        assert!(!suffix_matches("", ""));
+    }
+
+    #[test]
+    fn empty_search_domain_does_not_capture_everything() {
+        // Defense-in-depth: an empty search domain must NOT make every name look like a tailnet
+        // name (which would fail-close legitimate recursive queries / mis-route). With an empty
+        // suffix present alongside a real resolver, an off-tailnet name still forwards.
+        let mut view = view_with_routes(
+            std::collections::BTreeMap::new(),
+            vec![udp("8.8.8.8:53")],
+            vec![],
+        );
+        view.cfg.search_domains = vec![String::new()];
+        let buf = build_query(0x400, &["example", "com"], 1, 1);
+
+        match decide(&view, &buf).expect("decides") {
+            Decision::Forward { upstreams, .. } => {
+                assert_eq!(upstreams, vec!["8.8.8.8:53".parse().unwrap()]);
+            }
+            Decision::Reply(_) => {
+                panic!("empty search domain must not treat every name as tailnet")
+            }
+        }
+    }
+
+    #[test]
+    fn empty_route_suffix_does_not_capture_everything() {
+        // Defense-in-depth: an empty route suffix must not match every name (which would route all
+        // queries to that route's upstreams). With an empty-suffix route present, an unrelated name
+        // still falls through to the global resolver.
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert(String::new(), vec![udp("10.9.9.9:53")]);
+        let view = view_with_routes(routes, vec![udp("8.8.8.8:53")], vec![]);
+        let buf = build_query(0x401, &["example", "com"], 1, 1);
+
+        match decide(&view, &buf).expect("decides") {
+            Decision::Forward { upstreams, .. } => {
+                assert_eq!(
+                    upstreams,
+                    vec!["8.8.8.8:53".parse().unwrap()],
+                    "empty route suffix must not capture; falls through to global"
+                );
+            }
+            Decision::Reply(_) => panic!("expected forward to global resolver"),
+        }
+    }
+
+    fn udp_exit(addr: &str) -> DnsResolver {
+        DnsResolver {
+            transport: ts_control::ResolverTransport::Udp(addr.parse().unwrap()),
+            use_with_exit_node: true,
+        }
+    }
+
+    #[test]
+    fn recursive_forward_is_flagged_route_forward_is_not() {
+        // A recursive (global/fallback) forward sets `recursive = true` (eligible for DoH
+        // delegation); a deliberately-configured split-DNS route sets `recursive = false`.
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert("corp.example".to_string(), vec![udp("10.0.0.53:53")]);
+        let view = view_with_routes(routes, vec![udp("8.8.8.8:53")], vec![]);
+
+        let routed = build_query(0x500, &["api", "corp", "example"], 1, 1);
+        match decide(&view, &routed).expect("decides") {
+            Decision::Forward { recursive, .. } => {
+                assert!(!recursive, "split-DNS route is not a recursive forward")
+            }
+            Decision::Reply(_) => panic!("expected route forward"),
+        }
+
+        let global = build_query(0x501, &["example", "com"], 1, 1);
+        match decide(&view, &global).expect("decides") {
+            Decision::Forward { recursive, .. } => {
+                assert!(recursive, "unrouted name is a recursive forward")
+            }
+            Decision::Reply(_) => panic!("expected recursive forward"),
+        }
+    }
+
+    #[test]
+    fn recursive_plan_keeps_udp_without_exit_node() {
+        // No active exit node: a recursive forward stays on its default UDP upstreams.
+        let view = view_with_routes(
+            std::collections::BTreeMap::new(),
+            vec![udp("8.8.8.8:53")],
+            vec![],
+        );
+        let default = vec!["8.8.8.8:53".parse().unwrap()];
+        assert_eq!(
+            recursive_plan(&view, default.clone()),
+            RecursivePlan::Udp(default)
+        );
+    }
+
+    #[test]
+    fn recursive_plan_delegates_to_doh_with_exit_node() {
+        // Exit node active, no kept-local resolvers: recursive queries delegate to the exit node's
+        // DoH endpoint so resolution egresses from the exit node, not this host.
+        let mut view = view_with_routes(
+            std::collections::BTreeMap::new(),
+            vec![udp("8.8.8.8:53")],
+            vec![],
+        );
+        let doh: SocketAddr = "100.64.0.5:8080".parse().unwrap();
+        view.exit_doh = Some(doh);
+        assert_eq!(
+            recursive_plan(&view, vec!["8.8.8.8:53".parse().unwrap()]),
+            RecursivePlan::Doh(doh)
+        );
+    }
+
+    #[test]
+    fn recursive_plan_keeps_use_with_exit_node_resolvers_local() {
+        // Even with an exit node active, resolvers flagged `use_with_exit_node` stay local (Go keeps
+        // UseWithExitNode resolvers). The plan forwards to those over UDP, never delegating to DoH.
+        let mut view = view_with_routes(
+            std::collections::BTreeMap::new(),
+            vec![udp_exit("10.0.0.53:53"), udp("8.8.8.8:53")],
+            vec![],
+        );
+        view.exit_doh = Some("100.64.0.5:8080".parse().unwrap());
+        // The default upstreams the caller computed are irrelevant when kept-local resolvers exist;
+        // the plan must use the kept-local ones.
+        assert_eq!(
+            recursive_plan(&view, vec!["8.8.8.8:53".parse().unwrap()]),
+            RecursivePlan::Udp(vec!["10.0.0.53:53".parse().unwrap()])
+        );
+    }
+
+    // --- SOA on authoritative negative answers (RFC 2308) -----------------------------------
+
+    /// Read an uncompressed name at `off`, returning it dotted and the offset just past it.
+    fn read_name(resp: &[u8], mut off: usize) -> (String, usize) {
+        let mut labels: Vec<String> = Vec::new();
+        loop {
+            let len = resp[off] as usize;
+            assert_eq!(len & 0xC0, 0, "no compression pointer expected here");
+            off += 1;
+            if len == 0 {
+                break;
+            }
+            labels.push(String::from_utf8(resp[off..off + len].to_vec()).expect("ascii label"));
+            off += len;
+        }
+        (labels.join("."), off)
+    }
+
+    /// The number of records in a response's authority section (NSCOUNT).
+    fn nscount(resp: &[u8]) -> u16 {
+        u16::from_be_bytes([resp[8], resp[9]])
+    }
+
+    /// Walk an answer-less response to its authority section and read the SOA there, returning
+    /// `(zone, record TTL, SERIAL, MINIMUM)`. `None` when the authority section is empty.
+    ///
+    /// Also asserts the record's shape as it goes: TYPE=SOA, CLASS=IN, and MNAME/RNAME both equal
+    /// the owner name (the placeholders Go writes).
+    fn parse_soa(resp: &[u8]) -> Option<(String, u32, u32, u32)> {
+        let (.., ancount) = parse_header(resp);
+        assert_eq!(ancount, 0, "parse_soa only walks answer-less responses");
+        if nscount(resp) == 0 {
+            return None;
+        }
+        assert_eq!(nscount(resp), 1, "at most one SOA");
+
+        // Question: QNAME then QTYPE + QCLASS.
+        let (_, off) = read_name(resp, 12);
+        // Authority record: NAME, TYPE, CLASS, TTL, RDLENGTH, RDATA.
+        let (zone, off) = read_name(resp, off + 4);
+        let u16_at = |at: usize| u16::from_be_bytes([resp[at], resp[at + 1]]);
+        let u32_at = |at: usize| u32::from_be_bytes(resp[at..at + 4].try_into().unwrap());
+        assert_eq!(u16_at(off), 6, "TYPE = SOA");
+        assert_eq!(u16_at(off + 2), 1, "CLASS = IN");
+        let ttl = u32_at(off + 4);
+        let rdlength = u16_at(off + 8) as usize;
+
+        // RDATA: MNAME, RNAME, SERIAL, REFRESH, RETRY, EXPIRE, MINIMUM.
+        let rdata_start = off + 10;
+        let (mname, off) = read_name(resp, rdata_start);
+        let (rname, off) = read_name(resp, off);
+        assert_eq!(mname, zone, "MNAME is the zone (placeholder)");
+        assert_eq!(rname, zone, "RNAME is the zone (placeholder)");
+        let serial = u32_at(off);
+        let minimum = u32_at(off + 16);
+        assert_eq!(
+            off + 20 - rdata_start,
+            rdlength,
+            "RDLENGTH covers exactly the SOA fields"
+        );
+        assert_eq!(resp.len(), off + 20, "the SOA is the last record");
+        Some((zone, ttl, serial, minimum))
+    }
+
+    /// Roughly-now, for asserting the SOA SERIAL is a unix timestamp rather than a constant.
+    fn now_unix() -> u32 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after the epoch")
+            .as_secs() as u32
+    }
+
+    /// An NXDOMAIN for a name under a tailnet search domain is authoritative, so it carries that
+    /// search domain's SOA with the 10-second negative TTL. Without it a downstream cache picks its
+    /// own (much longer) negative lifetime and a node renamed to that name stays unresolvable.
+    #[test]
+    fn nxdomain_for_tailnet_name_carries_the_search_domain_soa() {
+        let view = view_with_peer();
+        let buf = build_query(0x1111, &["nope", "user", "ts", "net"], 1, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 3, "NXDOMAIN");
+        assert_eq!(ancount, 0);
+
+        let (zone, ttl, serial, minimum) =
+            parse_soa(&resp).expect("an SOA in the authority section");
+        assert_eq!(zone, "user.ts.net", "the search domain containing the name");
+        assert_eq!(ttl, 10, "negative TTL");
+        assert_eq!(minimum, 10, "MINIMUM also bounds negative caching");
+        // The serial is the response time in unix seconds, not a fixed placeholder.
+        assert!(
+            serial.abs_diff(now_unix()) < 60,
+            "SERIAL should be about now, got {serial}"
+        );
+    }
+
+    /// A NODATA — the name exists but we hold no address of the queried family, which is what an
+    /// AAAA query for a peer becomes with the IPv6 gate off — is negative too, and takes the SOA.
+    #[test]
+    fn nodata_aaaa_for_known_peer_carries_the_soa() {
+        let view = view_with_peer();
+        assert!(!view.enable_ipv6, "default gate is off");
+        let buf = build_query(0x2222, &["host", "user", "ts", "net"], 28, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 0, "NoError (NODATA)");
+        assert_eq!(ancount, 0);
+        let (zone, ttl, _, minimum) = parse_soa(&resp).expect("an SOA in the authority section");
+        assert_eq!(zone, "user.ts.net");
+        assert_eq!((ttl, minimum), (10, 10));
+    }
+
+    /// A reverse query for an unmatched IP in the tailnet CGNAT range is authoritatively absent, so
+    /// it carries the SOA of the reverse zone that covers it — the same per-/16 `in-addr.arpa`
+    /// chunk real tailscaled advertises, not the search domain.
+    #[test]
+    fn cgnat_reverse_miss_carries_the_reverse_zone_soa() {
+        let view = view_with_peer();
+        // Reverse name for an unclaimed 100.64.0.0/10 address, least-significant octet first.
+        let buf = build_query(0x3333, &["9", "0", "64", "100", "in-addr", "arpa"], 12, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!(rcode, 3, "NXDOMAIN");
+        assert_eq!(ancount, 0);
+        let (zone, ttl, _, minimum) = parse_soa(&resp).expect("an SOA in the authority section");
+        assert_eq!(zone, "64.100.in-addr.arpa", "the CGNAT reverse zone");
+        assert_eq!((ttl, minimum), (10, 10));
+    }
+
+    /// The exotic-qtype path re-applies the CGNAT reverse guard, and its NXDOMAIN is just as
+    /// authoritative — so it carries the same reverse-zone SOA the PTR arm does.
+    #[test]
+    fn exotic_qtype_cgnat_reverse_nxdomain_carries_the_soa() {
+        let view = view_with_peer();
+        // TXT (16) for a CGNAT reverse name.
+        let buf = build_query(0x4444, &["9", "0", "64", "100", "in-addr", "arpa"], 16, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        assert_eq!(parse_header(&resp).1, 3, "NXDOMAIN");
+        let (zone, ..) = parse_soa(&resp).expect("an SOA in the authority section");
+        assert_eq!(zone, "64.100.in-addr.arpa");
+    }
+
+    /// A negative split-DNS route (a route with no resolvers) is Go's `localDomains` verbatim: the
+    /// NXDOMAIN it produces is authoritative and names the route's own suffix as its zone.
+    #[test]
+    fn negative_route_nxdomain_carries_the_route_zone_soa() {
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert("corp.example".to_string(), vec![]);
+        let view = view_with_routes(routes, vec![], vec![]);
+        let buf = build_query(0x5555, &["intranet", "corp", "example"], 1, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        assert_eq!(parse_header(&resp).1, 3, "NXDOMAIN");
+        let (zone, ttl, _, minimum) = parse_soa(&resp).expect("an SOA in the authority section");
+        assert_eq!(zone, "corp.example");
+        assert_eq!((ttl, minimum), (10, 10));
+    }
+
+    /// Answers we are NOT authoritative for carry no SOA: a SERVFAIL is a soft failure with nothing
+    /// to cache, and an `ip6.arpa` NXDOMAIN is this fork's blanket anti-leak refusal, not a claim to
+    /// serve the IPv6 reverse tree.
+    #[test]
+    fn non_authoritative_negative_answers_carry_no_soa() {
+        let view = view_with_peer();
+
+        // Off-tailnet name, no upstream configured => SERVFAIL.
+        let servfail =
+            answer(&view, &build_query(0x6, &["example", "com"], 1, 1)).expect("answers");
+        assert_eq!(parse_header(&servfail).1, 2, "ServFail");
+        assert_eq!(nscount(&servfail), 0, "SERVFAIL carries no SOA");
+
+        // An ip6.arpa reverse name. The exact nibble labels do not matter to the guard.
+        let mut labels: Vec<&str> = vec!["1"; 32];
+        labels.push("ip6");
+        labels.push("arpa");
+        let ip6 = answer(&view, &build_query(0x7, &labels, 12, 1)).expect("answers");
+        assert_eq!(parse_header(&ip6).1, 3, "NXDOMAIN");
+        assert_eq!(nscount(&ip6), 0, "ip6.arpa NXDOMAIN carries no SOA");
+
+        // MagicDNS off => REFUSED, which asserts nothing about the name.
+        let mut off = view_with_peer();
+        off.cfg.magic_dns = false;
+        let refused = answer(
+            &off,
+            &build_query(0x8, &["host", "user", "ts", "net"], 1, 1),
+        )
+        .expect("answers");
+        assert_eq!(parse_header(&refused).1, 5, "Refused");
+        assert_eq!(nscount(&refused), 0, "REFUSED carries no SOA");
+    }
+
+    /// A NODATA for a type we simply do not serve on a name we do (TXT on a tailnet name) carries
+    /// no SOA: Go sets `SOAZone` on a no-data answer only for an A/AAAA/ALL question.
+    #[test]
+    fn nodata_for_an_unserved_qtype_carries_no_soa() {
+        let view = view_with_peer();
+        let resp = answer(
+            &view,
+            &build_query(0x9, &["host", "user", "ts", "net"], 16, 1),
+        )
+        .expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!((rcode, ancount), (0, 0), "NODATA");
+        assert_eq!(nscount(&resp), 0);
+    }
+
+    /// A positive answer has an empty authority section and a 5-second TTL. The short TTL is the
+    /// positive half of the same argument: the netmap is local and in-memory, so a re-query is
+    /// nearly free, while a downstream cache would otherwise hide a node rename for the full TTL.
+    #[test]
+    fn positive_answer_has_ttl_5_and_no_authority_section() {
+        let view = view_with_peer();
+        let resp = answer(
+            &view,
+            &build_query(0xA, &["host", "user", "ts", "net"], 1, 1),
+        )
+        .expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!((rcode, ancount), (0, 1), "one A record");
+        assert_eq!(nscount(&resp), 0, "a positive answer claims no zone");
+        // The single A record's tail is TTL, RDLENGTH, RDATA.
+        let ttl_at = resp.len() - 10;
+        let ttl = u32::from_be_bytes(resp[ttl_at..ttl_at + 4].try_into().unwrap());
+        assert_eq!(ttl, 5, "positive TTL");
+    }
+
+    /// An authoritative negative answer with its SOA attached must still fit the classic 512-byte
+    /// UDP limit, so the client-limit check leaves TC clear on it for a client that advertised no
+    /// EDNS buffer. (A client that advertises *less* than 512 is a different case and is marked —
+    /// see `an_authoritative_answer_over_the_advertised_size_is_marked`.)
+    #[test]
+    fn nxdomain_with_soa_stays_within_the_client_udp_limit() {
+        let view = view_with_peer();
+        let long = "a".repeat(63);
+        let buf = build_query(0xB, &[&long, "user", "ts", "net"], 1, 1);
+
+        let resp = answer(&view, &buf).expect("answers");
+        assert_eq!(nscount(&resp), 1, "the SOA fits beside this question");
+        assert!(resp.len() <= 512, "still one classic UDP datagram");
+
+        let marked = check_response_size_and_set_tc(&buf, resp.clone(), ClientTransport::Udp);
+        assert_eq!(marked, resp, "nothing to mark: an authoritative reply fits");
+        assert_eq!(
+            u16::from_be_bytes([marked[2], marked[3]]) & 0x0200,
+            0,
+            "TC must stay clear"
+        );
+    }
+
+    /// When the zone is so long that its SOA no longer fits under the 512-byte cap, the SOA is
+    /// dropped rather than the answer being truncated: the NXDOMAIN goes back complete, with an
+    /// empty authority section, TC clear, and still within a client's UDP limit. Losing the SOA
+    /// only means a resolver falls back to its own negative-cache policy.
+    #[test]
+    fn an_soa_that_will_not_fit_is_dropped_and_the_nxdomain_still_answers() {
+        let long = "a".repeat(63);
+        let zone = [long.as_str(), long.as_str(), long.as_str()].join(".");
+        let mut view = view_with_peer();
+        view.cfg.search_domains = vec![zone.clone()];
+
+        let buf = build_query(0xC, &["x", &long, &long, &long], 1, 1);
+        let resp = answer(&view, &buf).expect("answers");
+
+        assert_eq!(parse_header(&resp).1, 3, "NXDOMAIN");
+        assert_eq!(nscount(&resp), 0, "the SOA did not fit and was dropped");
+        assert!(resp.len() <= 512, "response stays within the UDP limit");
+        let marked = check_response_size_and_set_tc(&buf, resp.clone(), ClientTransport::Udp);
+        assert_eq!(
+            u16::from_be_bytes([marked[2], marked[3]]) & 0x0200,
+            0,
+            "a dropped SOA must not set TC: the fork cannot serve the TCP retry it would ask for"
+        );
+    }
+
+    /// The zone is the *longest* authoritative suffix containing the name, so a name under a
+    /// sub-zone gets the sub-zone's SOA rather than the shorter search domain's.
+    #[test]
+    fn the_longest_authoritative_zone_wins() {
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert("sub.user.ts.net".to_string(), vec![]);
+        let mut view = view_with_routes(routes, vec![], vec![]);
+        view.cfg.search_domains = vec!["user.ts.net".to_string()];
+
+        let buf = build_query(0xD, &["nope", "sub", "user", "ts", "net"], 1, 1);
+        let resp = answer(&view, &buf).expect("answers");
+        assert_eq!(parse_header(&resp).1, 3, "NXDOMAIN");
+        let (zone, ..) = parse_soa(&resp).expect("an SOA in the authority section");
+        assert_eq!(zone, "sub.user.ts.net");
+    }
+
+    /// A name we resolved only by search-domain qualification (a short name like `host`) is not
+    /// itself inside a zone we serve, so its negative answer names no zone — matching Go, whose
+    /// `authoritativeZoneFor` is given the query name as asked.
+    #[test]
+    fn a_short_name_outside_every_zone_gets_no_soa() {
+        let mut view = view_with_peer();
+        view.enable_ipv6 = false;
+        // `host` resolves to the peer via search-domain qualification, and with IPv6 off the AAAA
+        // is a NODATA — but `host` sits under no zone we serve.
+        let resp = answer(&view, &build_query(0xE, &["host"], 28, 1)).expect("answers");
+        let (_, rcode, ancount) = parse_header(&resp);
+        assert_eq!((rcode, ancount), (0, 0), "NODATA");
+        assert_eq!(nscount(&resp), 0, "no zone contains a single-label name");
+    }
+}

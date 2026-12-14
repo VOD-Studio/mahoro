@@ -66,7 +66,10 @@ pub use config::{
     Config, DEFAULT_CONTROL_SERVER, DEFAULT_PERSISTENT_KEEPALIVE, ExitProxyConfig, ExitProxyScheme,
     LocalApi, PortMapperOptions, TransportMode, TunConfig, exit_node_routes, services_hash,
 };
-pub use control_dialer::{ControlDialer, TcpDialer, complete_connection};
+pub use control_dialer::{
+    ControlDialer, TcpDialer, complete_connection, complete_connection_with,
+};
+pub use ts_tls_util::{AsyncStream, BoxAsyncStream, NetUnderlay, RootCertStore, UnderlayTcpDialer};
 pub use derp::{Map as DerpMap, Region as DerpRegion, convert_derp_map};
 pub use dial_plan::{DialCandidate, DialMode, DialPlan};
 pub use dns::{DnsConfig, ExtraRecord, Resolver as DnsResolver, ResolverTransport};

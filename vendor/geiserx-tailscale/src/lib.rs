@@ -1,0 +1,2380 @@
+//! A work-in-progress [Tailscale](https://tailscale.com/blog/how-tailscale-works) library.
+//!
+//! `tailscale` allows Rust programs to connect to a tailnet and exchange traffic with peers over
+//! TCP and UDP. It can communicate with other `tailscale`-based peers, `tailscaled` (the Tailscale
+//! Go client), `tsnet`, and `libtailscale` via public DERP servers.
+//!
+//! <div class="warning">
+//! `tailscale` is unstable and insecure.
+//!
+//! We welcome enthusiasm and interest, but please **do not** build production software using these
+//! libraries or rely on it for data privacy until we have a chance to batten down some hatches and
+//! complete a third-party audit.
+//!
+//! See the [Caveats section](#caveats) for more details.
+//! </div>
+//!
+//! For language bindings, see the following crates:
+//!
+//! - C: [ts_ffi](https://docs.rs/ts_ffi)
+//! - Python: [ts_python](https://docs.rs/ts_python)
+//! - Elixir: [ts_elixir](https://docs.rs/ts_elixir)
+//!
+//! For instructions on how to run tests, lints, etc., see [CONTRIBUTING.md]. For the high-level
+//! architecture and repository layout, see [ARCHITECTURE.md].
+//!
+//! ## Code Sample
+//!
+//! A simple UDP client that periodically sends messages to a tailnet peer at `100.64.0.1:5678`:
+//!
+//! ```no_run
+//! # use std::{
+//! #     time::Duration,
+//! #     net::Ipv4Addr,
+//! #     error::Error,
+//! # };
+//! #
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn Error>> {
+//! // Open a new connection to the tailnet
+//! let dev = tailscale::Device::new(
+//!     &tailscale::Config::default_with_key_file("tsrs_keys.json").await?,
+//!     Some("YOUR_AUTH_KEY_HERE".to_owned()),
+//! ).await?;
+//!
+//! // Bind a UDP socket on our tailnet IP, port 1234
+//! let sock = dev.udp_bind((dev.ipv4_addr().await?, 1234).into()).await?;
+//!
+//! // Send a packet containing "hello, world!" to 100.64.0.1:5678 once per second
+//! loop {
+//!     sock.send_to((Ipv4Addr::new(100, 64, 0, 1), 5678).into(), b"hello, world!").await?;
+//!     tokio::time::sleep(Duration::from_secs(1)).await;
+//! }
+//! # }
+//! ```
+//!
+//! Additional examples of using the `tailscale` crate can be found in the [`examples/`] directory.
+//!
+//! ## Using `tailscale`
+//!
+//! To use this crate or the language bindings, you will need to set the `TS_RS_EXPERIMENT` env var
+//! to `this_is_unstable_software`. We'll remove this requirement after a third-party code/cryptography
+//! audit and any necessary fixes.
+//!
+//! Under the hood, we use Tokio for our async runtime. You must also use Tokio, any kind and most
+//! configurations of Tokio runtimes should work, but there must be one available when you call any
+//! async API functions. The easiest way to do this is to use `#[tokio::main]`, see the
+//! [Tokio docs](https://docs.rs/tokio) for more information. In the future, we would like to limit
+//! our reliance on Tokio so that there are alternatives for users of other async runtimes.
+//!
+//! ## Caveats
+//!
+//! This software is still a work-in-progress! We are providing it in the open at this stage out of
+//! a belief in open-source and to see where the community runs with it, but please be aware of a
+//! few important considerations:
+//!
+//! - This implementation contains unaudited cryptography and hasn't undergone a comprehensive
+//!   security analysis. Conservatively, assume there could be a critical security hole meaning
+//!   anything you send or receive could be in the clear on the public Internet.
+//! - There are no compatibility guarantees at the moment. This is early-days software - we may
+//!   break dependent code in order to get things right.
+//! - Direct peer-to-peer connections via NAT traversal are implemented (STUN-discovered endpoints
+//!   and Disco, with `CallMeMaybe` hole-punching over DERP), with DERP relays as the fallback when
+//!   no direct path is available. Hard/symmetric NATs get the same single fixed-local-port candidate
+//!   (`EndpointSTUN4LocalPort`) Go Tailscale uses; behind a NAT with no static port mapping a flow
+//!   may still stay relayed through DERP, which caps its throughput. (Upstream Go does **not** do a
+//!   "256-port birthday-paradox spray" — that is a common misconception; the single-candidate guess
+//!   is the actual behavior, and this fork matches it.)
+//!
+//! ## Feature Flags
+//!
+//! - `axum`: enables the `axum` module, which enables you to run an `axum` HTTP server on top
+//!   of a [`netstack::TcpListener`].
+//! - `tsnet`: enables the `tsnet` module — a Go-idiomatic `tsnet.Server`-shaped facade over
+//!   [`Device`] and [`Config`]. Set fields, then call `up`/`listen`/`dial`/`loopback`/`close`/…, and
+//!   the wrapped [`Device`] is built and started lazily on the first call (Go's "fields may be
+//!   changed until the first method call"). A thin ergonomics layer only — same engine, same typed
+//!   returns. See the [`tsnet` module docs] for the full Go `tsnet.Server` → Rust API mapping.
+//!
+//! ## Platform Support
+//!
+//! `tailscale` currently supports the following platforms:
+//!
+//! - Linux (x86_64 and ARM64)
+//! - macOS (ARM64)
+//!
+//! ## Component crates
+//!
+//! The following crates are part of the tailscale-rs project and are dependencies of this one. For
+//! many tasks, just this crate should be sufficient and these other crates are an implementation detail.
+//! There are other crates too, see [ARCHITECTURE.md]
+//! or the [GitHub repo](https://github.com/tailscale/tailscale-rs).
+//!
+//! - [ts_runtime](https://docs.rs/ts_runtime): for each API-level `Device`, the runtime uses an actor
+//!   architecture to manage the lifecycle of the control client, data plane components, netstack, etc.
+//!   A message bus passes updates and communications between these top-level actors.
+//! - [ts_netcheck](https://docs.rs/ts_netcheck): checks network availability and reports latency to
+//!   DERP servers in different regions.
+//! - [ts_netstack_smoltcp](https://docs.rs/ts_netstack_smoltcp): a [smoltcp](https://docs.rs/smoltcp)-based
+//!   network stack that processes Layer 3+ packets to/from the overlay network.
+//! - [ts_control](https://docs.rs/ts_control): control plane client that handles registration,
+//!   authorization/authentication, configuration, and streaming updates.
+//! - [ts_dataplane](https://docs.rs/ts_dataplane): wires all the individual data plane functions together,
+//!   flowing inbound and outbound packets through the components in the correct order.
+//! - [ts_tunnel](https://docs.rs/ts_tunnel): a partial implementation of the WireGuard specification
+//!   that protects all data plane traffic, and is interoperable with other WireGuard clients, including Tailscale clients.
+//! - [ts_cli_util](https://docs.rs/ts_cli_util): helpers for writing command line tools and initializing
+//!   logging, used in examples.
+//! - [ts_disco_protocol](https://docs.rs/ts_disco_protocol): incomplete implementation of Tailscale's
+//!   discovery protocol (disco).
+//!
+//! [ARCHITECTURE.md]: https://github.com/tailscale/tailscale-rs/blob/main/ARCHITECTURE.md
+//! [CONTRIBUTING.md]: https://github.com/tailscale/tailscale-rs/blob/main/CONTRIBUTING.md
+//! [`examples/`]: https://github.com/tailscale/tailscale-rs/blob/main/examples/README.md
+//! [open an issue]: https://github.com/tailscale/tailscale-rs/issues
+//! [`axum` HTTP server]: https://docs.rs/axum/latest/axum/
+//! [`tsnet` module docs]: https://docs.rs/geiserx_tailscale/latest/tailscale/tsnet/
+
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
+
+#[doc(inline)]
+pub use config::Config;
+#[doc(inline)]
+pub use error::{Error, InternalErrorKind};
+// Re-exported so a downstream crate depending only on `tailscale` can name the auth-key secret type
+// for [`Device::new_with_secret`] without taking a separate, version-pinned dependency on `secrecy`
+// (which would risk a `SecretString`-type mismatch if the two `secrecy` majors diverged). Callers
+// pass `tailscale::SecretString`; `secrecy` is a pure-Rust wrapper (no aws-lc/openssl/ring).
+pub use secrecy::SecretString;
+#[doc(inline)]
+pub use ts_control::ExitNodeSelector;
+#[doc(inline)]
+pub use ts_control::Node as NodeInfo;
+// Re-exported so an embedder authorising an inbound connection on `WhoIs::user_profile` can name
+// the profile type — and match on its `groups` — through the `tailscale` facade alone, without
+// taking a direct dependency on `ts_control`.
+#[doc(inline)]
+pub use ts_control::UserProfile;
+#[doc(inline)]
+pub use ts_control::tls::{CertifiedKey, TlsAcceptor, TlsStream};
+#[doc(inline)]
+pub use ts_control::{CertError, MISSING_CERT_RPC, ServeConfig, ServeState, ServeTarget};
+/// The netmap DNS configuration returned by [`Device::dns_config`] (Go `netmap.NetworkMap.DNS`).
+#[doc(inline)]
+pub use ts_control::{DnsConfig, DnsResolver, ExtraRecord};
+#[doc(inline)]
+pub use ts_control::{ExitProxyConfig, ExitProxyScheme};
+/// The Go-shaped sub-types of [`ServeState`] (Go `ipn.TCPPortHandler`, `ipn.WebServerConfig`, …).
+#[doc(inline)]
+pub use ts_control::{
+    HostPort, HttpHandler, ServeConfigError, ServiceConfig, TcpPortHandler, WebServerConfig,
+};
+pub use ts_control::{
+    IdTokenError, LogoutError, ServiceError, ServiceMode, SetDnsError, SetDnsInternalErrorKind,
+    SshAccept, SshAction, SshConnIdentity, SshDecision, SshDenyReason, SshPolicy, SshPrincipal,
+    SshRule, StableNodeId, StableTailnetId,
+};
+// Re-exported so the application data-path transport can be selected through the `tailscale`
+// facade alone: `Config::transport_mode` is `TransportMode` (default `Netstack`; `Tun(TunConfig {
+// name, mtu })` for a real kernel TUN interface). Both are `pub` in `ts_control` but were not
+// reachable through this facade, forcing downstream crates to depend on `ts_control` directly just
+// to name them.
+pub use ts_control::{
+    AsyncStream, BoxAsyncStream, NetUnderlay, RootCertStore, TransportMode, TunConfig,
+    UnderlayTcpDialer,
+};
+#[doc(inline)]
+pub use ts_netstack_smoltcp::PingError;
+use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
+#[doc(inline)]
+pub use ts_runtime::fallback_tcp::{
+    FallbackConnFuture, FallbackConnHandler, FallbackDecision, FallbackTcpHandle,
+};
+use ts_runtime::peer_tracker::PeerRefresh;
+#[doc(inline)]
+pub use ts_runtime::taildrop::WaitingFile;
+#[doc(inline)]
+pub use ts_runtime::{
+    BoundUdpSocket, DeviceState, DnsQueryResult, ExitNodeSuggestion, FileTarget, IpnBusWatcher,
+    NetcheckReport, Notify, NotifyWatchOpt, PacketSocket, PortMapFacets, PortMapStatus,
+    RegionLatency, RegistrationError, Status, StatusNode, TailnetStatus, TkaLogEntry,
+    UdpSocketBinder, WhoIs,
+};
+/// The interactive-login URL type returned by [`Device::pop_browser_url`].
+#[doc(inline)]
+pub use url::Url;
+
+#[cfg(feature = "axum")]
+pub mod axum;
+pub mod config;
+mod dial;
+mod error;
+#[cfg(feature = "hyper")]
+pub mod http;
+mod loopback;
+#[cfg(feature = "ssh")]
+pub mod ssh;
+mod state_file;
+#[cfg(feature = "tsnet")]
+pub mod tsnet;
+
+#[doc(inline)]
+pub use dial::{ConnectedUdpSocket, DialConn};
+#[doc(inline)]
+pub use loopback::LoopbackHandle;
+
+/// How a program connects to a tailnet and communicates with peers.
+///
+/// The `Device` connects to the control plane, registers itself with the tailnet, and communicates
+/// with tailnet peers. Its tailnet identity is determined by the key state provided at
+/// construction-time.
+pub struct Device {
+    runtime: ts_runtime::Runtime,
+    /// Command channel to the application netstack. `None` in TUN transport mode, where there is
+    /// no userspace application netstack; the channel-driven socket APIs ([`Device::udp_bind`],
+    /// [`Device::tcp_listen`], [`Device::tcp_connect`], [`Device::ping`]) are unsupported there.
+    channel: Option<Channel>,
+    /// Whether IPv6 is enabled on the tailnet overlay (the `Config::enable_ipv6` gate, default
+    /// `false`). Captured at construction; used by [`Device::listen_service`] to decide whether an
+    /// IPv6 VIP-service address is bindable (the netstack only accepts IPv6 overlay addresses when
+    /// this is set).
+    enable_ipv6: bool,
+    /// The stored Serve config + its live per-port accept loops (`tsnet`'s `Get/SetServeConfig` +
+    /// serving runtime). Built lazily on the first [`Device::set_serve_config`] (it needs this
+    /// node's overlay IPv4, only known after registration). Held here so its accept loops abort when
+    /// the `Device` drops; `None` (empty config) until the first `set`.
+    serve: std::sync::Mutex<Option<ts_runtime::serve::ServeManager>>,
+    /// The live Funnel ingress manager (`tsnet`'s `ListenFunnel` data path), built on
+    /// [`Device::listen_funnel`](crate::Device::listen_funnel). Held here so its TLS-termination pump and the installed peerAPI
+    /// ingress sink stay alive for the device's life (and tear down when a new `listen_funnel`
+    /// replaces it, or the `Device` drops). `None` until the first `listen_funnel`.
+    funnel: std::sync::Mutex<Option<ts_runtime::funnel::FunnelManager>>,
+}
+
+/// Map a [`ts_runtime::taildrop::TaildropError`] to the device-facing [`Error`]. `Error` is a
+/// `Copy` enum with no payload, so the I/O detail string is dropped, but the *kind* is preserved so
+/// a caller can still distinguish the actionable cases: an invalid name →
+/// [`InternalErrorKind::BadRequest`], an in-progress conflict → [`InternalErrorKind::AlreadyExists`],
+/// a missing file → [`InternalErrorKind::NotFound`], and any other filesystem failure →
+/// [`InternalErrorKind::Io`].
+fn taildrop_err(e: ts_runtime::taildrop::TaildropError) -> Error {
+    use ts_runtime::taildrop::TaildropError;
+    match e {
+        TaildropError::InvalidFileName => Error::Internal(InternalErrorKind::BadRequest),
+        TaildropError::FileExists => Error::Internal(InternalErrorKind::AlreadyExists),
+        TaildropError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+            Error::Internal(InternalErrorKind::NotFound)
+        }
+        TaildropError::Io(_) => Error::Internal(InternalErrorKind::Io),
+    }
+}
+
+/// Map a [`ts_runtime::taildrop_send::TaildropSendError`] (the Taildrop *sender*) to the
+/// device-facing [`Error`]. The send-side conflict/forbidden/unexpected-status cases all reduce to
+/// `BadRequest` (the peer refused the transfer for a request-level reason), a dial failure or
+/// timeout to `Timeout`, an invalid name to `BadRequest`, and any stream I/O failure to `Io`.
+fn taildrop_send_err(e: ts_runtime::taildrop_send::TaildropSendError) -> Error {
+    use ts_runtime::taildrop_send::TaildropSendError;
+    match e {
+        TaildropSendError::Connect | TaildropSendError::Timeout => Error::Timeout,
+        TaildropSendError::InvalidName
+        | TaildropSendError::Forbidden
+        | TaildropSendError::Conflict
+        | TaildropSendError::UnexpectedStatus(_) => Error::Internal(InternalErrorKind::BadRequest),
+        TaildropSendError::Io => Error::Internal(InternalErrorKind::Io),
+    }
+}
+
+/// Resolve the peerAPI destination for a Taildrop send, preferring the peer tracker's current
+/// record over the caller-held `snapshot`.
+///
+/// Split out of [`Device::send_file`] so the decision is testable without a live device. The two
+/// refusals are the ones `send_file` documents:
+///
+/// - an [`expired`][ts_control::Node::expired] peer is refused with [`Error::PeerKeyExpired`], the
+///   reason rather than a generic bad request — Go `LocalBackend.pingPeerAPI` answers "peer's node
+///   key has expired" here. Checked before `peerapi_addr`, which also refuses an expired peer but
+///   can only say `None`; being able to name the cause is why an expired peer is kept in the netmap
+///   instead of dropped from it.
+/// - the destination comes only from the peer's own node record, and is asserted to be a Tailscale
+///   CGNAT address before it is dialed, so a malformed record cannot steer the PUT at a non-tailnet
+///   host.
+///
+/// `refresh` is what the peer tracker knows now ([`ts_runtime::peer_tracker::RefreshPeer`]): the
+/// row with the snapshot's control node id, else the row with its stable id (the same node can live
+/// on under a new control node id, at a new address, and control may since have given the old
+/// address to another peer). The tracker decides this in one step, so the lookups and the netmap
+/// check cannot see two different netmaps.
+///
+/// [`PeerRefresh::Withdrawn`] means a netmap (live or replayed from the disk cache) arrived without
+/// the peer: control withdrew it, and may have given its address to another node. The upload checks
+/// neither node id nor node key, so dialing the snapshot could hand the file to that node; the send
+/// is refused with [`InternalErrorKind::NotFound`], as Go answers a send to a peer missing from its
+/// netmap with "node not found" (`feature/taildrop/localapi.go:108-117`). Before the first netmap
+/// ([`PeerRefresh::NoNetmap`]) the snapshot is all there is; using it keeps the pre-existing
+/// behaviour, and the CGNAT assertion still bounds where the send can go.
+fn taildrop_dst(snapshot: &NodeInfo, refresh: &PeerRefresh) -> Result<SocketAddr, Error> {
+    let peer = match refresh {
+        PeerRefresh::Current(current) => current.as_ref(),
+        PeerRefresh::Withdrawn => return Err(Error::Internal(InternalErrorKind::NotFound)),
+        PeerRefresh::NoNetmap => snapshot,
+    };
+
+    if peer.expired {
+        return Err(Error::PeerKeyExpired);
+    }
+
+    let dst = peer
+        .peerapi_addr()
+        .ok_or(Error::Internal(InternalErrorKind::BadRequest))?;
+    if !ts_control::is_tailscale_ip(dst.ip()) {
+        return Err(Error::Internal(InternalErrorKind::BadRequest));
+    }
+
+    Ok(dst)
+}
+
+/// Resolve the effective registration auth key from `auth_key` plus the config's
+/// workload-identity-federation (WIF) / OAuth-client fields.
+///
+/// With the `identity-federation` feature enabled, an OAuth client secret (`tskey-client-…`) or a
+/// `client_id` + (`id_token` | `audience`) is exchanged for a Tailscale auth key against the SaaS
+/// admin API before registration (Go `tsnet.Server`'s `resolveAuthKey`). Without the feature this is
+/// a pure pass-through: `auth_key` is returned unchanged and the WIF config fields are ignored, so
+/// the default build is byte-identical to before.
+#[cfg(feature = "identity-federation")]
+async fn resolve_auth_key(
+    config: &Config,
+    auth_key: Option<String>,
+) -> Result<Option<String>, Error> {
+    let wif = ts_control::WifConfig {
+        auth_key,
+        client_id: config.client_id.clone(),
+        client_secret: config.client_secret.clone(),
+        id_token: config.id_token.clone(),
+        audience: config.audience.clone(),
+        tags: config.requested_tags.clone(),
+    };
+    ts_control::resolve_auth_key(&wif, &config.control_server_url)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "resolving auth key via workload-identity federation");
+            Error::Internal(InternalErrorKind::BadRequest)
+        })
+}
+
+/// Pass-through when the `identity-federation` feature is disabled: the auth key is used as-is and
+/// the WIF config fields have no effect (matching Go, where the federation path is compiled out
+/// unless its optional feature is linked).
+#[cfg(not(feature = "identity-federation"))]
+async fn resolve_auth_key(
+    _config: &Config,
+    auth_key: Option<String>,
+) -> Result<Option<String>, Error> {
+    Ok(auth_key)
+}
+
+impl Device {
+    /// Create a device from the given [`Config`] and auth key.
+    ///
+    /// Internally, this will spawn multiple asynchronous actors onto a Tokio runtime.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # use tailscale::*;
+    /// let dev = Device::new(
+    ///     &Config::default_with_key_file("tsrs_keys.json").await?,
+    ///     Some("MY_AUTH_KEY".to_string()),
+    /// ).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn new(config: &Config, auth_key: Option<String>) -> Result<Self, Error> {
+        check_magic_env()?;
+
+        // Resolve the effective registration auth key. The explicit `auth_key` argument wins; if it
+        // is `None`, fall back to `config.auth_key` (Go `tsnet.Server.AuthKey`). When the
+        // `identity-federation` feature is enabled, the resolved key is further passed through the
+        // WIF / OAuth-client bootstrap, which exchanges an OAuth client secret (`tskey-client-…`) or
+        // an IdP-issued OIDC token for a Tailscale auth key before registration (SaaS-only).
+        let auth_key = auth_key.or_else(|| config.auth_key.clone());
+        let auth_key = resolve_auth_key(config, auth_key).await?;
+
+        let rt = ts_runtime::Runtime::spawn_with_udp_binder(
+            config.into(),
+            auth_key,
+            (&config.key_state).into(),
+            config.udp_binder.clone(),
+        )
+        .await?;
+        // In TUN transport mode there is no application netstack, so the runtime has no command
+        // channel: that surfaces as `UnsupportedInTunMode`, which we map to a `None` channel rather
+        // than an error (the device is still usable for control-plane and peer-lookup APIs).
+        let channel = match rt.channel().await {
+            Ok(c) => Some(c),
+            Err(e) if e.kind == ts_runtime::ErrorKind::UnsupportedInTunMode => None,
+            Err(e) => return Err(e.into()),
+        };
+
+        Ok(Self {
+            runtime: rt,
+            channel,
+            enable_ipv6: config.enable_ipv6,
+            serve: std::sync::Mutex::new(None),
+            funnel: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// Create a device from the given [`Config`] and a [`SecretString`] auth key.
+    ///
+    /// This is a back-compat-preserving convenience over [`new`](Self::new) for callers that already
+    /// hold the registration auth key as a [`secrecy::SecretString`] (e.g. a daemon that keeps the
+    /// pre-auth key wrapped end-to-end). It lets the caller avoid materializing a plain `String` at
+    /// the engine boundary: the secret is exposed only on the last inch, immediately before being
+    /// handed to [`new`](Self::new).
+    ///
+    /// # Honesty about the plaintext window
+    ///
+    /// This closes the *caller's* boundary, **not** the engine's internal handling. The engine still
+    /// resolves the auth key to a plain `String` internally for registration (the plaintext `String`
+    /// window inside the engine is identical to calling [`new`](Self::new) directly) — this method
+    /// does not make the engine itself secret-clean. If you call [`new`](Self::new) you create that
+    /// `String` yourself; if you call this you do not, but the engine creates one either way.
+    ///
+    /// Passing `None` is equivalent to `new(config, None)` (falls back to `config.auth_key`).
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # use tailscale::*;
+    /// let dev = Device::new_with_secret(
+    ///     &Config::default_with_key_file("tsrs_keys.json").await?,
+    ///     Some(SecretString::from("MY_AUTH_KEY")),
+    /// ).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn new_with_secret(
+        config: &Config,
+        auth_key: Option<SecretString>,
+    ) -> Result<Self, Error> {
+        use secrecy::ExposeSecret as _;
+
+        // Expose the secret on the last inch and delegate to `new`, so the spawn/registration path
+        // is shared verbatim (no duplicated runtime-spawn logic) and the engine-internal plaintext
+        // window is byte-for-byte identical to a direct `new` call.
+        let plain = auth_key.map(|s| s.expose_secret().to_string());
+        Self::new(config, plain).await
+    }
+
+    /// The application netstack command channel, or an error in TUN transport mode (no application
+    /// netstack exists).
+    fn channel(&self) -> Result<&Channel, Error> {
+        self.channel
+            .as_ref()
+            .ok_or(Error::Internal(InternalErrorKind::UnsupportedInTunMode))
+    }
+
+    /// Get this [`Device`]'s IPv4 tailnet address.
+    pub async fn ipv4_addr(&self) -> Result<Ipv4Addr, Error> {
+        self.runtime
+            .control
+            .ask(ts_runtime::control_runner::Ipv4)
+            .await
+            .map_err(ts_runtime::Error::from)?
+            .ok_or(Error::Internal(InternalErrorKind::Actor))
+    }
+
+    /// Get this [`Device`]'s IPv6 tailnet address.
+    pub async fn ipv6_addr(&self) -> Result<Ipv6Addr, Error> {
+        self.runtime
+            .control
+            .ask(ts_runtime::control_runner::Ipv6)
+            .await
+            .map_err(ts_runtime::Error::from)?
+            .ok_or(Error::Internal(InternalErrorKind::Actor))
+    }
+
+    /// This node's tailnet IPv4 and (when provisioned) IPv6 addresses as a pair — the Rust analog of
+    /// Go `tsnet.Server.TailscaleIPs() (ip4, ip6 netip.Addr)`.
+    ///
+    /// Reads the self node's assigned addresses (the same source Go splits by family). The tailnet
+    /// is IPv4-only unless [`Config::enable_ipv6`](crate::config::Config) is set, so the IPv6 half is
+    /// `None` when no v6 address is assigned — the Rust shape for Go returning the zero `netip.Addr`
+    /// in that case (Go's IPv6-absent sentinel). Errors until the first netmap is received (no self
+    /// node yet), matching Go returning invalid addresses before the node has joined.
+    pub async fn tailscale_ips(&self) -> Result<(Ipv4Addr, Option<Ipv6Addr>), Error> {
+        let me = self.self_node().await?;
+        let v4 = me.tailnet_address.ipv4.addr();
+        let v6 = me.tailnet_address.ipv6.addr();
+        // The decoder synthesizes the unspecified `::` placeholder on an IPv4-only tailnet; surface
+        // a real v6 only when IPv6 is enabled AND a non-placeholder address was assigned.
+        let v6 = (self.enable_ipv6 && !v6.is_unspecified()).then_some(v6);
+        Ok((v4, v6))
+    }
+
+    /// Bind a UDP socket to the specified [`SocketAddr`].
+    ///
+    /// Returns an error in TUN transport mode (there is no application netstack to bind on).
+    pub async fn udp_bind(&self, socket_addr: SocketAddr) -> Result<netstack::UdpSocket, Error> {
+        self.channel()?
+            .udp_bind(socket_addr)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Bind a TCP listener to the specified [`SocketAddr`].
+    ///
+    /// Returns an error in TUN transport mode (there is no application netstack to listen on).
+    pub async fn tcp_listen(
+        &self,
+        socket_addr: SocketAddr,
+    ) -> Result<netstack::TcpListener, Error> {
+        self.channel()?
+            .tcp_listen(socket_addr)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Register a fallback TCP handler (like `tsnet`'s `RegisterFallbackTCPHandler`).
+    ///
+    /// The callback is consulted for every inbound TCP flow that matches **no** explicit
+    /// [`Device::tcp_listen`] listener, with the flow's `(src, dst)` addresses. It returns
+    /// `(handler, intercept)`:
+    /// - `(_, false)` — decline; the next registered callback is tried.
+    /// - `(Some(h), true)` — claim the flow; `h` is handed the accepted [`netstack::TcpStream`].
+    /// - `(None, true)` — claim and reject the flow (the connection is closed).
+    ///
+    /// Multiple handlers may be registered; they are consulted in registration order and the first
+    /// to intercept wins. The returned [`FallbackTcpHandle`] deregisters the handler when dropped.
+    ///
+    /// Handlers serve flows over the overlay netstack only — never a host socket — and a flow no
+    /// handler claims is closed (fail-closed), never direct-dialed.
+    ///
+    /// Returns an error in TUN transport mode (there is no application netstack to attach to).
+    pub fn register_fallback_tcp_handler<F>(&self, cb: F) -> Result<FallbackTcpHandle, Error>
+    where
+        F: Fn(SocketAddr, SocketAddr) -> FallbackDecision + Send + Sync + 'static,
+    {
+        self.runtime
+            .register_fallback_tcp_handler(std::sync::Arc::new(cb))
+            .map_err(Into::into)
+    }
+
+    /// Resolve a tailnet peer (or this node) by MagicDNS name to its tailnet IPv4 address.
+    ///
+    /// This is an in-process lookup against the netmap we already hold — like `tsnet`'s in-memory
+    /// `dnsMap`, it does not query any DNS server (there is no `100.100.100.100` resolver). The
+    /// `name` may be a bare hostname or a fully-qualified MagicDNS name, with or without a trailing
+    /// dot, in any case (matching is case-insensitive). Returns `Ok(None)` if no tailnet node has
+    /// that name.
+    ///
+    /// Only MagicDNS names are resolved; names outside the tailnet are not looked up here, so the
+    /// caller's system resolver remains responsible for them. IPv6 is intentionally not resolved —
+    /// this fork operates IPv4-only on the tailnet.
+    pub async fn resolve(&self, name: &str) -> Result<Option<Ipv4Addr>, Error> {
+        if let Some(peer) = self.peer_by_name(name).await? {
+            return Ok(Some(peer.tailnet_address.ipv4.addr()));
+        }
+
+        // tsnet's dnsMap also resolves our own name; fall back to self when no peer matches.
+        let me = self.self_node().await?;
+        if me.matches_name(name) {
+            return Ok(Some(me.tailnet_address.ipv4.addr()));
+        }
+
+        Ok(None)
+    }
+
+    /// Run a real DNS query through the tailnet's MagicDNS responder (the `100.100.100.100`
+    /// forward path), returning the raw response, RCODE, and resolver(s) consulted — the analogue of
+    /// Go `LocalClient.QueryDNS`.
+    ///
+    /// Unlike [`resolve`](Self::resolve) (an in-memory netmap lookup that answers only MagicDNS
+    /// A-records), this issues an actual query of any `qtype` and runs it through the live
+    /// responder: an authoritative tailnet name is answered locally, anything else is forwarded to
+    /// the configured split-DNS / recursive upstreams (or delegated to the active exit node's DoH).
+    /// The response is returned as raw bytes (matching Go's `QueryDNS`), since this fork's DNS wire
+    /// codec has no answer-record decoder; the caller parses records itself if needed.
+    ///
+    /// `qtype` is the raw RFC 1035 TYPE value (`1`=A, `28`=AAAA, `12`=PTR, `16`=TXT, `33`=SRV,
+    /// `65`=HTTPS/SVCB, …). Anti-leak is inherited from the responder: a tailnet-suffix name never
+    /// egresses, recursive forwards delegate to the exit node when one is active, and only IPv4
+    /// upstreams are dialed.
+    ///
+    /// Returns an [`Error::Internal`] with `InternalErrorKind::UnsupportedInTunMode` in TUN
+    /// transport mode (MagicDNS there is an in-packet intercept, not a queryable responder).
+    pub async fn query_dns(&self, name: &str, qtype: u16) -> Result<DnsQueryResult, Error> {
+        self.runtime
+            .query_dns(name, qtype)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Connect to a tailnet peer by MagicDNS name and port over TCP.
+    ///
+    /// Resolves `name` via [`Device::resolve`] (an in-process netmap lookup, no DNS server), then
+    /// dials the resulting tailnet IPv4 address. Returns [`InternalErrorKind::BadRequest`] if the
+    /// name does not resolve to a tailnet node.
+    pub async fn connect_by_name(
+        &self,
+        name: &str,
+        port: u16,
+    ) -> Result<netstack::TcpStream, Error> {
+        let addr = self
+            .resolve(name)
+            .await?
+            .ok_or(Error::Internal(InternalErrorKind::BadRequest))?;
+
+        self.tcp_connect((addr, port).into()).await
+    }
+
+    /// Resolve a `host:port` string to a tailnet [`SocketAddr`], honoring the family forced by a
+    /// `network` suffix. The host may be an IP literal (parsed directly) or a MagicDNS name
+    /// (resolved via [`Device::resolve`], which yields a tailnet IPv4). Shared by [`Device::dial`]
+    /// and [`Device::dial_tcp`]. The IPv4-only invariant is enforced here: a `…6` network, or any v6
+    /// destination, requires `Config::enable_ipv6` and otherwise returns
+    /// [`InternalErrorKind::BadRequest`] (a clean typed error rather than a downstream actor error).
+    async fn resolve_dial_addr(
+        &self,
+        network: dial::Network,
+        addr: &str,
+    ) -> Result<SocketAddr, Error> {
+        let (host, port) = dial::split_host_port(addr)?;
+
+        // An IP literal is used directly; otherwise resolve the MagicDNS name (IPv4 only).
+        let ip: IpAddr = if let Ok(ip) = host.parse::<IpAddr>() {
+            ip
+        } else {
+            self.resolve(host)
+                .await?
+                .ok_or(Error::Internal(InternalErrorKind::BadRequest))?
+                .into()
+        };
+
+        dial::check_family(network.family, ip)?;
+
+        // IPv4-only invariant: a v6 destination is only reachable when IPv6 is provisioned.
+        if ip.is_ipv6() && !self.enable_ipv6 {
+            return Err(Error::Internal(InternalErrorKind::BadRequest));
+        }
+
+        Ok((ip, port).into())
+    }
+
+    /// Connect to a tailnet address over TCP or UDP, the Rust analog of Go
+    /// `tsnet.Server.Dial(ctx, network, address)`.
+    ///
+    /// `network` is one of `"tcp"`, `"tcp4"`, `"tcp6"`, `"udp"`, `"udp4"`, `"udp6"`; `addr` is a
+    /// `host:port` string where `host` is a MagicDNS name, an IPv4 literal, or a bracketed IPv6
+    /// literal (`[2001:db8::1]:443`). The host is resolved in-process via [`Device::resolve`] (no DNS
+    /// server). Returns a [`DialConn`] whose arm matches the transport — use [`Device::dial_tcp`]
+    /// when you want the TCP stream directly.
+    ///
+    /// Differences from Go (documented for parity): ports must be **numeric** (Go's `LookupPort`
+    /// also resolves named ports like `"http"`; this fork avoids a services-file dependency), and
+    /// `…6`/v6 destinations require `Config::enable_ipv6` (the tailnet is IPv4-only by default).
+    ///
+    /// # Errors
+    /// [`InternalErrorKind::BadRequest`] for an unsupported `network`, a malformed/portless `addr`,
+    /// an unresolvable name, or a v6 destination while IPv6 is disabled; otherwise the transport's
+    /// own connect error.
+    pub async fn dial(&self, network: &str, addr: &str) -> Result<DialConn, Error> {
+        let net = dial::parse_network(network)?;
+        let remote = self.resolve_dial_addr(net, addr).await?;
+
+        match net.transport {
+            dial::Transport::Tcp => Ok(DialConn::Tcp(self.tcp_connect(remote).await?)),
+            dial::Transport::Udp => {
+                // Bind an ephemeral local UDP socket on this node's tailnet address of the SAME
+                // family as the remote, then connect it (Go's `Dial("udp", …)` returns a connected
+                // UDP `net.Conn`, with the local source picked by `IfElse(dst.Is6(), v6, v4)`). A v4
+                // local socket cannot send to a v6 peer, so the family must match `remote`. (TCP gets
+                // this for free: `tcp_connect` already picks the source family from `remote`.)
+                let local_ip: IpAddr = if remote.is_ipv6() {
+                    self.ipv6_addr().await?.into()
+                } else {
+                    self.ipv4_addr().await?.into()
+                };
+                let sock = self.udp_bind((local_ip, 0).into()).await?;
+                Ok(DialConn::Udp(ConnectedUdpSocket::new(sock, remote)))
+            }
+        }
+    }
+
+    /// Connect to a tailnet address over TCP, returning the stream directly — the common case of
+    /// [`Device::dial`] for `"tcp"`. `addr` is a `host:port` string (MagicDNS name or IP literal).
+    /// This is the building block for HTTP-over-tailnet: an embedder's `hyper`/`reqwest` client can
+    /// route requests by calling `dial_tcp(&format!("{host}:{port}"))` from its connector, mirroring
+    /// how Go `tsnet.Server.HTTPClient` sets `http.Transport.DialContext = Server.Dial`.
+    ///
+    /// # Errors
+    /// As [`Device::dial`] for the `"tcp"` network.
+    pub async fn dial_tcp(&self, addr: &str) -> Result<netstack::TcpStream, Error> {
+        let remote = self
+            .resolve_dial_addr(
+                dial::Network {
+                    transport: dial::Transport::Tcp,
+                    family: dial::Family::Any,
+                },
+                addr,
+            )
+            .await?;
+        self.tcp_connect(remote).await
+    }
+
+    /// Connect to a tailnet address over UDP, returning a connected socket directly — the `"udp"`
+    /// sibling of [`dial_tcp`](Device::dial_tcp) and the common case of [`Device::dial`] for
+    /// `"udp"`. `addr` is a `host:port` string (MagicDNS name or IP literal).
+    ///
+    /// Returns a [`ConnectedUdpSocket`] (`send`/`recv` against a fixed peer), the connected
+    /// UDP-`net.Conn` shape Go's `tsnet.Server.Dial("udp", …)` returns — as opposed to
+    /// [`listen_packet`](Device::listen_packet), which yields an unconnected `net.PacketConn`. An
+    /// ephemeral local UDP socket is bound on this node's tailnet address of the same family as the
+    /// resolved remote (a v4 local socket cannot send to a v6 peer).
+    ///
+    /// # Errors
+    /// As [`Device::dial`] for the `"udp"` network (name resolution, the IPv4-only / `enable_ipv6`
+    /// family invariant, or TUN transport mode having no application netstack to bind on).
+    pub async fn dial_udp(&self, addr: &str) -> Result<ConnectedUdpSocket, Error> {
+        let remote = self
+            .resolve_dial_addr(
+                dial::Network {
+                    transport: dial::Transport::Udp,
+                    family: dial::Family::Any,
+                },
+                addr,
+            )
+            .await?;
+        let local_ip: IpAddr = if remote.is_ipv6() {
+            self.ipv6_addr().await?.into()
+        } else {
+            self.ipv4_addr().await?.into()
+        };
+        let sock = self.udp_bind((local_ip, 0).into()).await?;
+        Ok(ConnectedUdpSocket::new(sock, remote))
+    }
+
+    /// Bind a UDP socket from a `host:port` string, the Rust analog of Go
+    /// `tsnet.Server.ListenPacket(network, addr)`.
+    ///
+    /// `network` is one of `"udp"`, `"udp4"`, `"udp6"`; `addr` must be a **valid IP literal**
+    /// `host:port` (Go's `ListenPacket` rejects a name or empty host — unlike `Listen`). An
+    /// unspecified host (`0.0.0.0`/`[::]`) binds on this node's tailnet address. Returns the
+    /// unconnected [`netstack::UdpSocket`] (a `net.PacketConn`).
+    ///
+    /// # Errors
+    /// [`InternalErrorKind::BadRequest`] for a non-UDP/unsupported `network`, a malformed addr, a
+    /// non-IP host, a family mismatch, or a v6 bind while IPv6 is disabled.
+    pub async fn listen_packet(
+        &self,
+        network: &str,
+        addr: &str,
+    ) -> Result<netstack::UdpSocket, Error> {
+        let net = dial::parse_network(network)?;
+        if net.transport != dial::Transport::Udp {
+            return Err(Error::Internal(InternalErrorKind::BadRequest));
+        }
+        let (host, port) = dial::split_host_port(addr)?;
+
+        // ListenPacket requires a valid IP host (Go rejects a name here).
+        let ip: IpAddr = host
+            .parse()
+            .map_err(|_| Error::Internal(InternalErrorKind::BadRequest))?;
+        dial::check_family(net.family, ip)?;
+
+        // A v6 bind (whether an explicit literal or an unspecified `[::]`) requires IPv6 to be
+        // provisioned — enforce the gate for BOTH cases (the unspecified `[::]` path used to skip it).
+        if ip.is_ipv6() && !self.enable_ipv6 {
+            return Err(Error::Internal(InternalErrorKind::BadRequest));
+        }
+
+        // An unspecified bind host (`0.0.0.0` / `[::]`) means "this node's tailnet address" — of the
+        // SAME family as the requested address, so a `udp6` `[::]:0` binds a v6 socket (it used to
+        // fall through to the v4 address regardless, silently yielding an IPv4 socket for a v6 listen).
+        let bind_ip: IpAddr = if ip.is_unspecified() {
+            if ip.is_ipv6() {
+                self.ipv6_addr().await?.into()
+            } else {
+                self.ipv4_addr().await?.into()
+            }
+        } else {
+            ip
+        };
+
+        self.udp_bind((bind_ip, port).into()).await
+    }
+
+    /// Connect to a TCP socket at the remote address.
+    ///
+    /// Returns an error in TUN transport mode (there is no application netstack to dial from).
+    pub async fn tcp_connect(&self, remote: SocketAddr) -> Result<netstack::TcpStream, Error> {
+        let channel = self.channel()?;
+
+        let ip: IpAddr = match remote.is_ipv4() {
+            true => self.ipv4_addr().await?.into(),
+            false => self.ipv6_addr().await?.into(),
+        };
+
+        // TODO(npry): collision checking
+        let ephemeral_port = rand::random_range(49152..=u16::MAX);
+
+        channel
+            .tcp_connect((ip, ephemeral_port).into(), remote)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Start a SOCKS5 proxy on a host loopback address that dials into the tailnet (Go
+    /// `tsnet.Server.Loopback`, SOCKS5 half).
+    ///
+    /// Binds a TCP listener on `127.0.0.1:0` (host loopback only — never an external interface) and
+    /// serves SOCKS5 (RFC 1928) with required username/password auth (RFC 1929): username `tsnet`,
+    /// password = the returned `proxy_cred`. Each `CONNECT` is dialed INTO the overlay via
+    /// [`Device::connect_by_name`] / [`Device::tcp_connect`] and spliced to the accepted host socket, so
+    /// a non-Rust host process can reach tailnet peers through the proxy. Returns the bound address, the
+    /// proxy credential, and a [`LoopbackHandle`] whose drop stops the listener.
+    ///
+    /// Anti-leak: the listener is loopback-only and every connection egresses over the overlay, never a
+    /// host socket — the host's real origin IP is never used to reach the destination. Unlike Go, the
+    /// LocalAPI HTTP surface is not served (this fork exposes status/whois/id-token natively on
+    /// `Device`); only the SOCKS5 proxy is provided.
+    ///
+    /// Returns an error in TUN transport mode (no application netstack to dial from).
+    pub async fn loopback(&self) -> Result<(std::net::SocketAddr, String, LoopbackHandle), Error> {
+        loopback::start(self.overlay_dialer().await?).await
+    }
+
+    /// Build an [`OverlayDialer`](loopback::OverlayDialer): the cloneable, `&Device`-free dialer that
+    /// resolves a MagicDNS name (or takes an IPv4 literal) and `tcp_connect`s it into the overlay,
+    /// reused by [`Device::loopback`] (SOCKS5) and the `hyper` [`http_connector`](Device::http_connector).
+    ///
+    /// Captures only cloneable pieces — never `&self` — so the dialer (and anything built on it, like a
+    /// spawned accept loop or an HTTP connector) carries no borrow of the `Device`: a clone of the
+    /// netstack command channel, this device's own overlay IPv4 (fetched once), and a boxed resolver
+    /// closure over clones of the control + peer-tracker actor refs. The resolver replicates
+    /// [`Device::resolve`] (peer-by-name, falling back to this node's own name).
+    async fn overlay_dialer(&self) -> Result<loopback::OverlayDialer, Error> {
+        let channel = self.channel()?.clone();
+        let self_ipv4 = self.ipv4_addr().await?;
+
+        let control = self.runtime.control.clone();
+        let peer_tracker = self.runtime.peer_tracker.clone();
+        let resolve: loopback::Resolver = std::sync::Arc::new(move |name: String| {
+            let control = control.clone();
+            let peer_tracker = peer_tracker.clone();
+            Box::pin(async move {
+                let pt = peer_tracker
+                    .upgrade()
+                    .ok_or(Error::Internal(InternalErrorKind::Actor))?;
+                let peer = pt
+                    .ask(ts_runtime::peer_tracker::PeerByName { name: name.clone() })
+                    .await
+                    .map_err(ts_runtime::Error::from)?;
+                if let Some(peer) = peer {
+                    return Ok(Some(peer.tailnet_address.ipv4.addr()));
+                }
+                // tsnet's dnsMap also resolves our own name; fall back to self.
+                let me = control
+                    .ask(ts_runtime::control_runner::SelfNode)
+                    .await
+                    .map_err(ts_runtime::Error::from)?
+                    .ok_or(Error::Internal(InternalErrorKind::Actor))?;
+                if me.matches_name(&name) {
+                    Ok(Some(me.tailnet_address.ipv4.addr()))
+                } else {
+                    Ok(None)
+                }
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
+        });
+
+        Ok(loopback::OverlayDialer::new(channel, self_ipv4, resolve))
+    }
+
+    /// Build a [`hyper`-compatible connector](crate::http::TailnetConnector) that routes outbound HTTP
+    /// requests over the tailnet — the analog of Go `tsnet.Server.HTTPClient`, whose mechanism is
+    /// simply `http.Transport{DialContext: s.Dial}`.
+    ///
+    /// Hand the returned connector to `hyper_util::client::legacy::Client::builder(...).build(conn)`;
+    /// each request's `Uri` host is resolved as a MagicDNS name (or IPv4 literal) and dialed into the
+    /// overlay (default port 80 for `http`, 443 for `https`), so the request egresses over the tailnet
+    /// rather than the host's network. TLS, redirects, and pooling are the hyper client's concern — the
+    /// connector only supplies the transport, exactly like Go's bare `DialContext` injection.
+    ///
+    /// Available only with the **`hyper`** crate feature.
+    ///
+    /// # Errors
+    /// Fails for the same reasons as [`Device::loopback`]'s setup: TUN transport mode (no application
+    /// netstack) or the node not yet having an overlay IPv4.
+    #[cfg(feature = "hyper")]
+    pub async fn http_connector(&self) -> Result<crate::http::TailnetConnector, Error> {
+        Ok(crate::http::TailnetConnector::new(
+            self.overlay_dialer().await?,
+        ))
+    }
+
+    /// Get our node info.
+    pub async fn self_node(&self) -> Result<NodeInfo, Error> {
+        self.runtime
+            .control
+            .ask(ts_runtime::control_runner::SelfNode)
+            .await
+            .map_err(ts_runtime::Error::from)?
+            .ok_or(Error::Internal(InternalErrorKind::Actor))
+    }
+
+    /// The DNS names this node can obtain TLS certificates for — Go `tsnet.Server.CertDomains()`.
+    ///
+    /// These are the `CertDomains` control pushed in the netmap DNS config: the names a TLS-serving
+    /// consumer (e.g. a `ListenTLS`/`GetCertificate`-style caller) should request a cert for. Returns
+    /// an empty `Vec` before the first netmap, or when control granted none — mirroring Go returning a
+    /// clone of `nm.DNS.CertDomains` (empty/`nil` when absent).
+    pub async fn cert_domains(&self) -> Result<Vec<String>, Error> {
+        self.runtime
+            .control
+            .ask(ts_runtime::control_runner::CertDomains)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
+    /// The DNS configuration control pushed in the latest netmap — Go `tsnet`'s view of
+    /// `netmap.NetworkMap.DNS` (what `tailscale dns status` reports).
+    ///
+    /// Returns the full [`DnsConfig`] — MagicDNS on/off, search domains, global + fallback resolvers,
+    /// split-DNS routes, extra records, cert domains — or `None` before the first netmap / when
+    /// control has sent no DNS config. A superset of [`cert_domains`](Device::cert_domains), which
+    /// remains a separate narrower accessor for the TLS-cert use. Mirrors Go reading a clone of
+    /// `nm.DNS` (absent ⇒ `None`).
+    pub async fn dns_config(&self) -> Result<Option<DnsConfig>, Error> {
+        self.runtime
+            .control
+            .ask(ts_runtime::control_runner::DnsConfig)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
+    /// The URL control last asked this node to open in a browser (`MapResponse.PopBrowserURL`), or
+    /// `None` if control has never sent one.
+    ///
+    /// This is the interactive-login / consent URL an embedder driving a non-authkey (interactive)
+    /// login must surface to the user — the Rust analog of Go `ipn` delivering `BrowseToURL` through
+    /// the notification bus. A daemon polls this after starting an interactive login to obtain the
+    /// auth URL to present.
+    ///
+    /// **Sticky semantics** (Go `controlclient`'s `sess.lastPopBrowserURL`): once control sends a
+    /// URL it remains the returned value until control sends a *different* non-empty one — it is
+    /// **never cleared back to `None`** (control sends `PopBrowserURL` empty on nearly every netmap
+    /// tick; those empty updates are ignored, not treated as "clear"). So a non-`None` result does
+    /// **not** signal "control is asking *right now*" vs. "already handled" — it is the last URL
+    /// seen this session. A consumer that acts on it should de-duplicate on the URL value rather than
+    /// re-acting on every poll. For a push stream of *new* consent URLs (rather than polling this
+    /// sticky value), subscribe to [`watch_ipn_bus`](Self::watch_ipn_bus) and react to
+    /// [`Notify::browse_to_url`](crate::Notify::browse_to_url).
+    pub async fn pop_browser_url(&self) -> Result<Option<Url>, Error> {
+        self.runtime
+            .control
+            .ask(ts_runtime::control_runner::PopBrowserUrl)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
+    /// This node's latest network-conditions report — the Rust analog of Go's `netcheck.Report` as
+    /// `tailscale netcheck` surfaces it.
+    ///
+    /// Returns the [`NetcheckReport`]: the preferred (lowest-latency) DERP region and the per-region
+    /// latency map this node last measured. Empty (default) before the first measurement. This fork's
+    /// net-report path measures only DERP-region latency, so the report carries that subset rather
+    /// than fabricating the UDP/port-mapping fields Go also reports (see [`NetcheckReport`]).
+    pub async fn netcheck(&self) -> Result<NetcheckReport, Error> {
+        self.runtime
+            .control
+            .ask(ts_runtime::control_runner::Netcheck)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
+    /// Suggest a reasonably good exit node to use, based on this node's current netmap and the DERP
+    /// latency it has measured recently — Go `tailscale exit-node suggest` /
+    /// `LocalBackend.SuggestExitNode`.
+    ///
+    /// Returns the suggested exit node's stable id + name as an [`ExitNodeSuggestion`]; engage it by
+    /// passing the id to [`Config::exit_node`](crate::config::Config) /
+    /// [`Device::set_exit_node`](crate::Device::set_exit_node) as a stable-id selector. The
+    /// suggestion uses the classic DERP-region-latency algorithm: among peers control marked
+    /// suggestable (the `suggest-exit-node` capability) that advertise an exit route and are online,
+    /// it prefers the one whose home DERP region this node measured as lowest-latency, and is
+    /// **sticky** — a prior suggestion that is still a good candidate is kept across calls, so
+    /// repeated calls don't flap between equally-good options.
+    ///
+    /// The ranking reads the *lowest latency seen per region over the recent measurement history*,
+    /// not the newest net-report alone. A single measurement of this node's DERP map ends as soon
+    /// as a few regions have answered, so a candidate homed further away would otherwise have no
+    /// measurement to be ranked on and the suggestion would degrade to a random pick among the
+    /// candidate regions.
+    ///
+    /// Outcomes (mirroring Go):
+    /// - `Ok(Some(suggestion))` — a node was suggested.
+    /// - `Ok(None)` — no eligible candidate (no suggestion); **not** an error.
+    /// - `Err(`[`Error::NoPreferredDerp`]`)` — no netcheck has completed yet, so no preferred DERP
+    ///   region is known; retry once connectivity has been measured.
+    ///
+    /// ## Scope (Phase 1)
+    /// This ports Go's classic DERP path only. The traffic-steering path and the Mullvad
+    /// geographic-distance ranking (for exit nodes with no DERP home) are not yet implemented, and
+    /// the suggestion does not carry a `Location` (Go's `omitempty` field) — this fork's peer model
+    /// has none yet. The candidate exit-route check accepts a peer advertising `0.0.0.0/0` (this
+    /// fork is IPv4-only), rather than Go's both-`0.0.0.0/0`-and-`::/0` requirement.
+    pub async fn suggest_exit_node(&self) -> Result<Option<ExitNodeSuggestion>, Error> {
+        // The runtime returns the actor-gather outcome (outer) wrapping the algorithm outcome
+        // (inner: `Ok(None)` empty, or the `NoPreferredDerp` domain error). Flatten both into the
+        // device-facing `Error`.
+        self.runtime.suggest_exit_node().await?.map_err(Into::into)
+    }
+
+    /// This node's key-expiry instant as Unix seconds (`Node.KeyExpiry` in Go), or `Ok(None)` if
+    /// the key never expires.
+    ///
+    /// Like Go, this fork is **reactive** about key expiry — it reports it rather than rotating the
+    /// node key in the background. A caller can schedule re-authentication around this time; on
+    /// expiry, re-create the [`Device`] (which re-registers), supplying a fresh node key + the prior
+    /// `old_node_key` to rotate, or the same key to refresh.
+    pub async fn self_key_expiry_unix(&self) -> Result<Option<i64>, Error> {
+        Ok(self.self_node().await?.key_expiry_unix())
+    }
+
+    /// Whether this node's key has expired as of now (`!KeyExpiry.IsZero() && KeyExpiry.Before(now)`
+    /// in Go). A key with no expiry is never expired. See [`Device::self_key_expiry_unix`] for the
+    /// reactive-rotation note.
+    pub async fn self_key_expired(&self) -> Result<bool, Error> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            // An unreadable clock (pre-epoch) is treated as the far future so a time-limited key
+            // looks expired — fail-safe toward prompting re-auth rather than trusting a stale key.
+            .unwrap_or(i64::MAX);
+        Ok(self.self_node().await?.key_expired_at_unix(now))
+    }
+
+    /// Fetch the current Tailscale SSH policy pushed by control, if any.
+    ///
+    /// Returns `Ok(None)` when control has not sent an SSH policy. The SSH server treats an absent
+    /// or empty policy as **deny-all** (fail-closed). Used by the SSH auth path
+    /// ([`SshPolicy::evaluate`][ts_control::SshPolicy::evaluate]) to authorize incoming
+    /// connections.
+    pub async fn ssh_policy(&self) -> Result<Option<ts_control::SshPolicy>, Error> {
+        self.runtime
+            .control
+            .ask(ts_runtime::control_runner::CurrentSshPolicy)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
+    /// Look up a peer by name.
+    pub async fn peer_by_name(&self, name: &str) -> Result<Option<NodeInfo>, Error> {
+        let pt = self
+            .runtime
+            .peer_tracker
+            .upgrade()
+            .ok_or(Error::Internal(InternalErrorKind::Actor))?;
+
+        pt.ask(ts_runtime::peer_tracker::PeerByName {
+            name: name.to_string(),
+        })
+        .await
+        .map_err(ts_runtime::Error::from)
+        .map_err(Into::into)
+    }
+
+    /// Look up a peer by ip.
+    pub async fn peer_by_tailnet_ip(&self, ip: IpAddr) -> Result<Option<NodeInfo>, Error> {
+        let pt = self
+            .runtime
+            .peer_tracker
+            .upgrade()
+            .ok_or(Error::Internal(InternalErrorKind::Actor))?;
+
+        pt.ask(ts_runtime::peer_tracker::PeerByTailnetIp { ip })
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
+    /// Re-read a caller-held [`NodeInfo`] snapshot from the peer tracker in one step
+    /// ([`ts_runtime::peer_tracker::RefreshPeer`]): its row by control node id, else by stable id,
+    /// else whether a netmap has arrived. See [`Device::send_file`]. Unlike
+    /// [`Device::peer_by_name`] this never waits for the first netmap: the caller has a snapshot to
+    /// fall back on.
+    async fn refresh_peer(&self, peer: &NodeInfo) -> Result<PeerRefresh, Error> {
+        let pt = self
+            .runtime
+            .peer_tracker
+            .upgrade()
+            .ok_or(Error::Internal(InternalErrorKind::Actor))?;
+
+        pt.ask(ts_runtime::peer_tracker::RefreshPeer::from(peer))
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
+    /// Look up the peer(s) with the most-specific route matches for `ip`.
+    ///
+    /// This reports which peers *advertise* a route covering `ip`, independent of this device's
+    /// `accept_routes` setting — analogous to the Go client's informational `PrimaryRoutes`. It is
+    /// not a reachability oracle: with `accept_routes` off, the dataplane will not actually route
+    /// to (or accept return traffic from) advertised subnet routes even if this returns a peer.
+    pub async fn peers_with_route(&self, ip: IpAddr) -> Result<Vec<NodeInfo>, Error> {
+        let pt = self
+            .runtime
+            .peer_tracker
+            .upgrade()
+            .ok_or(Error::Internal(InternalErrorKind::Actor))?;
+
+        pt.ask(ts_runtime::peer_tracker::PeerByAcceptedRoute { ip })
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
+    /// List the Taildrop files this device has fully received and not yet consumed (Go LocalAPI
+    /// `WaitingFiles`).
+    ///
+    /// Returns the files waiting under the configured `taildrop_dir`, sorted by name. Returns an
+    /// empty list when Taildrop is disabled (`Config::taildrop_dir` unset) — fail-closed, never an
+    /// error for the disabled case. A filesystem error while listing surfaces as
+    /// [`InternalErrorKind::Actor`].
+    pub fn taildrop_waiting_files(&self) -> Result<Vec<WaitingFile>, Error> {
+        let Some(store) = self.runtime.taildrop_store() else {
+            return Ok(Vec::new());
+        };
+        store
+            .waiting_files()
+            .map_err(|_| Error::Internal(InternalErrorKind::Actor))
+    }
+
+    /// Open a received Taildrop file by name for reading, returning the handle and its size (Go
+    /// LocalAPI `OpenFile`).
+    ///
+    /// The `name` is validated (path-traversal-safe) inside the store before any path is built.
+    /// Returns [`InternalErrorKind::BadRequest`] when Taildrop is disabled or the name is invalid,
+    /// and [`InternalErrorKind::Actor`] for a filesystem error (e.g. the file does not exist).
+    pub fn taildrop_open_file(&self, name: &str) -> Result<(std::fs::File, u64), Error> {
+        let store = self
+            .runtime
+            .taildrop_store()
+            .ok_or(Error::Internal(InternalErrorKind::BadRequest))?;
+        store.open_file(name).map_err(taildrop_err)
+    }
+
+    /// Delete a received Taildrop file by name (Go LocalAPI `DeleteFile`).
+    ///
+    /// The `name` is validated (path-traversal-safe) inside the store before any path is built.
+    /// Returns [`InternalErrorKind::BadRequest`] when Taildrop is disabled or the name is invalid,
+    /// and [`InternalErrorKind::Actor`] for a filesystem error (e.g. the file does not exist).
+    pub fn taildrop_delete_file(&self, name: &str) -> Result<(), Error> {
+        let store = self
+            .runtime
+            .taildrop_store()
+            .ok_or(Error::Internal(InternalErrorKind::BadRequest))?;
+        store.delete_file(name).map_err(taildrop_err)
+    }
+
+    /// Send a local file to a tailnet `peer` via Taildrop (Go `PushFile` / `tailscale file cp`).
+    ///
+    /// Pushes `content_length` bytes from `reader` to the peer's peerAPI as
+    /// `PUT /v0/put/<name>` over the overlay netstack — the sending counterpart to the receive store
+    /// surfaced by [`Device::taildrop_waiting_files`]. The transfer rides the encrypted WireGuard
+    /// overlay, never a host socket. The body is streamed from offset 0 (no resume).
+    ///
+    /// The destination is derived **solely from `peer`'s own node record**
+    /// ([`NodeInfo::peerapi_addr`][ts_control::Node::peerapi_addr]): its advertised tailnet IPv4 and
+    /// `peerapi4` port. The caller obtains `peer` from [`Device::peer_by_name`] /
+    /// [`Device::peer_by_tailnet_ip`], so it is always a current netmap peer — a raw control-supplied
+    /// or attacker-chosen address can never be targeted. As defense in depth, the resolved address is
+    /// additionally asserted to be a Tailscale CGNAT IP before dialing.
+    ///
+    /// `peer` is a **snapshot**: every lookup on this device hands out a clone, and a caller may
+    /// have held it since before the last netmap. So the peer is re-read from the peer tracker by
+    /// control node [`id`][ts_control::Node::id] first, then by
+    /// [`stable_id`][ts_control::Node::stable_id] when that row is gone, and everything below — the
+    /// expiry refusal and the destination — is decided on that current record. When the tracker
+    /// knows neither, the snapshot is used only if no netmap has arrived yet; after one, the peer
+    /// has been withdrawn and the send is refused. The tracker answers all of this in one message.
+    ///
+    /// Returns [`InternalErrorKind::NotFound`] when a received netmap no longer has the peer (Go
+    /// answers "node not found"); [`Error::PeerKeyExpired`] when control has expired the peer's
+    /// node key (Go refuses a peerAPI dial to such a peer with the same message);
+    /// [`InternalErrorKind::BadRequest`] when the peer advertises no IPv4 peerAPI (so it
+    /// cannot receive files), when the name is invalid, or when the peer refuses the transfer
+    /// (`403`/`409`/unexpected status); [`Error::Timeout`] on a dial failure or timeout; and
+    /// [`InternalErrorKind::Io`] on a mid-transfer stream error.
+    pub async fn send_file<R>(
+        &self,
+        peer: &NodeInfo,
+        name: &str,
+        content_length: u64,
+        reader: R,
+    ) -> Result<(), Error>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        let channel = self.channel()?;
+
+        // Re-read the peer before anything is decided from it. `peer` is whatever the caller kept
+        // from an earlier lookup, and a node's key expiry can pass with no netmap in between — the
+        // peer tracker's own timer flags it. Deciding on the snapshot would miss that entirely and
+        // dial a peer whose key this node has already broken, reporting the failed dial as a
+        // timeout rather than the reason.
+        // The row by control node id first, so a stable id two rows share cannot answer the other
+        // row. When that row is gone, the node may live on under a new control node id at a new
+        // address; the stable id finds it there instead of the old address. With neither, a netmap
+        // withdrew the peer, unless none has arrived yet. One tracker message decides all three.
+        let dst = taildrop_dst(peer, &self.refresh_peer(peer).await?)?;
+
+        let self_ipv4 = self.ipv4_addr().await?;
+
+        ts_runtime::taildrop_send::send_file(channel, self_ipv4, dst, name, content_length, reader)
+            .await
+            .map_err(taildrop_send_err)
+    }
+
+    /// List the tailnet peers this node can Taildrop a file *to* — the Rust analog of Go's LocalAPI
+    /// `FileTargets`.
+    ///
+    /// Each [`FileTarget`] pairs a peer's node record with the `http://ip:port` base of its peerAPI;
+    /// pass `target.node` straight to [`Device::send_file`]. A peer qualifies when it advertises a
+    /// reachable IPv4 peerAPI **and** is either owned by the same user as this node **or** explicitly
+    /// granted the file-sharing-target capability — mirroring upstream's send-path filter. The list is
+    /// gated on this node holding the file-sharing capability (control grants it when the admin
+    /// enables Taildrop); absent that, the result is empty (fail-closed, not an error). Sorted by the
+    /// peer's MagicDNS name. Targets are listed regardless of online state (matching upstream — an
+    /// offline target's [`send_file`](Device::send_file) simply times out). Empty before the first
+    /// netmap.
+    pub async fn file_targets(&self) -> Result<Vec<FileTarget>, Error> {
+        self.runtime.file_targets().await.map_err(Into::into)
+    }
+
+    /// Begin a debug packet capture, streaming a pcap of every packet crossing the dataplane to
+    /// `writer` (Go `tsnet.Server.CapturePcap`).
+    ///
+    /// Installs a capture hook on the running dataplane: from now until [`Device::stop_capture`] is
+    /// called (or another capture replaces this one), a copy of every plaintext IP packet on the
+    /// datapath — outbound (pre-encrypt) and inbound (post-decrypt) — is framed and written to
+    /// `writer`. The 24-byte pcap global header is written immediately on success.
+    ///
+    /// The format is byte-faithful classic pcap with Tailscale's `LINKTYPE_USER0` + 4-byte path
+    /// preamble per record (see [`ts_runtime::capture`]); a resulting file opens in Wireshark, and
+    /// with Tailscale's `ts-dissector.lua` the direction/path of each packet decodes.
+    ///
+    /// The hook runs **inline on the single-threaded dataplane step**, so `writer` must not block for
+    /// long — a slow writer back-pressures the datapath. Records are **not** flushed per packet (that
+    /// would be a syscall on every packet on the dataplane thread); buffered bytes are flushed when
+    /// the writer is dropped on [`Device::stop_capture`]. Wrap `writer` in a [`std::io::BufWriter`] if
+    /// you want buffering. A write error is swallowed per-packet (the capture silently drops that
+    /// record) rather than tearing down the datapath; call [`Device::stop_capture`] to end it. Returns
+    /// an error only if the dataplane actor is unreachable or the initial global-header write fails.
+    pub async fn capture_pcap<W>(&self, writer: W) -> Result<(), Error>
+    where
+        W: std::io::Write + Send + 'static,
+    {
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(
+            ts_runtime::capture::PcapSink::new(writer)
+                .map_err(|_| Error::Internal(InternalErrorKind::Io))?,
+        ));
+        let hook: ts_runtime::CaptureHook = std::sync::Arc::new(move |path, pkt: &[u8]| {
+            if let Ok(mut sink) = sink.lock() {
+                // A per-packet write failure (e.g. a closed pipe) silently drops that record rather
+                // than tearing down the datapath; the caller ends capture via `stop_capture`.
+                drop(sink.log_packet(path.code(), pkt));
+            }
+        });
+        self.runtime.install_capture(Some(hook)).await?;
+        Ok(())
+    }
+
+    /// Stop a debug packet capture started by [`Device::capture_pcap`] (Go `ClearCaptureSink`).
+    ///
+    /// Clears the dataplane capture hook; the writer is dropped (its remaining buffered bytes are
+    /// flushed by its own `Drop`). Idempotent — clearing when no capture is installed is a no-op.
+    /// Returns an error only if the dataplane actor is unreachable.
+    pub async fn stop_capture(&self) -> Result<(), Error> {
+        self.runtime.install_capture(None).await?;
+        Ok(())
+    }
+
+    /// Snapshot of this device and its tailnet peers (like `tailscale status`).
+    ///
+    /// Combines this node's self info with the current peer set: each [`StatusNode`] reports the
+    /// stable id, display name, tailnet IPs, advertised routes, and exit-node flag. (Per-peer
+    /// `online`/user/capabilities are honestly `None`/empty in this fork — the domain node model
+    /// does not yet carry the wire-level liveness/login fields; see `ts_runtime::status` docs.)
+    /// [`Status::current_tailnet`] carries the tailnet's stable id once control sends it.
+    pub async fn status(&self) -> Result<Status, Error> {
+        self.runtime.status().await.map_err(Into::into)
+    }
+
+    /// The NAT port mapper's state: the NetInfo facets sent to control (with Go's netcheck
+    /// `portmap=` summary) and the current mapping, if any. `None` when the port mapper does not
+    /// run (`Config::disable_port_mapper`, `TS_DISABLE_PORTMAPPER`, or a build without the
+    /// `portmapper` feature).
+    pub fn port_map_status(&self) -> Option<PortMapStatus> {
+        self.runtime.port_map_status()
+    }
+
+    /// Fetch the current Tailnet Lock (TKA) status pushed by control, if any.
+    ///
+    /// Returns `Ok(None)` when control has sent no `TKAInfo` (tailnet lock not in use, or no change
+    /// observed yet). The returned [`TkaStatus`][ts_control::TkaStatus] carries the authority head
+    /// (a base32 `AUMHash`, decode with [`tka::AumHash::from_base32`][ts_tka::AumHash::from_base32])
+    /// and the disablement signal. Signature verification of a peer's node-key signature against the
+    /// authority is performed with the [`tka`] module's [`tka::Authority`].
+    pub async fn tka_status(&self) -> Result<Option<ts_control::TkaStatus>, Error> {
+        self.runtime
+            .control
+            .ask(ts_runtime::control_runner::CurrentTkaStatus)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
+    /// Read the Tailnet Lock update-chain history — the Rust analog of Go
+    /// `LocalClient.NetworkLockLog`.
+    ///
+    /// Returns up to `limit` [`TkaLogEntry`] rows of the AUM chain **head-first** (newest first,
+    /// walking back toward the genesis), read **locally** from this node's synced + verified chain —
+    /// a pure read with no control round-trip. The list is empty when no lock is synced (lock not in
+    /// use, or control hasn't pushed a chain yet). Each entry carries the AUM's chain-link hash, its
+    /// change kind (`"add-key"` / `"remove-key"` / `"checkpoint"` / …), the ids of the keys that
+    /// signed it, and the raw CBOR (Go `NetworkLockUpdate.Raw`) for a faithful full decode.
+    pub async fn tka_log(&self, limit: usize) -> Result<Vec<TkaLogEntry>, Error> {
+        self.runtime.tka_log(limit).await.map_err(Into::into)
+    }
+
+    /// Sign a peer's `node_key` with this node's network-lock key and submit the signature to
+    /// control — the Rust analog of Go `LocalClient.NetworkLockSign` for the Direct case.
+    ///
+    /// Builds a `Direct` [`NodeKeySignature`][ts_tka::NodeKeySignature] authorizing `node_key`, signed
+    /// by this node's network-lock private key, and POSTs it to `/machine/tka/sign`. The signing node
+    /// must itself be trusted under the current authority for control to accept the signature.
+    ///
+    /// **This only *submits* the signature; it does not mutate this node's local
+    /// [`Authority`][ts_tka::Authority].** The local trusted-key state advances solely through the
+    /// verified netmap-driven sync path (every applied AUM passes
+    /// [`VerifiedAumChain::verify`][ts_tka::VerifiedAumChain::verify]), so a successful `tka_sign` is
+    /// reflected locally on the next sync — the active fail-closed enforcement posture is unchanged.
+    ///
+    /// # Errors
+    /// [`ts_control::TkaSyncError::Unsupported`] if control has no TKA endpoint (no lock / control too
+    /// old), [`ts_control::TkaSyncError::NetworkError`] on a transient failure, or a coarse
+    /// `Internal` for other RPC failures.
+    pub async fn tka_sign(
+        &self,
+        node_key: &ts_keys::NodePublicKey,
+    ) -> Result<(), ts_control::TkaSyncError> {
+        self.runtime.tka_sign(node_key.to_bytes()).await
+    }
+
+    /// Disable Tailnet Lock by presenting the `disablement_secret` to control — the Rust analog of
+    /// Go `LocalClient.NetworkLockDisable`.
+    ///
+    /// Targets this node's current authority head (from the cached [`tka_status`](Device::tka_status));
+    /// the `disablement_secret` is the operator-held capability (one of the lock's
+    /// `DisablementValues`) that authorizes turning the lock off. Control verifies the secret against
+    /// the authority's disablement set and, if valid, disables the lock for the tailnet.
+    ///
+    /// **Submit-only:** this POSTs the disablement; it does not mutate this node's local
+    /// [`Authority`][ts_tka::Authority]. The disablement is reflected locally through the existing
+    /// verified netmap-driven sync — which then clears enforcement to admit-all. The active
+    /// fail-closed enforcement posture (until that sync lands) is unchanged.
+    ///
+    /// # Errors
+    /// [`ts_control::TkaSyncError::Unsupported`] when there is no known TKA head to disable (lock not
+    /// in use / control hasn't pushed a status) or control has no TKA endpoint;
+    /// [`ts_control::TkaSyncError::NetworkError`] on a transient failure; a coarse `Internal` for
+    /// other RPC failures (incl. control rejecting an invalid secret).
+    pub async fn tka_disable(
+        &self,
+        disablement_secret: Vec<u8>,
+    ) -> Result<(), ts_control::TkaSyncError> {
+        self.runtime.tka_disable(disablement_secret).await
+    }
+
+    /// Initialize Tailnet Lock for this tailnet with this node as the sole initial trusted key — the
+    /// Rust analog of Go `LocalClient.NetworkLockInit` for the single-node "lock yourself in" case.
+    ///
+    /// Builds and signs a genesis Checkpoint AUM trusting only this node's network-lock key and
+    /// gated by `disablement_secret` (stored as its Argon2i [`disablement_value`][ts_tka::disablement_value]
+    /// in the lock; the raw secret is the operator-held capability that later disables it via
+    /// [`tka_disable`](Device::tka_disable)), then drives control's two-phase
+    /// `/machine/tka/init/{begin,finish}`.
+    ///
+    /// **Single-node only (for now):** if control reports that other nodes must be (re)signed under
+    /// the new lock (a multi-node tailnet), this returns [`ts_control::TkaSyncError::Unsupported`] —
+    /// the multi-node init (re-signing each node, incl. rotation keys) is a deferred follow-up.
+    ///
+    /// **Submit-only:** this creates the lock at control and does not seed this node's local
+    /// [`Authority`][ts_tka::Authority]; the lock is reflected locally through the verified
+    /// netmap-driven sync (every applied AUM passes
+    /// [`VerifiedAumChain::verify`][ts_tka::VerifiedAumChain::verify]). Verify-and-log posture is
+    /// unchanged.
+    ///
+    /// # Errors
+    /// [`ts_control::TkaSyncError::Unsupported`] if control has no TKA endpoint or requires re-signing
+    /// other nodes; [`ts_control::TkaSyncError::NetworkError`] on a transient failure; a coarse
+    /// `Internal` for a malformed genesis or other RPC failure (incl. control rejecting the init,
+    /// e.g. a lock already exists).
+    pub async fn tka_init(
+        &self,
+        disablement_secret: Vec<u8>,
+    ) -> Result<(), ts_control::TkaSyncError> {
+        self.runtime.tka_init(disablement_secret).await
+    }
+
+    /// Request an OIDC **ID token** from control for this node, scoped to `audience` (workload-
+    /// identity federation, like `tailscale`'s `id-token` LocalAPI).
+    ///
+    /// Returns a signed JWT whose `sub` claim is this node's MagicDNS name and whose `aud` claim is
+    /// `audience`, suitable for presenting to a third-party relying party (e.g. AWS/GCP
+    /// workload-identity federation). The node is the token *subject*, not the authenticator — this
+    /// is token issuance over the Noise transport (`POST /machine/id-token`), not a login path.
+    /// Requires the control plane to support capability version ≥ 30.
+    pub async fn fetch_id_token(&self, audience: &str) -> Result<String, ts_control::IdTokenError> {
+        self.runtime.fetch_id_token(audience.to_string()).await
+    }
+
+    /// Publish a `TXT` DNS record for this node into the tailnet's `ts.net` zone via control's
+    /// `/machine/set-dns` RPC — the Rust analog of Go `tailscale.com/client/tailscale`'s
+    /// `LocalClient.SetDNS(ctx, name, value)`.
+    ///
+    /// `name` is the full record name (e.g. `_acme-challenge.host.tailnet.ts.net`) and `value` is
+    /// the record value (e.g. the base64url DNS-01 digest). Like Go's `SetDNS`, this publishes a
+    /// `TXT` record specifically — its canonical use is satisfying an ACME DNS-01 challenge so a CA
+    /// can verify control of a `*.ts.net` name. Issuance over the Noise transport (`POST
+    /// /machine/set-dns`), not a login path.
+    pub async fn set_dns(&self, name: &str, value: &str) -> Result<(), ts_control::SetDnsError> {
+        self.runtime
+            .set_dns(name.to_string(), value.to_string())
+            .await
+    }
+
+    /// Log this node out of the tailnet — deregister it from the control plane (the equivalent of
+    /// Go `tsnet`'s `LocalClient.Logout`).
+    ///
+    /// Re-`POST`s `/machine/register` with the node key control last accepted and a past expiry,
+    /// which the control plane honors by **expiring the node now**: it drops out of every peer's
+    /// netmap and must re-register (re-authenticate) to rejoin.
+    ///
+    /// This is primarily for **non-ephemeral** nodes. An ephemeral node is garbage-collected by
+    /// control shortly after it disconnects, but a persistent node lingers in the tailnet
+    /// (visible to peers, counting against the machine limit) for up to ~24h after the process exits
+    /// unless explicitly logged out. Call this before [`shutdown`](Self::shutdown) to deregister
+    /// immediately. Calling it on an ephemeral node simply brings the GC forward; it is idempotent,
+    /// so logging out an already-gone node is not an error.
+    ///
+    /// Once the control client accepts the logout, it stops this device's map poll, whether or
+    /// not control acknowledges the expiry. If the client's command queue is full, the call
+    /// returns [`LogoutError::NetworkError`] before it sends anything: the map poll keeps
+    /// running, and control is not asked to expire the key. So an error never confirms that
+    /// control deregistered the node. Follow the call with [`shutdown`](Self::shutdown) whatever
+    /// it returns. It does not tear down the local datapath itself, and it does not delete or
+    /// rotate the on-disk node key — re-registering with the same key (a fresh
+    /// [`Device::new`]) is the re-login path.
+    pub async fn logout(&self) -> Result<(), ts_control::LogoutError> {
+        self.runtime.logout().await
+    }
+
+    /// Snapshot this node's client metrics in Prometheus text exposition format.
+    ///
+    /// Mirrors Go Tailscale's `clientmetric` registry: process-global counters/gauges incremented
+    /// on the datapath hot loops (e.g. `magicsock_send_udp`, `magicsock_recv_data_bytes_udp`),
+    /// rendered as `# TYPE <name> <kind>\n<name> <value>\n` per metric, sorted by name. (Go `tsnet`
+    /// exposes no metrics method of its own, so this is the fork's clean public surface.) The
+    /// registry is process-global, so the output covers every `Device` in the process.
+    pub fn metrics(&self) -> String {
+        ts_metrics::write_prometheus()
+    }
+
+    /// Map a tailnet source `addr` to the node that owns its IP (like `tsnet`'s `WhoIs`).
+    ///
+    /// Only the IP of `addr` is used; the port is ignored. Returns `Ok(None)` if no tailnet node
+    /// owns that address.
+    ///
+    /// This is how an application authorises an inbound tailnet connection by who opened it. The
+    /// result carries the owning user's whole profile ([`WhoIs::user_profile`]), including the
+    /// group membership control reported ([`WhoIs::user_groups`]) — the one owner attribute the
+    /// node cannot re-derive from the rest of the netmap.
+    pub async fn whois(&self, addr: SocketAddr) -> Result<Option<WhoIs>, Error> {
+        self.runtime.whois(addr).await.map_err(Into::into)
+    }
+
+    /// Change the selected exit node at runtime, without recreating the [`Device`] — the equivalent
+    /// of Go `tsnet`'s `LocalClient.EditPrefs(ExitNodeID/ExitNodeIP)`.
+    ///
+    /// The peer may be named by stable node ID, tailnet IP, or MagicDNS name via
+    /// [`ExitNodeSelector`] (a bare IP or name parses with `selector.parse()`); this is the same
+    /// selector type as [`Config::exit_node`](crate::Config::exit_node), so the construction-time
+    /// and runtime paths are identical. Passing `None` clears the exit node — internet-bound traffic
+    /// is then dropped (fail-closed) unless this node egresses directly.
+    ///
+    /// The change is applied immediately: the new selector is re-resolved against the live peer set
+    /// and the outbound route + inbound source filter are recomputed at once. A selector for a peer
+    /// not yet in the netmap simply takes effect once that peer appears.
+    ///
+    /// Only NEW flows use the changed exit; in-flight connections are not torn down and continue
+    /// egressing via the previously-selected exit until they close.
+    pub async fn set_exit_node(&self, exit_node: Option<ExitNodeSelector>) -> Result<(), Error> {
+        self.runtime
+            .set_exit_node(exit_node)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// The currently-selected exit node, or `None` if none is selected.
+    pub fn exit_node(&self) -> Option<ExitNodeSelector> {
+        self.runtime.exit_node()
+    }
+
+    /// Toggle whether this node accepts peer-advertised subnet routes at runtime, without recreating
+    /// the [`Device`] — the equivalent of Go `tsnet`'s `LocalClient.EditPrefs(RouteAll)` /
+    /// `tailscale set --accept-routes`.
+    ///
+    /// This is a purely **local** preference: unlike [`set_advertise_routes`](Self::set_advertise_routes)
+    /// it is never reported to control, so it only changes which peer-advertised subnet routes *this*
+    /// node installs. The change is applied immediately — the outbound route table and the inbound
+    /// source filter are recomputed together against the live peer set, so turning it on installs (and
+    /// accepts traffic from) newly-accepted subnets and turning it off removes them from both in
+    /// lock-step. A peer's own tailnet address is always reachable regardless; the exit-node default
+    /// route is governed by [`set_exit_node`](Self::set_exit_node), not this flag.
+    ///
+    /// Only NEW flows are affected; in-flight connections are not torn down. In TUN transport mode the
+    /// netstack data path honors the toggle immediately, but the host routing table is not re-steered
+    /// until the device is rebuilt.
+    pub async fn set_accept_routes(&self, accept: bool) -> Result<(), Error> {
+        self.runtime
+            .set_accept_routes(accept)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Whether this node currently accepts peer-advertised subnet routes (`--accept-routes`).
+    pub fn accept_routes(&self) -> bool {
+        self.runtime.accept_routes()
+    }
+
+    /// Toggle whether this node accepts the tailnet's DNS configuration at runtime, without
+    /// recreating the [`Device`] — the equivalent of Go `tsnet`'s `LocalClient.EditPrefs(CorpDNS)` /
+    /// `tailscale set --accept-dns`.
+    ///
+    /// Like [`set_accept_routes`](Self::set_accept_routes) this is a purely **local** preference,
+    /// never reported to control. When `false`, the MagicDNS responder ignores the control-pushed DNS
+    /// configuration and answers every query `REFUSED` (mirroring Go applying an empty `dns.Config`
+    /// when `CorpDNS` is off), so the node can join the tailnet for connectivity without taking over
+    /// its DNS. The change is applied immediately to the netstack responder and the peerAPI DoH server
+    /// that shares its view; flipping it back to `true` restores serving from the still-current config
+    /// (the config is only gated at the read site, never destroyed), so the OFF→ON restore is
+    /// automatic.
+    ///
+    /// In TUN transport mode the in-datapath responder honors the toggle immediately, but the host
+    /// resolver/route programming (which points the host at `100.100.100.100`) is applied once at
+    /// device build and is not re-steered until the device is rebuilt.
+    pub async fn set_accept_dns(&self, accept: bool) -> Result<(), Error> {
+        self.runtime
+            .set_accept_dns(accept)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Whether this node currently accepts the tailnet's DNS configuration (`--accept-dns` / `CorpDNS`).
+    pub fn accept_dns(&self) -> bool {
+        self.runtime.accept_dns()
+    }
+
+    /// Change the subnet routes this node advertises at runtime — Go `tailscale set
+    /// --advertise-routes`. This is the runtime equivalent of
+    /// [`Config::advertise_routes`](crate::Config::advertise_routes): the node re-advertises the
+    /// prefixes to control (so it is granted the subnet-router role for them) AND starts forwarding
+    /// them on the data path, applied together so the two never disagree.
+    ///
+    /// `routes` is filtered to the IPv4-only, deduplicated set this fork honors (IPv6 prefixes are
+    /// dropped under the IPv6-off posture). This sets the explicit subnet prefixes only; it does not
+    /// affect the exit-node `0.0.0.0/0` advertisement. Only NEW forwarded flows use the changed set;
+    /// in-flight flows keep their existing routing until they close.
+    pub async fn set_advertise_routes(&self, routes: Vec<ipnet::IpNet>) -> Result<(), Error> {
+        self.runtime
+            .set_advertise_routes(routes)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Advertise (or stop advertising) this node as an **exit node** at runtime — Go `tailscale set
+    /// --advertise-exit-node`. The runtime equivalent of
+    /// [`Config::advertise_exit_node`](crate::Config::advertise_exit_node): when `enable` it adds the
+    /// `0.0.0.0/0` + `::/0` default routes to what this node advertises (IPv4 is forwarded, IPv6
+    /// rejected), when `false` it removes them.
+    ///
+    /// Composes with [`set_advertise_routes`](Device::set_advertise_routes): the explicit subnet
+    /// routes and the exit-node advertisement are independent — toggling one preserves the other.
+    /// Advertising an exit node only makes this node *eligible*; control + the peer still decide
+    /// whether to route through it. Only NEW forwarded flows see the change; in-flight flows keep
+    /// their routing.
+    pub async fn set_advertise_exit_node(&self, enable: bool) -> Result<(), Error> {
+        self.runtime
+            .set_advertise_exit_node(enable)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Change this node's hostname at runtime — Go `tailscale set --hostname`. Re-reports
+    /// `Hostinfo.Hostname` to control on the live connection (no rebuild, no reconnect); control
+    /// reflects the new name in the netmap (it drives the node's MagicDNS name / `tailscale status`
+    /// display). Hostname is display metadata, so there is no data-path effect. The new value also
+    /// persists across a later re-registration.
+    pub async fn set_hostname(&self, hostname: String) -> Result<(), Error> {
+        self.runtime
+            .set_hostname(hostname)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Re-bind the underlay UDP socket after a **network/link change** — Wi-Fi switch, sleep/wake,
+    /// or any event that invalidates the device's local address/NAT mapping. This is the Rust
+    /// analog of Go magicsock's `Conn.Rebind()`.
+    ///
+    /// The embedder owns deciding *when* to call this (it watches the OS for link changes — there is
+    /// no built-in network monitor); `rebind` is the engine half that does the socket work:
+    /// - Re-binds the underlay UDP socket, preferring the same local port (so the advertised
+    ///   endpoint stays stable) and falling back to an ephemeral port. The IPv4-only-by-default
+    ///   invariant is preserved.
+    /// - Invalidates the now-stale local mapping: learned reflexive (STUN) addresses and every
+    ///   peer's *confirmed* direct path are cleared, while candidate endpoints are kept — so peers
+    ///   are re-probed over the new socket and **relay over DERP (never a direct host dial) until a
+    ///   path re-confirms**. Endpoint discovery re-runs on its normal cadence.
+    /// - Leaves peers, control, the netmap, disco keys, and DERP connections untouched; existing
+    ///   WireGuard sessions survive (they ride whatever underlay carries them).
+    ///
+    /// A no-op if the underlay socket failed to bind at startup (the device is DERP-only). Existing
+    /// connectivity is preserved on a re-bind error (the old socket is kept; the error is returned).
+    pub async fn rebind(&self) -> Result<(), Error> {
+        self.runtime.rebind().await.map_err(Into::into)
+    }
+
+    /// Force an immediate STUN re-probe / endpoint re-derivation **without** rebinding the underlay
+    /// socket — the Rust analog of Go magicsock's `Conn.ReSTUN("debug")` (what `tailscale debug
+    /// restun` triggers).
+    ///
+    /// Unlike [`rebind`](Self::rebind), this does **not** swap the socket or disturb any learned
+    /// path: it keeps the existing UDP socket and its NAT mapping and only re-runs the STUN sweep
+    /// now (re-learning this node's reflexive/public address) instead of waiting out the periodic
+    /// (~23s, jittered) prober. Use it when this node's public endpoint may have changed (e.g. a NAT
+    /// rebinding) but the socket itself is still fine — it is strictly lighter than a rebind.
+    ///
+    /// Peers, control, the netmap, disco keys, and DERP are untouched, and there is **no control
+    /// round-trip**. A no-op if the underlay socket failed to bind at startup (the device is
+    /// DERP-only) or while no peer is configured (matching the periodic prober's gate).
+    pub async fn re_stun(&self) -> Result<(), Error> {
+        self.runtime.re_stun().await.map_err(Into::into)
+    }
+
+    /// The stable id of the exit node traffic is **currently** egressing through, or `None` if none
+    /// is engaged (the equivalent of Go `tsnet`'s `Status.ExitNodeStatus.ID`).
+    ///
+    /// This differs from [`exit_node`](Self::exit_node), which returns the *configured* selector:
+    /// the active exit node is the route updater's resolved, fail-closed answer. It is `None` when
+    /// no exit node is configured, the configured selector matches no current peer, or the matched
+    /// peer no longer advertises a default route (egress is then dropped, fail-closed). Match the id
+    /// against [`Status::peers`](crate::Status::peers) (via [`status`](Self::status)) for details.
+    pub fn active_exit_node(&self) -> Option<ts_control::StableNodeId> {
+        self.runtime.active_exit_node()
+    }
+
+    /// Watch for netmap changes: the returned receiver's value is the current set of peer
+    /// [`StatusNode`]s and updates on every netmap change. This is the narrow peer-only view; for
+    /// the unified Go-`WatchIPNBus` feed (peers + device-state + login URL in one stream) use
+    /// [`watch_ipn_bus`](Self::watch_ipn_bus).
+    pub async fn watch_netmap(
+        &self,
+    ) -> Result<tokio::sync::watch::Receiver<Vec<StatusNode>>, Error> {
+        self.runtime.watch_netmap().await.map_err(Into::into)
+    }
+
+    /// The current device connection-[`DeviceState`] (`Connecting` / `Running` / `NeedsLogin` /
+    /// `Expired` / `Failed`).
+    pub fn device_state(&self) -> DeviceState {
+        self.runtime.device_state()
+    }
+
+    /// Watch the device connection-[`DeviceState`], reacting push-style to control connection
+    /// transitions instead of polling [`status`](Self::status).
+    ///
+    /// Returns a [`tokio::sync::watch::Receiver`]; await its
+    /// [`changed`](tokio::sync::watch::Receiver::changed) to be woken on each transition. The
+    /// initial value is the current state.
+    pub fn watch_state(&self) -> tokio::sync::watch::Receiver<DeviceState> {
+        self.runtime.watch_state()
+    }
+
+    /// Subscribe to the unified IPN notification bus (Go `ipn`'s `WatchIPNBus`).
+    ///
+    /// Returns an [`IpnBusWatcher`]; await [`next`](IpnBusWatcher::next) to receive [`Notify`]
+    /// events that merge device-[`DeviceState`] transitions (with the interactive-login URL surfaced
+    /// as [`Notify::browse_to_url`]) and netmap peer-set changes into one feed — the single stream a
+    /// consumer porting from Go's `WatchNotifications` expects, instead of composing
+    /// [`watch_state`](Self::watch_state) and [`watch_netmap`](Self::watch_netmap) by hand. `mask`
+    /// ([`NotifyWatchOpt`]) front-loads the current state as an initial snapshot on subscribe
+    /// (`INITIAL_STATE` / `INITIAL_NETMAP`), mirroring Go's `NotifyInitialState` /
+    /// `NotifyInitialNetMap`. Delivery is best-effort (a slow consumer drops notifications rather
+    /// than stalling the runtime); the stream ends when the device shuts down.
+    pub async fn watch_ipn_bus(&self, mask: NotifyWatchOpt) -> Result<IpnBusWatcher, Error> {
+        self.runtime.watch_ipn_bus(mask).await.map_err(Into::into)
+    }
+
+    /// Wait until the device finishes registering, returning a typed outcome — the clean
+    /// replacement for polling [`ipv4_addr`](Self::ipv4_addr) in a loop.
+    ///
+    /// Resolves `Ok(())` once the device is [`DeviceState::Running`]. On a non-running outcome it
+    /// returns a typed [`RegistrationError`]:
+    /// - [`AuthRejected`](RegistrationError::AuthRejected) — bad/expired/unknown auth key;
+    ///   **permanent** (re-pair).
+    /// - [`NeedsLogin`](RegistrationError::NeedsLogin) — interactive authorization required;
+    ///   **not permanent** (the runtime keeps retrying and reaches `Running` once the user
+    ///   authorizes). Auth-key callers treat this as failure; interactive callers should ignore it
+    ///   and drive the flow via [`watch_state`](Self::watch_state).
+    /// - [`NetworkUnreachable`](RegistrationError::NetworkUnreachable) — **transient** (retry).
+    /// - [`Timeout`](RegistrationError::Timeout) — no settled state within `timeout` (`None` waits
+    ///   indefinitely).
+    ///
+    /// [`KeyExpired`](RegistrationError::KeyExpired) is not produced here (a key expires only after
+    /// the node is up); observe it via [`watch_state`](Self::watch_state). Use
+    /// [`RegistrationError::is_permanent`] to branch "re-pair" vs. "retry / drive login".
+    pub async fn wait_until_running(
+        &self,
+        timeout: Option<Duration>,
+    ) -> Result<(), RegistrationError> {
+        self.runtime.wait_until_running(timeout).await
+    }
+
+    /// Ping a tailnet peer over the overlay with an ICMPv4 echo, returning the round-trip time
+    /// (like `tailscale ping`).
+    ///
+    /// The echo is sent from this device's own tailnet IPv4 over the overlay netstack — never a
+    /// host socket. IPv6 destinations return [`PingError::Ipv6Unsupported`] (this fork is
+    /// IPv4-only on the tailnet). A peer answers from its own OS stack; this netstack does not
+    /// auto-reply to echo requests.
+    ///
+    /// In TUN transport mode there is no application netstack to ping from; this surfaces as
+    /// [`PingError::Timeout`] (the same error this method already uses for an unavailable source
+    /// address — `PingError` carries no dedicated "unsupported" variant).
+    pub async fn ping(&self, dst: IpAddr, timeout: Duration) -> Result<Duration, PingError> {
+        let channel = self.channel().map_err(|_| PingError::Timeout)?;
+        let src = self.ipv4_addr().await.map_err(|_| PingError::Timeout)?;
+        ts_netstack_smoltcp::ping(channel, src, dst, timeout).await
+    }
+
+    /// The current **direct path** to the peer at tailnet IP `dst`: its confirmed direct UDP
+    /// endpoint and that path's last-measured round-trip latency, or `None` when the peer has no
+    /// trusted direct path right now (its traffic goes over a confirmed peer relay, see
+    /// [`StatusNode::peer_relay`], or over DERP), the peer is unknown, or it has no disco key.
+    ///
+    /// This is the direct-path analog of Go's `tailscale ping`/`PeerStatus` connectivity: a present
+    /// result means packets reach the peer directly at the returned address, with roughly the
+    /// returned RTT. The latency is a live snapshot taken from the most recent disco ping/pong that
+    /// confirmed the path (up to one probe interval stale) — not a fresh on-demand round-trip. Unlike
+    /// [`ping`](Device::ping) (an ICMP echo over the netstack), this reports the *underlay* path the
+    /// data plane actually uses, distinguishing a direct connection from a relayed one.
+    pub async fn direct_path(&self, dst: IpAddr) -> Result<Option<(SocketAddr, Duration)>, Error> {
+        self.runtime.direct_path(dst).await.map_err(Into::into)
+    }
+
+    /// Send a disco ping to the peer at tailnet IP `dst` **now** and await the pong — a fresh,
+    /// on-demand round-trip measurement (Go's `tailscale ping`, `PingType::Disco`). Returns the
+    /// endpoint that answered and the measured RTT, or `None` if no pong arrives within `timeout`
+    /// (or the peer is unknown / has no candidate direct path).
+    ///
+    /// Unlike [`direct_path`](Device::direct_path) — which reports the *last periodic probe's* RTT
+    /// from cache — this actively sends a ping and waits for the reply, so the latency is current. A
+    /// `None` here means "no direct path confirmed within the timeout" (the peer may still be
+    /// reachable over a peer relay or DERP). Unlike [`ping`](Device::ping) (an ICMP echo over the
+    /// netstack), this measures the disco/underlay path the data plane uses for direct connections.
+    pub async fn ping_disco(
+        &self,
+        dst: IpAddr,
+        timeout: Duration,
+    ) -> Result<Option<(SocketAddr, Duration)>, Error> {
+        self.runtime
+            .ping_disco(dst, timeout)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Obtain a TLS certificate for a node's MagicDNS `name` (like `tsnet`'s `GetCertificate`).
+    ///
+    /// **Fail-closed without the `acme` feature.** By default this fork has no client-side ACME
+    /// engine wired in, so this returns [`ts_control::CertError::Unimplemented`] (after a
+    /// tailnet-name check) — it NEVER self-signs and NEVER returns a placeholder certificate
+    /// ([`ts_control::MISSING_CERT_RPC`] names what is missing).
+    ///
+    /// **With the `acme` feature** this instead drives the client-side ACME DNS-01 engine to issue a
+    /// real Let's Encrypt certificate for `name`, publishing the challenge TXT via the node's
+    /// `POST /machine/set-dns` RPC (routed through the control runner). SaaS-only: a self-hosted
+    /// control plane may 501 on set-dns, surfaced as [`ts_control::CertError::Acme`].
+    #[cfg(not(feature = "acme"))]
+    pub async fn get_certificate(&self, name: &str) -> Result<CertifiedKey, ts_control::CertError> {
+        ts_control::get_certificate(name).await
+    }
+
+    /// See the no-`acme` variant for the contract; with `acme` this issues a real cert via the
+    /// runtime's ACME engine (`Device → Runtime → ControlRunner → issue_certificate_via_setdns`).
+    #[cfg(feature = "acme")]
+    pub async fn get_certificate(&self, name: &str) -> Result<CertifiedKey, ts_control::CertError> {
+        self.runtime.get_certificate(name.to_string()).await
+    }
+
+    /// Issue a real Let's Encrypt certificate for a node's MagicDNS `name` and return the **PEM
+    /// pair** `(cert_chain_pem, key_pem)` — the analog of Go's `LocalClient.CertPairWithValidity`,
+    /// for writing the daemon's on-disk `.crt` + `.key` (`tnet cert`). **`acme` feature only.**
+    ///
+    /// This drives the same client-side ACME DNS-01 issuance as [`Device::get_certificate`] (one
+    /// order, the challenge TXT published via the node's `POST /machine/set-dns` RPC, routed through
+    /// the runtime → control runner); it differs only in returning the raw leaf+chain PEM and the
+    /// leaf private-key PEM instead of the opaque [`CertifiedKey`]. The second tuple element is
+    /// **secret key material**: it is never logged anywhere on this path — persist it to a `0600`
+    /// file and never trace it.
+    ///
+    /// **`min_validity` (honest "always fresh").** Go's `CertPairWithValidity` reuses a cached cert
+    /// when it has at least `min_validity` of its lifetime remaining, re-issuing otherwise. This
+    /// fork keeps **no cert cache** — every call issues fresh — so `min_validity` is accepted for
+    /// signature compatibility but does not alter behavior: a freshly issued (full-lifetime) cert
+    /// satisfies any `min_validity`. A reuse cache is separate future work; this does NOT fake one.
+    ///
+    /// Fail-closed: returns a [`ts_control::CertError`] (never a self-signed or partial pair) on any
+    /// ACME/HTTP failure. SaaS-only: a self-hosted control plane may 501 on set-dns, surfaced as
+    /// [`ts_control::CertError::Acme`].
+    #[cfg(feature = "acme")]
+    pub async fn cert_pair(
+        &self,
+        name: &str,
+        min_validity: Option<Duration>,
+    ) -> Result<(String, String), ts_control::CertError> {
+        self.runtime.cert_pair(name.to_string(), min_validity).await
+    }
+
+    /// Build a [`TlsAcceptor`] terminating TLS for `cfg.name` on the overlay (like `tsnet`'s
+    /// `ListenTLS`).
+    ///
+    /// Obtains the certificate via [`Device::get_certificate`] — so with the `acme` feature this
+    /// issues a real Let's Encrypt cert (when the control plane answers `set-dns`), and without it
+    /// (or when issuance is unavailable) it surfaces the same fail-closed
+    /// [`ts_control::CertError`] rather than ever serving a self-signed cert or downgrading to
+    /// plaintext. Terminate accepted overlay streams with [`ts_control::accept_tls`].
+    pub async fn listen_tls(
+        &self,
+        cfg: &ts_control::ServeConfig,
+    ) -> Result<TlsAcceptor, ts_control::CertError> {
+        // Route through Device::get_certificate (the acme-aware issuance path) rather than
+        // ts_control::listen_tls, which only knows the non-acme stub. Validate the serve config
+        // first (same fail-closed checks ts_control::listen_tls applies), then assemble the acceptor.
+        cfg.validate()?;
+        let cert = self.get_certificate(&cfg.name).await?;
+        ts_control::tls_acceptor(cert)
+    }
+
+    /// The currently-stored Serve config (like `tsnet`'s `GetServeConfig`).
+    ///
+    /// Returns the config last passed to [`Device::set_serve_config`], or the empty
+    /// [`ts_control::ServeState`] (Go's `{}`) if none was ever set. Pure read — does not touch the
+    /// network.
+    pub fn get_serve_config(&self) -> ts_control::ServeState {
+        match &*self.serve.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(mgr) => mgr.get(),
+            None => ts_control::ServeState::default(),
+        }
+    }
+
+    /// Replace this node's Serve config and (re)bind its tailnet ports (like `tsnet`'s
+    /// `SetServeConfig`, REPLACE semantics).
+    ///
+    /// `state` is a Go-shaped `ipn.ServeConfig` and becomes the **whole** config (full-replace
+    /// reconcile: every previously-bound serve port's accept loop is torn down and the new config's
+    /// ports are bound from scratch). Each port binds an overlay listener on this node's tailnet
+    /// IPv4:
+    /// - an `HTTPS` port terminates TLS with the certificate for its `Web` entry's host and routes
+    ///   each request by mount point to a `Proxy` backend (a local host socket) or a `Redirect`;
+    /// - a `TCPForward` port forwards the **raw** (non-TLS) stream to a local host backend.
+    ///
+    /// **Refusals.** First Go's own `validateServeConfigUpdate` checks against the stored config
+    /// (notably: a port that stays configured may not change its serve type in one update). Then
+    /// anything this runtime cannot yet serve the way Go would — plain HTTP, `TerminateTLS`,
+    /// `Text`, file serving, Services, Funnel and the rest listed on
+    /// [`ts_control::ServeState::serve_plan`] — is refused rather than served differently. Every
+    /// refusal is `InternalErrorKind::BadRequest`, with the reason logged.
+    ///
+    /// **Fail-closed.** Every TLS-terminating port's acceptor is obtained up-front via
+    /// [`Device::listen_tls`] (the ACME-aware cert path); if any cert cannot be issued the whole
+    /// call fails and **nothing is bound** — a TLS port never downgrades to plaintext.
+    ///
+    /// **Anti-leak.** Listeners bind the overlay netstack only (never a host socket). The
+    /// `Proxy`/`TCPForward` backend dial is a local host socket to the embedder's own backend (like
+    /// Go's reverse-proxy to `127.0.0.1`), intentionally NOT routed through the exit-egress
+    /// forwarder. A backend dial failure drops that connection; it never falls back.
+    ///
+    /// Returns an error in TUN transport mode (there is no application netstack to bind on). The
+    /// previous config's accept loops stop when this returns. The returned
+    /// [`ServeAcceptedReceiver`](ts_runtime::serve::ServeAcceptedReceiver) is the runtime's
+    /// in-process hand-back channel; Go's config has no hand-back handler, so for a config set here
+    /// it never yields a connection — use [`Device::listen_tls`] to accept TLS streams yourself.
+    pub async fn set_serve_config(
+        &self,
+        state: ts_control::ServeState,
+    ) -> Result<ts_runtime::serve::ServeAcceptedReceiver, Error> {
+        fn refuse(e: ts_control::ServeConfigError) -> Error {
+            tracing::warn!(error = %e, "refusing serve config");
+            Error::Internal(InternalErrorKind::BadRequest)
+        }
+
+        // Go checks the update against the stored config before it stores anything; checking
+        // here too means a refused update never requests a certificate.
+        ts_control::validate_serve_config_update(&self.get_serve_config(), &state)
+            .map_err(refuse)?;
+        let plan = state.serve_plan().map_err(refuse)?;
+
+        // Fail-closed: build every TLS-terminating port's acceptor up-front via the ACME-aware cert
+        // path. If any cert can't be issued, return before binding anything (no plaintext downgrade).
+        let mut resolved = std::collections::BTreeMap::new();
+        for (port, planned) in plan {
+            let acceptor = match planned.cert_name {
+                Some(name) => {
+                    let cfg = ts_control::ServeConfig {
+                        name,
+                        port,
+                        target: planned.target.clone(),
+                    };
+                    Some(self.listen_tls(&cfg).await.map_err(|_| {
+                        // Cert issuance is fail-closed in this fork; surface as a request error
+                        // rather than ever binding a plaintext TLS port.
+                        Error::Internal(InternalErrorKind::BadRequest)
+                    })?)
+                }
+                None => None,
+            };
+            resolved.insert(
+                port,
+                ts_runtime::serve::ResolvedPort {
+                    target: planned.target,
+                    acceptor,
+                },
+            );
+        }
+
+        // The manager binds the OVERLAY netstack on this node's own tailnet IPv4.
+        let self_ipv4 = self.ipv4_addr().await?;
+        let channel = self.channel()?.clone();
+
+        let mut slot = self.serve.lock().unwrap_or_else(|e| e.into_inner());
+        // Another `set_serve_config` may have stored a config while certificates were being
+        // issued; Go holds its lock across the whole update, so re-check against what is stored
+        // now, under the lock that the store happens under.
+        let stored = slot.as_ref().map(|mgr| mgr.get()).unwrap_or_default();
+        ts_control::validate_serve_config_update(&stored, &state).map_err(refuse)?;
+        let mgr =
+            slot.get_or_insert_with(|| ts_runtime::serve::ServeManager::new(channel, self_ipv4));
+        Ok(mgr.set(state, resolved))
+    }
+
+    /// Expose a tailnet TLS service to the public internet via Tailscale Funnel (like `tsnet`'s
+    /// `ListenFunnel`), returning a [`FunnelAcceptedReceiver`](ts_runtime::funnel::FunnelAcceptedReceiver)
+    /// that delivers each TLS-terminated public connection.
+    ///
+    /// **Two fail-closed gates, then the live ingress listener.** First the node-attribute gate is
+    /// fully enforced from this node's own capability map (mirroring Go `ipn.NodeCanFunnel` +
+    /// `ipn.CheckFunnelPort`): the tailnet admin must have enabled HTTPS and granted the `funnel`
+    /// node attribute, and `cfg.port` must be in the set the `funnel-ports` capability allows —
+    /// otherwise this returns [`ts_control::FunnelError::NotAllowed`] /
+    /// [`ts_control::FunnelError::PortNotAllowed`] before touching any cert or network. Then the
+    /// node's `*.ts.net` certificate is obtained via the ACME-aware [`Device::get_certificate`] (the
+    /// Funnel hostname *is* the node's MagicDNS name, so its DNS-01 cert matches); fail-closed on
+    /// [`ts_control::FunnelError::Cert`] — no self-signed or plaintext fallback.
+    ///
+    /// On success a [`FunnelManager`](ts_runtime::funnel::FunnelManager) is registered: its ingress
+    /// sink is installed into the runtime's peerAPI `/v0/ingress` slot (making that route live without
+    /// restarting the peerAPI server), and the `HostInfo.IngressEnabled` map-request signal is set so
+    /// control routes Funnel traffic to this node. Public Funnel bytes arrive as a relay POST to
+    /// `/v0/ingress`, are membership-gated + `101`-hijacked into a raw stream, TLS-terminated by the
+    /// manager, and delivered over the returned receiver.
+    ///
+    /// **Where the relay comes from.** The public ingress **relay + DNS mapping** that feed
+    /// `/v0/ingress` are Tailscale infrastructure ([`ts_control::MISSING_FUNNEL_RELAY`]), provisioned
+    /// automatically against real Tailscale SaaS with a Funnel-enabled ACL; against a self-hosted
+    /// control plane no relay exists, so the listener is correct but never fed.
+    ///
+    /// Anti-leak: Funnel TLS terminates only on the overlay netstack (the hijacked ingress stream
+    /// arrives on the overlay peerAPI listener), never a host socket; there is no self-signed or
+    /// plaintext fallback. A new `listen_funnel` replaces the previous manager (its pump + sink tear
+    /// down); dropping the `Device` tears it down too.
+    pub async fn listen_funnel(
+        &self,
+        cfg: &ts_control::ServeConfig,
+        opts: ts_control::FunnelOptions,
+    ) -> Result<ts_runtime::funnel::FunnelAcceptedReceiver, ts_control::FunnelError> {
+        // Gate 1 (fail-closed, no network): node-attribute + funnel-port access from our cap map.
+        let me = self
+            .self_node()
+            .await
+            .map_err(|_| ts_control::FunnelError::NotAllowed)?;
+        cfg.validate()?;
+        ts_control::funnel_access(&me, cfg.port)?;
+
+        // Gate 2 (fail-closed): obtain the node's `*.ts.net` cert via the ACME-aware path and build
+        // the TLS acceptor. A cert failure surfaces as FunnelError::Cert — never a plaintext listener.
+        let cert = self
+            .get_certificate(&cfg.name)
+            .await
+            .map_err(ts_control::FunnelError::Cert)?;
+        let acceptor = ts_control::tls_acceptor(cert).map_err(ts_control::FunnelError::Cert)?;
+
+        // `opts.funnel_only` (reject tailnet-internal connections) is accepted for surface stability;
+        // the ingress data path only ever carries relay-delivered public traffic, so there is no
+        // tailnet-internal leg on this listener to reject. Documented as a no-op here for now.
+        let _ = opts;
+
+        // Build the funnel manager + its ingress sink + the hand-back receiver, install the sink into
+        // the runtime's shared peerAPI `/v0/ingress` slot (making the route live), and flip the
+        // IngressEnabled map signal. Hold the manager on the device so its pump/sink live as long as
+        // the listener; replacing a prior manager tears the old one down on drop at end of scope.
+        let (manager, sink, receiver) = ts_runtime::funnel::FunnelManager::new(acceptor);
+        {
+            let slot = self.runtime.funnel_ingress_slot();
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+        }
+        self.runtime
+            .ingress_active_flag()
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let old = {
+            let mut held = self.funnel.lock().unwrap_or_else(|e| e.into_inner());
+            held.replace(manager)
+        };
+        drop(old);
+
+        Ok(receiver)
+    }
+
+    /// Host a Tailscale **VIP service** (`svc:<label>`) by binding an overlay listener on the
+    /// service's control-assigned virtual IP (like `tsnet`'s `ListenService`).
+    ///
+    /// **Fail-closed.** Mirrors Go `tsnet.Server.ListenService`'s preconditions, enforced from this
+    /// node's own netmap state ([`ts_control::resolve_service_listen`]): the `name` must be a valid
+    /// `svc:<dns-label>`, this node must be **tagged** (Go `ErrUntaggedServiceHost`), and control
+    /// must have assigned the service a VIP address on this node (delivered via the `service-host`
+    /// node-capability — see [`ts_control::Node::service_addresses`]). Any unmet precondition
+    /// returns a typed [`ts_control::ServiceError`] before binding anything.
+    ///
+    /// When all hold, this binds a [`tcp_listen`][Device::tcp_listen] on the service VIP and the
+    /// configured `mode` port over the **overlay netstack** (never a host socket) and returns the
+    /// listener. The netstack already accepts packets for control-assigned VIPs (they are injected
+    /// alongside the node's own tailnet address), so the listener is reachable by tailnet peers.
+    ///
+    /// The `Tun`/L3 service mode is unsupported (a TODO in upstream tsnet); only TCP/HTTP modes
+    /// (which bind the same VIP:port at the listen layer) are offered. Returns an error in TUN
+    /// transport mode (there is no application netstack to bind on).
+    pub async fn listen_service(
+        &self,
+        name: &str,
+        mode: ts_control::ServiceMode,
+    ) -> Result<netstack::TcpListener, ts_control::ServiceError> {
+        let me = self
+            .self_node()
+            .await
+            .map_err(|e| ts_control::ServiceError::Listen(e.to_string()))?;
+        let listen_addr = ts_control::resolve_service_listen(&me, name, mode, self.enable_ipv6)?;
+        self.tcp_listen(listen_addr)
+            .await
+            .map_err(|e| ts_control::ServiceError::Listen(e.to_string()))
+    }
+
+    /// Attempt to gracefully shut down this device's runtime.
+    ///
+    /// Reports whether the device was fully shut down before the timeout. It is still shut
+    /// down if it timed out, just more violently and with potential resource leaks.
+    ///
+    /// If `timeout` is `None`, then shutdown will never time-out.
+    pub async fn shutdown(self, timeout: Option<Duration>) -> bool {
+        self.runtime.graceful_shutdown(timeout).await
+    }
+}
+
+/// Command-channel-driven userspace network stack.
+///
+/// This is an opinionated wrapper around [smoltcp](https://docs.rs/smoltcp) that provides an
+/// easier-to-integrate, more-portable API.
+pub mod netstack {
+    #[doc(inline)]
+    pub use ts_netstack_smoltcp::netcore::Error;
+    #[doc(inline)]
+    pub use ts_netstack_smoltcp::netcore::InternalErrorKind;
+    #[doc(inline)]
+    pub use ts_netstack_smoltcp::netsock::{TcpListener, TcpStream, UdpSocket};
+}
+
+/// Geneve (RFC 8926) framing for Tailscale **peer-relay** traffic. A peer that advertises
+/// [`NodeInfo::is_peer_relay`] runs a UDP relay server; relayed disco + WireGuard frames are
+/// Geneve-encapsulated with a VNI. This module exposes the header codec.
+///
+/// The relay *client* path is implemented: a peer's `CallMeMaybeVia` starts a bind handshake with
+/// the relay server it names, and once that completes the relay endpoint carries WireGuard data
+/// instead of the peer falling back to DERP (`ts_magicsock`'s relay module). This node does not
+/// *serve* as a relay, and does not request endpoint allocations of its own — a relay-capable peer
+/// allocates on our behalf and tells us with a `CallMeMaybeVia`.
+pub mod geneve {
+    #[doc(inline)]
+    pub use ts_packet::geneve::{
+        GENEVE_FIXED_HEADER_LEN, GENEVE_PROTOCOL_DISCO, GENEVE_PROTOCOL_WIREGUARD, GeneveError,
+        GeneveHeader,
+    };
+}
+
+/// Tailnet Lock (TKA) verification: the [`tka::Authority`] checks a peer's node-key signature
+/// against the trusted-key state, mirroring Go's `tka` package. Pair with [`Device::tka_status`]
+/// (the control-pushed head/disablement signal).
+pub mod tka {
+    #[doc(inline)]
+    pub use ts_tka::{
+        AumHash, AumKind, Authority, Key, KeyKind, NodeKeySignature, SigKind, State, TkaError,
+        aum_hash,
+    };
+}
+
+/// Tailscale cryptographic key types.
+pub mod keys {
+    #[doc(inline)]
+    pub use ts_keys::{
+        DiscoKeyPair, DiscoPrivateKey, DiscoPublicKey, MachineKeyPair, MachinePrivateKey,
+        MachinePublicKey, NetworkLockKeyPair, NetworkLockPrivateKey, NetworkLockPublicKey,
+        NodeKeyPair, NodePrivateKey, NodePublicKey, NodeState, PersistState,
+    };
+}
+
+const ENV_MAGIC_VAR: &str = "TS_RS_EXPERIMENT";
+const ENV_MAGIC_VALUE: &str = "this_is_unstable_software";
+
+fn check_magic_env() -> Result<(), Error> {
+    if std::env::var(ENV_MAGIC_VAR).as_deref() != Ok(ENV_MAGIC_VALUE) {
+        let warning = format!(
+            "
+check failed: set {ENV_MAGIC_VAR}={ENV_MAGIC_VALUE} to acknowledge that tailscale-rs is early-days
+experimental software containing bugs, unvalidated cryptography, and no stability or compatibility
+guarantees.
+            "
+        );
+
+        eprintln!("{}", warning.trim());
+
+        return Err(Error::UnstableEnvVar);
+    };
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use secrecy::ExposeSecret as _;
+
+    use super::*;
+
+    // `Device::new`/`new_with_secret` cannot be unit-tested end-to-end without a live control
+    // server (registration). The only behavioral difference `new_with_secret` introduces over `new`
+    // is exposing the `SecretString` to a plain `String` on the last inch; everything after is the
+    // shared `new` path. So we assert that equivalence at the auth-key-resolution level: the secret
+    // path must resolve to the exact same key the plain path feeds into `resolve_auth_key`.
+    const SAMPLE_KEY: &str = "tskey-auth-EXAMPLE-NOTAREALKEY";
+
+    // The mapping `new_with_secret` applies (`Option<SecretString>` -> `Option<String>`) must be a
+    // byte-for-byte round-trip, so the spawn arg is identical to a direct `new(config, Some(..))`.
+    #[test]
+    fn secret_exposes_to_identical_string() {
+        let plain = Some(SAMPLE_KEY.to_string());
+        let from_secret =
+            Some(SecretString::from(SAMPLE_KEY)).map(|s| s.expose_secret().to_string());
+        assert_eq!(from_secret, plain);
+
+        // `None` must pass through unchanged (so it falls back to `config.auth_key` exactly as `new`).
+        let none_secret: Option<SecretString> = None;
+        assert_eq!(
+            none_secret.map(|s| s.expose_secret().to_string()),
+            None::<String>
+        );
+    }
+
+    /// A minimal peer record with a usable IPv4 peerAPI — the shape [`Device::peer_by_name`] and
+    /// [`Device::file_targets`] hand a caller, and which the caller may then hold for a while.
+    fn peer_snapshot() -> NodeInfo {
+        NodeInfo {
+            id: 1,
+            stable_id: ts_control::StableNodeId("nPeEr1".to_string()),
+            hostname: "peer".to_string(),
+            user_id: 0,
+            tailnet: Some("ts.net".to_string()),
+            tags: Vec::new(),
+            addresses: vec!["100.64.0.9/32".parse().unwrap()],
+            tailnet_address: ts_control::TailnetAddress {
+                ipv4: "100.64.0.9/32".parse().unwrap(),
+                ipv6: "fd7a:115c:a1e0::9/128".parse().unwrap(),
+            },
+            node_key: [1u8; 32].into(),
+            node_key_expiry: None,
+            expired: false,
+            online: Some(true),
+            last_seen: None,
+            key_signature: Vec::new(),
+            machine_key: None,
+            disco_key: None,
+            unsigned_peer_api_only: false,
+            accepted_routes: Vec::new(),
+            underlay_addresses: Vec::new(),
+            ssh_host_keys: Vec::new(),
+            derp_region: None,
+            cap: Default::default(),
+            cap_map: Default::default(),
+            peerapi_port: Some(8080),
+            peerapi_dns_proxy: false,
+            is_wireguard_only: false,
+            exit_node_dns_resolvers: Vec::new(),
+            stable_tailnet_id: None,
+            peer_relay: false,
+            service_vips: Default::default(),
+            extra: Default::default(),
+        }
+    }
+
+    // The stale-snapshot case `send_file` re-reads the peer for. A caller can hold a `NodeInfo` from
+    // before the peer's node key expired — the peer tracker's own timer flags a peer with no netmap
+    // in between — and that snapshot still says `expired: false` and still yields a peerAPI address.
+    // Deciding on it dials a peer whose key this node has already broken and reports the dial
+    // failure (`Error::Timeout`) instead of the reason.
+    #[test]
+    fn taildrop_dst_refuses_a_peer_the_tracker_has_since_expired() {
+        let snapshot = peer_snapshot();
+
+        // What the snapshot alone says — i.e. what the send used to be decided on.
+        assert_eq!(
+            taildrop_dst(&snapshot, &PeerRefresh::NoNetmap),
+            Ok("100.64.0.9:8080".parse().unwrap()),
+            "the retained snapshot looks perfectly sendable"
+        );
+
+        // What the peer tracker says now.
+        let mut current = peer_snapshot();
+        current.expired = true;
+        assert_eq!(
+            taildrop_dst(&snapshot, &PeerRefresh::Current(Box::new(current))),
+            Err(Error::PeerKeyExpired),
+            "the current record decides, and it names the reason"
+        );
+    }
+
+    // The destination follows the current record too, not just the refusal: a peer that moved its
+    // peerAPI port (or its tailnet address) since the snapshot was taken must be dialed where it is
+    // now.
+    #[test]
+    fn taildrop_dst_uses_the_current_records_address() {
+        let snapshot = peer_snapshot();
+        let mut current = peer_snapshot();
+        current.peerapi_port = Some(9099);
+
+        assert_eq!(
+            taildrop_dst(&snapshot, &PeerRefresh::Current(Box::new(current))),
+            Ok("100.64.0.9:9099".parse().unwrap())
+        );
+    }
+
+    // No netmap yet leaves the snapshot as the only thing to go on — the
+    // pre-existing behaviour, still bounded by the CGNAT assertion.
+    #[test]
+    fn taildrop_dst_falls_back_to_the_snapshot() {
+        let snapshot = peer_snapshot();
+
+        assert_eq!(
+            taildrop_dst(&snapshot, &PeerRefresh::NoNetmap),
+            Ok("100.64.0.9:8080".parse().unwrap())
+        );
+
+        let mut off_tailnet = peer_snapshot();
+        off_tailnet.tailnet_address.ipv4 = "192.0.2.9/32".parse().unwrap();
+        assert_eq!(
+            taildrop_dst(&off_tailnet, &PeerRefresh::NoNetmap),
+            Err(Error::Internal(InternalErrorKind::BadRequest)),
+            "a record pointing off the tailnet is refused rather than dialed"
+        );
+    }
+
+    // CodeRabbit on #765: the snapshot is control node ID 1 at 100.64.0.9. A later map withdraws
+    // row 1 and carries the same node (same stable ID) as row 2 at 100.64.0.2. Control may have
+    // given .9 to another peer, and the upload checks neither node ID nor node key, so dialing the
+    // snapshot's address could hand the file to that peer. The send follows the stable ID to row 2.
+    #[test]
+    fn taildrop_dst_follows_a_withdrawn_row_to_its_stable_id() {
+        let snapshot = peer_snapshot();
+        let mut moved = peer_snapshot();
+        moved.id = 2;
+        moved.tailnet_address.ipv4 = "100.64.0.2/32".parse().unwrap();
+
+        assert_eq!(
+            taildrop_dst(&snapshot, &PeerRefresh::Current(Box::new(moved))),
+            Ok("100.64.0.2:8080".parse().unwrap()),
+            "the node's current row decides, not the withdrawn row's old address"
+        );
+    }
+
+    // #774: a received netmap withdrew the peer: no row has its control node ID or its stable ID.
+    // Control may have given the snapshot's address to another node, and the upload checks neither
+    // node ID nor node key, so the send must refuse rather than dial it. Go answers a send to a peer
+    // missing from its netmap with "node not found" (`feature/taildrop/localapi.go:116`).
+    #[test]
+    fn taildrop_dst_refuses_a_peer_a_received_netmap_withdrew() {
+        let snapshot = peer_snapshot();
+
+        assert_eq!(
+            taildrop_dst(&snapshot, &PeerRefresh::Withdrawn),
+            Err(Error::Internal(InternalErrorKind::NotFound)),
+            "after a netmap, a missing row means the peer is gone, not unknown"
+        );
+        assert_eq!(
+            taildrop_dst(&snapshot, &PeerRefresh::NoNetmap),
+            Ok("100.64.0.9:8080".parse().unwrap()),
+            "before the first netmap the snapshot is still all there is"
+        );
+    }
+
+    // End-to-end equivalence at the resolve layer: feeding the exposed secret through
+    // `resolve_auth_key` yields the same `Option<String>` as feeding the plain string — i.e. both
+    // constructors reach the same spawn argument, without registering against a control server.
+    #[tokio::test]
+    async fn new_with_secret_resolves_same_as_new() {
+        let config = Config::default();
+
+        let via_plain = resolve_auth_key(&config, Some(SAMPLE_KEY.to_string()))
+            .await
+            .expect("plain auth key resolves");
+
+        let exposed = Some(SecretString::from(SAMPLE_KEY)).map(|s| s.expose_secret().to_string());
+        let via_secret = resolve_auth_key(&config, exposed)
+            .await
+            .expect("secret-derived auth key resolves");
+
+        assert_eq!(via_plain, via_secret);
+        // Without the `identity-federation` feature `resolve_auth_key` is a pass-through, so the
+        // resolved key is the input verbatim; assert that too to pin the default-build behavior.
+        #[cfg(not(feature = "identity-federation"))]
+        assert_eq!(via_secret, Some(SAMPLE_KEY.to_string()));
+    }
+}

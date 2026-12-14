@@ -133,10 +133,11 @@ pub async fn fetch_id_token(
 ) -> Result<String, IdTokenError> {
     let control_url = &config.server_url;
     let rpc = async {
-        let http2_conn = crate::tokio::connect(
+        let http2_conn = crate::tokio::connect_with(
             control_url,
             &node_keystate.machine_keys,
             config.allow_http_key_fetch,
+            &config.underlay,
         )
         .await?;
         fetch_id_token_with(control_url, node_keystate, audience, &http2_conn).await

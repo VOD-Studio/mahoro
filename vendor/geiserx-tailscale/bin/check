@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+#
+# This script is a convenience to run the same checks as CI (or `nix flake check`)
+# from your local devenv.
+#
+# Additional arguments are assumed to be setting the scope of the check, e.g. calling:
+#
+#     $ check -p ts_control
+#
+# overrides the default `--workspace` and runs the checks just against `ts_control`.
+
+set -euo pipefail
+
+SCOPE_NO_WS=${SCOPE:-}
+readonly SCOPE=${@:---workspace}
+
+# Format with the SAME toolchain the gating CI job uses (the `rust` workflow's hosted-test job,
+# which runs `cargo fmt --all -- --check` under the `rust-toolchain.toml` channel) — never the
+# ambient `+nightly`. `.rustfmt.toml` sets nightly-only options (`imports_granularity`,
+# `group_imports`, ...); a nightly rustfmt applies them, the pinned stable one ignores them, so
+# `+nightly` here reported import-granularity diffs on a tree the gate considers clean and left
+# `bin/check` red on untouched main. Resolve the channel from `rust-toolchain.toml` and pass it
+# explicitly, so an ambient default or a `RUSTUP_TOOLCHAIN` in the environment cannot swap it out.
+RUST_TOOLCHAIN=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\(.*\)".*/\1/p' \
+    "$(dirname "$0")/../rust-toolchain.toml")
+if [ -z "${RUST_TOOLCHAIN}" ]; then
+    echo "bin/check: could not read [toolchain] channel from rust-toolchain.toml" >&2
+    exit 1
+fi
+readonly RUST_TOOLCHAIN
+
+set -x
+
+cargo +"${RUST_TOOLCHAIN}" fmt --all -- --check
+cargo run -p checks
+cargo clippy      $SCOPE --lib                               --no-deps --all-features -- -D warnings
+cargo clippy      $SCOPE --bins --tests --benches --examples --no-deps --all-features -- -D warnings -A missing_docs
+# Unscoped, `check-docs` builds the rustdoc in every published feature set (as CI does); a scoped
+# run documents only the crates it names.
+if [ "$#" -eq 0 ]; then
+    "$(dirname "$0")/check-docs"
+else
+    cargo doc     $SCOPE                                     --no-deps --all-features
+fi
+cargo deny        $SCOPE                                               --all-features check all
+cargo machete     $SCOPE_NO_WS  --with-metadata
+cargo vet         $SCOPE_NO_WS --locked
+cargo nextest run $SCOPE                                               --all-features --no-tests=pass
+cargo test        $SCOPE --doc                                         --all-features
+cargo build       $SCOPE --all-targets                                 --all-features
+"$(dirname "$0")/check-windows"

@@ -156,9 +156,26 @@ pub async fn connect(
     machine_keys: &MachineKeyPair,
     allow_http_key_fetch: bool,
 ) -> Result<Http2<BytesBody>, ConnectionError> {
-    let h1_client = connect_h1(control_url).await?;
+    connect_with(
+        control_url,
+        machine_keys,
+        allow_http_key_fetch,
+        &ts_tls_util::NetUnderlay::default(),
+    )
+    .await
+}
 
-    let control_public_key = fetch_control_key(control_url, allow_http_key_fetch).await?;
+#[tracing::instrument(skip_all, fields(%control_url), err)]
+pub async fn connect_with(
+    control_url: &Url,
+    machine_keys: &MachineKeyPair,
+    allow_http_key_fetch: bool,
+    underlay: &ts_tls_util::NetUnderlay,
+) -> Result<Http2<BytesBody>, ConnectionError> {
+    let h1_client = connect_h1_with(control_url, underlay).await?;
+
+    let control_public_key =
+        fetch_control_key_with(control_url, allow_http_key_fetch, underlay).await?;
 
     let (handshake, init_msg) = ts_control_noise::Handshake::initialize(
         &CONTROL_PROTOCOL_VERSION,
@@ -180,25 +197,15 @@ pub async fn connect(
 }
 
 /// Connect an HTTP/1.1 client to the control server, using TLS for https://
-/// URLs and plain TCP for http:// URLs.
-async fn connect_h1(url: &Url) -> Result<ts_http_util::Http1<EmptyBody>, ConnectionError> {
+/// URLs and plain TCP for http:// URLs, honoring `underlay`.
+async fn connect_h1_with(
+    url: &Url,
+    underlay: &ts_tls_util::NetUnderlay,
+) -> Result<ts_http_util::Http1<EmptyBody>, ConnectionError> {
     if url.scheme() == "http" {
-        Ok(ts_http_util::http1::connect_tcp(url).await?)
-    } else if let Some(url::Host::Ipv6(ip)) = url.host() {
-        // Preserve brackets in HTTP Host, but use the address itself for TCP
-        // and certificate verification. The URL text is not a DNS name.
-        let port = url
-            .port_or_known_default()
-            .ok_or(ConnectionError::Internal(InternalErrorKind::Url))?;
-        let socket = tokio::net::TcpStream::connect((std::net::IpAddr::V6(ip), port))
-            .await
-            .map_err(|err| ConnectionError::io_error("IPv6 socket", "connect", err))?;
-        let stream = ts_tls_util::connect_alpn(ip.into(), socket, [b"http/1.1".to_vec()])
-            .await
-            .map_err(|err| ConnectionError::io_error("IPv6 TLS", "connect", err))?;
-        Ok(ts_http_util::http1::connect(stream).await?)
+        Ok(ts_http_util::http1::connect_tcp_with(url, underlay).await?)
     } else {
-        Ok(ts_http_util::http1::connect_tls(url).await?)
+        Ok(ts_http_util::http1::connect_tls_with(url, underlay).await?)
     }
 }
 
@@ -232,6 +239,21 @@ pub async fn fetch_control_key(
     control_url: &Url,
     allow_http_key_fetch: bool,
 ) -> Result<MachinePublicKey, ConnectionError> {
+    fetch_control_key_with(
+        control_url,
+        allow_http_key_fetch,
+        &ts_tls_util::NetUnderlay::default(),
+    )
+    .await
+}
+
+/// Fetch the control server's machine public key from `GET /key` using `underlay`.
+#[tracing::instrument(skip_all, fields(%control_url, allow_http_key_fetch), ret, err, level = "trace")]
+pub async fn fetch_control_key_with(
+    control_url: &Url,
+    allow_http_key_fetch: bool,
+    underlay: &ts_tls_util::NetUnderlay,
+) -> Result<MachinePublicKey, ConnectionError> {
     let mut key_url = key_fetch_url(control_url, allow_http_key_fetch)?;
 
     if key_url.scheme() == "http" {
@@ -242,7 +264,7 @@ pub async fn fetch_control_key(
         .query_pairs_mut()
         .extend_pairs([("v", CapabilityVersion::CURRENT.to_string())]);
 
-    let client = connect_h1(&key_url).await?;
+    let client = connect_h1_with(&key_url, underlay).await?;
     let response = client.get(&key_url, None).await?;
     if !response.status().is_success() {
         let status = response.status();

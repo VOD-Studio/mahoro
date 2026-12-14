@@ -1,0 +1,489 @@
+name: rust
+
+on:
+  push:
+    branches:
+      - main
+    # NOTE: tag pushes (`v*`) deliberately do NOT trigger this workflow. Releases push the commit
+    # (which runs the real lanes) immediately followed by the tag; triggering on BOTH produced two
+    # runs per release and was the dominant source of CI notification spam on this fork. The commit
+    # push already verifies the exact tree the tag points at, so the tag run added nothing.
+  pull_request:
+  # No nightly `schedule` cron: on a fork with no self-hosted runners it was pure notification noise
+  # (a daily green run that verifies nothing new). Re-add if a scheduled audit is ever wanted.
+
+  workflow_dispatch:
+    inputs:
+      # It doesn't currently make sense to publish to staging.crates.io because this
+      # requires all our dependencies to be present for the push to succeed, so this is
+      # disabled for now.
+      crates_repo:
+        description: "crates.io repo to publish to"
+        default: prod
+        required: true
+        options:
+          # - staging
+          - prod
+
+# Collapse redundant runs of the same ref (e.g. rapid pushes to a PR branch). `cancel-in-progress`
+# is deliberately gated OFF for tag refs so an in-flight publish run is never cancelled mid-release.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TERM_VERBOSE: true
+  RUST_BACKTRACE: full
+
+  crates_environment: &crates_environment ${{ case(inputs.crates_repo == 'prod', 'crates.io', startsWith(github.ref, 'refs/tags/'), 'crates.io', 'staging.crates.io') }}
+
+  is_tag_push: ${{ startsWith(github.ref, 'refs/tags/') }}
+  is_dispatch: ${{ github.event_name == 'workflow_dispatch' }}
+
+  prev_rust: &prev_rust 1.94.1
+  latest_rust: &latest_rust 1.95.0
+
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Self-hosted Linux/X64 build/test/lint lane (runs on the maintainer's own runner, not paid
+  # GitHub-hosted minutes). The inherited `build_test`/`arch_independent` matrices target OTHER
+  # self-hosted labels (`linux-x86_64-16cpu`, etc.) that don't exist here and stay owner-gated, so
+  # this lane is the real green signal for the `rust` workflow. It builds and lints with default
+  # features (no `ssh`/`acme`/`tun`) and runs the tests twice: once with default features and once
+  # with every feature on. The musl paths are covered by `musl_static`.
+  hosted_test:
+    name: hosted test (self-hosted Linux)
+    # Self-hosted Linux/X64 runner (Docker container on the maintainer's infra) — keeps CI off paid
+    # GitHub-hosted minutes. The inherited `build_test`/`arch_independent` matrices target other
+    # self-hosted labels (`linux-x86_64-16cpu`, …) that don't exist here and stay owner-gated.
+    # Pinned to 24.04, not `ubuntu-latest`: the ts_python pyo3 cdylib links libpython3.12, which
+    # 24.04 ships and 26.04 (the `ubuntu-latest` image since late October 2026) does not. The
+    # target/ cache key carries no image name, so a moved image also restores a 3.12 build config.
+    runs-on: ubuntu-24.04
+    # Skip on tag pushes: this lane verifies code, and `publish` (which fires on tags) deliberately
+    # does NOT depend on it, so re-running the full build+test on every release tag gates nothing.
+    # SECURITY: this runs on a self-hosted runner with Docker-socket access. Never let a PR from a
+    # FORK execute here (arbitrary code on the maintainer's infra = host-compromise path) — only same
+    # -repo branches (which a maintainer already controls) and direct pushes run on the self-hosted
+    # A hung cargo step shouldn't pin the self-hosted runner indefinitely; cap it.
+    timeout-minutes: 60
+    env:
+      # This fork gates compilation behind an explicit acknowledgement env var.
+      TS_RS_EXPERIMENT: this_is_unstable_software
+      COMMON_FLAGS: --workspace
+      # Incremental artifacts roughly double `target/` size for no benefit in a cold CI build.
+      CARGO_INCREMENTAL: 0
+      # Cap codegen parallelism on the memory-constrained self-hosted runner. With unbounded jobs,
+      # several heavy rustc invocations link concurrently and the heaviest — `ts_python`'s pyo3
+      # cdylib — gets OOM-killed (SIGKILL / signal 9) mid-link, flaking the build for reasons
+      # unrelated to the change under test. 4 keeps enough parallelism for throughput while bounding
+      # peak memory below the runner's ceiling. (RUST_TEST_THREADS similarly bounds the test phase so
+      # 20 cores × unbounded test threads don't OOM rustc-spawned test binaries.)
+      CARGO_BUILD_JOBS: 4
+      RUST_TEST_THREADS: 4
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Don't leave the GITHUB_TOKEN persisted in .git/config on the persistent self-hosted
+          # runner (the checkout default) — these jobs never push, so the token is pure exposure.
+          persist-credentials: false
+      # The self-hosted runner is a stock bare-Ubuntu container; self-heal its build prereqs
+      # (rustup, lld, libpython3.12-dev) so a freshly (re)created runner Just Works.
+      - name: Provision self-hosted runner
+        uses: ./.github/actions/provision-self-hosted
+      - name: Setup rust
+        id: setup-rust
+        uses: ./.github/actions/setup-rust
+        with:
+          toolchain-version: *latest_rust
+          builder-triple: x86_64-unknown-linux-gnu
+          # The shared setup-rust action bakes `components` into an `actions/cache` key, which
+          # rejects commas. Multiple components (`clippy,rustfmt`) would fail that key validation,
+          # so install them in a separate step below and pass none here (like `musl_static`).
+          components: ""
+          # Distinct target/ cache from the musl lanes: this lane builds a native host workspace,
+          # they build cross containers with a different glibc. Sharing one cache risks the same
+          # cross-container build-script GLIBC mismatch (see the note on `musl_static`).
+          cache-key: hosted-test
+      - name: Install clippy + rustfmt
+        # Pin the component add to the EXACT toolchain `cargo fmt`/`cargo clippy` will resolve (the
+        # repo's `rust-toolchain.toml` channel), not rustup's ambient default. The persistent
+        # self-hosted runner restores a `components=none` toolchain from the setup-rust cache (its
+        # cache key carries `components=none` for this lane), so on a cache hit setup-rust SKIPS the
+        # component install and a bare `rustup component add` against the default toolchain left
+        # `cargo fmt` reporting "the 'cargo-fmt' binary ... is not applicable to the '<ver>'
+        # toolchain". We must re-fetch a component a partial cache recorded as present but whose
+        # binary is missing; `rustup component add` alone is a no-op ("already installed") in that
+        # state and would NOT repair it. `rustup component add --force` did this, but rustup 1.95.0
+        # removed the `--force` flag (`error: unexpected argument '--force'`), which silently red the
+        # whole lane once the runner's rustup self-updated. So remove-then-add instead: the remove
+        # clears any stale/partial record (|| true — absent is fine) and the add re-fetches cleanly.
+        # Version-agnostic (no removed flags). The verify lines then fail the job loudly rather than
+        # letting a broken-rustfmt runner silently red the lane.
+        run: |
+          ver="$(rustup show active-toolchain | awk '{print $1}')"
+          echo "active toolchain: ${ver}"
+          rustup component remove --toolchain "${ver}" clippy rustfmt || true
+          rustup component add --toolchain "${ver}" clippy rustfmt
+          cargo +"${ver}" fmt --version
+          cargo +"${ver}" clippy --version
+      - name: Check formatting (cargo fmt)
+        run: cargo fmt --all -- --check
+      - name: Lint lib targets (cargo clippy)
+        run: cargo clippy $COMMON_FLAGS --no-deps --lib -- -D warnings
+      - name: Lint other targets (cargo clippy)
+        run: cargo clippy $COMMON_FLAGS --no-deps --bins --tests --benches --examples -- -D warnings -A missing_docs
+      # Build the rustdoc. The workspace denies broken and private intra-doc links, but the only
+      # other `cargo doc` step is in `build_test`, which never runs on this fork, so broken links
+      # piled up and docs.rs failed for four crates. `bin/check-docs` holds the commands: the
+      # workspace with default and all features, the musl feature set, and each crate on its own,
+      # the way docs.rs builds it.
+      - name: Docs (bin/check-docs)
+        run: bin/check-docs
+      - name: Build (cargo build)
+        run: cargo build $COMMON_FLAGS --all-targets
+      - name: Test (cargo test)
+        run: cargo test $COMMON_FLAGS
+      # Run the tests again with every feature on. The run above uses default features, so the
+      # tests behind `ssh`, `acme`, `tun` and the other optional features never ran on a push.
+      - name: Test all features (cargo test --all-features)
+        run: cargo test $COMMON_FLAGS --all-features
+      # Compile + lint the optional `tun` feature on the lib it gates (ts_runtime's TUN-mode
+      # datapath). `COMMON_FLAGS` is default-features-only, so `mod tun_actor`
+      # (`#[cfg(feature = "tun")]`) is otherwise NEVER built on a fork — a shape change to a type it
+      # shares with the default graph (e.g. a `Decision::Forward` field) would compile-break only
+      # here and ship false-green. The `tun` feature pulls no aws-lc (ts_transport_tun/ts_host_net/
+      # etherparse are ring-only), so this stays on the ring-only supply-chain graph this lane guards.
+      - name: Build + lint the `tun` feature (cargo check/clippy --features tun)
+        run: |
+          cargo check -p geiserx_ts_runtime --features tun --all-targets
+          cargo clippy -p geiserx_ts_runtime --features tun --no-deps --all-targets -- -D warnings -A missing_docs
+      # Run the `tun` feature's unit tests too. The step above only compiles them, so the TUN-mode
+      # tests in ts_runtime would otherwise never run on a fork.
+      - name: Test the `tun` feature (cargo test --features tun --lib)
+        run: cargo test -p geiserx_ts_runtime --features tun --lib
+      - name: Anti-leak firewall checks (cargo run -p checks)
+        run: cargo run -p checks
+      - name: binstall
+        uses: cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536 #v1.29.0
+      - name: Install cargo-deny
+        run: command -v cargo-deny || cargo binstall --no-confirm cargo-deny
+      # Machine-enforce the ring-only / no-aws-lc supply-chain invariant on every push, on the
+      # runtime graph this lane builds (default features, no `ssh`). `--exclude-dev` drops the
+      # `reqwest` default-tls dev-dependency of ts_derp/ts_netcheck, the one remaining aws-lc path in
+      # the workspace. The aws-lc ban in `deny.toml` must hold here. The full `--all-features` check
+      # (with `ssh`, whose russh is on its ring backend) is the upstream `arch_independent` job's
+      # concern and is run locally by `bin/check`; its advisory part runs in the next step.
+      # `TS_RS_EXPERIMENT` is set at job-level.
+      - name: Supply-chain audit (cargo deny, ring-only graph)
+        run: cargo deny --no-default-features --exclude-dev check all
+      # Scan advisories on the full feature graph too. The step above turns `ssh` off, so a
+      # vulnerability that lives only under an optional feature (russh's RustCrypto stack, for
+      # example RUSTSEC-2026-0387 in crypto-bigint) passed it, and the upstream `arch_independent`
+      # job that runs `--all-features` never runs on this fork. Advisories only: `check all` here
+      # would trip the aws-lc ban, which is scoped to the ring-only graph on purpose.
+      - name: Advisory audit (cargo deny, all features)
+        run: cargo deny --workspace --all-features check advisories
+      # Every third-party crate in Cargo.lock must be audited, imported from a trusted audit set, or
+      # exempted in `supply-chain/config.toml`. `--locked` uses `supply-chain/imports.lock` as
+      # committed and never fetches, so the result depends only on the tree under test. A dependency
+      # change that fails here needs `cargo vet regenerate exemptions` (or a real audit) committed.
+      # On a Dependabot pull request, dependabot-vet.yml commits that edit for the bumped crates.
+      - name: Install cargo-vet
+        run: |
+          cargo vet --version 2>/dev/null | grep -qx 'cargo-vet 0.10.2' \
+            || cargo binstall --no-confirm --force cargo-vet@0.10.2
+          cargo vet --version
+      - name: Supply-chain audit (cargo vet)
+        run: cargo vet --locked
+      # Type-check and lint the workspace for Windows, so the Windows build cannot break unnoticed
+      # again (it did with #598, and nothing here built for Windows). `bin/check-windows` holds the
+      # commands. cargo-xwin supplies the MSVC CRT and SDK headers ring's build script compiles
+      # against. They take about 7 minutes to download, so they are cached, keyed on the cargo-xwin
+      # version, and saved before the check runs: a red check must not throw the download away.
+      - name: Install cargo-xwin and the Windows target
+        run: |
+          cargo binstall --no-confirm cargo-xwin@0.23.1
+          ver="$(rustup show active-toolchain | awk '{print $1}')"
+          rustup target add --toolchain "${ver}" x86_64-pc-windows-msvc
+          # The image ships clang and llvm-ar only under versioned names on PATH (`llvm-ar-18`).
+          # cargo-xwin makes its `llvm-lib` from a plain `llvm-ar`, so put clang's own LLVM bin
+          # directory, which has the plain names, on PATH.
+          llvm_bin="$(dirname "$(readlink -f "$(command -v clang)")")"
+          echo "${llvm_bin}" >> "$GITHUB_PATH"
+          "${llvm_bin}/clang" --version | head -1
+          ls "${llvm_bin}/llvm-ar" "${llvm_bin}/llvm-lib"
+      - name: Restore the MSVC headers (cargo-xwin)
+        id: xwin-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/cargo-xwin
+          key: cargo-xwin-0.23.1-x86_64-pc-windows-msvc
+      - name: Fetch the MSVC headers (cargo-xwin)
+        run: cargo xwin env --target x86_64-pc-windows-msvc > /dev/null
+      - name: Save the MSVC headers (cargo-xwin)
+        if: steps.xwin-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/cargo-xwin
+          key: cargo-xwin-0.23.1-x86_64-pc-windows-msvc
+      - name: Check + lint for Windows (bin/check-windows)
+        run: bin/check-windows
+
+  build_test:
+    # This matrix targets self-hosted runner labels (linux-x86_64-16cpu, macos-26, windows-8vcpu,
+    # …) that only exist in the upstream tailscale/tailscale-rs org. On this fork they would queue
+    # forever and never report (spamming the Actions tab / notifications), so skip the whole job
+    # off-upstream. The `hosted_test` lane above covers the equivalent verification on a
+    # GitHub-hosted runner. Delete this guard if/when the fork provisions its own runners.
+    if: ${{ github.repository_owner == 'tailscale' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        is_pr_or_push:
+          - ${{github.event_name == 'pull_request' || github.event_name == 'push'}}
+        target:
+          - triple: x86_64-unknown-linux-gnu
+            runner: linux-x86_64-16cpu
+          - triple: aarch64-unknown-linux-gnu
+            runner: linux-arm64-16cpu
+          - triple: aarch64-apple-darwin
+            runner: macos-26
+          - triple: x86_64-pc-windows-gnu
+            runner: windows-8vcpu
+          - triple: x86_64-pc-windows-msvc
+            runner: windows-8vcpu
+        toolchain:
+          - version: *prev_rust
+            label: prev
+          - version: *latest_rust
+            label: latest
+        exclude:
+          # Don't run macOS builds on PR/push workflows; only on the nightly workflow.
+          - is_pr_or_push: true
+            target:
+              triple: aarch64-apple-darwin
+    # The name needs to remain stable for the "Require status checks to pass" feature of our branch
+    # protection rules to work, thus the "toolchain.label" field in the matrix. Unfortunately the
+    # status check matching on job name doesn't support regexes, just an exact job name match.
+    name: test (rust ${{ matrix.toolchain.label }}, ${{ matrix.target.triple }})
+    runs-on: ${{ matrix.target.runner }}
+
+    env:
+      COMMON_FLAGS: --all-features --workspace
+      CARGO_BUILD_TARGET: ${{ matrix.target.triple }}
+      is_windows_gnu: ${{ endsWith(matrix.target.triple, '-windows-gnu') }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup rust
+        id: setup-rust
+        uses: ./.github/actions/setup-rust
+        with:
+          toolchain-version: ${{ matrix.toolchain.version }}
+          builder-triple: ${{ matrix.target.triple }}
+          components: clippy
+      - name: Lint lib targets (cargo clippy)
+        run: |-
+          cargo clippy \
+            $COMMON_FLAGS \
+            --no-deps \
+            --lib \
+            -- -D warnings
+      # These are separated from `--lib` to avoid enforcing missing docs in targets that
+      # can't become part of public API
+      - name: Lint other targets (cargo clippy)
+        run: |-
+          cargo clippy \
+            $COMMON_FLAGS \
+            --no-deps \
+            --bins --tests --benches --examples \
+            -- -D warnings -A missing_docs
+      - name: Build (cargo build)
+        run: cargo build $COMMON_FLAGS --all-targets
+
+      # `ts_python` has the same lib name as the `tailscale` root crate, which again appears
+      # to just be an issue on `*-windows-gnu` targets, so don't test it here (depend on
+      # python tests instead).
+      - name: Test (cargo test), --all-features
+        run: |-
+          cargo test \
+              $COMMON_FLAGS \
+              ${{ case(env.is_windows_gnu == 'true', '--exclude ts_python', '') }}
+
+      # Release builds on Windows specifically take forever: disable them on PRs to speed
+      # the check (the dev build is sufficient to establish that the code compiles)
+      - name: Release build (cargo build --release)
+        if: ${{ runner.os != 'Windows' || github.event_name != 'pull_request' }}
+        run: cargo build $COMMON_FLAGS --release --all-targets
+
+      - name: Docs (cargo doc)
+        run: cargo doc $COMMON_FLAGS --no-deps
+
+  # Static MUSL build of the root `tailscale` crate with `ssh`/`russh`/`aws-lc-rs` OFF (ring-only),
+  # proving the egress/proxy daemon path is musl-clean for minimal (scratch/distroless) pod images.
+  #
+  # NOTE: this lane runs on the maintainer's self-hosted Linux/X64 runner (Docker container with the
+  # host docker socket, so `cross`'s container-based builds work). The inherited upstream matrix
+  # targets other self-hosted labels (e.g. `linux-arm64-16cpu`) that do not exist here.
+  #
+  # We use `cross` (docker-based) because `ring`'s build script needs a matching `*-linux-musl-gcc`
+  # cross C toolchain to assemble its C/asm; the default cross images already ship it. We must NOT
+  # use `--all-features` here: that would enable `ssh`, pulling `russh -> aws-lc-rs`, which fights
+  # static musl and is the entire thing this lane exists to avoid.
+  musl_static:
+    name: musl static (${{ matrix.target.triple }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          # Primary: ARM64 is the main deployment target.
+          - triple: aarch64-unknown-linux-musl
+          # Nice-to-have secondary target.
+          - triple: x86_64-unknown-linux-musl
+    env:
+      # This fork gates compilation behind an explicit acknowledgement env var. It is forwarded into
+      # the `cross` container via the `passthrough` list in `Cross.toml`.
+      TS_RS_EXPERIMENT: this_is_unstable_software
+      # ring-only feature set: `tailscale` has no `default` feature, so `--no-default-features`
+      # leaves `ssh`/`axum` off while keeping the full tailnet/TLS (ring) daemon path.
+      MUSL_FLAGS: -p geiserx_tailscale --no-default-features
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # See hosted_test: don't persist the token on the self-hosted runner (this lane won't push).
+          persist-credentials: false
+      # Self-heal the bare-Ubuntu self-hosted runner's build prereqs (see hosted_test).
+      - name: Provision self-hosted runner
+        uses: ./.github/actions/provision-self-hosted
+      - name: Setup rust
+        id: setup-rust
+        uses: ./.github/actions/setup-rust
+        with:
+          toolchain-version: *latest_rust
+          builder-triple: x86_64-unknown-linux-gnu
+          targets: ${{ matrix.target.triple }}
+          components: ""
+          # Isolate the target/ cache PER musl target. The action keys its target cache on
+          # `builder-triple` (x86_64 here for both matrix entries) + Cargo.lock only -- NOT on the
+          # cross target -- so without this both musl jobs (and hosted_test) would share one cache.
+          # `cross` runs each target in its own container image (different glibc); a build-script
+          # binary (e.g. libc's) compiled for one image then restored into the other fails with
+          # `GLIBC_2.XX not found` (cargo doesn't invalidate build-script fingerprints across
+          # targets -- cross-rs FAQ "Glibc Version Error"). A per-triple cache-key keeps caching
+          # while preventing the cross-container artifact collision.
+          cache-key: musl-${{ matrix.target.triple }}
+      - name: Install cross
+        uses: cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536 #v1.29.0
+      - name: Install cross (binary)
+        run: command -v cross || cargo binstall --no-confirm cross
+      - name: Build static musl (cross build --no-default-features)
+        run: |-
+          cross build \
+            --target ${{ matrix.target.triple }} \
+            $MUSL_FLAGS
+      - name: Verify aws-lc-rs is absent from the musl graph
+        run: |-
+          if cross tree --target ${{ matrix.target.triple }} $MUSL_FLAGS -i aws-lc-rs 2>/dev/null; then
+            echo "::error::aws-lc-rs leaked into the musl build graph (ssh feature on?)"
+            exit 1
+          fi
+          echo "OK: aws-lc-rs is not in the musl dependency graph"
+
+  arch_independent:
+    name: arch-independent checks
+    # Self-hosted runner (linux-x86_64-16cpu) that only exists upstream; skip off-upstream so it
+    # doesn't queue forever on this fork. cargo-deny/machete/fmt/checks are run locally + the
+    # `checks` step is also covered by `hosted_test`. See the note on `build_test`.
+    if: ${{ github.repository_owner == 'tailscale' }}
+    runs-on: linux-x86_64-16cpu
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup rust
+        id: setup-rust
+        uses: ./.github/actions/setup-rust
+        with:
+          toolchain-version: nightly
+          builder-triple: x86_64-unknown-linux-gnu
+          components: rustfmt
+      - &binstall
+        name: binstall
+        uses: cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536 #v1.29.0
+      - name: Install cargo-deny
+        run: command -v cargo-deny || cargo binstall --no-confirm cargo-deny
+      - &cargo_ws
+        name: Install cargo-workspaces
+        run: command -v cargo-workspaces || cargo binstall --no-confirm cargo-workspaces
+      - name: Check for unused dependencies (cargo machete)
+        uses: bnjbvr/cargo-machete@main
+        with:
+          args: "--with-metadata"
+      - name: Dependency audit (cargo deny)
+        run: cargo deny --workspace --all-features check all
+      - name: Check formatting (cargo fmt)
+        run: cargo fmt --check
+      - name: Custom workspace checks
+        run: cargo run -p checks
+      - &dry_publish
+        name: Publish (Dry run)
+        run: cargo ws publish --dry-run --publish-as-is
+
+  publish:
+    name: publish
+    runs-on: linux-x86_64-16cpu
+
+    # Upstream-only: self-hosted runner + crates.io publish. This fork releases via git tags, not
+    # crates.io, and `needs` two upstream-only jobs anyway. The owner guard makes the skip explicit.
+    if: ${{ github.repository_owner == 'tailscale' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') }}
+    needs:
+      - build_test
+      - arch_independent
+
+    environment: *crates_environment
+
+    # `id-token` is used to grab the cargo registry token.
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+        with:
+          url: ${{ case(inputs.crates_repo == 'prod', 'https://crates.io', startsWith(github.ref, 'refs/tags/'), 'https://crates.io', 'https://staging.crates.io') }}
+
+      - name: Setup rust
+        id: setup-rust
+        uses: ./.github/actions/setup-rust
+        with:
+          toolchain-version: *latest_rust
+          builder-triple: x86_64-unknown-linux-gnu
+
+      - *binstall
+      - *cargo_ws
+
+      - name: Configure staging registry
+        if: inputs.crates_repo == 'staging'
+        run: |-
+          echo CARGO_REGISTRIES_STAGING_INDEX=https://staging.crates.io/index >> $GITHUB_ENV
+          echo CARGO_REGISTRY_DEFAULT=staging >> $GITHUB_ENV
+
+      - *dry_publish
+
+      - name: Publish
+        run: cargo ws publish --publish-as-is
+        env:
+          TS_FFI_BUILDRS_STRICT: 1
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

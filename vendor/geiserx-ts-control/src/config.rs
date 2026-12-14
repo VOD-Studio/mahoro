@@ -685,6 +685,14 @@ pub struct Config {
     /// `None` after a serde round-trip.
     #[serde(skip, default)]
     pub local_api: Option<std::sync::Arc<dyn LocalApi>>,
+
+    /// Optional underlay overrides (custom TCP dialer and TLS trust roots) for control, DERP,
+    /// and netcheck connections.
+    ///
+    /// Not serialized — it holds live runtime hooks, so it defaults to [`crate::NetUnderlay::default`]
+    /// after deserialization.
+    #[serde(skip, default)]
+    pub underlay: ts_tls_util::NetUnderlay,
 }
 
 /// This node's LocalAPI, as reachable by the control plane through the c2n
@@ -971,6 +979,7 @@ impl Default for Config {
             exit_node_allow_lan_access: false,
             remote_config: false,
             local_api: None,
+            underlay: ts_tls_util::NetUnderlay::default(),
             reauth_on_expiry: default_true(),
             allow_http_key_fetch: false,
         }

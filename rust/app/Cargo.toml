@@ -42,8 +42,15 @@ opt-level = 3
 opt-level = 3
 
 [patch.crates-io]
+geiserx_tailscale = { path = "../../vendor/geiserx-tailscale" }
 geiserx_ts_control = { path = "../../vendor/geiserx-ts-control" }
+geiserx_ts_derp = { path = "../../vendor/geiserx-ts-derp" }
+geiserx_ts_http_util = { path = "../../vendor/geiserx-ts-http-util" }
+geiserx_ts_magicsock = { path = "../../vendor/geiserx-ts-magicsock" }
+geiserx_ts_netcheck = { path = "../../vendor/geiserx-ts-netcheck" }
 geiserx_ts_netstack_smoltcp_core = { path = "../../vendor/geiserx-ts-netstack-smoltcp-core" }
+geiserx_ts_runtime = { path = "../../vendor/geiserx-ts-runtime" }
+geiserx_ts_tls_util = { path = "../../vendor/geiserx-ts-tls-util" }
 tcpip = { path = "../../vendor/tcpip" }
 zstd = { path = "../../crates/mahoro-zstd" }
 h2 = { path = "../../vendor/h2" }

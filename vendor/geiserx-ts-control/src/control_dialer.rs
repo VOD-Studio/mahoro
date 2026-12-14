@@ -1,4 +1,7 @@
-use core::fmt::{Debug, Formatter};
+use core::{
+    fmt::{Debug, Formatter},
+    net::SocketAddr,
+};
 use std::time::Instant;
 
 use tokio::{
@@ -9,6 +12,7 @@ use tokio_util::future::FutureExt;
 use ts_bitset::BitsetDyn;
 use ts_capabilityversion::CapabilityVersion;
 use ts_http_util::{BytesBody, Http2};
+use ts_tls_util::{BoxAsyncStream, NetUnderlay, unbracket_host};
 use url::Url;
 
 use crate::{DialCandidate, DialMode, DialPlan, Error, InternalErrorKind, Operation};
@@ -19,6 +23,7 @@ pub struct ControlDialer {
     epoch: usize,
     timestamp: Instant,
     attempted_candidates: ts_dynbitset::DynBitset,
+    underlay: NetUnderlay,
 }
 
 impl Default for ControlDialer {
@@ -28,6 +33,7 @@ impl Default for ControlDialer {
             epoch: 0,
             timestamp: Instant::now(),
             attempted_candidates: Default::default(),
+            underlay: NetUnderlay::default(),
         }
     }
 }
@@ -113,6 +119,12 @@ impl TcpDialer for ControlTcpDialer<'_> {
 }
 
 impl ControlDialer {
+    /// Configure custom underlay TCP dialer and TLS trust roots for control connections.
+    pub fn with_underlay(mut self, underlay: NetUnderlay) -> Self {
+        self.underlay = underlay;
+        self
+    }
+
     /// Update the stored dial plan with the new `plan`.
     ///
     /// Returns whether the dial plan changed. Resubmission of the same dial plan is
@@ -192,7 +204,7 @@ impl ControlDialer {
     }
 
     /// Convenience wrapper for [`next_dialer`][ControlDialer::next_dialer] followed by
-    /// [`complete_connection`].
+    /// [`complete_connection_with`].
     #[tracing::instrument(skip_all, fields(control_url = %url))]
     pub async fn full_connect_next(
         &mut self,
@@ -200,7 +212,8 @@ impl ControlDialer {
         machine_keys: &ts_keys::MachineKeyPair,
         allow_http_key_fetch: bool,
     ) -> Result<Http2<BytesBody>, Error> {
-        let next = self.next_dialer();
+        let underlay = self.underlay.clone();
+        let next = self.next_dialer_raw();
         tracing::trace!(selected_control_dialer = ?next);
 
         let host = url.host_str().ok_or(Error::InvalidUrl(url.clone()))?;
@@ -208,19 +221,119 @@ impl ControlDialer {
             .port_or_known_default()
             .ok_or_else(|| Error::InvalidUrl(url.clone()))?;
 
-        let conn = next.dial(host, port).await.map_err(|e| {
-            tracing::error!(error = %e, %url, %host, port, "dialing tcp");
-            Error::Internal(InternalErrorKind::Io, Operation::ConnectToControlServer)
-        })?;
+        let (conn, remote_endpoint) = next
+            .dial_with_underlay(host, port, &underlay)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, %url, %host, port, "dialing tcp");
+                Error::Internal(InternalErrorKind::Io, Operation::ConnectToControlServer)
+            })?;
 
         tracing::debug!(
-            remote_endpoint = ?conn.peer_addr(),
+            ?remote_endpoint,
             "tcp connection to control"
         );
 
-        let client = complete_connection(url, machine_keys, conn, allow_http_key_fetch).await?;
+        let client =
+            complete_connection_with(url, machine_keys, conn, allow_http_key_fetch, &underlay)
+                .await?;
 
         Ok(client)
+    }
+
+    fn next_dialer_raw(&mut self) -> ControlTcpDialer<'_> {
+        match &self.plan {
+            DialPlan::UseDns => ControlTcpDialer::UseDns,
+            DialPlan::Plan(candidates) => {
+                let mut selected_candidate: Option<(usize, usize, &DialCandidate)> = None;
+                let now = Instant::now();
+
+                for (i, candidate) in candidates.iter().enumerate() {
+                    if self.attempted_candidates.test(i) {
+                        continue;
+                    }
+
+                    let start_after = self.timestamp + candidate.start_delay_sec;
+                    if start_after > now {
+                        continue;
+                    }
+
+                    if matches!(candidate.mode, DialMode::Ace { .. }) {
+                        continue;
+                    }
+
+                    if selected_candidate.is_none_or(|(prio, _idx, elem)| prio < elem.priority) {
+                        selected_candidate = Some((candidate.priority, i, candidate));
+                    }
+                }
+
+                let (i, candidate) = match selected_candidate {
+                    Some((_prio, i, elem)) => (i, elem),
+                    None => {
+                        tracing::warn!(
+                            "no dialer candidates available: falling back to system dns"
+                        );
+                        return ControlTcpDialer::UseDns;
+                    }
+                };
+
+                ControlTcpDialer::Planned {
+                    candidate,
+                    index: i,
+                    attempted: &mut self.attempted_candidates,
+                }
+            }
+        }
+    }
+}
+
+impl ControlTcpDialer<'_> {
+    async fn dial_with_underlay(
+        self,
+        host: &str,
+        port: u16,
+        underlay: &NetUnderlay,
+    ) -> tokio::io::Result<(BoxAsyncStream, SocketAddr)> {
+        let host = unbracket_host(host);
+        match self {
+            ControlTcpDialer::UseDns => {
+                if let Some(dialer) = &underlay.tcp_dialer {
+                    dialer.dial_tcp(host.to_owned(), port).await
+                } else {
+                    let stream = TcpStream::connect((host, port)).await?;
+                    let remote = stream.peer_addr()?;
+                    Ok((Box::new(stream), remote))
+                }
+            }
+            ControlTcpDialer::Planned {
+                candidate,
+                attempted: used,
+                index,
+            } => {
+                used.set(index);
+
+                match candidate.mode {
+                    DialMode::Ip(ip) => {
+                        if let Some(dialer) = &underlay.tcp_dialer {
+                            dialer
+                                .dial_tcp(ip.to_string(), port)
+                                .timeout(candidate.timeout)
+                                .await?
+                        } else {
+                            let stream = TcpStream::connect((ip, port))
+                                .timeout(candidate.timeout)
+                                .await??;
+                            let remote = stream.peer_addr()?;
+                            Ok((Box::new(stream), remote))
+                        }
+                    }
+                    DialMode::Ace { .. } => Err(tokio::io::Error::new(
+                        tokio::io::ErrorKind::Unsupported,
+                        "control dial plan: ACE dial mode is unsupported",
+                    )),
+                }
+            }
+        }
     }
 }
 
@@ -238,9 +351,31 @@ pub async fn complete_connection<Io>(
 where
     Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
+    complete_connection_with(
+        url,
+        machine_keys,
+        stream,
+        allow_http_key_fetch,
+        &NetUnderlay::default(),
+    )
+    .await
+}
+
+/// Complete a connection to control over the supplied I/O `stream` using `underlay` for TLS roots
+/// and control key fetches.
+pub async fn complete_connection_with<Io>(
+    url: &Url,
+    machine_keys: &ts_keys::MachineKeyPair,
+    stream: Io,
+    allow_http_key_fetch: bool,
+    underlay: &NetUnderlay,
+) -> Result<Http2<BytesBody>, Error>
+where
+    Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
     let h1_client = match url.scheme() {
         "https" => {
-            let conn = ts_tls_util::connect(
+            let conn = ts_tls_util::connect_with_roots(
                 match url.host() {
                     // URL authorities retain IPv6 brackets. TLS takes the literal IP.
                     Some(url::Host::Ipv6(ip)) => ip.into(),
@@ -248,6 +383,7 @@ where
                         .ok_or_else(|| Error::InvalidUrl(url.clone()))?,
                 },
                 stream,
+                underlay.root_cert_store.clone(),
             )
             .await
             .map_err(|e| {
@@ -262,7 +398,8 @@ where
             return Err(Error::InvalidUrl(url.clone()));
         }
     };
-    let control_public_key = crate::tokio::fetch_control_key(url, allow_http_key_fetch).await?;
+    let control_public_key =
+        crate::tokio::fetch_control_key_with(url, allow_http_key_fetch, underlay).await?;
 
     let (handshake, init_msg) = ts_control_noise::Handshake::initialize(
         &crate::tokio::CONTROL_PROTOCOL_VERSION,

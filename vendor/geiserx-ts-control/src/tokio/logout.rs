@@ -155,10 +155,11 @@ pub async fn logout(
 ) -> Result<(), LogoutError> {
     let control_url = &config.server_url;
     let rpc = async {
-        let http2_conn = crate::tokio::connect(
+        let http2_conn = crate::tokio::connect_with(
             control_url,
             &node_keystate.machine_keys,
             config.allow_http_key_fetch,
+            &config.underlay,
         )
         .await?;
         logout_with(config, control_url, node_keystate, &http2_conn).await

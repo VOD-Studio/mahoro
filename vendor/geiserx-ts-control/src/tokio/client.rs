@@ -227,10 +227,11 @@ impl AsyncControlClient {
     ) -> Result<(), Error> {
         let control_url = &config.server_url;
 
-        let h2_client = crate::tokio::connect(
+        let h2_client = crate::tokio::connect_with(
             control_url,
             &node_keys.machine_keys,
             config.allow_http_key_fetch,
+            &config.underlay,
         )
         .await?;
 
@@ -268,10 +269,11 @@ impl AsyncControlClient {
         login_gen: LoginGen,
     ) -> Result<(Self, StatusReceiver, Sideband), Error> {
         let control_url = &config.server_url;
-        let h2_client = crate::tokio::connect(
+        let h2_client = crate::tokio::connect_with(
             control_url,
             &node_keys.machine_keys,
             config.allow_http_key_fetch,
+            &config.underlay,
         )
         .await?;
         tracing::info!("connected to control, registering");
@@ -808,7 +810,9 @@ pub(super) enum Connector {
 impl Connector {
     fn dial(config: &crate::Config, node_keys: &ts_keys::NodeState) -> Self {
         Self::Dial {
-            dialer: Arc::default(),
+            dialer: Arc::new(tokio::sync::Mutex::new(
+                ControlDialer::default().with_underlay(config.underlay.clone()),
+            )),
             control_url: config.server_url.clone(),
             machine_keys: node_keys.machine_keys.clone(),
             allow_http_key_fetch: config.allow_http_key_fetch,

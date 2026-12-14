@@ -1,0 +1,92 @@
+# NOTE on advisory coverage scope: the fork's `hosted_test` CI lane runs cargo-deny twice. `check
+# all` runs on the ring-only RUNTIME graph (`--no-default-features --exclude-dev`), which excludes
+# the off-by-default `ssh` feature (russh) and dev-only deps, so the aws-lc ban below holds there.
+# A second step runs `cargo deny --workspace --all-features check advisories`, so advisories that
+# live only under an optional feature (russh's RustCrypto stack, e.g. RUSTSEC-2026-0387 in
+# crypto-bigint) fail CI too. The upstream `arch_independent` job is gated to the upstream repo and
+# never runs here.
+[advisories]
+ignore = [
+    # `paste` 1.0.15 is archived and unmaintained. It is NOT fixed upstream: it reaches us
+    # through netlink-packet-core 0.8.1, pulled in by netconfig-rs / netlink-packet-route /
+    # route_manager under tun-rs, which ts_transport_tun depends on. That whole subtree sits
+    # outside the ring-only graph the `hosted_test` lane scans, so that lane reports this entry
+    # as `advisory-not-detected` -- expected, not stale. The entry IS load-bearing for
+    # `cargo deny --all-features check advisories`, which fails without it. Drop it only once
+    # `paste` is gone from the tun transport's dependency tree.
+    { id = "RUSTSEC-2024-0436", reason = "paste is archived/unmaintained; transitive via netlink-packet-core -> tun-rs under the tun transport. Not yet fixed upstream" },
+    # curve25519-dalek's AVX-512 backend computes wrong scalar multiplications. 5.1.0 fixes it and
+    # x25519-dalek's copy is on 5.1.0. crypto_box 0.9.1 still needs 4.x, which has no fix, but 4.x
+    # selects that backend only when built with a nightly compiler, and every build here uses the
+    # pinned stable toolchain in rust-toolchain.toml. Drop this once crypto_box moves off 4.x.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 (via crypto_box 0.9.1) has no patched 4.x; its AVX-512 backend needs a nightly build, and we build on pinned stable" },
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is unmaintained (functionality folded into rustls-pki-types >=1.9); transitive via the TLS stack, no published vulnerability. Pre-existing advisory, unrelated to the supply-chain ban below." },
+    # `chrono` is unmaintained: every version is flagged and no release fixes it. It is a direct
+    # dependency of ts_control, ts_control_serde and ts_runtime, and ts_runtime exposes
+    # `chrono::DateTime<Utc>` on a public field (`StatusNode.last_seen`), so moving to `jiff` or
+    # `time` is a breaking API change of its own. Drop this entry when that migration lands.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, with no patched version and no published vulnerability. Direct dependency for control-plane timestamps; ts_runtime exposes chrono::DateTime publicly, so the jiff/time migration is a separate breaking change" },
+]
+# NOTE: `ts_tunnel`'s constant-time leakage bench no longer depends on `dudect-bencher` -- its
+# t-test is vendored into `ts_tunnel/benches/dudect/mod.rs`. That crate's newest release (0.7.0)
+# still pins `clap` 2, which drags the unmaintained, never-patched `atty` (RUSTSEC-2021-0145) and
+# `ansi_term` (RUSTSEC-2021-0139) into Cargo.lock, and no version bump removes them.
+# An earlier note here claimed cargo-deny had cleared that chain. It had not: `[graph]
+# exclude-dev = true` below hides every dev-dependency from cargo-deny, so the subtree was never in
+# the graph being scanned, while Dependabot reads Cargo.lock directly and did see it. Do not assert
+# a dev-only dependency is advisory-clean from a cargo-deny run made under this config.
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "BSD-2-Clause",
+    "0BSD",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+# cbindgen is a build-dependency of ts_ffi: its build script runs it to write the C header, and
+# none of its code is compiled into any artifact. MPL-2.0 is allowed for that crate alone, never as
+# a blanket entry in `allow`.
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "cbindgen" },
+]
+private = { ignore = true }
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+# Machine-enforce the ring-only / no-aws-lc supply-chain invariant.
+# No shipped code path pulls aws-lc: `russh` (behind the opt-in `ssh` feature) is built on its
+# `ring` backend, so `--all-features` builds are aws-lc-free too. The one remaining path is
+# `reqwest` default-tls as a *dev-dependency* of ts_derp/ts_netcheck, which never reaches
+# cargo-deny because `[graph] exclude-dev = true` below drops it for every invocation. The ban is
+# therefore outright: any crate that starts depending on either one, a workspace crate included,
+# fails both the `hosted_test` lane's `cargo deny --no-default-features --exclude-dev check all`
+# and the `--all-features` audit, whatever features are on.
+deny = [
+    { crate = "aws-lc-rs", reason = "ring-only egress graph" },
+    { crate = "aws-lc-sys", reason = "ring-only egress graph" },
+]
+
+[graph]
+# Feature selection is driven by each `cargo deny` invocation's CLI flags rather than forced on
+# here. Forcing `all-features = true` in this config would make the `hosted_test` lane's
+# `--no-default-features` a no-op (the `ssh` feature would stay on, so that lane would stop checking
+# the shipped no-ssh graph). The upstream `arch_independent` job still passes
+# `--all-features` explicitly on its CLI, so license/advisory coverage there is unchanged.
+all-features = false
+# Exclude dev-dependencies from the dependency graph so the aws-lc ban (above) is not tripped by
+# the `reqwest` default-tls dev-dependency of ts_derp/ts_netcheck. Dev deps never ship in the
+# egress/proxy daemon binary, so they are out of scope for the runtime ring-only invariant.
+exclude-dev = true
+
+[sources]
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+unknown-git = "deny"
+unknown-registry = "deny"

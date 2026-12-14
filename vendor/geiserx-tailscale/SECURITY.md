@@ -1,0 +1,211 @@
+# Security Policy
+
+This is a pure-Rust, work-in-progress reimplementation of the Tailscale `tsnet` node. It is shared
+in the open out of a belief in open source, but it is **experimental software**. This document is an
+honest account of its current security posture so that anyone considering routing real traffic
+through it can make an informed decision.
+
+> [!CAUTION]
+> All code linked against this library must set `TS_RS_EXPERIMENT=this_is_unstable_software` before
+> the process starts. That gate exists *because* of the limitations below — most importantly the
+> unaudited cryptography. **Do not remove the gate to make a build look production-ready.** It is
+> meant to stay until an independent audit lands and any resulting fixes ship.
+
+## Trust boundary
+
+```mermaid
+flowchart LR
+    subgraph Embedder["Embedding application (your responsibility)"]
+        State["State dir<br/>auth keys · WG private keys · ACME account keys<br/>(plaintext on disk)"]
+    end
+
+    subgraph Lib["tailscale-rs (this fork)"]
+        CtrlNoise["Control plane (TS2021 Noise)<br/>hand-implemented"]
+        DataNoise["Data plane (WireGuard Noise_IKpsk2)<br/>hand-implemented"]
+        Acme["ACME / JWS (RFC 8555)<br/>hand-implemented"]
+        TKA["Tailnet Lock verify<br/>wired, ENFORCING on a verified chain"]
+        Dialer["RealDialer chokepoint<br/>fail-closed, IPv4-only"]
+    end
+
+    Control["Control plane<br/>(Tailscale or self-hosted)"]
+    Peers["Tailnet peers"]
+    Upstream["Upstream proxy / Internet"]
+
+    State --> Lib
+    CtrlNoise <--> Control
+    DataNoise <--> Peers
+    Acme <--> Control
+    TKA -. "drops forge-injected<br/>peer keys" .-> Control
+    Dialer --> Upstream
+```
+
+The control plane is trusted today to *enable* Tailnet Lock. Once a verified lock has been synced, the
+client rejects peer node-keys that lack a signature from a key in the cryptographically verified chain —
+so a malicious or compromised control plane **cannot** forge a trusted key to admit an unauthorized
+peer, and it cannot turn a verified lock off either: as in Go, the lock goes off only for a
+disablement secret the chain verifies (see below).
+
+## Unaudited cryptography
+
+This fork hand-implements its cryptographic protocols and **has not undergone an independent
+cryptographic or security audit**. The hand-rolled surfaces include:
+
+- **WireGuard data-plane handshake** — `Noise_IKpsk2` (`ts_tunnel/src/handshake.rs`).
+- **Control-plane handshake** — the TS2021 control Noise.
+- **ACME / JWS** — RFC 8555 certificate issuance and JWS signing (`ts_control/src/acme.rs`).
+- **Exit dialer** — a hand-rolled SOCKS5 (RFC 1928/1929) and HTTP `CONNECT` client (zero extra
+  dependencies, to keep the egress path `ring`-only and musl-clean).
+- **Tailnet Lock (TKA) CBOR** — the CTAP2-canonical CBOR encoding in `ts_tka` is checked against
+  Go-produced test vectors: `tka_cbor_matches_go_golden`, `aum_serialize_matches_go_test_serialization_vectors`
+  and `disablement_value_matches_go_golden` (`ts_tka/src/lib.rs:3605`, `:3778`, `:4672`) read the
+  golden files under `tests/vectors/`. Like the rest of this list, it has not been independently
+  audited.
+
+Conservatively, assume there could be a critical flaw in any of these paths. Do not rely on this
+library for data privacy until the audit is complete.
+
+## Tailnet Lock (TKA) status
+
+Per-peer key-signature verification is **wired, unit-tested, and actively enforcing** at the
+peer-trust chokepoint (`ts_runtime`'s `peer_tracker`), matching Go's `tkaFilterNetmapLocked`. Once a
+verified lock `Authority` has been synced from control, the chokepoint fails **closed**: a peer
+presenting a missing or unauthorized `key_signature` is **dropped** at the peer-db upsert path —
+neither is admitted into the peer database. With no lock synced, every peer is admitted (identical to
+Go's `b.tka == nil` early return / pre-TKA behavior). A verified chain is the profile's own store. With
+a configured profile directory (`netmap_cache_dir`), a stored chain that verifies is re-opened and
+enforced at start-up, before any cached or live netmap. Without one, the chain lives in memory only,
+and a new runtime holds no chain until a sync verifies one again. A configured directory that
+the runtime cannot create, vet as private to this user (not a link, no group or other permission
+bits) or lock is treated the same way: the runtime starts with a warning, an empty in-memory chain
+and no netmap cache, and does not read the chain stored there. In each of these cases, a live map
+that reports the lock on waits for its sync (see below). The chain changes only when a
+sync verifies a newer chain and the store commits it. An absent genesis or a failed sync leaves it in
+force. Control reporting the lock off clears it only for a disablement the chain verifies: the runtime
+fetches control's disablement secret and checks it against the chain's disablement values (Go
+`tailnet-lock.go:384-414`, `ValidDisablement`), and then removes the stored chain. A secret that does
+not verify leaves the chain in force, and the check is asked again at most once a minute.
+
+A stored chain that does not read or verify at start-up is not enforced, and it is not removed.
+Cached peers are withheld until a sync verifies a chain. A live map that reports the lock on waits
+for that sync (see below).
+
+**A map that turns the lock on waits for its sync.** Go runs `tkaSyncIfNeeded` before
+`tkaFilterNetmapLocked` on the same netmap (`ipn/ipnlocal/local.go:2107`, `:2131`), so the map that
+turns the lock on is filtered by the chain its sync bootstraps. Here the sync runs off the map
+stream, so the stream keeps reading frames and keep-alives while it runs. Instead, while control
+reports the lock on and no chain is in force, the control runner holds the maps it would hand to the
+peer tracker until that sync ends. A chain the sync commits is in force before the held maps are installed, so no peer
+it does not sign is installed. This covers a start with no stored chain, an unusable profile
+directory, a stored chain that does not verify, and a restart in the middle of a lock change: a
+verified disablement removed chain H from disk while control already reported a new lock H2, and
+the process restarted before H2 committed.
+
+If the bootstrap of that sync fails (control's bootstrap endpoint does not answer, or the genesis
+does not verify) or control returns no genesis, the held maps are installed with no check. This
+matches Go: `b.tka` stays nil and
+`tkaFilterNetmapLocked` admits every peer (`ipn/ipnlocal/tailnet-lock.go:189-197`). Every map held
+for such a failed sync goes out then, even one whose lock status starts the sync again: the retry
+checks only the maps that arrive while it runs, which wait for it. If the bootstrap verifies and a
+later step of the same sync fails (the offer round trip, or AUMs that do not verify), the genesis
+chain is committed and filters the held maps. Go does the same: it sets `b.tka` to the genesis
+chain (`tailnet-lock.go:578`) before `tkaSyncLocked` runs (`:423-426`), logs that step's error and
+filters the map with the genesis chain. A later map whose head differs from the genesis starts the
+sync again and is filtered by the genesis chain meanwhile; one at the genesis head starts none, as
+Go syncs only when the heads differ (`:423`). With
+no chain held, control is trusted to turn the lock on, so keeping the peers out after a failed sync
+would cost connectivity and stop no attack: a control plane that wants a peer admitted can report the
+lock off instead. Each round trip of the sync times out after 30 seconds, and a map waits for one
+sync at most. The timeouts bound the round trips, not the whole wait: a sync that commits a chain then writes it to the profile directory and
+removes the netmap cache before the held maps go out, so slow disk I/O there makes the maps wait
+longer. Until the first netmap is installed, the peer lookups that wait for it wait for that sync
+too, its disk writes included. All of a held map waits, its packet filter and a withdrawn cache
+grant included, as Go applies both after the sync (`setNetMapLocked` and `updateFilterLocked`,
+`ipn/ipnlocal/local.go:2138-2139`). While it holds maps, the runner merges each into the one held
+before it, as Go's status queue keeps only the newer of two netmaps (`canSkipStatus`), so a long
+sync holds one peer set, not one per frame. A logout drops the maps held for its session.
+
+Installing a freshly-synced authority also **re-filters the peers already in the peer database**,
+not just the ones a later netmap brings. With a chain already in force, a map whose lock head is
+newer is filtered by that chain while the newer chain syncs; Go holds that map until its sync ends.
+The second pass then applies the newer chain to the peers installed meanwhile.
+
+A map that only changes the endpoints, home DERP region, online state or last-seen time of peers
+the tracker already judged is installed without running the filter again, as Go's incremental path
+applies node mutations without `tkaFilterNetmapLocked` (`ipn/ipnlocal/local.go:2565`). None of
+those fields enters a verdict, and a peer the lock kept out stays out. Any other map, a new
+authority, a change of control's clock, a key that expired since the last pass, and a last pass
+made while the clock was below the expiry floor (where expiry flags nothing) run the whole filter.
+
+The authority only ever reaches the enforcement path **after** `VerifiedAumChain::verify` — a
+cryptographically verified AUM chain. Enforcement never engages on an unverified chain; the verified
+authority is delivered from the control runner to the peer tracker over an internal watch channel.
+**Self is structurally never filtered** — the self node never enters the peer database, so a node
+cannot lock itself out of its own netmap via this path.
+
+**Threat model.** Control is trusted to *enable* the lock. A malicious or compromised control plane
+**cannot** forge a trusted key to admit a specific unauthorized peer: admission still requires a
+signature from a key in the cryptographically verified chain; and it cannot downgrade a verified lock
+to admit-all. Two caveats remain, tracked as deferred work in
+[`docs/PARITY_ROADMAP.md`](docs/PARITY_ROADMAP.md):
+
+- **A disablement needs control's secret.** A node whose tailnet turned the lock off keeps enforcing
+  its last verified chain until control sends a disablement secret that chain verifies. That is the
+  fail-closed direction: a connectivity cost, not a trust gap.
+- **Known under-enforcement gaps versus Go** — both make us *more permissive* or are
+  connectivity-only; neither opens a new attack surface, but document them honestly:
+  - **Rotation-obsolete dropping now ships.** Go's `rotationTracker` drops a peer whose key was
+    rotated away even if the old signature still validates (clone/replay defense). The same filter
+    runs here (`ts_runtime/src/peer_tracker/mod.rs:421-453`, `RotationTracker` at `:510`, commit
+    `c145ddf`), so this under-enforcement gap is closed.
+  - **No `UnsignedPeerAPIOnly` exemption.** Go admits such peers unsigned; we drop them (*more*
+    restrictive — a connectivity gap, the safe direction). The node model now carries the field and
+    clamps such a peer's accepted routes to its own addresses (matching Go's `upgradeNode`), but the
+    lock-admission exemption itself is still not implemented.
+
+## peerAPI capability gap
+
+Taildrop and ingress authorization are currently **membership-only**: any node in the tailnet is
+permitted, rather than being scoped to a per-peer capability as upstream does (e.g. the
+`FILE_SHARING_SEND` / ingress capabilities). This is a known gap — peer capabilities are not yet
+enforced for these surfaces.
+
+## At-rest key handling is the embedder's responsibility
+
+Auth keys, WireGuard private keys, and ACME account keys are persisted by `ts_keys` **without
+at-rest encryption or in-memory zeroization**. The library does not protect this material on disk.
+Securing the state directory (filesystem permissions, full-disk or directory encryption, restricting
+access to the running user) is the **embedding application's** responsibility.
+
+## Anti-leak posture (the strong part)
+
+The design invariant this fork is built around — **the origin IP never leaks, egress is
+fail-closed, and egress is IPv4-only** — is enforced both structurally and in CI:
+
+- The `RealDialer` trait in `ts_forwarder` is the single anti-leak chokepoint. The default
+  `DirectDialer` structurally refuses exit egress, so the real origin IP cannot leak by accident; the
+  proxy dialer is selected only when exit egress is explicitly enabled and a proxy is configured.
+- Any proxy connect/handshake failure **drops the flow** — there is never a fallback to a direct
+  host-IP dial. UDP over the proxy fails closed. An SSRF guard rejects forbidden exit destinations
+  (loopback / link-local / unspecified), and proxy credentials are redacted from `Debug` output.
+- The `checks` crate runs in CI and statically guards these invariants: `ipv4_only_forwarder`,
+  `ipv4_only_host_net`, `funnel_fail_closed`, `ssh_isolation`, and lint enablement. DNS forwarding is
+  routed through filters that drop any non-IPv4 upstream, so a v6 upstream can never be constructed
+  on the egress path.
+
+## Reporting a Vulnerability
+
+If you believe you have found a security vulnerability, please report it privately rather than
+opening a public issue:
+
+- Open a **private GitHub Security Advisory** at
+  <https://github.com/GeiserX/tailscale-rs/security/advisories/new>
+  (or via the repository's `Security` tab → `Report a vulnerability`).
+
+Please include a description of the issue, the affected component(s), and steps to reproduce if
+possible. We will acknowledge the report and work with you on a coordinated disclosure timeline.
+
+## Not affiliated with Tailscale Inc.
+
+This is an independent fork. "Tailscale" is a trademark of Tailscale Inc. This project is not
+endorsed by, sponsored by, or affiliated with Tailscale Inc. WireGuard is a registered trademark of
+Jason A. Donenfeld.
