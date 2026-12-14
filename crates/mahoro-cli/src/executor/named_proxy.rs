@@ -8,7 +8,7 @@ mod tuic;
 
 pub(super) use tuic::GlobalTuic;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -344,6 +344,26 @@ impl Authentication {
     }
 }
 
+impl ActiveProxyListener {
+    async fn close(mut self) {
+        // TrustTunnel closes HTTP/3 after the TCP service has drained.
+        if self
+            .config
+            .trusttunnel
+            .as_ref()
+            .is_some_and(|options| options.transports() == (true, true))
+        {
+            let tcp = self
+                .tasks
+                .extract_if(|(_, transport), _| *transport == ListenerTransport::Tcp)
+                .map(|(_, task)| task)
+                .collect();
+            stop_listeners(tcp).await;
+        }
+        stop_listeners(self.tasks.into_values().collect()).await;
+    }
+}
+
 impl ProxyListeners {
     pub(super) async fn update(
         &mut self,
@@ -353,58 +373,28 @@ impl ProxyListeners {
         udp_sessions: &SocksUdpSessions,
         logs: &mpsc::Sender<(LogLevel, String)>,
     ) {
-        let desired: HashMap<_, _> = listeners
-            .iter()
-            .map(|config| (&config.listener.name, config))
-            .collect();
-        self.closed_configs
-            .retain(|name, _| desired.contains_key(name));
-        let mut replaced_configs = HashMap::new();
-        let mut deferred_quic = Vec::new();
-        let retired = self
-            .entries
-            .extract_if(|name, active| {
-                desired
-                    .get(name)
-                    .is_none_or(|config| *config != active.config.as_ref())
-            })
-            .flat_map(|(name, mut active)| {
-                // TrustTunnel closes HTTP/3 after the TCP service has drained.
-                if active
-                    .config
-                    .trusttunnel
-                    .as_ref()
-                    .is_some_and(|options| options.transports() == (true, true))
-                {
-                    deferred_quic.extend(
-                        active
-                            .tasks
-                            .extract_if(|(_, transport), _| *transport == ListenerTransport::Udp)
-                            .map(|(_, task)| task),
-                    );
-                }
-                if !active.tasks.is_empty()
-                    && desired
-                        .get(&name)
-                        .is_some_and(|config| config.shadowquic.is_some() || config.mieru.is_some())
-                {
-                    replaced_configs.insert(name, active.config);
-                }
-                active.tasks.into_values()
-            })
-            .collect();
-        stop_listeners(retired).await;
-        stop_listeners(deferred_quic).await;
-
+        let mut desired = HashSet::with_capacity(listeners.len());
         let options = live.borrow().running.raw.tcp_listen_options();
         'listeners: for config in listeners {
             let name = &config.listener.name;
+            desired.insert(name.clone());
             if self
                 .closed_configs
                 .get(name)
                 .is_some_and(|old| old.as_ref() == &config)
             {
                 continue;
+            }
+            let replacing = self
+                .entries
+                .get(name)
+                .is_some_and(|old| old.config.as_ref() != &config);
+            if replacing && let Some(previous) = self.entries.remove(name) {
+                // PatchInboundListeners closes the previous service but only
+                // overwrites its configuration after the new one starts.
+                self.closed_configs
+                    .insert(name.clone(), previous.config.clone());
+                previous.close().await;
             }
             let active = match self.entries.entry(name.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -417,9 +407,6 @@ impl ProxyListeners {
                     {
                         Ok(server) => server,
                         Err(error) => {
-                            if let Some(previous) = replaced_configs.remove(name) {
-                                self.closed_configs.insert(name.clone(), previous);
-                            }
                             let message = format!("Listener {name} listen err: {error}");
                             if let Err(error) = logs.try_send((LogLevel::Error, message))
                                 && live.borrow().running.raw.log_level != LogLevel::Silent
@@ -468,7 +455,6 @@ impl ProxyListeners {
                             continue;
                         }
                     };
-                    self.closed_configs.remove(name);
                     entry.insert(ActiveProxyListener {
                         config: Arc::new(config),
                         tasks: HashMap::new(),
@@ -550,7 +536,8 @@ impl ProxyListeners {
                     .is_err_and(|error| error.kind() == io::ErrorKind::AddrInUse)
                     && transport == ListenerTransport::Tcp
                     && active.config.mieru.is_some()
-                    && replaced_configs.get(&base.name).is_some_and(|old| {
+                    && replacing
+                    && self.closed_configs.get(&base.name).is_some_and(|old| {
                         old.mieru
                             .as_ref()
                             .is_some_and(|options| !options.packet_transport())
@@ -572,10 +559,7 @@ impl ProxyListeners {
                         if active.config.mieru.is_some() {
                             let name = base.name.clone();
                             if let Some(active) = self.entries.remove(&name) {
-                                stop_listeners(active.tasks.into_values().collect()).await;
-                            }
-                            if let Some(previous) = replaced_configs.remove(&name) {
-                                self.closed_configs.insert(name, previous);
+                                active.close().await;
                             }
                             continue 'listeners;
                         }
@@ -792,6 +776,19 @@ impl ProxyListeners {
                     .tasks
                     .insert((port, transport), ListenerTask { task, stop });
             }
+            if active.tasks.is_empty() && !transports.is_empty() {
+                let name = base.name.clone();
+                self.entries.remove(&name);
+            } else {
+                self.closed_configs.remove(&base.name);
+            }
+        }
+
+        // An omitted listener still owns its ports while new names start.
+        // Renaming onto the same address can therefore require a second reload.
+        self.closed_configs.retain(|name, _| desired.contains(name));
+        for (_, previous) in self.entries.extract_if(|name, _| !desired.contains(name)) {
+            previous.close().await;
         }
     }
 }
