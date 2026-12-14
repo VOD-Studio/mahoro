@@ -4,6 +4,10 @@
 
 REALITY（`listener/reality/` 及出/入站 `reality-opts` / `reality-config`）已以零 `unsafe` 纯 Rust 实现完成迁移，覆盖客户端 `X25519`/`X25519MLKEM768` 浏览器指纹、主动探测回落、服务端记录长度镜像与合并填充、限速透传回落、VLESS Vision 零拷贝直通以及 VLESS/VMess/Trojan 出入站与命名 HTTP/SOCKS/Mixed 入站。VLESS Encryption（`transport/vless/encryption/`）与 VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 实现完成迁移，并接入 VLESS 出站、命名入站、`vless://` 订阅与 Linux `controller-ech` ECH。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。VLESS XHTTP（`transport/xhttp/`）已完成迁移，HTTP/1.1、HTTP/2 和 HTTP/3 均接入 VLESS 出站，命名入站支持 HTTP/1.1 与 HTTP/2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 
+## 2026-12-14 单独运行的工作区测试
+
+Linux 下从仓库根目录运行 `python3 -B rust/app-cases/workspace-ignored-parity.py`。脚本用固定版只读依赖构建互通对端，在独立网络命名空间配置测试接口，离线列出并串行运行默认工作区的所有忽略测试，检查实际通过数与清单长度一致。需要 Go、Cargo、`unshare`、`ip` 和测试用的防火墙命令。本轮常规测试通过 650 项，另行运行的 43 项全部通过。
+
 ## 2026-12-14 监听器和配置重载
 
 - [原生 macOS 和 Windows](https://github.com/VOD-Studio/mahoro/actions/runs/49226043312) 与隔离的 Linux 都验证了固定版、独立版和 Front Door。每个入口通过 [121 项顶层监听检查](app-cases/top-listener-replacement-parity.py)、[17 类命名监听器各 15 项生命周期检查及 16 次端口交接](app-cases/named-listener-replacement-parity.py)，并通过 [全局 Shadowsocks TCP、UDP、PATCH 和重载](app-cases/shadowsocks-global-parity.py)。
