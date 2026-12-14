@@ -28,13 +28,15 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
 libc = "0.2"
 
+[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))'.dependencies]
+arc-swap = "1"
+tracing = "0.1"
+
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 nix = { version = "0.31", default-features = false, features = ["net", "uio"] }
-arc-swap = "1"
 netlink-packet-core = "0.9"
 netlink-packet-route = "0.34"
 netlink-sys = { version = "0.9", features = ["tokio_socket"] }
-tracing = "0.1"
 
 [target.'cfg(target_os = "android")'.dependencies]
 roxmltree = "0.21"

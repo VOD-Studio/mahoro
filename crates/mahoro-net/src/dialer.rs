@@ -7,7 +7,12 @@
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
 use std::num::NonZeroU32;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -32,7 +37,14 @@ pub fn underlay_hooks_active() -> bool {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let routing = TunDialMark::is_active()
         || crate::interfaces::auto_detect::InterfaceMonitor::outbound_selection_active();
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let routing = crate::interfaces::auto_detect::InterfaceMonitor::outbound_selection_active();
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
     let routing = false;
     #[cfg(all(unix, feature = "android-cmfa"))]
     let protected = protect::is_active();
@@ -574,32 +586,58 @@ fn apply_platform_options(
         return protected;
     }
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
-    {
-        if apply_mark {
-            let mark = opts.routing_mark.filter(|&mark| mark != 0);
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            let mark = mark.or_else(|| {
-                let mark = TUN_OUTPUT_MARK.load(Ordering::Acquire);
-                (mark != 0).then_some(mark)
-            });
-            if let Some(mark) = mark {
-                sock.set_mark(mark)?;
-            }
+    if apply_mark {
+        let mark = opts.routing_mark.filter(|&mark| mark != 0);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let mark = mark.or_else(|| {
+            let mark = TUN_OUTPUT_MARK.load(Ordering::Acquire);
+            (mark != 0).then_some(mark)
+        });
+        if let Some(mark) = mark {
+            sock.set_mark(mark)?;
         }
-        if bind_interface {
-            let configured = opts
-                .interface_name
-                .as_deref()
-                .filter(|name| !name.is_empty());
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            let automatic = configured
-                .is_none()
-                .then(|| crate::interfaces::auto_detect::find_interface(peer))
-                .flatten();
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            let configured = configured.or(automatic.as_deref());
-            if let Some(iface) = configured {
-                sock.bind_device(Some(iface.as_bytes()))?;
+    }
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "fuchsia"
+    ))]
+    if bind_interface {
+        let configured = opts
+            .interface_name
+            .as_deref()
+            .filter(|name| !name.is_empty());
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        ))]
+        let automatic = configured
+            .is_none()
+            .then(|| crate::interfaces::auto_detect::find_interface(peer))
+            .flatten();
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        ))]
+        let configured = configured.or(automatic.as_deref());
+        if let Some(iface) = configured {
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
+            sock.bind_device(Some(iface.as_bytes()))?;
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            {
+                let table = crate::interfaces::interfaces()?;
+                let index = NonZeroU32::new(table.by_name(iface)?.index);
+                if sock.local_addr()?.is_ipv6() {
+                    sock.bind_device_by_index_v6(index)?;
+                } else {
+                    sock.bind_device_by_index_v4(index)?;
+                }
             }
         }
     }
@@ -615,6 +653,38 @@ mod tests {
     use super::{DialOptions, Dialer};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apple_socket_options_bind_both_families_to_the_requested_interface() {
+        use socket2::{Domain, Socket, Type};
+
+        let index = crate::interfaces::interfaces()
+            .unwrap()
+            .by_name("lo0")
+            .unwrap()
+            .index;
+        let options = DialOptions {
+            interface_name: Some("lo0".to_owned()),
+            ..DialOptions::default()
+        };
+        for (domain, peer) in [
+            (Domain::IPV4, "198.19.253.2"),
+            (Domain::IPV6, "2001:db8::2"),
+        ] {
+            for kind in [Type::STREAM, Type::DGRAM] {
+                let socket = Socket::new(domain, kind, None).unwrap();
+                super::apply_connect_socket_options(&socket, &options, peer.parse().unwrap())
+                    .unwrap();
+                let selected = if domain == Domain::IPV4 {
+                    socket.device_index_v4()
+                } else {
+                    socket.device_index_v6()
+                };
+                assert_eq!(selected.unwrap().unwrap().get(), index);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn dial_tcp_and_concurrent_race_succeed() {

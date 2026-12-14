@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Compare manual macOS utun devices on an isolated, disposable runner."""
+"""Compare manual and automatically routed utun devices on a disposable macOS runner."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import http.client
 import json
 import os
@@ -18,6 +18,8 @@ import time
 BASE = runpy.run_path(str(Path(__file__).with_name("tun-parity.py")))
 LOCAL = "198.19.253.1"
 PEER = "198.19.253.2"
+INCLUDED = "198.19.253.9"
+EXCLUDED = "198.19.253.10"
 ANSWER = "203.0.113.10"
 
 
@@ -71,10 +73,17 @@ def host_route(name):
         command(*route, "delete", *destination)
 
 
-def exercise(name, mtu):
+def route_interface(destination):
+    output = command("/sbin/route", "-n", "get", destination)
+    match = re.search(r"interface:\s*(\S+)", output)
+    assert match, output
+    return match.group(1)
+
+
+def exercise(name, mtu, automatic=False):
     info = command("/sbin/ifconfig", name)
     assert f"mtu {mtu}" in info and f"inet {LOCAL} " in info, info
-    with host_route(name):
+    with nullcontext() if automatic else host_route(name):
         udp = BASE["udp_dns"](PEER, "udp.utun.test")
         assert udp == {"id": 0x2468, "rcode": 0, "answers": [ANSWER], "from": [PEER, 53]}, udp
         tcp = BASE["tcp_dns"](PEER, ["one.utun.test", "two.utun.test"])
@@ -96,7 +105,7 @@ def adopted_interface():
     wait_for(lambda: name not in interfaces(), "caller to release its utun")
 
 
-def run(label, binary, owner=None):
+def run(label, binary, owner=None, *, automatic=False):
     before = interfaces()
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
@@ -116,6 +125,16 @@ def run(label, binary, owner=None):
                 "auto-route": False, "auto-detect-interface": False, "inet6-address": []},
         "rules": ["MATCH,REJECT"],
     }
+    if automatic:
+        # Both families use their own route defaults. Disable IPv6 here and
+        # supply explicit IPv4 ranges so no system default can be replaced.
+        previous = {dst: route_interface(dst) for dst in ("default", PEER, INCLUDED, EXCLUDED)}
+        profile["tun"].update({
+            "auto-route": True, "auto-detect-interface": True,
+            "route-address": [PEER + "/32", "198.19.253.8/30"],
+            "route-exclude-address": [EXCLUDED + "/31"],
+        })
+        assert not profile["ipv6"] and not profile["tun"]["inet6-address"]
     with tempfile.TemporaryDirectory(prefix="mahoro-utun-") as directory:
         home = Path(directory)
         config, log, fallback = home / "config.json", home / "daemon.log", home / "fallback.log"
@@ -141,20 +160,29 @@ def run(label, binary, owner=None):
             name = owner[0] if owner else state["device"]
             assert re.fullmatch(r"utun\d+", name), state
             assert state.get("file-descriptor", 0) == fd and state["mtu"] == 1600, state
-            assert not state["auto-route"] and not state["auto-detect-interface"], state
+            assert state["auto-route"] == automatic and state["auto-detect-interface"] == automatic, state
             if owner:
                 assert state["device"] == "fixture" and f"{name}(fd={fd})" in log.read_text(), state
             else:
                 assert name not in before, name
             # The reference finishes provider startup after announcing the TUN.
             time.sleep(0.2)
-            exercise(name, 1552 if owner else 1600)
+            if automatic:
+                assert route_interface(PEER) == route_interface(INCLUDED) == name
+                assert route_interface(EXCLUDED) == previous[EXCLUDED]
+                assert route_interface("default") == previous["default"]
+                expected = "default interface changed by monitor, => " + previous["default"]
+                wait_for(lambda: expected in log.read_text(), "default interface notification")
+            exercise(name, 1552 if owner else 1600, automatic)
             controller(port, {"enable": False})
             assert not controller(port)["enable"]
             if owner:
                 assert name in interfaces(), "daemon closed caller's interface"
             else:
                 wait_for(lambda: name not in interfaces(), "daemon to release its utun")
+            if automatic:
+                for dst, expected in previous.items():
+                    assert route_interface(dst) == expected, dst
             assert not fallback.exists() or not fallback.read_bytes(), "Front Door used its fallback"
         except Exception:
             print(log.read_text(), file=sys.stderr, flush=True)
@@ -168,7 +196,7 @@ def run(label, binary, owner=None):
                     process.kill()
                     process.wait()
                     raise
-    kind = "inherited" if owner else "created"
+    kind = "inherited" if owner else "automatic" if automatic else "created"
     print(f"{label} {kind} utun passed MTU, TCP/UDP DNS, controller and teardown", flush=True)
 
 
@@ -181,7 +209,7 @@ def main():
     if sys.platform != "darwin" or os.geteuid() != 0:
         raise SystemExit("requires a disposable macOS runner and sudo")
     current = command("/sbin/ifconfig", "-a")
-    if LOCAL in current or PEER in current:
+    if "198.19.253." in current:
         raise SystemExit("test subnet is already in use")
     binaries = [("go", args.original), ("native", args.build), ("front", args.front_door)]
     for label, binary in binaries:
@@ -189,6 +217,8 @@ def main():
     for label, binary in binaries:
         with adopted_interface() as owner:
             run(label, binary.resolve(), owner)
+    for label, binary in binaries:
+        run(label, binary.resolve(), automatic=True)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,22 @@
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
 pub mod auto_detect;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod auto_route;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+mod route_prefixes;
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub use route_prefixes::apple_routes;
 
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};

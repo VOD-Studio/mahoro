@@ -1,4 +1,4 @@
-//! The top-level and named TUN listeners and their Linux network state.
+//! The top-level and named TUN listeners and their platform network state.
 
 #[cfg(target_os = "linux")]
 mod nft;
@@ -32,17 +32,23 @@ use mahoro_core::config::{
     DEFAULT_TUN_DEVICE, DEFAULT_TUN_MTU, NamedTunConfig, RawConfig, RawTun, check_dns_mode,
     parse_dns_hijack, tun_inet4_address,
 };
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use mahoro_inbound::tun::InstalledRoutes as TunRouting;
 use mahoro_inbound::tun::{Congestion, CurrentTunnel, TunListener, TunOptions};
 use mahoro_inbound::tunnel::TunnelRoute;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use mahoro_net::dialer::TunDialMark;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+use mahoro_net::interfaces::auto_detect::InterfaceMonitor;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use mahoro_net::interfaces::{
-    auto_detect::InterfaceMonitor,
-    auto_route::{
-        TunRedirectMarks, TunRouteIndices, TunRouteMode, TunRouteOptions, TunRouteTable, TunRoutes,
-        TunRuleSelectors,
-    },
+use mahoro_net::interfaces::auto_route::{
+    TunRedirectMarks, TunRouteIndices, TunRouteMode, TunRouteOptions, TunRouteTable, TunRoutes,
+    TunRuleSelectors,
 };
 #[cfg(target_os = "linux")]
 use resolved_dns::ResolvedDns;
@@ -191,11 +197,21 @@ impl NamedTunListeners {
 }
 
 struct TunRuntime {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
     routing: Option<TunRouting>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     redirect: Option<redirect::Redirect>,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
     interface_monitor: Option<InterfaceMonitor>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     _dial_mark: Option<TunDialMark>,
@@ -254,7 +270,12 @@ impl TunRuntime {
             &options,
             Arc::new(move || active.borrow().running.tunnel.clone()),
         )?;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        ))]
         let (routing, interface_monitor) = {
             let monitor = if tun.auto_route || tun.auto_detect_interface {
                 let active = live.clone();
@@ -294,8 +315,13 @@ impl TunRuntime {
             } else {
                 None
             };
-            let routing = if tun.file_descriptor == 0 {
-                match TunRouting::start(
+            let routing = if tun.file_descriptor == 0
+                && (tun.auto_route || cfg!(any(target_os = "linux", target_os = "android")))
+            {
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                let setup = install_apple_routes(&listener, &options, tun);
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let setup = TunRouting::start(
                     &listener,
                     &options,
                     tun,
@@ -303,7 +329,8 @@ impl TunRuntime {
                     marks,
                     #[cfg(target_os = "android")]
                     monitor.as_ref(),
-                ) {
+                );
+                match setup {
                     Ok(routing) => Some(routing),
                     Err(error) => {
                         if let Some(monitor) = monitor {
@@ -358,9 +385,19 @@ impl TunRuntime {
             tun.dns_mode,
         );
         let active = Self {
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            ))]
             routing,
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            ))]
             interface_monitor,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             _dial_mark: dial_mark,
@@ -380,7 +417,14 @@ impl TunRuntime {
         if let Some(routing) = self.routing {
             routing.close().await;
         }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        drop(self.routing);
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        ))]
         if let Some(monitor) = self.interface_monitor {
             monitor.close().await;
         }
@@ -478,6 +522,22 @@ fn duplicate_descriptor(fd: i64) -> std::io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn install_apple_routes(
+    listener: &TunListener,
+    options: &TunOptions,
+    tun: &RawTun,
+) -> std::io::Result<TunRouting> {
+    let (include, exclude) = tun_route_prefixes(tun)?;
+    let routes = mahoro_net::interfaces::apple_routes(
+        &options.inet4_address,
+        &options.inet6_address,
+        &include,
+        &exclude,
+    );
+    listener.install_routes(routes)
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 struct TunRouting {
     #[cfg(target_os = "linux")]
@@ -573,16 +633,7 @@ impl TunRouting {
                 table: TunRouteTable::new(tun.iproute2_table_index)?,
             }
         };
-        let include = route_prefixes([
-            &tun.route_address,
-            &tun.inet4_route_address,
-            &tun.inet6_route_address,
-        ])?;
-        let exclude = route_prefixes([
-            &tun.route_exclude_address,
-            &tun.inet4_route_exclude_address,
-            &tun.inet6_route_exclude_address,
-        ])?;
+        let (include, exclude) = tun_route_prefixes(tun)?;
         TunRoutes::install(
             listener.index(),
             listener.name(),
@@ -728,7 +779,32 @@ fn number_ranges<T: Copy>(
     Ok(result)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+fn tun_route_prefixes(tun: &RawTun) -> std::io::Result<(Vec<IpNet>, Vec<IpNet>)> {
+    let include = route_prefixes([
+        &tun.route_address,
+        &tun.inet4_route_address,
+        &tun.inet6_route_address,
+    ])?;
+    let exclude = route_prefixes([
+        &tun.route_exclude_address,
+        &tun.inet4_route_exclude_address,
+        &tun.inet6_route_exclude_address,
+    ])?;
+    Ok((include, exclude))
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
 fn route_prefixes(fields: [&[String]; 3]) -> std::io::Result<Vec<IpNet>> {
     fields
         .into_iter()
@@ -887,12 +963,13 @@ pub(crate) fn ensure_supported(tun: &RawTun, raw: &RawConfig) -> Result<(), Stri
     if platform_error(tun).is_some() {
         return Ok(());
     }
-    let inherited_apple =
-        cfg!(any(target_os = "macos", target_os = "ios")) && tun.file_descriptor != 0;
-    let manual = !tun.auto_route
+    let apple = cfg!(any(target_os = "macos", target_os = "ios"))
+        && (tun.file_descriptor != 0 || matches!(tun.dns_mode.as_str(), "" | "disabled"));
+    let windows = cfg!(windows)
+        && !tun.auto_route
         && !tun.auto_detect_interface
         && matches!(tun.dns_mode.as_str(), "" | "disabled");
-    if !cfg!(any(target_os = "linux", target_os = "android")) && !inherited_apple && !manual {
+    if !cfg!(any(target_os = "linux", target_os = "android")) && !apple && !windows {
         return Err("TUN is unavailable on this platform".to_owned());
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]

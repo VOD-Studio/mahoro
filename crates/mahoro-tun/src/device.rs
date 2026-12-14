@@ -59,6 +59,23 @@ pub struct TunDevice {
     drivers: JoinSet<io::Result<()>>,
 }
 
+/// The routes installed on this utun. Retain the device until they are
+/// removed so partial setup, cancellation and normal shutdown share cleanup.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub struct InstalledRoutes {
+    device: xtun::Device,
+    routes: Vec<(IpNet, IpAddr)>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+impl Drop for InstalledRoutes {
+    fn drop(&mut self) {
+        for (network, gateway) in self.routes.drain(..).rev() {
+            let _ = self.device.remove_route(network, Some(gateway));
+        }
+    }
+}
+
 impl TunDevice {
     /// Creates the interface, brings it up with its addresses and starts the stack on it.
     pub fn open(config: &DeviceConfig) -> io::Result<Self> {
@@ -166,6 +183,24 @@ impl TunDevice {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn index(&self) -> u32 {
         self.device.index()
+    }
+
+    /// Install the host routes associated with this device.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub fn install_routes(&self, routes: Vec<(IpNet, IpAddr)>) -> io::Result<InstalledRoutes> {
+        let mut installed = InstalledRoutes {
+            device: self.device.clone(),
+            routes: Vec::with_capacity(routes.len()),
+        };
+        for (prefix, gateway) in routes {
+            self.device
+                .add_route(prefix, Some(gateway))
+                .map_err(|error| {
+                    io::Error::new(error.kind(), format!("add route: {prefix}: {error}"))
+                })?;
+            installed.routes.push((prefix, gateway));
+        }
+        Ok(installed)
     }
 
     /// Takes every TCP connection the host opens through the interface.

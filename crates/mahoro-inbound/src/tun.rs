@@ -24,6 +24,8 @@ use mahoro_dns::{SystemDnsBlacklist, server::relay_dns_message};
 use mahoro_net::dialer::IcmpSocket;
 use mahoro_transport::socks5::SocksAddr;
 pub use mahoro_tun::device::Congestion;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub use mahoro_tun::device::InstalledRoutes;
 use mahoro_tun::device::{
     Datagram, DeviceConfig, Ping, Pings, TcpListener, TcpStream, TunDevice, UdpSocket,
 };
@@ -156,6 +158,12 @@ impl TunListener {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn index(&self) -> u32 {
         self.device.index()
+    }
+
+    /// Install routes only on a listener-created interface.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub fn install_routes(&self, routes: Vec<(IpNet, IpAddr)>) -> io::Result<InstalledRoutes> {
+        self.device.install_routes(routes)
     }
 
     /// Stops routing, ends the connections it accepted and closes its device handle.

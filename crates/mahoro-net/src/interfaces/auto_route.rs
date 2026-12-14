@@ -2,7 +2,6 @@
 
 #[cfg(any(target_os = "android", test))]
 pub mod android;
-mod prefixes;
 mod uid;
 
 use std::io;
@@ -23,6 +22,8 @@ use netlink_packet_route::rule::{
 };
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};
+
+use super::route_prefixes::route_destinations;
 
 const DEFAULT_TABLE: u32 = 2022;
 const DEFAULT_RULE_INDEX: u32 = 9000;
@@ -202,7 +203,7 @@ impl TunRoutes {
                 } else {
                     next_address_on_link(address)
                 };
-                prefixes::route_destinations(ipv4, include, exclude)
+                route_destinations(ipv4, include, exclude)
                     .into_iter()
                     .map(move |destination| (destination, gateway))
             });

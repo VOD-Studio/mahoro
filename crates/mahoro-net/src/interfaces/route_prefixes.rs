@@ -1,8 +1,55 @@
-//! The private-table destinations produced from static TUN prefixes.
+//! The route destinations produced from static TUN prefixes.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::{IpNet, IpSubnets, Ipv4Subnets, Ipv6Subnets};
+
+/// Build the route and gateway pairs used by an automatically routed utun.
+/// Explicit destinations also route the device subnet. Without a configured
+/// destination the gateway used for the system default must remain reachable.
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+pub fn apple_routes(
+    inet4: &[IpNet],
+    inet6: &[IpNet],
+    include: &[IpNet],
+    exclude: &[IpNet],
+) -> Vec<(IpNet, IpAddr)> {
+    let mut routes = Vec::new();
+    for (v4, addresses) in [(true, inet4), (false, inet6)] {
+        let Some(first) = addresses.first() else {
+            continue;
+        };
+        let mut selected: Vec<IpNet> = include
+            .iter()
+            .copied()
+            .filter(|prefix| prefix.addr().is_ipv4() == v4)
+            .collect();
+        if selected.is_empty() {
+            // Eight progressively broader prefixes leave 0/8 and 0000::/8
+            // uncovered, matching sing-tun's Darwin default split.
+            let (start, end) = if v4 {
+                (1_u128 << 24, u128::from(u32::MAX))
+            } else {
+                (1_u128 << 120, u128::MAX)
+            };
+            selected.extend(subnets(v4, start, end));
+        } else {
+            // The pinned implementation uses <32 for both families.
+            selected.extend(
+                addresses
+                    .iter()
+                    .filter(|prefix| prefix.prefix_len() < 32)
+                    .map(IpNet::trunc),
+            );
+        }
+        routes.extend(
+            route_destinations(v4, &selected, exclude)
+                .into_iter()
+                .map(|net| (net, first.addr())),
+        );
+    }
+    routes
+}
 
 pub(super) fn route_destinations(ipv4: bool, include: &[IpNet], exclude: &[IpNet]) -> Vec<IpNet> {
     let mut included: Vec<_> = include
@@ -80,6 +127,37 @@ fn subnets(ipv4: bool, first: u128, last: u128) -> IpSubnets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apple_split_defaults_keep_the_original_gateway_and_use_local_tun_addresses() {
+        let v4 = "198.19.253.1/30".parse().unwrap();
+        let v6 = "fd00:4321::1/126".parse().unwrap();
+        let routes = apple_routes(&[v4], &[v6], &[], &[]);
+        assert_eq!(routes.len(), 16);
+        assert_eq!(routes[0], ("1.0.0.0/8".parse().unwrap(), v4.addr()));
+        assert_eq!(routes[7], ("128.0.0.0/1".parse().unwrap(), v4.addr()));
+        assert_eq!(routes[8], ("100::/8".parse().unwrap(), v6.addr()));
+        assert_eq!(routes[15], ("8000::/1".parse().unwrap(), v6.addr()));
+    }
+
+    #[test]
+    fn apple_custom_routes_include_the_ipv4_subnet_and_subtract_exclusions() {
+        let v4 = "198.19.253.1/30".parse().unwrap();
+        let v6 = "fd00:4321::1/126".parse().unwrap();
+        let include = [
+            "198.19.253.8/30".parse().unwrap(),
+            "fd00:cafe::/64".parse().unwrap(),
+        ];
+        let exclude = ["198.19.253.10/31".parse().unwrap()];
+        assert_eq!(
+            apple_routes(&[v4], &[v6], &include, &exclude),
+            vec![
+                (v4.trunc(), v4.addr()),
+                ("198.19.253.8/31".parse().unwrap(), v4.addr()),
+                (include[1], v6.addr()),
+            ]
+        );
+    }
 
     #[test]
     fn subtraction_keeps_only_available_addresses_at_family_boundaries() {
