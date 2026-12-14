@@ -19,7 +19,7 @@ use axum_server::accept::Accept;
 use mahoro_common::constant::LogLevel;
 use mahoro_core::config::{
     GlobalShadowsocksConfig, GlobalVmessConfig, NamedProxyConfig, NamedProxyProtocol,
-    NamedShadowQuic, ShadowTls,
+    NamedShadowQuic, RawConfig, ShadowTls,
 };
 use mahoro_inbound::anytls::AnyTlsService;
 use mahoro_inbound::http::handle_http_route;
@@ -368,13 +368,14 @@ impl ProxyListeners {
     pub(super) async fn update(
         &mut self,
         listeners: Vec<NamedProxyConfig>,
+        settings: &Arc<RawConfig>,
         live: watch::Receiver<Arc<Live>>,
         home: &Path,
         udp_sessions: &SocksUdpSessions,
         logs: &mpsc::Sender<(LogLevel, String)>,
     ) {
         let mut desired = HashSet::with_capacity(listeners.len());
-        let options = live.borrow().running.raw.tcp_listen_options();
+        let options = settings.tcp_listen_options();
         'listeners: for config in listeners {
             let name = &config.listener.name;
             desired.insert(name.clone());
@@ -409,7 +410,7 @@ impl ProxyListeners {
                         Err(error) => {
                             let message = format!("Listener {name} listen err: {error}");
                             if let Err(error) = logs.try_send((LogLevel::Error, message))
-                                && live.borrow().running.raw.log_level != LogLevel::Silent
+                                && settings.log_level != LogLevel::Silent
                             {
                                 crate::log_line("error", &error.into_inner().1);
                             }
@@ -627,6 +628,7 @@ impl ProxyListeners {
                         });
                         tokio::spawn(serve(
                             listener,
+                            settings.clone(),
                             active.config.clone(),
                             auth.clone(),
                             live.clone(),
@@ -683,7 +685,13 @@ impl ProxyListeners {
                         }
                     }
                     (BoundListener::Udp(socket), None, _) if active.config.hysteria2.is_some() => {
-                        match hysteria2::spawn(socket, active.config.clone(), live.clone(), home) {
+                        match hysteria2::spawn(
+                            socket,
+                            active.config.clone(),
+                            live.clone(),
+                            home,
+                            &settings.tls.custom_certificates,
+                        ) {
                             Ok((task, close)) => {
                                 stop = Some(close);
                                 task
@@ -998,6 +1006,7 @@ async fn serve_global_vmess(
 
 async fn serve(
     listener: TcpListener,
+    listener_config: Arc<RawConfig>,
     config: Arc<NamedProxyConfig>,
     auth: Authentication,
     live: watch::Receiver<Arc<Live>>,
@@ -1010,7 +1019,6 @@ async fn serve(
             || matches!(&auth, Authentication::TrustTunnel(_)))
         .then(|| watch::channel(()))
         .unzip();
-    let listener_config = live.borrow().running.raw.clone();
     let managed = stop.is_some();
     let mut connections = JoinSet::new();
     loop {

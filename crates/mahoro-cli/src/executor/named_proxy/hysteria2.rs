@@ -23,6 +23,7 @@ pub(super) fn spawn(
     config: Arc<NamedProxyConfig>,
     live: watch::Receiver<Arc<Live>>,
     home: &Path,
+    roots: &[String],
 ) -> io::Result<(JoinHandle<()>, oneshot::Sender<()>)> {
     let options = config
         .hysteria2
@@ -94,7 +95,7 @@ pub(super) fn spawn(
     let users = config.users.as_deref().unwrap_or_default();
     let (server, realm) = if options.realm.enabled {
         let options = &options.realm;
-        let (control, reload) = realm::control(options, live.clone(), home)?;
+        let (control, reload) = realm::control(options, live.clone(), home, roots)?;
         let (server, socket) = Server::bind_realm(socket, tls, server_options, users)?;
         let listener = realm::Listener::new(
             config.listener.name.clone(),

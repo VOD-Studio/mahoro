@@ -24,6 +24,7 @@ pub(super) fn control(
     options: &Hysteria2RealmOptions,
     live: watch::Receiver<Arc<Live>>,
     home: &Path,
+    roots: &[String],
 ) -> io::Result<(ControlClient, Option<CertificateReload>)> {
     if options.server_url.is_empty() {
         return Err(io::Error::other("control server URL is required"));
@@ -34,8 +35,8 @@ pub(super) fn control(
     if options.stun_servers.is_empty() {
         return Err(io::Error::other("at least one STUN server is required"));
     }
-    let roots = live.borrow().running.raw.tls.custom_certificates.clone();
-    let (tls, reload) = tls::load_realm_client(home, options, roots).map_err(io::Error::other)?;
+    let (tls, reload) =
+        tls::load_realm_client(home, options, roots.to_vec()).map_err(io::Error::other)?;
     let proxy = options.proxy.clone();
     let control = ControlClient::new(
         &options.server_url,

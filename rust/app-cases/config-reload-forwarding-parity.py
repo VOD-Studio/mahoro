@@ -95,7 +95,7 @@ def udp_probe(client, listener, target, payload):
     return "echo"
 
 
-def verify(binary, *, check_rollback=False, front_door=False):
+def verify(binary, *, front_door=False):
     control, mixed = ctl["free_ports"](2)
     initial = {
         "mixed-port": mixed,
@@ -160,23 +160,44 @@ def verify(binary, *, check_rollback=False, front_door=False):
         with ExitStack() as recovered_association:
             recovered_udp = udp_client(recovered_association, mixed)
             assert udp_probe(recovered_udp, mixed, target_udp, b"after") == "echo"
-        if check_rollback:
-            with socket.socket() as occupied:
-                occupied.bind((LOOPBACK, 0))
-                occupied.listen()
-                conflict = json.dumps(initial | {"mixed-port": occupied.getsockname()[1]})
-                status, _, failure = ctl["request"](
-                    control, "PUT", "/configs?force=true", {"payload": conflict}, timeout=5,
-                )
-                assert status == 400 and "listen" in failure["message"], (binary, status, failure)
+        def check_forwarding(expected, marker):
             assert tcp_echo(previous_tcp) == "echo"
             with ctl["proxy_client"](mixed, target_tcp, "socks5") as restored_tcp:
                 assert tcp_echo(restored_tcp) == "echo"
-                tcp_route(control, restored_tcp, "After")
+                tcp_route(control, restored_tcp, expected)
             with ExitStack() as restored_association:
                 restored_udp = udp_client(restored_association, mixed)
-                assert udp_probe(restored_udp, mixed, target_udp, b"after failed bind") == "echo"
-            print(f"{binary}: failed listener bind restored forwarding on the active config", flush=True)
+                assert udp_probe(restored_udp, mixed, target_udp, marker) == "echo"
+
+        with socket.socket() as occupied:
+            occupied.bind((LOOPBACK, 0))
+            occupied.listen()
+            conflict = initial | {"mixed-port": occupied.getsockname()[1]}
+            invalid = json.dumps(conflict | {"listeners": [{"name": "missing-type"}]})
+            status, _, failure = ctl["request"](
+                control, "PUT", "/configs?force=true", {"payload": invalid}, timeout=5,
+            )
+            assert status == 400 and "missing type" in failure["message"], (binary, status, failure)
+            check_forwarding("After", b"after rejected configuration")
+
+            # A valid config still takes effect when Mixed cannot bind. Its
+            # established streams survive but it accepts no new connections.
+            status, _, result = ctl["request"](
+                control, "PUT", "/configs?force=true", {"payload": json.dumps(conflict)}, timeout=5,
+            )
+            assert status == 204, (binary, status, result)
+            assert ctl["request"](control, "GET", "/configs")[2]["mixed-port"] == 0
+            assert tcp_echo(previous_tcp) == "echo"
+            with socket.socket() as probe:
+                probe.settimeout(1)
+                assert probe.connect_ex((LOOPBACK, mixed)) != 0
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.bind((LOOPBACK, mixed))
+
+        status, _, result = ctl["request"](control, "PATCH", "/configs", {"mixed-port": mixed})
+        assert status == 204, (binary, status, result)
+        check_forwarding("Before", b"after failed bind and recovery")
+        print(f"{binary}: rejected configuration kept old routes, bind failure applied new routes", flush=True)
         if front_door:
             assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
@@ -198,9 +219,9 @@ def main():
     args = parser.parse_args()
     verify(args.original)
     if not args.reference_only:
-        verify(args.build, check_rollback=True)
+        verify(args.build)
         if args.front_door:
-            verify(args.front_door, check_rollback=True, front_door=True)
+            verify(args.front_door, front_door=True)
 
 
 if __name__ == "__main__":

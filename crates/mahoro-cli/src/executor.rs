@@ -36,11 +36,12 @@ use tokio::time::{Instant, MissedTickBehavior};
 #[cfg(target_os = "linux")]
 use crate::firewall::Firewall;
 
+mod listeners;
 mod named_proxy;
 mod service_ports;
 mod tun;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Inbound {
     Http,
     Socks,
@@ -89,7 +90,6 @@ impl ConfigSource {
 
 struct Live {
     running: RunningConfig,
-    addresses: BTreeMap<SocketAddr, Inbound>,
     auth: Option<AuthStore>,
     allowed: Vec<IpRange>,
     denied: Vec<IpRange>,
@@ -98,19 +98,15 @@ struct Live {
 }
 
 impl Live {
-    async fn new(mut raw: RawConfig, tunnel: Arc<Tunnel>) -> Result<Self, String> {
-        let addresses = inbound_addresses(&mut raw).await?;
+    fn new(raw: impl Into<Arc<RawConfig>>, tunnel: Arc<Tunnel>) -> Result<Self, String> {
+        let raw = raw.into();
         let sniffing_configured = raw.sniffer.enable;
         let auth = AuthStore::from_entries(raw.authentication.iter().map(String::as_str));
         let allowed = prefixes(&raw.lan_allowed_ips)?;
         let denied = prefixes(&raw.lan_disallowed_ips)?;
         let skip_auth = prefixes(&raw.skip_auth_prefixes)?;
         Ok(Self {
-            running: RunningConfig {
-                raw: Arc::new(raw),
-                tunnel,
-            },
-            addresses,
+            running: RunningConfig { raw, tunnel },
             auth: (!auth.is_empty()).then_some(auth),
             allowed,
             denied,
@@ -124,36 +120,6 @@ impl Live {
         self.allowed.iter().any(|range| range.contains(ip))
             && !self.denied.iter().any(|range| range.contains(ip))
     }
-
-    fn listener_keys(&self) -> impl Iterator<Item = ListenerKey> + '_ {
-        self.addresses.iter().flat_map(|(&address, &kind)| {
-            let tcp = ListenerKey {
-                address,
-                transport: ListenerTransport::Tcp,
-                mode: kind.socket_mode(),
-            };
-            let udp = ListenerKey {
-                address,
-                transport: ListenerTransport::Udp,
-                mode: kind.socket_mode(),
-            };
-            std::iter::once(tcp).chain(kind.serves_udp().then_some(udp))
-        })
-    }
-
-    fn clear_failed_transparent_tcp(&mut self, key: ListenerKey) -> bool {
-        if key.transport != ListenerTransport::Tcp || key.mode == ListenerSocket::Regular {
-            return false;
-        }
-        self.addresses.remove(&key.address);
-        let raw = Arc::make_mut(&mut self.running.raw);
-        if key.mode == ListenerSocket::Redir {
-            raw.redir_port = 0;
-        } else {
-            raw.tproxy_port = 0;
-        }
-        true
-    }
 }
 
 fn prefixes(values: &[String]) -> Result<Vec<IpRange>, String> {
@@ -166,54 +132,6 @@ fn prefixes(values: &[String]) -> Result<Vec<IpRange>, String> {
                 .map_err(|_| "Body invalid".to_owned())
         })
         .collect()
-}
-
-async fn inbound_addresses(raw: &mut RawConfig) -> Result<BTreeMap<SocketAddr, Inbound>, String> {
-    let mut addresses = BTreeMap::new();
-    for (requested, role, label) in [
-        (&mut raw.port, Inbound::Http, "HTTP"),
-        (&mut raw.socks_port, Inbound::Socks, "SOCKS"),
-        (&mut raw.mixed_port, Inbound::Mixed, "Mixed(http+socks)"),
-        (&mut raw.redir_port, Inbound::Redir, "Redir"),
-        (&mut raw.tproxy_port, Inbound::TProxy, "TProxy"),
-    ] {
-        let Ok(port) = u16::try_from(*requested) else {
-            // As with a failed transparent bind, report no live port to the
-            // controller and keep binding the other listeners.
-            crate::log_line(
-                "error",
-                &format!(
-                    "Start {label} server error: listen tcp: address {requested}: invalid port"
-                ),
-            );
-            *requested = 0;
-            continue;
-        };
-        if port == 0 {
-            continue;
-        }
-        let ip = if !raw.allow_lan {
-            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-        } else if matches!(raw.bind_address.as_str(), "" | "*") {
-            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-        } else {
-            let host = raw
-                .bind_address
-                .trim_start_matches('[')
-                .trim_end_matches(']');
-            tokio::net::lookup_host((host, 0))
-                .await
-                .map_err(|e| format!("bind-address {host}: {e}"))?
-                .next()
-                .ok_or_else(|| format!("no address for {host}"))?
-                .ip()
-        };
-        let addr = SocketAddr::new(ip, port);
-        if addresses.insert(addr, role).is_some() {
-            return Err(format!("multiple inbound listeners use {addr}"));
-        }
-    }
-    Ok(addresses)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -309,6 +227,7 @@ impl BoundListener {
     fn spawn(
         self,
         key: ListenerKey,
+        kind: Inbound,
         live: watch::Receiver<Arc<Live>>,
         udp_sessions: &SocksUdpSessions,
     ) -> JoinHandle<()> {
@@ -331,16 +250,15 @@ impl BoundListener {
             return self.spawn_forwarding(target, live, udp_sessions, key.to_string());
         }
         match self {
-            Self::Tcp(listener) => listener_task(listener, key.address, live),
+            Self::Tcp(listener) => listener_task(listener, key.address, kind, live),
             Self::Udp(socket) => {
                 let udp_sessions = udp_sessions.clone();
                 tokio::spawn(async move {
                     let result = udp_sessions
                         .serve(socket, |peer| {
                             let live = live.borrow();
-                            let kind = *live.addresses.get(&key.address)?;
                             // The standard mixed port shares the SOCKS UDP inbound name.
-                            (kind.serves_udp() && live.accepts(peer.ip())).then(|| {
+                            live.accepts(peer.ip()).then(|| {
                                 (
                                     Inbound::Socks.name().to_string(),
                                     live.running.tunnel.clone(),
@@ -393,6 +311,7 @@ impl BoundListener {
 fn listener_task(
     listener: TcpListener,
     address: SocketAddr,
+    kind: Inbound,
     live: watch::Receiver<Arc<Live>>,
 ) -> JoinHandle<()> {
     let listener_config = live.borrow().running.raw.clone();
@@ -407,9 +326,6 @@ fn listener_task(
                 }
             };
             let live = live.borrow().clone();
-            let Some(kind) = live.addresses.get(&address).copied() else {
-                continue;
-            };
             let ip = peer.ip().to_canonical();
             if !live.accepts(ip) {
                 continue;
@@ -453,6 +369,7 @@ fn listener_task(
 
 struct ListenerTask {
     task: JoinHandle<()>,
+    kind: Inbound,
     options: TcpListenOptions,
 }
 
@@ -879,38 +796,7 @@ impl Executor {
         let tunnel = Tunnel::from_validated_config_at(&config, Some(cache.clone()), stats, &home)?;
         tunnel.set_outbound_logger(outbound_logs.clone());
         tunnel.initialize_providers().await;
-        let mut live = Live::new(config.raw, tunnel).await?;
-        let initial_routing_mark = live.running.raw.effective_routing_mark();
-        let options = live.running.raw.tcp_listen_options();
-        let mut pending = Vec::new();
-        let keys: Vec<_> = live.listener_keys().collect();
-        for key in keys {
-            if !live.addresses.contains_key(&key.address) {
-                continue;
-            }
-            match BoundListener::bind(key, 0, options) {
-                Ok(listener) => pending.push((key, listener)),
-                Err(error) if key.optional_udp() => eprintln!("listen {key}: {error}"),
-                Err(error) if live.clear_failed_transparent_tcp(key) => {
-                    eprintln!("listen {key}: {error}")
-                }
-                Err(error) => return Err(format!("listen {key}: {error}")),
-            }
-        }
-        if live.running.raw.effective_routing_mark() != initial_routing_mark {
-            live.running
-                .tunnel
-                .apply_runtime_settings(&live.running.raw);
-        }
-        #[cfg(target_os = "linux")]
-        let firewall = {
-            let firewall = Firewall::default();
-            firewall
-                .configure(&live.running.raw)
-                .await
-                .map_err(firewall_error)?;
-            firewall
-        };
+        let live = Live::new(config.raw, tunnel)?;
         let (sender, rx) = watch::channel(Arc::new(live));
         let sender = Arc::new(sender);
         Self::bind_dns_service(&sender.borrow().running.tunnel, &sender);
@@ -923,27 +809,38 @@ impl Executor {
                 .persistent_fakeip_ranges(),
         );
         let udp_sessions = SocksUdpSessions::default();
-        let listeners = pending
-            .into_iter()
-            .map(|(key, listener)| {
-                let task = listener.spawn(key, rx.clone(), &udp_sessions);
-                (key, ListenerTask { task, options })
-            })
-            .collect();
         let mut dns = DnsListeners::default();
         dns.update(rx.clone()).await;
+        let mut raw = sender.borrow().running.raw.clone();
         let mut named_proxy = named_proxy::ProxyListeners::default();
         named_proxy
             .update(
                 config.named_proxy,
+                &raw,
                 rx.clone(),
                 &home,
                 &udp_sessions,
                 &outbound_logs,
             )
             .await;
+        let mut listeners = ListenerTasks::new();
+        let pending =
+            listeners::ListenerChanges::prepare(&mut listeners, &mut raw, &outbound_logs).await;
+        if !Arc::ptr_eq(&raw, &sender.borrow().running.raw) {
+            let running = sender.borrow().running.clone();
+            if running.raw.effective_routing_mark() != raw.effective_routing_mark() {
+                running.tunnel.apply_runtime_settings(&raw);
+            }
+            sender.send_replace(Arc::new(Live::new(raw.clone(), running.tunnel)?));
+        }
+        #[cfg(target_os = "linux")]
+        let firewall = {
+            let firewall = Firewall::default();
+            firewall.configure(&raw).await.map_err(firewall_error)?;
+            firewall
+        };
+        pending.start(&mut listeners, rx.clone(), &udp_sessions);
         let mut global_shadowsocks = named_proxy::GlobalShadowsocks::default();
-        let raw = sender.borrow().running.raw.clone();
         global_shadowsocks
             .update(&raw.ss_config, rx.clone(), &udp_sessions)
             .await;
@@ -1018,9 +915,10 @@ impl Executor {
                 if let Some(tuic_patch) = tuic_patch {
                     tuic_patch.apply_to(&mut raw.tuic_server);
                 }
-                let mut live = Live::new(raw, old.tunnel.clone()).await?;
+                let mut live = Live::new(raw, old.tunnel.clone())?;
                 live.sniffing_configured = configured;
-                self.replace_listeners(&mut listeners, live, false).await?;
+                self.replace_listeners(&mut listeners, live, false, true)
+                    .await?;
                 self.update_global_proxies().await;
                 if tun_patched {
                     self.update_tun().await;
@@ -1110,20 +1008,25 @@ impl Executor {
         forwarding.allow_internal();
         tunnel.initialize_providers().await;
         Self::bind_dns_service(&tunnel, &self.live);
-        let live = Live::new(config.raw, tunnel).await?;
-        self.replace_listeners(listeners, live, true).await?;
+        let live = Live::new(config.raw, tunnel)?;
+        // Wait for transactional firewall changes before mutating named
+        // listeners. Ordinary reloads apply named listeners first, matching
+        // updateListeners, even when no top-level ports will be changed.
+        let firewall = cfg!(target_os = "linux")
+            && (old.raw.iptables.enable || live.running.raw.iptables.enable);
+        let named = if firewall {
+            Some(config.named_proxy)
+        } else {
+            self.update_named_proxies(config.named_proxy, &live.running.raw)
+                .await;
+            None
+        };
+        self.replace_listeners(listeners, live, true, reload_global_proxies)
+            .await?;
         self.dns.lock().await.update(self.live.subscribe()).await;
-        self.named_proxy
-            .lock()
-            .await
-            .update(
-                config.named_proxy,
-                self.live.subscribe(),
-                &self.home,
-                &self.udp_sessions,
-                &self.outbound_logs,
-            )
-            .await;
+        if let Some(named) = named {
+            self.update_named_proxies(named, &self.current().raw).await;
+        }
         if reload_global_proxies {
             self.update_global_proxies().await;
         }
@@ -1157,6 +1060,25 @@ impl Executor {
         tunnel.set_dns_service(move || {
             Some(live.upgrade()?.borrow().running.tunnel.resolver().clone())
         });
+    }
+
+    async fn update_named_proxies(
+        &self,
+        listeners: Vec<mahoro_core::config::NamedProxyConfig>,
+        settings: &Arc<RawConfig>,
+    ) {
+        self.named_proxy
+            .lock()
+            .await
+            .update(
+                listeners,
+                settings,
+                self.live.subscribe(),
+                &self.home,
+                &self.udp_sessions,
+                &self.outbound_logs,
+            )
+            .await;
     }
 
     async fn update_global_proxies(&self) {
@@ -1310,71 +1232,21 @@ impl Executor {
         tasks: &mut ListenerTasks,
         mut live: Live,
         rebuild: bool,
+        replace_ports: bool,
     ) -> Result<(), String> {
-        let mut pending = Vec::new();
-        let mut stopped = Vec::new();
-        let mut failure = None;
         let initial_routing_mark = live.running.raw.effective_routing_mark();
-        let options = live.running.raw.tcp_listen_options();
-        let mut keys: std::collections::BTreeSet<_> = live.listener_keys().collect();
-        let added = keys
-            .iter()
-            .copied()
-            .filter(|key| !tasks.contains_key(key))
-            .collect::<Vec<_>>();
-        for key in added {
-            if !keys.contains(&key) {
-                continue;
-            }
-            let overlapping: Vec<_> = tasks
-                .keys()
-                .filter(|old| {
-                    !keys.contains(old)
-                        && old.transport == key.transport
-                        && old.address.port() == key.address.port()
-                        && (old.address == key.address
-                            || old.address.ip().is_unspecified()
-                            || key.address.ip().is_unspecified())
-                })
-                .copied()
-                .collect();
-            for old in overlapping {
-                if let Some(task) = tasks.remove(&old) {
-                    task.task.abort();
-                    let _ = task.task.await;
-                    stopped.push((old, task.options));
-                }
-            }
-            match BoundListener::bind(key, 0, options) {
-                Ok(listener) => pending.push((key, listener)),
-                Err(error) if key.optional_udp() => eprintln!("listen {key}: {error}"),
-                Err(error) if live.clear_failed_transparent_tcp(key) => {
-                    keys.retain(|desired| desired.address != key.address);
-                    eprintln!("listen {key}: {error}");
-                }
-                Err(error) => {
-                    failure = Some(format!("listen {key}: {error}"));
-                    break;
-                }
-            }
-        }
-        #[cfg(target_os = "linux")]
-        if failure.is_none() {
-            failure = self
-                .firewall
-                .configure(&live.running.raw)
+        let pending = if replace_ports {
+            listeners::ListenerChanges::prepare(tasks, &mut live.running.raw, &self.outbound_logs)
                 .await
-                .err()
-                .map(firewall_error);
-        }
-        if let Some(error) = failure {
-            drop(pending);
-            for (old, options) in stopped {
-                let listener = BoundListener::bind(old, 0, options)
-                    .map_err(|rollback| format!("{error}; restore {old}: {rollback}"))?;
-                let task = listener.spawn(old, self.live.subscribe(), &self.udp_sessions);
-                tasks.insert(old, ListenerTask { task, options });
-            }
+        } else {
+            listeners::ListenerChanges::default()
+        };
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.firewall.configure(&live.running.raw).await {
+            let error = firewall_error(error);
+            pending
+                .rollback(tasks, self.live.subscribe(), &self.udp_sessions)
+                .map_err(|rollback| format!("{error}; {rollback}"))?;
             return Err(error);
         }
         if !rebuild || live.running.raw.effective_routing_mark() != initial_routing_mark {
@@ -1392,23 +1264,8 @@ impl Executor {
         }
         self.cache
             .set_store_selected(live.running.raw.profile.store_selected);
-        let live = Arc::new(live);
-        self.live.send_replace(live.clone());
-        let retired: Vec<_> = tasks
-            .keys()
-            .filter(|key| !keys.contains(key))
-            .copied()
-            .collect();
-        for address in retired {
-            if let Some(task) = tasks.remove(&address) {
-                task.task.abort();
-                let _ = task.task.await;
-            }
-        }
-        for (key, listener) in pending {
-            let task = listener.spawn(key, self.live.subscribe(), &self.udp_sessions);
-            tasks.insert(key, ListenerTask { task, options });
-        }
+        self.live.send_replace(Arc::new(live));
+        pending.start(tasks, self.live.subscribe(), &self.udp_sessions);
         Ok(())
     }
 }
