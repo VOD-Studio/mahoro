@@ -36,13 +36,15 @@ use mahoro_inbound::trojan::{
 use mahoro_inbound::trusttunnel;
 use mahoro_inbound::vless::VlessService;
 use mahoro_inbound::vmess::VmessService;
-use mahoro_inbound::{CurrentTunnel, ProxyConnection, ProxyHttpOptions, ProxyRoute};
+use mahoro_inbound::{
+    CurrentTunnel, PrefixedStream, ProxyConnection, ProxyHttpOptions, ProxyRoute,
+};
 use mahoro_net::auth::AuthStore;
 use mahoro_net::tcp_brutal::{self, BrutalSocket};
 use mahoro_tls::ca::ClientAuthMode;
 use mahoro_transport::shadowquic::ServerOptions as ShadowQuicOptions;
 use mahoro_transport::{mekya, mkcp};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -1171,6 +1173,32 @@ async fn serve_mekya(
     connections.shutdown().await;
 }
 
+// Go's HTTP server can answer a plaintext request after the TLS handshake
+// rejects its first record. Read just that record header and replay it to TLS.
+async fn tls_transport<IO: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: IO,
+    https: bool,
+) -> io::Result<Option<PrefixedStream<IO>>> {
+    if !https {
+        return Ok(Some(PrefixedStream::new(Vec::new(), stream)));
+    }
+    let mut prefix = vec![0; 5];
+    stream.read_exact(&mut prefix).await?;
+    match prefix.as_slice() {
+        b"GET /" | b"HEAD " | b"POST " | b"PUT /" | b"OPTIO" => {
+            stream
+                .write_all(b"HTTP/1.0 400 Bad Request\r\n\r\nClient sent an HTTP request to an HTTPS server.\n")
+                .await?;
+            stream.shutdown().await?;
+            Ok(None)
+        }
+        // The initial record must be an alert or a handshake. Leave SSLv2
+        // rejection to the TLS backend and silently close other plaintext.
+        [0x15 | 0x16, 0..=0x0f, ..] | [0x80, ..] => Ok(Some(PrefixedStream::new(prefix, stream))),
+        _ => Ok(None),
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "accepted connection and listener state"
@@ -1185,6 +1213,10 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     sessions: Option<&mekya::Sessions>,
     listener_shutdown: Option<watch::Receiver<()>>,
 ) {
+    let https = !config.websocket_path.is_empty()
+        || !config.grpc_service_name.is_empty()
+        || config.xhttp.is_some()
+        || sessions.is_some();
     match tls {
         Some(tls::Acceptor::TlsMirror(options)) => {
             if let Ok(stream) = mahoro_inbound::tlsmirror::accept_routed(
@@ -1225,10 +1257,7 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     service,
                     current_tunnel,
                 } = auth
-                    && config.grpc_service_name.is_empty()
-                    && config.websocket_path.is_empty()
-                    && config.xhttp.is_none()
-                    && sessions.is_none()
+                    && !https
                 {
                     let _ = service
                         .handle_vision(
@@ -1250,10 +1279,7 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 service,
                 current_tunnel,
             } = auth
-                && config.grpc_service_name.is_empty()
-                && config.websocket_path.is_empty()
-                && config.xhttp.is_none()
-                && sessions.is_none()
+                && !https
             {
                 if let Ok(stream) = mahoro_tls::record_tls::RecordTlsStream::accept_server(
                     stream,
@@ -1273,6 +1299,9 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 }
                 return;
             }
+            let Ok(Some(stream)) = tls_transport(stream, https).await else {
+                return;
+            };
             let acceptor = tokio_rustls::TlsAcceptor::from(tls_config.get_inner());
             if let Ok(stream) = acceptor.accept(stream).await {
                 let connection = connection.with_alpn(stream.get_ref().1.alpn_protocol());
@@ -1285,10 +1314,7 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 service,
                 current_tunnel,
             } = auth
-                && config.grpc_service_name.is_empty()
-                && config.websocket_path.is_empty()
-                && config.xhttp.is_none()
-                && sessions.is_none()
+                && !https
             {
                 if let Ok(stream) = acceptor.accept_vision(stream).await {
                     let _ = service
@@ -1303,6 +1329,9 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 }
                 return;
             }
+            let Ok(Some(stream)) = tls_transport(stream, https).await else {
+                return;
+            };
             if let Ok((stream, ())) = acceptor.accept(stream, ()).await {
                 let connection = connection.with_alpn(crate::tls_ech::selected_alpn(&stream));
                 let _ =
@@ -1530,6 +1559,45 @@ where
         | NamedProxyProtocol::Tuic
         | NamedProxyProtocol::Realm => {
             unreachable!()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn named_https_replays_tls_and_answers_only_the_pinned_http_prefixes() {
+        const BAD_REQUEST: &[u8] =
+            b"HTTP/1.0 400 Bad Request\r\n\r\nClient sent an HTTP request to an HTTPS server.\n";
+        for (input, https, expected) in [
+            (b"GET /".as_slice(), true, Some(BAD_REQUEST)),
+            (b"HEAD ", true, Some(BAD_REQUEST)),
+            (b"POST ", true, Some(BAD_REQUEST)),
+            (b"PUT /", true, Some(BAD_REQUEST)),
+            (b"OPTIO", true, Some(BAD_REQUEST)),
+            (b"GET *", true, Some(b"".as_slice())),
+            (b"PATCH", true, Some(b"".as_slice())),
+            (b"GET /", false, None),
+            (b"\x16\x03\x01\x00\x05hello", true, None),
+        ] {
+            let (mut client, server) = tokio::io::duplex(128);
+            client.write_all(&input[..3]).await.unwrap();
+            let (accepted, _) = tokio::join!(biased;
+                tls_transport(server, https),
+                async { client.write_all(&input[3..]).await.unwrap() },
+            );
+            let mut output = Vec::new();
+            if let Some(mut stream) = accepted.unwrap() {
+                assert!(expected.is_none());
+                client.shutdown().await.unwrap();
+                stream.read_to_end(&mut output).await.unwrap();
+                assert_eq!(output, input);
+            } else {
+                client.read_to_end(&mut output).await.unwrap();
+                assert_eq!(output, expected.unwrap());
+            }
         }
     }
 }
