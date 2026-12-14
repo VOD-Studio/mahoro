@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use fancy_regex::Regex;
+use fancy_regex::{CompileError, Error, ParseError, Regex};
 
 use crate::adapter::ProxyAdapter;
 
@@ -90,6 +90,53 @@ pub trait ProxySource: Send + Sync {
 #[derive(Default)]
 pub struct NameFilters(Vec<Regex>);
 
+/// Provider filter and rename diagnostics are exposed by controller config reloads.
+pub fn provider_regex(pattern: &str) -> Result<Regex, String> {
+    Regex::new(pattern).map_err(|error| {
+        let detail = match &error {
+            Error::ParseError(_, ParseError::UnclosedOpenParen) => "missing closing )".into(),
+            Error::ParseError(_, ParseError::InvalidClass) => "unterminated [] set".into(),
+            Error::ParseError(_, ParseError::TrailingBackslash) => {
+                r"illegal \ at end of pattern".into()
+            }
+            Error::ParseError(_, ParseError::InvalidEscape(escape)) => {
+                format!("unrecognized escape sequence {escape}")
+            }
+            Error::ParseError(_, ParseError::UnknownFlag(flag)) => {
+                format!("unrecognized grouping construct: {flag}")
+            }
+            Error::ParseError(pos, ParseError::GeneralParseError(_))
+                if pattern.as_bytes().get(*pos) == Some(&b')') =>
+            {
+                "unexpected )".into()
+            }
+            Error::ParseError(pos, ParseError::TargetNotRepeatable) => {
+                if *pos > 0
+                    && matches!(
+                        pattern.as_bytes().get(*pos - 1),
+                        Some(b'*' | b'?' | b'+' | b'}')
+                    )
+                {
+                    "invalid nested repetition operator".into()
+                } else {
+                    "missing argument to repetition operator".into()
+                }
+            }
+            Error::CompileError(kind) => match &**kind {
+                CompileError::InvalidBackref(index) => {
+                    format!("reference to undefined group number {index}")
+                }
+                CompileError::InvalidGroupNameBackref(name) => {
+                    format!("reference to undefined group name {name}")
+                }
+                _ => error.to_string(),
+            },
+            _ => error.to_string(),
+        };
+        format!("error parsing regexp: {detail} in `{pattern}`")
+    })
+}
+
 impl NameFilters {
     pub fn parse(value: &str) -> Result<Self, String> {
         if value.is_empty() {
@@ -97,7 +144,7 @@ impl NameFilters {
         }
         value
             .split('`')
-            .map(|pattern| Regex::new(pattern).map_err(|error| error.to_string()))
+            .map(provider_regex)
             .collect::<Result<Vec<_>, _>>()
             .map(Self)
     }

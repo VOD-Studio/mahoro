@@ -1,6 +1,7 @@
 //! Configured outbound subscriptions and the proxy snapshots consumed by groups.
 
 mod override_expr;
+mod rename;
 mod subscription;
 
 use std::collections::HashSet;
@@ -10,7 +11,6 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, Local};
-use fancy_regex::Regex;
 use hickory_proto::op::Message;
 use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
@@ -36,6 +36,7 @@ use crate::resource::http::{HttpResource, HttpSettings};
 use crate::resource::{ResourceFile, WatchedProvider};
 use crate::tunnel::Tunnel;
 use override_expr::OverrideExpr;
+use rename::Rename;
 
 type Definition = IndexMap<String, DynValue>;
 
@@ -759,7 +760,7 @@ struct ProviderOverrides {
     options: Definition,
     prefix: String,
     suffix: String,
-    renames: Vec<(Regex, String)>,
+    renames: Vec<Rename>,
     expressions: Vec<OverrideExpr>,
 }
 
@@ -805,18 +806,13 @@ impl ProviderOverrides {
         {
             options.insert("routing-mark".to_owned(), DynValue::Int(mark));
         }
+        let renames = proxy_maps(overrides.get("proxy-name"))?
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .map(|(index, rule)| Rename::parse(index, rule))
+            .collect::<Result<_, _>>()?;
         let expressions = OverrideExpr::parse_list(overrides.get("override-expr"))?;
-        let mut renames = Vec::new();
-        for rule in proxy_maps(overrides.get("proxy-name"))?.unwrap_or_default() {
-            let decoder = StructureDecoder::new_weak(&rule);
-            let pattern = decoder
-                .get_string("pattern")
-                .map_err(|error| error.to_string())?;
-            renames.push((
-                Regex::new(&pattern).map_err(|error| error.to_string())?,
-                string(&decoder, "target")?,
-            ));
-        }
         Ok(Self {
             options,
             renames,
@@ -831,11 +827,10 @@ impl ProviderOverrides {
             definition.insert(key.clone(), value.clone());
         }
         let mut name = original.to_owned();
-        for (pattern, replacement) in &self.renames {
-            name = pattern
-                .try_replacen(&name, 0, replacement.as_str())
-                .map_err(|error| error.to_string())?
-                .into_owned();
+        for rename in &self.renames {
+            name = rename
+                .apply(&name)
+                .map_err(|error| format!("proxy name replace error: {error}"))?;
         }
         definition.insert(
             "name".to_owned(),

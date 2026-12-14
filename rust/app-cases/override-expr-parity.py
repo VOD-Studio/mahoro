@@ -135,12 +135,57 @@ def ordered_filters(binary):
     return cases
 
 
+def proxy_names(binary):
+    ctl, mixed = free_ports(2)
+    captures = "$0|$1|$2|$3|$4|$01|$+|${abc}|${2}|$abc|$&|$_|$`|$'|$$"
+    samples = {
+        "groups": (["東京xyz香港"], "(?<abc>x)(y)(z)", captures),
+        "two-named": (["東京xyz香港"], "(?'abc'x)(?<def>y)(z)", captures),
+        "zero-width": (["東京xyz香港"], "(?=x)|(?<=x)|$", "[$&]"),
+        "consecutive": (["ab東"], "a*", "!"),
+        "optional": (["xy", "xyz"], "x(y)(z)?", "$1,$2,$+"),
+        "last": (["abc"], "a", "$+"),
+        "unrecognized": (["xyz"], "(x)", "$1text|${1}text|$99|${bad}|$end|$"),
+    }
+
+    def inline(names, rule):
+        return {
+            "type": "inline", "override": {"proxy-name": [rule]},
+            "payload": [{"type": "socks5", "name": name, "server": LOOPBACK, "port": 7890}
+                        for name in names],
+        }
+
+    providers = {key: inline(names, {"pattern": pattern, "target": target})
+                 for key, (names, pattern, target) in samples.items()}
+    config = {"mixed-port": mixed, "log-level": "silent", "proxy-providers": providers,
+              "rules": ["MATCH,DIRECT"]}
+    cases = {}
+    with daemon(binary, json.dumps(config, ensure_ascii=False), ctl, mixed):
+        for key in samples:
+            status, _, provider = request(ctl, "GET", f"/providers/proxies/{key}")
+            assert status == 200
+            cases[key] = [proxy["name"] for proxy in provider["proxies"]]
+        for label, rule in [
+            ("missing pattern", {"target": "alias"}),
+            ("missing target", {"pattern": "."}),
+            ("incomplete rule", {}),
+            ("invalid group", {"pattern": "(", "target": "alias"}),
+            ("invalid class", {"pattern": "[", "target": "alias"}),
+            ("invalid group index", {"pattern": "(a)", "target": "$2147483648"}),
+        ]:
+            changed = {**config, "proxy-providers": {"test": inline(["abc"], rule)}}
+            cases[label] = request(ctl, "PUT", "/configs", body={"payload": json.dumps(changed)})
+            assert cases[label][0] == 400
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
     args = parser.parse_args()
-    suites = {"provider expressions": overrides, "ordered filters": ordered_filters}
+    suites = {"provider expressions": overrides, "ordered filters": ordered_filters,
+              "proxy names": proxy_names}
     return bool(sum(compare(label, suite(args.original), suite(args.build), "Overrides")
                     for label, suite in suites.items()))
 
