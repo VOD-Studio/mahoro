@@ -8,3 +8,9 @@ pub mod tcpfallback;
 
 /// The node protocol allows up to seven default-sized physical packets.
 pub const MAX_PACKET_SIZE: usize = 7 * 1432;
+mod config;
+mod dialer;
+pub use config::{Config, Interface, InterfaceProvider, LogFunc, LogLevel, TcpFallbackMode};
+pub use dialer::{Datagram, Dialer, NetDialer, Node, Stream};
+pub use tcpfallback::DEFAULT_RELAY as DEFAULT_TCP_FALLBACK_RELAY;
+pub const ANY_LOCAL_SOCKET: i64 = -1;
