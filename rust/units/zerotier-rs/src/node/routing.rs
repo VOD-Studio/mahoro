@@ -218,7 +218,9 @@ impl Node {
         let mut input = Reader::new(packet.payload());
         let kind = input.u8()?;
         let _ = input.u64()?;
-        match input.u8()? {
+        let code = input.u8()?;
+        let details = input;
+        match code {
             4 if self.peers[&packet.source()].bond.root => {
                 self.actions.push_back(Event::Collision);
                 return Err(COLLISION.into());
@@ -234,6 +236,6 @@ impl Node {
             }
             _ => {}
         }
-        Ok(())
+        self.network_error(packet.source(), kind, code, details)
     }
 }

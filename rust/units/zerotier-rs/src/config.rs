@@ -64,7 +64,7 @@ pub struct Config {
     pub rules: Vec<Rule>,
 }
 
-fn string(dictionary: &Dictionary, key: &str, limit: usize) -> String {
+pub(crate) fn string(dictionary: &Dictionary, key: &str, limit: usize) -> String {
     let data = dictionary.get(key).split(|&b| b == 0).next().unwrap();
     String::from_utf8_lossy(&data[..data.len().min(limit)]).into_owned()
 }

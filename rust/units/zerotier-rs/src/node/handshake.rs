@@ -195,6 +195,7 @@ impl Node {
         }
         if !existing {
             self.retry_queues(Some(address));
+            self.retry_updates();
         }
         Ok(())
     }
@@ -244,7 +245,9 @@ impl Node {
                     self.learn(id, root, Version::default())?;
                     self.retry_queues(Some(learned));
                 }
+                self.after_whois();
             }
+            verb::NETWORK_CONFIG_REQUEST => self.config_chunk(path, packet, input.rest(), false)?,
             verb::EXT_FRAME if input.u64()? != pending.network => return Err(INVALID.into()),
             _ => {}
         }

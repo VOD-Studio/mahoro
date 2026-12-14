@@ -629,3 +629,112 @@ fn pinned_leaf_accepts_encrypted_and_plain_hello_then_aes_echo_and_whois() {
         assert!(!node.online());
     }
 }
+
+#[test]
+#[ignore = "requires pinned local zerotier-reference fixture"]
+fn controller_membership_denial_authentication_and_recovery() {
+    use zerotier_rs::{
+        dictionary::Writer,
+        node::{Event, Failure, Node, Options, PathKey},
+        packet::{Keys, Packet, Protection, verb},
+        world::{PLANET, Root, World},
+    };
+    let member = Identity::generate().unwrap();
+    let fixture =
+        reference(&json!({"Case":"credentials","Peer":member.secret_string().unwrap().as_str()}));
+    let controller = Identity::parse(fixture["public"].as_str().unwrap()).unwrap();
+    let path = PathKey {
+        local_socket: 5,
+        endpoint: "192.0.2.42:9993".parse().unwrap(),
+    };
+    let planet = World {
+        kind: PLANET,
+        id: 42,
+        timestamp: 1,
+        signer: *controller.public_key(),
+        signature: [0; 96],
+        roots: vec![Root {
+            identity: controller.clone(),
+            endpoints: vec![path.endpoint],
+        }],
+    };
+    let mut node = Node::new(Options {
+        identity: Some(member.clone()),
+        planet: Some(planet),
+        ..Options::default()
+    })
+    .unwrap();
+    let network = (controller.address << 24) | 42;
+    let keys = Keys::new(member.agree(&controller).unwrap());
+    let submit = |node: &mut Node, kind: u8, body: &[u8]| {
+        let mut packet = Packet::new(member.address, controller.address, kind, body).unwrap();
+        packet.seal(&keys, Protection::Aes).unwrap();
+        node.process(path, packet.into_bytes(), std::time::Instant::now())
+            .unwrap();
+        let mut states = Vec::new();
+        while let Some(event) = node.pop_event() {
+            match event {
+                Event::Configured(cfg) => states.push(format!("ready:{}", cfg.revision)),
+                Event::NetworkFailure(Failure::AuthenticationRequired(auth)) => {
+                    states.push(auth.login_url().unwrap().to_owned())
+                }
+                Event::NetworkFailure(failure) => states.push(failure.error(network)),
+                _ => {}
+            }
+        }
+        states
+    };
+    node.join(network).unwrap();
+    assert!(node.config().is_none());
+    let mut writer = Writer::default();
+    for (key, value) in [
+        ("v", 7),
+        ("nwid", network),
+        ("ts", 100),
+        ("r", 37),
+        ("id", member.address),
+    ] {
+        writer.uint(key, value).unwrap();
+    }
+    for (key, name) in [("C", "membership"), ("COO", "ownership"), ("TAG", "tag")] {
+        writer
+            .write(
+                key,
+                &hex::decode(fixture["credentials"][name].as_str().unwrap()).unwrap(),
+            )
+            .unwrap();
+    }
+    writer.write("I", &[4, 10, 1, 2, 3, 0, 24]).unwrap();
+    let bytes = writer.finish();
+    let mut body = network.to_be_bytes().to_vec();
+    body.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    body.extend_from_slice(&bytes);
+    assert_eq!(submit(&mut node, verb::NETWORK_CONFIG, &body), ["ready:37"]);
+    assert!(submit(&mut node, verb::NETWORK_CONFIG, &body).is_empty());
+    assert_eq!(
+        node.config().unwrap().link.assigned[0].to_string(),
+        "10.1.2.3/24"
+    );
+    let mut denial = vec![verb::NETWORK_CONFIG_REQUEST, 0, 0, 0, 0, 0, 0, 0, 1, 7];
+    denial.extend_from_slice(&network.to_be_bytes());
+    assert_eq!(
+        submit(&mut node, verb::ERROR, &denial),
+        ["ZeroTier network access denied"]
+    );
+    assert!(node.config().is_none());
+    assert!(submit(&mut node, verb::ERROR, &denial).is_empty());
+    node.refresh().unwrap();
+    assert_eq!(
+        submit(&mut node, verb::ERROR, &denial),
+        ["ZeroTier network access denied"]
+    );
+    denial[9] = 9;
+    let auth = b"aU=https://controller.invalid/request";
+    denial.extend_from_slice(&(auth.len() as u16).to_be_bytes());
+    denial.extend_from_slice(auth);
+    assert_eq!(
+        submit(&mut node, verb::ERROR, &denial),
+        ["https://controller.invalid/request"]
+    );
+    assert_eq!(submit(&mut node, verb::NETWORK_CONFIG, &body), ["ready:37"]);
+}

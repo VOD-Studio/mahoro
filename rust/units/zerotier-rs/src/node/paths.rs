@@ -16,6 +16,14 @@ fn latency(path: &PathState) -> u64 {
 
 impl Node {
     pub(super) fn path_allowed(&self, address: u64, endpoint: SocketAddr) -> bool {
+        if self.network.config.as_ref().is_some_and(|cfg| {
+            cfg.link
+                .assigned
+                .iter()
+                .any(|prefix| prefix.contains(&endpoint.ip()))
+        }) {
+            return false;
+        }
         if endpoint.port() == 0 || path_scope(endpoint.ip()) == 0 {
             return false;
         }
@@ -256,7 +264,8 @@ impl Node {
                 .max()
                 .unwrap_or(1)
                 .max(1);
-            let run = elapsed(now, peer.last_traffic) < PEER_EXPIRATION
+            let run = !self.network.specialist(address)
+                && elapsed(now, peer.last_traffic) < PEER_EXPIRATION
                 && (!self.options.low_bandwidth || contact);
             let full = run && elapsed(now, peer.last_hello) >= SECOND * 60;
             if full {
@@ -323,6 +332,7 @@ impl Node {
             self.last_contact = Some(now);
             self.contact_roots();
         }
+        self.maintain_network(contact);
         self.fragments.expire(now);
         self.pending
             .retain(|_, p| now.saturating_duration_since(p.sent) <= SECOND * 30);

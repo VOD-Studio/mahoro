@@ -26,6 +26,10 @@ use zerotier_bonding_rs::{
 use zerotier_transport_rs::path_scope;
 
 mod handshake;
+mod network;
+pub use network::Failure;
+use network::Network;
+use std::sync::Arc;
 mod paths;
 mod routing;
 
@@ -51,6 +55,8 @@ pub struct Options {
 }
 
 pub enum Event {
+    Configured(Arc<crate::config::Config>),
+    NetworkFailure(Failure),
     Send(PathKey, Vec<u8>),
     Online(bool),
     Collision,
@@ -97,6 +103,7 @@ struct Incoming {
 }
 
 pub struct Node {
+    network: Network,
     options: Options,
     local: Identity,
     planet: World,
@@ -186,6 +193,7 @@ impl Node {
             }
         }
         let mut node = Self {
+            network: Network::default(),
             options,
             local,
             planet,
@@ -485,6 +493,7 @@ impl Node {
                 payload.extend_from_slice(packet.payload());
                 self.reply(path, source, verb::OK, &payload)?;
             }
+            verb::NETWORK_CONFIG => self.config_chunk(path, packet, packet.payload(), true)?,
             verb::NETWORK_CONFIG_REQUEST => {
                 let mut payload = reply_header(packet);
                 payload.push(5);
