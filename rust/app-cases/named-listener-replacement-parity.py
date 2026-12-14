@@ -163,7 +163,17 @@ def exercise_handoffs(binary, fallback):
                     assert hy["read"](tcp, 2) == (b"\x05\x01" if kind == "tunnel" else b"\x05\x00")
             count += 1
 
-        with daemon(binary, payload(forward, top=True), control, mixed, env=env):
+        initial = payload(forward, top=True)
+        with daemon(binary, initial, control, mixed, env=env):
+            # The Go controller can respond while the initial provider phase
+            # still suspends forwarding. Check ownership before synchronizing
+            # with it via an unchanged, non-forced PUT.
+            status, _, settings = request(control, "GET", "/configs")
+            assert status == 200 and settings["socks-port"] == 0, (binary, status, settings)
+            with socket.create_connection((local, port), timeout=2):
+                pass
+            status, _, result = request(control, "PUT", "/configs", {"payload": initial})
+            assert status == 204, (binary, status, result)
             verify("tunnel")
             change(top=True)
             verify("socks", top=True)

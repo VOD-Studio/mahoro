@@ -114,6 +114,10 @@ impl ListenerChanges {
                 continue;
             }
             for (key, task) in tasks.extract_if(.., |_, task| task.kind == kind) {
+                #[cfg(windows)]
+                if key.transport == ListenerTransport::Tcp && !task.task.is_finished() {
+                    super::rebind::released(key.address);
+                }
                 task.task.abort();
                 let _ = task.task.await;
                 changes.stopped.push((key, task.kind, task.options));
@@ -137,7 +141,7 @@ impl ListenerChanges {
                 transport: ListenerTransport::Tcp,
                 mode: kind.socket_mode(),
             };
-            let listener = match BoundListener::bind(tcp, 0, options) {
+            let listener = match BoundListener::open(tcp, 0, options).await {
                 Ok(listener) => listener,
                 Err(error) => {
                     kind.log_error(logs, format_args!("listen tcp {address}: {error}"));

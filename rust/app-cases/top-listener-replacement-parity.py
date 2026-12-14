@@ -32,10 +32,24 @@ def sockets(host, port):
 
 def occupy(port, transport):
     busy = socket.socket(socket.AF_INET, transport)
-    busy.bind((local, port))
-    if transport == socket.SOCK_STREAM:
-        busy.listen()
-    return busy
+    try:
+        # A closed listener can briefly retain its port on Windows. Wait for
+        # exclusive ownership before inducing the next bind failure.
+        deadline = time.monotonic() + 1
+        while True:
+            try:
+                busy.bind((local, port))
+                break
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+        if transport == socket.SOCK_STREAM:
+            busy.listen()
+        return busy
+    except OSError:
+        busy.close()
+        raise
 
 
 def conflict_state(base, key, port, transport):

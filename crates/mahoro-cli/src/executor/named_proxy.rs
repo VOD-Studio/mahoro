@@ -353,6 +353,14 @@ impl Authentication {
 
 impl ActiveProxyListener {
     async fn close(mut self) {
+        #[cfg(windows)]
+        if let Ok(ip) = self.config.listener.listen.parse() {
+            for (&(port, transport), task) in &self.tasks {
+                if transport == ListenerTransport::Tcp && !task.task.is_finished() {
+                    super::rebind::released(SocketAddr::new(ip, port));
+                }
+            }
+        }
         // TrustTunnel closes HTTP/3 after the TCP service has drained.
         if self
             .config
@@ -546,30 +554,8 @@ impl ProxyListeners {
                     continue;
                 }
                 let address = named_endpoint(&base.listen, port);
-                let bind = || bind_endpoint(&address, transport, base.routing_mark as i32, options);
-                let result = bind().await;
-                #[cfg(windows)]
-                let result = if result
-                    .as_ref()
-                    .is_err_and(|error| error.kind() == io::ErrorKind::AddrInUse)
-                    && transport == ListenerTransport::Tcp
-                    && active.config.mieru.is_some()
-                    && replacing
-                    && self.closed_configs.get(&base.name).is_some_and(|old| {
-                        old.mieru
-                            .as_ref()
-                            .is_some_and(|options| !options.packet_transport())
-                            && old.listener.listen == base.listen
-                            && old.listener.ports.iter().any(|range| range.contains(&port))
-                    }) {
-                    // Winsock can briefly retain a just-closed TCP carrier's
-                    // local address. Keep exclusive binding and retry once
-                    // only for a port owned by this listener before reload.
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    bind().await
-                } else {
-                    result
-                };
+                let result =
+                    bind_endpoint(&address, transport, base.routing_mark as i32, options).await;
                 let listener = match result {
                     Ok(listener) => listener,
                     Err(error) => {

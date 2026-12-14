@@ -37,6 +37,8 @@ use crate::firewall::Firewall;
 
 mod listeners;
 mod named_proxy;
+#[cfg(any(windows, test))]
+mod rebind;
 mod service_ports;
 mod tun;
 
@@ -186,6 +188,18 @@ fn share_udp_port(socket: &UdpSocket) {
 }
 
 impl BoundListener {
+    async fn open(key: ListenerKey, mark: i32, options: TcpListenOptions) -> io::Result<Self> {
+        let result = Self::bind(key, mark, options);
+        #[cfg(windows)]
+        if rebind::retry(key.address, key.transport, &result) {
+            // Keep exclusive binding even when the retired TCP socket is
+            // awaiting its final I/O completion in Winsock.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            return Self::bind(key, mark, options);
+        }
+        result
+    }
+
     fn bind(key: ListenerKey, mark: i32, options: TcpListenOptions) -> io::Result<Self> {
         // net.Listen and net.ListenPacket use a dual-stack socket for either
         // wildcard. TPROXY chooses its control messages from the configured
@@ -405,7 +419,7 @@ impl TunnelBinding {
             TunnelDestination::Redir => ListenerSocket::Redir,
             TunnelDestination::TProxy => ListenerSocket::TProxy,
         };
-        BoundListener::bind(key, self.routing_mark, options)
+        BoundListener::open(key, self.routing_mark, options).await
     }
 
     fn forward_target(&self) -> Option<ForwardTarget> {
@@ -433,11 +447,12 @@ async fn bind_endpoint(
     routing_mark: i32,
     options: TcpListenOptions,
 ) -> io::Result<BoundListener> {
-    BoundListener::bind(
+    BoundListener::open(
         resolve_listener_endpoint(endpoint, transport).await?,
         routing_mark,
         options,
     )
+    .await
 }
 
 async fn resolve_listener_endpoint(
@@ -544,7 +559,18 @@ impl TunnelListeners {
     async fn retire(&mut self, desired: &HashSet<&TunnelBinding>) {
         let retired: Vec<_> = self
             .tasks
-            .extract_if(|binding, task| !desired.contains(binding) || task.is_finished())
+            .extract_if(|binding, task| {
+                let remove = !desired.contains(binding) || task.is_finished();
+                #[cfg(windows)]
+                if remove
+                    && binding.transport == ListenerTransport::Tcp
+                    && !task.is_finished()
+                    && let Ok(address) = binding.address.parse()
+                {
+                    rebind::released(address);
+                }
+                remove
+            })
             .map(|(_, task)| task)
             .collect();
         for task in &retired {
@@ -1237,9 +1263,10 @@ impl ConfigRuntime for Executor {
     fn apply(&self, change: ConfigChange) -> BoxFuture<'_, Result<(), String>> {
         let executor = self.clone();
         Box::pin(async move {
-            tokio::spawn(async move { executor.apply_change(change).await })
-                .await
-                .map_err(|e| e.to_string())?
+            let apply = async move { executor.apply_change(change).await };
+            #[cfg(windows)]
+            let apply = rebind::track(apply);
+            tokio::spawn(apply).await.map_err(|e| e.to_string())?
         })
     }
 
