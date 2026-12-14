@@ -21,8 +21,24 @@ LOOPBACK, config, daemon, exchange, free_ports, request, serving = (
 )
 
 
+def process_executable():
+    if platform.system() != "Darwin":
+        return Path(sys.executable).resolve()
+    # A framework Python launcher may exec Python.app. sys.executable then
+    # describes the launcher, while process rules see the running Mach-O.
+    import ctypes
+    proc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    proc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    proc.proc_pidpath.restype = ctypes.c_int
+    buffer = ctypes.create_string_buffer(4096)
+    if proc.proc_pidpath(os.getpid(), buffer, len(buffer)) <= 0:
+        raise OSError(ctypes.get_errno(), "proc_pidpath")
+    return Path(os.fsdecode(buffer.value))
+
+
 def verify(binary, tcp, udp, *, front_door):
-    executable = Path(sys.executable).resolve()
+    executable = process_executable()
+    print(f"Checking {executable} (launcher {sys.executable})", flush=True)
     identity = (executable.name, str(executable), 0)
     empty = ("", "", 0)
     ctl, mixed = free_ports(2)
