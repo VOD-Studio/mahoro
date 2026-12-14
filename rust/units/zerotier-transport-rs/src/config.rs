@@ -166,9 +166,9 @@ impl Config {
     }
 }
 
-// Go's SplitHostPort validates brackets before parsing the numeric port.
-// A bracketed DNS name is allowed and the original spelling reaches the dialer.
-pub(super) fn relay_address(address: &str) -> io::Result<(&str, u16)> {
+/// Go’s SplitHostPort validates brackets before parsing the numeric port.
+/// A bracketed DNS name is allowed and the original spelling reaches the dialer.
+pub fn relay_address(address: &str) -> io::Result<(&str, u16)> {
     let failure = |reason: &str| {
         invalid(format!(
             "invalid ZeroTier TCP fallback relay: address {address}: {reason}"

@@ -9,7 +9,9 @@ mod scope;
 pub mod tcpfallback;
 mod transport;
 
-pub use config::{Config, Interface, InterfaceProvider, LogFunc, LogLevel, TcpFallbackMode};
+pub use config::{
+    Config, Interface, InterfaceProvider, LogFunc, LogLevel, TcpFallbackMode, relay_address,
+};
 pub use dialer::{Datagram, Dialer, NetDialer, Node, Stream};
 pub use scope::path_scope;
 pub use tcpfallback::DEFAULT_RELAY as DEFAULT_TCP_FALLBACK_RELAY;

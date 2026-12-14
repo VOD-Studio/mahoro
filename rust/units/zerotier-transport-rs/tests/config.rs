@@ -123,3 +123,17 @@ async fn relay_dialer_can_connect_to_a_bracketed_host() -> std::io::Result<()> {
     assert_eq!(&data, b"test");
     Ok(())
 }
+
+#[test]
+fn expose_the_same_relay_address_to_the_embedding_dialer() {
+    use zerotier_transport_rs::relay_address;
+    assert_eq!(relay_address("[::1%lo]:0443").unwrap(), ("::1%lo", 443));
+    assert_eq!(
+        relay_address("[proxy.local]:65535").unwrap(),
+        ("proxy.local", 65535)
+    );
+    assert_eq!(
+        relay_address("no-port").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+}
