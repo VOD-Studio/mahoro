@@ -496,34 +496,7 @@ pub fn configure_age_secret_key(key: &OsStr) {
         return;
     }
     let key = key.to_string_lossy();
-    let mut identities = key
-        .lines()
-        .enumerate()
-        .filter(|&(_, line)| !line.is_empty() && !line.starts_with('#'))
-        .peekable();
-    let detail = if identities.peek().is_none() {
-        Some("no identities found".to_owned())
-    } else {
-        age::verify_secret_keys(&[&key]).err().map(|error| {
-            identities
-                .find(|&(_, line)| age::verify_secret_keys(&[line]).is_err())
-                .filter(|&(_, line)| {
-                    !line.starts_with("AGE-SECRET-KEY-1")
-                        && !line.starts_with("AGE-SECRET-KEY-PQ-1")
-                })
-                .map_or_else(
-                    || error.to_string(),
-                    |(index, line)| {
-                        let identity = mahoro_core::config::quote_diagnostic(line);
-                        format!(
-                            "error at line {}: unknown identity type: {identity}",
-                            index + 1
-                        )
-                    },
-                )
-        })
-    };
-    if let Some(detail) = detail {
+    if let Err(detail) = age::verify_secret_keys(&[&key]) {
         log_line("error", &format!("Parse age-secret-key error: {detail}"));
     }
     age::set_global_secret_keys([key]);

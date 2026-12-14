@@ -197,7 +197,18 @@ def main():
         (home / "config.yaml").write_text("mode: rule\n")
         (home / "empty.yaml").touch()
         reference = options.original.resolve()
-        cases = CASES + config_string_cases()
+        invalid_identities = (
+            "# skipped\r\n\r\nnot-an-identity",
+            "AGE-SECRET-KEY-1INVALID",
+            "AGE-SECRET-KEY-1QqQQQQ",
+            "AGE-SECRET-KEY-1QQQQQQ",
+            "AGE-SECRET-KEY-PQ-1BAD",
+            "AGE-SECRET-KEY-1XYZ 1QQQQQQ",
+        )
+        cases = CASES + config_string_cases() + [
+            (["-t", "-age-secret-key", identity, "-f", "-"], 0)
+            for identity in invalid_identities
+        ]
         expected = [
             invocation(reference, arguments, home, env) for arguments, _ in cases
         ]

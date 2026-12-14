@@ -5,6 +5,8 @@
 //! (`age1pq1...` / `AGE-SECRET-KEY-PQ-1...`) identities with full interoperability with
 //! `github.com/metacubex/age`.
 
+mod identities;
+
 use std::fmt;
 use std::io::{self, BufReader, Cursor, Read, Write};
 use std::sync::{OnceLock, RwLock};
@@ -134,7 +136,7 @@ pub fn set_global_secret_keys<S: Into<String>>(secret_keys: impl IntoIterator<It
 /// Validates that every provided string parses as valid age secret identities.
 pub fn verify_secret_keys<S: AsRef<str>>(secret_keys: &[S]) -> Result<(), AgeError> {
     for secret_key in secret_keys {
-        let _ = parse_identities(secret_key.as_ref())?;
+        identities::verify(secret_key.as_ref())?;
     }
     Ok(())
 }
@@ -333,6 +335,7 @@ mod tests {
         let (sk, pk) = gen_hybrid_key_pair();
         assert!(sk.starts_with("AGE-SECRET-KEY-PQ-1"));
         assert!(pk.starts_with("age1pq1"));
+        verify_secret_keys(&[&sk]).unwrap();
         assert_eq!(to_public_keys(&[&sk]).unwrap(), vec![pk.clone()]);
         let cipher = encrypt_bytes(b"mahoro-pq-test", &[&pk]).unwrap();
         let plain = decrypt_bytes(&cipher, &[&sk]).unwrap();
