@@ -38,6 +38,7 @@ pub use network::Failure;
 use network::Network;
 use std::sync::Arc;
 mod paths;
+mod routes;
 mod routing;
 
 pub const UNKNOWN: &str = "unknown ZeroTier peer";
@@ -86,6 +87,13 @@ pub enum Event {
         address: u64,
         path: PathKey,
     },
+    /// A zero path count denotes an upstream relay. A single direct path
+    /// carries its physical endpoint, bonded delivery carries the path count.
+    PeerRouteChanged {
+        address: u64,
+        endpoint: Option<SocketAddr>,
+        path_count: usize,
+    },
     LocalSurfaceChanged {
         reporter: u64,
         moon: bool,
@@ -105,6 +113,7 @@ struct Peer {
     last_hello: Option<Instant>,
     last_path_push: Option<Instant>,
     push_window: hints::PushWindow,
+    routes: routes::Reports,
     probes: BTreeMap<PathKey, Instant>,
     echo: BTreeMap<PathKey, Instant>,
     whois: Option<Instant>,
@@ -153,7 +162,7 @@ pub struct Node {
     whois: BTreeMap<u64, Instant>,
     incoming: VecDeque<Incoming>,
     outgoing: VecDeque<Outgoing>,
-    actions: VecDeque<Event>,
+    actions: routes::Actions,
     fragments: Reassembler,
     checks: HashMap<u16, Instant>,
     last_maintenance: Option<Instant>,
@@ -249,7 +258,7 @@ impl Node {
             whois: BTreeMap::new(),
             incoming: VecDeque::new(),
             outgoing: VecDeque::new(),
-            actions: VecDeque::new(),
+            actions: routes::Actions::default(),
             fragments: Reassembler::default(),
             checks: HashMap::new(),
             last_maintenance: None,
@@ -273,9 +282,6 @@ impl Node {
     }
     pub fn peer(&self, address: u64) -> Option<&Identity> {
         self.peers.get(&address).map(|peer| &peer.identity)
-    }
-    pub fn pop_event(&mut self) -> Option<Event> {
-        self.actions.pop_front()
     }
     pub fn save(&mut self) {
         for peer in self
@@ -385,6 +391,7 @@ impl Node {
                 last_hello: None,
                 last_path_push: None,
                 push_window: hints::PushWindow::default(),
+                routes: routes::Reports::default(),
                 probes: BTreeMap::new(),
                 echo: BTreeMap::new(),
                 whois: None,

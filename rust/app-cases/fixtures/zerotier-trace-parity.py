@@ -60,6 +60,7 @@ def build(directory):
         "TestBroadcastPendingRequestAcceptsEverySuccessfulReply",
         "TestProtocolErrorDoesNotConsumeBroadcastExpectation",
         "TestFailedPathProbeCanRetryImmediately", "TestPendingRequestCapacityReplacesNextRingEntry",
+        "TestPeerPathAndRouteEventsAreStateTransitions", "TestPeerRouteEventCoalescesToLatestState",
     ])
     available = set(subprocess.check_output([binary, "-test.list", "^Test"], cwd=leaf, text=True).splitlines())
     if not tests or not available.issuperset(tests):

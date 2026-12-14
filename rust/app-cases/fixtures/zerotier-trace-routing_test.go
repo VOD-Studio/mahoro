@@ -96,3 +96,51 @@ func TestMahoroTraceBroadcast(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestMahoroTraceRoutes(t *testing.T) {
+	var steps [][3]int
+	if err := json.NewDecoder(os.Stdin).Decode(&steps); err != nil {
+		t.Fatal(err)
+	}
+	_, remote, n, _ := newTestNodeWithPeer(t)
+	peer := n.peers[remote.Address()]
+	var rows [][]int
+	var row []int
+	n.onEvent = func(event Event) {
+		if event.Type != EventPeerRouteChanged {
+			t.Fatalf("unexpected event %v", event.Type)
+		}
+		if row[0] != 0 {
+			t.Fatal("duplicate event")
+		}
+		row[0] = int(event.Route)
+		row[1] = event.PathCount
+		if event.Endpoint.IsValid() {
+			row[2] = int(event.Endpoint.Addr().As4()[3])
+		}
+	}
+	now := time.Now()
+	for _, step := range steps {
+		now = now.Add(time.Duration(step[0]) * time.Millisecond)
+		row = []int{0, 0, 0, 0}
+		n.mu.Lock()
+		if step[1] == 9 {
+			n.flushPendingPeerUserRouteLocked(peer, now)
+		} else {
+			endpoint := netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, byte(step[2])}), 9993)
+			n.observePeerUserRouteLocked(peer, step[1] > 0, endpoint, step[1], now)
+		}
+		if peer.pendingUserRoute != PeerRouteUnknown {
+			remaining := peer.lastUserRouteReport.Add(peerRouteReportInterval).Sub(now)
+			if remaining < 0 {
+				remaining = 0
+			}
+			row[3] = 1 + int(remaining.Milliseconds())
+		}
+		n.unlockAndRunCallbacks()
+		rows = append(rows, row)
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(rows); err != nil {
+		t.Fatal(err)
+	}
+}

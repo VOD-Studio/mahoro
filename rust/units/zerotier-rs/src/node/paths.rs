@@ -255,12 +255,17 @@ impl Node {
         }
     }
 
-    fn maintain_peers(&mut self, contact: bool) {
+    fn maintain_peers(&mut self, contact: bool) -> Duration {
         let now = self.now;
+        let mut route_delay = Duration::MAX;
         let mut controls = Vec::new();
         let mut probes = Vec::new();
         let mut expired = Vec::new();
         for (&address, peer) in &mut self.peers {
+            if let Some(event) = peer.routes.flush(address, now) {
+                self.actions.push_back(event);
+            }
+            route_delay = route_delay.min(peer.routes.deadline(now));
             peer.echo
                 .retain(|_, time| now.saturating_duration_since(*time) < SECOND / 6);
             peer.probes
@@ -336,6 +341,7 @@ impl Node {
         for address in expired {
             self.remove_peer(address);
         }
+        route_delay
     }
 
     pub fn tick(&mut self, now: Instant) -> Duration {
@@ -359,7 +365,7 @@ impl Node {
         self.whois
             .retain(|_, sent| now.saturating_duration_since(*sent) <= SECOND * 30);
         self.retry_queues(None);
-        self.maintain_peers(contact);
+        let route_delay = self.maintain_peers(contact);
         self.wire_users.retain(|key, users| {
             users.retain(|address| {
                 self.peers
@@ -376,7 +382,9 @@ impl Node {
             self.last_online = None;
             self.actions.push_back(Event::Online(false));
         }
-        let next = period.saturating_sub(elapsed(now, self.last_contact));
+        let next = period
+            .saturating_sub(elapsed(now, self.last_contact))
+            .min(route_delay);
         if self.incoming.is_empty()
             && self.outgoing.is_empty()
             && !self.frame_work()

@@ -47,6 +47,7 @@ impl Node {
     /// Notify the node when a physical output could not be delivered. The
     /// packet ID is the first eight network-order bytes of a datagram or fragment.
     pub fn failed_send(&mut self, path: PathKey, id: u64) {
+        self.actions.failed(path, id);
         self.consume_reply(id, path, true);
     }
 
@@ -100,7 +101,7 @@ impl Node {
         packet: Packet,
         pending: Option<Pending>,
     ) -> Result<()> {
-        self.send_paths(&[path], packet, pending)
+        self.send_paths(&[path], packet, pending).map(|_| ())
     }
 
     fn send_paths(
@@ -108,7 +109,7 @@ impl Node {
         paths: &[PathKey],
         mut packet: Packet,
         pending: Option<Pending>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let (&last, others) = paths.split_last().ok_or(INVALID)?;
         let address = packet.destination();
         let peer = self.peers.get(&address).ok_or(UNKNOWN)?;
@@ -141,7 +142,7 @@ impl Node {
             self.enqueue_wire(address, path, id, kind, fragments.clone());
         }
         self.enqueue_wire(address, last, id, kind, fragments);
-        Ok(())
+        Ok(id)
     }
 
     fn enqueue_wire(
@@ -184,7 +185,17 @@ impl Node {
             self.outgoing.push_back(transmit);
             return Ok(());
         }
-        self.send_paths(&paths, transmit.packet, transmit.pending)
+        let report = !peer.bond.root
+            && matches!(
+                transmit.packet.verb(),
+                verb::FRAME | verb::EXT_FRAME | verb::MULTICAST_FRAME
+            );
+        let direct = report && paths.iter().any(|key| peer.bond.paths.contains_key(key));
+        let id = self.send_paths(&paths, transmit.packet, transmit.pending)?;
+        if report {
+            self.actions.route(dest, id, self.now, direct, paths);
+        }
+        Ok(())
     }
     pub(super) fn send(&mut self, packet: Packet, pending: Option<Pending>) -> Result<()> {
         let flow = packet_flow_id(packet.verb(), packet.payload());
