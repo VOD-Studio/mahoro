@@ -38,8 +38,11 @@ import (
 
 type controlConfig struct {
 	Listen            string                       `json:"listen"`
+	PlainHTTP         bool                         `json:"plain_http,omitempty"`
+	DerpListen        string                       `json:"derp_listen,omitempty"`
 	Cert              string                       `json:"cert"`
 	Key               string                       `json:"key"`
+	DerpHostName      string                       `json:"derp_hostname,omitempty"`
 	DerpIPv4          string                       `json:"derp_ipv4"`
 	DerpPort          int                          `json:"derp_port"`
 	StunAddr          string                       `json:"stun_addr"`
@@ -138,6 +141,10 @@ func (s *controlServer) buildDERPMap() *tailcfg.DERPMap {
 			stunPort = int(ap.Port())
 		}
 	}
+	derpHost := s.cfg.DerpHostName
+	if derpHost == "" {
+		derpHost = s.cfg.DerpIPv4
+	}
 	return &tailcfg.DERPMap{
 		Regions: map[int]*tailcfg.DERPRegion{
 			901: {
@@ -147,7 +154,7 @@ func (s *controlServer) buildDERPMap() *tailcfg.DERPMap {
 				Nodes: []*tailcfg.DERPNode{{
 					Name:     "901a",
 					RegionID: 901,
-					HostName: s.cfg.DerpIPv4,
+					HostName: derpHost,
 					IPv4:     s.cfg.DerpIPv4,
 					DERPPort: s.cfg.DerpPort,
 					STUNPort: stunPort,
@@ -366,7 +373,17 @@ func (s *controlServer) handleRegister(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if s.cfg.AuthKey != "" && (req.Auth == nil || req.Auth.AuthKey != s.cfg.AuthKey) {
+	s.mu.Lock()
+	node, exists := s.nodes[req.NodeKey]
+	if !exists && s.cfg.AuthKey != "" && (req.Auth == nil || req.Auth.AuthKey != s.cfg.AuthKey) {
+		s.mu.Unlock()
+		resp := tailcfg.RegisterResponse{Error: "invalid auth key"}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+		return
+	}
+	if exists && s.cfg.AuthKey != "" && req.Auth != nil && req.Auth.AuthKey != "" && req.Auth.AuthKey != s.cfg.AuthKey {
+		s.mu.Unlock()
 		resp := tailcfg.RegisterResponse{Error: "invalid auth key"}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
@@ -377,9 +394,6 @@ func (s *controlServer) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if req.Hostinfo != nil && req.Hostinfo.Hostname != "" {
 		hostname = req.Hostinfo.Hostname
 	}
-
-	s.mu.Lock()
-	node, exists := s.nodes[req.NodeKey]
 	if !exists {
 		if oldKey, ok := s.byHost[hostname]; ok && oldKey != req.NodeKey {
 			if old, ok := s.nodes[oldKey]; ok {
@@ -755,9 +769,16 @@ func runControl(configPath string) {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		log.Fatal(err)
 	}
-	cert, err := tls.LoadX509KeyPair(cfg.Cert, cfg.Key)
-	if err != nil {
-		log.Fatal(err)
+	var tlsCert *tls.Certificate
+	if cfg.Cert != "" && cfg.Key != "" {
+		loaded, err := tls.LoadX509KeyPair(cfg.Cert, cfg.Key)
+		if err != nil {
+			log.Fatal(err)
+		}
+		tlsCert = &loaded
+	}
+	if !cfg.PlainHTTP && tlsCert == nil {
+		log.Fatal("TLS cert/key required when plain_http is false")
 	}
 	if cfg.StunAddr != "" {
 		if err := runSTUN(cfg.StunAddr); err != nil {
@@ -777,24 +798,50 @@ func runControl(configPath string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if cfg.DerpPort == 0 {
-		cfg.DerpPort = ln.Addr().(*net.TCPAddr).Port
-		srv.cfg.DerpPort = cfg.DerpPort
+	derpPort := cfg.DerpPort
+	if cfg.DerpListen != "" {
+		if tlsCert == nil {
+			log.Fatal("TLS cert/key required when derp_listen is set")
+		}
+		derpLn, err := net.Listen("tcp", cfg.DerpListen)
+		if err != nil {
+			log.Fatal(err)
+		}
+		derpPort = derpLn.Addr().(*net.TCPAddr).Port
+		srv.cfg.DerpPort = derpPort
+		derpTLS := tls.NewListener(derpLn, &tls.Config{
+			Certificates: []tls.Certificate{*tlsCert},
+			NextProtos:   []string{"http/1.1"},
+		})
+		derpHTTP := &http.Server{
+			Handler:      http.HandlerFunc(srv.handleOuterHTTP),
+			TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
+		}
+		go func() {
+			log.Fatal(derpHTTP.Serve(derpTLS))
+		}()
+	} else if derpPort == 0 {
+		derpPort = ln.Addr().(*net.TCPAddr).Port
+		srv.cfg.DerpPort = derpPort
 	}
-	tlsLn := tls.NewListener(ln, &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{"http/1.1"},
-	})
 	httpSrv := &http.Server{
 		Handler:      http.HandlerFunc(srv.handleOuterHTTP),
 		TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
 	}
+	serveLn := ln
+	if !cfg.PlainHTTP {
+		serveLn = tls.NewListener(ln, &tls.Config{
+			Certificates: []tls.Certificate{*tlsCert},
+			NextProtos:   []string{"http/1.1"},
+		})
+	}
 	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
-		"ready": true,
-		"addr":  ln.Addr().String(),
-		"port":  ln.Addr().(*net.TCPAddr).Port,
+		"ready":     true,
+		"addr":      ln.Addr().String(),
+		"port":      ln.Addr().(*net.TCPAddr).Port,
+		"derp_port": derpPort,
 	})
-	log.Fatal(httpSrv.Serve(tlsLn))
+	log.Fatal(httpSrv.Serve(serveLn))
 }
 
 func parsePrefixes(raw string) []netip.Prefix {

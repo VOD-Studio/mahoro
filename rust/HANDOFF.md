@@ -1,8 +1,21 @@
 # Mahoro 迁移与验收记录
 
-整单元进度 **185 / 187（98.9%）**，其余 2 项进行中。
+整单元进度 **186 / 187（99.5%）**，其余 1 项（`dns/` 非 Linux 原生运行器实机验证）进行中。
 
 REALITY（`listener/reality/` 及出/入站 `reality-opts` / `reality-config`）已以零 `unsafe` 纯 Rust 实现完成迁移，覆盖客户端 `X25519`/`X25519MLKEM768` 浏览器指纹、主动探测回落、服务端记录长度镜像与合并填充、限速透传回落、VLESS Vision 零拷贝直通以及 VLESS/VMess/Trojan 出入站与命名 HTTP/SOCKS/Mixed 入站。VLESS Encryption（`transport/vless/encryption/`）与 VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 实现完成迁移，并接入 VLESS 出站、命名入站、`vless://` 订阅与 Linux `controller-ech` ECH。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。VLESS XHTTP（`transport/xhttp/`）已完成迁移，HTTP/1.1、HTTP/2 和 HTTP/3 均接入 VLESS 出站，命名入站支持 HTTP/1.1 与 HTTP/2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+
+## 2026-12-14 Tailscale 全量底层承载、WireGuard-only 直连与 `adapter/outbound/` 结项
+
+- `adapter/outbound/` 单元结项（整单元进度升至 **186 / 187 = 99.5%**）：通过补丁化 vendor 8 个 `geiserx-*` Tailscale 子 crate（均附 `MAHORO-PROVENANCE.md` 与 `[patch.crates-io]`），在 `proto-tailscale` 完整打通 Mahoro 底层拨号、套接字与信任库钩子（`TailscaleUnderlay`）：
+  - 支持默认 `https://controlplane.tailscale.com` 及任意 `https://` / 明文 `http://` 控制面 URL、默认 `state-dir`（`"tailscale"`，仍受 `SafePath` 保护）、可选 `hostname` 与持久化重启时省略 `auth-key`。
+  - Tailscale 控制面、DERP、netcheck、magicsock UDP 以及非覆盖网 split/DoH DNS 全面复用 Mahoro 底层拨号链（`dialer-proxy` TCP+UDP、`routing-mark`、`interface-name`、`tfo`、`mptcp`、`ip-version`、`tun.enable`、`tls.custom-certifactes`、`proxy-server-nameserver`）；热重载保留 Tailscale 实例时同步刷新 `TailscaleUnderlay` 上下文，并在全局 `tls.custom-certifactes`/`routing-mark`/`interface-name` 变化时重建设备。
+  - 在 `vendor/geiserx-ts-magicsock` 与 `vendor/geiserx-ts-runtime` 中实现 `IsWireGuardOnly` 无 DISCO / 无 DERP 的纯 WireGuard 直连 UDP 对端传输（4 项 magicsock 单元测试与 2 项 runtime 单元测试全部通过）。
+- 自包含离线实机对照：
+  - [Tailscale 底层承载对照](app-cases/tailscale-underlay-parity.py) 通过 **17/17**（Front Door 回退日志为空）：覆盖主机名 `control-url` + `tls.custom-certifactes`（清空 `SSL_CERT_FILE` / `TS_RS_EXTRA_CA_PEM`）+ `proxy-server-nameserver`（三入口 3/3）、明文 `http://` 控制面 + 自定义 CA HTTPS DERP（三入口 3/3）、`dialer-proxy: DIRECT` + 非覆盖网 split DNS（三入口 3/3）、`dialer-proxy: SOCKS5` 全量 TCP/UDP + 非覆盖网 split DNS（独立版与 Front Door 2/2；固定版 Go Mihomo 因 `SystemPacketListener` 传入空 `netip.AddrPort{}` 导致 `Socks5.ResolveUDP("")` 报 `Rebind IPv4 failed`）、Linux `routing-mark` + `interface-name` + `tfo` + `mptcp` + `tun.enable`（三入口 3/3）、省略 `state-dir`/`hostname` 首次注册与省略 `auth-key` 的持久化重启（三入口 3/3）。
+  - 升级后的 [Tailscale 路由/出口节点对照](app-cases/tailscale-routes-parity.py) 在三入口通过 **24/24**（Front Door 回退日志为空），含 Network 3 `wg-exit` 无 DISCO/无 DERP 纯 WireGuard 出口节点实测 TCP 与 UDP 回显。
+  - [Front Door 策略对照](app-cases/tailscale-front-policy.py)（36 项 opt-in 原生拒绝、39 项默认构建惰性回退、3 项原生放行）与 [私有 Tailscale 校验](app-cases/tailscale-private-parity.py) `--validate-only`（双 Rust 入口均接受 19 组有效配置、拒绝 4 组无效配置）全部通过。
+- `dns/` 单元测试与 Linux 实机复核：为 `crates/mahoro-dns/src/dhcp.rs` 补充 4 项 Discover/Offer 线格式与选项解析单元测试，为 `crates/mahoro-dns/src/system.rs` 提取 `parse_resolv_conf` 并补充单元测试（`cargo test -p mahoro-dns -- dhcp system` 10/10 通过），并在固定版 Go、独立 Mahoro 与 Front Door 上复核通过 [DHCP 实机对照](app-cases/dns-dhcp-parity.py)；`dns/` 的非 Linux `dhcp://`、非 Linux/Android `system` DNS 及非 Linux Tailscale DNS 实机运行仍如实保留待原生 macOS/Windows 运行器验收。
+- 全量检查与 Phase 5 边界：`cargo fmt --all -- --check`、四组严格 `cargo clippy -- -D warnings`（工作区与 `rust/app` 的默认及 `--features proto-tailscale`）、`cargo test --workspace`（**661 passed, 0 failed, 43 ignored**）、`cargo test -p mahoro-outbound --features proto-tailscale`（**50 passed, 0 failed**）、[版本契约](app-cases/version-contract.py)（默认与 `--proto-tailscale`）、[配置诊断对照](app-cases/config-diagnostics-parity.py)（默认与 `--proto-tailscale` 各 430/430）及独立版 / Front Door 应用回放（20/20，回退 0.0%）全部通过。`rust-anything obligations . --check` 仍报 **2,463** 项未覆盖（1,163 导出 + 1,300 错误路径）及 **6** 个待确认类别（0 豁免、0 签认），未进入 Phase 5 `app lift`。
 
 ## 2026-12-14 Tailscale 临时节点、子网路由、出口节点与出口 DNS
 

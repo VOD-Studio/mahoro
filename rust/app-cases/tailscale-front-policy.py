@@ -66,23 +66,22 @@ def main():
         }]}
         cases = []
         for setting, value, diagnostic in [
-            ("dialer-proxy", "DIRECT", "Tailscale dialer-proxy is outside the private Headscale profile"),
+            ("control-url", "ftp://control.example.test", "Tailscale control-url must be an http or https URL with a host"),
             ("state-dir", str(work / "outside"), "path is not subpath of home directory"),
-            ("routing-mark", 73, "Tailscale cannot apply the configured Mahoro underlay socket"),
+            ("routing-mark", -1, "invalid Tailscale routing-mark"),
         ]:
             config = {**base, "proxies": [base["proxies"][0].copy()]}
-            target = config if setting == "routing-mark" else config["proxies"][0]
-            target[setting] = value
+            config["proxies"][0][setting] = value
             cases.append((setting, config, diagnostic))
 
         node = base["proxies"][0]
         for setting, payload, options, diagnostic in [
-            ("inline-payload", [{**node, "dialer-proxy": "DIRECT"}], {},
-             "Tailscale dialer-proxy is outside the private Headscale profile"),
-            ("provider-dialer", [node], {"dialer-proxy": "DIRECT"},
-             "Tailscale dialer-proxy is outside the private Headscale profile"),
+            ("inline-payload", [{**node, "control-url": "ftp://control.example.test"}], {},
+             "Tailscale control-url must be an http or https URL with a host"),
             ("provider-state", [{**node, "state-dir": str(work / "outside")}], {},
              "path is not subpath of home directory"),
+            ("provider-mark", [{**node, "routing-mark": -1}], {},
+             "invalid Tailscale routing-mark"),
         ]:
             cases.append((setting, {"proxy-providers": {
                 "local": {"type": "inline", "payload": payload, **options},
@@ -106,15 +105,32 @@ def main():
             assert not (home / "private-state").exists()
             assert not (work / "outside").exists()
             print(f"{setting}: daemon and validation terminate natively in all three input forms", flush=True)
-        config = work / "filtered.yaml"
-        config.write_text(json.dumps({"proxy-providers": {"local": {
-            "type": "inline", "exclude-filter": "^Skip$",
-            "payload": [node, {**node, "name": "Skip", "dialer-proxy": "DIRECT"}],
-        }}}))
-        verify(front, environment, marker, fallback, ["-d", work, "-f", config, "-t"], None, 0)
-        verify(default, environment, marker, fallback, ["-d", work, "-f", config, "-t"], None, 77)
+        for label, config in [
+            ("filtered", {"proxy-providers": {"local": {
+                "type": "inline", "exclude-filter": "^Skip$",
+                "payload": [node, {**node, "name": "Skip", "control-url": "ftp://invalid.test"}],
+            }}}),
+            ("underlay-accepted", {
+                "routing-mark": 73,
+                "interface-name": "probe-net",
+                "tun": {"enable": True},
+                "proxies": [{
+                    "name": "Tail", "type": "tailscale",
+                    "dialer-proxy": "DIRECT", "tfo": True, "mptcp": True,
+                    "routing-mark": 74, "interface-name": "probe-net",
+                }],
+            }),
+            ("provider-dialer-accepted", {"proxy-providers": {"local": {
+                "type": "inline", "dialer-proxy": "DIRECT", "payload": [node],
+            }}}),
+        ]:
+            cfg_path = work / f"{label}.yaml"
+            cfg_path.write_text(json.dumps(config))
+            verify(front, environment, marker, fallback, ["-d", work, "-f", cfg_path, "-t"], None, 0)
+            verify(default, environment, marker, fallback, ["-d", work, "-f", cfg_path, "-t"], None, 77)
         assert not (work / "private-state").exists()
-        print("36 opt-in refusals, 37 expected inert default fallbacks, and one filtered acceptance",
+        assert not (work / "tailscale").exists()
+        print("36 opt-in refusals, 39 expected inert default fallbacks, and 3 native acceptances",
               flush=True)
 
 

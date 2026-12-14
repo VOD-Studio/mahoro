@@ -512,8 +512,8 @@ def run_suite(args):
             )
 
     # Network 3: WireGuard-only exit node (no peerAPI, empty Resolvers/FallbackResolvers)
-    # using per-peer ExitNodeDNSResolvers. (geiserx_tailscale 0.63 requires DISCO/DERP for
-    # WireGuard data transport, so this case verifies ExitNodeDNSResolvers parity directly.)
+    # verifying both per-peer ExitNodeDNSResolvers and direct WireGuard-only TCP/UDP forwarding
+    # without DISCO or DERP.
     dns_wg = {
         "magic_dns": True,
         "domains": [DOMAIN],
@@ -539,13 +539,22 @@ def run_suite(args):
         peers=peers_wg,
     ) as net_wg:
         for label, binary in binaries:
-            def check_wg_exit_dns(_hostname, _ctl, _mixed, dns_port):
+            def check_wg_exit_dns(_hostname, _ctl, mixed, dns_port):
                 before_dns = len(read_events(net_wg["logs"]["router"]))
                 dns_expect_ip(dns_port, "wgexit.example.test", 1, "198.51.100.41")
                 assert [
                     e for e in read_events(net_wg["logs"]["router"])[before_dns:]
                     if e.get("event") == "peer_dns" and "wgexit.example.test" in e.get("name", "")
                 ]
+                before_wg = len(read_events(net_wg["logs"]["wg-exit"]))
+                socks_tcp_echo(mixed, "198.51.100.43", 9050, b"wg-exit-tcp")
+                socks_udp_echo(mixed, "198.51.100.43", 9051, b"wg-exit-udp")
+                wg_flows = [
+                    e for e in read_events(net_wg["logs"]["wg-exit"])[before_wg:]
+                    if e.get("event") == "flow"
+                ]
+                assert any(e.get("proto") == "tcp" and e.get("dst") == "198.51.100.43:9050" for e in wg_flows), wg_flows
+                assert any(e.get("proto") == "udp" and e.get("dst") == "198.51.100.43:9051" for e in wg_flows), wg_flows
 
             run_daemon_case(
                 label, binary, work, net_wg, "exit_node_wg_dns",

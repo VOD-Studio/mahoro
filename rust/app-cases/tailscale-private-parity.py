@@ -276,17 +276,25 @@ def config_checks(label, binary, app_home, config, env):
         (False, "exit-node", "seed"),
         (False, "exit-node", "auto:any"),
         (False, "exit-node-allow-lan-access", True),
-    ]
-    invalid_settings = [
         (False, "dialer-proxy", "DIRECT"),
         (False, "routing-mark", 73),
         (False, "interface-name", "probe-net"),
         (False, "tfo", True),
         (False, "mptcp", True),
         (False, "control-url", "https://controlplane.tailscale.com"),
+        (False, "control-url", "http://127.0.0.1:8080"),
+        (False, "state-dir", ""),
+        (False, "hostname", ""),
+        (False, "auth-key", ""),
         (True, "routing-mark", 73),
         (True, "interface-name", "probe-net"),
         (True, "tun", {"enable": True}),
+    ]
+    invalid_settings = [
+        (False, "control-url", "ftp://control.example.test"),
+        (False, "control-url", "https://"),
+        (False, "routing-mark", -1),
+        (False, "state-dir", str(app_home.parent / "outside")),
     ]
     settings = app_home / "standalone-validation.json"
     for expect_ok, entries in [(True, valid_overrides), (False, invalid_settings)]:
@@ -302,10 +310,12 @@ def config_checks(label, binary, app_home, config, env):
                 assert check.returncode == 0, (label, key, value, check.stdout, check.stderr)
             else:
                 assert check.returncode != 0, (label, key, check.stdout, check.stderr)
-                assert "Tailscale" in check.stdout + check.stderr, (label, key, check.stdout, check.stderr)
+                expected_hint = "path is not subpath" if key == "state-dir" else "Tailscale"
+                assert expected_hint in check.stdout + check.stderr, (label, key, check.stdout, check.stderr)
     assert not (app_home / "state-alpha").exists(), "validation opened node state"
     assert not (app_home / "state-beta").exists(), "validation opened node state"
-    print(f"{label}: validation accepts {len(valid_overrides)} private profiles and rejects {len(invalid_settings)} unsupported profiles", flush=True)
+    assert not (app_home / "tailscale").exists(), "validation opened default state"
+    print(f"{label}: validation accepts {len(valid_overrides)} profiles and rejects {len(invalid_settings)} invalid profiles", flush=True)
 
 
 def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, provider_dns, split_logs,
