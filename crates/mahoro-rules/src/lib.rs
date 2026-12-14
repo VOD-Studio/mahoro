@@ -14,7 +14,7 @@ pub mod wildcard;
 pub fn feature_tags() -> Vec<&'static str> {
     let mut tags = Vec::new();
     if cfg!(feature = "low-memory") {
-        tags.push("low_memory");
+        tags.push("with_low_memory");
     }
     tags
 }

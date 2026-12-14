@@ -21,7 +21,8 @@ MACHINE = platform.machine().lower()
 ARCH = {
     "x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64",
     "i386": "386", "i686": "386", "x86": "386", "powerpc64": "ppc64",
-    "powerpc64le": "ppc64le", "loongarch64": "loong64",
+    "powerpc64le": "ppc64le", "loongarch64": "loong64", "mipsel": "mipsle",
+    "mips64el": "mips64le", "armv7l": "arm",
 }.get(MACHINE, MACHINE)
 TAGS = ["with_gvisor", "no_tailscale", "no_zerotier"]
 
@@ -43,15 +44,15 @@ def check_baseline():
     print(f"pinned Mihomo baseline {tag} matches the workspace version")
 
 
-def check_version(binary):
+def check_version(binary, arch, tags):
     with tempfile.TemporaryDirectory(prefix="mahoro-version-contract-") as directory:
         home = Path(directory) / "unused"
         base = ["-d", home, "-f", home / "unused.yaml"]
         result = invoke(binary, ["-v", *base, "-t", "-config", "not-base64"])
         assert result.returncode == 0 and not result.stderr and not home.exists(), result
         lines = result.stdout.splitlines()
-        assert len(lines) == 2 and lines[1] == f"Use tags: {', '.join(TAGS)}", lines
-        banner_prefix = f"Mahoro {VERSION} {OS} {ARCH} with rustc "
+        assert len(lines) == 2 and lines[1] == f"Use tags: {', '.join(tags)}", lines
+        banner_prefix = f"Mahoro {VERSION} {OS} {arch} with rustc "
         assert lines[0].startswith(banner_prefix), lines[0]
         compiler, built = lines[0][len(banner_prefix):].rsplit(" ", 1)
         assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.]+)?(?: \([a-f0-9]+ [0-9-]+\))?", compiler), compiler
@@ -79,11 +80,19 @@ def check_version(binary):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arch", default=ARCH, help="expected GOARCH when testing under emulation")
+    parser.add_argument("--low-memory", action="store_true", help="expect the with_low_memory tag")
+    parser.add_argument("--no-default-features", action="store_true", help="expect EasyTier disabled")
     parser.add_argument("binaries", nargs="*", default=["target/debug/mahoro", "rust/app/target/debug/mihomo"])
     args = parser.parse_args()
     check_baseline()
+    tags = TAGS.copy()
+    if args.no_default_features:
+        tags.insert(1, "no_easytier")
+    if args.low_memory:
+        tags.insert(1, "with_low_memory")
     for binary in args.binaries:
-        check_version(str(Path(binary).resolve()))
+        check_version(str(Path(binary).resolve()), args.arch, tags)
 
 
 if __name__ == "__main__":

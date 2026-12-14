@@ -249,6 +249,27 @@ pub fn try_run_version(args: &[impl AsRef<OsStr>]) -> Option<ExitCode> {
     Some(ExitCode::SUCCESS)
 }
 
+fn platform_os() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        os => os,
+    }
+}
+
+fn platform_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "x86" => "386",
+        "mips" if cfg!(target_endian = "little") => "mipsle",
+        "mips64" if cfg!(target_endian = "little") => "mips64le",
+        "powerpc64" if cfg!(target_endian = "little") => "ppc64le",
+        "powerpc64" => "ppc64",
+        "loongarch64" => "loong64",
+        arch => arch,
+    }
+}
+
 fn print_version(compatible: bool) {
     let brand = if compatible { "Mihomo Meta" } else { "Mahoro" };
     let build_time = env!("MAHORO_BUILD_EPOCH")
@@ -257,19 +278,11 @@ fn print_version(compatible: bool) {
         .and_then(|epoch| chrono::DateTime::from_timestamp(epoch, 0))
         .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
         .unwrap_or_default();
-    let arch = match std::env::consts::ARCH {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        "x86" => "386",
-        "powerpc64" if cfg!(target_endian = "little") => "ppc64le",
-        "powerpc64" => "ppc64",
-        "loongarch64" => "loong64",
-        arch => arch,
-    };
     println!(
-        "{brand} {} {} {arch} with {} {build_time}",
+        "{brand} {} {} {} with {} {build_time}",
         mahoro_common::constant::VERSION,
-        std::env::consts::OS,
+        platform_os(),
+        platform_arch(),
         option_env!("MAHORO_RUSTC").unwrap_or("rustc")
     );
     let tags = collect_feature_tags();
@@ -855,6 +868,12 @@ impl DaemonSignals {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "low-memory")]
+    #[test]
+    fn low_memory_feature_uses_the_reference_tag() {
+        assert!(super::collect_feature_tags().contains(&"with_low_memory"));
+    }
+
     #[cfg(feature = "tun-userspace")]
     #[test]
     fn userspace_tun_feature_adds_version_tag() {

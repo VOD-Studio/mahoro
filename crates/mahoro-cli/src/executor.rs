@@ -1487,25 +1487,16 @@ impl ConfigRuntime for Executor {
 }
 
 fn core_asset_base() -> String {
-    let os = match std::env::consts::OS {
-        "macos" => "darwin",
-        os => os,
-    };
+    let os = crate::platform_os();
     let target = env!("MAHORO_TARGET");
-    let arch = match std::env::consts::ARCH {
-        "x86" => "386",
-        "x86_64" if os == "android" => "amd64",
-        "x86_64" => "amd64-v1",
-        "aarch64" if os == "android" => "arm64-v8",
-        "aarch64" => "arm64",
+    let arch = match crate::platform_arch() {
+        "amd64" if os != "android" => "amd64-v1",
+        "arm64" if os == "android" => "arm64-v8",
         "arm" if target.starts_with("armv7") => "armv7",
         "arm" if target.starts_with("armv5") => "armv5",
         "arm" => "armv6",
-        "mips" if cfg!(target_endian = "little") => "mipsle-softfloat",
+        "mipsle" => "mipsle-softfloat",
         "mips" => "mips-softfloat",
-        "mips64" if cfg!(target_endian = "little") => "mips64le",
-        "powerpc64" if cfg!(target_endian = "little") => "ppc64le",
-        "powerpc64" => "ppc64",
         arch => arch,
     };
     format!("mahoro-{os}-{arch}")
