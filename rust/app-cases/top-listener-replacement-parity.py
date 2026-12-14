@@ -2,17 +2,20 @@
 """Compare active sockets with /configs after top-level bind failures and retries."""
 
 import argparse
+from contextlib import ExitStack
 import errno
 import json
 from pathlib import Path
 import runpy
 import socket
+import socketserver
 import tempfile
 import time
 
 
 ctl = runpy.run_path(str(Path(__file__).with_name("controller-parity.py")))
 daemon, free_ports, request, local = (ctl[key] for key in ("daemon", "free_ports", "request", "LOOPBACK"))
+udp_case = runpy.run_path(str(Path(__file__).with_name("socks-udp-parity.py")))
 KEYS = ("port", "socks-port", "mixed-port")
 
 
@@ -28,6 +31,21 @@ def sockets(host, port):
                 raise
             return listening, True
         return listening, False
+
+
+def dual_stack_traffic(ports):
+    # A wildcard row in the Windows UDP table cannot tell us IPV6_V6ONLY.
+    # Check both families against the same private IPv4 echo target.
+    with ExitStack() as stack:
+        echo = stack.enter_context(ctl["serving"](socketserver.UDPServer((local, 0), udp_case["Echo"])))
+        target = udp_case["target"](local, echo)
+        for host in (local, "::1"):
+            for port in ports:
+                with socket.create_connection((host, port), timeout=3) as tcp:
+                    tcp.sendall(b"\x05\x01\x00")
+                    assert ctl["read_exact"](tcp, 2) == b"\x05\x00"
+                client = udp_case["start_client"](stack, seconds=4, listen=host)
+                udp_case["exchange"](client, port, target, b"dual-stack", listen=host)
 
 
 def occupy(port, transport):
@@ -66,7 +84,7 @@ def exercise(binary, fallback):
     control, http, socks, mixed, other = free_ports(5)
     ports = (http, socks, mixed)
     base = dict(zip(KEYS, ports, strict=True))
-    options = {"log-level": "warning", "rules": ["MATCH,REJECT"]}
+    options = {"log-level": "warning", "rules": ["IP-CIDR,127.0.0.1/32,DIRECT,no-resolve", "MATCH,REJECT"]}
     env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
     count = 0
 
@@ -88,11 +106,12 @@ def exercise(binary, fallback):
         status, _, current = request(control, "GET", "/configs")
         got = {key: current[key] for key in KEYS}
         assert status == 200 and got == reported, (binary, count, got, reported)
+        check = ctl["listener_snapshot"](process, control) or sockets
         for host in (local, "::1"):
             for port in (*ports, other):
                 expected = (host in hosts and port in active.values() or host == local and port in named,
                             host in hosts and port in (active["socks-port"], active["mixed-port"]))
-                bound = sockets(host, port)
+                bound = check(host, port)
                 assert bound == expected, (binary, count, host, port, got, bound, expected)
         count += 1
 
@@ -101,8 +120,8 @@ def exercise(binary, fallback):
             conflict = base | {key: other}
             reported, active = conflict_state(base, key, other, transport)
             with occupy(other, transport) as held, daemon(
-                binary, payload(conflict), control, reported["mixed-port"], env=env,
-            ) as home:
+                binary, payload(conflict), control, reported["mixed-port"], env=env, with_process=True,
+            ) as (home, process):
                 # When the expected Mixed port is zero the controller starts
                 # answering before the listener attempts its first bind.
                 if not reported["mixed-port"]:
@@ -119,7 +138,7 @@ def exercise(binary, fallback):
                 change("force", base)
                 verify(base)
 
-    with daemon(binary, payload(base), control, mixed, env=env):
+    with daemon(binary, payload(base), control, mixed, env=env, with_process=True) as (_, process):
         for method in ("PATCH", "force"):
             for key in KEYS:
                 for transport in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
@@ -164,6 +183,8 @@ def exercise(binary, fallback):
                                ("*", (local, "::1")), (local, (local,))):
             change("PATCH", base | {"allow-lan": True, "bind-address": host})
             verify(base if expected else dict.fromkeys(KEYS, 0), hosts=expected)
+            if host == "*":
+                dual_stack_traffic((socks, mixed))
 
         named = {"listeners": [{"type": "http", "name": "extra", "listen": local, "port": http}]}
         rest = base | {"port": 0}
@@ -174,7 +195,7 @@ def exercise(binary, fallback):
         change("force", base)
         verify(base)
 
-    with daemon(binary, payload(base | named), control, mixed, env=env):
+    with daemon(binary, payload(base | named), control, mixed, env=env, with_process=True) as (_, process):
         verify(rest, named=(http,))
         change("PUT", base)
         verify(rest)

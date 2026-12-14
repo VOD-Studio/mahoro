@@ -35,9 +35,13 @@ def profiles(tls):
     }
 
 
-def listening(entry):
+def listening(entry, snapshot):
+    udp = entry["type"] in {"hysteria2", "tuic", "shadowquic"}
+    if snapshot:
+        tcp_bound, udp_bound = snapshot(local, entry["port"])
+        return udp_bound if udp else tcp_bound
     address = local, entry["port"]
-    if entry["type"] in {"hysteria2", "tuic", "shadowquic"}:
+    if udp:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             try:
                 probe.bind(address)
@@ -69,12 +73,13 @@ def exercise(binary, options, fallback, *, wide_marks=False):
 
     def verify(phase, expected):
         nonlocal count
-        failures = [entry["name"] for entry in original if listening(entry) != expected]
+        snapshot = hy["socks"]["controller"]["listener_snapshot"](process, ctl)
+        failures = [entry["name"] for entry in original if listening(entry, snapshot) != expected]
         assert not failures, (binary, phase, expected, failures)
         count += 1
 
     env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-    with daemon(binary, payload(original), ctl, mixed, env=env):
+    with daemon(binary, payload(original), ctl, mixed, env=env, with_process=True) as (_, process):
         verify("initial", True)
         with socket.socket() as tcp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
             tcp.bind((local, blocked))
@@ -154,6 +159,10 @@ def exercise_handoffs(binary, fallback):
             nonlocal count
             status, _, settings = request(control, "GET", "/configs")
             assert status == 200 and settings["socks-port"] == (port if top else 0), (binary, count, settings)
+            if kind is None and (snapshot := hy["socks"]["controller"]["listener_snapshot"](process, control)):
+                assert not snapshot(local, port)[0], (binary, count, port)
+                count += 1
+                return
             with socket.socket() as tcp:
                 tcp.settimeout(2)
                 connected = tcp.connect_ex((local, port)) == 0
@@ -164,7 +173,7 @@ def exercise_handoffs(binary, fallback):
             count += 1
 
         initial = payload(forward, top=True)
-        with daemon(binary, initial, control, mixed, env=env):
+        with daemon(binary, initial, control, mixed, env=env, with_process=True) as (_, process):
             # The Go controller can respond while the initial provider phase
             # still suspends forwarding. Check ownership before synchronizing
             # with it via an unchanged, non-forced PUT.

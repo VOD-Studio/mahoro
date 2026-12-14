@@ -145,7 +145,7 @@ def free_ports(count):
 
 @contextlib.contextmanager
 def daemon(binary, body, controller_port, mixed_port, fixtures=None, *,
-           home=None, env=None, prefix=(), native_path=os.fspath, pass_fds=()):
+           home=None, env=None, prefix=(), native_path=os.fspath, pass_fds=(), with_process=False):
     directory = (tempfile.TemporaryDirectory(prefix="mahoro-controller-")
                  if home is None else contextlib.nullcontext(str(home)))
     with directory as home:
@@ -172,7 +172,7 @@ def daemon(binary, body, controller_port, mixed_port, fixtures=None, *,
                     except OSError:
                         ready = False
                     if ready:
-                        yield Path(home)
+                        yield (Path(home), process) if with_process else Path(home)
                         return
                     time.sleep(0.025)
                 raise RuntimeError(f"{binary} failed to start")
@@ -188,6 +188,32 @@ def daemon(binary, body, controller_port, mixed_port, fixtures=None, *,
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
+
+
+def listener_snapshot(process, controller_port):
+    """Return a predicate for this daemon's listeners on Windows (psutil >= 6).
+
+    Windows may allow a specific IPv4 bind alongside a dual-stack wildcard
+    UDP socket, and refused TCP connects can outlast short socket timeouts.
+    Inspect the test process only, and verify wildcard reachability separately.
+    """
+    if os.name != "nt" and os.getenv("MAHORO_TEST_SOCKET_TABLE") != "1":
+        return None
+    import psutil
+
+    ports = set()
+    for row in psutil.Process(process.pid).net_connections(kind="inet"):
+        if not row.laddr or row.type == socket.SOCK_STREAM and row.status != psutil.CONN_LISTEN:
+            continue
+        ports.add((row.type, row.laddr.ip, row.laddr.port))
+    assert (socket.SOCK_STREAM, LOOPBACK, controller_port) in ports, "controller missing from socket table"
+
+    def bound(host, port):
+        addresses = (host, "::") if ":" in host else (host, "0.0.0.0", "::", "::ffff:" + host)
+        return tuple(any((kind, addr, port) in ports for addr in addresses)
+                     for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM))
+
+    return bound
 
 
 def request(port, method, path, body=None, auth=BEARER, headers=None, *, http10=False, timeout=5):

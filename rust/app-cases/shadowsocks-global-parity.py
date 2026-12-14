@@ -127,19 +127,25 @@ rules: ["MATCH,Choose"]
             exchange(client_udp, client_mixed, target(LOOPBACK, udp), b"UDP")
             session(ctl, inbound_name, "udp", "", "DIRECT", "Match", inbound_port=port)
 
-    closed = named["tunnel"]["closed"]
+    def closed(port):
+        snapshot = socks["controller"]["listener_snapshot"](process, ctl)
+        if snapshot:
+            assert not snapshot(LOOPBACK, port)[0], (binary, port)
+        else:
+            named["tunnel"]["closed"](port)
+
     with tempfile.TemporaryDirectory(prefix="mahoro-ss-config-") as directory:
         fallback = Path(directory, "fallback")
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
         named["tunnel"]["check_config"](binary, Path(directory), config(unknown, named_a), env=env)
-        with daemon(binary, config(unknown, named_a), ctl, mixed, env=env):
+        with daemon(binary, config(unknown, named_a), ctl, mixed, env=env, with_process=True) as (_, process):
             active()
             closed(legacy)
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
                 probe.bind((LOOPBACK, legacy))
             with socket.create_connection((LOOPBACK, named_a), timeout=2):
                 pass
-        with (daemon(binary, config(startup, named_a), ctl, mixed, env=env),
+        with (daemon(binary, config(startup, named_a), ctl, mixed, env=env, with_process=True) as (_, process),
               daemon(original, client, client_ctl, client_mixed)):
             active("aes-128-gcm", START_PASSWORD, listen)
             traffic("startup", first)
