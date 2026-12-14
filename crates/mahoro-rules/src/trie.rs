@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
 
-mod lowercase;
+use crate::case::go_to_lower;
 
 const WILDCARD: &str = "*";
 const DOT_WILDCARD: &str = "";
@@ -73,14 +73,6 @@ fn invalid_domain(domain: &str, reason: impl Into<String>) -> DomainError {
         domain: domain.to_owned(),
         reason: reason.into(),
     }
-}
-
-/// Applies the pinned reference's simple lowercase mapping.
-fn go_to_lower(s: &str) -> String {
-    if s.is_ascii() {
-        return s.to_ascii_lowercase();
-    }
-    s.chars().map(lowercase::to_lowercase).collect()
 }
 
 /// Reverses a string by Unicode scalar values (`[]rune`), matching `common/utils.Reverse`.

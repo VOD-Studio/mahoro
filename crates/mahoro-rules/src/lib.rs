@@ -1,5 +1,6 @@
 //! Routing rule engine, DomainTrie, CIDR sets, GeoIP/GeoSite/MMDB, and MRS ruleset codec.
 
+mod case;
 pub mod cidr;
 pub mod geodata;
 pub mod mmdb;

@@ -11,6 +11,7 @@ use mahoro_common::constant::RuleType;
 use mahoro_common::integer_ranges::parse_unsigned_ranges;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 
+use crate::case::{equal_fold, go_to_lower};
 use crate::cidr::{IpPrefix, IpRange, is_lan};
 use crate::rule::{Rule, RuleError, RuleMatchHelper};
 use crate::wildcard;
@@ -861,9 +862,15 @@ impl Rule for InTypeRule {
 /// `PROCESS-NAME*` / `PROCESS-PATH*` (exact, regex, wildcard).
 pub struct ProcessRule {
     raw: String,
-    regex: Option<FancyRegex>,
+    matcher: ProcessMatcher,
     rule_type: RuleType,
     adapter: String,
+}
+
+enum ProcessMatcher {
+    Exact,
+    Regex(Box<FancyRegex>),
+    Wildcard(String),
 }
 
 impl fmt::Debug for ProcessRule {
@@ -878,15 +885,21 @@ impl fmt::Debug for ProcessRule {
 
 impl ProcessRule {
     pub fn new(payload: &str, adapter: &str, rule_type: RuleType) -> Result<Self, RuleError> {
-        let regex = match rule_type {
-            RuleType::ProcessNameRegex | RuleType::ProcessPathRegex => Some(
-                mahoro_common::regexp::compile(payload, true).map_err(RuleError::InvalidPayload)?,
-            ),
-            _ => None,
+        let matcher = match rule_type {
+            RuleType::ProcessNameRegex | RuleType::ProcessPathRegex => {
+                ProcessMatcher::Regex(Box::new(
+                    mahoro_common::regexp::compile(payload, true)
+                        .map_err(RuleError::InvalidPayload)?,
+                ))
+            }
+            RuleType::ProcessNameWildcard | RuleType::ProcessPathWildcard => {
+                ProcessMatcher::Wildcard(go_to_lower(payload))
+            }
+            _ => ProcessMatcher::Exact,
         };
         Ok(Self {
             raw: payload.to_owned(),
-            regex,
+            matcher,
             rule_type,
             adapter: adapter.to_owned(),
         })
@@ -906,18 +919,15 @@ impl Rule for ProcessRule {
             RuleType::ProcessPath | RuleType::ProcessPathRegex | RuleType::ProcessPathWildcard => {
                 metadata.process_path.as_str()
             }
-            _ => metadata.process.as_str(),
-        };
-        let matched = match self.rule_type {
-            RuleType::ProcessName | RuleType::ProcessPath => target.eq_ignore_ascii_case(&self.raw),
-            RuleType::ProcessNameRegex | RuleType::ProcessPathRegex => self
-                .regex
-                .as_ref()
-                .is_some_and(|re| re.is_match(target).unwrap_or(false)),
-            RuleType::ProcessNameWildcard | RuleType::ProcessPathWildcard => {
-                wildcard::r#match(&self.raw.to_ascii_lowercase(), &target.to_ascii_lowercase())
+            RuleType::ProcessName | RuleType::ProcessNameRegex | RuleType::ProcessNameWildcard => {
+                metadata.process.as_str()
             }
-            _ => false,
+            _ => return (false, self.adapter.clone()),
+        };
+        let matched = match &self.matcher {
+            ProcessMatcher::Exact => equal_fold(target, &self.raw),
+            ProcessMatcher::Regex(regex) => regex.is_match(target).unwrap_or(false),
+            ProcessMatcher::Wildcard(pattern) => wildcard::r#match(pattern, &go_to_lower(target)),
         };
         (matched, self.adapter.clone())
     }
