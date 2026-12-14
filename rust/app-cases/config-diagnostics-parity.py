@@ -209,8 +209,14 @@ def nameserver_cases():
         for address in ("unknown://x", "tcp://[bad"):
             value = {"example.org": [address]} if key.endswith("-policy") else [address]
             yield json.dumps({"dns": {key: value}}), False
-    for address in ("udp://", "tcp://:53", "127.0.0.1:", "1.2.3.4:99999", "system://foo"):
+    for address in (
+        "udp://", "tcp://:53", "127.0.0.1:", "1.2.3.4:99999", "system://foo",
+        "[fe80::1%25eth0]", "udp://[fe80::1%2517]:8053", "tls://[fe80::1%25lo0]",
+        "dhcp://1.2.3.4:53", "dhcp://[::1]", "dhcp://udp://[::1]:53", "et://[::1]:53",
+    ):
         yield json.dumps({"dns": {"default-nameserver": [address]}}), True
+    for address in ("https://[fe80::1%25lo0]/dns-query", "ts://Team", "et://Team", "dhcp://lo"):
+        yield json.dumps({"dns": {"default-nameserver": [address]}}), False
     for bad in (
         {"default-nameserver": ["https://"]},
         {"nameserver": ["first://x"], "fallback": ["second://x"], "default-nameserver": []},

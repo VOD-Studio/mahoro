@@ -135,6 +135,28 @@ def check_ipv6_and_failure(binary, port, doh, counts, certificate):
         assert counts["missing", 1] >= 1 and counts["missing", 28] == 0, counts
 
 
+def check_scoped(binary, port, certificate):
+    ctl, mixed = free_ports(2)
+    bootstrap = UdpV6(("::1", 0), routing["UdpDns"])
+    bootstrap.answer = LOOPBACK
+    index = next((index for index, name in socket.if_nameindex() if name in ("lo", "lo0")), 1)
+    with serving(bootstrap) as boot_port:
+        scoped = f"udp://[::1%25{index}]"
+        config = configuration(mixed, f"{scoped}:{port}", [f"{scoped}:{boot_port}"], certificate, ipv6=True)
+        with daemon(binary, config, ctl, mixed):
+            retry["expect_answer"](ctl, "scoped.test", V6_ANSWER)
+            assert request(ctl, "PATCH", "/configs", {"ipv6": False})[0] == 204
+            status, _, body = request(ctl, "GET", "/dns/query?name=disabled-scope.test&type=A")
+            assert (status, body) == (500, {
+                "message": "all DNS requests failed, first error: dns resolve failed: ip version error",
+            }), (status, body)
+            assert request(ctl, "PATCH", "/configs", {"ipv6": True})[0] == 204
+            retry["expect_answer"](ctl, "enabled-scope.test", V6_ANSWER)
+            by_name = config.replace(f"{scoped}:{port}", f"udp://ipv4.bootstrap.test:{port}")
+            assert request(ctl, "PUT", "/configs", {"payload": by_name})[0] == 204
+            retry["expect_answer"](ctl, "after-bootstrap.test", ANSWER)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
@@ -170,7 +192,8 @@ def main():
                 for bootstrap, counts in (([slow, dot_url], dot.queries), ([doh_url], doh.queries)):
                     check_cache(binary, endpoint, bootstrap, counts, certificate, direct_endpoint, peer)
                 check_ipv6_and_failure(binary, port, doh_url, doh.queries, certificate)
-                print(f"{binary}: encrypted bootstrap, racing, cache and IPv6 fallback passed")
+                check_scoped(binary, port, certificate)
+                print(f"{binary}: encrypted bootstrap, racing, cache and scoped IPv6 passed")
 
 
 if __name__ == "__main__":

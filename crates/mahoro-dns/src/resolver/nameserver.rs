@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use hickory_proto::op::ResponseCode;
 use indexmap::IndexSet;
@@ -76,7 +76,49 @@ fn endpoint(authority: &str, default: u16) -> Result<(&str, Option<u16>), DnsErr
     Ok((host, port))
 }
 
+fn has_ip_host(address: &str) -> bool {
+    let Some((host, port)) = address.rsplit_once(':') else {
+        return false;
+    };
+    if port.contains([']', '[']) {
+        return false;
+    }
+    let host = match host
+        .strip_prefix('[')
+        .and_then(|name| name.strip_suffix(']'))
+    {
+        Some(host) => host,
+        None if host.contains(':') => return false,
+        None => host,
+    };
+    host.parse::<IpAddr>().is_ok()
+}
+
 impl NameServer {
+    /// Follow config.parseDNS: try SplitHostPort, then inspect the parsed
+    /// URL's authority. A failed URL parse skips the second check. This also
+    /// permits a link-local IPv6 endpoint with a zone in square brackets.
+    #[must_use]
+    pub fn valid_for_bootstrap(&self) -> bool {
+        let address = match self.protocol {
+            Protocol::System => return true,
+            Protocol::Http | Protocol::Https | Protocol::Http3 => {
+                return self.host.parse::<IpAddr>().is_ok();
+            }
+            Protocol::Rcode(_) | Protocol::Dhcp | Protocol::EasyTier | Protocol::Tailscale => {
+                Cow::Borrowed(self.host.as_str())
+            }
+            _ if self.host.parse::<IpAddr>().is_ok() => return true,
+            _ if self.host.contains(':') => format!("[{}]:{}", self.host, self.port).into(),
+            _ => format!("{}:{}", self.host, self.port).into(),
+        };
+        has_ip_host(&address)
+            || match go_url::parse(&address) {
+                Ok(url) => url.host.parse::<IpAddr>().is_ok() || has_ip_host(url.host),
+                Err(_) => true,
+            }
+    }
+
     /// Parse an upstream spelling, keeping configuration errors distinct from
     /// endpoint errors that the reference encounters only during lookup.
     pub fn parse(raw: &str) -> Result<Self, DnsError> {

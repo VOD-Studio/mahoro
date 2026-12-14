@@ -359,7 +359,10 @@ pub(crate) fn parse_nameservers<'a>(
     servers: impl IntoIterator<Item = &'a str>,
     respect_rules: bool,
 ) -> Result<Vec<NameServer>, String> {
-    let servers = NameServer::parse_list(servers, respect_rules)?;
+    available_nameservers(NameServer::parse_list(servers, respect_rules)?)
+}
+
+fn available_nameservers(servers: Vec<NameServer>) -> Result<Vec<NameServer>, String> {
     if !mahoro_outbound::TAILSCALE_ENABLED
         && servers
             .iter()
@@ -386,27 +389,12 @@ pub(crate) fn bootstrap_nameservers(dns: &RawDns) -> Result<Vec<NameServer>, Str
     if dns.default_nameserver.is_empty() {
         return Err("default nameserver should have at least one nameserver".into());
     }
-    let bootstrap = parse_nameservers(dns.default_nameserver.iter().map(String::as_str), false)?;
-    if bootstrap.iter().any(|server| match server.protocol {
-        NameServerProtocol::System => false,
-        NameServerProtocol::Rcode(_)
-        | NameServerProtocol::Dhcp
-        | NameServerProtocol::EasyTier
-        | NameServerProtocol::Tailscale => true,
-        NameServerProtocol::Http | NameServerProtocol::Https | NameServerProtocol::Http3 => {
-            server.host.parse::<std::net::IpAddr>().is_err()
-        }
-        _ => {
-            // For a non-IP host the pinned code also tries url.Parse(host:port).
-            // It rejects only successfully parsed URLs with no literal IP. In
-            // particular, ":53" has no scheme and does not reach that check.
-            server.host.parse::<std::net::IpAddr>().is_err()
-                && mahoro_common::go_url::parse(&format!("{}:{}", server.host, server.port)).is_ok()
-        }
-    }) {
+    let bootstrap =
+        NameServer::parse_list(dns.default_nameserver.iter().map(String::as_str), false)?;
+    if !bootstrap.iter().all(NameServer::valid_for_bootstrap) {
         return Err("default nameserver should be pure IP".into());
     }
-    Ok(bootstrap)
+    available_nameservers(bootstrap)
 }
 
 pub(crate) fn tls_options(raw: &RawConfig) -> TlsClientOptions {

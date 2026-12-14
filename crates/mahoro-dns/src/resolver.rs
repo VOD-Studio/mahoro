@@ -28,7 +28,7 @@ use lru::LruCache;
 use mahoro_common::constant::DnsMode;
 use mahoro_common::metadata::ScopedIpv6;
 use mahoro_net::dialer::{DialOptions, Dialer};
-use mahoro_net::interfaces::{canonical_socket_address, scoped_ipv6_socket};
+use mahoro_net::interfaces::{canonical_socket_address, scoped_ipv6_socket, scoped_socket_address};
 use mahoro_rules::trie::DomainError;
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use rand::seq::{IndexedRandom, IteratorRandom};
@@ -121,7 +121,7 @@ impl fmt::Display for DnsError {
             Self::AllUpstreamsFailed(None) => f.write_str("all DNS requests failed"),
             Self::UpstreamFailure(code) => write!(f, "server failure: {code}"),
             Self::ProxyDnsFailed(s) => write!(f, "all DNS requests failed, first error: {s}"),
-            Self::IpVersionMismatch => f.write_str("dns resolve failed: IP version mismatch"),
+            Self::IpVersionMismatch => f.write_str("dns resolve failed: ip version error"),
             Self::Ipv6Disabled => f.write_str("dns resolve failed: IPv6 disabled"),
             Self::Io(err) => write!(f, "dns I/O error: {err}"),
             Self::Proto(s) => write!(f, "dns protocol error: {s}"),
@@ -204,8 +204,7 @@ impl NameServer {
         if self.invalid_endpoint.is_some() {
             return None;
         }
-        let ip: IpAddr = self.host.parse().ok()?;
-        Some(SocketAddr::new(ip, self.port))
+        literal_endpoint(&self.host, self.port)
     }
 }
 
@@ -1435,13 +1434,20 @@ fn dns_hosts(
     Ok(Some(hosts))
 }
 
+fn literal_endpoint(host: &str, port: u16) -> Option<SocketAddr> {
+    host.parse::<IpAddr>()
+        .ok()
+        .map(|ip| SocketAddr::new(ip.to_canonical(), port))
+        .or_else(|| scoped_socket_address(host, port))
+}
+
 async fn resolve_bootstrap_addrs(
     host: &str,
     port: u16,
     options: &UpstreamOptions,
 ) -> Result<Vec<SocketAddr>, DnsError> {
-    if let Ok(ip) = host.parse() {
-        return Ok(vec![SocketAddr::new(ip, port)]);
+    if let Some(addr) = literal_endpoint(host, port) {
+        return Ok(vec![addr]);
     }
 
     let ipv6 = options.bootstrap.ipv6.load(Ordering::Relaxed);
@@ -1709,6 +1715,12 @@ async fn exchange_upstream_at(
         _ => {}
     }
 
+    if server.tag.is_none()
+        && !options.bootstrap.ipv6.load(Ordering::Relaxed)
+        && addrs.first().is_some_and(SocketAddr::is_ipv6)
+    {
+        return Err(DnsError::IpVersionMismatch);
+    }
     let upstream = UpstreamDial {
         addrs,
         host: &server.host,
