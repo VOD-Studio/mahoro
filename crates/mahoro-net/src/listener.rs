@@ -3,7 +3,7 @@
 use std::io;
 use std::net::SocketAddr;
 
-use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 #[cfg(any(
@@ -81,6 +81,13 @@ pub fn configure_accepted_tcp(
     configure_tcp_keepalive(&socket, disable_keepalive, idle, interval);
 }
 
+// OpenBSD only exposes the per-socket switch. Timings are system-wide.
+#[cfg(target_os = "openbsd")]
+pub(crate) fn configure_tcp_keepalive(socket: &Socket, disable_keepalive: bool, _: i32, _: i32) {
+    let _ = socket.set_keepalive(!disable_keepalive);
+}
+
+#[cfg(not(target_os = "openbsd"))]
 pub(crate) fn configure_tcp_keepalive(
     socket: &Socket,
     disable_keepalive: bool,
@@ -95,7 +102,7 @@ pub(crate) fn configure_tcp_keepalive(
         let _ = socket.set_keepalive(false);
         return;
     }
-    let mut options = TcpKeepalive::new();
+    let mut options = socket2::TcpKeepalive::new();
     if idle >= 0 {
         options = options.with_time(if idle == 0 {
             DEFAULT_KEEPALIVE_IDLE
@@ -249,10 +256,9 @@ fn before_listen_fast_open(_: &Socket) -> io::Result<()> {
     ))
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "openbsd")))]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[tokio::test]
     async fn accepted_tcp_applies_no_delay_and_keepalive_parameters() -> io::Result<()> {
@@ -264,9 +270,14 @@ mod tests {
         configure_accepted_tcp(&stream, false, 29, 17);
         assert!(socket.tcp_nodelay()?);
         assert!(socket.keepalive()?);
-        assert_eq!(socket.tcp_keepalive_time()?, Duration::from_secs(29));
-        assert_eq!(socket.tcp_keepalive_interval()?, Duration::from_secs(17));
-        assert_eq!(socket.tcp_keepalive_retries()?, 9);
+        #[cfg(target_os = "linux")]
+        {
+            use std::time::Duration;
+
+            assert_eq!(socket.tcp_keepalive_time()?, Duration::from_secs(29));
+            assert_eq!(socket.tcp_keepalive_interval()?, Duration::from_secs(17));
+            assert_eq!(socket.tcp_keepalive_retries()?, 9);
+        }
 
         configure_accepted_tcp(&stream, true, 29, 17);
         assert!(!socket.keepalive()?);
