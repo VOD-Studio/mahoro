@@ -606,6 +606,25 @@ impl Inner {
         F: Fn(ServerStream) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        let h2 = request.version() == http::Version::HTTP_2;
+        let head = request.method() == Method::HEAD;
+        let mut reply = self.dispatch(request, handler).await;
+        if h2 {
+            let size = reply.body().size_hint().exact();
+            grpc::buffered_http2(&mut reply, head, size, || RequestBody::Empty);
+        }
+        reply
+    }
+
+    async fn dispatch<F, Fut>(
+        self: Arc<Self>,
+        request: Request<Incoming>,
+        handler: &F,
+    ) -> Response<RequestBody>
+    where
+        F: Fn(ServerStream) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         let path = percent_decode_str(request.uri().path())
             .decode_utf8_lossy()
             .into_owned();

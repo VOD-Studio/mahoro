@@ -38,6 +38,7 @@ func main() {
 	realityID := flag.String("reality-id", "", "REALITY fixture short ID")
 	method := flag.String("method", "", "probe one HTTP/2 request and print the response")
 	content := flag.String("content", "application/grpc", "request content type for HTTP/2 probe")
+	headers := flag.Bool("headers", false, "include the HTTP/2 response header map")
 	flag.Parse()
 
 	var tlsConfig *vmess.TLSConfig
@@ -77,7 +78,7 @@ func main() {
 		carrier = &vmess.TLSConfig{Host: "localhost", ClientFingerprint: "chrome", Reality: config}
 	}
 	if *method != "" {
-		request(*target, *service, *method, *content, tlsConfig)
+		request(*target, *service, *method, *content, tlsConfig, *headers)
 		return
 	}
 
@@ -175,7 +176,7 @@ func main() {
 	}
 }
 
-func request(target, service, method, content string, config *vmess.TLSConfig) {
+func request(target, service, method, content string, config *vmess.TLSConfig, headers bool) {
 	protocols := new(http.Protocols)
 	protocols.SetUnencryptedHTTP2(true)
 	transport := &http.Transport{
@@ -209,6 +210,9 @@ func request(target, service, method, content string, config *vmess.TLSConfig) {
 	result := map[string]any{
 		"status": response.StatusCode, "http": response.Proto,
 		"content": response.Header.Get("Content-Type"), "body": string(body),
+	}
+	if headers {
+		result["headers"] = response.Header
 	}
 	for key, name := range map[string]string{"allow": "Allow", "location": "Location", "accept": "Sec-WebSocket-Accept"} {
 		if value := response.Header.Get(name); value != "" {

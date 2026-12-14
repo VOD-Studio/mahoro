@@ -23,6 +23,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use mahoro_common::http_path::escape_path;
 use mahoro_transport::grpc;
 use mahoro_transport::sing_mux::MuxStream;
 use mahoro_transport::ws::{WsStream, compute_mihomo_ws_accept};
@@ -117,11 +118,7 @@ pub(crate) async fn serve_grpc<L: HttpListener>(
         options.grpc_service,
         http2_alpn,
         |stream| service.clone().handle(stream),
-        |request| {
-            websocket
-                .as_ref()
-                .map(|route| respond_http2(request, route))
-        },
+        |request| Some(respond_http2(request, websocket.as_ref())),
     )
     .await
 }
@@ -224,7 +221,7 @@ pub(crate) async fn serve<L: HttpListener>(
                     grpc::handle_http_request(request, |stream| service.clone().handle(stream))
                         .await
                 } else {
-                    respond_http1(&request, &websocket, &upgrade)
+                    respond_http1(&request, Some(&websocket), &upgrade)
                         .map(|body| body.map_err(|never| match never {}).boxed_unsync())
                 };
                 Ok::<_, Infallible>(response)
@@ -270,7 +267,7 @@ pub(crate) type PendingUpgrade = (bool, Vec<u8>);
 
 pub(crate) fn respond_http1(
     request: &Request<Incoming>,
-    route: &Pattern,
+    route: Option<&Pattern>,
     upgrade: &Mutex<Option<PendingUpgrade>>,
 ) -> Response<Full<Bytes>> {
     if let Some(response) = route_response(request, route) {
@@ -303,10 +300,13 @@ pub(crate) fn respond_http1(
     response
 }
 
-pub(crate) fn respond_http2<T>(request: &Request<T>, route: &Pattern) -> Response<Bytes> {
+pub(crate) fn respond_http2<T>(request: &Request<T>, route: Option<&Pattern>) -> Response<Bytes> {
     route_response(request, route).unwrap_or_else(|| {
         // Go's WebSocket handler writes an error body after HTTP/2 rejects hijacking.
         let mut response = Response::new(Bytes::from_static(b"invalid connection, maybe HTTP/2\n"));
+        response
+            .extensions_mut()
+            .insert(grpc::GoResponseHeader::WebSocketUpgrade);
         response.headers_mut().insert(
             SEC_WEBSOCKET_ACCEPT,
             websocket_accept(websocket_key(request.headers())),
@@ -315,7 +315,7 @@ pub(crate) fn respond_http2<T>(request: &Request<T>, route: &Pattern) -> Respons
     })
 }
 
-pub(crate) fn not_found() -> Response<Bytes> {
+fn not_found() -> Response<Bytes> {
     text_response(StatusCode::NOT_FOUND, "404 page not found\n")
 }
 
@@ -329,33 +329,51 @@ fn websocket_accept(key: &[u8]) -> HeaderValue {
     HeaderValue::from_str(&compute_mihomo_ws_accept(key)).unwrap()
 }
 
-fn route_response<T>(request: &Request<T>, route: &Pattern) -> Option<Response<Bytes>> {
+fn route_response<T>(request: &Request<T>, route: Option<&Pattern>) -> Option<Response<Bytes>> {
     let original = request.uri().path();
-    let mut path = clean_path(original);
-    let host = request
-        .uri()
-        .authority()
-        .cloned()
-        .or_else(|| Authority::try_from(request.headers().get(HOST)?.as_bytes()).ok());
-    let host = host.as_ref().map_or("", Authority::host);
-    let matches_host = route.host.is_empty() || route.host == host;
-    let matches_method = route.accepts(request.method());
-    if matches_host && matches_method && !path.ends_with('/') {
-        let with_slash = format!("{path}/");
-        if !route.matches(&path) && route.matches(&with_slash) {
-            path = with_slash;
+    let connect = request.method() == Method::CONNECT;
+    let path = if connect {
+        original.to_owned()
+    } else {
+        clean_path(original)
+    };
+    let route = route.filter(|route| {
+        if route.host.is_empty() {
+            return true;
         }
-    }
-    if path != original {
-        if let Some(query) = request.uri().query() {
-            path.push('?');
-            path.push_str(query);
+        let host = request
+            .uri()
+            .authority()
+            .cloned()
+            .or_else(|| Authority::try_from(request.headers().get(HOST)?.as_bytes()).ok());
+        host.is_some_and(|host| route.host == if connect { host.as_str() } else { host.host() })
+    });
+    let exact = route.is_some_and(|route| route.matches(&path));
+    let trailing = !exact
+        && !path.is_empty()
+        && !path.ends_with('/')
+        && route.is_some_and(|route| route.matches(&format!("{path}/")));
+    let matches_method = route.is_some_and(|route| route.accepts(request.method()));
+    // Even a Gun listener without WebSocket routes delegates misses to
+    // an empty ServeMux, which still redirects non-canonical paths.
+    if path != original || (trailing && matches_method) {
+        let mut target = if trailing && matches_method {
+            let decoded = percent_decode_str(original).decode_utf8_lossy();
+            let mut target = clean_path(&decoded);
+            target.push('/');
+            escape_path(target.as_bytes()).to_string()
+        } else {
+            escape_path(path.as_bytes()).to_string()
+        };
+        if let Some(query) = request.uri().query().filter(|query| !query.is_empty()) {
+            target.push('?');
+            target.push_str(query);
         }
-        return Some(redirect(path, request.method()));
+        return Some(redirect(target, request.method()));
     }
-    if !matches_host || !route.matches(&path) {
+    let Some(route) = route.filter(|_| exact || trailing) else {
         return Some(not_found());
-    }
+    };
     if !matches_method {
         let mut response = text_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed\n");
         let allow = match route.method.as_ref() {
@@ -532,6 +550,28 @@ mod tests {
     use tokio::io::{AsyncReadExt, duplex};
 
     use super::*;
+
+    #[test]
+    fn serve_mux_cleans_gun_misses_and_checks_methods_with_a_trailing_slash() {
+        let route = Pattern::parse("GET /hub/").unwrap();
+        let post = Request::post("/hub").body(()).unwrap();
+        let response = respond_http2(&post, Some(&route));
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(response.headers()[ALLOW], "GET, HEAD");
+
+        let get = Request::get("/h%75b?x=%2F").body(()).unwrap();
+        let redirect = respond_http2(&get, Some(&route));
+        assert_eq!(redirect.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(redirect.headers()[LOCATION], "/hub/?x=%2F");
+
+        let get = Request::get("/other//a%20b?a=1&b=2").body(()).unwrap();
+        let redirect = respond_http2(&get, None);
+        assert_eq!(redirect.headers()[LOCATION], "/other/a%2520b?a=1&b=2");
+        assert_eq!(
+            redirect.body(),
+            "<a href=\"/other/a%2520b?a=1&amp;b=2\">Temporary Redirect</a>.\n\n"
+        );
+    }
 
     struct GunEcho;
 

@@ -7,6 +7,18 @@ use std::fmt;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
 
+/// Emit one fixed compatibility header on an opted-in HTTP/2 response.
+///
+/// This reproduces two Go handler responses. No caller-supplied header
+/// values are exempt from HTTP/2 validation.
+#[derive(Clone, Copy, Debug)]
+pub enum GoResponseHeader {
+    /// `TE: trailers` for a successful Gun stream.
+    GunTrailers,
+    /// `Upgrade: websocket` on a WebSocket handler's unsupported-hijack reply.
+    WebSocketUpgrade,
+}
+
 /// Registers a callback for when the request's END_STREAM has reached the
 /// underlying transport and flushing has succeeded.
 ///

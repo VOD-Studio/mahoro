@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime};
 use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::StreamExt as _;
 use h2::client::ResponseFuture;
+pub use h2::ext::GoResponseHeader;
 use h2::{RecvStream, SendStream, server};
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, DATE, TE, USER_AGENT, X_CONTENT_TYPE_OPTIONS};
 use http::{
@@ -340,8 +341,20 @@ where
             None => break Ok(()),
         };
         if !matches_request(&request, &path) {
-            let (parts, bytes) = fallback(&request).unwrap_or_else(not_found).into_parts();
-            let end_stream = bytes.is_empty() || request.method() == Method::HEAD;
+            let mut response = fallback(&request).unwrap_or_else(not_found);
+            response
+                .headers_mut()
+                .entry(DATE)
+                .or_insert_with(current_date);
+            let size = response.body().len() as u64;
+            buffered_http2(
+                &mut response,
+                request.method() == Method::HEAD,
+                Some(size),
+                Bytes::new,
+            );
+            let (parts, bytes) = response.into_parts();
+            let end_stream = bytes.is_empty();
             if let Ok(mut body) =
                 reply.send_response(HttpResponse::from_parts(parts, ()), end_stream)
                 && !end_stream
@@ -373,6 +386,32 @@ pub fn matches_request<T>(request: &Request<T>, path: &str) -> bool {
             .is_some_and(|value| value.as_bytes().starts_with(b"application/grpc"))
 }
 
+/// Finish a buffered HTTP/2 response like the Go server. A HEAD reply
+/// carries the size of a non-empty representation, without any DATA.
+pub fn buffered_http2<B>(
+    response: &mut HttpResponse<B>,
+    head: bool,
+    size: Option<u64>,
+    empty: impl FnOnce() -> B,
+) {
+    if let Some(size) = size
+        && (!head || size != 0)
+        && response.extensions().get::<GoResponseHeader>().is_none()
+    {
+        response
+            .headers_mut()
+            .entry(CONTENT_LENGTH)
+            .or_insert_with(|| HeaderValue::from(size));
+    }
+    if head {
+        *response.body_mut() = empty();
+    }
+}
+
+fn current_date() -> HeaderValue {
+    HeaderValue::from_str(&httpdate::fmt_http_date(SystemTime::now())).unwrap()
+}
+
 fn response<B>(body: B) -> HttpResponse<B> {
     let mut response = HttpResponse::new(body);
     response
@@ -394,6 +433,7 @@ where
     F: FnOnce(HttpGrpcStream) -> Fut,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    let http2 = request.version() == Version::HTTP_2;
     let (body, mut response_body) = ServerStream::from_body(request.into_body());
     let stream = HttpGrpcStream {
         body,
@@ -403,11 +443,26 @@ where
     tokio::spawn(handler(stream));
     // net/http buffers the status until Gun flushes its first write. A handler
     // that finishes without writing responds with Content-Length: 0 instead.
-    let Some(first) = response_body.frame().await else {
-        return response(Empty::new().map_err(|never| match never {}).boxed_unsync());
+    let mut reply = match response_body.frame().await {
+        Some(first) => {
+            let frames = futures_util::stream::iter([first]).chain(response_body.into_stream());
+            response(StreamBody::new(frames).boxed_unsync())
+        }
+        None => {
+            let mut reply = response(Empty::new().map_err(|never| match never {}).boxed_unsync());
+            reply
+                .headers_mut()
+                .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+            reply
+        }
     };
-    let frames = futures_util::stream::iter([first]).chain(response_body.into_stream());
-    response(StreamBody::new(frames).boxed_unsync())
+    if http2 {
+        // Hyper removes TE from responses. Opt in to the literal Go Gun
+        // response field without passing through caller-supplied headers.
+        reply.headers_mut().remove(TE);
+        reply.extensions_mut().insert(GoResponseHeader::GunTrailers);
+    }
+    reply
 }
 
 /// Gun framing over a request and response body managed by the shared HTTP server.
@@ -559,10 +614,7 @@ impl Sender {
                     .headers_mut()
                     .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
             }
-            let date = httpdate::fmt_http_date(SystemTime::now());
-            headers
-                .headers_mut()
-                .insert(DATE, HeaderValue::from_str(&date).unwrap());
+            headers.headers_mut().insert(DATE, current_date());
             *self = Self::Streaming(
                 reply
                     .send_response(headers, end_stream)
@@ -745,6 +797,27 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
+
+    #[test]
+    fn buffered_replies_keep_head_metadata_and_omit_empty_head_lengths() {
+        for (head, input, length) in [
+            (false, "", Some("0")),
+            (true, "", None),
+            (false, "hello", Some("5")),
+            (true, "hello", Some("5")),
+        ] {
+            let mut response = HttpResponse::new(input);
+            buffered_http2(&mut response, head, Some(input.len() as u64), || "");
+            assert_eq!(
+                response
+                    .headers()
+                    .get(CONTENT_LENGTH)
+                    .map(|v| v.to_str().unwrap()),
+                length
+            );
+            assert_eq!(*response.body(), if head { "" } else { input });
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn protocol_selection_waits_for_both_peeks_and_preserves_the_prefix() {

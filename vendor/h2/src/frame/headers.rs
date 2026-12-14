@@ -270,6 +270,32 @@ impl Headers {
         &self.header_block.fields
     }
 
+    pub(crate) fn add_go_response_header(&mut self, compatibility: crate::ext::GoResponseHeader) {
+        use crate::ext::GoResponseHeader;
+
+        if self.pseudo().status != Some(StatusCode::OK) {
+            return;
+        }
+        let fields = &mut self.header_block.fields;
+        let (name, value) = match compatibility {
+            GoResponseHeader::GunTrailers
+                if fields
+                    .get(header::CONTENT_TYPE)
+                    .map_or(false, |v| v == "application/grpc") =>
+            {
+                (header::TE, "trailers")
+            }
+            GoResponseHeader::WebSocketUpgrade
+                if fields.contains_key(header::SEC_WEBSOCKET_ACCEPT) =>
+            {
+                (header::UPGRADE, "websocket")
+            }
+            _ => return,
+        };
+        fields.insert(name, HeaderValue::from_static(value));
+        self.header_block.field_size = calculate_headermap_size(fields);
+    }
+
     pub fn into_fields(self) -> HeaderMap {
         self.header_block.fields
     }

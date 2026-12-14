@@ -354,6 +354,7 @@ where
 
         let sent = me.actions.send.send_headers(
             headers,
+            None,
             send_buffer,
             &mut stream,
             &mut me.counts,
@@ -591,7 +592,7 @@ impl Inner {
                             resp.set_end_stream();
                             let mut send_buffer = send_buffer.inner.lock().unwrap();
                             let sent = actions.send.send_headers(
-                                resp, &mut send_buffer, stream, counts, &mut actions.task);
+                                resp, None, &mut send_buffer, stream, counts, &mut actions.task);
                             debug_assert!(sent.is_ok(), "oversize response should not fail");
 
                             actions.send.schedule_implicit_reset(
@@ -1336,6 +1337,9 @@ impl<B> StreamRef<B> {
         end_of_stream: bool,
     ) -> Result<(), UserError> {
         // Clear before taking lock, incase extensions contain a StreamRef.
+        let compatibility = response
+            .extensions_mut()
+            .remove::<crate::ext::GoResponseHeader>();
         response.extensions_mut().clear();
         let mut me = self.opaque.inner.lock().unwrap();
         let me = &mut *me;
@@ -1348,9 +1352,14 @@ impl<B> StreamRef<B> {
         me.counts.transition(stream, |counts, stream| {
             let frame = server::Peer::convert_send_message(stream.id, response, end_of_stream);
 
-            actions
-                .send
-                .send_headers(frame, send_buffer, stream, counts, &mut actions.task)
+            actions.send.send_headers(
+                frame,
+                compatibility,
+                send_buffer,
+                stream,
+                counts,
+                &mut actions.task,
+            )
         })
     }
 

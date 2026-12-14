@@ -188,9 +188,19 @@ impl Sessions {
             };
             selection
         };
-        let service = service_fn(move |request| {
+        let service = service_fn(move |request: Request<Incoming>| {
             let dispatcher = self.0.clone();
-            async move { Ok::<_, Infallible>(dispatcher.handle(request, peer).await) }
+            async move {
+                let head = request.method() == http::Method::HEAD;
+                let mut reply = dispatcher.handle(request, peer).await;
+                if h2 {
+                    let size = reply.body().size_hint().exact();
+                    grpc::buffered_http2(&mut reply, head, size, || {
+                        Full::new(Bytes::new()).boxed()
+                    });
+                }
+                Ok::<_, Infallible>(reply)
+            }
         });
         let (reader, writer) = tokio::io::split(stream);
         let io = TokioIo::new(tokio::io::join(

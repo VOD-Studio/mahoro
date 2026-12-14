@@ -122,9 +122,21 @@ impl Send {
         Ok(())
     }
 
+    fn prepare_headers(
+        frame: &mut frame::Headers,
+        compatibility: Option<crate::ext::GoResponseHeader>,
+    ) -> Result<(), UserError> {
+        Self::check_headers(frame.fields())?;
+        if let Some(header) = compatibility {
+            frame.add_go_response_header(header);
+        }
+        Ok(())
+    }
+
     pub fn send_headers<B>(
         &mut self,
-        frame: frame::Headers,
+        mut frame: frame::Headers,
+        compatibility: Option<crate::ext::GoResponseHeader>,
         buffer: &mut Buffer<Frame<B>>,
         stream: &mut store::Ptr,
         counts: &mut Counts,
@@ -136,7 +148,7 @@ impl Send {
             self.init_window_sz
         );
 
-        Self::check_headers(frame.fields())?;
+        Self::prepare_headers(&mut frame, compatibility)?;
 
         let end_stream = frame.is_end_stream();
 
@@ -663,5 +675,40 @@ impl Send {
 
     pub(crate) fn is_extended_connect_protocol_enabled(&self) -> bool {
         self.is_extended_connect_protocol_enabled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ext::GoResponseHeader;
+    use http::{header, HeaderMap, HeaderValue, StatusCode};
+
+    fn fixture(status: StatusCode) -> frame::Headers {
+        let mut fields = HeaderMap::new();
+        fields.insert(
+            header::SEC_WEBSOCKET_ACCEPT,
+            HeaderValue::from_static("test"),
+        );
+        frame::Headers::new(StreamId::ZERO, frame::Pseudo::response(status), fields)
+    }
+
+    #[test]
+    fn compatibility_keeps_normal_header_validation_and_requires_opt_in() {
+        let mut plain = fixture(StatusCode::OK);
+        Send::prepare_headers(&mut plain, None).unwrap();
+        assert!(!plain.fields().contains_key(header::UPGRADE));
+        let opt_in = Some(GoResponseHeader::WebSocketUpgrade);
+        Send::prepare_headers(&mut plain, opt_in).unwrap();
+        assert_eq!(plain.fields()[header::UPGRADE], "websocket");
+        // Reusing even the exact inserted literal as an input field is invalid.
+        assert!(Send::prepare_headers(&mut plain, None).is_err());
+        assert!(Send::prepare_headers(&mut plain, opt_in).is_err());
+        let mut failure = fixture(StatusCode::NOT_FOUND);
+        Send::prepare_headers(&mut failure, opt_in).unwrap();
+        assert!(!failure.fields().contains_key(header::UPGRADE));
+        let mut other = fixture(StatusCode::OK);
+        Send::prepare_headers(&mut other, Some(GoResponseHeader::GunTrailers)).unwrap();
+        assert!(!other.fields().contains_key(header::TE));
     }
 }

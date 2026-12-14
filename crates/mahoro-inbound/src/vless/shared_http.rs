@@ -2,11 +2,12 @@ use std::convert::Infallible;
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use http_body_util::{BodyExt, Full};
+use http_body::Frame;
+use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::{Request, Response};
+use hyper::{Method, Request, Response};
 use hyper_util::rt::TokioIo;
 use mahoro_transport::grpc;
 use mahoro_transport::sing_mux::MuxStream;
@@ -75,12 +76,35 @@ impl SharedHttp {
             })
             .await;
         }
-        let response = match (&self.websocket, upgrade) {
-            (Some(route), Some(pending)) => web_upgrade::respond_http1(&request, route, pending),
-            (Some(route), None) => web_upgrade::respond_http2(&request, route).map(Full::new),
-            (None, _) => web_upgrade::not_found().map(Full::new),
-        };
-        response.map(|body| body.map_err(|never| match never {}).boxed_unsync())
+        let route = self.websocket.as_deref();
+        if let Some(pending) = upgrade {
+            return web_upgrade::respond_http1(&request, route, pending)
+                .map(|body| body.map_err(|never| match never {}).boxed_unsync());
+        }
+        let mut response = web_upgrade::respond_http2(&request, route);
+        let size = response.body().len() as u64;
+        grpc::buffered_http2(
+            &mut response,
+            request.method() == Method::HEAD,
+            Some(size),
+            hyper::body::Bytes::new,
+        );
+        let upgraded = response
+            .extensions()
+            .get::<grpc::GoResponseHeader>()
+            .is_some();
+        response.map(|body| {
+            if upgraded && !body.is_empty() {
+                // This response is flushed before the diagnostic body, so a
+                // known body size must not trigger an automatic Content-Length.
+                let data = futures_util::stream::iter([Ok(Frame::data(body))]);
+                StreamBody::new(data).boxed_unsync()
+            } else {
+                Full::new(body)
+                    .map_err(|never| match never {})
+                    .boxed_unsync()
+            }
+        })
     }
 }
 
