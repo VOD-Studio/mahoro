@@ -269,35 +269,43 @@ def config_checks(label, binary, app_home, config, env):
                              capture_output=True, text=True, timeout=10)
     tags = version.stdout.splitlines()[1].removeprefix("Use tags: ").split(", ")
     assert "with_gvisor" in tags and "no_tailscale" not in tags, (label, tags)
+    valid_overrides = [
+        (False, None, None),
+        (False, "ephemeral", True),
+        (False, "accept-routes", True),
+        (False, "exit-node", "seed"),
+        (False, "exit-node", "auto:any"),
+        (False, "exit-node-allow-lan-access", True),
+    ]
     invalid_settings = [
         (False, "dialer-proxy", "DIRECT"),
         (False, "routing-mark", 73),
         (False, "interface-name", "probe-net"),
-        (False, "accept-routes", True),
-        (False, "exit-node", "seed"),
         (False, "tfo", True),
+        (False, "mptcp", True),
         (False, "control-url", "https://controlplane.tailscale.com"),
         (True, "routing-mark", 73),
         (True, "interface-name", "probe-net"),
         (True, "tun", {"enable": True}),
     ]
     settings = app_home / "standalone-validation.json"
-    for global_setting, key, value in [(False, None, None), *invalid_settings]:
-        conf = {**config, "proxies": [proxy.copy() for proxy in config["proxies"]]}
-        if key:
-            target = conf if global_setting else conf["proxies"][0]
-            target[key] = value
-        settings.write_text(json.dumps(conf))
-        check = subprocess.run([binary, "-d", app_home, "-f", settings, "-t"], env=env,
-                               check=False, capture_output=True, text=True, timeout=10)
-        if key:
-            assert check.returncode != 0, (label, key, check.stdout, check.stderr)
-            assert "Tailscale" in check.stdout + check.stderr, (label, key, check.stdout, check.stderr)
-        else:
-            assert check.returncode == 0, (label, check.stdout, check.stderr)
+    for expect_ok, entries in [(True, valid_overrides), (False, invalid_settings)]:
+        for global_setting, key, value in entries:
+            conf = {**config, "proxies": [proxy.copy() for proxy in config["proxies"]]}
+            if key:
+                target = conf if global_setting else conf["proxies"][0]
+                target[key] = value
+            settings.write_text(json.dumps(conf))
+            check = subprocess.run([binary, "-d", app_home, "-f", settings, "-t"], env=env,
+                                   check=False, capture_output=True, text=True, timeout=10)
+            if expect_ok:
+                assert check.returncode == 0, (label, key, value, check.stdout, check.stderr)
+            else:
+                assert check.returncode != 0, (label, key, check.stdout, check.stderr)
+                assert "Tailscale" in check.stdout + check.stderr, (label, key, check.stdout, check.stderr)
     assert not (app_home / "state-alpha").exists(), "validation opened node state"
     assert not (app_home / "state-beta").exists(), "validation opened node state"
-    print(f"{label}: validation accepts the private profile and rejects {len(invalid_settings)} unsupported profiles", flush=True)
+    print(f"{label}: validation accepts {len(valid_overrides)} private profiles and rejects {len(invalid_settings)} unsupported profiles", flush=True)
 
 
 def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, provider_dns, split_logs,

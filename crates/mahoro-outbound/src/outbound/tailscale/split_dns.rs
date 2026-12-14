@@ -8,7 +8,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::Name;
 use mahoro_dns::upstream::FramedDnsQuery;
-use tailscale::{DnsConfig, DnsResolver};
+use tailscale::{DnsConfig, DnsResolver, NodeInfo};
 
 use super::{RunningDevice, doh, tailnet_ip, unsupported};
 
@@ -22,12 +22,8 @@ impl RunningDevice {
         request: &Message,
         question: &Query,
     ) -> io::Result<Message> {
-        // Only an absent route falls through to the configured global resolvers.
-        // Explicit empty routes and unsupported transports remain authoritative.
-        let resolvers = split_resolvers(config, question.name()).unwrap_or(Resolvers {
-            plain: &config.resolvers,
-            doh: &config.doh_resolvers,
-        });
+        let active_exit = self.active_exit_peer().await?;
+        let resolvers = select_resolvers(config, question.name(), active_exit.as_ref());
         if resolvers.is_empty() {
             return Err(unsupported("no configured Tailscale DNS resolver"));
         }
@@ -65,19 +61,22 @@ impl RunningDevice {
             return Err(unsupported("invalid Tailscale DNS resolver address"));
         }
         // Tailnet resolvers must use the authenticated overlay. A separate system
-        // connection is only valid for non-overlay addresses advertised by control.
-        let overlay = tailnet_ip(address.ip());
-        if overlay
-            && self
+        // connection is only valid for non-overlay addresses that are not covered
+        // by an accepted subnet route or active exit node.
+        let ip = address.ip().to_canonical();
+        if tailnet_ip(ip) {
+            if self
                 .device()
-                .peer_by_tailnet_ip(address.ip())
+                .peer_by_tailnet_ip(ip)
                 .await
                 .map_err(io::Error::other)?
                 .is_none()
-        {
-            return Err(unsupported("Tailscale DNS resolver is not a tailnet peer"));
+            {
+                return Err(unsupported("Tailscale DNS resolver is not a tailnet peer"));
+            }
+            return Ok(true);
         }
-        Ok(overlay)
+        self.installed_route_covers(ip).await
     }
 
     async fn query_resolver(
@@ -180,13 +179,13 @@ enum Attempt {
     Plain(SocketAddr, Duration),
 }
 
-pub(super) struct Resolvers<'a> {
-    plain: &'a [DnsResolver],
-    doh: &'a [String],
+struct SelectedResolvers {
+    plain: Vec<DnsResolver>,
+    doh: Vec<String>,
 }
 
-impl Resolvers<'_> {
-    pub(super) fn is_empty(&self) -> bool {
+impl SelectedResolvers {
+    fn is_empty(&self) -> bool {
         self.plain.is_empty() && self.doh.is_empty()
     }
 
@@ -194,7 +193,7 @@ impl Resolvers<'_> {
         let mut attempts: Vec<_> = self.doh.iter().cloned().map(Attempt::Doh).collect();
         let mut encrypted = HashSet::new();
         let mut families = HashSet::new();
-        for resolver in self.plain {
+        for resolver in &self.plain {
             let address = resolver.udp_addr();
             let mut delay = Duration::ZERO;
             if let Some((url, exclusive)) = doh::upgrade(address.ip()) {
@@ -216,6 +215,106 @@ impl Resolvers<'_> {
         }
         attempts
     }
+}
+
+pub(super) struct Resolvers<'a> {
+    plain: &'a [DnsResolver],
+    doh: &'a [String],
+}
+
+impl Resolvers<'_> {
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.plain.is_empty() && self.doh.is_empty()
+    }
+}
+
+fn select_resolvers(
+    config: &DnsConfig,
+    name: &Name,
+    active_exit: Option<&NodeInfo>,
+) -> SelectedResolvers {
+    // Match pinned Tailscale dnsConfigForNetmap: when the active exit node can
+    // proxy DNS over peerAPI DoH, keep only empty local routes and resolvers
+    // marked UseWithExitNode, falling back to the exit node's DoH endpoint.
+    if let Some(doh_url) = active_exit.and_then(NodeInfo::peerapi_doh_url) {
+        if let Some(split) = split_resolvers_for_exit_node(config, name) {
+            return split;
+        }
+        let plain: Vec<_> = config.resolvers_with_exit_node().cloned().collect();
+        let doh = config.doh_exit_node_resolvers.clone();
+        if !plain.is_empty() || !doh.is_empty() {
+            return SelectedResolvers { plain, doh };
+        }
+        return SelectedResolvers {
+            plain: Vec::new(),
+            doh: vec![doh_url],
+        };
+    }
+
+    // Only an absent route falls through to global/exit/fallback resolvers.
+    // Explicit empty routes and unsupported transports remain authoritative.
+    if let Some(split) = split_resolvers(config, name) {
+        return SelectedResolvers {
+            plain: split.plain.to_vec(),
+            doh: split.doh.to_vec(),
+        };
+    }
+    if !config.resolvers.is_empty() || !config.doh_resolvers.is_empty() {
+        return SelectedResolvers {
+            plain: config.resolvers.clone(),
+            doh: config.doh_resolvers.clone(),
+        };
+    }
+    if let Some(exit_peer) = active_exit {
+        if !exit_peer.exit_node_dns_resolvers.is_empty() {
+            return SelectedResolvers {
+                plain: exit_peer.exit_node_dns_resolvers.clone(),
+                doh: Vec::new(),
+            };
+        }
+        if !config.fallback_resolvers.is_empty() || !config.doh_fallback_resolvers.is_empty() {
+            return SelectedResolvers {
+                plain: config.fallback_resolvers.clone(),
+                doh: config.doh_fallback_resolvers.clone(),
+            };
+        }
+    }
+    SelectedResolvers {
+        plain: Vec::new(),
+        doh: Vec::new(),
+    }
+}
+
+fn split_resolvers_for_exit_node(config: &DnsConfig, name: &Name) -> Option<SelectedResolvers> {
+    let mut suffix = name.to_lowercase();
+    while !suffix.is_root() {
+        let domain = suffix.to_ascii();
+        let domain = domain.trim_end_matches('.');
+        if config.local_domains.contains(domain) {
+            return Some(SelectedResolvers {
+                plain: Vec::new(),
+                doh: Vec::new(),
+            });
+        }
+        if let Some(resolvers) = config.routes.get(domain) {
+            let plain: Vec<_> = resolvers
+                .iter()
+                .filter(|resolver| resolver.use_with_exit_node)
+                .cloned()
+                .collect();
+            let doh = config
+                .doh_exit_node_routes
+                .get(domain)
+                .cloned()
+                .unwrap_or_default();
+            if !plain.is_empty() || !doh.is_empty() {
+                return Some(SelectedResolvers { plain, doh });
+            }
+        }
+        suffix = suffix.base_name();
+    }
+    None
 }
 
 pub(super) fn split_resolvers<'a>(config: &'a DnsConfig, name: &Name) -> Option<Resolvers<'a>> {
@@ -261,6 +360,14 @@ fn check_server_result(response: Message) -> io::Result<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ts_control::ResolverTransport;
+
+    fn udp_resolver(addr: &str, use_with_exit_node: bool) -> DnsResolver {
+        DnsResolver {
+            transport: ResolverTransport::Udp(addr.parse().unwrap()),
+            use_with_exit_node,
+        }
+    }
 
     #[test]
     fn empty_split_routes_block_global_fallback_only_for_matching_labels() {
@@ -274,5 +381,48 @@ mod tests {
             let query = Name::from_ascii(name).unwrap();
             assert!(split_resolvers(&config, &query).is_none());
         }
+    }
+
+    #[test]
+    fn exit_node_split_routes_keep_only_empty_local_and_use_with_exit_node_entries() {
+        let mut config = DnsConfig::default();
+        config.local_domains.insert("blocked.test".into());
+        config.routes.insert("blocked.test".into(), Vec::new());
+        config.routes.insert(
+            "deep.blocked.test".into(),
+            vec![udp_resolver("100.66.77.1:53", false)],
+        );
+        config.routes.insert(
+            "corp.test".into(),
+            vec![
+                udp_resolver("100.66.77.1:53", false),
+                udp_resolver("100.66.77.2:53", true),
+            ],
+        );
+        config.routes.insert(
+            "drop.corp.test".into(),
+            vec![udp_resolver("100.66.77.3:53", false)],
+        );
+        config.routes.insert(
+            "plain.test".into(),
+            vec![udp_resolver("100.66.77.4:53", false)],
+        );
+
+        let blocked = split_resolvers_for_exit_node(
+            &config,
+            &Name::from_ascii("a.deep.blocked.test.").unwrap(),
+        )
+        .unwrap();
+        assert!(blocked.is_empty());
+
+        let inherited =
+            split_resolvers_for_exit_node(&config, &Name::from_ascii("a.drop.corp.test.").unwrap())
+                .unwrap();
+        assert_eq!(inherited.plain, vec![udp_resolver("100.66.77.2:53", true)]);
+
+        assert!(
+            split_resolvers_for_exit_node(&config, &Name::from_ascii("a.plain.test.").unwrap())
+                .is_none()
+        );
     }
 }
