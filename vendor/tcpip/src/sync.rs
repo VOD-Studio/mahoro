@@ -12,5 +12,9 @@ pub(crate) mod atomic {
     pub(crate) use shuttle::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
     pub(crate) use std::sync::atomic::Ordering;
     #[cfg(not(tcpip_shuttle))]
-    pub(crate) use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
+    pub(crate) use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize};
+    #[cfg(all(not(tcpip_shuttle), target_has_atomic = "64"))]
+    pub(crate) use std::sync::atomic::AtomicU64;
+    #[cfg(all(not(tcpip_shuttle), not(target_has_atomic = "64")))]
+    pub(crate) use portable_atomic::AtomicU64;
 }

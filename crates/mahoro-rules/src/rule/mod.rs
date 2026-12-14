@@ -11,7 +11,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use self::logic::SubRulesMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use mahoro_common::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mahoro_common::constant::RuleType;
 use mahoro_common::metadata::Metadata;

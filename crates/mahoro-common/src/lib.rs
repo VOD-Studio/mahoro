@@ -1,6 +1,7 @@
 //! Core metadata, constants, config primitives, and shared utilities for Mahoro.
 
 pub mod arc;
+pub mod atomic;
 pub mod backoff;
 pub mod bandwidth;
 pub mod batch;

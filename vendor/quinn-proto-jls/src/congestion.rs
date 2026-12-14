@@ -3,10 +3,11 @@
 use crate::Instant;
 use crate::{connection::RttEstimator, packet::SpaceId};
 use std::any::Any;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
-};
+#[cfg(not(target_has_atomic = "64"))]
+use portable_atomic::AtomicU64;
+#[cfg(target_has_atomic = "64")]
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, atomic::Ordering};
 
 mod bbr;
 mod brutal;

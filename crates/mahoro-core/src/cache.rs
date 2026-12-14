@@ -873,9 +873,10 @@ fn decode_storage_value(raw: &[u8]) -> Option<(u128, &[u8])> {
 
 #[cfg(test)]
 mod tests {
+    use mahoro_common::atomic::AtomicU64;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::Ordering;
 
     use super::{Arc, CacheStore, EtagWithHash, STORAGE_KEY_SIZE_LIMIT, STORAGE_SIZE_LIMIT};
 

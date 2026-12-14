@@ -266,8 +266,9 @@ fn abs_domain_name(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use mahoro_common::atomic::AtomicU64;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::Ordering;
 
     use super::{HostValue, HostsTable};
 

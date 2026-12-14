@@ -1,6 +1,7 @@
 //! Wall clock shared by the protocols that use NTP time.
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use crate::atomic::AtomicI64;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
 static OFFSET: AtomicI64 = AtomicI64::new(0);

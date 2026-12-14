@@ -1,8 +1,9 @@
 //! AmneziaWG handshake packet templates and ordered emission of the preamble.
 
+use mahoro_common::atomic::AtomicU64;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use blake2::digest::Mac;

@@ -1,8 +1,9 @@
 //! WireGuard UDP transport over Mahoro's direct or named upstream dialer.
 
+use mahoro_common::atomic::AtomicU64;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 

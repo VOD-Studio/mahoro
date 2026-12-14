@@ -4,6 +4,7 @@
 //! unwrap to `net.ErrClosed`, which is a `net.Error`, so any close, including the server's, makes
 //! the next request dial again. Stream errors and the stream limit keep the connection.
 
+use mahoro_common::atomic::AtomicI64;
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
@@ -12,7 +13,7 @@ use std::hash::Hash;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};

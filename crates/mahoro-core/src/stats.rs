@@ -3,7 +3,8 @@
 //! Ported from `reference/mihomo/tunnel/statistic/{manager.go,tracker.go}`.
 //! Produces JSON payloads wire-compatible with `/connections`, `/traffic`, and `/memory`.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use mahoro_common::atomic::{AtomicI64, AtomicU64};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};

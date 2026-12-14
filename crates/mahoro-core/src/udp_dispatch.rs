@@ -1,9 +1,10 @@
 //! Source-affine admission to the tunnel's UDP session queues.
 
+use mahoro_common::atomic::AtomicU64;
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, RandomState};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use tokio::runtime::Handle;
