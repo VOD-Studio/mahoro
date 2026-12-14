@@ -276,7 +276,31 @@ func checkEarly(config *tls.Config, address, host, auth string, expected int) er
 	return nil
 }
 
-func run(address, sni, certificate, banner string) error {
+func checkClientCertificateRequired(config *tls.Config, address string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	conn, err := quic.DialAddr(ctx, address, config, &quic.Config{Versions: []quic.Version{quic.Version1}})
+	if err == nil {
+		defer conn.CloseWithError(0, "")
+		// The client may consider its handshake complete before the server
+		// has verified the returned Certificate message.
+		select {
+		case <-conn.Context().Done():
+			err = context.Cause(conn.Context())
+		case <-ctx.Done():
+			return errors.New("server failed to require a client certificate")
+		}
+	}
+	var failure *quic.TransportError
+	const certificateRequired = 0x100 + 116
+	if !errors.As(err, &failure) || !failure.Remote || failure.ErrorCode != certificateRequired {
+		return fmt.Errorf("expected a remote certificate_required alert, got %v", err)
+	}
+	fmt.Println("missing client certificate rejected by QUIC server")
+	return nil
+}
+
+func run(address, sni, certificate, banner string, identity []string) error {
 	pem, err := os.ReadFile(certificate)
 	if err != nil {
 		return err
@@ -286,6 +310,16 @@ func run(address, sni, certificate, banner string) error {
 		return errors.New("invalid fixture certificate")
 	}
 	config := &tls.Config{ServerName: sni, RootCAs: roots, NextProtos: []string{"h3"}}
+	if len(identity) != 0 {
+		if err := checkClientCertificateRequired(config, address); err != nil {
+			return err
+		}
+		cert, err := tls.LoadX509KeyPair(identity[0], identity[1])
+		if err != nil {
+			return err
+		}
+		config.Certificates = []tls.Certificate{cert}
+	}
 	auth := "Basic " + base64.StdEncoding.EncodeToString([]byte("fixture:local-test-password"))
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -301,11 +335,11 @@ func run(address, sni, certificate, banner string) error {
 }
 
 func main() {
-	if len(os.Args) != 5 {
-		fmt.Fprintln(os.Stderr, "usage: trusttunnel-quic-streams endpoint sni certificate banner")
+	if len(os.Args) != 5 && len(os.Args) != 7 {
+		fmt.Fprintln(os.Stderr, "usage: trusttunnel-quic-streams endpoint sni certificate banner [client-cert client-key]")
 		os.Exit(2)
 	}
-	if err := run(os.Args[1], os.Args[2], os.Args[3], os.Args[4]); err != nil {
+	if err := run(os.Args[1], os.Args[2], os.Args[3], os.Args[4], os.Args[5:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
