@@ -45,7 +45,10 @@ pub(crate) struct HintFlow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(any(feature = "device", feature = "ffi-bindings")), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "device", feature = "ffi-bindings")),
+    allow(dead_code)
+)]
 pub(crate) enum SentClass {
     Initiated,
     Ordinary,
