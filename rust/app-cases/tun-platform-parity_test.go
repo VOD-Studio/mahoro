@@ -138,10 +138,14 @@ func snapshot(t *testing.T, binary string, c failureCase) map[string]any {
 			if strings.Count(log, "Start TUN listening error: "+c.diagnostic()) >= count &&
 				strings.Contains(log, "Listener NamedTun listen err: "+c.diagnostic()) &&
 				strings.Contains(log, "RESTful API listening at:") {
+				const warning = "[TUN] get tun name failed for fd 42, fallback to use tun interface name "
+				if c.fd > 0 && (strings.Count(log, warning+"probe42") != count || strings.Count(log, warning+"named42") != 1) {
+					t.Fatal("expected descriptor-name fallback to the configured device for every listener attempt")
+				}
+				if c.fd == 0 && strings.Contains(log, "[TUN] get tun name failed for fd ") {
+					t.Fatal("unexpected descriptor name lookup")
+				}
 				if runtime.GOOS == "windows" {
-					if c.fd > 0 && strings.Count(log, "[TUN] get tun name failed for fd 42, fallback to use tun interface name ") != count+1 {
-						t.Fatal("expected descriptor-name fallback for every listener attempt")
-					}
 					monitors := strings.Count(log, "[TUN] default interface lost by monitor") +
 						strings.Count(log, "[TUN] default interface changed by monitor, => ")
 					expected := 0

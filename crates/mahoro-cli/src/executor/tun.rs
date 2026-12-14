@@ -265,6 +265,22 @@ impl TunRuntime {
                     })
             })
             .transpose()?;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )))]
+        if tun.file_descriptor > 0 {
+            log(
+                &live.borrow().running.raw,
+                LogLevel::Warning,
+                &format!(
+                    "[TUN] get tun name failed for fd {}, fallback to use tun interface name {}",
+                    tun.file_descriptor, tun.device,
+                ),
+            );
+        }
         if let Some(error) = platform_error(tun) {
             return Err(error.to_owned());
         }
