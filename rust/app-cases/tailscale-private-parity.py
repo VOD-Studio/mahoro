@@ -5,11 +5,11 @@ Build the seed with the pinned Go module, e.g. from reference/mihomo:
     go build -o /var/tmp/mahoro-tail-peer ../../rust/app-cases/fixtures/tailscale/peer.go
 
 Pass locally available Headscale 0.29.8, pinned Go, and opt-in Rust binaries.
-This Linux test re-execs in a private user/network namespace without default routes.
+The Linux live test re-execs in a private user/network namespace without default
+routes. Use --validate-only on any supported host for offline CLI checks.
 """
 import argparse
 import contextlib
-import fcntl
 import ipaddress
 import json
 import os
@@ -138,13 +138,7 @@ def stop(process):
             process.wait(5)
 
 
-@contextlib.contextmanager
-def local_headscale(work, headscale, marker, socket_path, split=None, search_split=False,
-                    global_servers=None, magic_dns=True, extra_records=(), dual_control=False):
-    directory = Path(tempfile.mkdtemp(prefix="headscale-", dir=work))
-    print(f"Headscale runtime files at {directory}", flush=True)
-    listen = port()
-    url = f"https://127.0.0.1:{listen}"
+def control_certificates(directory):
     cert, private_key = directory / "cert.pem", directory / "key.pem"
     authority, authority_key = directory / "ca.pem", directory / "ca.key"
     request = directory / "server.csr"
@@ -171,10 +165,17 @@ def local_headscale(work, headscale, marker, socket_path, split=None, search_spl
          "-copy_extensions", "copy", "-out", cert],
         **cert_options,
     )
-    config = {
+    return authority
+
+
+def headscale_settings(directory, listen, grpc_port, stun_port, marker, socket_path, *, split=None,
+                       search_split=False, global_servers=None, magic_dns=True, extra_records=(),
+                       dual_control=False):
+    url = f"https://127.0.0.1:{listen}"
+    return {
         "server_url": url, "listen_addr": f"[::]:{listen}" if dual_control else f"0.0.0.0:{listen}",
-        "tls_cert_path": str(cert), "tls_key_path": str(private_key),
-        "grpc_listen_addr": f"127.0.0.1:{port('127.0.0.1')}", "metrics_listen_addr": "",
+        "tls_cert_path": str(directory / "cert.pem"), "tls_key_path": str(directory / "key.pem"),
+        "grpc_listen_addr": f"127.0.0.1:{grpc_port}", "metrics_listen_addr": "",
         "database": {"type": "sqlite", "sqlite": {"path": str(directory / "headscale.sqlite")}},
         "noise": {"private_key_path": str(directory / "noise.key")},
         "unix_socket": str(socket_path),
@@ -183,7 +184,7 @@ def local_headscale(work, headscale, marker, socket_path, split=None, search_spl
             "urls": [], "paths": [], "auto_update_enabled": False,
             "server": {"enabled": True, "region_id": 901, "region_code": "private",
                        "region_name": "Private replay relay", "verify_clients": True,
-                       "stun_listen_addr": f"{LOCAL_IP}:{port()}",
+                       "stun_listen_addr": f"{LOCAL_IP}:{stun_port}",
                        "private_key_path": str(directory / "derp.key"),
                        "automatically_add_embedded_derp_region": True, "ipv4": LOCAL_IP},
         },
@@ -204,6 +205,19 @@ def local_headscale(work, headscale, marker, socket_path, split=None, search_spl
         "logtail": {"enabled": False},
         "log": {"level": "info"},
     }
+
+
+@contextlib.contextmanager
+def local_headscale(work, headscale, marker, socket_path, split=None, search_split=False,
+                    global_servers=None, magic_dns=True, extra_records=(), dual_control=False):
+    directory = Path(tempfile.mkdtemp(prefix="headscale-", dir=work))
+    print(f"Headscale runtime files at {directory}", flush=True)
+    listen = port()
+    url = f"https://127.0.0.1:{listen}"
+    authority = control_certificates(directory)
+    config = headscale_settings(directory, listen, port("127.0.0.1"), port(), marker, socket_path,
+                                split=split, search_split=search_split, global_servers=global_servers,
+                                magic_dns=magic_dns, extra_records=extra_records, dual_control=dual_control)
     config_file = directory / "headscale.json"
     config_file.write_text(json.dumps(config))
     cli = [str(headscale), "--config", str(config_file)]
@@ -674,6 +688,8 @@ def exercise_openvpn(label, binary, work, first, environment, peer_binary, trans
 
 
 def directory_locked(path):
+    import fcntl
+
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         try:
@@ -794,6 +810,28 @@ def assert_no_fallback(path):
     assert not path.exists() or not path.read_text().strip(), path
 
 
+def validate_only(label, binary):
+    with tempfile.TemporaryDirectory(prefix="mahoro-private-node-") as path:
+        home = Path(path)
+        fallback = home / "fallback.log"
+        env = dict(os.environ, RUST_ANYTHING_MODE="native", RUST_ANYTHING_FALLBACK_LOG=str(fallback))
+        for key in ("SAFE_PATHS", "SKIP_SAFE_PATH_CHECK"):
+            env.pop(key, None)
+        alpha, beta = [
+            {"name": name, "type": "tailscale", "hostname": f"local-{name.lower()}",
+             "control-url": f"https://{address}:9443", "auth-key": "fixture",
+             "state-dir": f"state-{name.lower()}", "ip-version": family, "udp": True}
+            for name, address, family in [("Alpha", "127.0.0.1", "ipv4"), ("Beta", "[::1]", "ipv6")]
+        ]
+        config_checks(label, binary, home, {
+            "proxies": [alpha],
+            "proxy-providers": {"local": {"type": "inline", "payload": [beta]}},
+            "dns": {"enable": True, "ipv6": True, "nameserver": ["ts://Alpha"],
+                    "nameserver-policy": {"dns.mahoro.test": ["tailscale://Beta"]}},
+        }, env)
+        assert_no_fallback(fallback)
+
+
 def run_in_namespace(args):
     assert os.readlink("/proc/self/ns/net") != os.environ["MAHORO_TAIL_PARENT_NET"]
     for command_argv in (
@@ -884,11 +922,10 @@ def run_in_namespace(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ["original", "headscale", "peer", "work"]:
-        parser.add_argument(f"--{flag}", type=Path, required=True)
-    parser.add_argument("--native", type=Path)
-    parser.add_argument("--front", type=Path)
-    parser.add_argument("--openvpn-peer", type=Path)
+    for flag in ["original", "headscale", "peer", "work", "native", "front", "openvpn-peer"]:
+        parser.add_argument(f"--{flag}", type=Path)
+    parser.add_argument("--validate-only", action="store_true",
+                        help="Test opt-in --native and/or --front configuration without starting a node.")
     parser.add_argument("--lifecycle", action="store_true")
     parser.add_argument("--provider-dns", action="store_true",
                         help="Select the second private instance from an inline provider.")
@@ -903,6 +940,15 @@ def main():
                         help="Exercise peer IPv6 traffic and a split resolver on the IPv6 overlay.")
     parser.add_argument("--in-namespace", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.validate_only:
+        if not (args.native or args.front):
+            parser.error("--validate-only requires --native and/or --front")
+        for label in ("native", "front"):
+            if binary := getattr(args, label):
+                validate_only(label, binary.resolve(strict=True))
+        return
+    if not all([args.original, args.headscale, args.peer, args.work]):
+        parser.error("live tests require --original, --headscale, --peer and --work")
     if args.ipv6_overlay:
         args.split_dns = True
     if (args.split_search or args.global_dns) and not args.split_dns:

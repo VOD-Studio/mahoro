@@ -6,7 +6,7 @@ pub mod outbound;
 pub mod provider;
 
 /// Whether named native Tailscale adapters can be built on this platform.
-pub const TAILSCALE_ENABLED: bool = cfg!(all(target_os = "linux", feature = "proto-tailscale"));
+pub const TAILSCALE_ENABLED: bool = cfg!(native_tailscale);
 
 /// Whether this build supports the explicitly pinned SSH outbound.
 pub const SSH_ENABLED: bool = cfg!(feature = "proto-ssh");

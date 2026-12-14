@@ -14,8 +14,7 @@ use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::safe_path::SafePath;
 use mahoro_common::structure::{DynValue, StructureDecoder};
-use mahoro_net::dialer::TunDialMark;
-use mahoro_net::interfaces::auto_detect::InterfaceMonitor;
+use mahoro_net::dialer::underlay_hooks_active;
 use tailscale::netstack::{TcpStream, UdpSocket};
 use tailscale::{Config, Device};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -213,8 +212,7 @@ impl Tailscale {
             || options.keepalive_interval != 0
             || options.fast_open
             || options.multipath
-            || TunDialMark::is_active()
-            || InterfaceMonitor::outbound_selection_active()
+            || underlay_hooks_active()
             || !ctx.custom_trust_certificates().is_empty()
         {
             return Err(unsupported(
@@ -253,6 +251,49 @@ struct RunningDevice {
     ports: Arc<Mutex<Ports>>,
 }
 
+async fn lock_state_directory(state: &Path) -> io::Result<File> {
+    let mut directories = tokio::fs::DirBuilder::new();
+    directories.recursive(true);
+    #[cfg(unix)]
+    directories.mode(0o700);
+    directories.create(state).await?;
+
+    #[cfg(unix)]
+    let lock = File::open(state)?;
+    // Windows locks byte ranges in ordinary files. Keep the lock separate
+    // from the key file, which the node can replace while persisting state.
+    #[cfg(windows)]
+    let lock = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ_WRITE: u32 = 0x3;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let path = SafePath::new(state, Path::new(".mahoro.lock")).map_err(io::Error::other)?;
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path.path())?;
+        if !lock.metadata()?.is_file() {
+            return Err(io::Error::other("invalid Tailscale state lock file"));
+        }
+        lock
+    };
+    lock.try_lock().map_err(|error| match error {
+        TryLockError::WouldBlock => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Tailscale state directory is already in use",
+        ),
+        TryLockError::Error(error) => io::Error::new(
+            error.kind(),
+            format!("cannot lock Tailscale state directory: {error}"),
+        ),
+    })?;
+    Ok(lock)
+}
+
 impl RunningDevice {
     async fn start(profile: &Profile, state: &SafePath) -> io::Result<Arc<Self>> {
         if matches!(
@@ -265,20 +306,7 @@ impl RunningDevice {
             ));
         }
         let state = state.checked_path().map_err(io::Error::other)?;
-        let mut directories = tokio::fs::DirBuilder::new();
-        directories.recursive(true).mode(0o700);
-        directories.create(&state).await?;
-        let directory_lock = File::open(&state)?;
-        directory_lock.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Tailscale state directory is already in use",
-            ),
-            TryLockError::Error(error) => io::Error::new(
-                error.kind(),
-                format!("cannot lock Tailscale state directory: {error}"),
-            ),
-        })?;
+        let directory_lock = lock_state_directory(&state).await?;
 
         let keys = SafePath::new(&state, Path::new("keys.json")).map_err(io::Error::other)?;
         let mut options = Config::default_with_key_file(keys.path())
@@ -714,6 +742,21 @@ fn tailnet_ipv4(address: Ipv4Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_state_directory_has_one_owner_until_the_lock_is_released() {
+        let home = std::env::temp_dir().join(format!("mahoro-node-{}", uuid::Uuid::new_v4()));
+        let state = home.join("node");
+        let owner = lock_state_directory(&state).await.unwrap();
+        let other = lock_state_directory(&home.join("other")).await.unwrap();
+        let error = lock_state_directory(&state).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(!state.join("keys.json").exists());
+        drop(owner);
+        drop(lock_state_directory(&state).await.unwrap());
+        drop(other);
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn peer_addresses_stay_inside_the_private_overlay_prefixes() {

@@ -112,7 +112,7 @@ mod snell;
 #[cfg(feature = "proto-ssh")]
 mod ssh;
 mod sudoku;
-#[cfg(all(target_os = "linux", feature = "proto-tailscale"))]
+#[cfg(native_tailscale)]
 mod tailscale;
 mod tlsmirror;
 mod trusttunnel;
@@ -4136,9 +4136,9 @@ pub fn validate_tailscale(
     map: &IndexMap<String, DynValue>,
     home: Option<&Path>,
 ) -> Result<(), String> {
-    #[cfg(all(target_os = "linux", feature = "proto-tailscale"))]
+    #[cfg(native_tailscale)]
     return tailscale::Tailscale::validate(map, home);
-    #[cfg(not(all(target_os = "linux", feature = "proto-tailscale")))]
+    #[cfg(not(native_tailscale))]
     {
         let _ = (map, home);
         Err("tailscale outbound is unavailable".to_owned())
@@ -4322,7 +4322,7 @@ fn parse_base_proxy(
             fast_open,
         ));
     }
-    #[cfg(all(target_os = "linux", feature = "proto-tailscale"))]
+    #[cfg(native_tailscale)]
     if proxy_type == "tailscale" {
         return Ok(Arc::new(tailscale::Tailscale::from_config(
             name, map, home,
