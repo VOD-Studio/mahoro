@@ -7,11 +7,15 @@ retains the MPL 2.0 terms and the upstream attribution in LICENSE and NOTICE.
 
 The address vectors cover 40-bit truncation, the reserved node range, the
 special first MAC octet, and RFC 4193 and 6plane address generation and
-reversal. Reproduce them from the repository root with the pinned checkout.
+reversal. Route vectors compare source selection and destination validation for
+21 destinations across 16 configurations, including mapped gateways and invalid
+assignments. Tests also inject subscription failures during configuration and
+check that the old addresses, routes and subscriptions survive. Reproduce them from the repository root with the pinned checkout.
 
 ```sh
 unit=rust/units/zerotier-iplink-rs
 go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/zerotier-addresses.go | cmp - "$unit/tests/addresses.jsonl"
+go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/zerotier-routes.go | cmp - "$unit/tests/routes.jsonl"
 cargo test --manifest-path "$unit/Cargo.toml"
 cargo clippy --manifest-path "$unit/Cargo.toml" --all-targets -- -D warnings
 ```
