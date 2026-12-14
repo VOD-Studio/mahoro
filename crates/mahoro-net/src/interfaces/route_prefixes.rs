@@ -1,8 +1,43 @@
 //! The route destinations produced from static TUN prefixes.
 
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::{IpNet, IpSubnets, Ipv4Subnets, Ipv6Subnets};
+
+/// The next address on a link, used for DNS and for TUN gateways.
+pub fn next_address_on_link(net: IpNet) -> Option<IpAddr> {
+    let next = match net.addr() {
+        IpAddr::V4(ip) => IpAddr::V4(Ipv4Addr::from_bits(ip.to_bits().checked_add(1)?)),
+        IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from_bits(ip.to_bits().checked_add(1)?)),
+    };
+    net.contains(&next).then_some(next)
+}
+
+/// Derive the TUN resolver for each configured family. A single usable
+/// family suffices even when the other starts with a host-only prefix.
+pub fn tun_dns_servers(inet4: &[IpNet], inet6: &[IpNet]) -> io::Result<Vec<IpAddr>> {
+    let prefixes = [inet4.first(), inet6.first()];
+    let servers: Vec<_> = prefixes
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter_map(next_address_on_link)
+        .collect();
+    if servers.is_empty()
+        && let Some(prefix) = prefixes.into_iter().flatten().next()
+    {
+        let family = if prefix.addr().is_ipv4() {
+            "IPv4"
+        } else {
+            "IPv6"
+        };
+        return Err(io::Error::other(format!(
+            "no {family} server configured and no usable next address in {prefix} for DNS"
+        )));
+    }
+    Ok(servers)
+}
 
 /// Build the route and gateway pairs used by an automatically routed utun.
 /// Explicit destinations also route the device subnet. Without a configured
@@ -127,6 +162,32 @@ fn subnets(ipv4: bool, first: u128, last: u128) -> IpSubnets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tun_dns_uses_only_the_first_address_of_each_family_and_rejects_overflow() {
+        let v4 = "198.19.253.1/30".parse().unwrap();
+        let v6 = "fd00:4321::1/126".parse().unwrap();
+        let host = "198.19.253.255/32".parse().unwrap();
+        let last = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128"
+            .parse()
+            .unwrap();
+        let dns4: IpAddr = "198.19.253.2".parse().unwrap();
+        let dns6: IpAddr = "fd00:4321::2".parse().unwrap();
+        assert_eq!(tun_dns_servers(&[v4], &[v6]).unwrap(), [dns4, dns6]);
+        assert_eq!(tun_dns_servers(&[host, v4], &[v6]).unwrap(), [dns6]);
+        assert_eq!(tun_dns_servers(&[v4], &[last]).unwrap(), [dns4]);
+        assert_eq!(
+            tun_dns_servers(&[host], &[last]).unwrap_err().to_string(),
+            "no IPv4 server configured and no usable next address in 198.19.253.255/32 for DNS",
+        );
+        assert!(
+            tun_dns_servers(&[], &[last])
+                .unwrap_err()
+                .to_string()
+                .contains("IPv6")
+        );
+        assert!(tun_dns_servers(&[], &[]).unwrap().is_empty());
+    }
 
     #[test]
     fn apple_split_defaults_keep_the_original_gateway_and_use_local_tun_addresses() {

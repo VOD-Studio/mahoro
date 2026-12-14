@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use ipnet::IpNet;
-use mahoro_net::interfaces::auto_route::next_address_on_link;
+use mahoro_net::interfaces::tun_dns_servers;
 
 pub(super) struct ResolvedDns {
     executable: PathBuf,
@@ -37,25 +37,7 @@ impl ResolvedDns {
             return Ok(None);
         };
 
-        let prefixes = [inet4.first(), inet6.first()];
-        let servers: Vec<_> = prefixes
-            .into_iter()
-            .flatten()
-            .filter_map(|prefix| next_address_on_link(*prefix))
-            .map(|address| address.to_string())
-            .collect();
-        if servers.is_empty()
-            && let Some(prefix) = prefixes.into_iter().flatten().next()
-        {
-            let family = if prefix.addr().is_ipv4() {
-                "IPv4"
-            } else {
-                "IPv6"
-            };
-            return Err(io::Error::other(format!(
-                "no {family} server configured and no usable next address in {prefix} for DNS"
-            )));
-        }
+        let servers = tun_dns_servers(inet4, inet6)?;
 
         let dns = Self {
             executable,
@@ -64,7 +46,10 @@ impl ResolvedDns {
         // Finish generation-specific writes before teardown can revert this interface.
         let _ = dns.command("domain").arg("~.").status();
         let _ = dns.command("default-route").arg("true").status();
-        let _ = dns.command("dns").args(servers).status();
+        let _ = dns
+            .command("dns")
+            .args(servers.iter().map(ToString::to_string))
+            .status();
         Ok(Some(dns))
     }
 

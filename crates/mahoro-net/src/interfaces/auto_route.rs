@@ -23,6 +23,7 @@ use netlink_packet_route::rule::{
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};
 
+pub use super::route_prefixes::next_address_on_link;
 use super::route_prefixes::route_destinations;
 
 const DEFAULT_TABLE: u32 = 2022;
@@ -451,15 +452,6 @@ fn socket_family_unavailable(family: AddressFamily) -> bool {
     };
     socket2::Socket::new(domain, socket2::Type::DGRAM, None)
         .is_err_and(|error| error.raw_os_error() == Some(libc::EAFNOSUPPORT))
-}
-
-/// The next address on a link, used for DNS and for Linux TUN gateways.
-pub fn next_address_on_link(net: IpNet) -> Option<IpAddr> {
-    let next = match net.addr() {
-        IpAddr::V4(ip) => IpAddr::V4(Ipv4Addr::from_bits(ip.to_bits().checked_add(1)?)),
-        IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from_bits(ip.to_bits().checked_add(1)?)),
-    };
-    net.contains(&next).then_some(next)
 }
 
 fn route(

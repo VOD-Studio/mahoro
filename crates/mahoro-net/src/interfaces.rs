@@ -17,6 +17,13 @@ mod route_prefixes;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use route_prefixes::apple_routes;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+pub use route_prefixes::tun_dns_servers;
 
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
