@@ -66,6 +66,7 @@ def verify(binary, original, ports, tcp, udp, blocked):
     listen = f":{first},[::1]:{second}"
     startup = profile("aes-128-gcm", START_PASSWORD, listen)
     replacement = profile("AES-128-CFB", "legacy", f"{LOOPBACK}:{legacy}")
+    unknown = profile("unknown-method", "fixture", f"{LOOPBACK}:{legacy}")
     next_config = profile("2022-blake3-aes-128-gcm", SS2022_KEY, f"localhost:{current}")
     plaintext = f"//DUMMY:@{LOOPBACK}:{dummy}/ignored?key=1#fixture"
     named_options = {"type": "shadowsocks", "name": "Named", "listen": LOOPBACK,
@@ -130,6 +131,14 @@ rules: ["MATCH,Choose"]
     with tempfile.TemporaryDirectory(prefix="mahoro-ss-config-") as directory:
         fallback = Path(directory, "fallback")
         env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        named["tunnel"]["check_config"](binary, Path(directory), config(unknown, named_a), env=env)
+        with daemon(binary, config(unknown, named_a), ctl, mixed, env=env):
+            active()
+            closed(legacy)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.bind((LOOPBACK, legacy))
+            with socket.create_connection((LOOPBACK, named_a), timeout=2):
+                pass
         with (daemon(binary, config(startup, named_a), ctl, mixed, env=env),
               daemon(original, client, client_ctl, client_mixed)):
             active("aes-128-gcm", START_PASSWORD, listen)
@@ -189,6 +198,19 @@ rules: ["MATCH,Choose"]
             assert request(ctl, "PATCH", "/configs", {"ss-config": binary_config})[0] == 204
             active("aes-128-ctr", "binary:\ufffd\ufffd\ufffd@\x00", f"{LOOPBACK}:{legacy}")
             binary_traffic(legacy, tcp, udp)
+            invalid = {"payload": config(unknown, named_a)}
+            assert request(ctl, "PUT", "/configs", invalid)[0] == 204
+            active("aes-128-ctr", "binary:\ufffd\ufffd\ufffd@\x00", f"{LOOPBACK}:{legacy}")
+            assert request(ctl, "PUT", "/configs?force=true", invalid)[0] == 204
+            active()
+            closed(legacy)
+            traffic("named-a", named_a, "Named")
+            assert request(ctl, "PATCH", "/configs", {"ss-config": replacement})[0] == 204
+            active("AES-128-CFB", "legacy", f"{LOOPBACK}:{legacy}")
+            traffic("legacy", legacy)
+            assert request(ctl, "PATCH", "/configs", {"ss-config": unknown})[0] == 204
+            active()
+            closed(legacy)
         assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{binary}: global ss-config TCP/UDP, PATCH, reload, and exact status passed", flush=True)
     return snapshots

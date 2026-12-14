@@ -80,7 +80,7 @@ mod tests {
     }
 
     #[test]
-    fn ignores_invalid_urls_and_preserves_unknown_ciphers_for_fallback() {
+    fn ignores_invalid_urls_and_preserves_unknown_ciphers_for_listener_startup() {
         for value in [
             "",
             "ss://[127.0.0.1]:1080",

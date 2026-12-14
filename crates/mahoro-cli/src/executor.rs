@@ -10,9 +10,8 @@ use mahoro_common::constant::LogLevel;
 use mahoro_common::structure::DynValue;
 use mahoro_core::cache::CacheStore;
 use mahoro_core::config::{
-    GlobalShadowsocksConfig, NamedTransparentConfig, NamedTransparentKind, NamedTunnelConfig,
-    RawConfig, RawTuicServer, TunnelConfig, ValidatedConfig, parse_and_validate,
-    split_tunnel_address,
+    NamedTransparentConfig, NamedTransparentKind, NamedTunnelConfig, RawConfig, RawTuicServer,
+    TunnelConfig, ValidatedConfig, parse_and_validate, split_tunnel_address,
 };
 use mahoro_core::core_update::CoreUpdate;
 use mahoro_core::stats::ConnectionManager;
@@ -1346,8 +1345,9 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
     for inbound in &config.named_tun {
         tun::ensure_supported(&inbound.tun, raw)?;
     }
-    if GlobalShadowsocksConfig::parse(&raw.ss_config).is_some_and(|config| !config.is_supported())
-        || raw.listeners.iter().any(|listener| {
+    // Global ss-config is interpreted when its listener starts. A bad cipher
+    // disables that listener and leaves the other services running.
+    if raw.listeners.iter().any(|listener| {
             !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "tun" | "redir" | "tproxy" | "trojan" | "anytls" | "shadowsocks" | "snell" | "mieru" | "sudoku" | "trusttunnel" | "vless" | "vmess" | "shadowquic" | "hysteria2" | "hysteria2-realm" | "tuic"))
         })
     {
