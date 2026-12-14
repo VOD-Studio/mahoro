@@ -148,6 +148,7 @@ pub(super) struct Sender {
 pub(super) struct Completion {
     pub(super) peer: usize,
     pub(super) retry: Option<Instant>,
+    next_special: Option<Instant>,
 }
 
 impl Sender {
@@ -163,6 +164,12 @@ impl Sender {
 
     pub(super) fn record(&self) {
         self.counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn complete(&mut self, completion: &Completion) {
+        if let Some(next) = completion.next_special {
+            self.next_special = Some(next);
+        }
     }
 
     pub(super) fn is_initiation(&self, wire: &[u8], mac_key: &[u8; 32]) -> bool {
@@ -182,14 +189,11 @@ impl Sender {
         let persistent_keepalive = self.persistent_keepalive;
         let now = Instant::now();
         let special = !config.special.is_empty() && self.next_special.is_none_or(|next| now > next);
-        if special {
-            let delay: Duration = config.special.iter().map(|template| template.delay).sum();
-            self.next_special = now.checked_add(delay + config.interval);
-        }
         self.tasks.spawn(async move {
             let mut completion = Completion {
                 peer: index,
                 retry: None,
+                next_special: None,
             };
             let templates = if special {
                 &config.special
@@ -202,6 +206,11 @@ impl Sender {
             for template in templates {
                 packets.push(template.render(&counter).await);
                 counter.fetch_sub(1, Ordering::Relaxed);
+            }
+            // The Go generator arms itime only after all wait tags finish.
+            // Rekey and application sends can both be rendering at that point.
+            if special {
+                completion.next_special = Instant::now().checked_add(config.interval);
             }
             if !templates.is_empty() {
                 counter.fetch_add(u64::from(config.junk_count), Ordering::Relaxed);

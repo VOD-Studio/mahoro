@@ -244,6 +244,7 @@ struct Session {
 struct PendingInitiation {
     task: AbortHandle,
     queued_data: bool,
+    rekey: bool,
 }
 
 impl Session {
@@ -288,9 +289,13 @@ impl Worker {
         let now = Instant::now();
         for index in 0..self.sessions.len() {
             let session = &mut self.sessions[index];
-            if session.pending_initiation.is_some()
-                || session.retry.is_some_and(|deadline| now < deadline)
+            if session
+                .retry
+                .map_or(session.pending_initiation.is_some(), |deadline| {
+                    now < deadline
+                })
             {
+                session.tunnel.expire_sessions();
                 continue;
             }
             session.retry = None;
@@ -307,14 +312,18 @@ impl Worker {
     ) -> Option<usize> {
         match result {
             Ok((id, completion)) => {
+                if let Some(preamble) = &mut self.preamble {
+                    preamble.complete(&completion);
+                }
                 let session = &mut self.sessions[completion.peer];
-                if let Some(pending) = session
-                    .pending_initiation
-                    .as_ref()
-                    .filter(|pending| pending.task.id() == id)
-                {
-                    let queued_data = pending.queued_data;
+                if let Some(pending) = session.pending_initiation.as_ref() {
+                    // Even an earlier, superseded initiation arms the wire
+                    // retry clock while its successor is still being built.
                     session.retry = completion.retry;
+                    if pending.task.id() != id {
+                        return None;
+                    }
+                    let queued_data = pending.queued_data;
                     session.pending_initiation = None;
                     return queued_data.then_some(completion.peer);
                 }
@@ -357,12 +366,20 @@ impl Worker {
         };
         let session = &mut self.sessions[index];
         let endpoint = session.endpoint(binding.endpoint(index));
+        if session.pending_initiation.is_some() || session.retry.is_some() {
+            session.tunnel.expire_sessions();
+        }
         match session.tunnel.encapsulate(packet, buffer) {
             TunnResult::WriteToNetwork(packet) => {
                 self.send_wire(&binding, index, endpoint, packet).await;
             }
             TunnResult::Done => {
-                if let Some(pending) = &mut session.pending_initiation {
+                // A template started by the TUN reader blocks its next send.
+                // A rekey on an existing session runs independently, so the
+                // first packet after key expiry observes the throttle now.
+                if let Some(pending) = &mut session.pending_initiation
+                    && !pending.rekey
+                {
                     pending.queued_data = true;
                 } else {
                     self.handshake_for_queued_data(index, buffer).await;
@@ -391,12 +408,14 @@ impl Worker {
                 endpoint,
                 packet.to_vec(),
             );
-            if let Some(previous) = session.pending_initiation.replace(PendingInitiation {
+            // Superseded templates still finish on the wire. Only the newest
+            // initiation can authenticate a response and drain queued data.
+            session.tunnel.retain_latest_initiation();
+            session.pending_initiation = Some(PendingInitiation {
                 task,
                 queued_data: false,
-            }) {
-                previous.task.abort();
-            }
+                rekey: session.tunnel.time_since_last_handshake().is_some(),
+            });
             return;
         }
         if send(binding, packet, endpoint).await
@@ -420,6 +439,9 @@ impl Worker {
             let configured = binding.endpoint(index);
             if matching_endpoint && session.endpoint(configured) != source {
                 continue;
+            }
+            if session.pending_initiation.is_some() || session.retry.is_some() {
+                session.tunnel.expire_sessions();
             }
             let (result, received) =
                 session

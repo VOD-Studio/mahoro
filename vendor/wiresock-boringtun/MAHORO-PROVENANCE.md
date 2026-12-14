@@ -15,7 +15,13 @@ the outbound queue. This matches the pinned Go devices' `SendHandshakeInitiation
 The method resets the retry budget even when the minimum interval suppresses
 the initiation. The ordinary timer keeps its previous random deadline.
 
+`Tunn::expire_sessions` ages keys while a delayed handshake is being built.
+`Tunn::retain_latest_initiation` reproduces the Go handshake index replacement
+when two such sends overlap. A delayed response for a previous index cannot
+release application data.
+
 Run the library tests with
 `cargo test --manifest-path vendor/wiresock-boringtun/Cargo.toml --lib --features mock-instant`.
 The loopback differential test is
 `python3 rust/app-cases/wireguard-parity.py --only-awg-retry-budget`.
+Run `--only-awg-key-expiry` for real-time expiry and overlapping rekeys.

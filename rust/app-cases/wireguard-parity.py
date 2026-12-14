@@ -2,6 +2,7 @@
 """Exercise native WireGuard against peers built from Mihomo's pinned Go dependencies."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import base64
 from contextlib import ExitStack, contextmanager, nullcontext
 import json
@@ -414,6 +415,73 @@ def verify_awg_timers(binary, fixture, fallback_log):
     assert packets[0] == bytes.fromhex("1101") and packets[2] == bytes.fromhex("2201"), packets
     assert initial >= 6.5 and gap < 0.75, (initial, gap)
     print(f"{binary.name}: AmneziaWG retried after {gap:.3f}s with another packet queued", flush=True)
+
+
+def verify_awg_key_expiry(binary, fixture, fallback_log, overlap):
+    # Use the legacy device's real 180-second session lifetime. In the first
+    # case the packet arrives during the five-second minimum rekey interval.
+    # In the second it can start a fresh initiation before the delayed rekey
+    # is transmitted, making that earlier response ineligible.
+    options = {"version": 1, "s1": 21, "h1": 100001, "i1": "<b 0x1101>",
+               "j1": "<b 0x2201>", "itime": 170 if overlap else 240}
+    options["i1" if overlap else "j1"] += "<wt 3300><wt 3300>"
+    events = []
+
+    def observe(packet):
+        if packet in (bytes.fromhex("1101"), bytes.fromhex("2201")):
+            kind = "I" if packet[0] == 0x11 else "J"
+        elif len(packet) == 169 and packet[21:25] == struct.pack("<I", 100001):
+            kind = "init"
+        elif packet[:4] == struct.pack("<I", 4) and len(packet) > 32:
+            kind = "data"
+        else:
+            return False
+        if len(events) < 50:
+            events.append((time.monotonic(), kind))
+        return False
+
+    with peer(fixture, "10.173.0.1", "fd73::1", awg=options) as first, \
+            relay((LOOPBACK, first["port"]), drop=observe) as (_, upstream):
+        mixed, controller_port = free_ports(2)
+        service = first["echo"][0]
+        body = json.loads(config(mixed, first, upstream=upstream, awg=options))
+        body["proxies"][0]["persistent-keepalive"] = 0
+        body["log-level"] = "error"
+        with daemon(str(binary), json.dumps(body), controller_port, mixed,
+                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}), \
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as trigger:
+            trigger.settimeout(12)
+            header = b"\0\0\0" + target(service["ip"], service["udp"])
+
+            def echo(payload):
+                trigger.sendto(header + payload, (LOOPBACK, mixed))
+                assert trigger.recvfrom(4096) == (header + payload, (LOOPBACK, mixed)), events
+
+            try:
+                echo(b"initial")
+            except TimeoutError:
+                assert not events, events
+                echo(b"initial")
+            started = next(stamp for stamp, kind in events if kind == "init")
+            for offset, payload in ((175 if overlap else 178, b"renew"), (180.6, b"queued")):
+                time.sleep(max(0, started + offset - time.monotonic()))
+                echo(payload)
+            trace = [(stamp - started, kind) for stamp, kind in events]
+            preambles = [kind for _, kind in trace if kind in ("I", "J")]
+            attempts = [stamp for stamp, kind in trace if kind == "init"]
+            data = [stamp for stamp, kind in trace if kind == "data"]
+            assert preambles == (["I", "I", "J"] if overlap else ["I", "J"]), trace
+            assert len(attempts) == len(preambles) and len(data) == 3, trace
+            assert 170 < data[1] < 180 and data[2] >= attempts[-1], trace
+            if overlap:
+                assert 181.5 <= attempts[1] < 182.2 and 4.9 <= attempts[2] - attempts[1] < 5.8, trace
+            else:
+                assert 184.5 <= attempts[1] < 185.3, trace
+            check_tcp(mixed, service)
+            check_udp(mixed, first["echo"])
+    assert not fallback_log.exists() or not fallback_log.read_text(), "unexpected Front Door fallback"
+    print(f"{binary.name}: AmneziaWG expiry with {''.join(preambles)} templates, "
+          f"queued packet recovered at {data[2]:.3f}s and TCP/UDP passed", flush=True)
 
 
 def verify_awg_retry_budget(binary, fixture, fallback_log):
@@ -867,6 +935,8 @@ def main():
     selection.add_argument("--only-awg-timers", action="store_true", help="only run AmneziaWG timer cases")
     selection.add_argument("--only-awg-retry-budget", action="store_true",
                            help="run extended AmneziaWG loss and recovery cases")
+    selection.add_argument("--only-awg-key-expiry", action="store_true",
+                           help="run the three-minute AmneziaWG key expiry cases")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-wireguard-") as directory:
         fixture = Path(directory, "peer")
@@ -876,7 +946,7 @@ def main():
                         str(CASES / "fixtures/wireguard-peer.go")], check=True)
         if not (args.only_literal_endpoints or args.only_dns or args.only_roaming or args.only_awg
                 or args.only_awg_templates
-                or args.only_awg_timers or args.only_awg_retry_budget):
+                or args.only_awg_timers or args.only_awg_retry_budget or args.only_awg_key_expiry):
             verify_bbr_v1_trace(directory)
         for binary in (Path(path).resolve() for path in (args.original, args.build, args.front_door) if path):
             if args.only_literal_endpoints:
@@ -890,6 +960,13 @@ def main():
                 continue
             if args.only_awg_retry_budget:
                 verify_awg_retry_budget(binary, fixture, fallback_log)
+                continue
+            if args.only_awg_key_expiry:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    cases = [pool.submit(verify_awg_key_expiry, binary, fixture, fallback_log, overlap)
+                             for overlap in (False, True)]
+                    for case in cases:
+                        case.result()
                 continue
             if args.only_awg_templates:
                 verify_awg_templates(binary, fixture, fallback_log)

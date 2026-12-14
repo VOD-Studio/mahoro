@@ -3029,6 +3029,58 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "mock-instant")]
+    fn delayed_rekey_expires_old_keys_and_drains_over_the_latest_session() {
+        use mock_instant::thread_local::MockClock;
+
+        for started_at in [175, 178] {
+            let (mut local, mut remote) = create_two_tuns_and_handshake();
+            let mut dst = [0; 2048];
+            let packet = create_ipv4_udp_packet();
+            let old = unwrap_network_packet(remote.encapsulate(&packet, &mut dst));
+            MockClock::advance(Duration::from_secs(started_at));
+            local.expire_sessions();
+            assert!(local.time_since_last_handshake().is_some());
+            let delayed = create_handshake_init(&mut local);
+            MockClock::advance(Duration::from_secs(181 - started_at));
+            local.expire_sessions();
+            assert!(local.time_since_last_handshake().is_none());
+            assert!(matches!(
+                local.decapsulate(None, &old, &mut dst),
+                TunnResult::Err(_)
+            ));
+            assert!(matches!(
+                local.encapsulate(&packet, &mut dst),
+                TunnResult::Done
+            ));
+            let fresh = local.handshake_for_queued_data(&mut dst);
+            let accepted = if started_at == 175 {
+                let current = unwrap_network_packet(fresh);
+                local.retain_latest_initiation();
+                let stale = create_handshake_response(&mut remote, &delayed);
+                assert!(matches!(
+                    local.decapsulate(None, &stale, &mut dst),
+                    TunnResult::Err(WireGuardError::UnexpectedPacket)
+                ));
+                MockClock::advance(Duration::from_secs(1));
+                current
+            } else {
+                assert!(matches!(fresh, TunnResult::Done));
+                delayed
+            };
+            let response = create_handshake_response(&mut remote, &accepted);
+            let keepalive = parse_handshake_resp(&mut local, &response);
+            parse_keepalive(&mut remote, &keepalive);
+            let queued = unwrap_network_packet(local.decapsulate(None, &[], &mut dst));
+            assert!(matches!(
+                remote.decapsulate(None, &queued, &mut dst),
+                TunnResult::WriteToTunnelV4(p, _) if p == packet.as_slice()
+            ));
+            assert!(local.packet_queue.is_empty());
+        }
+    }
+
+    #[test]
     fn create_two_tunnels_linked_to_eachother() {
         let (_my_tun, _their_tun) = create_two_tuns();
     }

@@ -419,6 +419,15 @@ impl Tunn {
         }
     }
 
+    /// Age the receive and transmit sessions while the caller is holding a
+    /// formatted handshake for delayed transmission. No other timer is armed
+    /// or consumed and this cannot produce another outgoing packet.
+    pub fn expire_sessions(&mut self) {
+        let now = self.monotonic_now(Instant::now());
+        self.timers[TimeCurrent] = now;
+        self.update_session_timers(now);
+    }
+
     /// The two absolute lifetime bounds, which nothing a refused output does
     /// can move: key material older than `keychain_expire() * 3`, and the
     /// untuned 90-second handshake window. On either, the cycle ends here --

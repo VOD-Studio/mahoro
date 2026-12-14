@@ -516,6 +516,15 @@ pub struct Handshake {
     pub(super) rng: ChaCha8Rng,
 }
 
+impl super::Tunn {
+    /// Keep only the latest initiation eligible for a response. The Go
+    /// device deletes the previous handshake index when creating a new one,
+    /// even if the previous initiation is still waiting to go on the wire.
+    pub fn retain_latest_initiation(&mut self) {
+        self.handshake.previous = HandshakeState::None;
+    }
+}
+
 #[derive(Default)]
 struct Cookies {
     last_mac1: Option<[u8; 16]>,
