@@ -11,6 +11,7 @@ use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::{DnsResolver, IpFamily};
 use mahoro_net::interfaces::{canonical_socket_address, scoped_ipv6_socket};
 use mieru_framing_rs::tcp_session::{ConnectTarget, udp};
+use mieru_framing_rs::traffic::TrafficPattern;
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
 
@@ -27,6 +28,7 @@ pub(super) struct Config {
     username: String,
     password: Vec<u8>,
     factor: usize,
+    traffic_pattern: TrafficPattern,
     no_wait: bool,
     udp: bool,
     interface: Option<String>,
@@ -112,9 +114,8 @@ impl Config {
                 "invalid handshake mode: {handshake_mode}"
             )));
         }
-        if !traffic_pattern.is_empty() {
-            return Err(unavailable("traffic-pattern"));
-        }
+        let traffic_pattern =
+            TrafficPattern::parse(&traffic_pattern).map_err(|error| invalid(&error))?;
         if let Some(field) = [("name", username.len()), ("password", password.len())]
             .into_iter()
             .find_map(|(field, length)| (length > 64).then_some(field))
@@ -134,6 +135,7 @@ impl Config {
             username,
             password,
             factor,
+            traffic_pattern,
             no_wait: handshake_mode == "HANDSHAKE_NO_WAIT",
             udp: flag("udp")?,
             interface: (!interface.is_empty()).then_some(interface),
@@ -193,8 +195,13 @@ pub(super) struct Mieru {
 impl Mieru {
     pub(super) fn from_config(name: String, fields: &StructureDecoder<'_>) -> Result<Self, String> {
         let config = Config::parse(&name, fields)?;
-        let pool = Pool::new(&config.username, &config.password, config.factor)
-            .map_err(|error| error.to_string())?;
+        let pool = Pool::new(
+            &config.username,
+            &config.password,
+            config.factor,
+            config.traffic_pattern,
+        )
+        .map_err(|error| error.to_string())?;
         Ok(Self {
             name,
             server: config.server,

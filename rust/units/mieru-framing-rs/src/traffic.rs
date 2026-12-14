@@ -2,6 +2,8 @@
 //! deterministic per-host defaults, including for an omitted profile.
 
 mod fields;
+mod wire;
+pub(crate) use wire::padding_bit;
 
 use std::sync::LazyLock;
 
@@ -10,17 +12,17 @@ use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrafficPattern {
-    pub fragment: bool,
-    pub max_sleep_ms: u8,
-    pub nonce_type: i32,
-    pub apply_all_udp: bool,
-    pub nonce_min: u8,
-    pub nonce_max: u8,
-    pub custom_prefixes: Vec<Vec<u8>>,
-    pub middle_padding: u8,
-    pub end_padding: u8,
-    pub mode: u8,
-    pub rotation: u8,
+    pub(crate) fragment: bool,
+    pub(crate) max_sleep_ms: u8,
+    pub(crate) nonce_type: i32,
+    pub(crate) apply_all_udp: bool,
+    pub(crate) nonce_min: u8,
+    pub(crate) nonce_max: u8,
+    pub(crate) custom_prefixes: Vec<Vec<u8>>,
+    pub(crate) middle_padding: u8,
+    pub(crate) end_padding: u8,
+    pub(crate) mode: u8,
+    pub(crate) rotation: u8,
 }
 
 fn fixed(hint: &[u8], versioned: bool) -> u32 {

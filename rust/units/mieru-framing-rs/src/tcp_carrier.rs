@@ -10,7 +10,9 @@ use pbkdf2::pbkdf2_hmac_array;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::low_entropy::Encoding;
 use crate::tcp_metadata::{MAX_SESSION_PAYLOAD, METADATA_LEN, SegmentKind, TcpMetadata};
+use crate::traffic::{TrafficPattern, padding_bit};
 
 pub(super) const NONCE_LEN: usize = 24;
 pub(super) const TAG_LEN: usize = 16;
@@ -39,6 +41,7 @@ pub struct Record {
     pub metadata: TcpMetadata,
     pub payload: Vec<u8>,
     pub consumed: usize,
+    pub low_entropy: bool,
 }
 
 /// The first authenticated record establishes both directional cipher states.
@@ -221,6 +224,14 @@ impl RecordReader {
     }
 }
 
+#[derive(Default)]
+struct WireOptions<'a> {
+    prefix: &'a [u8],
+    suffix: &'a [u8],
+    profile: Option<&'a TrafficPattern>,
+    encoding: Option<Encoding>,
+}
+
 impl RecordWriter {
     fn new(cipher: XChaCha20Poly1305, username: &str) -> Self {
         Self {
@@ -241,6 +252,71 @@ impl RecordWriter {
         prefix_padding: &[u8],
         suffix_padding: &[u8],
     ) -> io::Result<()> {
+        self.append_record(
+            output,
+            metadata,
+            payload,
+            WireOptions {
+                prefix: prefix_padding,
+                suffix: suffix_padding,
+                ..WireOptions::default()
+            },
+        )
+    }
+
+    pub(super) fn append_profiled(
+        &mut self,
+        output: &mut Vec<u8>,
+        mut metadata: TcpMetadata,
+        payload: &[u8],
+        profile: &TrafficPattern,
+        low_entropy: bool,
+    ) -> io::Result<()> {
+        let control = matches!(metadata.kind, SegmentKind::Session { .. });
+        let encoding = if !control && low_entropy {
+            profile.encoding()?
+        } else {
+            None
+        };
+        let wire_len = match encoding {
+            Some(e) => usize::from(e.wire_len(payload.len())?),
+            None => payload.len(),
+        };
+        let (prefix, suffix) = profile.padding(&self.username, wire_len, control, false)?;
+        metadata.suffix_padding = suffix.len() as u8;
+        if let SegmentKind::Data {
+            ref mut prefix_padding,
+            ..
+        } = metadata.kind
+        {
+            *prefix_padding = prefix.len() as u8;
+        }
+        self.append_record(
+            output,
+            &metadata,
+            payload,
+            WireOptions {
+                prefix: &prefix,
+                suffix: &suffix,
+                profile: Some(profile),
+                encoding,
+            },
+        )
+    }
+
+    fn append_record(
+        &mut self,
+        output: &mut Vec<u8>,
+        metadata: &TcpMetadata,
+        payload: &[u8],
+        wire: WireOptions<'_>,
+    ) -> io::Result<()> {
+        let WireOptions {
+            prefix: prefix_padding,
+            suffix: suffix_padding,
+            profile,
+            encoding,
+        } = wire;
         if payload.len() != usize::from(metadata.payload_len)
             || prefix_padding.len() != usize::from(metadata.prefix_padding())
             || suffix_padding.len() != usize::from(metadata.suffix_padding)
@@ -255,7 +331,7 @@ impl RecordWriter {
         let first = self.next_nonce.is_none();
         let mut nonce = match self.next_nonce {
             Some(nonce) => nonce,
-            None => make_nonce(&self.username)?,
+            None => nonce_for(&self.username, profile)?,
         };
         let start = output.len();
         output.reserve(
@@ -269,10 +345,22 @@ impl RecordWriter {
             output.extend_from_slice(&nonce);
         }
         let result = (|| {
-            append_encrypted(&self.cipher, &mut nonce, output, &metadata.encode())?;
+            let mut header = metadata.encode();
+            if let Some(encoding) = encoding {
+                encoding.apply(&mut header)?;
+            }
+            append_encrypted(&self.cipher, &mut nonce, output, &header)?;
             output.extend_from_slice(prefix_padding);
             if !payload.is_empty() {
-                append_encrypted(&self.cipher, &mut nonce, output, payload)?;
+                if let Some(encoding) = encoding {
+                    let mut ciphertext = Vec::with_capacity(payload.len() + TAG_LEN);
+                    append_encrypted(&self.cipher, &mut nonce, &mut ciphertext, payload)?;
+                    let (body, tag) = ciphertext.split_at(payload.len());
+                    encoding.encode(body, padding_bit(), output)?;
+                    output.extend_from_slice(tag);
+                } else {
+                    append_encrypted(&self.cipher, &mut nonce, output, payload)?;
+                }
             }
             output.extend_from_slice(suffix_padding);
             Ok(())
@@ -320,8 +408,15 @@ fn derive_cipher(password: &[u8; 32], epoch: i64) -> XChaCha20Poly1305 {
 }
 
 pub(super) fn make_nonce(username: &str) -> io::Result<Nonce> {
+    nonce_for(username, None)
+}
+
+pub(super) fn nonce_for(username: &str, profile: Option<&TrafficPattern>) -> io::Result<Nonce> {
     let mut nonce = [0; NONCE_LEN];
     getrandom::fill(&mut nonce).map_err(|err| io::Error::other(err.to_string()))?;
+    if let Some(profile) = profile {
+        profile.rewrite_nonce(&mut nonce);
+    }
     let hint = user_hint(username, &nonce);
     nonce[20..].copy_from_slice(&hint);
     Ok(nonce)
@@ -389,23 +484,32 @@ pub(super) fn decrypt_header(
 fn decode_body(
     cipher: &XChaCha20Poly1305,
     mut nonce: Nonce,
-    header: [u8; METADATA_LEN],
+    mut header: [u8; METADATA_LEN],
     input: &[u8],
     header_offset: usize,
     current_minute: u32,
 ) -> io::Result<Option<(Record, Nonce)>> {
+    let encoding = Encoding::extract(&mut header)?;
     let metadata = TcpMetadata::decode(&header, current_minute)?;
     let payload_at = header_offset + HEADER_LEN + usize::from(metadata.prefix_padding());
     let payload_len = usize::from(metadata.payload_len);
-    let payload_end = payload_at + encrypted_payload_len(payload_len);
+    let wire_len = match encoding {
+        Some(encoding) => usize::from(encoding.wire_len(payload_len)?),
+        None => payload_len,
+    };
+    let payload_end = payload_at + encrypted_payload_len(wire_len);
     let consumed = payload_end + usize::from(metadata.suffix_padding);
     if input.len() < consumed {
         return Ok(None);
     }
     increment_nonce(&mut nonce);
-    let mut payload = input[payload_at..payload_at + payload_len].to_vec();
+    let body = &input[payload_at..payload_at + wire_len];
+    let mut payload = match encoding {
+        Some(encoding) => encoding.decode(body, payload_len)?,
+        None => body.to_vec(),
+    };
     if payload_len != 0 {
-        let tag = Tag::try_from(&input[payload_at + payload_len..payload_end])
+        let tag = Tag::try_from(&input[payload_at + wire_len..payload_end])
             .map_err(|_| authentication_error())?;
         cipher
             .decrypt_inout_detached((&nonce).into(), b"", payload.as_mut_slice().into(), &tag)
@@ -417,6 +521,7 @@ fn decode_body(
             metadata,
             payload,
             consumed,
+            low_entropy: encoding.is_some(),
         },
         nonce,
     )))

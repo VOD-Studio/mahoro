@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use mahoro_common::structure::StructureDecoder;
+use mieru_framing_rs::traffic::TrafficPattern;
 
 use super::named_tunnel::{
     NamedListenerConfig, collect_error, decode_flag, decode_int, decode_text,
@@ -18,6 +19,10 @@ pub struct NamedMieru {
 }
 
 impl NamedMieru {
+    pub fn traffic_pattern(&self) -> Result<TrafficPattern, String> {
+        TrafficPattern::parse(&self.traffic_pattern)
+    }
+
     #[must_use]
     pub fn tcp_idle_timeout(&self) -> Option<Duration> {
         (self.tcp_idle_timeout > 0).then(|| Duration::from_secs(self.tcp_idle_timeout as u64))
@@ -52,7 +57,7 @@ impl NamedMieru {
         index: usize,
         listener: &NamedListenerConfig,
     ) -> Result<(), ConfigError> {
-        let option_error = |error| {
+        let option_error = |error: &str| {
             ConfigError::ReferenceDiagnostic(format!(
                 "listener {index}: failed to build mieru server config: failed to validate mieru option: {error}"
             ))
@@ -79,9 +84,8 @@ impl NamedMieru {
                 return Err(option_error("password is empty"));
             }
         }
-        if !self.traffic_pattern.is_empty() {
-            return Err(unavailable("traffic-pattern"));
-        }
+        self.traffic_pattern()
+            .map_err(|error| option_error(&error))?;
         if self.tcp_idle_timeout != 0 && self.tcp_idle_timeout < 60 {
             return Err(option_error(
                 "invalid TCP idle timeout: mininum supported value is 60",

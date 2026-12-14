@@ -265,3 +265,14 @@ sed -n 's/^TRAFFIC //p' "$scratch/traffic.log" > "$scratch/go-traffic.txt"
 cmp "$unit_root/go-traffic.txt" "$scratch/go-traffic.txt"
 cargo test --manifest-path "$unit_root/Cargo.toml" traffic
 ```
+
+### Traffic settings on daemon TCP carriers
+
+Both daemon roles parse the pinned base64 protobuf and apply nonce prefixes before the user hint, middle and end padding, control-record fragmentation, and the four low-entropy data modes. Clients send the SOCKS request as data when using low entropy. Each server session waits for low-entropy client data before enabling its own configured encoding. An ordinary client can therefore share the same listener.
+
+Run the two Rust builds against the pinned Go daemon on loopback. The test validates both configuration paths and observes the nonce prefixes and the encoded length of 160 KiB in each direction. It also covers independent mode selection, a plain peer, standard and no-wait handshakes, and mandatory hints.
+
+```sh
+python3 rust/app-cases/mieru-traffic-parity.py \
+  --build target/debug/mahoro --front-door target/debug/mihomo
+```

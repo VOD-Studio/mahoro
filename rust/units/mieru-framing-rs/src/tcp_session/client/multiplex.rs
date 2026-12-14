@@ -19,8 +19,8 @@ use super::{
 use crate::tcp_carrier::{self, Record};
 use crate::tcp_metadata::{DataDirection, SegmentKind, SessionControl, TcpMetadata};
 use crate::tcp_session::multiplex::{
-    CARRIER_QUEUE, Outgoing, Pending, REAP_INTERVAL, SESSION_QUEUE, enqueue, flush_pending,
-    relay_application, write_carrier,
+    CARRIER_QUEUE, Outgoing, Pending, REAP_INTERVAL, SESSION_QUEUE, data_chunks, enqueue,
+    flush_pending, relay_application, write_carrier,
 };
 use crate::tcp_session::replay::{PREFIX_LEN, ReplayWindow};
 use crate::tcp_session::{
@@ -71,14 +71,17 @@ impl SingleSessionClient {
         let (reader, writer) =
             tcp_carrier::client(&self.username, &self.password, current_minute()?)?;
         let responses = Arc::clone(&self.responses);
+        let profile = self.profile.clone();
         let (opens, requested) = mpsc::channel(CARRIER_QUEUE);
         Ok((MultiplexClient { opens }, async move {
             let (peer_input, peer_output) = async_io::split(carrier);
             let (frames, outgoing) = mpsc::channel(CARRIER_QUEUE);
-            let state = ClientDriver::new(frames);
+            let mut state = ClientDriver::new(frames);
+            state.low_entropy = profile.mode != 0;
+            state.max_payload = profile.max_payload(false);
             tokio::try_join!(
                 state.run(peer_input, reader, requested, responses),
-                write_carrier(peer_output, writer, outgoing),
+                write_carrier(peer_output, writer, outgoing, &profile),
             )?;
             Ok(())
         }))
@@ -155,6 +158,8 @@ struct Open {
 type OpenResult = oneshot::Sender<io::Result<MultiplexSession>>;
 
 struct ClientDriver {
+    low_entropy: bool,
+    max_payload: usize,
     sessions: HashMap<u32, LogicalSession>,
     retired: HashMap<u32, Instant>,
     output: mpsc::Sender<Outgoing>,
@@ -197,6 +202,8 @@ impl ClientDriver {
     fn new(output: mpsc::Sender<Outgoing>) -> Self {
         let (events, worker_events) = mpsc::channel(CARRIER_QUEUE);
         Self {
+            low_entropy: false,
+            max_payload: MAX_DATA,
             sessions: HashMap::new(),
             retired: HashMap::new(),
             output,
@@ -317,7 +324,7 @@ impl ClientDriver {
             stage: Stage::Opening(request.result),
         };
         let mut application = request.request;
-        let piggybacked = if application.len() <= MAX_OPEN_PAYLOAD {
+        let piggybacked = if !self.low_entropy && application.len() <= MAX_OPEN_PAYLOAD {
             std::mem::take(&mut application)
         } else {
             Vec::new()
@@ -332,7 +339,7 @@ impl ClientDriver {
             .await?;
         for chunk in application.chunks(MAX_DATA) {
             session
-                .write(&self.output, id, outbound_data(), chunk.to_vec())
+                .write_data(&self.output, id, chunk.to_vec(), self.max_payload)
                 .await?;
         }
         self.sessions.insert(id, session);
@@ -361,6 +368,7 @@ impl ClientDriver {
                     enqueue(
                         &self.output,
                         Outgoing {
+                            low_entropy: false,
                             metadata,
                             payload: Vec::new(),
                         },
@@ -545,7 +553,9 @@ impl ClientDriver {
         }
         match message.event {
             ApplicationOutput::Data(data) => {
-                session.write(&self.output, id, outbound_data(), data).await
+                session
+                    .write_data(&self.output, id, data, self.max_payload)
+                    .await
             }
             ApplicationOutput::Finished => {
                 if pending.as_ref().is_some_and(|record| record.id == id) {
@@ -624,6 +634,26 @@ fn outbound_data() -> SegmentKind {
 }
 
 impl LogicalSession {
+    async fn write_data(
+        &mut self,
+        output: &mpsc::Sender<Outgoing>,
+        id: u32,
+        bytes: Vec<u8>,
+        max_payload: usize,
+    ) -> io::Result<()> {
+        for (fragment, payload) in data_chunks(bytes, max_payload) {
+            let mut data = outbound_data();
+            if let SegmentKind::Data {
+                fragment: index, ..
+            } = &mut data
+            {
+                *index = fragment;
+            }
+            self.write(output, id, data, payload).await?;
+        }
+        Ok(())
+    }
+
     fn receive_sequence(&mut self, sequence: u32) -> io::Result<()> {
         if sequence != self.next_receive {
             return Err(invalid_session());
@@ -658,7 +688,15 @@ async fn send_frame(
         suffix_padding: 0,
         kind,
     };
-    enqueue(output, Outgoing { metadata, payload }).await?;
+    enqueue(
+        output,
+        Outgoing {
+            metadata,
+            payload,
+            low_entropy: true,
+        },
+    )
+    .await?;
     *sequence = sequence.wrapping_add(1);
     Ok(())
 }
@@ -801,6 +839,7 @@ mod tests {
             metadata: opened,
             payload: Vec::new(),
             consumed: 0,
+            low_entropy: false,
         };
         let replay = Mutex::new(ReplayWindow::default());
         // The caller supplies the decoded authenticated record and its prefix.
@@ -820,6 +859,7 @@ mod tests {
                     },
                     payload: Vec::new(),
                     consumed: 0,
+                    low_entropy: false,
                 },
                 &mut pending,
             )
@@ -844,6 +884,7 @@ mod tests {
                     },
                     payload: vec![5, 0, 0, 1, 0, 0, 0, 0, 0, 0],
                     consumed: 0,
+                    low_entropy: false,
                 },
                 &mut pending,
             )

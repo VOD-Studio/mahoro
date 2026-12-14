@@ -22,6 +22,7 @@ use crate::tcp_carrier::{
     ServerKeys, authentication_error,
 };
 use crate::tcp_metadata::{DataDirection, SegmentKind, SessionControl, TcpMetadata};
+use crate::traffic::TrafficPattern;
 use crate::{append_socks_message, decode_socks_header};
 pub use client::{
     ClientSession, EarlySession, MultiplexClient, MultiplexSession, SingleSessionClient,
@@ -54,6 +55,7 @@ pub struct SingleSessionListener {
     admission: Mutex<Admission>,
     replay: ServerReplay,
     mandatory_hint: bool,
+    profile: Arc<TrafficPattern>,
 }
 
 struct Admission {
@@ -120,6 +122,7 @@ impl SingleSessionListener {
             }),
             replay,
             mandatory_hint: false,
+            profile: Arc::default(),
         })
     }
 
@@ -128,6 +131,13 @@ impl SingleSessionListener {
     #[must_use]
     pub fn with_mandatory_hint(mut self, mandatory: bool) -> Self {
         self.mandatory_hint = mandatory;
+        self
+    }
+
+    /// Set the wire profile used for multiplexed carriers.
+    #[must_use]
+    pub fn with_traffic_pattern(mut self, profile: TrafficPattern) -> Self {
+        self.profile = Arc::new(profile);
         self
     }
 

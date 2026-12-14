@@ -15,6 +15,7 @@ use super::{
 };
 use crate::tcp_carrier;
 use crate::tcp_metadata::{DataDirection, SegmentKind, SessionControl};
+use crate::traffic::TrafficPattern;
 use crate::{append_socks_message, decode_socks_header};
 pub use multiplex::{EarlySession, MultiplexClient, MultiplexSession};
 
@@ -24,6 +25,7 @@ pub struct SingleSessionClient {
     username: Box<str>,
     password: Zeroizing<Vec<u8>>,
     responses: Arc<Mutex<ReplayWindow>>,
+    profile: Arc<TrafficPattern>,
 }
 
 /// An ordinary authenticated TCP CONNECT with a successful SOCKS response.
@@ -42,7 +44,15 @@ impl SingleSessionClient {
             username: username.into(),
             password: Zeroizing::new(password.to_vec()),
             responses: Arc::new(Mutex::new(ReplayWindow::default())),
+            profile: Arc::default(),
         })
+    }
+
+    /// Set the wire profile used for multiplexed carriers.
+    #[must_use]
+    pub fn with_traffic_pattern(mut self, profile: TrafficPattern) -> Self {
+        self.profile = Arc::new(profile);
+        self
     }
 
     /// Opens one session on an already connected carrier.

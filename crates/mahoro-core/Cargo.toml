@@ -41,6 +41,7 @@ mahoro-rules.workspace = true
 mahoro-tls.workspace = true
 mahoro-transport.workspace = true
 mahoro-tun.workspace = true
+mieru-framing-rs = { path = "../../rust/units/mieru-framing-rs" }
 notify = "8.2"
 percent-encoding = "2"
 redb = "5.0"

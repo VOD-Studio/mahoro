@@ -8,6 +8,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use mieru_framing_rs::tcp_session::{MultiplexClient, SingleSessionClient};
+use mieru_framing_rs::traffic::TrafficPattern;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
@@ -45,9 +46,14 @@ pub(super) struct Pool {
 }
 
 impl Pool {
-    pub(super) fn new(username: &str, password: &[u8], factor: usize) -> io::Result<Self> {
+    pub(super) fn new(
+        username: &str,
+        password: &[u8],
+        factor: usize,
+        profile: TrafficPattern,
+    ) -> io::Result<Self> {
         Ok(Self {
-            client: SingleSessionClient::new(username, password)?,
+            client: SingleSessionClient::new(username, password)?.with_traffic_pattern(profile),
             factor,
             traffic_limit: (512 * 1024 * 1024) << factor,
             carriers: Arc::default(),

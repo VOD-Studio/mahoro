@@ -17,8 +17,9 @@ use super::{
     read_until,
 };
 use crate::tcp_carrier::{Record, RecordWriter};
-use crate::tcp_metadata::{SessionControl, TcpMetadata};
+use crate::tcp_metadata::{SegmentKind, SessionControl, TcpMetadata};
 use crate::tcp_mux::{ServerSessions, SessionInput, SessionOutput};
+use crate::traffic::TrafficPattern;
 pub use stream::SessionStream;
 
 pub(super) const SESSION_QUEUE: usize = 16;
@@ -108,6 +109,7 @@ impl SingleSessionListener {
         let (events, mut worker_events) = mpsc::channel(CARRIER_QUEUE);
         let mut driver = Driver {
             username: username.into(),
+            max_payload: self.profile.max_payload(false),
             serve: Arc::new(serve),
             sessions: ServerSessions::default(),
             workers: JoinSet::new(),
@@ -155,12 +157,16 @@ impl SingleSessionListener {
             driver.workers.shutdown().await;
             Ok(())
         };
-        tokio::try_join!(read_carrier, write_carrier(to_peer, writer, outgoing))?;
+        tokio::try_join!(
+            read_carrier,
+            write_carrier(to_peer, writer, outgoing, &self.profile)
+        )?;
         Ok(())
     }
 }
 
 struct Driver<Serve> {
+    max_payload: usize,
     username: Arc<str>,
     serve: Arc<Serve>,
     sessions: ServerSessions,
@@ -172,6 +178,7 @@ struct Driver<Serve> {
 }
 
 struct Worker {
+    low_entropy: bool,
     generation: u64,
     input: mpsc::Sender<Vec<u8>>,
     close: oneshot::Sender<()>,
@@ -222,6 +229,7 @@ enum ApplicationEvent {
 }
 
 pub(super) struct Outgoing {
+    pub(super) low_entropy: bool,
     pub(super) metadata: TcpMetadata,
     pub(super) payload: Vec<u8>,
 }
@@ -232,6 +240,7 @@ where
     Served: Future<Output = io::Result<()>> + Send + 'static,
 {
     async fn input(&mut self, record: Record, pending: &mut Option<Pending>) -> io::Result<()> {
+        let client_low_entropy = record.low_entropy;
         match self.sessions.dispatch(record)? {
             Some(SessionInput::Open { id, payload }) => {
                 self.send(id, SessionOutput::OpenResponse, Vec::new())
@@ -239,9 +248,12 @@ where
                 self.start(id, payload);
             }
             Some(SessionInput::Data { id, payload }) => {
-                if let Some(worker) = self.active.get(&id)
-                    && let Err(mpsc::error::TrySendError::Full(payload)) =
-                        worker.input.try_send(payload)
+                let Some(worker) = self.active.get_mut(&id) else {
+                    return Ok(());
+                };
+                worker.low_entropy |= client_low_entropy;
+                if let Err(mpsc::error::TrySendError::Full(payload)) =
+                    worker.input.try_send(payload)
                 {
                     *pending = Some(Pending {
                         id,
@@ -263,6 +275,7 @@ where
                 enqueue(
                     &self.output,
                     Outgoing {
+                        low_entropy: false,
                         metadata: TcpMetadata {
                             minute: current_minute()?,
                             session_id: id,
@@ -289,6 +302,7 @@ where
         self.active.insert(
             id,
             Worker {
+                low_entropy: false,
                 generation,
                 input,
                 close,
@@ -350,22 +364,64 @@ where
     }
 
     async fn send_data(&mut self, id: u32, payload: Vec<u8>) -> io::Result<()> {
-        let payload_len = u16::try_from(payload.len()).map_err(io::Error::other)?;
-        self.send(
-            id,
-            SessionOutput::Data {
-                payload_len,
+        // Server data stays ordinary until this specific logical session sent
+        // a low entropy data record. Other sessions on the carrier are independent.
+        let low_entropy = self
+            .active
+            .get(&id)
+            .is_some_and(|worker| worker.low_entropy);
+        let max_payload = if low_entropy {
+            self.max_payload
+        } else {
+            MAX_DATA
+        };
+        for (fragment, payload) in data_chunks(payload, max_payload) {
+            let kind = SessionOutput::Data {
+                payload_len: u16::try_from(payload.len()).map_err(io::Error::other)?,
                 receive_window: 4096,
-            },
-            payload,
-        )
-        .await
+            };
+            let mut metadata = self.sessions.prepare_output(id, current_minute()?, kind)?;
+            if let SegmentKind::Data {
+                fragment: index, ..
+            } = &mut metadata.kind
+            {
+                *index = fragment;
+            }
+            enqueue(
+                &self.output,
+                Outgoing {
+                    metadata,
+                    payload,
+                    low_entropy,
+                },
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     async fn send(&mut self, id: u32, kind: SessionOutput, payload: Vec<u8>) -> io::Result<()> {
         let metadata = self.sessions.prepare_output(id, current_minute()?, kind)?;
-        enqueue(&self.output, Outgoing { metadata, payload }).await
+        enqueue(
+            &self.output,
+            Outgoing {
+                metadata,
+                payload,
+                low_entropy: false,
+            },
+        )
+        .await
     }
+}
+
+/// The 32-bit mode is four bytes short of encoding a complete 32 KiB PDU.
+pub(super) fn data_chunks(
+    mut payload: Vec<u8>,
+    max_payload: usize,
+) -> impl Iterator<Item = (u8, Vec<u8>)> {
+    debug_assert!(payload.len() <= MAX_DATA && max_payload >= MAX_DATA - 4);
+    let tail = (payload.len() > max_payload).then(|| payload.split_off(max_payload));
+    std::iter::once((u8::from(tail.is_some()), payload)).chain(tail.map(|bytes| (0, bytes)))
 }
 
 pub(super) async fn flush_pending(pending: &mut Option<Pending>) {
@@ -388,12 +444,23 @@ pub(super) async fn write_carrier(
     mut carrier: impl AsyncWrite + Unpin,
     mut cipher: RecordWriter,
     mut outgoing: mpsc::Receiver<Outgoing>,
+    profile: &TrafficPattern,
 ) -> io::Result<()> {
     let mut buffer = Vec::new();
     while let Some(frame) = outgoing.recv().await {
         buffer.clear();
-        cipher.append(&mut buffer, &frame.metadata, &frame.payload, b"", b"")?;
-        carrier.write_all(&buffer).await?;
+        cipher.append_profiled(
+            &mut buffer,
+            frame.metadata,
+            &frame.payload,
+            profile,
+            frame.low_entropy,
+        )?;
+        if matches!(frame.metadata.kind, SegmentKind::Session { .. }) {
+            profile.write_control(&mut carrier, &buffer).await?;
+        } else {
+            carrier.write_all(&buffer).await?;
+        }
     }
     carrier.shutdown().await
 }
@@ -522,6 +589,7 @@ mod tests {
         let (output, _outgoing) = mpsc::channel(1);
         let mut driver = Driver {
             username: "fixture".into(),
+            max_payload: MAX_DATA,
             serve: Arc::new(serve),
             sessions: ServerSessions::default(),
             workers: JoinSet::new(),
