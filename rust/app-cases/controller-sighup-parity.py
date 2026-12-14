@@ -48,8 +48,8 @@ def daemon(binary, home, args):
                     process.wait()
 
 
-def await_result(check):
-    for _ in range(200):
+def await_result(check, *, attempts=200):
+    for _ in range(attempts):
         try:
             if check():
                 return

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare controller core updates against a loopback release source on x86-64."""
+"""Compare controller core updates against an isolated loopback release source."""
 
 import argparse
 from contextlib import contextmanager
@@ -77,17 +77,33 @@ def wine_path(path):
     return "Z:" + str(Path(path).resolve()).replace("/", "\\")
 
 
+def verify_macho(path):
+    subprocess.run(["/usr/bin/codesign", "--verify", path], check=True)
+    subprocess.run([path, "-v"], check=True, timeout=15)
+
+
 def verify(binary, server, home, asset_base, *, env=None, wine=None, payload_binary=None):
     windows = binary.suffix == ".exe"
+    darwin = platform.system() == "Darwin"
     home.mkdir()
     executable = home / (f"{home.parent.name}-{home.name}.exe" if windows else "kernel")
     payload = home / "payload"
     shutil.copy2(binary, executable)
     shutil.copy2(payload_binary or binary, payload)
-    if not windows:
-        subprocess.run(["strip", "--strip-all", str(payload)], check=True)
-    with payload.open("ab") as stream:
-        stream.write(b"\nupgrade parity fixture\n")
+    if darwin:
+        # Appending the usual marker invalidates a Mach-O signature. Give
+        # the payload a distinct identifier and verify its signature instead.
+        subprocess.run([
+            "/usr/bin/codesign", "--force", "--sign", "-", "--identifier",
+            "org.mahoro.upgrade-fixture", payload,
+        ], check=True)
+        verify_macho(executable)
+        verify_macho(payload)
+    else:
+        if not windows:
+            subprocess.run(["strip", "--strip-all", str(payload)], check=True)
+        with payload.open("ab") as stream:
+            stream.write(b"\nupgrade parity fixture\n")
     saved = digest(executable)
     payload_digest = digest(payload)
     assert payload_digest != saved
@@ -114,7 +130,7 @@ def verify(binary, server, home, asset_base, *, env=None, wine=None, payload_bin
     )
 
     def upgrade(path, **kwargs):
-        return request(port, "POST", path, timeout=15 if windows else 5, **kwargs)
+        return request(port, "POST", path, timeout=15 if windows or darwin else 5, **kwargs)
 
     with upgrade_daemon(executable, config, port, mixed, home, env, wine):
         assert upgrade("/upgrade", auth=None)[::2] == (401, {"message": "Unauthorized"})
@@ -143,13 +159,25 @@ def verify(binary, server, home, asset_base, *, env=None, wine=None, payload_bin
         with controller["websocket"](port, "/traffic", auth=BEARER) as receive:
             assert {"up", "down"} <= receive().keys()
             assert upgrade("/upgrade?channel=release&force=true")[::2] == (200, {"status": "ok"})
-            sighup["await_result"](lambda: sighup["check_mode"](sighup["tcp"](port), "global", BEARER))
-        assert server.requests[-2:] == [stable_version, stable_asset]
-        assert digest(executable) == payload_digest
-        if not windows:
-            assert (executable.stat().st_mode & 0o777) == (binary.stat().st_mode & 0o777)
-        assert digest(home / "meta-backup" / executable.name) == saved
-        assert not (home / "meta-update").exists(), home
+            try:
+                sighup["await_result"](
+                    lambda: sighup["check_mode"](sighup["tcp"](port), "global", BEARER),
+                    attempts=1200 if darwin else 200,
+                )
+            finally:
+                # Distinguish a failed restart from a failed replacement even
+                # when the previous process did not come back on its port.
+                backup = home / "meta-backup" / executable.name
+                assert server.requests[-2:] == [stable_version, stable_asset]
+                assert digest(executable) == payload_digest, "unexpected installed digest"
+                if not windows:
+                    assert (executable.stat().st_mode & 0o777) == (binary.stat().st_mode & 0o777)
+                assert digest(backup) == saved, "unexpected backup digest"
+                assert not (home / "meta-update").exists(), home
+                if darwin:
+                    print(f"{binary.name}: payload and backup digests match", flush=True)
+                    verify_macho(backup)
+                    verify_macho(executable)
     print(f"{binary.name}: controller upgrade, forced install, backup and restart passed", flush=True)
 
 
@@ -167,6 +195,9 @@ def build_reference(temp, release_root, windows=False):
     ldflags = f"-X github.com/metacubex/mihomo/constant.Version={VERSION}"
     if windows:
         env.update(GOOS="windows", GOARCH="amd64", CGO_ENABLED="0")
+        ldflags = f"-s -w {ldflags}"
+    elif platform.system() == "Darwin":
+        env.update(CGO_ENABLED="0")
         ldflags = f"-s -w {ldflags}"
     subprocess.run([
         "go", "build", "-overlay", str(overlay), "-tags", "with_gvisor",
@@ -198,22 +229,31 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target-dir", type=Path, help="Cargo target directory for the fixture builds")
     parser.add_argument("--front-door", action="store_true", help="also verify the Rust migration Front Door")
+    parser.add_argument("--entry", choices=("all", "original", "rust"), default="all",
+                        help="run the pinned reference and Rust checks together or separately")
     parser.add_argument("--wine", help="run x86-64 Windows targets on Linux with this Wine executable")
     args = parser.parse_args()
     windows = platform.system() == "Windows" or bool(args.wine)
-    assert platform.system() in ("Linux", "Windows") and platform.machine().lower() in ("x86_64", "amd64")
+    system = platform.system()
+    machine = platform.machine().lower()
+    assert system in ("Linux", "Windows", "Darwin")
+    assert machine in ("x86_64", "amd64") or (system == "Darwin" and machine == "arm64")
     assert not args.wine or platform.system() == "Linux"
-    asset_platform = "windows" if windows else "linux"
+    asset_platform = "windows" if windows else system.lower()
+    asset_arch = "arm64" if machine == "arm64" else "amd64-v1"
     with tempfile.TemporaryDirectory(prefix="mahoro-core-upgrade-") as directory, \
          http.server.ThreadingHTTPServer((LOOPBACK, 0), Releases) as server, \
          controller["serving"](server) as port:
         temp = Path(directory)
         target = args.target_dir.resolve() if args.target_dir else temp / "cargo"
         release_root = f"http://{LOOPBACK}:{port}/releases/"
-        original = build_reference(temp, release_root, windows)
-        verify(original, server, temp / "original", f"mihomo-{asset_platform}-amd64-v1", wine=args.wine)
+        if args.entry != "rust":
+            original = build_reference(temp, release_root, windows)
+            verify(original, server, temp / "original", f"mihomo-{asset_platform}-{asset_arch}", wine=args.wine)
+        if args.entry == "original":
+            return
         native = build_rust(target, release_root, False, windows, args.wine)
-        mahoro_asset = f"mahoro-{asset_platform}-amd64-v1"
+        mahoro_asset = f"mahoro-{asset_platform}-{asset_arch}"
         verify(native, server, temp / "native", mahoro_asset, wine=args.wine)
         if args.front_door:
             front_door = build_rust(target, release_root, True, windows, args.wine)
