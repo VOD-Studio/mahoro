@@ -1,6 +1,8 @@
 //! Windows DNS registration is per adapter and per configured address family.
 //! In particular a single-stack listener must leave the other family alone.
 
+mod legacy;
+
 use std::io;
 use std::net::IpAddr;
 use std::os::windows::process::CommandExt;
@@ -55,6 +57,7 @@ pub(super) fn configure(
                     &[&format!("address={address}"), "validate=no"],
                 )?;
             }
+            legacy::clear_domain(guid)?;
         }
         Ok(())
     })?;
