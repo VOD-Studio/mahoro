@@ -6,7 +6,12 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
@@ -55,10 +60,20 @@ pub struct TunDevice {
 impl TunDevice {
     /// Creates the interface, brings it up with its addresses and starts the stack on it.
     pub fn open(config: &DeviceConfig) -> io::Result<Self> {
-        let mut builder = xtun::Tun::builder()
-            .name(config.name.clone())
-            .mtu(config.mtu)
-            .offload(config.offload);
+        let mut builder = xtun::Tun::builder().mtu(config.mtu);
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            // The utun driver chooses a free unit for an unsupported alias.
+            // A manual point-to-point interface has no extra IPv4 subnet route.
+            builder = builder.prefix_routes(false);
+            if explicit_utun_unit(&config.name) {
+                builder = builder.name(config.name.clone());
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            builder = builder.name(config.name.clone()).offload(config.offload);
+        }
         for address in &config.addresses {
             builder = builder.address(*address);
         }
@@ -67,7 +82,12 @@ impl TunDevice {
     }
 
     /// Starts the stack on a queue whose interface was configured by its owner.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
     pub fn from_fd(fd: OwnedFd, mtu: u32, loopback_addresses: &[IpAddr]) -> io::Result<Self> {
         let (device, queue) = xtun::Device::from_fd(fd)?;
         Self::start_stack(device, vec![queue], mtu, loopback_addresses)
@@ -164,5 +184,27 @@ impl TunDevice {
     pub async fn close(mut self) {
         self.drivers.shutdown().await;
         drop(self.device);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+fn explicit_utun_unit(name: &str) -> bool {
+    name.strip_prefix("utun")
+        .and_then(|suffix| suffix.parse::<i16>().ok())
+        .is_some_and(|unit| unit >= 0)
+}
+
+#[cfg(test)]
+mod apple_tests {
+    use super::explicit_utun_unit;
+
+    #[test]
+    fn only_numbered_utun_units_are_requested_explicitly() {
+        for name in ["utun0", "utun7", "utun32767"] {
+            assert!(explicit_utun_unit(name), "{name}");
+        }
+        for name in ["Meta", "utun", "utun-1", "utun32768", "utun1a"] {
+            assert!(!explicit_utun_unit(name), "{name}");
+        }
     }
 }

@@ -11,7 +11,12 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::ops::RangeInclusive;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::time::Duration;
@@ -421,14 +426,24 @@ fn mac_address_digits(address: &str) -> Option<usize> {
 
 fn open_listener(
     #[cfg_attr(
-        not(any(target_os = "linux", target_os = "android")),
+        not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )),
         allow(unused_variables)
     )]
     file_descriptor: i64,
     options: &TunOptions,
     tunnel: CurrentTunnel,
 ) -> Result<TunListener, String> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
     if file_descriptor != 0 {
         let fd = duplicate_descriptor(file_descriptor)
             .map_err(|error| format!("configure tun interface: {error}"))?;
@@ -437,7 +452,12 @@ fn open_listener(
     TunListener::start(options, tunnel)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
 #[expect(
     unsafe_code,
     reason = "duplication takes a raw descriptor number from the configuration"
@@ -832,7 +852,12 @@ pub(crate) fn ensure_supported(tun: &RawTun, raw: &RawConfig) -> Result<(), Stri
     if !tun.enable {
         return Ok(());
     }
-    if !cfg!(any(target_os = "linux", target_os = "android")) {
+    let apple_device = cfg!(any(target_os = "macos", target_os = "ios"))
+        && (tun.file_descriptor != 0
+            || (!tun.auto_route
+                && !tun.auto_detect_interface
+                && matches!(tun.dns_mode.as_str(), "" | "disabled")));
+    if !cfg!(any(target_os = "linux", target_os = "android")) && !apple_device {
         return Err("TUN is unavailable on this platform".to_owned());
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
