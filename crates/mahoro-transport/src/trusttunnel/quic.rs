@@ -174,6 +174,8 @@ pub struct QuicIncoming {
 }
 
 impl QuicIncoming {
+    /// Like ListenEarly, expose HTTP/3 as soon as TLS has processed the ClientHello.
+    /// The caller must authenticate each CONNECT, including on resumed sessions.
     pub async fn connect(mut self) -> io::Result<Connection> {
         let control = self.congestion.map(|congestion| {
             let control = ControllerSwitch::default();
@@ -182,12 +184,19 @@ impl QuicIncoming {
             self.config.transport_config(Arc::new(transport));
             (control, congestion)
         });
-        let connecting = self
+        let mut connecting = self
             .incoming
             .accept_with(Arc::new(self.config))
             .map_err(io::Error::other)?;
-        // Authenticate the TLS peer before an HTTP request can reach the tunnel.
-        let connection = connecting.await.map_err(io::Error::other)?;
+        connecting
+            .handshake_data()
+            .await
+            .map_err(io::Error::other)?;
+        // Only a valid resumption ticket installs the keys to read early streams.
+        let connection = match connecting.into_0rtt() {
+            Ok(connection) => connection,
+            Err(connecting) => connecting.await.map_err(io::Error::other)?,
+        };
         if let Some((control, congestion)) = control {
             congestion.select(&control);
         }

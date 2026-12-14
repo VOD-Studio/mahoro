@@ -8,8 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/http"
@@ -123,6 +126,156 @@ func checkConcurrency(ctx context.Context, config *tls.Config, address, banner, 
 	return nil
 }
 
+type ticketCache struct {
+	tls.ClientSessionCache
+	issued chan struct{}
+}
+
+func (c ticketCache) Put(key string, session *tls.ClientSessionState) {
+	c.ClientSessionCache.Put(key, session)
+	if session != nil {
+		select {
+		case c.issued <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// Delay the server flight until CONNECT is in 0-RTT. Then hold all client
+// handshake and 1-RTT writes until the HTTP status arrives. The server cannot
+// have received the client's Finished when it processes the request.
+type flightGate struct {
+	net.PacketConn
+	ctx              context.Context
+	request, release chan struct{}
+	checksum         atomic.Pointer[qlog.DatagramPayloadChecksum]
+	sent             sync.Once
+	holding          atomic.Bool
+}
+
+func (g *flightGate) AddProducer() qlogwriter.Recorder { return gateRecorder{g} }
+func (*flightGate) SupportsSchemas(schema string) bool { return schema == qlog.EventSchema }
+
+type gateRecorder struct{ gate *flightGate }
+
+func (gateRecorder) Close() error { return nil }
+func (r gateRecorder) RecordEvent(event qlogwriter.Event) {
+	packet, ok := event.(qlog.PacketSent)
+	if !ok || packet.Header.PacketType != qlog.PacketType0RTT {
+		return
+	}
+	for _, frame := range packet.Frames {
+		if stream, ok := frame.Frame.(*qlog.StreamFrame); ok && stream.StreamID == 0 && stream.Length > 0 {
+			r.gate.checksum.CompareAndSwap(nil, &packet.DatagramPayloadChecksum)
+		}
+	}
+}
+
+func (g *flightGate) ReadFrom(data []byte) (int, net.Addr, error) {
+	n, addr, err := g.PacketConn.ReadFrom(data)
+	if err == nil && !g.holding.Load() {
+		select {
+		case <-g.ctx.Done():
+			return 0, nil, g.ctx.Err()
+		case <-g.request:
+			g.holding.Store(true)
+		}
+	}
+	return n, addr, err
+}
+
+func (g *flightGate) WriteTo(data []byte, addr net.Addr) (int, error) {
+	if g.holding.Load() {
+		select {
+		case <-g.ctx.Done():
+			return 0, g.ctx.Err()
+		case <-g.release:
+		}
+	}
+	n, err := g.PacketConn.WriteTo(data, addr)
+	// The tracer runs before queueing the packet. Wait for the actual socket
+	// write, including when CONNECT shares a datagram with another packet.
+	if checksum := g.checksum.Load(); err == nil && checksum != nil && *checksum == qlog.CalculateDatagramPayloadChecksum(data) {
+		g.sent.Do(func() { close(g.request) })
+	}
+	return n, err
+}
+
+func checkEarly(config *tls.Config, address, host, auth string, expected int) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	cache := ticketCache{tls.NewLRUClientSessionCache(1), make(chan struct{}, 1)}
+	config = config.Clone()
+	config.ClientSessionCache = cache
+	cfg := &quic.Config{Versions: []quic.Version{quic.Version1}}
+	seed, err := quic.DialAddr(ctx, address, config, cfg)
+	if err != nil {
+		return err
+	}
+	select {
+	case <-cache.issued:
+	case <-ctx.Done():
+		seed.CloseWithError(0, "")
+		return errors.New("no resumption ticket")
+	}
+	seed.CloseWithError(0, "")
+
+	sock, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	defer sock.Close()
+	gate := &flightGate{PacketConn: sock, ctx: ctx, request: make(chan struct{}), release: make(chan struct{})}
+	cfg.Tracer = func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace { return gate }
+	conn, err := quic.DialEarly(ctx, gate, seed.RemoteAddr(), config, cfg)
+	if err != nil {
+		close(gate.release)
+		return err
+	}
+	defer conn.CloseWithError(0, "")
+	release := sync.OnceFunc(func() { close(gate.release) })
+	defer release()
+	client := (&http3.Transport{}).NewClientConn(conn)
+	request, err := connect(ctx, client, address, host, auth)
+	if err != nil {
+		return err
+	}
+	if err := checkStatus(request, expected); err != nil {
+		return fmt.Errorf("0-RTT CONNECT %s before client Finished (flight held: %t): %w", host, gate.holding.Load(), err)
+	}
+	if state := conn.ConnectionState(); !state.Used0RTT || !state.TLS.DidResume || !gate.holding.Load() {
+		return errors.New("CONNECT was not carried in an accepted 0-RTT flight")
+	}
+	if host != "_check" {
+		banner := "SSH-2.0-VISION-TEST\r\n"
+		data := make([]byte, len(banner))
+		if _, err := io.ReadFull(request, data); err != nil || string(data) != banner {
+			return fmt.Errorf("server-first data before client Finished: %q, %v", data, err)
+		}
+	}
+	release()
+	if host != "_check" {
+		if _, err := io.WriteString(request, "after"); err != nil {
+			return err
+		}
+		data := make([]byte, len("OK:after"))
+		if _, err := io.ReadFull(request, data); err != nil || string(data) != "OK:after" {
+			return fmt.Errorf("continued echo after client Finished: %q, %v", data, err)
+		}
+	}
+	request.CancelWrite(quic.StreamErrorCode(http3.ErrCodeNoError))
+	next, err := connect(ctx, client, address, "_check", auth)
+	if err != nil {
+		return err
+	}
+	if err := checkStatus(next, expected); err != nil {
+		return fmt.Errorf("1-RTT CONNECT: %w", err)
+	}
+	fmt.Printf("resumed QUIC, CONNECT %s returned %d before client Finished, then _check returned %d\n", host, expected, expected)
+	next.CancelWrite(quic.StreamErrorCode(http3.ErrCodeNoError))
+	return nil
+}
+
 func run(address, sni, certificate, banner string) error {
 	pem, err := os.ReadFile(certificate)
 	if err != nil {
@@ -136,7 +289,15 @@ func run(address, sni, certificate, banner string) error {
 	auth := "Basic " + base64.StdEncoding.EncodeToString([]byte("fixture:local-test-password"))
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	return checkConcurrency(ctx, config, address, banner, auth)
+	if err := checkConcurrency(ctx, config, address, banner, auth); err != nil {
+		return err
+	}
+	for _, host := range []string{"_check", banner} {
+		if err := checkEarly(config, address, host, auth, http.StatusOK); err != nil {
+			return err
+		}
+	}
+	return checkEarly(config, address, "_check", "", http.StatusProxyAuthRequired)
 }
 
 func main() {

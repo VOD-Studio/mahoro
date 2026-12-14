@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the named TrustTunnel listener's HTTP/3 transport parameters and stream concurrency."""
+"""Check the named TrustTunnel listener's HTTP/3 transport parameters, concurrent streams and 0-RTT."""
 
 import argparse
 import json
@@ -29,7 +29,7 @@ def exercise(binary, cert, key, banner, probe):
         }, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
             subprocess.run(
                 [probe, f"{LOCAL}:{port}", SERVER, cert, f"{LOCAL}:{banner}"],
-                check=True, timeout=20,
+                check=True, timeout=32,
             )
         assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: TrustTunnel QUIC stream checks passed", flush=True)
