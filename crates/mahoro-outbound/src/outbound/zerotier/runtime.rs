@@ -7,7 +7,7 @@ mod events;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 
 use mahoro_common::constant::LogLevel;
@@ -74,17 +74,28 @@ impl Retry {
     }
 }
 
+/// Retired ZeroTier workers currently releasing fixed ports and flushing state.
+static RETIRING: LazyLock<StdMutex<Vec<watch::Receiver<bool>>>> = LazyLock::new(Default::default);
+
 struct Running {
     context: PooledDialContext,
     status: watch::Receiver<Status>,
     retry: mpsc::Sender<Arc<Retry>>,
     closed: CancellationToken,
+    finished: watch::Receiver<bool>,
     worker: JoinHandle<()>,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         self.closed.cancel();
+        if !*self.finished.borrow() {
+            let mut retiring = RETIRING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            retiring.retain(|done| !*done.borrow());
+            retiring.push(self.finished.clone());
+        }
     }
 }
 
@@ -153,12 +164,14 @@ impl Running {
     fn start(profile: Arc<Profile>, context: &DialContext) -> Self {
         let (status, observer) = watch::channel(Status::Joining);
         let (retry, receive) = mpsc::channel(1);
+        let (finished, done) = watch::channel(false);
         let closed = CancellationToken::new();
         let context = PooledDialContext::new(context);
         let worker = Worker {
             profile,
             context: context.clone(),
             closed: closed.clone(),
+            finished,
             status,
             retry: receive,
             last_failure: String::new(),
@@ -168,6 +181,7 @@ impl Running {
             status: observer,
             retry,
             closed,
+            finished: done,
             worker: tokio::spawn(worker.run()),
         }
     }
@@ -213,6 +227,7 @@ struct Worker {
     profile: Arc<Profile>,
     context: PooledDialContext,
     closed: CancellationToken,
+    finished: watch::Sender<bool>,
     status: watch::Sender<Status>,
     retry: mpsc::Receiver<Arc<Retry>>,
     last_failure: String,
@@ -301,9 +316,28 @@ impl Worker {
         if let Err(error) = self.supervise().await {
             self.status.send_replace(Status::Stopped(error.to_string()));
         }
+        let _ = self.finished.send(true);
+    }
+
+    async fn wait_for_retiring(&self) {
+        let pending: Vec<_> = {
+            let mut retiring = RETIRING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            retiring.retain(|done| !*done.borrow());
+            retiring.clone()
+        };
+        for mut done in pending {
+            tokio::select! {
+                biased;
+                _ = self.closed.cancelled() => return,
+                _ = done.wait_for(|&stopped| stopped) => {}
+            }
+        }
     }
 
     async fn supervise(&mut self) -> io::Result<()> {
+        self.wait_for_retiring().await;
         while !self.closed.is_cancelled() {
             let mut state = self.initialize().await?;
             let address = state.node.address();
