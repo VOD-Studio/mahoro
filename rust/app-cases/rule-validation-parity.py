@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import socket
 import socketserver
@@ -28,6 +29,8 @@ INVALID = (
     "SUB-RULE,(NETWORK,tcp),Missing", "RULE-SET,Missing,REJECT", "NOT,((RULE-SET,Missing)),REJECT",
     "REMATCH-NAME,,DIRECT", "IN-NAME,test / /another,DIRECT", "IN-USER,/alice,REJECT",
     "IN-TYPE,bad//unknown,REJECT",
+    "DOMAIN-REGEX,[,DIRECT", "PROCESS-NAME-REGEX,(,REJECT",
+    "PROCESS-PATH-REGEX,*,REJECT", r"DOMAIN-REGEX,\9,REJECT", "DOMAIN-REGEX,abc),DIRECT",
 )
 
 
@@ -43,13 +46,14 @@ def cases():
     yield {"sub-rules": {"local": ["SUB-RULE,(NETWORK,tcp),local"]}}, False
 
 
-def authenticated_http(mixed, destination):
+def http_connect(mixed, destination, host=LOOPBACK, *, auth=False):
     stream = socket.create_connection((LOOPBACK, mixed), timeout=5)
     try:
-        target = f"{LOOPBACK}:{destination}"
+        target = f"{host}:{destination}"
         credentials = base64.b64encode(b"Alice:test").decode()
+        header = f"Proxy-Authorization: Basic {credentials}\r\n" if auth else ""
         stream.sendall((f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"
-                        f"Proxy-Authorization: Basic {credentials}\r\n\r\n").encode())
+                        f"{header}\r\n").encode())
         with stream.makefile("rb") as reader:
             assert b" 200 " in reader.readline()
             http.client.parse_headers(reader)
@@ -84,15 +88,32 @@ def verify(binary, home, destination):
             ("IN-TYPE,socks / http,DIRECT", "socks5", "InType", "SOCKS / HTTP"),
             ("IN-NAME,Other / DEFAULT-MIXED,DIRECT", "socks5", "InName", "Other / DEFAULT-MIXED"),
             ("IN-USER,Alice / Bob,DIRECT", "auth", "InUser", "Alice / Bob"),
+            (r"DOMAIN-REGEX,^RULE\.TEST$,DIRECT", "domain", "DomainRegex", r"^RULE\.TEST$"),
+            (r"DOMAIN-REGEX,(?-i)^RULE\.TEST$,REJECT", "domain", "Match", ""),
+            (r"DOMAIN-REGEX,^(?=RULE).*TEST$,DIRECT", "domain", "DomainRegex", "^(?=RULE).*TEST$"),
         )
+        if Path("/proc/self/exe").exists():
+            executable = os.readlink("/proc/self/exe")
+            for key, kind, text in (("NAME", "ProcessNameRegex", Path(executable).name),
+                                    ("PATH", "ProcessPathRegex", executable)):
+                pattern = "^" + re.escape(text.swapcase()) + "$"
+                routes += ((f"PROCESS-{key}-REGEX,{pattern},DIRECT", "process", kind, pattern),)
         for line, proto, kind, match in routes:
-            config = initial | {"rules": [line, "MATCH,REJECT"]}
+            config = initial | {"rules": [line, "MATCH,DIRECT" if kind == "Match" else "MATCH,REJECT"]}
             if proto == "auth":
                 config["authentication"] = ["Alice:test"]
+            elif proto == "domain":
+                config["hosts"] = {"rule.test": LOOPBACK}
+            elif proto == "process":
+                config["find-process-mode"] = "strict"
             status, _, body = request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})
             assert status == 204, (binary, line, body)
-            stream = (authenticated_http(mixed, destination) if proto == "auth"
-                      else proxy_client(mixed, destination, proto))
+            if proto == "domain":
+                stream = http_connect(mixed, destination, "rule.test")
+            elif proto == "auth":
+                stream = http_connect(mixed, destination, auth=True)
+            else:
+                stream = proxy_client(mixed, destination, "socks5" if proto == "process" else proto)
             with stream:
                 stream.sendall(b"rule")
                 assert ranges["tcp"]["read"](stream, 4) == b"rule", (binary, line)

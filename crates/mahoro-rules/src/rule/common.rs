@@ -183,8 +183,8 @@ impl fmt::Debug for DomainRegexRule {
 
 impl DomainRegexRule {
     pub fn new(pattern: &str, adapter: &str) -> Result<Self, RuleError> {
-        let regex = FancyRegex::new(pattern)
-            .map_err(|e| RuleError::InvalidPayload(format!("invalid domain regex: {e}")))?;
+        let regex =
+            mahoro_common::regexp::compile(pattern, true).map_err(RuleError::InvalidPayload)?;
         Ok(Self {
             raw: pattern.to_owned(),
             regex,
@@ -879,11 +879,9 @@ impl fmt::Debug for ProcessRule {
 impl ProcessRule {
     pub fn new(payload: &str, adapter: &str, rule_type: RuleType) -> Result<Self, RuleError> {
         let regex = match rule_type {
-            RuleType::ProcessNameRegex | RuleType::ProcessPathRegex => {
-                Some(FancyRegex::new(payload).map_err(|e| {
-                    RuleError::InvalidPayload(format!("invalid process regex: {e}"))
-                })?)
-            }
+            RuleType::ProcessNameRegex | RuleType::ProcessPathRegex => Some(
+                mahoro_common::regexp::compile(payload, true).map_err(RuleError::InvalidPayload)?,
+            ),
             _ => None,
         };
         Ok(Self {

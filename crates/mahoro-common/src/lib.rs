@@ -15,6 +15,7 @@ pub mod metadata;
 pub mod murmur3;
 pub mod ntp;
 pub mod power;
+pub mod regexp;
 pub mod safe_path;
 pub mod singledo;
 pub mod structure;
