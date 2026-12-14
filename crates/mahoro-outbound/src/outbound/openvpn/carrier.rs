@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mahoro_dns::resolver::IpFamily;
-use mahoro_tun::ip_stack::{IpInput, IpStack};
+use mahoro_tun::ip_stack::{IpInput, IpStack, TcpCongestion};
 use openvpn_framing_rs::async_client::{AsyncClient, Carrier, ClientEvent};
 use openvpn_framing_rs::async_tcp_control::AsyncTcpControl;
 use openvpn_framing_rs::async_udp_control::{AsyncUdpControl, ConnectedDatagrams};
@@ -169,7 +169,10 @@ async fn negotiate(
         .any(|prefix| prefix.addr().to_canonical().is_ipv6());
     let mtu = config.stack_mtu(ipv6)?;
     let ipv6_mtu_limited = ipv6 && config.congestion.is_none() && mtu < 1280;
-    let (stack, input, output) = IpStack::open(prefixes, mtu, config.congestion)?;
+    // sing-wireguard's gVisor device always selects CUBIC. Use the stack
+    // with IP fragmentation and reassembly for both OpenVPN profiles.
+    let congestion = config.congestion.unwrap_or(TcpCongestion::Cubic);
+    let (stack, input, output) = IpStack::open(prefixes, mtu, Some(congestion))?;
     let nameservers = config.nameservers.clone();
     let closed = CancellationToken::new();
     let finish = closed.clone().drop_guard();

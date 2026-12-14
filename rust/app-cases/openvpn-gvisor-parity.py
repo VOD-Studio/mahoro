@@ -56,6 +56,11 @@ def echo_udp(mixed, targets, mtu, ipv6):
             else:
                 client.settimeout(3)
                 assert client.recv(4096) == header + payload, destination
+                # Exceed both the configured link MTU and the peer's 1500-byte
+                # MTU. Both ends must split and reassemble the same datagram.
+                large = header + bytes([turn]) + STREAM[:4219]
+                client.send(large)
+                assert client.recv(8192) == large, (destination, "fragmented UDP")
 
 
 def exercise(binary, flavor, fixture, transport, mtu):
