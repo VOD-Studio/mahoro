@@ -3,6 +3,7 @@ resolver = "2"
 exclude = [
     "rust/app",
     "rust/units",
+    "vendor/crabtables",
     "vendor/geiserx-ts-netstack-smoltcp-core",
     "vendor/h2",
     "vendor/h3",
