@@ -57,7 +57,7 @@ impl ProxyRegistry {
     ) -> Result<Self, ConfigError> {
         let mut registry = Self::default().proxies;
         for pmap in &raw.proxies {
-            let adapter = match continuity.and_then(|current| current.preserved_proxy(pmap)) {
+            let adapter = match continuity.and_then(|current| current.preserved_proxy(pmap, raw)) {
                 Some(adapter) => adapter,
                 None => parse_proxy_at(pmap, home)
                     .map_err(|error| ConfigError::from_proxy(pmap, error))?,

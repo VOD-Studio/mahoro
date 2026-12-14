@@ -15,7 +15,6 @@ use mahoro_common::buffer_pool::UDP_RECEIVE_BUFFER_SIZE;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::safe_path::SafePath;
 use mahoro_common::structure::{DynValue, StructureDecoder};
-use mahoro_net::dialer::underlay_hooks_active;
 use tailscale::netstack::{TcpStream, UdpSocket};
 use tailscale::{Config, Device, ExitNodeSelector, NodeInfo};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -31,7 +30,12 @@ use crate::adapter::{
 mod doh;
 mod local_dns;
 mod split_dns;
+mod underlay;
 
+use underlay::TailscaleUnderlay;
+
+const DEFAULT_CONTROL_URL: &str = "https://controlplane.tailscale.com";
+const DEFAULT_STATE_DIR: &str = "tailscale";
 const FIRST_EPHEMERAL_PORT: u16 = 49152;
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const EXIT_NODE_SETTLE_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -63,8 +67,8 @@ fn parse_exit_node(raw: &str) -> Option<ExitNodeChoice> {
 }
 
 struct Profile {
-    hostname: String,
-    auth_key: String,
+    hostname: Option<String>,
+    auth_key: Option<String>,
     control_url: Url,
     state_dir: String,
     ephemeral: bool,
@@ -73,6 +77,8 @@ struct Profile {
     exit_node_allow_lan_access: bool,
     udp: bool,
     preference: DirectIpPreference,
+    interface_name: Option<String>,
+    routing_mark: Option<u32>,
 }
 
 impl Profile {
@@ -90,77 +96,47 @@ impl Profile {
                 .map(Option::unwrap_or_default)
                 .map_err(|error| error.to_string())
         };
-        for key in map.keys() {
-            let normalized = key.replace('_', "-").to_ascii_lowercase();
-            match normalized.as_str() {
-                "name"
-                | "type"
-                | "hostname"
-                | "auth-key"
-                | "control-url"
-                | "state-dir"
-                | "udp"
-                | "ip-version"
-                | "ephemeral"
-                | "accept-routes"
-                | "exit-node"
-                | "exit-node-allow-lan-access"
-                | "dialer-proxy"
-                | "interface-name"
-                | "routing-mark"
-                | "tfo"
-                | "mptcp" => {}
-                _ => {
-                    return Err(format!(
-                        "Tailscale option {key} is outside the private Headscale profile"
-                    ));
-                }
-            }
-        }
-        for field in ["dialer-proxy", "interface-name"] {
-            if !string(field)?.is_empty() {
-                return Err(format!(
-                    "Tailscale {field} is outside the private Headscale profile"
-                ));
-            }
-        }
-        for field in ["tfo", "mptcp"] {
-            if flag(field)? {
-                return Err(format!(
-                    "Tailscale {field} is outside the private Headscale profile"
-                ));
-            }
-        }
-        if decoder
+        let _ = string("dialer-proxy")?;
+        let _ = flag("tfo")?;
+        let _ = flag("mptcp")?;
+        let interface_name = {
+            let value = string("interface-name")?;
+            (!value.is_empty()).then_some(value)
+        };
+        let routing_mark = decoder
             .get_i64_opt("routing-mark")
             .map_err(|error| error.to_string())?
-            .is_some_and(|mark| mark != 0)
-        {
-            return Err("Tailscale routing-mark is outside the private Headscale profile".into());
-        }
-        let control_url = Url::parse(&string("control-url")?)
-            .map_err(|_| "Tailscale requires an explicit private HTTPS control-url".to_owned())?;
-        let local_control = match control_url.host() {
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unique_local(),
-            _ => false,
+            .filter(|&mark| mark != 0)
+            .map(|mark| {
+                u32::try_from(mark).map_err(|_| "invalid Tailscale routing-mark".to_owned())
+            })
+            .transpose()?;
+        let raw_control_url = string("control-url")?;
+        let control_url = if raw_control_url.is_empty() {
+            Url::parse(DEFAULT_CONTROL_URL).map_err(|error| error.to_string())?
+        } else {
+            Url::parse(&raw_control_url)
+                .map_err(|error| format!("invalid Tailscale control-url: {error}"))?
         };
-        if control_url.scheme() != "https"
-            || !local_control
-            || !control_url.username().is_empty()
-            || control_url.password().is_some()
-            || control_url.query().is_some()
-            || control_url.fragment().is_some()
-            || control_url.path() != "/"
-        {
-            return Err("Tailscale requires a private HTTPS IP control-url origin".into());
+        if !matches!(control_url.scheme(), "http" | "https") || control_url.host().is_none() {
+            return Err("Tailscale control-url must be an http or https URL with a host".into());
         }
-        let hostname = string("hostname")?;
-        let auth_key = string("auth-key")?;
-        let state_dir = string("state-dir")?;
-        if hostname.is_empty() || auth_key.is_empty() || state_dir.is_empty() {
-            return Err("Tailscale requires explicit hostname, auth-key and state-dir".into());
-        }
+        let hostname = {
+            let value = string("hostname")?;
+            (!value.is_empty()).then_some(value)
+        };
+        let auth_key = {
+            let value = string("auth-key")?;
+            (!value.is_empty()).then_some(value)
+        };
+        let state_dir = {
+            let value = string("state-dir")?;
+            if value.is_empty() {
+                DEFAULT_STATE_DIR.to_owned()
+            } else {
+                value
+            }
+        };
         Ok(Self {
             hostname,
             auth_key,
@@ -172,6 +148,8 @@ impl Profile {
             exit_node_allow_lan_access: flag("exit-node-allow-lan-access")?,
             udp: flag("udp")?,
             preference: DirectIpPreference::from_config(&string("ip-version")?),
+            interface_name,
+            routing_mark,
         })
     }
 
@@ -230,36 +208,24 @@ impl Tailscale {
     }
 
     async fn running(&self, ctx: &DialContext) -> io::Result<Arc<RunningDevice>> {
-        let options = ctx.dialer.default_options();
-        if ctx.has_upstream_proxy()
-            || options
-                .interface_name
-                .as_ref()
-                .is_some_and(|name| !name.is_empty())
-            || options.routing_mark.is_some_and(|mark| mark != 0)
-            || options.disable_keepalive
-            || options.keepalive_idle != 0
-            || options.keepalive_interval != 0
-            || options.fast_open
-            || options.multipath
-            || underlay_hooks_active()
-            || !ctx.custom_trust_certificates().is_empty()
-        {
-            return Err(unsupported(
-                "Tailscale cannot apply the configured Mahoro underlay socket or certificate policy",
-            ));
-        }
-
         let mut active = self.runtime.lock().await;
         if let Some(Generation::Ready(runtime)) = &*active {
+            runtime.underlay.refresh(ctx);
             return Ok(runtime.clone());
         }
         if active.is_none() {
             let profile = self.profile.clone();
             let state = self.state.clone();
+            let underlay = TailscaleUnderlay::new(
+                ctx,
+                profile.interface_name.clone(),
+                profile.routing_mark,
+                profile.preference,
+            );
+            let has_upstream_proxy = ctx.has_upstream_proxy();
             // A DNS or dial timeout can end its caller before registration completes.
             *active = Some(Generation::Starting(Starting(tokio::spawn(async move {
-                RunningDevice::start(&profile, &state).await
+                RunningDevice::start(&profile, &state, underlay, has_upstream_proxy).await
             }))));
         }
         let Some(Generation::Starting(starting)) = active.as_mut() else {
@@ -275,6 +241,7 @@ impl Tailscale {
 
 struct RunningDevice {
     node: Option<(Device, File)>,
+    underlay: Arc<TailscaleUnderlay>,
     doh: doh::Clients,
     peer_dns: Arc<mahoro_dns::WireCache>,
     preference: DirectIpPreference,
@@ -326,12 +293,19 @@ async fn lock_state_directory(state: &Path) -> io::Result<File> {
 }
 
 impl RunningDevice {
-    async fn start(profile: &Profile, state: &SafePath) -> io::Result<Arc<Self>> {
-        if matches!(
-            (profile.preference, profile.control_url.host()),
-            (DirectIpPreference::Ipv4Only, Some(url::Host::Ipv6(_)))
-                | (DirectIpPreference::Ipv6Only, Some(url::Host::Ipv4(_)))
-        ) {
+    async fn start(
+        profile: &Profile,
+        state: &SafePath,
+        underlay: Arc<TailscaleUnderlay>,
+        has_upstream_proxy: bool,
+    ) -> io::Result<Arc<Self>> {
+        if !has_upstream_proxy
+            && matches!(
+                (profile.preference, profile.control_url.host()),
+                (DirectIpPreference::Ipv4Only, Some(url::Host::Ipv6(_)))
+                    | (DirectIpPreference::Ipv6Only, Some(url::Host::Ipv4(_)))
+            )
+        {
             return Err(unsupported(
                 "Tailscale control address conflicts with ip-version",
             ));
@@ -344,7 +318,8 @@ impl RunningDevice {
             .await
             .map_err(io::Error::other)?;
         options.control_server_url = profile.control_url.clone();
-        options.requested_hostname = Some(profile.hostname.clone());
+        options.allow_http_key_fetch = profile.control_url.scheme() == "http";
+        options.requested_hostname = profile.hostname.clone();
         options.ephemeral = profile.ephemeral;
         options.accept_routes = profile.accept_routes;
         options.exit_node_allow_lan_access = profile.exit_node_allow_lan_access;
@@ -356,12 +331,15 @@ impl RunningDevice {
         // A named DNS resolver can use an IPv6 peer even when payload
         // destinations have an IPv4-only preference.
         options.enable_ipv6 = true;
+        options.net_underlay = underlay.net_underlay();
+        options.udp_binder = Some(underlay.udp_binder());
 
-        let device = Device::new(&options, Some(profile.auth_key.clone()))
+        let device = Device::new(&options, profile.auth_key.clone())
             .await
             .map_err(io::Error::other)?;
         let mut runtime = Self {
             node: Some((device, directory_lock)),
+            underlay,
             doh: doh::Clients::default(),
             peer_dns: Arc::default(),
             preference: profile.preference,
@@ -1116,40 +1094,60 @@ mod tests {
     }
 
     #[test]
-    fn profile_accepts_ephemeral_routes_and_exit_node_while_guarding_underlay_options() {
-        let mut base = IndexMap::new();
-        base.insert("name".into(), DynValue::String("Tail".into()));
-        base.insert("type".into(), DynValue::String("tailscale".into()));
-        base.insert("hostname".into(), DynValue::String("client".into()));
-        base.insert("auth-key".into(), DynValue::String("test-key".into()));
-        base.insert(
-            "control-url".into(),
-            DynValue::String("https://127.0.0.1:8443".into()),
+    fn profile_accepts_defaults_and_underlay_options_while_rejecting_invalid_values() {
+        let mut minimal = IndexMap::new();
+        minimal.insert("name".into(), DynValue::String("Tail".into()));
+        minimal.insert("type".into(), DynValue::String("tailscale".into()));
+        let defaults = Profile::parse(&minimal).unwrap();
+        assert_eq!(
+            defaults.control_url.as_str(),
+            "https://controlplane.tailscale.com/"
         );
-        base.insert("state-dir".into(), DynValue::String("state".into()));
-        base.insert("ephemeral".into(), DynValue::Bool(true));
-        base.insert("accept-routes".into(), DynValue::Bool(true));
-        base.insert("exit-node".into(), DynValue::String("auto:any".into()));
-        base.insert("exit-node-allow-lan-access".into(), DynValue::Bool(true));
+        assert_eq!(defaults.state_dir, "tailscale");
+        assert_eq!(defaults.hostname, None);
+        assert_eq!(defaults.auth_key, None);
+        assert_eq!(defaults.interface_name, None);
+        assert_eq!(defaults.routing_mark, None);
 
-        let parsed = Profile::parse(&base).unwrap();
+        let mut full = minimal.clone();
+        full.insert("hostname".into(), DynValue::String("client".into()));
+        full.insert("auth-key".into(), DynValue::String("test-key".into()));
+        full.insert(
+            "control-url".into(),
+            DynValue::String("http://control.tailscale.test:8080".into()),
+        );
+        full.insert("state-dir".into(), DynValue::String("state".into()));
+        full.insert("ephemeral".into(), DynValue::Bool(true));
+        full.insert("accept-routes".into(), DynValue::Bool(true));
+        full.insert("exit-node".into(), DynValue::String("auto:any".into()));
+        full.insert("exit-node-allow-lan-access".into(), DynValue::Bool(true));
+        full.insert("dialer-proxy".into(), DynValue::String("DIRECT".into()));
+        full.insert("interface-name".into(), DynValue::String("eth0".into()));
+        full.insert("routing-mark".into(), DynValue::Int(73));
+        full.insert("tfo".into(), DynValue::Bool(true));
+        full.insert("mptcp".into(), DynValue::Bool(true));
+
+        let parsed = Profile::parse(&full).unwrap();
+        assert_eq!(parsed.hostname.as_deref(), Some("client"));
+        assert_eq!(parsed.auth_key.as_deref(), Some("test-key"));
+        assert_eq!(
+            parsed.control_url.as_str(),
+            "http://control.tailscale.test:8080/"
+        );
+        assert_eq!(parsed.state_dir, "state");
         assert!(parsed.ephemeral);
         assert!(parsed.accept_routes);
         assert_eq!(parsed.exit_node, Some(ExitNodeChoice::Auto));
         assert!(parsed.exit_node_allow_lan_access);
+        assert_eq!(parsed.interface_name.as_deref(), Some("eth0"));
+        assert_eq!(parsed.routing_mark, Some(73));
 
         for (key, value) in [
-            ("dialer-proxy", DynValue::String("DIRECT".into())),
-            ("interface-name", DynValue::String("eth0".into())),
-            ("routing-mark", DynValue::Int(73)),
-            ("tfo", DynValue::Bool(true)),
-            ("mptcp", DynValue::Bool(true)),
-            (
-                "control-url",
-                DynValue::String("https://controlplane.tailscale.com".into()),
-            ),
+            ("control-url", DynValue::String("ftp://example.com".into())),
+            ("control-url", DynValue::String("not-a-url".into())),
+            ("routing-mark", DynValue::Int(-1)),
         ] {
-            let mut invalid = base.clone();
+            let mut invalid = minimal.clone();
             invalid.insert(key.into(), value);
             assert!(Profile::parse(&invalid).is_err(), "{key} must be rejected");
         }

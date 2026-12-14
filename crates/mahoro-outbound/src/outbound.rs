@@ -4346,9 +4346,17 @@ fn parse_base_proxy(
     }
     #[cfg(native_tailscale)]
     if proxy_type == "tailscale" {
-        return Ok(Arc::new(tailscale::Tailscale::from_config(
-            name, map, home,
-        )?));
+        let adapter = tailscale::Tailscale::from_config(name, map, home)?;
+        let upstream = decoder
+            .get_string_opt("dialer-proxy")
+            .map_err(|error| error.to_string())?
+            .filter(|name| !name.is_empty());
+        return Ok(ConfiguredProxy::wrap(
+            Arc::new(adapter),
+            upstream,
+            multipath,
+            fast_open,
+        ));
     }
     #[cfg(feature = "proto-zerotier")]
     if proxy_type == "zerotier" {

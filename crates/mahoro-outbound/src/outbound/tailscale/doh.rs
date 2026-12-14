@@ -1,7 +1,6 @@
 //! DNS over HTTP for Tailscale's known HTTPS providers and peer API.
 //! Both use numeric bootstrap addresses without invoking the system resolver.
 
-use std::future::{Ready, ready};
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
@@ -16,10 +15,9 @@ use http::{Request, StatusCode, Uri, header};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::{HttpConnector, dns::Name};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use lru::LruCache;
-use mahoro_tls::ca::{default_crypto_provider, system_trust_roots};
+use mahoro_tls::ca::default_crypto_provider;
 use mahoro_transport::http_connection::HttpConnection;
 use tower_service::Service;
 use url::Url;
@@ -108,39 +106,49 @@ pub(super) fn upgrade(ip: IpAddr) -> Option<(String, bool)> {
 }
 
 #[derive(Clone)]
-struct Bootstrap(Vec<SocketAddr>);
+struct ProviderConnector {
+    device: Weak<RunningDevice>,
+    addrs: Vec<SocketAddr>,
+}
 
-impl Service<Name> for Bootstrap {
-    type Response = std::vec::IntoIter<SocketAddr>;
+impl Service<Uri> for ProviderConnector {
+    type Response = TokioIo<HttpConnection<BoxedStream>>;
     type Error = io::Error;
-    type Future = Ready<io::Result<Self::Response>>;
+    type Future = BoxFuture<'static, io::Result<Self::Response>>;
 
     fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, _: Name) -> Self::Future {
-        ready(Ok(self.0.clone().into_iter()))
+    fn call(&mut self, _uri: Uri) -> Self::Future {
+        let device = self.device.clone();
+        let addrs = self.addrs.clone();
+        Box::pin(async move {
+            let device = device
+                .upgrade()
+                .ok_or_else(|| io::Error::other("Tailscale device stopped"))?;
+            let stream = device.underlay.dial_tcp_addrs(&addrs).await?;
+            Ok(TokioIo::new(HttpConnection::new(stream, false)))
+        })
     }
 }
 
-type Https = Client<HttpsConnector<HttpConnector<Bootstrap>>, Full<Bytes>>;
+type Https = Client<HttpsConnector<ProviderConnector>, Full<Bytes>>;
 
-fn client(url: &str) -> io::Result<Https> {
+fn client(device: &Arc<RunningDevice>, url: &str) -> io::Result<Https> {
     let addresses =
         addresses(url).ok_or_else(|| super::unsupported("unknown Tailscale DoH endpoint"))?;
-    let resolver = Bootstrap(
-        addresses
+    let tcp = ProviderConnector {
+        device: Arc::downgrade(device),
+        addrs: addresses
             .into_iter()
             .map(|ip| SocketAddr::new(ip, 443))
             .collect(),
-    );
-    let mut tcp = HttpConnector::new_with_resolver(resolver);
-    tcp.enforce_http(false);
+    };
     let config = rustls::ClientConfig::builder_with_provider(default_crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?
-        .with_root_certificates(system_trust_roots())
+        .with_root_certificates(device.underlay.root_cert_store())
         .with_no_client_auth();
     let connector = HttpsConnectorBuilder::new()
         .with_tls_config(config)
@@ -207,7 +215,7 @@ impl Service<Uri> for PeerConnector {
                         .map_err(io::Error::other)?,
                 )
             } else {
-                Box::new(tokio::net::TcpStream::connect(address).await?)
+                device.underlay.dial_tcp_addr(address).await?
             };
             Ok(TokioIo::new(HttpConnection::new(stream, false)))
         })
@@ -296,7 +304,7 @@ impl Clients {
             Transport::Provider(if let Some(cached) = clients.get(url) {
                 cached.clone()
             } else {
-                let fresh = Arc::new(client(url)?);
+                let fresh = Arc::new(client(device, url)?);
                 clients.put(url.to_owned(), fresh.clone());
                 fresh
             })

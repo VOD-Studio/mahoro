@@ -106,7 +106,7 @@ impl RunningDevice {
                     .map_err(io::Error::other)?;
                 framed.exchange(&mut stream).await
             } else {
-                let mut stream = tokio::net::TcpStream::connect(address).await?;
+                let mut stream = self.underlay.dial_tcp_addr(address).await?;
                 framed.exchange(&mut stream).await
             }
             .map_err(io::Error::other)?;
@@ -133,15 +133,15 @@ impl RunningDevice {
         query: &Message,
         wire: &[u8],
     ) -> io::Result<Message> {
-        let mut buffer = [0; MAX_UDP_DNS_RESPONSE + 1];
-        let count = if overlay {
+        let response = if overlay {
+            let mut buffer = [0; MAX_UDP_DNS_RESPONSE + 1];
             let transport = self.open_udp(address.ip()).await?;
             let socket = &transport.socket;
             socket
                 .send_to(address, wire)
                 .await
                 .map_err(io::Error::other)?;
-            loop {
+            let count = loop {
                 let (source, count) = socket
                     .recv_from(&mut buffer)
                     .await
@@ -149,19 +149,14 @@ impl RunningDevice {
                 if source == address {
                     break count;
                 }
-            }
-        } else {
-            let bind = if address.is_ipv4() {
-                "0.0.0.0:0"
-            } else {
-                "[::]:0"
             };
-            let socket = tokio::net::UdpSocket::bind(bind).await?;
-            socket.connect(address).await?;
-            socket.send(wire).await?;
-            socket.recv(&mut buffer).await?
+            buffer[..count].to_vec()
+        } else {
+            self.underlay
+                .exchange_udp(address, wire, MAX_UDP_DNS_RESPONSE + 1)
+                .await?
         };
-        if count > MAX_UDP_DNS_RESPONSE {
+        if response.len() > MAX_UDP_DNS_RESPONSE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "oversize Tailscale DNS datagram",
@@ -169,7 +164,7 @@ impl RunningDevice {
         }
         check_server_result(validate_response(
             query,
-            Message::from_vec(&buffer[..count]).map_err(io::Error::other)?,
+            Message::from_vec(&response).map_err(io::Error::other)?,
         )?)
     }
 }

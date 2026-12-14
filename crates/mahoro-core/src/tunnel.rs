@@ -215,11 +215,18 @@ impl TunnelContinuity<'_> {
     fn preserved_proxy(
         &self,
         definition: &IndexMap<String, DynValue>,
+        next_raw: &RawConfig,
     ) -> Option<Arc<dyn ProxyAdapter>> {
         let Self::Reload { tunnel, raw } = self else {
             return None;
         };
         if !mahoro_outbound::TAILSCALE_ENABLED {
+            return None;
+        }
+        if raw.tls.custom_certificates != next_raw.tls.custom_certificates
+            || raw.routing_mark != next_raw.routing_mark
+            || raw.interface_name != next_raw.interface_name
+        {
             return None;
         }
         let Some(DynValue::String(name)) = definition.get("name") else {
