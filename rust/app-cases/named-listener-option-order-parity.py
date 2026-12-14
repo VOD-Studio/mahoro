@@ -27,6 +27,25 @@ def cases():
                           "users": False, **TLS}
     yield "trusttunnel", {"network": [False], "certificate": False, "cwnd": "oops", "users": [{}]}
 
+    for protocol in ("tuic", "shadowquic"):
+        common = {"alpn": [123, False], "congestion-controller": False, "max-idle-time": "not-ms",
+                  "cwnd": False, "bbr-profile": False, "mux-option": {"padding": "bad"}, "listen": False}
+        if protocol == "tuic":
+            yield protocol, {**common, **TLS, "users": [], "token": "scalar",
+                             "authentication-timeout": False, "max-udp-relay-packet-size": "1.5"}
+            yield protocol, {"users": {"key": None}, "token": [1, {}], "alpn": {}}
+            yield protocol, {"users": {"key": False}, "token": [{}], "max-idle-time": "9223372036854775808"}
+            yield protocol, {"users": False, "token": False, **TLS, "cwnd": "x", "authentication-timeout": "x"}
+        else:
+            yield protocol, {**common, "users": [{}], "jls-upstream": [], "quic-versions": [False],
+                             "zero-rtt": "bad", "up": False, "down": False, "ignore-client-bandwidth": "bad",
+                             "max-datagram-frame-size": "1.5", "recv-window-conn": False, "recv-window": False,
+                             "disable-mtu-discovery": "bad"}
+            yield protocol, {"jls-upstream": {"rate-limit": "18446744073709551616", "sni": []}, "alpn": "h3",
+                             "max-idle-time": "9223372036854775808", "cwnd": "bad", "recv-window": "1.5"}
+            yield protocol, {"users": False, "up": {}, "max-datagram-frame-size": False, "recv-window-conn": []}
+            yield protocol, {"jls-upstream": False, "zero-rtt": "bad", "cwnd": "9223372036854775808"}
+
 
 def check(binary, directory, env, raw):
     config = Path(directory, "config.yaml")

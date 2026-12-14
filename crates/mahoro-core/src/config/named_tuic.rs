@@ -2,12 +2,14 @@ use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 
-use mahoro_common::structure::{DynValue, StructureDecoder};
+use mahoro_common::structure::StructureDecoder;
 use mahoro_transport::shadowquic::CongestionOptions;
 use mahoro_transport::tuic::server::{ServerOptions, datagram_limits};
 use mahoro_transport::tuic::v4;
 
-use super::named_tunnel::decode_text;
+use super::named_tunnel::{
+    collect_error, decode_int, decode_int_or, decode_string_list, decode_text, decode_text_or,
+};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct NamedTuic {
@@ -28,39 +30,38 @@ impl fmt::Debug for NamedTuic {
 }
 
 impl NamedTuic {
-    pub(super) fn decode(fields: &StructureDecoder<'_>) -> Result<Self, String> {
-        let text = |key| decode_text(fields, key, key);
-        let integer = |key| {
-            fields
-                .get_i64_opt(key)
-                .map(Option::unwrap_or_default)
-                .map_err(|error| error.to_string())
-        };
-        let tokens = fields
-            .get_string_slice_opt("token")
-            .map_err(|error| error.to_string())?
-            .unwrap_or_default();
-        let mut alpn = fields
-            .get_string_slice_opt("alpn")
-            .map_err(|error| error.to_string())?
-            .unwrap_or_default();
-        if alpn.is_empty() {
-            alpn.push("h3".to_owned());
-        }
-        let congestion_controller = match fields.get("congestion-controller") {
-            None | Some(DynValue::Null) => "bbr".to_owned(),
-            Some(_) => text("congestion-controller")?,
-        };
-        Ok(Self {
+    pub(super) fn decode(
+        fields: &StructureDecoder<'_>,
+        tokens: Vec<String>,
+        errors: &mut Vec<String>,
+    ) -> Self {
+        // Preserve explicit zero and empty values when comparing listener options.
+        // The server applies its own defaults only after reload selection.
+        Self {
             tokens,
-            alpn,
-            congestion_controller,
-            max_idle_time: integer("max-idle-time")?,
-            authentication_timeout: integer("authentication-timeout")?,
-            max_udp_relay_packet_size: integer("max-udp-relay-packet-size")?,
-            cwnd: integer("cwnd")?,
-            bbr_profile: text("bbr-profile")?,
-        })
+            congestion_controller: collect_error(
+                errors,
+                decode_text_or(
+                    fields,
+                    "congestion-controller",
+                    "congestion-controller",
+                    "bbr",
+                ),
+            ),
+            max_idle_time: collect_error(errors, decode_int_or(fields, "max-idle-time", 15_000)),
+            authentication_timeout: collect_error(
+                errors,
+                decode_int_or(fields, "authentication-timeout", 1000),
+            ),
+            alpn: collect_error(errors, decode_string_list(fields, "alpn"))
+                .unwrap_or_else(|| vec!["h3".to_owned()]),
+            max_udp_relay_packet_size: collect_error(
+                errors,
+                decode_int_or(fields, "max-udp-relay-packet-size", 1500),
+            ),
+            cwnd: collect_error(errors, decode_int(fields, "cwnd")),
+            bbr_profile: collect_error(errors, decode_text(fields, "bbr-profile", "bbr-profile")),
+        }
     }
 
     /// Builds transport [`ServerOptions`] using the reference listener defaults and caps.
@@ -136,6 +137,44 @@ pub fn parse_uuid_or_nil(value: &str) -> [u8; 16] {
 mod tests {
     use super::*;
     use indexmap::IndexMap;
+    use mahoro_common::structure::DynValue;
+
+    fn decode(options: &IndexMap<String, DynValue>) -> NamedTuic {
+        let mut errors = Vec::new();
+        let named = NamedTuic::decode(
+            &StructureDecoder::new_proxy_or_inbound(options),
+            Vec::new(),
+            &mut errors,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        named
+    }
+
+    #[test]
+    fn reload_distinguishes_zero_and_empty_from_parser_defaults() {
+        let defaults = decode(&IndexMap::new());
+        let explicit = decode(
+            &serde_json::from_str(
+                r#"{"max-idle-time":"0x3a98","authentication-timeout":1000,
+            "max-udp-relay-packet-size":1500,"alpn":["h3"]}"#,
+            )
+            .unwrap(),
+        );
+        let empty = decode(
+            &serde_json::from_str(
+                r#"{"max-idle-time":0,"authentication-timeout":0,
+            "max-udp-relay-packet-size":0,"alpn":[]}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(defaults, explicit);
+        assert_ne!(defaults, empty);
+        assert!(empty.alpn.is_empty());
+        let server = empty.server_options(None);
+        assert_eq!(server.max_idle_time, Duration::from_secs(15));
+        assert_eq!(server.authentication_timeout, Duration::from_secs(1));
+        assert_eq!(server.max_datagram_frame_size, 1400);
+    }
 
     #[test]
     fn named_congestion_controller_defaults_only_when_unset() {
@@ -155,8 +194,7 @@ mod tests {
             if let Some(configured) = configured {
                 options.insert("congestion-controller".to_owned(), configured);
             }
-            let named =
-                NamedTuic::decode(&StructureDecoder::new_proxy_or_inbound(&options)).unwrap();
+            let named = decode(&options);
             assert_eq!(named.congestion_controller, expected);
             assert_eq!(
                 named.server_options(None).congestion,

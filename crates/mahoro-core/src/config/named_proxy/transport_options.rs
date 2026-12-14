@@ -16,7 +16,7 @@ use super::{
     ShadowTlsWildcard, TlsMirrorListener, TrojanSsOptions, mekya, mkcp,
 };
 
-pub(super) struct Options<'a> {
+pub(in crate::config) struct Options<'a> {
     fields: StructureDecoder<'a>,
     path: &'a str,
     errors: Vec<String>,
@@ -40,7 +40,7 @@ pub(super) fn map<'a>(
     }
 }
 
-pub(super) fn decode<T>(
+pub(in crate::config) fn decode<T>(
     value: Option<&DynValue>,
     path: &str,
     required: &[&str],
@@ -86,7 +86,7 @@ impl Options<'_> {
         collect_error(&mut self.errors, result)
     }
 
-    pub(super) fn text(&mut self, key: &str) -> String {
+    pub(in crate::config) fn text(&mut self, key: &str) -> String {
         let result = decode_text(&self.fields, key, &self.field(key));
         collect_error(&mut self.errors, result)
     }
@@ -113,7 +113,7 @@ impl Options<'_> {
         self.qualify(key, decode_int(&self.fields, key))
     }
 
-    fn uint(&mut self, key: &str) -> u64 {
+    pub(in crate::config) fn uint(&mut self, key: &str) -> u64 {
         let result = unsigned(self.fields.get(key), &self.field(key), 64);
         collect_error(&mut self.errors, result)
     }

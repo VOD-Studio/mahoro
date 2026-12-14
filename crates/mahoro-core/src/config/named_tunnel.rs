@@ -145,9 +145,18 @@ pub(super) fn decode_text(
     key: &str,
     path: &str,
 ) -> Result<String, String> {
+    decode_text_or(fields, key, path, "")
+}
+
+pub(super) fn decode_text_or(
+    fields: &StructureDecoder<'_>,
+    key: &str,
+    path: &str,
+    default: &str,
+) -> Result<String, String> {
     fields
         .get_string_opt(key)
-        .map(Option::unwrap_or_default)
+        .map(|value| value.unwrap_or_else(|| default.to_owned()))
         .map_err(|_| type_mismatch(path, "string", fields.get(key)))
 }
 
@@ -224,6 +233,14 @@ fn decode_routing_mark(fields: &StructureDecoder<'_>) -> Result<i32, String> {
 }
 
 pub(super) fn decode_int(fields: &StructureDecoder<'_>, key: &str) -> Result<i64, String> {
+    decode_int_or(fields, key, 0)
+}
+
+pub(super) fn decode_int_or(
+    fields: &StructureDecoder<'_>,
+    key: &str,
+    default: i64,
+) -> Result<i64, String> {
     let value = fields.get(key);
     if let Some(DynValue::String(text)) = value {
         return parse_go_int(text)
@@ -238,7 +255,7 @@ pub(super) fn decode_int(fields: &StructureDecoder<'_>, key: &str) -> Result<i64
     }
     fields
         .get_i64_opt(key)
-        .map(Option::unwrap_or_default)
+        .map(|value| value.unwrap_or(default))
         .map_err(|_| type_mismatch(key, "int", value))
 }
 

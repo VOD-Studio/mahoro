@@ -1,5 +1,5 @@
 mod kcptun;
-mod transport_options;
+pub(super) mod transport_options;
 
 pub use kcptun::{KcptunServerOptions, NamedKcptun};
 
@@ -448,9 +448,9 @@ impl NamedProxyConfig {
         } else {
             &["password", "username"]
         };
-        let users = if is_anytls {
-            decode_anytls_users(fields.get("users"), &mut errors)
-        } else if is_hysteria2 || is_tuic {
+        let mut users = if is_anytls {
+            decode_account_map(fields.get("users"), &mut errors)
+        } else if is_hysteria2 {
             collect_error(&mut errors, named_hysteria2::users(fields.get("users")))
         } else if is_shadowsocks
             || is_snell
@@ -459,6 +459,7 @@ impl NamedProxyConfig {
             || is_vless
             || is_vmess
             || is_realm
+            || is_tuic
         {
             None
         } else {
@@ -540,8 +541,7 @@ impl NamedProxyConfig {
             );
             NamedProxyProtocol::Sudoku
         } else if is_shadowquic {
-            let options = NamedShadowQuic::decode(&fields, &mut errors);
-            shadowquic = collect_error(&mut errors, options.map(Some));
+            shadowquic = Some(NamedShadowQuic::decode(&fields, &mut errors));
             mux = collect_error(
                 &mut errors,
                 transport_options::mux(fields.get("mux-option")),
@@ -555,11 +555,18 @@ impl NamedProxyConfig {
             hysteria2 = collect_error(&mut errors, NamedHysteria2::decode(&fields).map(Some));
             NamedProxyProtocol::Hysteria2
         } else if is_tuic {
+            let tokens = collect_error(&mut errors, decode_string_list(&fields, "token"));
+            users = decode_account_map(fields.get("users"), &mut errors);
+            tls = decode_tls(&fields, &mut errors);
+            tuic = Some(NamedTuic::decode(
+                &fields,
+                tokens.unwrap_or_default(),
+                &mut errors,
+            ));
             mux = collect_error(
                 &mut errors,
                 transport_options::mux(fields.get("mux-option")),
             );
-            tuic = collect_error(&mut errors, NamedTuic::decode(&fields).map(Some));
             NamedProxyProtocol::Tuic
         } else if is_realm {
             realm = collect_error(&mut errors, super::NamedRealm::decode(&fields).map(Some));
@@ -693,7 +700,7 @@ impl NamedProxyConfig {
         };
         if matches!(
             kind,
-            "http" | "socks" | "mixed" | "hysteria2" | "tuic" | "hysteria2-realm"
+            "http" | "socks" | "mixed" | "hysteria2" | "hysteria2-realm"
         ) {
             tls = decode_tls(&fields, &mut errors);
         }
@@ -846,22 +853,11 @@ fn decode_tls(fields: &StructureDecoder<'_>, errors: &mut Vec<String>) -> RawTls
     }
 }
 
-fn decode_anytls_users(
+fn decode_account_map(
     value: Option<&DynValue>,
     errors: &mut Vec<String>,
 ) -> Option<Vec<(String, String)>> {
-    let users = match value {
-        None | Some(DynValue::Null) => return None,
-        Some(DynValue::Map(users)) => users,
-        _ => {
-            let kind = match value {
-                Some(DynValue::Seq(_)) => "slice",
-                _ => go_kind(value),
-            };
-            errors.push(format!("'users' expected a map, got '{kind}'"));
-            return None;
-        }
-    };
+    let users = collect_error(errors, transport_options::map(value, "users"))?;
     let fields = StructureDecoder::new_weak(users);
     let mut entries = Vec::with_capacity(users.len());
     for (user, value) in users {

@@ -52,6 +52,14 @@ impl RouteSpec {
     }
 }
 
+fn server_alpn(configured: &[String]) -> std::borrow::Cow<'_, [String]> {
+    if configured.is_empty() {
+        vec!["h3".to_owned()].into()
+    } else {
+        configured.into()
+    }
+}
+
 pub(super) fn spawn(
     socket: UdpSocket,
     config: Arc<NamedProxyConfig>,
@@ -59,8 +67,8 @@ pub(super) fn spawn(
     home: &Path,
 ) -> io::Result<(JoinHandle<()>, oneshot::Sender<()>)> {
     let options = config.tuic.as_ref().expect("TUIC listener options");
-    let (tls, reload) =
-        tls::load_quic(home, &config.tls, &options.alpn, true).map_err(io::Error::other)?;
+    let (tls, reload) = tls::load_quic(home, &config.tls, &server_alpn(&options.alpn), true)
+        .map_err(io::Error::other)?;
     let local = socket.local_addr()?;
     let server_options = options.server_options(config.users.as_deref());
     let server = Server::bind(socket, tls, server_options)?;
@@ -126,12 +134,7 @@ impl GlobalTuic {
             ech_key: config.ech_key.clone(),
             ..RawTls::default()
         };
-        let alpn = if config.alpn.is_empty() {
-            vec!["h3".to_owned()]
-        } else {
-            config.alpn.clone()
-        };
-        let (tls, reload) = tls::load_quic(home, &raw_tls, &alpn, true)?;
+        let (tls, reload) = tls::load_quic(home, &raw_tls, &server_alpn(&config.alpn), true)?;
         let reload = Arc::new(reload);
         let server_options: ServerOptions = tuic_server_options(
             &config.token,
