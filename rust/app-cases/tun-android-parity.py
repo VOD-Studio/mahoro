@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pass real TUN descriptors to Android daemons in private emulator networks."""
+"""Exercise caller and daemon-owned TUNs in private Android emulator networks."""
 
 import argparse
 from contextlib import ExitStack
@@ -56,7 +56,7 @@ def main():
             return install(path, name)
 
         peer, driver = build("transparent"), build("tun")
-        modes = ("cmfa",) if args.cmfa else ("startup", "patch")
+        modes = ("cmfa",) if args.cmfa else ("startup", "patch", "device", "gso")
         candidates = []
         for flavor, path in (("go", args.original), ("native", args.build), ("front", args.front_door)):
             if path:

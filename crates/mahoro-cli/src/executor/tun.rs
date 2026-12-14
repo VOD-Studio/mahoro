@@ -755,8 +755,9 @@ pub(crate) fn ensure_supported(tun: &RawTun, raw: &RawConfig) -> Result<(), Stri
     if !tun.enable {
         return Ok(());
     }
-    let inherited_android = cfg!(target_os = "android") && tun.file_descriptor != 0;
-    if !cfg!(target_os = "linux") && !inherited_android {
+    let android_device = cfg!(target_os = "android")
+        && (tun.file_descriptor != 0 || !(tun.auto_route || tun.auto_detect_interface));
+    if !cfg!(target_os = "linux") && !android_device {
         return Err("TUN is unavailable on this platform".to_owned());
     }
     #[cfg(target_os = "linux")]

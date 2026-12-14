@@ -32,6 +32,7 @@ var pairs = []struct{ version, source, target string }{
 }
 
 var embedded bool
+var managed bool
 
 func check(err error) {
 	if err != nil {
@@ -57,13 +58,17 @@ func openTun() *os.File {
 	ip("addr", "add", pairs[0].source+"/30", "dev", device)
 	ip("-6", "addr", "add", pairs[1].source+"/126", "dev", device, "nodad")
 	ip("link", "set", "dev", device, "mtu", "1500", "up")
+	routeToTun(device)
+	return channel
+}
+
+func routeToTun(name string) {
 	for _, p := range pairs {
 		// Only the source selected by the probe uses the TUN. The daemon can
 		// reach the synthetic peer directly over its isolated Ethernet pair.
-		ip("-"+p.version, "route", "add", p.target, "dev", device, "table", "188")
+		ip("-"+p.version, "route", "add", p.target, "dev", name, "table", "188")
 		ip("-"+p.version, "rule", "add", "priority", "300", "from", p.source, "to", p.target, "lookup", "188")
 	}
-	return channel
 }
 
 func request(method, path string, body any) (int, []byte, error) {
@@ -105,9 +110,38 @@ func state(enabled bool) {
 	fdOK := tun.FD == 3
 	if embedded {
 		fdOK = tun.FD > 4
+	} else if managed {
+		fdOK = tun.FD == 0
 	}
 	if tun.Enable != enabled || (enabled && (!fdOK || tun.Device != configured || tun.MTU != 1600)) {
 		panic(fmt.Sprintf("unexpected /configs tun %#v, expected enable=%v", tun, enabled))
+	}
+	if managed {
+		info, err := net.InterfaceByName(configured)
+		if !enabled {
+			if err == nil {
+				panic("daemon left the TUN device open")
+			}
+			return
+		}
+		check(err)
+		if info.MTU != 1600 || info.Flags&net.FlagUp == 0 {
+			panic(fmt.Sprintf("invalid managed interface: %+v", info))
+		}
+		addresses, err := info.Addrs()
+		check(err)
+		for _, p := range pairs {
+			found := false
+			for _, address := range addresses {
+				actual, _, err := net.ParseCIDR(address.String())
+				check(err)
+				found = found || actual.Equal(net.ParseIP(p.source))
+			}
+			if !found {
+				panic(fmt.Sprintf("managed interface missing %s: %+v", p.source, addresses))
+			}
+		}
+		return
 	}
 	if info, err := net.InterfaceByName(device); err != nil || info.MTU != 1500 {
 		panic(fmt.Sprintf("caller interface changed: %v %v", info, err))
@@ -200,11 +234,16 @@ func denySocket(home string) {
 func main() {
 	home, binary, flavor, mode := os.Args[1], os.Args[2], os.Args[3], os.Args[4]
 	embedded = mode == "c" || mode == "jni"
-	channel := openTun()
-	defer channel.Close()
-	other, err := os.Open("/dev/null")
-	check(err)
-	defer other.Close()
+	managed = mode == "device" || mode == "gso"
+	var files []*os.File
+	if !managed {
+		channel := openTun()
+		defer channel.Close()
+		other, err := os.Open("/dev/null")
+		check(err)
+		defer other.Close()
+		files = []*os.File{channel, other}
+	}
 	startup := mode != "patch"
 	config := map[string]any{
 		"mode": "rule", "ipv6": true, "log-level": "info", "find-process-mode": "off",
@@ -221,6 +260,10 @@ func main() {
 		tun := config["tun"].(map[string]any)
 		// A service-provided descriptor takes precedence over the profile.
 		tun["enable"], tun["file-descriptor"], tun["auto-route"] = false, 4, true
+	} else if managed {
+		config["dns"] = map[string]any{"fake-ip-range": pairs[0].source + "/16"}
+		tun := config["tun"].(map[string]any)
+		tun["file-descriptor"], tun["gso"] = 0, mode == "gso"
 	}
 	data, err := json.Marshal(config)
 	check(err)
@@ -233,7 +276,7 @@ func main() {
 	} else if mode == "jni" {
 		command = exec.Command("/system/bin/app_process", "/system/bin", "AndroidCmfaProbe", binary, home, path)
 	}
-	command.ExtraFiles = []*os.File{channel, other}
+	command.ExtraFiles = files
 	command.Env = append(os.Environ(), "RUST_ANYTHING_FALLBACK_LOG="+fallback, "HOME="+home, "TMPDIR="+home)
 	if mode == "jni" {
 		command.Env = append(command.Env, "CLASSPATH="+filepath.Join(filepath.Dir(binary), "probe.jar"))
@@ -262,7 +305,11 @@ func main() {
 		if embedded && (!command.ProcessState.Success() || !bytes.Contains(output.Bytes(), []byte("embedded callbacks and restart passed"))) {
 			panic(output.String())
 		}
-		if !embedded && !bytes.Contains(output.Bytes(), []byte("adapter listening at: "+device+"(fd=3)")) {
+		label := device + "(fd=3)"
+		if managed {
+			label = configured + "("
+		}
+		if !embedded && !bytes.Contains(output.Bytes(), []byte("adapter listening at: "+label)) {
 			panic(output.String())
 		}
 		if data, _ := os.ReadFile(fallback); len(data) > 0 {
@@ -292,6 +339,9 @@ func main() {
 		required("PATCH", "configs", action(true, 3), 204)
 	}
 	state(true)
+	if managed {
+		routeToTun(configured)
+	}
 	traffic()
 	if mode == "cmfa" || embedded {
 		required("PATCH", "configs", action(false, 3), 405)
@@ -307,9 +357,13 @@ func main() {
 			state(true)
 			traffic()
 		}
-		required("PATCH", "configs", action(false, 3), 204)
+		fd := 3
+		if managed {
+			fd = 0
+		}
+		required("PATCH", "configs", action(false, fd), 204)
 		state(false)
-		if flavor != "go" {
+		if !managed && flavor != "go" {
 			required("PATCH", "configs", action(true, 4), 204)
 			state(false)
 			required("PATCH", "configs", action(true, 3), 204)
@@ -317,5 +371,5 @@ func main() {
 			traffic()
 		}
 	}
-	fmt.Printf("%s %s: inherited TUN, dual-stack TCP and UDP, controller and descriptor ownership\n", flavor, mode)
+	fmt.Printf("%s %s: dual-stack TUN TCP and UDP, controller and device ownership\n", flavor, mode)
 }
