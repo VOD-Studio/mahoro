@@ -55,7 +55,9 @@ impl RunningDevice {
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Tailscale DNS timed out"))??;
         response.metadata.id = request.metadata.id;
-        Ok(response)
+        // Go accepts an HTTP 200 DNS message in the resolver race, including
+        // REFUSED and SERVFAIL. Apply the caller's error policy after it wins.
+        check_server_result(response)
     }
 
     pub(super) async fn resolver_uses_overlay(&self, address: SocketAddr) -> io::Result<bool> {
@@ -109,7 +111,7 @@ impl RunningDevice {
                 framed.exchange(&mut stream).await
             }
             .map_err(io::Error::other)?;
-            validate_response(query, response)
+            check_server_result(validate_response(query, response)?)
         };
         tokio::pin!(udp, tcp);
         tokio::select! {
@@ -166,10 +168,10 @@ impl RunningDevice {
                 "oversize Tailscale DNS datagram",
             ));
         }
-        validate_response(
+        check_server_result(validate_response(
             query,
             Message::from_vec(&buffer[..count]).map_err(io::Error::other)?,
-        )
+        )?)
     }
 }
 
@@ -243,6 +245,10 @@ fn validate_response(query: &Message, response: Message) -> io::Result<Message> 
             "unexpected Tailscale DNS response",
         ));
     }
+    Ok(response)
+}
+
+fn check_server_result(response: Message) -> io::Result<Message> {
     match response.metadata.response_code {
         ResponseCode::ServFail | ResponseCode::Refused => Err(io::Error::other(format!(
             "Tailscale DNS peer returned {}",

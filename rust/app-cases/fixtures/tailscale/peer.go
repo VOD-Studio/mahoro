@@ -139,10 +139,24 @@ func peerDNS(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "offline", 503)
 		return
 	}
+	switch req.URL.Path {
+	case "/fast":
+		time.Sleep(50 * time.Millisecond)
+	case "/slow":
+		time.Sleep(300 * time.Millisecond)
+	}
+	if req.URL.Path == "/fast" && strings.HasPrefix(question.Name, "transport.") {
+		http.Error(w, "connection failed", http.StatusBadGateway)
+		return
+	}
 	reply := new(dns.Msg).SetReply(&query)
 	reply.RecursionAvailable = true
 	header := dns.RR_Header{Name: question.Name, Rrtype: question.Qtype, Class: dns.ClassINET, Ttl: 45}
 	switch {
+	case req.URL.Path == "/fast" && strings.HasPrefix(question.Name, "refused."):
+		reply.Rcode = dns.RcodeRefused
+	case req.URL.Path == "/fast" && strings.HasPrefix(question.Name, "servfail."):
+		reply.Rcode = dns.RcodeServerFailure
 	case strings.HasPrefix(question.Name, "absent."):
 		reply.Rcode = dns.RcodeNameError
 	case question.Qtype == dns.TypeA:

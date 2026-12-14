@@ -64,6 +64,9 @@ def exercise(label, binary, home, node, url, key, env, log):
             query(dns, f"absent.{zone}", 1, rcode=3)
             query(dns, f"unavailable.{zone}", 1, rcode=2)
         query(dns, "dual-hop.split.mahoro.test", 1, socket.inet_aton(V4))
+        for code in ("refused", "servfail"):
+            query(dns, f"{code}.race.mahoro.test", 1, rcode=2)
+        query(dns, "transport.race.mahoro.test", 1, socket.inet_aton(V4))
         query(dns, "name.rejected.mahoro.test", 1, rcode=2)
         with STREAM["socks_tcp"](mixed, "stream.split.mahoro.test", int(node["tcp"].rsplit(":", 1)[1])) as tcp:
             tcp.sendall(b"registered peer")
@@ -94,10 +97,13 @@ def exercise(label, binary, home, node, url, key, env, log):
             assert item["proto"] == 1 and item["rd"], item
             assert item["agent"] == "tailscaled/1.102.3-dev20261111-t0455d0d28", item
             assert item["accept"] == item["content-type"] == "application/dns-message", item
+    racing = [item for item in traces if item["name"].endswith(".race.mahoro.test.")]
+    for code in ("refused", "servfail", "transport"):
+        assert {item["path"] for item in racing if item["name"].startswith(f"{code}.")} == {"/fast", "/slow"}, racing
     assert all("rejected" not in item["name"] and "static" not in item["name"] for item in traces)
     TAIL["assert_no_fallback"](fallback)
     print(f"{label}: global and split HTTP DNS over IPv4 and IPv6 tailnet peers, connection reuse, "
-          "LAN DNS, cache, redirects, errors and TCP through a resolved name passed", flush=True)
+          "LAN DNS, cache, redirects, response races, errors and TCP through a resolved name passed", flush=True)
 
 
 def run(args):
@@ -106,6 +112,7 @@ def run(args):
     with ExitStack() as stack:
         scope = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-peer-dns-")))
         split = {zone: [url] for zone, url in ENDPOINTS.items() if not zone.startswith("global.")}
+        split["race.mahoro.test"] = ["http://127.0.0.1:15354/fast", "http://127.0.0.1:15354/slow"]
         split["rejected.mahoro.test"] = ["http://invalid.mahoro.test:15354/dns-query"]
         server, url, keyfile, env, _ = stack.enter_context(TAIL["local_headscale"](
             scope, args.headscale.resolve(), "100.66.77.250", scope / "headscale.sock", split=split,
