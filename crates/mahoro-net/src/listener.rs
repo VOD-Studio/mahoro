@@ -54,7 +54,17 @@ pub fn original_tcp_destination(stream: &TcpStream, local: SocketAddr) -> io::Re
         .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(any(target_os = "freebsd", target_vendor = "apple", test))]
+mod original_destination;
+#[cfg(any(target_os = "freebsd", target_vendor = "apple"))]
+pub use original_destination::original_tcp_destination;
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_vendor = "apple"
+)))]
 pub fn original_tcp_destination(_: &TcpStream, _: SocketAddr) -> io::Result<SocketAddr> {
     Err(io::ErrorKind::Unsupported.into())
 }

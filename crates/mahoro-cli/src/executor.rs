@@ -988,14 +988,6 @@ impl Executor {
             ConfigChange::Patch(mut patch) => {
                 let tun_patch = patch.take_tun_patch().map_err(str::to_owned)?;
                 let tuic_patch = patch.take_tuic_server_patch().map_err(str::to_owned)?;
-                if !cfg!(any(target_os = "linux", target_os = "android"))
-                    && [patch.redir_port, patch.tproxy_port]
-                        .into_iter()
-                        .flatten()
-                        .any(|port| port != 0)
-                {
-                    return Err("requested inbound type is unavailable".to_owned());
-                }
                 let configured = self.live.borrow().sniffing_configured;
                 if !configured {
                     patch.sniffing = None;
@@ -1557,11 +1549,8 @@ pub(crate) fn validate_tun_route_indices(config: &ValidatedConfig) -> Result<(),
 
 pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String> {
     let raw = &config.raw;
-    if !cfg!(any(target_os = "linux", target_os = "android"))
-        && (raw.redir_port != 0 || raw.tproxy_port != 0 || !config.named_transparent.is_empty())
-    {
-        return Err("transparent listeners are unavailable on this platform".to_owned());
-    }
+    // REDIR and TPROXY are opened independently. On platforms without
+    // transparent UDP, a valid TCP REDIR listener must remain active.
     tun::ensure_supported(&raw.tun, raw)?;
     for inbound in &config.named_tun {
         tun::ensure_supported(&inbound.tun, raw)?;
