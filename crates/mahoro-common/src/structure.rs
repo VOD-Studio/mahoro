@@ -16,6 +16,8 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
+pub mod fields;
+
 /// Untyped dynamic value produced by YAML/JSON/subscription parsing (`map[string]any` equivalent).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]

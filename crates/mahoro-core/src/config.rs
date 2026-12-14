@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use mahoro_common::constant::{DnsMode, FindProcessMode, LogLevel, TunnelMode};
+use mahoro_common::diagnostic;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_common::yaml;
 use mahoro_crypto::age;
@@ -27,7 +28,6 @@ use mahoro_rules::rule::parser::{parse_rule_payload, parse_rule_with_subrules};
 use mahoro_transport::hysteria2::GeckoPacketSize;
 use serde::{Deserialize, Deserializer, de::Error as _};
 
-mod diagnostic;
 mod global_listener;
 mod global_shadowsocks;
 mod global_vmess;

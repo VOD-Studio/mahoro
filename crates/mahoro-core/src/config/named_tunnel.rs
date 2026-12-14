@@ -1,7 +1,11 @@
 use std::ops::RangeInclusive;
 
 use indexmap::IndexMap;
-use mahoro_common::structure::{DynValue, GoIntError, StructureDecoder, parse_go_int};
+pub(super) use mahoro_common::structure::fields::{
+    collect_error, decode_flag, decode_int, decode_int_or, decode_string_list, decode_text,
+    decode_text_or, go_kind,
+};
+use mahoro_common::structure::{DynValue, StructureDecoder};
 
 use super::{ConfigError, diagnostic, listen_address};
 
@@ -140,123 +144,12 @@ impl NamedListenerConfig {
     }
 }
 
-pub(super) fn decode_text(
-    fields: &StructureDecoder<'_>,
-    key: &str,
-    path: &str,
-) -> Result<String, String> {
-    decode_text_or(fields, key, path, "")
-}
-
-pub(super) fn decode_text_or(
-    fields: &StructureDecoder<'_>,
-    key: &str,
-    path: &str,
-    default: &str,
-) -> Result<String, String> {
-    fields
-        .get_string_opt(key)
-        .map(|value| value.unwrap_or_else(|| default.to_owned()))
-        .map_err(|_| type_mismatch(path, "string", fields.get(key)))
-}
-
-pub(super) fn collect_error<T: Default>(errors: &mut Vec<String>, result: Result<T, String>) -> T {
-    result.unwrap_or_else(|error| {
-        errors.push(error);
-        T::default()
-    })
-}
-
-fn type_mismatch(key: &str, expected: &str, actual: Option<&DynValue>) -> String {
-    format!(
-        "'{key}' expected type '{expected}', got unconvertible type '{}'",
-        go_kind(actual),
-    )
-}
-
 pub(super) fn decode_udp(fields: &StructureDecoder<'_>) -> Result<bool, String> {
     decode_flag(fields, "udp", true)
 }
 
-pub(super) fn decode_flag(
-    fields: &StructureDecoder<'_>,
-    key: &str,
-    default: bool,
-) -> Result<bool, String> {
-    fields
-        .get_bool_opt(key)
-        .map(|enabled| enabled.unwrap_or(default))
-        .map_err(|_| type_mismatch(key, "bool", fields.get(key)))
-}
-
-pub(super) fn go_kind(actual: Option<&DynValue>) -> &'static str {
-    match actual {
-        None | Some(DynValue::Null) => "nil",
-        Some(DynValue::Bool(_)) => "bool",
-        Some(DynValue::Int(_)) => "int",
-        Some(DynValue::Uint(_)) => "uint64",
-        Some(DynValue::Float(_)) => "float64",
-        Some(DynValue::String(_) | DynValue::ByteString(_)) => "string",
-        Some(DynValue::Seq(_)) => "[]interface {}",
-        Some(DynValue::Map(_)) => "map[string]interface {}",
-    }
-}
-
-pub(super) fn decode_string_list(
-    fields: &StructureDecoder<'_>,
-    key: &str,
-) -> Result<Option<Vec<String>>, String> {
-    let entries = match fields.get(key) {
-        None | Some(DynValue::Null) => return Ok(None),
-        Some(DynValue::Seq(entries)) => entries,
-        _ => return Err(format!("'{key}' is not a slice")),
-    };
-    if let Some((index, item)) = entries.iter().enumerate().find(|(_, item)| {
-        matches!(
-            item,
-            DynValue::Bool(_) | DynValue::Map(_) | DynValue::Seq(_)
-        )
-    }) {
-        return Err(type_mismatch(
-            &format!("{key}[{index}]"),
-            "string",
-            Some(item),
-        ));
-    }
-    fields
-        .get_string_slice_opt(key)
-        .map_err(|error| error.to_string())
-}
-
 fn decode_routing_mark(fields: &StructureDecoder<'_>) -> Result<i32, String> {
     decode_int(fields, "routing-mark").map(|mark| mark as i32)
-}
-
-pub(super) fn decode_int(fields: &StructureDecoder<'_>, key: &str) -> Result<i64, String> {
-    decode_int_or(fields, key, 0)
-}
-
-pub(super) fn decode_int_or(
-    fields: &StructureDecoder<'_>,
-    key: &str,
-    default: i64,
-) -> Result<i64, String> {
-    let value = fields.get(key);
-    if let Some(DynValue::String(text)) = value {
-        return parse_go_int(text)
-            .and_then(|mark| isize::try_from(mark).map_err(|_| GoIntError::Range))
-            .map(|mark| mark as i64)
-            .map_err(|reason| {
-                format!(
-                    "cannot parse '{key}' as int: strconv.ParseInt: parsing {}: {reason}",
-                    diagnostic::quote(text),
-                )
-            });
-    }
-    fields
-        .get_i64_opt(key)
-        .map(|value| value.unwrap_or(default))
-        .map_err(|_| type_mismatch(key, "int", value))
 }
 
 fn listener_ports(raw: &str) -> Result<Vec<RangeInclusive<u16>>, String> {

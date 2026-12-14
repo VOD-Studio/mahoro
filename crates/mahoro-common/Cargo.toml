@@ -23,6 +23,7 @@ indexmap = { version = "2", features = ["serde"] }
 lru.workspace = true
 percent-encoding = "2"
 rand = "0.10"
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 # Keep the parser version aligned with the ordered DNS policy patch.
 serde-saphyr = "=3.0.0"

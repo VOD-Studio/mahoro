@@ -6,7 +6,8 @@ use crate::config::named_tunnel::{
     collect_error, decode_flag, decode_int, decode_string_list, decode_text, go_kind,
 };
 use indexmap::IndexMap;
-use mahoro_common::structure::{DynValue, StructureDecoder, parse_go_uint};
+pub(in crate::config) use mahoro_common::structure::fields::unsigned;
+use mahoro_common::structure::{DynValue, StructureDecoder};
 
 use mahoro_transport::sing_mux::{BrutalRates, MuxOptions};
 
@@ -174,39 +175,6 @@ impl Options<'_> {
             }
         }
         decoded
-    }
-}
-
-pub(in crate::config) fn unsigned(
-    value: Option<&DynValue>,
-    path: &str,
-    bits: u32,
-) -> Result<u64, String> {
-    use mahoro_common::structure::GoIntError;
-    let mask = u64::MAX >> (64 - bits);
-    match value {
-        None | Some(DynValue::Null) => Ok(0),
-        Some(DynValue::Int(number)) => Ok(*number as u64 & mask),
-        Some(DynValue::Uint(number)) => Ok(*number & mask),
-        Some(DynValue::Float(number)) => Ok(*number as i64 as u64 & mask),
-        Some(DynValue::String(text)) => parse_go_uint(text)
-            .and_then(|value| {
-                if value > mask {
-                    Err(GoIntError::Range)
-                } else {
-                    Ok(value)
-                }
-            })
-            .map_err(|reason| {
-                format!(
-                    "cannot parse '{path}' as int: strconv.ParseUint: parsing {}: {reason}",
-                    diagnostic::quote(text),
-                )
-            }),
-        _ => Err(format!(
-            "'{path}' expected type 'uint{bits}', got unconvertible type '{}'",
-            go_kind(value)
-        )),
     }
 }
 

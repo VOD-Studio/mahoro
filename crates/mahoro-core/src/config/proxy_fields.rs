@@ -4,7 +4,10 @@
 use indexmap::IndexMap;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 
-use super::named_tunnel::{collect_error, decode_flag, decode_int, decode_text, go_kind};
+use mahoro_common::structure::fields::{
+    collect_error, decode_flag, decode_int, decode_text, go_kind,
+};
+
 use super::{format_diagnostic, named_mieru};
 
 /// Required fields in the order of the pinned outbound option structs.
