@@ -60,6 +60,7 @@ pub(super) struct ShadowQuic {
 struct Carrier {
     context: PooledDialContext,
     custom_roots: Vec<String>,
+    server_name: String,
     tls: rustls::ClientConfig,
     tickets: HashMap<u32, Arc<ClientSessionMemoryCache>>,
     session: Option<(u32, Arc<Session>)>,
@@ -193,10 +194,22 @@ impl ShadowQuic {
         if active.as_ref().is_none_or(|carrier| {
             !carrier.context.matches(context) || carrier.custom_roots != roots
         }) {
+            let mut tls = self.tls_config(roots)?;
+            let server_name = if self.sni.is_ascii() {
+                self.sni.clone()
+            } else {
+                // Quinn needs a DNS identity. JLS authenticates the original UTF-8 SNI.
+                let name = tls
+                    .jls_config
+                    .set_quic_unicode_sni(&self.sni)
+                    .map_err(io::Error::other)?;
+                name.as_ref().to_owned()
+            };
             *active = Some(Carrier {
                 context: PooledDialContext::new(context),
                 custom_roots: roots.to_vec(),
-                tls: self.tls_config(roots)?,
+                server_name,
+                tls,
                 tickets: HashMap::new(),
                 session: None,
             });
@@ -248,7 +261,7 @@ impl ShadowQuic {
         let handshake = Handshake {
             endpoint,
             version: self.versions[0],
-            sni: self.sni.clone(),
+            sni: active.server_name.clone(),
             tls: active.tls.clone(),
             tickets: active.tickets.clone(),
             transport: self.transport.clone(),

@@ -224,6 +224,61 @@ impl JlsServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls_jls::quic;
+
+    #[test]
+    fn unicode_sni_is_confined_to_jls_quic() {
+        const NAME: &str = "Bücher.example";
+        let mut client = ClientConfig::builder_with_provider(Arc::new(
+            rustls_jls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&TLS13])
+        .unwrap()
+        .with_root_certificates(RootCertStore::empty())
+        .with_no_client_auth();
+        client.jls_config = JlsClientConfig::new("password", "user");
+        let dns = client.jls_config.set_quic_unicode_sni(NAME).unwrap();
+        assert_eq!(dns.as_ref(), "xn--bcher-kva.example");
+        let mut quic_client = quic::ClientConnection::new(
+            Arc::new(client.clone()),
+            quic::Version::V1,
+            ServerName::DnsName(dns.clone()),
+            vec![],
+        )
+        .unwrap();
+        let mut hello = Vec::new();
+        quic_client.write_hs(&mut hello);
+        assert!(hello.windows(NAME.len()).any(|w| w == NAME.as_bytes()));
+
+        let mut server =
+            JlsServer::tls_config(NAME, &[("user".into(), "password".into())], &[]).unwrap();
+        let mut jls =
+            quic::ServerConnection::new(Arc::new(server.clone()), quic::Version::V1, vec![])
+                .unwrap();
+        jls.read_hs(&hello).unwrap();
+        assert_eq!(jls.jls_chosen_usesr().unwrap().user_iv, "user");
+        server.jls_config = Arc::default();
+        let mut plain =
+            quic::ServerConnection::new(Arc::new(server), quic::Version::V1, vec![]).unwrap();
+        assert!(matches!(
+            plain.read_hs(&hello),
+            Err(rustls_jls::Error::PeerMisbehaved(
+                rustls_jls::PeerMisbehaved::ServerNameMustContainOneHostName
+            ))
+        ));
+
+        let mut tcp =
+            rustls_jls::ClientConnection::new(Arc::new(client), ServerName::DnsName(dns)).unwrap();
+        let mut record = Vec::new();
+        tcp.write_tls(&mut record).unwrap();
+        let mut acceptor = Acceptor::default();
+        acceptor.read_tls(&mut record.as_slice()).unwrap();
+        let accepted = acceptor.accept().unwrap().unwrap();
+        assert_eq!(
+            accepted.client_hello().server_name(),
+            Some("xn--bcher-kva.example")
+        );
+    }
 
     #[tokio::test]
     async fn jls_client_rejects_a_trusted_ordinary_tls_peer() {

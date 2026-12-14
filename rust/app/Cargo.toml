@@ -34,4 +34,5 @@ h3 = { path = "../../vendor/h3" }
 hickory-proto = { path = "../../vendor/hickory-proto" }
 hyper = { path = "../../vendor/hyper" }
 quinn-proto-jls = { path = "../../vendor/quinn-proto-jls" }
+rustls-jls = { path = "../../vendor/rustls-jls" }
 serde-saphyr = { path = "../../vendor/serde-saphyr" }
