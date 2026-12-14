@@ -1,4 +1,8 @@
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    string::String,
+    vec::Vec,
+};
 use core::net::{IpAddr, SocketAddr};
 
 /// A control-pushed static host record (Go `tailcfg.DNSConfig.ExtraRecords`). MagicDNS answers
@@ -14,10 +18,8 @@ pub struct ExtraRecord {
 
 /// An upstream DNS resolver to forward non-overlay queries to (Go `tailcfg.DNSResolver`).
 ///
-/// Only plaintext UDP resolvers (`IP:port`, default port 53) are supported today; encrypted
-/// transports (DoH/DoT) are parsed off the wire but dropped here as a documented TODO seam —
-/// adding them only requires extending [`from_serde`][DnsConfig::from_serde] and the magic_dns
-/// forwarder, not the wire format.
+/// The built-in resolver handles plaintext upstreams (`IP:port`, default port 53).
+/// Mahoro retains DoH URLs separately on [`DnsConfig`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Resolver {
     /// The transport/address of this resolver. Only [`ResolverTransport::Udp`] is supported.
@@ -86,7 +88,7 @@ fn https_from_serde(list: &[Option<ts_control_serde::DnsResolver<'_>>]) -> Vec<S
 /// Owned DNS configuration distilled from the control MapResponse for the MagicDNS responder.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DnsConfig {
-    /// MagicDNS enabled (Go `Proxied`). When false the responder serves nothing (fail closed).
+    /// Whether the MagicDNS suffix and overlay reverse zones are authoritative.
     pub magic_dns: bool,
     /// Tailnet DNS suffix(es), lowercased, no trailing dot, e.g. "user.ts.net".
     pub search_domains: Vec<String>,
@@ -99,6 +101,9 @@ pub struct DnsConfig {
     pub https_resolvers: Vec<String>,
     /// HTTPS endpoints keyed by the same canonical suffix used in `routes`.
     pub https_routes: BTreeMap<String, Vec<String>>,
+    /// Explicitly empty routes remain authoritative even when a more specific
+    /// route has resolvers. Unsupported encrypted transports do not count as empty.
+    pub local_domains: BTreeSet<String>,
     /// Split-DNS routes (Go `Routes`): suffix (canonicalized, no leading/trailing dot) -> the
     /// upstreams that answer that suffix. An **empty** upstream list is a negative route: names
     /// under that suffix are not resolved (Go keeps them on the built-in resolver, which for us
@@ -160,6 +165,13 @@ impl DnsConfig {
                     let suffix = canon(suffix);
                     (!suffix.is_empty() && !endpoints.is_empty()).then_some((suffix, endpoints))
                 })
+                .collect(),
+            local_domains: c
+                .routes
+                .iter()
+                .filter(|(_, resolvers)| resolvers.as_ref().is_none_or(Vec::is_empty))
+                .map(|(suffix, _)| canon(suffix))
+                .filter(|suffix| !suffix.is_empty())
                 .collect(),
             // Canonicalize route keys and drop any whose suffix is empty (e.g. "" or ".").
             // An empty route key used in `ends_with` matching matches every name, which would

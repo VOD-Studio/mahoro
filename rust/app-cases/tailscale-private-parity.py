@@ -138,7 +138,7 @@ def stop(process):
 
 @contextlib.contextmanager
 def local_headscale(work, headscale, marker, socket_path, split=None, search_split=False,
-                    global_servers=None):
+                    global_servers=None, magic_dns=True, extra_records=()):
     directory = Path(tempfile.mkdtemp(prefix="headscale-", dir=work))
     print(f"Headscale runtime files at {directory}", flush=True)
     listen = port()
@@ -186,10 +186,11 @@ def local_headscale(work, headscale, marker, socket_path, split=None, search_spl
                        "automatically_add_embedded_derp_region": True, "ipv4": LOCAL_IP},
         },
         "prefixes": {"v4": "100.66.77.0/24", "v6": "fd7a:115c:a1e0:84::/64"},
-        "dns": {"magic_dns": True, "base_domain": DOMAIN, "override_local_dns": True,
+        "dns": {"magic_dns": magic_dns, "base_domain": DOMAIN, "override_local_dns": True,
                 "nameservers": {"global": global_servers or [LOCAL_IP], "split": split or {}},
                 "search_domains": [SEARCH_SPLIT_DOMAIN] if search_split else [],
                 "extra_records": [
+                    *extra_records,
                     {"name": f"{'static' if marker.endswith('.250') else 'second'}.{DOMAIN}",
                      "type": "A", "value": marker},
                     {"name": f"vpn.{DOMAIN}", "type": "A", "value": "10.42.9.1"},
@@ -338,12 +339,13 @@ def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, pr
         for name, qtype, expected in [
             (seed_name, 1, socket.inet_aton(identity["ipv4"])),
             (seed_name, 28, None),
+            (seed_name, 16, None),
             (f"static.{DOMAIN}", 1, socket.inet_aton("100.66.77.250")),
             (f"second.{DOMAIN}", 1, socket.inet_aton("100.66.77.251")),
             (".".join(reversed(identity["ipv4"].split("."))) + ".in-addr.arpa", 12, b"\x04seed"),
         ]:
             wait_until(lambda: dns_query(dns, name, qtype, expected), f"{label}: DNS {name}/{qtype}")
-        print(f"{label}: named DNS A/AAAA/PTR, transaction ID, and independent control instances passed", flush=True)
+        print(f"{label}: named DNS A/AAAA/PTR/TXT, transaction ID, and independent control instances passed", flush=True)
         if provider_dns:
             print(f"{label}: authoritative DNS selected the inline provider instance", flush=True)
 
@@ -431,7 +433,6 @@ def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, pr
                 ]:
                     dns_query(dns, name, 1, rcode=2)
                     dns_query(dns, name, 16, rcode=2)
-                dns_query(dns, seed_name, 16, rcode=2)
                 assert not select.select(host_dns, [], [], 0.1)[0], "host split/global DNS was contacted"
                 # Explicit LAN resolvers are reachable through host sockets. Close
                 # the probes to exercise connection refusal without a DNS timeout.

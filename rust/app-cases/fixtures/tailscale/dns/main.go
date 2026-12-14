@@ -147,7 +147,7 @@ func serveHTTPS(w http.ResponseWriter, req *http.Request) {
 	}
 	name := query.Question[0].Name
 	trace := map[string]any{
-		"name": name, "proto": req.ProtoMajor, "method": req.Method, "host": req.Host,
+		"name": name, "type": query.Question[0].Qtype, "proto": req.ProtoMajor, "method": req.Method, "host": req.Host,
 		"sni": req.TLS.ServerName, "path": req.URL.RequestURI(), "rd": query.RecursionDesired,
 		"tls": req.TLS.Version, "content-type": req.Header.Get("Content-Type"),
 		"accept": req.Header.Get("Accept"), "agent": req.UserAgent(), "remote": req.RemoteAddr,

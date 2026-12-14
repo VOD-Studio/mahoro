@@ -17,7 +17,7 @@ use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_net::dialer::TunDialMark;
 use mahoro_net::interfaces::auto_detect::InterfaceMonitor;
 use tailscale::netstack::{TcpStream, UdpSocket};
-use tailscale::{Config, Device, DnsConfig};
+use tailscale::{Config, Device};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
@@ -29,6 +29,7 @@ use crate::adapter::{
 };
 
 mod doh;
+mod local_dns;
 mod split_dns;
 
 const FIRST_EPHEMERAL_PORT: u16 = 49152;
@@ -392,104 +393,22 @@ impl RunningDevice {
             .queries
             .first()
             .ok_or_else(|| io::Error::other("should have one question at least"))?;
-        let kind = question.query_type();
-        let magic_dns_type = matches!(kind, RecordType::A | RecordType::AAAA | RecordType::PTR);
-        if question.query_class() != DNSClass::IN {
-            return Err(unsupported("Tailscale DNS requires an IN question"));
+        if question.query_class() != DNSClass::IN || !local_dns::supported(question.query_type()) {
+            return Err(unsupported("unsupported Tailscale DNS question"));
         }
-        if !magic_dns_type && !matches!(kind, RecordType::TXT | RecordType::MX | RecordType::SRV) {
-            return Err(unsupported(
-                "Tailscale DNS query type is outside the private IPv4 profile",
-            ));
-        }
-
-        let device = self.device();
-        let config = device
+        let config = self
+            .device()
             .dns_config()
             .await
             .map_err(io::Error::other)?
-            .filter(|config| config.magic_dns)
             .ok_or_else(|| io::Error::other("Tailscale DNS is not ready"))?;
-        let fqdn = question.name().to_utf8();
-        let host = fqdn.trim_end_matches('.').to_ascii_lowercase();
-        let search_name = config.search_domains.iter().any(|domain| {
-            !domain.is_empty()
-                && (host == *domain
-                    || host
-                        .strip_suffix(domain)
-                        .is_some_and(|prefix| prefix.ends_with('.')))
-        });
-        let peer_ptr = kind == RecordType::PTR && ipv4_ptr(&host).is_some_and(tailnet_ipv4);
-        if !peer_ptr
-            && (!search_name
-                || self
-                    .uses_search_split_route(&config, question.name(), &host)
-                    .await?)
+        if let Some(answer) = self
+            .local_dns(&config, question, request.metadata.id)
+            .await?
         {
-            return self.forward_dns(&config, request, question).await;
+            return Ok(answer);
         }
-        if !magic_dns_type {
-            return Err(unsupported(
-                "Tailscale MagicDNS supports only IN A, AAAA and PTR in this profile",
-            ));
-        }
-        let raw = device
-            .query_dns(&fqdn, u16::from(kind))
-            .await
-            .map_err(io::Error::other)?;
-        let mut response = Message::from_vec(&raw.response).map_err(io::Error::other)?;
-        if !raw.resolvers_consulted.is_empty() || response.metadata.truncation {
-            return Err(unsupported(
-                "Tailscale DNS response exceeds the private IPv4 profile",
-            ));
-        }
-        response.metadata.id = request.metadata.id;
-        Ok(response)
-    }
-
-    async fn uses_search_split_route(
-        &self,
-        config: &DnsConfig,
-        name: &Name,
-        host: &str,
-    ) -> io::Result<bool> {
-        if split_dns::split_resolvers(config, name).is_none_or(|resolvers| resolvers.is_empty())
-            || config.routes.iter().any(|(zone, resolvers)| {
-                resolvers.is_empty()
-                    && !config.https_routes.contains_key(zone)
-                    && Name::from_ascii(zone).is_ok_and(|zone| zone.zone_of(name))
-            })
-            || config
-                .extra_records
-                .iter()
-                .any(|record| record.name == host)
-        {
-            return Ok(false);
-        }
-
-        // The control's name for our node carries its MagicDNS suffix. The search
-        // list can also contain unrelated domains that have an explicit split route.
-        let device = self.device();
-        let node = device.self_node().await.map_err(io::Error::other)?;
-        let Some(zone) = node.tailnet.and_then(|zone| Name::from_ascii(zone).ok()) else {
-            return Ok(false);
-        };
-        if zone.zone_of(name) {
-            return Ok(false);
-        }
-
-        let mut owner = name.clone();
-        while owner.num_labels() > 1 {
-            let peer = device
-                .peer_by_name(&owner.to_ascii())
-                .await
-                .map_err(io::Error::other)?;
-            if peer.is_some_and(|peer| owner == *name || peer.resolves_subdomains()) {
-                return Ok(false);
-            }
-            owner = owner.base_name();
-        }
-        Ok(true)
+        self.forward_dns(&config, request, question).await
     }
 }
 
@@ -725,18 +644,4 @@ fn unsupported(message: &'static str) -> io::Error {
 fn tailnet_ipv4(address: Ipv4Addr) -> bool {
     let [first, second, _, _] = address.octets();
     first == 100 && (64..=127).contains(&second)
-}
-
-fn ipv4_ptr(name: &str) -> Option<Ipv4Addr> {
-    let mut labels = name.strip_suffix(".in-addr.arpa")?.split('.');
-    let [d, c, b, a] = [
-        labels.next()?.parse().ok()?,
-        labels.next()?.parse().ok()?,
-        labels.next()?.parse().ok()?,
-        labels.next()?.parse().ok()?,
-    ];
-    if labels.next().is_some() {
-        return None;
-    }
-    Some(Ipv4Addr::new(a, b, c, d))
 }

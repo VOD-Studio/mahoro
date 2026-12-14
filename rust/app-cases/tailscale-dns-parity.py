@@ -9,12 +9,14 @@ route is installed and the test CA is confined to processes in this replay.
 """
 import argparse
 import contextlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import runpy
 import select
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -44,7 +46,53 @@ def mock_certificate(home):
     return cert, key
 
 
-def exercise(label, binary, work, context, env, log):
+def check_local_records(dns, label, magic):
+    static = "static.peers.mahoro.test"
+    for name, qtype, raw in [
+        ("retained.search.mahoro.test", 1, socket.inet_aton("100.66.77.247")),
+        ("manual.host.mahoro.test", 1, socket.inet_aton("100.66.77.249")),
+        ("manual.host.mahoro.test", 28, socket.inet_pton(socket.AF_INET6, "fd53:abcd::99")),
+        ("magicdns.localhost-tailscale-daemon", 1, socket.inet_aton("100.100.100.100")),
+        ("magicdns.localhost-tailscale-daemon", 28, socket.inet_pton(socket.AF_INET6, "fd7a:115c:a1e0::53")),
+        ("100.100.100.100.in-addr.arpa", 12, b"\x08magicdns"),
+        ("249.77.66.100.in-addr.arpa", 12, b"\x06manual"),
+        (ipaddress.ip_address("fd53:abcd::99").reverse_pointer, 12, b"\x06manual"),
+    ]:
+        tail["dns_query"](dns, name, qtype, raw)
+
+    for qtype in (2, 6, 13):
+        tail["dns_query"](dns, static, qtype, rcode=4)
+    for qtype in (5, 14, 15, 16, 33, 41):
+        tail["dns_query"](dns, static, qtype)
+    for qtype in (11, 64, 65, 255):
+        tail["dns_query"](dns, static, qtype, rcode=2)
+    for qtype in (2, 5, 6, 13, 14, 15, 16, 28, 33, 41):
+        tail["dns_query"](dns, "record.split.mahoro.test", qtype)
+    missing = "unknown.peers.mahoro.test"
+    if magic:
+        for name, zone in [(missing, "peers.mahoro.test."), ("248.77.66.100.in-addr.arpa", "66.100.in-addr.arpa.")]:
+            kind = 12 if name.endswith(".arpa") else 1
+            wire = tail["dns_reply"](dns, name, kind, 3, 0xBEEF)
+            assert struct.unpack_from("!4H", wire, 4) == (1, 0, 1, 0), wire.hex()
+            _, offset = tail["wire_name"](wire, 12)
+            owner, offset = tail["wire_name"](wire, offset + 4)
+            rrtype, rrclass, ttl, size = struct.unpack_from("!HHIH", wire, offset)
+            # Headscale also advertises individual reverse routes. The Go
+            # resolver uses the first matching local zone in map order.
+            zones = {zone, name + "."} if kind == 12 else {zone}
+            assert owner in zones and (rrtype, rrclass) == (6, 1) and 8 <= ttl <= 10, wire.hex()
+            assert offset + 10 + size == len(wire), wire.hex()
+            ns, offset = tail["wire_name"](wire, offset + 10)
+            mbox, offset = tail["wire_name"](wire, offset)
+            assert ns == mbox == owner, wire.hex()
+            assert struct.unpack_from("!4I", wire, offset + 4) == (10, 10, 10, 10), wire.hex()
+    else:
+        tail["dns_query"](dns, missing, 1, socket.inet_aton("100.66.77.212"))
+    print(f"{label}: MagicDNS {'on' if magic else 'off'}, static A/AAAA/PTR and local versus forwarded records passed",
+          flush=True)
+
+
+def exercise(label, binary, work, context, env, log, magic):
     ctl, mixed, dns, guard = controller["free_ports"](4)
     home = work / label
     home.mkdir(mode=0o700)
@@ -55,7 +103,7 @@ def exercise(label, binary, work, context, env, log):
         "proxies": [{"name": "private", "type": "tailscale", "hostname": f"resolver-{label}",
                      "control-url": context[1], "auth-key": context[2].read_text().strip(),
                      "state-dir": "state", "accept-routes": False, "ip-version": "ipv4"}],
-        "dns": {"enable": True, "listen": f"127.0.0.1:{dns}", "enhanced-mode": "redir-host",
+        "dns": {"enable": True, "listen": f"127.0.0.1:{dns}", "enhanced-mode": "redir-host", "ipv6": True,
                 "nameserver": ["ts://private"], "default-nameserver": [f"127.0.0.1:{guard}"]},
     }
     offset = log.stat().st_size
@@ -83,6 +131,7 @@ def exercise(label, binary, work, context, env, log):
                 address = socket.inet_aton(answer) if answer else None
                 tail["wait_until"](lambda: tail["dns_query"](dns, name, 1, address, 0 if answer else 3),
                                    f"{label}: resolver {name}", timeout=15)
+            check_local_records(dns, label, magic)
             for name in ["unavailable.split.mahoro.test", "wrong-type.global.mahoro.test",
                          "blocked.name.mahoro.test", "blocked.legacy.mahoro.test",
                          "blocked.custom.mahoro.test", "blocked.tls.mahoro.test"]:
@@ -97,6 +146,9 @@ def exercise(label, binary, work, context, env, log):
     assert plain == expected, (plain, expected)
     doh = [json.loads(line[4:]) for line in lines if line.startswith("doh ")]
     assert doh, lines
+    forwarded = {item["type"] for item in doh if item["name"] == "record.split.mahoro.test."}
+    assert forwarded == {2, 5, 6, 13, 14, 15, 16, 28, 33, 41}, forwarded
+    assert all(item["name"] != "static.peers.mahoro.test." for item in doh), doh
     remotes = {}
     for item in doh:
         suffix = item["name"].split(".", 1)[1]
@@ -107,6 +159,7 @@ def exercise(label, binary, work, context, env, log):
             "next.mahoro.test.": ("dns.nextdns.io", 2, "/0abc01/client"),
             "control.mahoro.test.": ("dns.controld.com", 2, "/client"),
             "global.mahoro.test.": ("cloudflare-dns.com", 1, "/dns-query"),
+            "peers.mahoro.test.": ("cloudflare-dns.com", 1, "/dns-query"),
         }[suffix]
         assert item["host"] == item["sni"] == host and item["proto"] == major, item
         target = urllib.parse.urlsplit(item["path"])
@@ -163,6 +216,10 @@ def run_isolated(args):
                    "custom.mahoro.test": ["https://100.66.77.1/dns-query"],
                    "tls.mahoro.test": ["tls://100.66.77.1"],
                    "lan.mahoro.test": [LOCAL_IP]},
+            magic_dns=not args.no_magic_dns, extra_records=[
+                {"name": "manual.host.mahoro.test", "type": "A", "value": "100.66.77.249"},
+                {"name": "manual.host.mahoro.test", "type": "AAAA", "value": "fd53:abcd::99"},
+            ],
             search_split=True, global_servers=["https://cloudflare-dns.com/dns-query"],
         ))
         cert, key = mock_certificate(context[0])
@@ -180,7 +237,7 @@ def run_isolated(args):
             binary = getattr(args, label)
             if binary is None:
                 continue
-            exercise(label, binary, work, context, env, path)
+            exercise(label, binary, work, context, env, path, not args.no_magic_dns)
             if args.openvpn_peer:
                 for carrier in ("tcp", "udp"):
                     tail["exercise_openvpn"](label, binary, work, context, env, args.openvpn_peer,
@@ -193,6 +250,7 @@ def main():
         parser.add_argument("--" + key, type=Path, required=True)
     for key in ("native", "front", "openvpn-peer"):
         parser.add_argument("--" + key, type=Path)
+    parser.add_argument("--no-magic-dns", action="store_true")
     parser.add_argument("--in-namespace", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.in_namespace:
