@@ -15,17 +15,15 @@ const MAX_UDP_DNS_RESPONSE: usize = 4095;
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl RunningDevice {
-    pub(super) async fn exchange_split_dns(
+    pub(super) async fn forward_dns(
         self: &Arc<Self>,
         config: &DnsConfig,
         request: &Message,
         question: &Query,
     ) -> io::Result<Message> {
-        let resolvers = split_resolvers(config, question.name()).ok_or_else(|| {
-            unsupported("Tailscale DNS forwarding requires an explicit split DNS route")
-        })?;
-        // The control client keeps split suffixes but discards encrypted and PeerAPI resolvers.
-        // An empty specific route must fail here rather than reaching a parent or global resolver.
+        // Only an absent route falls through to the configured global resolvers.
+        // Explicit empty routes and unsupported transports remain authoritative.
+        let resolvers = split_resolvers(config, question.name()).unwrap_or(&config.resolvers);
         let addresses: Vec<_> = resolvers.iter().map(DnsResolver::udp_addr).collect();
         if addresses.is_empty()
             || addresses.iter().any(|address| {
@@ -33,7 +31,7 @@ impl RunningDevice {
             })
         {
             return Err(unsupported(
-                "Tailscale split DNS requires plaintext IPv4 tailnet resolvers",
+                "Tailscale DNS requires configured IPv4 tailnet resolvers",
             ));
         }
 
@@ -47,7 +45,7 @@ impl RunningDevice {
             .map(|address| self.query_split_peer(address, &query, &wire))
             .collect::<FuturesUnordered<_>>();
         let mut response = tokio::time::timeout(FORWARD_TIMEOUT, async {
-            let mut error = io::Error::other("Tailscale split DNS had no answer");
+            let mut error = io::Error::other("Tailscale DNS had no answer");
             while let Some(result) = attempts.next().await {
                 match result {
                     Ok(response) => return Ok(response),
@@ -57,7 +55,7 @@ impl RunningDevice {
             Err(error)
         })
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Tailscale split DNS timed out"))??;
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Tailscale DNS timed out"))??;
         response.metadata.id = request.metadata.id;
         Ok(response)
     }
@@ -169,5 +167,24 @@ fn validate_response(query: &Message, response: Message) -> io::Result<Message> 
             response.metadata.response_code
         ))),
         _ => Ok(response),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_split_routes_block_global_fallback_only_for_matching_labels() {
+        let mut config = DnsConfig::default();
+        config.routes.insert("corp.example".into(), Vec::new());
+        for name in ["Corp.Example.", "host.Corp.Example."] {
+            let query = Name::from_ascii(name).unwrap();
+            assert!(split_resolvers(&config, &query).unwrap().is_empty());
+        }
+        for name in ["uncorp.example.", "example.", "corp.example.net."] {
+            let query = Name::from_ascii(name).unwrap();
+            assert!(split_resolvers(&config, &query).is_none());
+        }
     }
 }

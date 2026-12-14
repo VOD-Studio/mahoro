@@ -389,7 +389,7 @@ impl RunningDevice {
                     .uses_search_split_route(&config, question.name(), &host)
                     .await?)
         {
-            return self.exchange_split_dns(&config, request, question).await;
+            return self.forward_dns(&config, request, question).await;
         }
         if !magic_dns_type {
             return Err(unsupported(

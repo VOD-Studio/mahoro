@@ -134,7 +134,14 @@ func serveDNS(server *tsnet.Server, ip string, deep bool) (func(), error) {
 			} else {
 				response.Rcode = dns.RcodeServerFailure
 			}
-		case "vpn.split.mahoro.test.":
+		case "forward.global.mahoro.test.", "forward.notsplit.mahoro.test.", "truncate.global.mahoro.test.":
+			if deep {
+				answer = net.IPv4(100, 66, 77, 248)
+				response.Truncated = strings.HasPrefix(question.Name, "truncate.") && transport == "udp"
+			} else {
+				answer = net.IPv4(100, 66, 77, 249)
+			}
+		case "vpn.split.mahoro.test.", "vpn.global.mahoro.test.":
 			answer = net.IPv4(10, 42, 9, 1)
 		case "forward.search.mahoro.test.":
 			if deep {

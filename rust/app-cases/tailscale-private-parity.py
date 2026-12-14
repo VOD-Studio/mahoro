@@ -28,6 +28,7 @@ CASES = Path(__file__).resolve().parent
 LOCAL_IP = "10.84.50.1"
 DOMAIN = "peers.mahoro.test"
 SPLIT_DOMAIN = "split.mahoro.test"
+GLOBAL_DOMAIN = "global.mahoro.test"
 SEARCH_SPLIT_DOMAIN = "search.mahoro.test"
 
 
@@ -136,7 +137,8 @@ def stop(process):
 
 
 @contextlib.contextmanager
-def local_headscale(work, headscale, marker, socket_path, split=None, search_split=False):
+def local_headscale(work, headscale, marker, socket_path, split=None, search_split=False,
+                    global_servers=None):
     directory = Path(tempfile.mkdtemp(prefix="headscale-", dir=work))
     print(f"Headscale runtime files at {directory}", flush=True)
     listen = port()
@@ -185,7 +187,7 @@ def local_headscale(work, headscale, marker, socket_path, split=None, search_spl
         },
         "prefixes": {"v4": "100.66.77.0/24", "v6": "fd7a:115c:a1e0:84::/64"},
         "dns": {"magic_dns": True, "base_domain": DOMAIN, "override_local_dns": True,
-                "nameservers": {"global": [LOCAL_IP], "split": split or {}},
+                "nameservers": {"global": global_servers or [LOCAL_IP], "split": split or {}},
                 "search_domains": [SEARCH_SPLIT_DOMAIN] if search_split else [],
                 "extra_records": [
                     {"name": f"{'static' if marker.endswith('.250') else 'second'}.{DOMAIN}",
@@ -280,7 +282,8 @@ def config_checks(label, binary, app_home, config, env):
     print(f"{label}: validation accepts the private profile and rejects {len(invalid_settings)} unsupported profiles", flush=True)
 
 
-def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, provider_dns, split_logs, search_split):
+def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, provider_dns, split_logs,
+             search_split, recursive_dns):
     controller = runpy.run_path(str(CASES / "controller-parity.py"))
     vision = runpy.run_path(str(CASES / "vless-vision-parity.py"))
     socks = runpy.run_path(str(CASES / "socks-udp-parity.py"))
@@ -368,6 +371,9 @@ def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, pr
             exercise_split_records(label, dns, split_logs)
             if search_split:
                 exercise_search_split(label, dns, split_logs)
+            if recursive_dns:
+                exercise_global(label, dns, split_logs)
+                assert not select.select([host_udp], [], [], 0.1)[0], "host bootstrap DNS was contacted"
 
         if lifecycle:
             with vision["socks_tcp"](mixed, seed_name, port_tcp) as old:
@@ -389,7 +395,7 @@ def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, pr
                     assert key_file.read_bytes() == old_keys
             print(f"{label}: same-config reload preserved live TCP/UDP and admitted new TCP/DNS", flush=True)
 
-        if label != "original":
+        if label != "original" and not recursive_dns:
             dns_query(dns, "ordinary.outside.test", 1, rcode=2)
             if split_logs:
                 before = [log.read_text() for log in split_logs]
@@ -427,6 +433,22 @@ def exercise_split(label, dns, logs):
         check_split_traces(name, peers, logs, offsets)
     print(f"{label}: split DNS used TCP and UDP, recovered truncation, selected the deeper route, "
           "raced two resolvers, and preserved NXDOMAIN", flush=True)
+
+
+def exercise_global(label, dns, logs):
+    for name, answer in [
+        (f"forward.{GLOBAL_DOMAIN}", "100.66.77.248"),
+        (f"truncate.{GLOBAL_DOMAIN}", "100.66.77.248"),
+        ("forward.notsplit.mahoro.test", "100.66.77.248"),
+        (f"absent.{GLOBAL_DOMAIN}", None),
+    ]:
+        offsets = [log.stat().st_size for log in logs]
+        expected = socket.inet_aton(answer) if answer else None
+        wait_until(lambda: dns_query(dns, name, 1, expected, 0 if answer else 3),
+                   f"{label}: global DNS {name}", timeout=10)
+        check_split_traces(name, {1}, logs, offsets)
+    print(f"{label}: global DNS selected the configured peer, including suffix boundaries, "
+          "UDP truncation and NXDOMAIN", flush=True)
 
 
 def check_split_traces(name, peers, logs, offsets):
@@ -483,7 +505,8 @@ def exercise_search_split(label, dns, logs):
           flush=True)
 
 
-def exercise_openvpn(label, binary, work, first, environment, peer_binary, transport, split):
+def exercise_openvpn(label, binary, work, first, environment, peer_binary, transport, split,
+                     recursive_dns):
     vpn = runpy.run_path(str(CASES / "openvpn-outbound-parity.py"))
     wg = runpy.run_path(str(CASES / "wireguard-parity.py"))
     ctl, mixed, bootstrap = vpn["free_ports"](3)
@@ -516,7 +539,13 @@ def exercise_openvpn(label, binary, work, first, environment, peer_binary, trans
 
         echo(target["ip"])
         assert vpn["line"](process) == "authenticated"
-        for name in [f"vpn.{DOMAIN}", *([f"vpn.{SPLIT_DOMAIN}"] if split else [])]:
+        domains = [DOMAIN]
+        if split:
+            domains.append(SPLIT_DOMAIN)
+        if recursive_dns:
+            domains.append(GLOBAL_DOMAIN)
+        for domain in domains:
+            name = f"vpn.{domain}"
             wait_until(lambda: echo(name), f"{label} OpenVPN {transport} Tailscale DNS")
             wg["check_udp"](mixed, [dict(target, ip=name, answer=target["ip"])])
         peer_log = scratch / f"peer-{transport}.log"
@@ -686,6 +715,7 @@ def run_in_namespace(args):
                     } if args.split_search else {}),
                 } if args.split_dns and index == 0 else None,
                 args.split_search and index == 0,
+                ["100.66.77.2"] if args.global_dns and index == 0 else None,
             ))
             for index, marker in enumerate(["100.66.77.250", "100.66.77.251"])
         ]
@@ -717,13 +747,13 @@ def run_in_namespace(args):
             binary = getattr(args, label)
             if binary:
                 exercise(label, binary, work, contexts, seed, dict(os.environ) | env,
-                         args.lifecycle, args.provider_dns, split_logs, args.split_search)
+                         args.lifecycle, args.provider_dns, split_logs, args.split_search, args.global_dns)
                 if args.lifecycle and label != "original":
                     exercise_directory_ownership(label, binary, work, first, seed, dict(os.environ) | env)
                 if args.openvpn_peer:
                     for transport in ("tcp", "udp"):
                         exercise_openvpn(label, binary, work, first, env, args.openvpn_peer, transport,
-                                         args.split_dns)
+                                         args.split_dns, args.global_dns)
 
 
 def main():
@@ -740,10 +770,12 @@ def main():
                         help="Exercise explicit split DNS over authenticated tailnet peers.")
     parser.add_argument("--split-search", action="store_true",
                         help="Advertise one explicit split suffix as a DNS search domain.")
+    parser.add_argument("--global-dns", action="store_true",
+                        help="Use the second private peer as a recursive resolver outside explicit routes.")
     parser.add_argument("--in-namespace", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.split_search and not args.split_dns:
-        parser.error("--split-search requires --split-dns")
+    if (args.split_search or args.global_dns) and not args.split_dns:
+        parser.error("--split-search and --global-dns require --split-dns")
     for key in ["original", "native", "front", "headscale", "peer", "openvpn_peer", "work"]:
         value = getattr(args, key)
         if value:
