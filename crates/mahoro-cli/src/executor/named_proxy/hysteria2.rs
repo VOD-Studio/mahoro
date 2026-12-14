@@ -33,7 +33,12 @@ pub(super) fn spawn(
     let local = socket.local_addr()?;
     let varint = |value| VarInt::try_from(value).map_err(io::Error::other);
     let mut transport = TransportConfig::default();
+    // sing-quic accepts HTTP/3 requests and TCP streams independently. Use
+    // sparse stream tracking for its full 2^60 credit. The DATAGRAM frame limit
+    // comes from quic-go's wire.MaxDatagramSize, separate from udp-mtu.
     transport
+        .unlimited_bidi_streams()
+        .max_datagram_frame_size(VarInt::from_u32(16_383))
         .stream_receive_window(varint(options.initial_stream_window)?)
         .receive_window(varint(options.initial_connection_window)?)
         .receive_window_autotune(
