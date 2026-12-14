@@ -268,6 +268,15 @@ impl Node {
         if (group.mac.is_broadcast() && group.adi == 0 && cfg.link.flags & ENABLE_BROADCAST == 0)
             || cfg.link.multicast_limit == 0
         {
+            let reason = if group.mac.is_broadcast()
+                && group.adi == 0
+                && cfg.link.flags & ENABLE_BROADCAST == 0
+            {
+                "broadcast disabled"
+            } else {
+                "multicast disabled"
+            };
+            self.trace_messages(self.trace.outgoing_frame_drop(&frame, reason));
             return Err(UNSUPPORTED.into());
         }
         if !cfg.is_specialist(self.address(), ACTIVE_BRIDGE | MULTICAST_REPLICATOR) {
@@ -567,6 +576,11 @@ impl Node {
         if self.allows(packet.source()) {
             self.trust(packet.source());
             self.answer_gather(path, packet, group, limit)?;
+        } else {
+            self.trace_messages(
+                self.trace
+                    .network_access_denied(self.network.id, path, packet),
+            );
         }
         Ok(())
     }
@@ -638,7 +652,20 @@ impl Node {
         let group = read_group(&mut input)?;
         let ether_type = input.u16()?;
         let cfg = self.network.config.clone().ok_or(NOT_READY)?;
+        let frame = Frame {
+            network_id: id,
+            source,
+            destination: group.mac,
+            ether_type,
+            payload: input.rest().to_vec(),
+        };
         if cfg.link.multicast_limit == 0 {
+            self.trace_messages(self.trace.incoming_frame_drop(
+                &frame,
+                path,
+                packet,
+                "multicast disabled",
+            ));
             return Ok(true);
         }
         self.trust(address);
@@ -651,25 +678,39 @@ impl Node {
             || source.is_multicast()
             || source == Mac::for_address(self.address(), id)
         {
+            let reason = if !group.mac.is_multicast() {
+                "destination not multicast"
+            } else {
+                "invalid source MAC"
+            };
+            self.trace_messages(self.trace.invalid_packet(path, packet.bytes(), reason));
             return Ok(true);
         }
         if source != expected {
             if !cfg.is_specialist(address, ACTIVE_BRIDGE) {
+                self.trace_messages(self.trace.incoming_frame_drop(
+                    &frame,
+                    path,
+                    packet,
+                    "bridging not allowed (remote)",
+                ));
                 return Ok(true);
             }
             self.learn_bridge(&cfg, source, address);
         }
-        let frame = Frame {
-            network_id: id,
-            source,
-            destination: group.mac,
-            ether_type,
-            payload: input.rest().to_vec(),
-        };
+
         if flags & 8 != 0 && cfg.is_specialist(self.address(), MULTICAST_REPLICATOR) {
             let _ = self.multicast_sender(address, group, frame.clone());
         }
-        let decision = self.frame_decision(&frame, address, true);
+        let decision = self.frame_decision(&frame, address, true, false);
+        if !decision.accepted() {
+            self.trace_messages(self.trace.incoming_frame_drop(
+                &frame,
+                path,
+                packet,
+                "filter blocked",
+            ));
+        }
         if decision.accepted() && self.effects(&decision, &frame, true)? {
             self.actions.push_back(Event::Frame(frame));
         }

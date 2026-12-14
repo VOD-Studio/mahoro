@@ -151,6 +151,11 @@ impl Node {
         self.network.retrying = false;
     }
     fn install(&mut self, config: Config) {
+        self.trace.set_network(
+            config.link.network_id,
+            config.remote_trace_target,
+            config.remote_trace_level,
+        );
         let config = Arc::new(config);
         self.network.config = Some(config.clone());
         self.network.credentials.sent.clear();
@@ -198,6 +203,7 @@ impl Node {
         packet.compress()?;
         let pending = self.request(&packet, None, 0, id);
         self.send(packet, Some(pending))?;
+        self.trace_messages(self.trace.network_config_request(id, target));
         self.network.last_request = Some(self.now);
         Ok(())
     }

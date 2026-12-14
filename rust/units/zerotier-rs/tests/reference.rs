@@ -695,6 +695,59 @@ fn pinned_leaf_accepts_encrypted_and_plain_hello_then_aes_echo_and_whois() {
         node.tick(now + Duration::from_secs(501));
         assert!(!node.online());
     }
+
+    // The IPv6-only ad-hoc network rejects IPv4. A configured trace
+    // receiver gets the rule decision followed by the egress drop.
+    use zerotier_rs::{
+        dictionary::Dictionary,
+        iplink::{Frame, FrameSender, Mac},
+        trace,
+    };
+    let mut node = Node::new(Options {
+        identity: Some(local.clone()),
+        planet: Some(planet),
+        remote_trace_target: root.address,
+        remote_trace_level: trace::RULES,
+        ..Default::default()
+    })
+    .unwrap();
+    let now = Instant::now();
+    node.tick(now);
+    for packet in exchange(drain(&mut node), false, 0) {
+        node.process(path, packet, now).unwrap();
+    }
+    let network_id = 0xff00_50ff_ff00_0000;
+    node.join(network_id).unwrap();
+    let _ = drain(&mut node);
+    let frame = Frame {
+        network_id,
+        source: Mac::for_address(local.address, network_id),
+        destination: Mac::for_address(root.address, network_id),
+        ether_type: 0x800,
+        payload: vec![0x45; 340],
+    };
+    assert!(node.send_frame(frame).is_err());
+    let keys = Keys::new(local.agree(&root).unwrap());
+    let mut events = Vec::new();
+    for wire in drain(&mut node) {
+        let mut packet = Packet::parse(hex::decode(&wire).unwrap()).unwrap();
+        packet.open(&keys, &root).unwrap();
+        packet.uncompress().unwrap();
+        assert_eq!(packet.verb(), verb::REMOTE_TRACE);
+        for record in trace::records(packet.payload()) {
+            let entry = Dictionary::parse(record).unwrap();
+            assert_eq!(entry.uint("networkId", 0), network_id);
+            assert_eq!(entry.uint("frameLength", 0), 340);
+            if entry.get("event") == b"2006" {
+                assert_eq!(entry.uint("filterResult", 1), 0);
+                assert_eq!(entry.get("frameData"), [0x45; 256]);
+            } else {
+                assert_eq!(entry.get("reason"), b"filter blocked");
+            }
+            events.push(entry.get("event").to_vec());
+        }
+    }
+    assert_eq!(events, [b"2006", b"2000"]);
 }
 
 #[test]

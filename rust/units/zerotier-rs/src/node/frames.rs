@@ -38,10 +38,17 @@ pub(super) fn shuffle<T>(values: &mut [T]) {
 }
 
 impl Node {
-    pub(super) fn frame_decision(&self, frame: &Frame, address: u64, inbound: bool) -> Decision {
+    pub(super) fn frame_decision(
+        &mut self,
+        frame: &Frame,
+        address: u64,
+        inbound: bool,
+        replicated: bool,
+    ) -> Decision {
         let cfg = self.network.config.as_ref().unwrap();
         let remote = self.network.credentials.members.get(&address);
         let ctx = Context {
+            trace: self.trace.rules_enabled(frame.network_id),
             inbound,
             source: if inbound { address } else { self.address() },
             destination: if inbound { self.address() } else { address },
@@ -59,7 +66,10 @@ impl Node {
             },
             ..Context::default()
         };
-        cfg.filter(frame, ctx)
+        let decision = cfg.filter(frame, ctx);
+        let messages = self.trace.network_filter(frame, ctx, replicated, &decision);
+        self.trace_messages(messages);
+        decision
     }
     pub(super) fn effects(
         &mut self,
@@ -88,8 +98,12 @@ impl Node {
         Ok(true)
     }
     pub(super) fn replicated(&mut self, destination: u64, frame: &Frame) -> Result<bool> {
-        let decision = self.frame_decision(frame, destination, false);
+        let decision = self.frame_decision(frame, destination, false, true);
         if !decision.accepted() {
+            self.trace_messages(
+                self.trace
+                    .outgoing_frame_drop(frame, "filter blocked (replication)"),
+            );
             return Ok(false);
         }
         if decision.redirect != 0 {
@@ -118,8 +132,9 @@ impl Node {
         } else {
             0
         };
-        let decision = self.frame_decision(&frame, target, false);
+        let decision = self.frame_decision(&frame, target, false, false);
         if !decision.accepted() {
+            self.trace_messages(self.trace.outgoing_frame_drop(&frame, "filter blocked"));
             return Err(REJECTED.into());
         }
         if !self.effects(&decision, &frame, false)? {
@@ -282,6 +297,10 @@ impl Node {
         Ok(false)
     }
     pub(super) fn need_credentials(&mut self, path: PathKey, packet: &Packet) {
+        self.trace_messages(
+            self.trace
+                .network_access_denied(self.network.id, path, packet),
+        );
         let mut payload = reply_header(packet);
         payload.push(6);
         payload.extend_from_slice(&self.network.id.to_be_bytes());
@@ -342,11 +361,17 @@ impl Node {
             if extended && (source.as_u64() == 0 || source.is_multicast() || source == local) {
                 return Ok(true);
             }
-            let decision = self.frame_decision(&frame, address, true);
+            let decision = self.frame_decision(&frame, address, true, false);
             if decision.accepted() {
                 if extended && !decision.super_accept {
                     if source != expected {
                         if !cfg.is_specialist(address, ACTIVE_BRIDGE) {
+                            self.trace_messages(self.trace.incoming_frame_drop(
+                                &frame,
+                                path,
+                                packet,
+                                "bridging not allowed (remote)",
+                            ));
                             return Ok(true);
                         }
                         self.learn_bridge(&cfg, source, address);
@@ -355,15 +380,34 @@ impl Node {
                         && !destination.is_multicast()
                         && !cfg.is_specialist(self.address(), ACTIVE_BRIDGE)
                     {
+                        self.trace_messages(self.trace.incoming_frame_drop(
+                            &frame,
+                            path,
+                            packet,
+                            "bridging not allowed (local)",
+                        ));
                         return Ok(true);
                     }
                     if destination.is_multicast() && cfg.link.multicast_limit == 0 {
+                        self.trace_messages(self.trace.incoming_frame_drop(
+                            &frame,
+                            path,
+                            packet,
+                            "multicast disabled",
+                        ));
                         return Ok(true);
                     }
                 }
                 if self.effects(&decision, &frame, true)? {
                     self.actions.push_back(Event::Frame(frame));
                 }
+            } else {
+                self.trace_messages(self.trace.incoming_frame_drop(
+                    &frame,
+                    path,
+                    packet,
+                    "filter blocked",
+                ));
             }
         }
         if flags & 16 != 0 {

@@ -240,8 +240,20 @@ impl Node {
         while input.remaining() > 0 && input.rest()[0] != 0 {
             let value = Membership::read(&mut input)?;
             if value.network_id() == self.network.id {
+                let record = crate::trace::Credential {
+                    kind: MEMBERSHIP,
+                    id: 0,
+                    timestamp: value.timestamp(),
+                    issued_to: value.issued_to(),
+                    info: None,
+                };
                 match self.membership(value) {
-                    Ok(valid) => trusted |= valid,
+                    Ok(true) => trusted = true,
+                    Ok(false) => self.trace_messages(self.trace.credential_rejected(
+                        self.network.id,
+                        record,
+                        INVALID,
+                    )),
                     Err(id) => {
                         missing.insert(id);
                     }
@@ -271,8 +283,31 @@ impl Node {
                         if value.network_id != self.network.id {
                             continue;
                         }
+                        let record = crate::trace::Credential {
+                            kind,
+                            id: value.id,
+                            timestamp: value.timestamp,
+                            issued_to: value.issued_to(),
+                            info: match value.claim {
+                                Claim::Tag(v) => Some(u64::from(v)),
+                                _ => None,
+                            },
+                        };
                         match self.claim(source, value) {
-                            Ok(valid) => trusted |= valid,
+                            Ok(true) => trusted = true,
+                            Ok(false) if kind == REVOCATION => {
+                                self.trace_messages(self.trace.revocation_rejected(
+                                    self.network.id,
+                                    record.id,
+                                    record.issued_to,
+                                    INVALID,
+                                ))
+                            }
+                            Ok(false) => self.trace_messages(self.trace.credential_rejected(
+                                self.network.id,
+                                record,
+                                INVALID,
+                            )),
                             Err(id) => {
                                 missing.insert(id);
                             }
