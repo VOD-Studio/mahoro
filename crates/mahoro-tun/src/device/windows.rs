@@ -6,6 +6,8 @@ use ipnet::IpNet;
 use md5::{Digest, Md5};
 
 #[cfg(windows)]
+pub(super) mod dns;
+#[cfg(windows)]
 pub(super) mod network;
 #[cfg(windows)]
 pub(super) mod strict;

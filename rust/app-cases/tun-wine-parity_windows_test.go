@@ -80,3 +80,30 @@ func TestMissingWintun(t *testing.T) {
 		})
 	}
 }
+
+// The Wintun configuration writes each configured family separately. Use
+// mixed-order addresses to verify that filtering preserves each family's order.
+func TestWindowsDNSFamilies(t *testing.T) {
+	addr, prefix := netip.MustParseAddr, netip.MustParsePrefix
+	dns := []netip.Addr{addr("fd00:4321::2"), addr("198.19.253.2"), addr("fd00:4321::3")}
+	for _, v4 := range []bool{true, false} {
+		for _, v6 := range []bool{true, false} {
+			opt := tun.Options{DNSServers: dns}
+			var want4, want6 []netip.Addr
+			if v4 {
+				opt.Inet4Address = []netip.Prefix{prefix("198.19.253.1/30")}
+				want4 = []netip.Addr{dns[1]}
+			}
+			if v6 {
+				opt.Inet6Address = []netip.Prefix{prefix("fd00:4321::1/126")}
+				want6 = []netip.Addr{dns[0], dns[2]}
+			}
+			if got, err := opt.Inet4DNSAddress(); err != nil || !reflect.DeepEqual(got, want4) {
+				t.Fatalf("v4=%v v6=%v IPv4 DNS: got %v %v, want %v", v4, v6, got, err, want4)
+			}
+			if got, err := opt.Inet6DNSAddress(); err != nil || !reflect.DeepEqual(got, want6) {
+				t.Fatalf("v4=%v v6=%v IPv6 DNS: got %v %v, want %v", v4, v6, got, err, want6)
+			}
+		}
+	}
+}

@@ -447,7 +447,7 @@ impl TunRuntime {
         if let Some(routing) = self.routing {
             routing.close().await;
         }
-        #[cfg(any(target_os = "macos", target_os = "ios", windows))]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         drop(self.routing);
         #[cfg(any(
             target_os = "linux",
@@ -460,6 +460,10 @@ impl TunRuntime {
             monitor.close().await;
         }
         self.listener.close().await;
+        // The Windows route guard holds the last adapter handle. Release
+        // it before removing the filtering session and flushing cached DNS.
+        #[cfg(windows)]
+        drop(self.routing);
     }
 }
 

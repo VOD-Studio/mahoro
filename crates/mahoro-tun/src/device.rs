@@ -69,6 +69,8 @@ pub struct InstalledRoutes {
     routes: Vec<(IpNet, IpAddr)>,
     #[cfg(windows)]
     strict: Option<windows::strict::StrictRoutes>,
+    #[cfg(windows)]
+    dns_cache: Option<windows::dns::ResolverCache>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios", windows))]
@@ -200,6 +202,8 @@ impl TunDevice {
             routes: Vec::with_capacity(routes.len()),
             #[cfg(windows)]
             strict: None,
+            #[cfg(windows)]
+            dns_cache: None,
         };
         for (prefix, gateway) in routes {
             self.device
