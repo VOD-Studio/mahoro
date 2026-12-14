@@ -208,3 +208,28 @@ fn physical_fragmentation_matches_go_and_reassembles_in_reverse_order() {
         assert_eq!(received.unwrap().data, data);
     }
 }
+
+#[test]
+#[ignore = "requires the pinned Go fixture"]
+fn world_updates_require_the_expected_signature_and_timestamp() {
+    use zerotier_rs::world::World;
+    let result = reference(&json!({"Case":"world"}));
+    assert_eq!(
+        hex::encode(World::default_planet().unwrap().serialize(false).unwrap()),
+        result["earth"]
+    );
+    for name in ["planet", "moon"] {
+        let bytes = hex::decode(result[name].as_str().unwrap()).unwrap();
+        let (current, consumed) = World::parse(&bytes).unwrap();
+        current.validate_roots().unwrap();
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(current.serialize(false).unwrap(), bytes);
+        assert_eq!(World::planet(&bytes).is_ok(), name == "planet");
+        let bytes = hex::decode(result[format!("{name}_update")].as_str().unwrap()).unwrap();
+        let (mut update, _) = World::parse(&bytes).unwrap();
+        assert!(current.accepts(&update));
+        assert!(!update.accepts(&current));
+        update.signature[4] ^= 1;
+        assert!(!current.accepts(&update));
+    }
+}

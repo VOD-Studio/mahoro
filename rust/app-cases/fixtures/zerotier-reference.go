@@ -4,6 +4,7 @@ package main
 import (
 	"encoding/hex"
 	"encoding/json"
+	"net/netip"
 	"os"
 
 	zt "github.com/metacubex/zerotier-go"
@@ -30,8 +31,8 @@ func identity(text string) zt.Identity {
 
 func main() {
 	var request struct {
-		Local, Peer, Message string
-		Fragments            []struct {
+		Local, Peer, Message, Case string
+		Fragments                  []struct {
 			Data string
 			MTU  int
 		}
@@ -53,6 +54,28 @@ func main() {
 		"public": local.PublicString(), "wire": hex.EncodeToString(local.AppendBinary(nil, true)),
 		"public_wire": hex.EncodeToString(local.AppendBinary(nil, false)),
 		"agreement":   hex.EncodeToString(key[:]), "signature": hex.EncodeToString(signature[:]),
+	}
+	if request.Case == "world" {
+		builtin, err := zt.DefaultPlanet()
+		check(err)
+		encoded, err := builtin.Serialize()
+		check(err)
+		results["earth"] = hex.EncodeToString(encoded)
+		for name, kind := range map[string]zt.WorldType{"planet": zt.WorldTypePlanet, "moon": zt.WorldTypeMoon} {
+			world := zt.World{Type: kind, ID: 20261214, Timestamp: 1, UpdatesMustBeSignedBy: local.PublicKey(),
+				Roots: []zt.WorldRoot{{Identity: peer, Endpoints: []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:9988"), netip.MustParseAddrPort("[::1]:9988")}}}}
+			encoded, err := world.Serialize()
+			check(err)
+			results[name] = hex.EncodeToString(encoded)
+			world.Timestamp++
+			signed, err := world.AppendTo(nil, true)
+			check(err)
+			world.Signature, err = local.Sign(signed)
+			check(err)
+			update, err := world.Serialize()
+			check(err)
+			results[name+"_update"] = hex.EncodeToString(update)
+		}
 	}
 	packets := make([]map[string]string, 0, len(request.Packets))
 	for _, entry := range request.Packets {
