@@ -10,13 +10,14 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
+use futures_util::StreamExt as _;
 use h2::client::ResponseFuture;
 use h2::{RecvStream, SendStream, server};
 use http::header::{CONTENT_TYPE, TE, USER_AGENT, X_CONTENT_TYPE_OPTIONS};
 use http::{
     HeaderMap, HeaderValue, Method, Request, Response as HttpResponse, StatusCode, Uri, Version,
 };
-use http_body_util::BodyExt as _;
+use http_body_util::{BodyExt as _, Empty, StreamBody};
 use hyper::body::Incoming;
 use percent_encoding::percent_decode_str;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
@@ -355,7 +356,7 @@ fn response<B>(body: B) -> HttpResponse<B> {
 
 /// Serves a Gun call on an HTTP connection shared with another protocol.
 /// The caller checks the request path, method and content type first.
-pub fn handle_http_request<F, Fut>(
+pub async fn handle_http_request<F, Fut>(
     request: Request<Incoming>,
     handler: F,
 ) -> HttpResponse<ResponseBody>
@@ -363,14 +364,24 @@ where
     F: FnOnce(HttpGrpcStream) -> Fut,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let (body, response_body) = ServerStream::from_body(request.into_body());
+    let http1 = matches!(request.version(), Version::HTTP_10 | Version::HTTP_11);
+    let (body, mut response_body) = ServerStream::from_body(request.into_body());
     let stream = HttpGrpcStream {
         body,
         header: MessageHeader::default(),
         remaining: 0,
     };
     tokio::spawn(handler(stream));
-    response(response_body.boxed_unsync())
+    if !http1 {
+        return response(response_body.boxed_unsync());
+    }
+    // net/http buffers the status until Gun flushes its first write. A handler
+    // that finishes without writing responds with Content-Length: 0 instead.
+    let Some(first) = response_body.frame().await else {
+        return response(Empty::new().map_err(|never| match never {}).boxed_unsync());
+    };
+    let frames = futures_util::stream::iter([first]).chain(response_body.into_stream());
+    response(StreamBody::new(frames).boxed_unsync())
 }
 
 /// Gun framing over a request and response body managed by the shared HTTP server.

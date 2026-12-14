@@ -72,7 +72,8 @@ impl SharedHttp {
             let service = self.clone();
             return grpc::handle_http_request(request, |stream| async move {
                 let _ = service.handle(stream, Some(Carrier::vless_grpc())).await;
-            });
+            })
+            .await;
         }
         let response = match (&self.websocket, upgrade) {
             (Some(route), Some(pending)) => web_upgrade::respond_http1(&request, route, pending),

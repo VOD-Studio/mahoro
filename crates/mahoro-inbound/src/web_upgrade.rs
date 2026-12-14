@@ -5,14 +5,14 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::alphabet;
 use base64::engine::general_purpose::{GeneralPurpose, NO_PAD};
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{
     ALLOW, CONNECTION, CONTENT_TYPE, HOST, HeaderValue, LOCATION, SEC_WEBSOCKET_ACCEPT,
@@ -23,42 +23,106 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use mahoro_transport::grpc::{self, GrpcStream};
+use mahoro_transport::grpc;
 use mahoro_transport::sing_mux::MuxStream;
 use mahoro_transport::ws::{WsStream, compute_mihomo_ws_accept};
 use percent_encoding::percent_decode_str;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::timeout;
 
-use crate::PrefixedStream;
+use crate::brutal::Carrier;
+use crate::{CurrentTunnel, PrefixedStream, ProxyConnection, ProxyRoute};
 
 pub struct ProxyHttpOptions<'a> {
     pub websocket_path: &'a str,
     pub grpc_service: &'a str,
 }
 
-pub(crate) enum ProxyHttp<IO> {
-    Grpc(PrefixedStream<IO>),
-    Upgrade(ProxyUpgrade),
+pub(crate) trait HttpListener: Send + Sync + 'static {
+    fn grpc_carrier() -> Carrier {
+        Carrier::grpc()
+    }
+
+    fn handle_stream(
+        &self,
+        stream: impl MuxStream,
+        connection: ProxyConnection,
+        route: ProxyRoute<'_>,
+        current_tunnel: CurrentTunnel,
+    ) -> impl Future<Output = io::Result<()>> + Send;
 }
 
-pub(crate) async fn serve_grpc<IO, Handle, Task>(
-    io: IO,
+// A single HTTP connection can carry several Gun requests. Resolve the current
+// tunnel for each logical stream, including requests after a routing reload.
+struct GunService<L> {
+    listener: Arc<L>,
+    connection: ProxyConnection,
+    current_tunnel: CurrentTunnel,
+    name: Box<str>,
+    rule: Box<str>,
+    proxy: Box<str>,
+}
+
+impl<L: HttpListener> GunService<L> {
+    fn new(
+        listener: &Arc<L>,
+        mut connection: ProxyConnection,
+        route: ProxyRoute<'_>,
+        current_tunnel: CurrentTunnel,
+    ) -> Arc<Self> {
+        connection.brutal = L::grpc_carrier();
+        Arc::new(Self {
+            listener: listener.clone(),
+            connection,
+            current_tunnel,
+            name: route.name.into(),
+            rule: route.rule.into(),
+            proxy: route.proxy.into(),
+        })
+    }
+
+    async fn handle(self: Arc<Self>, stream: impl MuxStream) {
+        let route = ProxyRoute {
+            name: &self.name,
+            rule: &self.rule,
+            proxy: &self.proxy,
+        };
+        let _ = self
+            .listener
+            .handle_stream(
+                stream,
+                self.connection.clone(),
+                route,
+                self.current_tunnel.clone(),
+            )
+            .await;
+    }
+}
+
+pub(crate) async fn serve_grpc<L: HttpListener>(
+    listener: &Arc<L>,
+    io: impl MuxStream,
+    connection: ProxyConnection,
+    route: ProxyRoute<'_>,
+    current_tunnel: CurrentTunnel,
     options: ProxyHttpOptions<'_>,
-    http2_alpn: bool,
-    handle: Handle,
-) -> io::Result<()>
-where
-    IO: MuxStream,
-    Handle: Fn(GrpcStream) -> Task,
-    Task: Future<Output = ()> + Send + 'static,
-{
-    let route = (!options.websocket_path.is_empty())
+) -> io::Result<()> {
+    let websocket = (!options.websocket_path.is_empty())
         .then(|| Pattern::parse(options.websocket_path))
         .transpose()?;
-    grpc::serve_grpc_with_fallback(io, options.grpc_service, http2_alpn, handle, |request| {
-        route.as_ref().map(|route| respond_http2(request, route))
-    })
+    let http2_alpn = connection.http2_alpn;
+    let service = GunService::new(listener, connection, route, current_tunnel);
+    grpc::serve_grpc_with_fallback(
+        io,
+        options.grpc_service,
+        http2_alpn,
+        |stream| service.clone().handle(stream),
+        |request| {
+            websocket
+                .as_ref()
+                .map(|route| respond_http2(request, route))
+        },
+    )
     .await
 }
 
@@ -117,45 +181,53 @@ impl AsyncWrite for ProxyUpgrade {
     }
 }
 
-pub(crate) async fn accept<IO>(
-    mut io: IO,
-    options: &ProxyHttpOptions<'_>,
-    http2_alpn: bool,
-) -> io::Result<Option<ProxyHttp<IO>>>
-where
-    IO: MuxStream + 'static,
-{
+pub(crate) async fn serve<L: HttpListener>(
+    listener: &Arc<L>,
+    mut io: impl MuxStream + 'static,
+    connection: ProxyConnection,
+    route: ProxyRoute<'_>,
+    current_tunnel: CurrentTunnel,
+    options: ProxyHttpOptions<'_>,
+) -> io::Result<()> {
     let (h2, prefix) = if options.websocket_path.is_empty() {
         (true, Vec::new())
     } else if options.grpc_service.is_empty() {
         (false, Vec::new())
-    } else if http2_alpn {
+    } else if connection.http2_alpn {
         (true, Vec::new())
     } else {
         grpc::peek_http2(&mut io).await?
     };
     let stream = PrefixedStream::new(prefix, io);
     if h2 {
-        Ok(Some(ProxyHttp::Grpc(stream)))
-    } else {
-        serve(stream, options.websocket_path)
-            .await
-            .map(|upgrade| upgrade.map(ProxyHttp::Upgrade))
+        return serve_grpc(listener, stream, connection, route, current_tunnel, options).await;
     }
-}
-
-async fn serve(io: impl MuxStream + 'static, pattern: &str) -> io::Result<Option<ProxyUpgrade>> {
-    let route = Pattern::parse(pattern)?;
+    let websocket = Pattern::parse(options.websocket_path)?;
+    let gun = (!options.grpc_service.is_empty()).then(|| {
+        (
+            grpc::service_path(options.grpc_service),
+            GunService::new(listener, connection.clone(), route, current_tunnel.clone()),
+        )
+    });
     let upgrade = Mutex::new(None);
-    // Mihomo hijacks the connection on a matched route even without an Upgrade header.
+    // Gun wraps the WebSocket handler and checks the request, not the HTTP version.
+    // Mihomo hijacks the connection on a matched WebSocket route even without Upgrade.
     let http1::Parts { io, read_buf, .. } = http1::Builder::new()
         .timer(TokioTimer::new())
         .keep_alive_read_timeout(Duration::from_secs(30), 4)
         .serve_connection(
-            TokioIo::new(io),
-            service_fn(|request| {
-                let (route, upgrade) = (&route, &upgrade);
-                async move { Ok::<_, Infallible>(respond_http1(&request, route, upgrade)) }
+            TokioIo::new(stream),
+            service_fn(|request| async {
+                let response = if let Some((path, service)) = &gun
+                    && grpc::matches_request(&request, path)
+                {
+                    grpc::handle_http_request(request, |stream| service.clone().handle(stream))
+                        .await
+                } else {
+                    respond_http1(&request, &websocket, &upgrade)
+                        .map(|body| body.map_err(|never| match never {}).boxed_unsync())
+                };
+                Ok::<_, Infallible>(response)
             }),
         )
         .without_shutdown()
@@ -163,10 +235,14 @@ async fn serve(io: impl MuxStream + 'static, pattern: &str) -> io::Result<Option
         .map_err(io::Error::other)?;
     let mut io = io.into_inner();
     let Some(pending) = upgrade.into_inner().unwrap() else {
-        io.shutdown().await?;
-        return Ok(None);
+        return io.shutdown().await;
     };
-    Ok(Some(upgraded(io, read_buf, pending)))
+    let mut stream = upgraded(io, read_buf, pending);
+    let result = listener
+        .handle_stream(&mut stream, connection, route, current_tunnel)
+        .await;
+    stream.finish().await;
+    result
 }
 
 pub(crate) fn upgraded(
@@ -449,4 +525,80 @@ fn clean_path(path: &str) -> String {
         clean.push('/');
     }
     clean
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, duplex};
+
+    use super::*;
+
+    struct GunEcho;
+
+    impl HttpListener for GunEcho {
+        async fn handle_stream(
+            &self,
+            mut stream: impl MuxStream,
+            connection: ProxyConnection,
+            route: ProxyRoute<'_>,
+            _: CurrentTunnel,
+        ) -> io::Result<()> {
+            assert_eq!(route.name, "fixture");
+            assert!(matches!(
+                connection.brutal,
+                Carrier::Nested {
+                    top: "*gun.Conn",
+                    ..
+                }
+            ));
+            if stream.read_u8().await? == b'X' {
+                stream.write_all(b"Y").await?;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http1_gun_waits_for_first_write_or_handler_return() {
+        for message in *b"XZ" {
+            let (mut client, server) = duplex(2048);
+            let task = tokio::spawn(async move {
+                let addr = "127.0.0.1:1234".parse().unwrap();
+                serve(
+                    &Arc::new(GunEcho),
+                    server,
+                    ProxyConnection::new(addr, addr, None),
+                    "fixture".into(),
+                    Arc::new(|| unreachable!()),
+                    ProxyHttpOptions {
+                        websocket_path: "GET /socket",
+                        grpc_service: "Gun",
+                    },
+                )
+                .await
+            });
+            client.write_all(
+                b"POST /Gun/Tun HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/grpc\r\nContent-Length: 8\r\nConnection: close\r\n\r\n\x00\x00\x00\x00\x03\x0a\x01",
+            ).await.unwrap();
+            assert!(
+                timeout(Duration::from_secs(1), client.read_u8())
+                    .await
+                    .is_err()
+            );
+            client.write_u8(message).await.unwrap();
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            task.await.unwrap().unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+            if message == b'X' {
+                assert!(response.ends_with(b"\r\n8\r\n\x00\x00\x00\x00\x03\x0a\x01Y\r\n0\r\n\r\n"));
+            } else {
+                assert!(
+                    String::from_utf8(response)
+                        .unwrap()
+                        .contains("\r\ncontent-length: 0\r\n")
+                );
+            }
+        }
+    }
 }

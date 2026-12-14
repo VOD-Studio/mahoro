@@ -27,7 +27,7 @@ use tokio::sync::mpsc;
 use crate::brutal::Carrier;
 use crate::socks::socks_addr_to_metadata;
 use crate::udp::FramedIngress;
-use crate::web_upgrade::{self, ProxyHttp};
+use crate::web_upgrade;
 use crate::{CurrentTunnel, ProxyConnection, ProxyRoute};
 pub use crate::{ProxyConnection as TrojanConnection, ProxyHttpOptions as TrojanHttpOptions};
 
@@ -69,51 +69,19 @@ pub async fn handle_trojan_http<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    match web_upgrade::accept(stream, &options, connection.http2_alpn).await? {
-        Some(ProxyHttp::Grpc(stream)) => {
-            handle_trojan_grpc(stream, connection, route, auth, current_tunnel, options).await
-        }
-        Some(ProxyHttp::Upgrade(mut stream)) => {
-            let result =
-                handle_trojan_route_current(&mut stream, connection, route, &auth, current_tunnel)
-                    .await;
-            stream.finish().await;
-            result
-        }
-        None => Ok(()),
-    }
+    web_upgrade::serve(&auth, stream, connection, route, current_tunnel, options).await
 }
 
-async fn handle_trojan_grpc<IO>(
-    stream: IO,
-    mut connection: TrojanConnection,
-    route: ProxyRoute<'_>,
-    auth: Arc<TrojanUsers>,
-    current_tunnel: CurrentTunnel,
-    options: TrojanHttpOptions<'_>,
-) -> io::Result<()>
-where
-    IO: AsyncRead + AsyncWrite + Unpin + Send,
-{
-    let name: Arc<str> = Arc::from(route.name);
-    let rule: Arc<str> = Arc::from(route.rule);
-    let proxy: Arc<str> = Arc::from(route.proxy);
-    connection.brutal = Carrier::grpc();
-    web_upgrade::serve_grpc(stream, options, connection.http2_alpn, move |stream| {
-        let (name, rule, proxy) = (name.clone(), rule.clone(), proxy.clone());
-        let (auth, current_tunnel) = (auth.clone(), current_tunnel.clone());
-        let connection = connection.clone();
-        async move {
-            let route = ProxyRoute {
-                name: &name,
-                rule: &rule,
-                proxy: &proxy,
-            };
-            let _ =
-                handle_trojan_route_current(stream, connection, route, &auth, current_tunnel).await;
-        }
-    })
-    .await
+impl web_upgrade::HttpListener for TrojanUsers {
+    async fn handle_stream(
+        &self,
+        stream: impl MuxStream,
+        connection: ProxyConnection,
+        route: ProxyRoute<'_>,
+        current_tunnel: CurrentTunnel,
+    ) -> io::Result<()> {
+        handle_trojan_route_current(stream, connection, route, self, current_tunnel).await
+    }
 }
 
 /// Each listener authenticates by password and records the associated username.

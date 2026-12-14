@@ -23,7 +23,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use crate::brutal::Carrier;
 use crate::socks::socks_addr_to_metadata;
 use crate::trojan::{relay_fixed_udp, relay_sing_tcp_with_routes, relay_vmess_mux_with_routes};
-use crate::web_upgrade::{self, ProxyHttp};
+use crate::web_upgrade;
 use crate::{ProxyConnection, ProxyHttpOptions, ProxyRoute};
 
 pub use crate::CurrentTunnel;
@@ -33,6 +33,29 @@ pub struct VlessService {
     decryption: Option<Arc<VlessDecryptionServer>>,
     mux: MuxOptions,
     xhttp: Option<xhttp::Server>,
+}
+
+impl web_upgrade::HttpListener for VlessService {
+    fn grpc_carrier() -> Carrier {
+        Carrier::vless_grpc()
+    }
+
+    async fn handle_stream(
+        &self,
+        stream: impl MuxStream,
+        connection: ProxyConnection,
+        route: ProxyRoute<'_>,
+        current_tunnel: CurrentTunnel,
+    ) -> io::Result<()> {
+        self.handle_tcp_current(
+            stream,
+            connection,
+            route,
+            current_tunnel.as_ref(),
+            current_tunnel.clone(),
+        )
+        .await
+    }
 }
 
 impl VlessService {
@@ -149,26 +172,7 @@ impl VlessService {
         current_tunnel: CurrentTunnel,
         options: ProxyHttpOptions<'_>,
     ) -> io::Result<()> {
-        match web_upgrade::accept(stream, &options, connection.http2_alpn).await? {
-            Some(ProxyHttp::Grpc(stream)) => {
-                self.handle_grpc_with_http(stream, connection, route, current_tunnel, options)
-                    .await
-            }
-            Some(ProxyHttp::Upgrade(mut stream)) => {
-                let result = self
-                    .handle_tcp_current(
-                        &mut stream,
-                        connection,
-                        route,
-                        current_tunnel.as_ref(),
-                        current_tunnel.clone(),
-                    )
-                    .await;
-                stream.finish().await;
-                result
-            }
-            None => Ok(()),
-        }
+        web_upgrade::serve(self, stream, connection, route, current_tunnel, options).await
     }
 
     pub async fn handle_grpc(
@@ -183,49 +187,14 @@ impl VlessService {
             websocket_path: "",
             grpc_service: service,
         };
-        self.handle_grpc_with_http(
+        web_upgrade::serve_grpc(
+            self,
             stream,
             connection,
             route,
             Arc::new(move || tunnel.clone()),
             options,
         )
-        .await
-    }
-
-    async fn handle_grpc_with_http(
-        self: &Arc<Self>,
-        stream: impl MuxStream,
-        mut connection: ProxyConnection,
-        route: ProxyRoute<'_>,
-        current_tunnel: CurrentTunnel,
-        options: ProxyHttpOptions<'_>,
-    ) -> io::Result<()> {
-        let name: Arc<str> = Arc::from(route.name);
-        let rule: Arc<str> = Arc::from(route.rule);
-        let proxy: Arc<str> = Arc::from(route.proxy);
-        connection.brutal = Carrier::vless_grpc();
-        web_upgrade::serve_grpc(stream, options, connection.http2_alpn, move |stream| {
-            let (name, rule, proxy) = (name.clone(), rule.clone(), proxy.clone());
-            let (listener, current_tunnel, connection) =
-                (self.clone(), current_tunnel.clone(), connection.clone());
-            async move {
-                let route = ProxyRoute {
-                    name: &name,
-                    rule: &rule,
-                    proxy: &proxy,
-                };
-                let _ = listener
-                    .handle_tcp_current(
-                        stream,
-                        connection,
-                        route,
-                        current_tunnel.as_ref(),
-                        current_tunnel.clone(),
-                    )
-                    .await;
-            }
-        })
         .await
     }
 
