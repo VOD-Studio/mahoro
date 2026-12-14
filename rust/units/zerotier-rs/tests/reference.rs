@@ -299,3 +299,77 @@ fn controller_credentials_verify_and_reject_modified_claims() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires pinned local zerotier-reference fixture"]
+fn network_config_interoperates_with_legacy_and_signed_fragmented_updates() {
+    use zerotier_rs::{
+        config::{ACTIVE_BRIDGE, Config, request},
+        config_updates::{Change, Updates},
+    };
+    let fixture = reference(&json!({"Case":"config"}));
+    let issuer = Identity::parse(fixture["public"].as_str().unwrap()).unwrap();
+    let member = Identity::parse(fixture["peer"].as_str().unwrap()).unwrap();
+    let encoded = &fixture["config"];
+    let bytes = |key: &str| hex::decode(encoded[key].as_str().unwrap()).unwrap();
+    let network = (issuer.address << 24) | 42;
+    let now = std::time::Instant::now();
+    let mut updates = Updates::default();
+    let mut part = bytes("chunk1");
+    let receive = |updates: &mut Updates, payload: &[u8]| {
+        updates.receive(network, 1, member.address, payload, Some(&issuer), now)
+    };
+    assert_eq!(
+        receive(&mut updates, &part).unwrap(),
+        Change {
+            propagate: true,
+            complete: None
+        }
+    );
+    assert_eq!(receive(&mut updates, &part).unwrap(), Change::default());
+    part[20] ^= 1;
+    assert!(receive(&mut updates, &part).is_err());
+    assert_eq!(
+        receive(&mut updates, &bytes("chunk0")).unwrap(),
+        Change {
+            propagate: true,
+            complete: Some(123)
+        }
+    );
+    let data = updates.data(123).unwrap();
+    assert_eq!(data, bytes("dictionary"));
+    let config = Config::parse(data).unwrap();
+    let old = Config::parse(encoded["legacy"].as_str().unwrap().as_bytes()).unwrap();
+    assert!(old.managed_addresses_equal(&config));
+    assert_eq!(old.rules.len(), 4);
+    assert!(old.is_specialist(0x1234567890, ACTIVE_BRIDGE));
+    assert_eq!(old.membership, config.membership);
+    assert_eq!(old.link.flags, 6);
+    assert_eq!(config.dns_domain, "private.invalid");
+    assert_eq!(config.dns_servers[0].to_string(), "[2001:db8::53]:5353");
+    assert_eq!(config.name, "a=b\nc");
+    assert_eq!(config.authentication.provider, "default");
+    assert_eq!(config.link.mtu, 1280);
+    assert_eq!(config.link.routes[0].target.to_string(), "0.0.0.0/0");
+    assert_eq!(config.link.routes[0].metric, 2);
+    assert!(config.for_node(network, member.address));
+    assert_eq!(
+        config.verify(|id| (id == issuer.address).then_some(&issuer)),
+        Err(member.address)
+    );
+    assert_eq!(
+        config.verify(|id| Some(if id == issuer.address {
+            &issuer
+        } else {
+            &member
+        })),
+        Ok(true)
+    );
+    let payload = request(network, Some(&config)).unwrap();
+    assert_eq!(&payload[10..payload.len() - 16], bytes("metadata"));
+    updates.finish(123, true);
+    assert_eq!(
+        receive(&mut updates, &bytes("chunk0")).unwrap(),
+        Change::default()
+    );
+}

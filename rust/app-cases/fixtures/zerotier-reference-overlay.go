@@ -63,3 +63,60 @@ func MahoroCredentials(issuer, member Identity) map[string]string {
 	return map[string]string{"membership": hex.EncodeToString(com.Bytes()), "legacy": legacy, "tag": hex.EncodeToString(tag.appendBinary(nil)),
 		"ownership": hex.EncodeToString(coo.appendBinary(nil)), "revocation": hex.EncodeToString(rev.appendBinary(nil)), "capability": hex.EncodeToString(cap.appendBinary(nil))}
 }
+
+func MahoroConfig(issuer, member Identity) map[string]string {
+	raw := MahoroCredentials(issuer, member)
+	nwid := (issuer.Address().Uint64() << 24) | 42
+	var data []byte
+	for key, value := range map[string]uint64{"nwid": nwid, "v": 7, "ts": 100, "r": 23, "id": member.Address().Uint64(), "mtu": 1200, "ml": 45, "ctmd": 90, "ssov": 1, "f": 6} {
+		data, _ = appendDictionaryUint(data, key, value)
+	}
+	for key, name := range map[string]string{"C": "membership", "COO": "ownership", "CAP": "capability", "TAG": "tag"} {
+		value, _ := hex.DecodeString(raw[name])
+		data, _ = appendDictionaryEntry(data, key, value)
+	}
+	assigned := appendInetAddress(nil, netip.MustParseAddrPort("192.0.2.10:24"))
+	assigned = appendInetAddress(assigned, netip.MustParseAddrPort("[2001:db8::10]:64"))
+	data, _ = appendDictionaryEntry(data, "I", assigned)
+	route := appendInetAddress([]byte{0}, netip.MustParseAddrPort("192.0.2.1:0"))
+	data, _ = appendDictionaryEntry(data, "RT", append(route, 0, 1, 0, 2))
+	dns := make([]byte, 128)
+	copy(dns, "private.invalid")
+	dns = appendInetAddress(dns, netip.MustParseAddrPort("[2001:db8::53]:5353"))
+	data, _ = appendDictionaryEntry(data, "DNS", append(dns, 0, 0, 0))
+	data, _ = appendDictionaryEntry(data, "ssoe", []byte("1"))
+	data, _ = appendDictionaryEntry(data, "n", []byte("a=b\nc"))
+	data, _ = appendDictionaryEntry(data, "R", []byte{37, 2, 8, 0, 1, 0})
+	config, err := ParseNetworkConfig(data)
+	if err != nil || config.SSOProvider != "default" || config.MTU != 1280 || len(config.Assigned) != 2 || len(config.DNSServers) != 1 || len(config.Routes) != 1 || len(config.Tags) != 1 || len(config.Capabilities) != 1 {
+		panic("config")
+	}
+	result := map[string]string{"dictionary": hex.EncodeToString(data)}
+	meta, err := buildNetworkConfigMetadata()
+	if err != nil {
+		panic(err)
+	}
+	result["metadata"] = hex.EncodeToString(meta)
+	legacy := fmt.Sprintf("nwid=%016x\nid=%s\nv4s=192.0.2.0/24,192.0.2.10/24\nv6s=2001:db8::10/64\ncom=%s\net=800,86dd\nab=1234567890\neb=1", nwid, member.Address(), raw["legacy"])
+	config, err = ParseNetworkConfig([]byte(legacy))
+	if err != nil || len(config.Rules) != 4 || len(config.Assigned) != 2 || config.Flags != 6 {
+		panic("legacy")
+	}
+	result["legacy"] = legacy
+	for i, off := range []int{0, len(data) / 2} {
+		end := len(data)
+		if i == 0 {
+			end = len(data)/2 + 5
+		}
+		chunk := binary.BigEndian.AppendUint64(nil, nwid)
+		chunk = binary.BigEndian.AppendUint16(chunk, uint16(end-off))
+		chunk = append(chunk, data[off:end]...)
+		chunk = binary.BigEndian.AppendUint64(append(chunk, 1), 123)
+		chunk = binary.BigEndian.AppendUint32(chunk, uint32(len(data)))
+		chunk = binary.BigEndian.AppendUint32(chunk, uint32(off))
+		signature := mustSign(issuer, chunk)
+		chunk = append(chunk, 1, 0, SignatureSize)
+		result[fmt.Sprintf("chunk%d", i)] = hex.EncodeToString(append(chunk, signature[:]...))
+	}
+	return result
+}

@@ -58,6 +58,9 @@ func main() {
 	if request.Case == "credentials" {
 		results["credentials"] = zt.MahoroCredentials(local, peer)
 	}
+	if request.Case == "config" {
+		results["config"] = zt.MahoroConfig(local, peer)
+	}
 	if request.Case == "world" {
 		builtin, err := zt.DefaultPlanet()
 		check(err)

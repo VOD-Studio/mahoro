@@ -17,7 +17,7 @@ pub const TAG: u8 = 3;
 pub const OWNERSHIP: u8 = 4;
 pub const REVOCATION: u8 = 6;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Membership {
     raw: Arc<[u8]>,
     pub signed_by: u64,
@@ -382,3 +382,18 @@ impl Credential {
         }
     }
 }
+
+// Network equality disregards unrecognized extensions after all signatures.
+impl PartialEq for Credential {
+    fn eq(&self, other: &Self) -> bool {
+        fn core(value: &Credential) -> &[u8] {
+            let end = value
+                .signatures
+                .last()
+                .map_or(value.signed_len, |s| s.offset + 96);
+            &value.raw[..end]
+        }
+        self.kind() == other.kind() && core(self) == core(other)
+    }
+}
+impl Eq for Credential {}
