@@ -10,6 +10,7 @@ This Linux test re-execs in a private user/network namespace without default rou
 import argparse
 import contextlib
 import fcntl
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ import urllib.request
 CASES = Path(__file__).resolve().parent
 LOCAL_IP = "10.84.50.1"
 DOMAIN = "peers.mahoro.test"
+V6_PEER = "fd7a:115c:a1e0:84::1"
 SPLIT_DOMAIN = "split.mahoro.test"
 GLOBAL_DOMAIN = "global.mahoro.test"
 SEARCH_SPLIT_DOMAIN = "search.mahoro.test"
@@ -138,7 +140,7 @@ def stop(process):
 
 @contextlib.contextmanager
 def local_headscale(work, headscale, marker, socket_path, split=None, search_split=False,
-                    global_servers=None, magic_dns=True, extra_records=()):
+                    global_servers=None, magic_dns=True, extra_records=(), dual_control=False):
     directory = Path(tempfile.mkdtemp(prefix="headscale-", dir=work))
     print(f"Headscale runtime files at {directory}", flush=True)
     listen = port()
@@ -157,7 +159,7 @@ def local_headscale(work, headscale, marker, socket_path, split=None, search_spl
     )
     command(
         ["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
-         "-addext", f"subjectAltName=DNS:localhost,IP:127.0.0.1,IP:{LOCAL_IP}",
+         "-addext", f"subjectAltName=DNS:localhost,IP:127.0.0.1,IP:{LOCAL_IP},IP:::1,IP:fd53:ad00:f77::1",
          "-addext", "basicConstraints=critical,CA:false",
          "-addext", "extendedKeyUsage=serverAuth",
          "-keyout", private_key, "-out", request],
@@ -170,7 +172,7 @@ def local_headscale(work, headscale, marker, socket_path, split=None, search_spl
         **cert_options,
     )
     config = {
-        "server_url": url, "listen_addr": f"0.0.0.0:{listen}",
+        "server_url": url, "listen_addr": f"[::]:{listen}" if dual_control else f"0.0.0.0:{listen}",
         "tls_cert_path": str(cert), "tls_key_path": str(private_key),
         "grpc_listen_addr": f"127.0.0.1:{port('127.0.0.1')}", "metrics_listen_addr": "",
         "database": {"type": "sqlite", "sqlite": {"path": str(directory / "headscale.sqlite")}},
@@ -258,7 +260,7 @@ def config_checks(label, binary, app_home, config, env):
         (False, "interface-name", "probe-net"),
         (False, "accept-routes", True),
         (False, "exit-node", "seed"),
-        (False, "ip-version", "dual"),
+        (False, "tfo", True),
         (False, "control-url", "https://controlplane.tailscale.com"),
         (True, "routing-mark", 73),
         (True, "interface-name", "probe-net"),
@@ -541,8 +543,71 @@ def exercise_search_split(label, dns, logs):
           flush=True)
 
 
+def exercise_ipv6(label, binary, work, first, identity, environment, logs, preference):
+    controller = runpy.run_path(str(CASES / "controller-parity.py"))
+    vision = runpy.run_path(str(CASES / "vless-vision-parity.py"))
+    socks = runpy.run_path(str(CASES / "socks-udp-parity.py"))
+    control, mixed, dns, bootstrap = controller["free_ports"](4)
+    home = work / f"{label}-v6"
+    home.mkdir(mode=0o700)
+    fallback = home / "fallback.log"
+    env = dict(os.environ) | environment | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    # A pure IPv6 profile must also reach the control plane over IPv6.
+    origin = first[1].replace("127.0.0.1", "[::1]") if preference == "ipv6" else first[1]
+    proxy = {
+        "name": "IPv6", "type": "tailscale", "hostname": f"{label}-v6", "control-url": origin,
+        "auth-key": first[2].read_text().strip(), "state-dir": "v6-state", "udp": True,
+        "ip-version": preference, "accept-routes": False,
+    }
+    settings = {
+        "mixed-port": mixed, "mode": "rule", "log-level": "warning", "ipv6": True,
+        "proxies": [proxy], "rules": ["MATCH,IPv6"],
+        "dns": {"enable": True, "listen": f"127.0.0.1:{dns}", "ipv6": True,
+                "enhanced-mode": "redir-host", "nameserver": ["ts://IPv6"],
+                "default-nameserver": [f"127.0.0.1:{bootstrap}"]},
+    }
+    document = json.dumps(settings)
+    peer_address = identity["ipv6"]
+    tcp = int(identity["tcp"].rsplit(":", 1)[1])
+    udp = int(identity["udp6"].rsplit(":", 1)[1])
+    assert peer_address == V6_PEER, (peer_address, V6_PEER)
+    with contextlib.ExitStack() as stack:
+        host_udp = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        host_udp.bind(("127.0.0.1", bootstrap))
+        stack.enter_context(controller["daemon"](str(binary), document, control, mixed, home=home, env=env))
+        status, _, reply = controller["request"](control, "PUT", "/configs", {"payload": document})
+        assert status == 204, (label, status, reply)
+        reverse = ipaddress.ip_address(peer_address).reverse_pointer
+        wait_until(lambda: dns_query(dns, reverse, 12, b"\x04seed"), f"{label}: peer IPv6 PTR", timeout=20)
+        owner = "forward.v6split.mahoro.test"
+        offsets = [log.stat().st_size for log in logs]
+        wait_until(lambda: dns_query(dns, owner, 28, socket.inet_pton(socket.AF_INET6, peer_address)),
+                   f"{label}: IPv6 split DNS", timeout=20)
+        check_split_traces(owner, {0}, logs, offsets)
+
+        def tcp_echo(host):
+            with vision["socks_tcp"](mixed, host, tcp) as stream:
+                payload = (f"{label} IPv6 direct peer {host} ".encode()) * 180
+                stream.sendall(payload)
+                assert socks["read"](stream, len(payload)) == payload
+
+        for host in [peer_address, "stream.v6split.mahoro.test"]:
+            wait_until(lambda: tcp_echo(host), f"{label}: IPv6 TCP peer {host}", timeout=20)
+        for host in [peer_address, "packet.v6split.mahoro.test"]:
+            client = udp_association(stack, mixed, socks)
+            header = b"\0\0\0"
+            payload = f"{label} IPv6 peer {host}".encode()
+            client.sendto(header + socks["target"](host, udp) + payload, ("127.0.0.1", mixed))
+            packet = client.recvfrom(8192)[0]
+            assert packet == header + socks["target"](peer_address, udp) + payload, (host, packet)
+        assert not select.select([host_udp], [], [], 0.1)[0], "host bootstrap DNS was contacted"
+    assert_no_fallback(fallback)
+    print(f"{label}: {preference} overlay IPv6 PTR, simultaneous UDP/TCP split DNS, peer TCP and UDP by address and AAAA alias passed",
+          flush=True)
+
+
 def exercise_openvpn(label, binary, work, first, environment, peer_binary, transport, split,
-                     recursive_dns):
+                     recursive_dns, ipv6_overlay=False):
     vpn = runpy.run_path(str(CASES / "openvpn-outbound-parity.py"))
     wg = runpy.run_path(str(CASES / "wireguard-parity.py"))
     ctl, mixed, bootstrap = vpn["free_ports"](3)
@@ -580,10 +645,18 @@ def exercise_openvpn(label, binary, work, first, environment, peer_binary, trans
             domains.append(SPLIT_DOMAIN)
         if recursive_dns:
             domains.append(GLOBAL_DOMAIN)
+        if ipv6_overlay:
+            domains.append("v6split.mahoro.test")
         for domain in domains:
             name = f"vpn.{domain}"
+            if ipv6_overlay:
+                logs = [work / "seed.log", work / "seed-deep.log"]
+                positions = [log.stat().st_size for log in logs]
             wait_until(lambda: echo(name), f"{label} OpenVPN {transport} Tailscale DNS")
             wg["check_udp"](mixed, [dict(target, ip=name, answer=target["ip"])])
+            if ipv6_overlay:
+                expected = {DOMAIN: set(), SPLIT_DOMAIN: {0}, GLOBAL_DOMAIN: {1}, "v6split.mahoro.test": {0}}
+                check_split_traces(name, expected[domain], logs, positions)
         peer_log = scratch / f"peer-{transport}.log"
         assert not any(line.startswith("dns ") for line in peer_log.read_text().splitlines())
         assert not select.select([host_udp], [], [], 0.1)[0], "host bootstrap DNS was contacted"
@@ -720,6 +793,8 @@ def run_in_namespace(args):
         ["ip", "link", "set", "probe-net", "up"],
         ["ip", "link", "set", "probe-peer", "up"],
         ["ip", "addr", "add", f"{LOCAL_IP}/24", "dev", "probe-net"],
+        *([["ip", "-6", "addr", "add", "fd53:ad00:f77::1/64", "dev", "probe-net", "nodad"]]
+          if args.ipv6_overlay == "ipv6" else []),
     ):
         command(command_argv, timeout=4)
     assert not subprocess.check_output(["ip", "route", "show", "default"], text=True)
@@ -735,6 +810,7 @@ def run_in_namespace(args):
                 work, args.headscale, marker, socket_dir / f"headscale-{index}.sock",
                 {
                     SPLIT_DOMAIN: ["100.66.77.1"],
+                    **({"v6split.mahoro.test": [V6_PEER]} if args.ipv6_overlay else {}),
                     f"deep.{SPLIT_DOMAIN}": ["100.66.77.2"],
                     f"raced.{SPLIT_DOMAIN}": ["100.66.77.1", "100.66.77.2"],
                     f"outside.{SPLIT_DOMAIN}": [LOCAL_IP],
@@ -752,6 +828,7 @@ def run_in_namespace(args):
                 } if args.split_dns and index == 0 else None,
                 args.split_search and index == 0,
                 ["100.66.77.2"] if args.global_dns and index == 0 else None,
+                dual_control=args.ipv6_overlay == "ipv6",
             ))
             for index, marker in enumerate(["100.66.77.250", "100.66.77.251"])
         ]
@@ -762,7 +839,8 @@ def run_in_namespace(args):
             log = stack.enter_context(path.open("wb"))
             child = subprocess.Popen(
                 [args.peer, first[0] / f"{name}-state", first[1], name, first[2]],
-                env=first[3] | ({"MAHORO_TAIL_SPLIT_DNS": "1"} if args.split_dns else {}),
+                env=first[3] | ({"MAHORO_TAIL_SPLIT_DNS": "1"} if args.split_dns else {})
+                | ({"MAHORO_TAIL_IPV6": "1"} if args.ipv6_overlay else {}),
                 stdout=subprocess.PIPE, stderr=log, text=True,
             )
             stack.callback(stop, child)
@@ -784,12 +862,14 @@ def run_in_namespace(args):
             if binary:
                 exercise(label, binary, work, contexts, seed, dict(os.environ) | env,
                          args.lifecycle, args.provider_dns, split_logs, args.split_search, args.global_dns)
+                if args.ipv6_overlay:
+                    exercise_ipv6(label, binary, work, first, seed, env, split_logs, args.ipv6_overlay)
                 if args.lifecycle and label != "original":
                     exercise_directory_ownership(label, binary, work, first, seed, dict(os.environ) | env)
                 if args.openvpn_peer:
                     for transport in ("tcp", "udp"):
                         exercise_openvpn(label, binary, work, first, env, args.openvpn_peer, transport,
-                                         args.split_dns, args.global_dns)
+                                         args.split_dns, args.global_dns, args.ipv6_overlay)
 
 
 def main():
@@ -808,8 +888,13 @@ def main():
                         help="Advertise one explicit split suffix as a DNS search domain.")
     parser.add_argument("--global-dns", action="store_true",
                         help="Use the second private peer as a recursive resolver outside explicit routes.")
+    parser.add_argument("--ipv6-overlay", nargs="?", const="dual",
+                        choices=["dual", "ipv4-prefer", "ipv6-prefer", "ipv6"],
+                        help="Exercise peer IPv6 traffic and a split resolver on the IPv6 overlay.")
     parser.add_argument("--in-namespace", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.ipv6_overlay:
+        args.split_dns = True
     if (args.split_search or args.global_dns) and not args.split_dns:
         parser.error("--split-search and --global-dns require --split-dns")
     for key in ["original", "native", "front", "headscale", "peer", "openvpn_peer", "work"]:

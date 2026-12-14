@@ -24,8 +24,8 @@ use tokio::task::JoinHandle;
 use url::Url;
 
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext, ProxyAdapter,
-    ProxyType, TrackedDatagram, with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
+    DirectIpPreference, ProxyAdapter, ProxyType, TrackedDatagram, with_remote_ip,
 };
 
 mod doh;
@@ -41,6 +41,7 @@ struct Profile {
     control_url: Url,
     state_dir: String,
     udp: bool,
+    preference: DirectIpPreference,
 }
 
 impl Profile {
@@ -80,7 +81,7 @@ impl Profile {
                 | "mptcp" => {}
                 _ => {
                     return Err(format!(
-                        "Tailscale option {key} is outside the private IPv4 profile"
+                        "Tailscale option {key} is outside the private Headscale profile"
                     ));
                 }
             }
@@ -88,7 +89,7 @@ impl Profile {
         for field in ["dialer-proxy", "interface-name", "exit-node"] {
             if !string(field)?.is_empty() {
                 return Err(format!(
-                    "Tailscale {field} is outside the private IPv4 profile"
+                    "Tailscale {field} is outside the private Headscale profile"
                 ));
             }
         }
@@ -101,7 +102,7 @@ impl Profile {
         ] {
             if flag(field)? {
                 return Err(format!(
-                    "Tailscale {field} is outside the private IPv4 profile"
+                    "Tailscale {field} is outside the private Headscale profile"
                 ));
             }
         }
@@ -110,25 +111,24 @@ impl Profile {
             .map_err(|error| error.to_string())?
             .is_some_and(|mark| mark != 0)
         {
-            return Err("Tailscale routing-mark is outside the private IPv4 profile".into());
-        }
-        if string("ip-version")? != "ipv4" {
-            return Err("Tailscale requires explicit ip-version: ipv4 in this profile".into());
+            return Err("Tailscale routing-mark is outside the private Headscale profile".into());
         }
         let control_url = Url::parse(&string("control-url")?)
             .map_err(|_| "Tailscale requires an explicit private HTTPS control-url".to_owned())?;
+        let local_control = match control_url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unique_local(),
+            _ => false,
+        };
         if control_url.scheme() != "https"
-            || !matches!(
-                control_url.host(),
-                Some(url::Host::Ipv4(address)) if address.is_private() || address.is_loopback()
-            )
+            || !local_control
             || !control_url.username().is_empty()
             || control_url.password().is_some()
             || control_url.query().is_some()
             || control_url.fragment().is_some()
             || control_url.path() != "/"
         {
-            return Err("Tailscale requires a private HTTPS IPv4 control-url origin".into());
+            return Err("Tailscale requires a private HTTPS IP control-url origin".into());
         }
         let hostname = string("hostname")?;
         let auth_key = string("auth-key")?;
@@ -142,6 +142,7 @@ impl Profile {
             control_url,
             state_dir,
             udp: flag("udp")?,
+            preference: DirectIpPreference::from_config(&string("ip-version")?),
         })
     }
 
@@ -248,11 +249,21 @@ struct RunningDevice {
     node: Option<(Device, File)>,
     doh: doh::Clients,
     peer_dns: Arc<mahoro_dns::WireCache>,
+    preference: DirectIpPreference,
     ports: Arc<Mutex<Ports>>,
 }
 
 impl RunningDevice {
     async fn start(profile: &Profile, state: &SafePath) -> io::Result<Arc<Self>> {
+        if matches!(
+            (profile.preference, profile.control_url.host()),
+            (DirectIpPreference::Ipv4Only, Some(url::Host::Ipv6(_)))
+                | (DirectIpPreference::Ipv6Only, Some(url::Host::Ipv4(_)))
+        ) {
+            return Err(unsupported(
+                "Tailscale control address conflicts with ip-version",
+            ));
+        }
         let state = state.checked_path().map_err(io::Error::other)?;
         let mut directories = tokio::fs::DirBuilder::new();
         directories.recursive(true).mode(0o700);
@@ -278,6 +289,9 @@ impl RunningDevice {
         options.ephemeral = false;
         options.accept_routes = false;
         options.accept_dns = true;
+        // A named DNS resolver can use an IPv6 peer even when payload
+        // destinations have an IPv4-only preference.
+        options.enable_ipv6 = true;
 
         let device = Device::new(&options, Some(profile.auth_key.clone()))
             .await
@@ -286,6 +300,7 @@ impl RunningDevice {
             node: Some((device, directory_lock)),
             doh: doh::Clients::default(),
             peer_dns: Arc::default(),
+            preference: profile.preference,
             ports: Arc::new(Mutex::new(Ports {
                 next: FIRST_EPHEMERAL_PORT,
                 active: HashSet::new(),
@@ -314,8 +329,12 @@ impl RunningDevice {
         &self.node.as_ref().expect("running device owns its state").0
     }
 
-    async fn open_udp(self: &Arc<Self>) -> io::Result<LeasedUdp> {
-        let local = self.device().ipv4_addr().await.map_err(io::Error::other)?;
+    async fn open_udp(self: &Arc<Self>, remote: IpAddr) -> io::Result<LeasedUdp> {
+        let local = if remote.is_ipv6() {
+            IpAddr::V6(self.device().ipv6_addr().await.map_err(io::Error::other)?)
+        } else {
+            IpAddr::V4(self.device().ipv4_addr().await.map_err(io::Error::other)?)
+        };
         let port = PortLease::acquire(&self.ports)?;
         let running = self.clone();
         // Own the socket and lease through the actor's bind response even if the caller cancels.
@@ -336,58 +355,83 @@ impl RunningDevice {
 
     async fn target(self: &Arc<Self>, metadata: &Metadata) -> io::Result<SocketAddr> {
         let address = if metadata.host.is_empty() {
-            match metadata.dst_ip.map(|address| address.to_canonical()) {
-                Some(IpAddr::V4(address)) => Some(address),
-                _ => None,
-            }
+            metadata.dst_ip.map(|address| address.to_canonical())
         } else if let Ok(address) = metadata.host.parse::<IpAddr>() {
-            match address.to_canonical() {
-                IpAddr::V4(address) => Some(address),
-                IpAddr::V6(_) => None,
-            }
+            Some(address.to_canonical())
         } else if !metadata.host.trim_end_matches('.').contains('.') {
             self.device()
                 .resolve(&metadata.host)
                 .await
                 .map_err(io::Error::other)?
+                .map(IpAddr::V4)
         } else {
             let mut name = Name::from_utf8(&metadata.host).map_err(io::Error::other)?;
             name.set_fqdn(true);
-            // The outbound dialer owns a resolver separate from the public
-            // nameserver. Scope cached answers to this device generation.
-            let key = Query::query(name, RecordType::A);
-            let (response, _) = self
-                .peer_dns
-                .exchange(&key, || {
-                    let runtime = self.clone();
-                    let mut request = Message::query();
-                    request.add_query(key.clone());
-                    async move { Ok(runtime.exchange_dns(&request).await?) }
-                })
-                .await
-                .map_err(io::Error::other)?;
-            if response.metadata.response_code != ResponseCode::NoError {
-                return Err(io::Error::other(format!(
-                    "Tailscale DNS returned {}",
-                    response.metadata.response_code
-                )));
-            }
-            response
-                .answers
-                .into_iter()
-                .find_map(|record| match record.data {
-                    RData::A(ip) if tailnet_ipv4(ip.0) => Some(ip.0),
-                    _ => None,
-                })
+            Some(self.lookup_peer(name).await?)
         };
         let address = address
-            .filter(|address| tailnet_ipv4(*address))
+            .filter(|ip| tailnet_ip(*ip) && allows(self.preference, *ip))
             .ok_or_else(|| {
-                unsupported("Tailscale destination requires an IPv4 tailnet peer in this profile")
+                unsupported(
+                    "Tailscale destination requires a tailnet peer in the selected address family",
+                )
             })?;
         Ok((address, metadata.dst_port).into())
     }
 
+    async fn lookup_peer(self: &Arc<Self>, name: Name) -> io::Result<IpAddr> {
+        let a = self.lookup_address(&name, RecordType::A);
+        let aaaa = self.lookup_address(&name, RecordType::AAAA);
+        match self.preference {
+            DirectIpPreference::Ipv4Only => return a.await,
+            DirectIpPreference::Ipv6Only => return aaaa.await,
+            _ => {}
+        }
+        // The resolver built by NewResolverFromClient starts AAAA with A,
+        // then waits up to 100 ms for a late IPv6 reply.
+        tokio::pin!(a, aaaa);
+        let (v4, v6) = tokio::select! {
+            v4 = &mut a => (v4, tokio::time::timeout(Duration::from_millis(100), aaaa)
+                .await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))),
+            v6 = &mut aaaa => (a.await, v6),
+        };
+        if matches!(self.preference, DirectIpPreference::PreferIpv6) {
+            v6.or(v4)
+        } else {
+            v4.or(v6)
+        }
+    }
+
+    async fn lookup_address(self: &Arc<Self>, name: &Name, kind: RecordType) -> io::Result<IpAddr> {
+        let key = Query::query(name.clone(), kind);
+        // The outbound dialer owns a resolver separate from the public
+        // nameserver. Scope cached answers to this device generation.
+        let (response, _) = self
+            .peer_dns
+            .exchange(&key, || {
+                let runtime = self.clone();
+                let mut request = Message::query();
+                request.add_query(key.clone());
+                async move { Ok(runtime.exchange_dns(&request).await?) }
+            })
+            .await
+            .map_err(io::Error::other)?;
+        if response.metadata.response_code != ResponseCode::NoError {
+            return Err(io::Error::other(format!(
+                "Tailscale DNS returned {}",
+                response.metadata.response_code
+            )));
+        }
+        response
+            .answers
+            .into_iter()
+            .find_map(|record| match (kind, record.data) {
+                (RecordType::A, RData::A(ip)) if tailnet_ip(ip.0.into()) => Some(ip.0.into()),
+                (RecordType::AAAA, RData::AAAA(ip)) if tailnet_ip(ip.0.into()) => Some(ip.0.into()),
+                _ => None,
+            })
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no Tailscale peer address"))
+    }
     async fn exchange_dns(self: &Arc<Self>, request: &Message) -> io::Result<Message> {
         let question = request
             .queries
@@ -485,7 +529,7 @@ impl ProxyAdapter for Tailscale {
             let destination = runtime.target(metadata).await?;
             Ok(TrackedDatagram {
                 socket: Box::new(TailnetDatagram {
-                    transport: runtime.open_udp().await?,
+                    transport: runtime.open_udp(destination.ip()).await?,
                     runtime: runtime.clone(),
                 }),
                 destination,
@@ -569,8 +613,10 @@ impl DatagramSocket for TailnetDatagram {
         target: SocketAddr,
     ) -> BoxFuture<'a, io::Result<usize>> {
         Box::pin(async move {
-            if !matches!(target.ip(), IpAddr::V4(address) if tailnet_ipv4(address)) {
-                return Err(unsupported("Tailscale UDP requires an IPv4 tailnet peer"));
+            if !tailnet_ip(target.ip()) || !allows(self.runtime.preference, target.ip()) {
+                return Err(unsupported(
+                    "Tailscale UDP requires a peer in the selected address family",
+                ));
             }
             self.transport
                 .socket
@@ -641,7 +687,68 @@ fn unsupported(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, message)
 }
 
+fn allows(preference: DirectIpPreference, address: IpAddr) -> bool {
+    !matches!(
+        (preference, address),
+        (DirectIpPreference::Ipv4Only, IpAddr::V6(_))
+            | (DirectIpPreference::Ipv6Only, IpAddr::V4(_))
+    )
+}
+
+fn tailnet_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => tailnet_ipv4(ip),
+        IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
 fn tailnet_ipv4(address: Ipv4Addr) -> bool {
     let [first, second, _, _] = address.octets();
     first == 100 && (64..=127).contains(&second)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_addresses_stay_inside_the_private_overlay_prefixes() {
+        for host in [
+            "100.64.0.0",
+            "100.127.255.255",
+            "fd7a:115c:a1e0::",
+            "fd7a:115c:a1e0:ffff:ffff:ffff:ffff:ffff",
+            "::ffff:100.64.0.1",
+        ] {
+            assert!(tailnet_ip(host.parse().unwrap()), "{host}");
+        }
+        for host in [
+            "100.63.255.255",
+            "100.128.0.0",
+            "fd7a:115c:a1df:ffff:ffff:ffff:ffff:ffff",
+            "fd7a:115c:a1e1::",
+            "10.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(!tailnet_ip(host.parse().unwrap()), "{host}");
+        }
+    }
+
+    #[test]
+    fn only_strict_ip_versions_exclude_the_other_family() {
+        let v4 = "100.64.0.1".parse().unwrap();
+        let v6 = "fd7a:115c:a1e0::1".parse().unwrap();
+        for (version, expected) in [
+            ("", (true, true)),
+            ("dual", (true, true)),
+            ("ipv4", (true, false)),
+            ("ipv6", (false, true)),
+            ("ipv4-prefer", (true, true)),
+            ("ipv6-prefer", (true, true)),
+        ] {
+            let preference = DirectIpPreference::from_config(version);
+            assert_eq!((allows(preference, v4), allows(preference, v6)), expected);
+        }
+    }
 }

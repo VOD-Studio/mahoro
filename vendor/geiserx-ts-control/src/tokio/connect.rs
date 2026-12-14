@@ -184,6 +184,19 @@ pub async fn connect(
 async fn connect_h1(url: &Url) -> Result<ts_http_util::Http1<EmptyBody>, ConnectionError> {
     if url.scheme() == "http" {
         Ok(ts_http_util::http1::connect_tcp(url).await?)
+    } else if let Some(url::Host::Ipv6(ip)) = url.host() {
+        // Preserve brackets in HTTP Host, but use the address itself for TCP
+        // and certificate verification. The URL text is not a DNS name.
+        let port = url
+            .port_or_known_default()
+            .ok_or(ConnectionError::Internal(InternalErrorKind::Url))?;
+        let socket = tokio::net::TcpStream::connect((std::net::IpAddr::V6(ip), port))
+            .await
+            .map_err(|err| ConnectionError::io_error("IPv6 socket", "connect", err))?;
+        let stream = ts_tls_util::connect_alpn(ip.into(), socket, [b"http/1.1".to_vec()])
+            .await
+            .map_err(|err| ConnectionError::io_error("IPv6 TLS", "connect", err))?;
+        Ok(ts_http_util::http1::connect(stream).await?)
     } else {
         Ok(ts_http_util::http1::connect_tls(url).await?)
     }

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ use hickory_proto::rr::Name;
 use mahoro_dns::upstream::FramedDnsQuery;
 use tailscale::{DnsConfig, DnsResolver};
 
-use super::{RunningDevice, doh, tailnet_ipv4, unsupported};
+use super::{RunningDevice, doh, tailnet_ip, unsupported};
 
 const MAX_UDP_DNS_RESPONSE: usize = 4095;
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -78,10 +78,7 @@ impl RunningDevice {
         }
         // Tailnet resolvers must use the authenticated overlay. A separate system
         // connection is only valid for non-overlay addresses advertised by control.
-        let overlay = match address.ip().to_canonical() {
-            IpAddr::V4(ip) => tailnet_ipv4(ip),
-            IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
-        };
+        let overlay = tailnet_ip(address.ip());
         if overlay
             && self
                 .device()
@@ -132,7 +129,7 @@ impl RunningDevice {
     ) -> io::Result<Message> {
         let mut buffer = [0; MAX_UDP_DNS_RESPONSE + 1];
         let count = if overlay {
-            let transport = self.open_udp().await?;
+            let transport = self.open_udp(address.ip()).await?;
             let socket = &transport.socket;
             socket
                 .send_to(address, wire)

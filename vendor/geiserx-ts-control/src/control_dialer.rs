@@ -241,7 +241,12 @@ where
     let h1_client = match url.scheme() {
         "https" => {
             let conn = ts_tls_util::connect(
-                ts_tls_util::server_name(url).ok_or_else(|| Error::InvalidUrl(url.clone()))?,
+                match url.host() {
+                    // URL authorities retain IPv6 brackets. TLS takes the literal IP.
+                    Some(url::Host::Ipv6(ip)) => ip.into(),
+                    _ => ts_tls_util::server_name(url)
+                        .ok_or_else(|| Error::InvalidUrl(url.clone()))?,
+                },
                 stream,
             )
             .await

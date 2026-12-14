@@ -66,7 +66,7 @@ def main():
         }]}
         cases = []
         for setting, value, diagnostic in [
-            ("dialer-proxy", "DIRECT", "Tailscale dialer-proxy is outside the private IPv4 profile"),
+            ("dialer-proxy", "DIRECT", "Tailscale dialer-proxy is outside the private Headscale profile"),
             ("state-dir", str(work / "outside"), "path is not subpath of home directory"),
             ("routing-mark", 73, "Tailscale cannot apply the configured Mahoro underlay socket"),
         ]:
@@ -78,9 +78,9 @@ def main():
         node = base["proxies"][0]
         for setting, payload, options, diagnostic in [
             ("inline-payload", [{**node, "dialer-proxy": "DIRECT"}], {},
-             "Tailscale dialer-proxy is outside the private IPv4 profile"),
+             "Tailscale dialer-proxy is outside the private Headscale profile"),
             ("provider-dialer", [node], {"dialer-proxy": "DIRECT"},
-             "Tailscale dialer-proxy is outside the private IPv4 profile"),
+             "Tailscale dialer-proxy is outside the private Headscale profile"),
             ("provider-state", [{**node, "state-dir": str(work / "outside")}], {},
              "path is not subpath of home directory"),
         ]:

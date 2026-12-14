@@ -58,6 +58,22 @@ func main() {
 		"host": os.Args[3], "ipv4": v4.String(), "ipv6": v6.String(),
 		"tcp": tcp.Addr().String(), "udp": udp.LocalAddr().String(),
 	}
+	if os.Getenv("MAHORO_TAIL_IPV6") == "1" {
+		udp6, err := server.ListenPacket("udp", net.JoinHostPort(v6.String(), "0"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer udp6.Close()
+		result["udp6"] = udp6.LocalAddr().String()
+		go echoDatagrams(udp6)
+		if os.Getenv("MAHORO_TAIL_SPLIT_DNS") == "1" {
+			stop, err := serveDNS(server, v6.String(), os.Args[3] == "seed-deep")
+			if err != nil {
+				log.Fatal(err)
+			}
+			defer stop()
+		}
+	}
 	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
 		log.Fatal(err)
 	}
@@ -75,6 +91,10 @@ func main() {
 			}()
 		}
 	}()
+	echoDatagrams(udp)
+}
+
+func echoDatagrams(udp net.PacketConn) {
 	payload := make([]byte, 4096)
 	for {
 		n, from, err := udp.ReadFrom(payload)
@@ -143,6 +163,19 @@ func serveDNS(server *tsnet.Server, ip string, deep bool) (func(), error) {
 			}
 		case "stream.split.mahoro.test.", "packet.split.mahoro.test.", "stream.global.mahoro.test.", "packet.global.mahoro.test.":
 			answer = net.IPv4(100, 66, 77, 1)
+		case "stream.v6split.mahoro.test.", "packet.v6split.mahoro.test.", "forward.v6split.mahoro.test.":
+			if question.Qtype == dns.TypeAAAA && strings.Contains(ip, ":") {
+				response.Answer = []dns.RR{&dns.AAAA{
+					Hdr:  dns.RR_Header{Name: question.Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 13},
+					AAAA: net.ParseIP(ip),
+				}}
+			}
+		case "vpn.v6split.mahoro.test.":
+			if strings.Contains(ip, ":") {
+				answer = net.IPv4(10, 42, 9, 1)
+			} else {
+				response.Rcode = dns.RcodeNameError
+			}
 		case "vpn.split.mahoro.test.", "vpn.global.mahoro.test.":
 			answer = net.IPv4(10, 42, 9, 1)
 		case "forward.search.mahoro.test.":
