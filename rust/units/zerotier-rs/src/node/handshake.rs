@@ -297,6 +297,7 @@ impl Node {
                 self.after_whois();
             }
             verb::NETWORK_CONFIG_REQUEST => self.config_chunk(path, packet, input.rest(), false)?,
+            verb::MULTICAST_GATHER | verb::MULTICAST_FRAME => self.gather_reply(kind, input)?,
             verb::EXT_FRAME if input.u64()? != pending.network => return Err(INVALID.into()),
             _ => {}
         }

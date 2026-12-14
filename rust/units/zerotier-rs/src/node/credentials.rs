@@ -166,10 +166,15 @@ impl Node {
         !member.revoked(MEMBERSHIP, 0, remote.timestamp()) && local.agrees_with(remote, peer)
     }
     pub(super) fn trust(&mut self, address: u64) {
-        self.network
+        let last = self
+            .network
             .credentials
             .associated
             .insert(address, self.now);
+        if elapsed(self.now, last) >= SECOND * 600 {
+            self.network.multicast.announcements.remove(&address);
+            self.announce_peer(address);
+        }
     }
 
     pub(super) fn membership(&mut self, value: Membership) -> std::result::Result<bool, u64> {

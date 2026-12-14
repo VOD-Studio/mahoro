@@ -92,6 +92,7 @@ impl Authentication {
 
 #[derive(Default)]
 pub(super) struct Network {
+    pub(super) multicast: super::multicast::Multicast,
     pub(super) frames: super::frames::Frames,
     pub(super) credentials: super::credentials::Credentials,
     pub(super) id: u64,
@@ -153,9 +154,11 @@ impl Node {
         let config = Arc::new(config);
         self.network.config = Some(config.clone());
         self.network.credentials.sent.clear();
+        self.network.multicast.announcements.clear();
         self.network.failure = None;
         self.network.retrying = false;
         self.actions.push_back(Event::Configured(config));
+        self.announce();
     }
 
     fn request_network(&mut self) -> Result<()> {
@@ -211,6 +214,7 @@ impl Node {
     pub(super) fn retry_updates(&mut self) {
         self.retry_credentials();
         self.retry_frames(true);
+        self.flush_multicast();
         let ids = self.network.updates.ready().collect::<Vec<_>>();
         for update in ids {
             let _ = self.apply_update(update);
@@ -313,6 +317,10 @@ impl Node {
         if id != self.network.id || id == 0 {
             return Ok(());
         }
+        if code == 8 && self.allows(source) {
+            self.network.multicast.forget(source, input);
+            return Ok(());
+        }
         if code == 6 {
             return self.send_credentials(source, true);
         }
@@ -335,6 +343,7 @@ impl Node {
         self.network.updates.expire(now);
         self.clean_credentials();
         self.maintain_frames();
+        self.maintain_multicast(contact);
         if !contact || self.network.id == 0 {
             return;
         }

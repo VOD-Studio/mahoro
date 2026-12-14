@@ -98,7 +98,7 @@ impl Node {
         }
         Ok(true)
     }
-    pub fn send_unicast(&mut self, mut frame: Frame) -> Result<()> {
+    pub(super) fn transmit(&mut self, mut frame: Frame) -> Result<()> {
         let cfg = self.network.ready().ok_or(NOT_READY)?;
         if frame.network_id != self.network.id {
             return Err(NOT_READY.into());
@@ -111,10 +111,8 @@ impl Node {
             self.actions.push_back(Event::Frame(frame));
             return Ok(());
         }
-        if frame.destination.is_multicast() {
-            return Err(UNSUPPORTED.into());
-        }
-        let native = frame.destination.bytes()[0] == frame.source.bytes()[0];
+        let native = !frame.destination.is_multicast()
+            && frame.destination.bytes()[0] == frame.source.bytes()[0];
         let target = if native {
             frame.destination.address(frame.network_id)
         } else {
@@ -126,6 +124,9 @@ impl Node {
         }
         if !self.effects(&decision, &frame, false)? {
             return Ok(());
+        }
+        if frame.destination.is_multicast() {
+            return self.multicast(frame);
         }
         if native {
             return self.queue_frame(target, &frame, None, 0);
@@ -297,6 +298,9 @@ impl Node {
         routes.insert(mac, (address, self.now));
     }
     fn handle_frame(&mut self, path: PathKey, packet: &Packet) -> Result<bool> {
+        if packet.verb() == verb::MULTICAST_FRAME {
+            return self.multicast_frame(path, packet);
+        }
         let mut input = Reader::new(packet.payload());
         let id = input.u64()?;
         if id == 0 || id != self.network.id {

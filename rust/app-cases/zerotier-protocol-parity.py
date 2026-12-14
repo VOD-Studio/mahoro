@@ -4,6 +4,7 @@
 import argparse
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -45,9 +46,11 @@ def main():
         return
     with tempfile.TemporaryDirectory(prefix="mahoro-zt-oracle-") as directory:
         reference = build(Path(directory))
+        trace = runpy.run_path(CASES / "fixtures/zerotier-trace-parity.py")["build"](Path(directory))
         subprocess.run(["cargo", "test", "--manifest-path", ROOT / "rust/units/zerotier-rs/Cargo.toml",
                         "--release", "--", "--include-ignored"],
-                       env=dict(os.environ, MAHORO_ZEROTIER_REFERENCE=str(reference)), check=True)
+                       env=dict(os.environ, MAHORO_ZEROTIER_REFERENCE=str(reference),
+                                MAHORO_ZEROTIER_TRACE=str(trace)), check=True)
 
 
 if __name__ == "__main__":

@@ -625,8 +625,8 @@ fn pinned_leaf_accepts_encrypted_and_plain_hello_then_aes_echo_and_whois() {
         }
         assert!(confirmed);
         assert_eq!(node.peer(advertised.address), Some(&advertised));
-        use zerotier_rs::iplink::{Frame, Mac};
-        let nwid = 0xff0a000000000001;
+        use zerotier_rs::iplink::{Frame, FrameSender, Mac};
+        let nwid = 0xff0a000000000001 | (root.address << 8);
         node.join(nwid).unwrap();
         let frame = Frame {
             network_id: nwid,
@@ -635,7 +635,7 @@ fn pinned_leaf_accepts_encrypted_and_plain_hello_then_aes_echo_and_whois() {
             ether_type: 0x800,
             payload: vec![0x45; 2500],
         };
-        node.send_unicast(frame.clone()).unwrap();
+        node.send_frame(frame.clone()).unwrap();
         let inputs = drain(&mut node);
         for packet in exchange(inputs, true, nwid) {
             node.process(path, packet, now).unwrap();
@@ -654,6 +654,44 @@ fn pinned_leaf_accepts_encrypted_and_plain_hello_then_aes_echo_and_whois() {
                 ..frame
             }]
         );
+        // Discover the peer by the IPv4 ARP group and flush the queued
+        // broadcast. The Go node echoes the received Ethernet payload.
+        let mut arp = vec![0; 28];
+        arp[..8].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]);
+        arp[24..].copy_from_slice(&((root.address as u32 & 0xffffff) | 0x0a000000).to_be_bytes());
+        let request = Frame {
+            network_id: nwid,
+            source: Mac::for_address(local.address, nwid),
+            destination: Mac::BROADCAST,
+            ether_type: 0x806,
+            payload: arp.clone(),
+        };
+        node.send_frame(request).unwrap();
+        let mut confirmed = false;
+        let mut outbound = drain(&mut node);
+        for _ in 0..3 {
+            if outbound.is_empty() {
+                break;
+            }
+            for packet in exchange(std::mem::take(&mut outbound), true, nwid) {
+                node.process(path, packet, now).unwrap();
+            }
+            while let Some(event) = node.pop_event() {
+                match event {
+                    Event::Frame(reply) => {
+                        assert_eq!(reply.ether_type, 0x806);
+                        assert_eq!(reply.payload, arp);
+                        confirmed = true;
+                    }
+                    Event::Send(_, packet) => outbound.push(hex::encode(packet)),
+                    _ => {}
+                }
+            }
+            if confirmed {
+                break;
+            }
+        }
+        assert!(confirmed);
         node.tick(now + Duration::from_secs(501));
         assert!(!node.online());
     }

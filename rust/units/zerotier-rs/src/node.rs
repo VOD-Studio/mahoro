@@ -30,6 +30,7 @@ mod diagnostics;
 use diagnostics::{IncomingResult, Rejection};
 mod frames;
 mod handshake;
+mod multicast;
 mod network;
 pub use network::Failure;
 use network::Network;
@@ -547,7 +548,9 @@ impl Node {
                 payload.extend_from_slice(packet.payload());
                 self.reply(path, source, verb::OK, &payload)?;
             }
-            verb::FRAME | verb::EXT_FRAME => {
+            verb::MULTICAST_LIKE => self.multicast_like(source, packet.payload())?,
+            verb::MULTICAST_GATHER => self.handle_gather(path, packet)?,
+            verb::FRAME | verb::EXT_FRAME | verb::MULTICAST_FRAME => {
                 if !self.receive_frame(path, packet)? {
                     return Ok(());
                 }
