@@ -696,7 +696,8 @@ def verify_early_outbound(probe, binary, version, scenario, hop_binary=None):
                     time.sleep(0.05)
                     if scenario == "reload":
                         with outbound["tunnel"](mixed, target) as stream:
-                            stream.sendall(carrier["MESSAGE"])
+                            # The replacement must only carry the next request.
+                            stream.sendall(b"rejected early bytes")
                             assert stream.recv(len(carrier["MESSAGE"])) == b""
                     if scenario.startswith("udp-"):
                         socks = carrier["socks"]
@@ -806,9 +807,7 @@ def main():
                 elif args.key_updates:
                     verify_key_updates(probe, binary, binaries, version, tcp)
                 elif args.early_outbound:
-                    scenarios = ["resume", "disabled", "udp-datagram", "udp-stream"]
-                    if binary != original:
-                        scenarios.append("reload")
+                    scenarios = ["resume", "disabled", "udp-datagram", "udp-stream", "reload"]
                     for scenario in scenarios:
                         verify_early_outbound(probe, binary, version, scenario,
                                               original if args.dialer_proxy else None)

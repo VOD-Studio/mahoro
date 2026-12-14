@@ -82,6 +82,11 @@ impl crypto::Session for TlsSession {
             }?
             .suite(),
             key_exchange_group: self.inner.negotiated_key_exchange_group()?.name(),
+            early_data_accepted: if self.is_handshaking() {
+                None
+            } else {
+                self.early_data_accepted()
+            },
         }))
     }
 
@@ -353,6 +358,8 @@ pub struct HandshakeData {
     pub cipher_suite: CipherSuite,
     /// The key exchange group negotiated with the peer
     pub key_exchange_group: NamedGroup,
+    /// Whether the server accepted early data. Available on clients after the handshake.
+    pub early_data_accepted: Option<bool>,
 }
 
 /// A QUIC-compatible TLS client configuration

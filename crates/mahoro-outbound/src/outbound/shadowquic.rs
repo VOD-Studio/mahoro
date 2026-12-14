@@ -217,10 +217,10 @@ impl ShadowQuic {
         let active = active.as_mut().expect("ShadowQUIC carrier initialized");
         if let Some((version, session)) = &active.session {
             match session.close_reason() {
-                None => return Ok(session.clone()),
-                Some(ConnectionError::VersionNegotiation(_)) => {
-                    // The peer changed versions while we still had a usable early ticket.
-                    // Start the next dial without that version's tickets.
+                None if !session.early_data_rejected() => return Ok(session.clone()),
+                None | Some(ConnectionError::VersionNegotiation(_)) => {
+                    // The peer changed ticket keys or QUIC versions. Discard any
+                    // sibling tickets from the old handshake before redialing.
                     active.tickets.remove(version);
                 }
                 Some(_) => {}

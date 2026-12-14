@@ -667,6 +667,22 @@ async fn early_listener(version: u32, scenario: &str) -> Result<()> {
     };
     assert_eq!(connection.jls_chosen_user().as_deref(), Some(USER));
     match scenario {
+        "reload" => {
+            // A rotated ticket key invalidates the early streams. Observe both the
+            // old carrier and a possible redial, keeping the old peer alive.
+            let next = tokio::select! {
+                incoming = endpoint.accept() => incoming,
+                stream = connection.accept_bi() => {
+                    if stream.is_ok() {
+                        return Err("reused the carrier after a rejected ticket".into());
+                    }
+                    endpoint.accept().await
+                }
+            };
+            let replacement = next.ok_or("missing replacement carrier")?.await?;
+            assert_eq!(replacement.jls_chosen_user().as_deref(), Some(USER));
+            serve_echo(&replacement, false).await
+        }
         "udp-datagram" => serve_early_udp(&connection, false).await,
         "udp-stream" => serve_early_udp(&connection, true).await,
         _ => serve_echo(&connection, early).await,

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use bytes::{BufMut, BytesMut};
+use quinn_jls::crypto::rustls::HandshakeData;
 use quinn_jls::{
     Connection, ConnectionError, Endpoint, RecvStream, SendStream, TransportConfig, VarInt,
 };
@@ -194,6 +195,18 @@ impl Session {
         self.connection.close_reason()
     }
 
+    /// The pinned client's packet-stream accept loop exits on Err0RTTRejected,
+    /// retiring the carrier even if TLS subsequently finished successfully.
+    pub fn early_data_rejected(&self) -> bool {
+        self.early
+            && self
+                .connection
+                .handshake_data()
+                .and_then(|data| data.downcast::<HandshakeData>().ok())
+                .and_then(|data| data.early_data_accepted)
+                == Some(false)
+    }
+
     /// Start the optional bandwidth extension alongside application streams.
     pub fn negotiate_bandwidth(&self, bandwidth: ClientBandwidth, control: ControllerSwitch) {
         if bandwidth.enabled() {
@@ -342,6 +355,10 @@ impl Session {
         let (mut send, receive) = self.connection.open_bi().await.map_err(io::Error::other)?;
         if self.early && !receive.is_0rtt() {
             Self::verify_peer(&self.connection)?;
+            // The handshake can finish while open_bi is waiting for credit.
+            if self.early_data_rejected() {
+                return Err(io::Error::other("shadowquic: 0-RTT rejected"));
+            }
         }
         send.write_all(&header).await.map_err(io::Error::other)?;
         Ok((send, receive))
