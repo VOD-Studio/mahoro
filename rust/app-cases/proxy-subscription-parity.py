@@ -12,7 +12,7 @@ import runpy
 import socketserver
 import ssl
 import tempfile
-from urllib.parse import quote_from_bytes
+from urllib.parse import quote_from_bytes, urlencode
 
 providers = runpy.run_path(str(Path(__file__).with_name("proxy-provider-parity.py")))
 SocksRelay = providers["SocksRelay"]
@@ -390,8 +390,16 @@ rules: ["MATCH,choose"]
 
 
 def xray(original, binary):
-    upstream_ctl, upstream_mixed, vless_port, vless_ws, vmess_port, ctl, mixed = free_ports(7)
+    upstream_ctl, upstream_mixed, vless_port, vless_ws, vmess_port, xhttp, ctl, mixed = free_ports(8)
     uuid = "4a07b40a-4d43-4136-a19a-e45d2271641a"
+    xhttp_config = {
+        "path": "/xo", "x-padding-obfs-mode": True, "x-padding-key": "pad",
+        "x-padding-header": "X-Pad", "x-padding-placement": "cookie",
+        "x-padding-method": "tokenish", "x-padding-bytes": "16-64",
+        "session-placement": "header", "session-key": "X-Sid",
+        "seq-placement": "query", "seq-key": "n", "uplink-data-placement": "header",
+        "uplink-data-key": "X-Data", "uplink-chunk-size": "128",
+    }
     upstream = f"""
 mixed-port: {upstream_mixed}
 log-level: silent
@@ -414,8 +422,29 @@ listeners:
     listen: "{LOOPBACK}"
     port: {vmess_port}
     users: [{{username: fixture, uuid: "{uuid}", alterId: 0}}]
+  - name: xhttp-fixture
+    type: vless
+    listen: "{LOOPBACK}"
+    port: {xhttp}
+    allow-insecure: true
+    xhttp-config: {json.dumps(xhttp_config)}
+    users: [{{username: fixture, uuid: "{uuid}"}}]
 rules: ["MATCH,DIRECT"]
 """
+    reuse = {"maxConnections": 0, "maxConcurrency": "16-32", "cMaxReuseTimes": 0,
+             "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "1800-3000"}
+    extra = {"xPaddingObfsMode": True, "xPaddingKey": "pad", "xPaddingHeader": "X-Pad",
+             "xPaddingPlacement": "cookie", "xPaddingMethod": "tokenish", "xPaddingBytes": "16-64",
+             "sessionIDPlacement": "header", "sessionIDKey": "X-Sid", "seqPlacement": "query",
+             "seqKey": "n", "uplinkDataPlacement": "header", "uplinkDataKey": "X-Data",
+             "uplinkChunkSize": 128, "xmux": reuse}
+    split = {"address": LOOPBACK, "port": xhttp,
+             "xhttpSettings": {"path": "/xo", "extra": {"xmux": reuse}}}
+
+    def xhttp_query(mode, options):
+        return urlencode({"type": "xhttp", "mode": mode, "path": "/xo",
+                          "extra": json.dumps(options, separators=(",", ":"))})
+
     obfuscated_host = base64.b64encode(f"{LOOPBACK}:{vless_port}".encode()).decode().rstrip("=")
     octal_host = base64.b64encode(f"{LOOPBACK}:0{vless_port:o}".encode()).decode().rstrip("=")
     feed = f"""vless://{uuid}@{LOOPBACK}:{vless_port}?security=none&encryption=none#VLESS%20TCP
@@ -425,6 +454,8 @@ vmess://{uuid}@{LOOPBACK}:{vmess_port}?encryption=aes-128-gcm#VMess%20AEAD
 vless://{uuid}@{LOOPBACK}:0{vless_port:o}#Octal%20VLESS
 vless://{uuid}@{octal_host}#Octal%20Endpoint
 vmess://{uuid}@{LOOPBACK}:0{vmess_port:o}?encryption=aes-128-gcm#Octal%20VMess
+vless://{uuid}@{LOOPBACK}:{xhttp}?{xhttp_query("packet-up", extra)}#XHTTP%20Packet
+vless://{uuid}@{LOOPBACK}:{xhttp}?{xhttp_query("stream-up", dict(extra, downloadSettings=split))}#XHTTP%20Split
 vless://{uuid}@invalid.test#Missing%20Port
 """
     config = f"""
@@ -445,7 +476,7 @@ rules: ["MATCH,choose"]
         daemon(binary, config, ctl, mixed, {"xray.txt": feed.encode()}),
     ):
         names = ["VLESS TCP", "Encoded Endpoint", "VLESS WS", "VMess AEAD",
-                 "Octal VLESS", "Octal Endpoint", "Octal VMess"]
+                 "Octal VLESS", "Octal Endpoint", "Octal VMess", "XHTTP Packet", "XHTTP Split"]
         cases["Xray share links"] = provider_state(ctl, "nodes", names)
         for name in names:
             cases[f"routed via {name}"] = route_through(ctl, mixed, destination, "choose", name, "nodes")

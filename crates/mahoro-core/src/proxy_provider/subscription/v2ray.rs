@@ -1,5 +1,7 @@
 //! VLESS and VMess share-link options.
 
+mod xhttp;
+
 use std::collections::HashMap;
 
 use super::{
@@ -248,6 +250,7 @@ fn apply_network(query: &QueryValues<'_>, definition: &mut Definition) -> Option
             for key in ["path", "host", "mode"] {
                 insert_text(&mut options, key, get(key));
             }
+            xhttp::apply_extra(get("extra"), &mut options);
             definition.insert("xhttp-opts".to_owned(), DynValue::Map(options));
         }
         _ => {}

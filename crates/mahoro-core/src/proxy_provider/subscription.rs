@@ -818,6 +818,13 @@ mod tests {
     }
 
     #[test]
+    fn xhttp_share_links_match_the_pinned_extra_and_download_options() {
+        check_vectors(include_str!(
+            "../../../../rust/app-cases/fixtures/subscription-xhttp-vectors.jsonl"
+        ));
+    }
+
+    #[test]
     fn subscription_urls_skip_invalid_query_fields_only() {
         let url = parse_uri(
             "node.test:443/?path=%GG&path=%2Fbridge&path=%2Fignored&type=ws;note=x&type=ws&data=a%3Bb#Node",
