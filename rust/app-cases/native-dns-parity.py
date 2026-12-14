@@ -605,13 +605,16 @@ def detect_primary_ipv4_interface():
                               capture_output=True, text=True, check=True, timeout=10).stdout
         mac_m = re.search(r"ether\s+([0-9a-fA-F:]{17})", info)
         mac = bytes(int(x, 16) for x in mac_m.group(1).split(":")) if mac_m else b""
-        return iface, mac
+        ip_m = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)\b", info)
+        ipv4 = ip_m.group(1) if ip_m else "127.0.0.1"
+        return iface, mac, ipv4
     if sys.platform == "win32":
         script = (
             "$ErrorActionPreference='Stop';"
             "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 | Sort-Object RouteMetric,InterfaceMetric | Select-Object -First 1;"
             "$a = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex;"
-            "@{Name=$a.Name; Mac=$a.MacAddress} | ConvertTo-Json -Compress"
+            "$ip = (Get-NetIPAddress -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4 | Select-Object -First 1).IPAddress;"
+            "@{Name=$a.Name; Mac=$a.MacAddress; IPv4=$ip} | ConvertTo-Json -Compress"
         )
         out = subprocess.run(
             ["powershell.exe", "-NonInteractive", "-NoProfile", "-Command", script],
@@ -619,7 +622,7 @@ def detect_primary_ipv4_interface():
         ).stdout.strip()
         info = json.loads(out)
         mac = bytes(int(x, 16) for x in re.split(r"[-:]", info["Mac"])) if info.get("Mac") else b""
-        return info["Name"], mac
+        return info["Name"], mac, info.get("IPv4") or "127.0.0.1"
     out = subprocess.run(["ip", "-j", "route", "show", "default"],
                          capture_output=True, text=True, check=True, timeout=10).stdout
     routes = json.loads(out)
@@ -627,7 +630,52 @@ def detect_primary_ipv4_interface():
     iface = routes[0]["dev"]
     mac_path = Path(f"/sys/class/net/{iface}/address")
     mac = bytes(int(x, 16) for x in mac_path.read_text().strip().split(":")) if mac_path.exists() else b""
-    return iface, mac
+    addr_out = subprocess.run(["ip", "-j", "-4", "addr", "show", "dev", iface],
+                              capture_output=True, text=True, check=True, timeout=10).stdout
+    addr_info = json.loads(addr_out)
+    ipv4 = "127.0.0.1"
+    for entry in addr_info:
+        for ai in entry.get("addr_info", []):
+            if ai.get("family") == "inet" and ai.get("local"):
+                ipv4 = ai["local"]
+                break
+    return iface, mac, ipv4
+
+
+def rename_windows_adapter(old_name: str, new_name: str):
+    old_ps = old_name.replace("'", "''")
+    new_ps = new_name.replace("'", "''")
+    script = f"$ErrorActionPreference='Stop'; Rename-NetAdapter -Name '{old_ps}' -NewName '{new_ps}'"
+    subprocess.run(
+        ["powershell.exe", "-NonInteractive", "-NoProfile", "-Command", script],
+        capture_output=True, text=True, check=True, timeout=30,
+    )
+
+
+def verify_dhcp_space_url_rejected(work: Path, binaries, raw_iface: str):
+    cfg_dir = work / "dhcp-space-check"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    cfg_file = cfg_dir / "config.yaml"
+    cfg_file.write_text(json.dumps({
+        "dns": {"enable": True, "nameserver": [f"dhcp://{raw_iface}"]},
+    }))
+    for label, binary in binaries:
+        fallback = cfg_dir / f"fallback-{label}.log"
+        proc = subprocess.run(
+            [str(binary), "-d", str(cfg_dir), "-f", str(cfg_file), "-t"],
+            env=clean_env(fallback),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        combined = (proc.stdout or "") + (proc.stderr or "")
+        assert proc.returncode != 0, (label, raw_iface, proc.returncode, combined)
+        assert "DNS NameServer[0] format error" in combined, (label, raw_iface, combined)
+        if label == "front":
+            assert not fallback.exists() or not fallback.read_bytes(), (
+                f"front door fell back on dhcp://{raw_iface}: {fallback.read_text()}"
+            )
+    print(f"All binaries identically rejected space in dhcp://{raw_iface} URL", flush=True)
 
 
 def check_system_dns(work: Path, binaries):
@@ -785,17 +833,29 @@ def validate_discover_packet(packet: bytes, expected_mac: bytes):
 
 
 def check_dhcp_dns(work: Path, binaries):
-    iface, mac = detect_primary_ipv4_interface()
-    print(f"Host ({sys.platform}) primary IPv4 interface for dhcp://: {iface} (mac={mac.hex()})", flush=True)
+    orig_iface, mac, ipv4 = detect_primary_ipv4_interface()
+    print(f"Host ({sys.platform}) primary IPv4 interface for dhcp://: {orig_iface} (ipv4={ipv4}, mac={mac.hex()})", flush=True)
+
+    iface = orig_iface
+    renamed = False
+    if sys.platform == "win32" and any(ch.isspace() for ch in orig_iface):
+        verify_dhcp_space_url_rejected(work, binaries, orig_iface)
+        iface = re.sub(r"[^A-Za-z0-9_-]+", "", orig_iface) or "MahoroEth0"
+        if iface == orig_iface:
+            iface = "MahoroEth0"
+        print(f"Temporarily renaming Windows adapter alias '{orig_iface}' -> '{iface}' for live dhcp:// parity", flush=True)
+        rename_windows_adapter(orig_iface, iface)
+        renamed = True
 
     fallback_dns = None
+    observer = None
     try:
-        fallback_dns = MiniDnsServer("127.0.0.1", {"one.one.one.one": "1.1.1.1"}, port=53).start()
-    except OSError as err:
-        print(f"Local fallback DNS on 127.0.0.1:53 unavailable ({err}); using live network DHCP DNS", flush=True)
+        try:
+            fallback_dns = MiniDnsServer(ipv4, {"one.one.one.one": "1.1.1.1"}, port=53).start()
+        except OSError as err:
+            print(f"Local fallback DNS on {ipv4}:53 unavailable ({err}); using live network DHCP DNS", flush=True)
 
-    observer = DhcpObserver(mac, "127.0.0.1" if fallback_dns else None).start()
-    try:
+        observer = DhcpObserver(mac, ipv4 if fallback_dns else None).start()
         for label, binary in binaries:
             before = len(observer.discovers)
             settings = {
@@ -837,9 +897,13 @@ def check_dhcp_dns(work: Path, binaries):
             else:
                 print(f"{label}: live dhcp://{iface} passed (resolved via network DHCP)", flush=True)
     finally:
-        observer.close()
+        if observer is not None:
+            observer.close()
         if fallback_dns is not None:
             fallback_dns.close()
+        if renamed:
+            print(f"Restoring Windows adapter alias '{iface}' -> '{orig_iface}'", flush=True)
+            rename_windows_adapter(iface, orig_iface)
 
 
 @contextlib.contextmanager
@@ -847,11 +911,12 @@ def start_tailscale_network(work: Path, fixture: Path, name: str, *,
                             ca_crt: Path, srv_crt: Path, srv_key: Path,
                             plain_http=False, derp_hostname="", dns_spec=None,
                             node_routes=None, node_peerapi_ports=None,
-                            node_exit_dns=None, node_wg_only=None, peers=()):
+                            node_exit_dns=None, node_wg_only=None,
+                            preferred_endpoint_ip="", peers=()):
     net_dir = work / name
     net_dir.mkdir(parents=True, exist_ok=True)
     ctrl_port = free_tcp_port(CTRL_IP)
-    derp_port = free_tcp_port(CTRL_IP) if plain_http else 0
+    derp_port = free_tcp_port(CTRL_IP) if plain_http else ctrl_port
     stun_port = free_udp_port(CTRL_IP)
     ctrl_events = net_dir / "control-events.jsonl"
     cfg = {
@@ -872,14 +937,15 @@ def start_tailscale_network(work: Path, fixture: Path, name: str, *,
         "node_peerapi_ports": node_peerapi_ports or {},
         "node_exit_dns": node_exit_dns or {},
         "node_wireguard_only": node_wg_only or {},
+        "preferred_endpoint_ip": preferred_endpoint_ip,
     }
     cfg_path = net_dir / "control.json"
     cfg_path.write_text(json.dumps(cfg))
     peer_url = f"{'http' if plain_http else 'https'}://{CTRL_IP}:{ctrl_port}"
-    peer_env = dict(os.environ) | {
-        "SSL_CERT_FILE": str(ca_crt),
-        "TS_NO_LOGS_NO_SUPPORT": "true",
-    }
+    peer_env = dict(os.environ)
+    for key in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
+        peer_env.pop(key, None)
+    peer_env["TS_NO_LOGS_NO_SUPPORT"] = "true"
 
     with contextlib.ExitStack() as stack:
         ctrl_err = stack.enter_context((net_dir / "control.stderr.log").open("wb"))
@@ -907,6 +973,7 @@ def start_tailscale_network(work: Path, fixture: Path, name: str, *,
                 "-control", peer_url,
                 "-hostname", hostname,
                 "-auth-key", AUTH_KEY,
+                "-ca", str(ca_crt),
             ]
             if spec.get("advertise"):
                 cmd += ["-advertise-routes", spec["advertise"]]
@@ -1074,6 +1141,7 @@ def check_tailscale_dns(work: Path, fixture: Path, binaries):
         ext_dns.close()
 
     # TS-2: WireGuard-only exit node (direct UDP without DISCO/DERP + ExitNodeDNSResolvers)
+    _, _, host_ipv4 = detect_primary_ipv4_interface()
     dns_wg = {"magic_dns": True, "domains": [DOMAIN], "resolvers": [], "routes": {}}
     peers_wg = [
         {"hostname": "router", "peer_dns": True},
@@ -1086,6 +1154,7 @@ def check_tailscale_dns(work: Path, fixture: Path, binaries):
         node_routes={"wg-exit": ["0.0.0.0/0", "::/0"]},
         node_exit_dns={"wg-exit": [{"addr": "100.66.77.1:53"}]},
         node_wg_only={"wg-exit": True},
+        preferred_endpoint_ip=host_ipv4,
         peers=peers_wg,
     ) as net_wg:
         for label, binary in binaries:

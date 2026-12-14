@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -54,8 +55,9 @@ type controlConfig struct {
 	SuggestExitNodes  []string                     `json:"suggest_exit_nodes,omitempty"`
 	NodePeerAPIPorts  map[string]uint16            `json:"node_peerapi_ports,omitempty"`
 	NodeExitDNS       map[string][]dnsResolverSpec `json:"node_exit_dns,omitempty"`
-	NodeWireGuardOnly map[string]bool              `json:"node_wireguard_only,omitempty"`
-	NodeCap           map[string]int               `json:"node_cap,omitempty"`
+	NodeWireGuardOnly   map[string]bool              `json:"node_wireguard_only,omitempty"`
+	NodeCap             map[string]int               `json:"node_cap,omitempty"`
+	PreferredEndpointIP string                       `json:"preferred_endpoint_ip,omitempty"`
 }
 
 type dnsResolverSpec struct {
@@ -305,6 +307,19 @@ func (s *controlServer) toTailcfgNodeLocked(n *controlNode, self bool, forceWire
 	if !self && (s.cfg.NodeWireGuardOnly[n.hostname] || forceWireGuardOnly) {
 		node.IsWireGuardOnly = true
 		node.Cap = 0
+		if s.cfg.PreferredEndpointIP != "" {
+			if pref, err := netip.ParseAddr(s.cfg.PreferredEndpointIP); err == nil {
+				var filtered []netip.AddrPort
+				for _, ep := range node.Endpoints {
+					if ep.Addr().Unmap() == pref.Unmap() {
+						filtered = append(filtered, ep)
+					}
+				}
+				if len(filtered) > 0 {
+					node.Endpoints = filtered
+				}
+			}
+		}
 	}
 	if resolvers, ok := s.cfg.NodeExitDNS[n.hostname]; ok {
 		node.ExitNodeDNSResolvers = convertResolvers(resolvers)
@@ -901,14 +916,30 @@ func answerTestDNS(hostname string, q dns.Question) *dns.Msg {
 	return resp
 }
 
-func runPeer(stateDir, controlURL, hostname, authKey, advertiseRaw, echoRaw, subnetDNSRaw string, exitDohPort int, peerDNS bool) {
+func runPeer(stateDir, controlURL, hostname, authKey, advertiseRaw, echoRaw, subnetDNSRaw string, exitDohPort int, peerDNS bool, caFile string) {
 	envknob.SetNoLogsNoSupport()
+	var extraRoots *x509.CertPool
+	if caFile != "" {
+		pemBytes, err := os.ReadFile(caFile)
+		if err != nil {
+			log.Fatalf("read ca %s: %v", caFile, err)
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			log.Fatalf("no valid PEM certificates in %s", caFile)
+		}
+		extraRoots = pool
+	}
 	server := &tsnet.Server{
-		Dir:        stateDir,
-		ControlURL: controlURL,
-		Hostname:   hostname,
-		AuthKey:    authKey,
-		Logf:       func(string, ...any) {},
+		Dir:          stateDir,
+		ControlURL:   controlURL,
+		Hostname:     hostname,
+		AuthKey:      authKey,
+		ExtraRootCAs: extraRoots,
+		Logf:         func(string, ...any) {},
 	}
 	defer server.Close()
 
@@ -1211,13 +1242,14 @@ func main() {
 	subnetDNS := flag.String("subnet-dns", "", "comma-separated ip:port addresses for subnet DNS")
 	exitDohPort := flag.Int("exit-doh-port", 0, "optional HTTP DoH port for exit node DNS")
 	peerDNS := flag.Bool("peer-dns", false, "serve UDP/TCP DNS on peer IPv4 port 53")
+	caFile := flag.String("ca", "", "optional PEM CA file for peer TLS trust")
 	flag.Parse()
 
 	switch *mode {
 	case "control":
 		runControl(*cfgPath)
 	case "peer":
-		runPeer(*stateDir, *controlURL, *hostname, *authKey, *advertise, *echo, *subnetDNS, *exitDohPort, *peerDNS)
+		runPeer(*stateDir, *controlURL, *hostname, *authKey, *advertise, *echo, *subnetDNS, *exitDohPort, *peerDNS, *caFile)
 	default:
 		log.Fatalf("unknown mode: %s", *mode)
 	}
