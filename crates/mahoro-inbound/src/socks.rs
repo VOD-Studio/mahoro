@@ -85,14 +85,11 @@ pub(crate) fn socks_addr_to_metadata(
     inbound_name: &str,
     user: String,
 ) -> Metadata {
-    let (dst_ip, host, dst_port) = match target {
-        SocksAddr::Ipv4(ip, port) => (Some((*ip).into()), String::new(), *port),
-        SocksAddr::Ipv6(ip, port) => (
-            Some(std::net::IpAddr::V6(*ip).to_canonical()),
-            String::new(),
-            *port,
-        ),
-        SocksAddr::Domain(host, port) => (None, host.trim_end_matches('.').to_owned(), *port),
+    let dst_ip = target.routing_address().map(|addr| addr.ip());
+    let dst_port = target.port();
+    let host = match target {
+        SocksAddr::Domain(host, _) if dst_ip.is_none() => host.trim_end_matches('.').to_owned(),
+        _ => String::new(),
     };
     let sing_inbound = matches!(
         inbound_type,

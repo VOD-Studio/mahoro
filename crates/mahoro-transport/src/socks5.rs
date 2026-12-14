@@ -67,6 +67,18 @@ impl SocksAddr {
         }
     }
 
+    /// The tunnel accepts numeric literals in a SOCKS domain field. Keep the
+    /// original wire representation until the address is used for routing.
+    #[must_use]
+    pub fn routing_address(&self) -> Option<SocketAddr> {
+        let ip = match self {
+            Self::Ipv4(ip, _) => IpAddr::V4(*ip),
+            Self::Ipv6(ip, _) => IpAddr::V6(*ip),
+            Self::Domain(host, _) => host.parse().ok()?,
+        };
+        Some(SocketAddr::new(ip.to_canonical(), self.port()))
+    }
+
     /// Encodes this address in RFC 1928 wire format (`ATYP + DST.ADDR + DST.PORT`).
     pub fn encode(&self, out: &mut Vec<u8>) -> io::Result<()> {
         match self {
@@ -442,6 +454,25 @@ mod tests {
         CMD_CONNECT, Socks5User, SocksAddr, client_handshake, decode_udp_packet, encode_udp_packet,
         server_handshake,
     };
+
+    #[test]
+    fn routing_accepts_numeric_domains_without_changing_the_wire_address() {
+        for (literal, expected) in [
+            ("198.18.0.4", "198.18.0.4:443"),
+            ("::ffff:198.18.0.4", "198.18.0.4:443"),
+            ("fd00:198:18::4", "[fd00:198:18::4]:443"),
+        ] {
+            let addr = SocksAddr::Domain(literal.into(), 443);
+            assert_eq!(addr.routing_address(), Some(expected.parse().unwrap()));
+            assert!(addr.to_socket_addr().is_none());
+            assert_eq!(addr.to_bytes().unwrap()[0], 3);
+        }
+        assert!(
+            SocksAddr::Domain("example.test".into(), 80)
+                .routing_address()
+                .is_none()
+        );
+    }
 
     #[test]
     fn addr_and_udp_packet_roundtrip() {

@@ -153,7 +153,9 @@ impl<R: Send + 'static> DatagramSender<R> {
             let packets = self.packets.clone();
             let forwarding = self.forwarding.clone();
             let packet = UdpPacket {
-                target: target.clone(),
+                target: target
+                    .routing_address()
+                    .map_or_else(|| target.clone(), SocksAddr::from_socket_addr),
                 payload,
                 reply,
                 resolver: self.resolver.clone(),

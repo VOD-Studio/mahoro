@@ -313,7 +313,11 @@ impl UdpSessions {
             let tunnel = tunnel.clone();
             let inbound_type = incoming.inbound_type;
             let packet = UdpPacket {
-                target: incoming.target,
+                target: incoming
+                    .target
+                    .routing_address()
+                    .map(SocksAddr::from_socket_addr)
+                    .unwrap_or(incoming.target),
                 payload: incoming.payload.into_owned(),
                 resolver: tunnel.resolver().clone(),
                 reply: incoming.reply,
