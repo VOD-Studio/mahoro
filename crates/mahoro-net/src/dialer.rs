@@ -25,6 +25,22 @@ mod protect;
 #[cfg(all(unix, feature = "android-cmfa"))]
 pub use protect::{SocketProtector, set_socket_protector};
 
+/// Whether adapters opening their own sockets would bypass an active TUN
+/// routing hook or a VPN service's socket protection callback.
+#[must_use]
+pub fn underlay_hooks_active() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let routing = TunDialMark::is_active()
+        || crate::interfaces::auto_detect::InterfaceMonitor::outbound_selection_active();
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let routing = false;
+    #[cfg(all(unix, feature = "android-cmfa"))]
+    let protected = protect::is_active();
+    #[cfg(not(all(unix, feature = "android-cmfa")))]
+    let protected = false;
+    routing || protected
+}
+
 /// Default TCP connect timeout (5 seconds, matching mihomo's `DefaultTCPTimeout`).
 pub const DEFAULT_TCP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default TCP keepalive idle duration (`keep-alive-idle` default).

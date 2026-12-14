@@ -12,6 +12,13 @@ pub type SocketProtector = dyn Fn(BorrowedFd<'_>) -> io::Result<()> + Send + Syn
 
 static PROTECTOR: RwLock<Option<Arc<SocketProtector>>> = RwLock::new(None);
 
+pub(super) fn is_active() -> bool {
+    PROTECTOR
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some()
+}
+
 /// Installs a VPN socket protector, returning the previous registration.
 /// Passing `None` restores normal interface and routing mark selection.
 /// Active callbacks keep their registration until the current call returns.

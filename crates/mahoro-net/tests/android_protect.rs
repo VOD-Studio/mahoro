@@ -7,12 +7,19 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use mahoro_net::dialer::{DialOptions, Dialer, set_socket_protector};
+use mahoro_net::dialer::{
+    DialOptions, Dialer, TunDialMark, set_socket_protector, underlay_hooks_active,
+};
 use socket2::{Socket, Type};
 use tokio::net::TcpListener;
 
 #[tokio::test]
 async fn protector_controls_udp_and_tcp_before_bind_or_connect() {
+    assert!(!underlay_hooks_active());
+    let mark = TunDialMark::claim(73.try_into().unwrap()).unwrap();
+    assert!(underlay_hooks_active());
+    drop(mark);
+    assert!(!underlay_hooks_active());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer = listener.local_addr().unwrap();
     let local = "0.0.0.0:0".parse::<SocketAddr>().unwrap();
@@ -32,6 +39,7 @@ async fn protector_controls_udp_and_tcp_before_bind_or_connect() {
         })))
         .is_none()
     );
+    assert!(underlay_hooks_active());
     let tcp = dialer.dial_tcp(peer, None).await.unwrap();
     let udp = dialer.bind_udp(local, None).unwrap();
     let connected = dialer.connect_udp(peer, None).await.unwrap();
@@ -60,5 +68,6 @@ async fn protector_controls_udp_and_tcp_before_bind_or_connect() {
         Ok(())
     })));
     assert!(dialer.bind_udp(local, None).is_ok());
+    assert!(!underlay_hooks_active());
     assert!(dialer.bind_udp(local, None).is_err());
 }
