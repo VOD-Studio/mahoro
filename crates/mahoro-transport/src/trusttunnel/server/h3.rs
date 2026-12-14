@@ -32,6 +32,10 @@ pub async fn serve_h3(connection: Connection, handler: Arc<impl Handler>) -> io:
         .await
         .map_err(io::Error::other)?;
     let mut requests = JoinSet::new();
+    // A request on index N implicitly opens 0..N, even if their headers are
+    // delayed. Count those streams as active without spawning placeholder tasks.
+    let mut opened = 0;
+    let mut completed = 0;
     let idle = sleep(IDLE_TIMEOUT);
     tokio::pin!(idle);
 
@@ -39,7 +43,8 @@ pub async fn serve_h3(connection: Connection, handler: Arc<impl Handler>) -> io:
         tokio::select! {
             biased;
             _ = requests.join_next(), if !requests.is_empty() => {
-                if requests.is_empty() {
+                completed += 1;
+                if opened == completed {
                     idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
                 }
             }
@@ -50,12 +55,13 @@ pub async fn serve_h3(connection: Connection, handler: Arc<impl Handler>) -> io:
                     Err(error) if error.is_h3_no_error() => return Ok(()),
                     Err(error) => return Err(io::Error::other(error)),
                 };
+                opened = opened.max(request.frame_stream.id().index() + 1);
                 let handler = handler.clone();
                 requests.spawn(async move {
                     let _ = serve_request(request, handler.as_ref()).await;
                 });
             }
-            () = &mut idle, if requests.is_empty() => {
+            () = &mut idle, if opened == completed => {
                 connection.close(VarInt::from_u32(Code::H3_NO_ERROR.value() as u32), b"idle timeout");
                 return Ok(());
             }

@@ -92,7 +92,9 @@ func run(address, serverName, certificate, banner string, statusesOnly bool) err
 				probe.method, probe.host, response.StatusCode, response.Header, body, err)
 		}
 	}
+	implicit := make(chan error, 1)
 	if !statusesOnly {
+		go func() { implicit <- checkImplicit(client, address, auth) }()
 		if err := keepActive(client, address, banner, auth); err != nil {
 			return fmt.Errorf("active request: %w", err)
 		}
@@ -108,6 +110,17 @@ func run(address, serverName, certificate, banner string, statusesOnly bool) err
 		fmt.Println("five HTTP/3 responses on one authenticated QUIC carrier")
 		return nil
 	}
+	if err := waitIdle(conn); err != nil {
+		return err
+	}
+	if err := <-implicit; err != nil {
+		return fmt.Errorf("implicitly opened stream: %w", err)
+	}
+	fmt.Println("five HTTP/3 responses, active and implicitly opened streams survived 31s")
+	return nil
+}
+
+func waitIdle(conn *quic.Conn) error {
 	start := time.Now()
 	select {
 	case <-conn.Context().Done():
@@ -118,11 +131,74 @@ func run(address, serverName, certificate, banner string, statusesOnly bool) err
 			elapsed < 29*time.Second || elapsed > 33*time.Second {
 			return fmt.Errorf("HTTP/3 idle close after %v: %v", elapsed, err)
 		}
-		fmt.Printf("five HTTP/3 responses, active stream survived 31s, idle close after %.2fs\n", elapsed.Seconds())
+		fmt.Printf("HTTP/3 idle close after %.2fs\n", elapsed.Seconds())
 		return nil
 	case <-time.After(36 * time.Second):
 		return errors.New("HTTP/3 carrier still open after 36 seconds with QUIC keepalive")
 	}
+}
+
+// Sending HEADERS on stream 8 also opens streams 0 and 4. The latter are still
+// active without frames of their own until one receives HEADERS and one resets.
+func checkImplicit(transport *http3.Transport, address, auth string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 38*time.Second)
+	defer cancel()
+	config := transport.TLSClientConfig.Clone()
+	config.NextProtos = []string{"h3"}
+	conn, err := quic.DialAddr(ctx, address, config, transport.QUICConfig.Clone())
+	if err != nil {
+		return err
+	}
+	defer conn.CloseWithError(0, "")
+	client := (&http3.Transport{}).NewClientConn(conn)
+	delayed, err := client.OpenRequestStream(ctx)
+	if err != nil {
+		return err
+	}
+	reset, err := client.OpenRequestStream(ctx)
+	if err != nil {
+		return err
+	}
+	ready, err := client.OpenRequestStream(ctx)
+	if err != nil {
+		return err
+	}
+	probe := func(stream *http3.RequestStream) error {
+		until, _ := ctx.Deadline()
+		if err := stream.SetDeadline(until); err != nil {
+			return err
+		}
+		if err := stream.SendRequestHeader(&http.Request{
+			Method: http.MethodConnect,
+			URL:    &url.URL{Scheme: "https", Host: address}, Host: "_check",
+			Header: http.Header{"Proxy-Authorization": []string{auth}},
+		}); err != nil {
+			return err
+		}
+		if err := stream.Close(); err != nil {
+			return err
+		}
+		response, err := stream.ReadResponse()
+		if err != nil {
+			return err
+		}
+		defer response.Body.Close()
+		body, err := io.ReadAll(response.Body)
+		if err != nil || len(body) != 0 || response.StatusCode != http.StatusOK {
+			return fmt.Errorf("stream %d got %d, body %q, error %v", stream.StreamID(), response.StatusCode, body, err)
+		}
+		return nil
+	}
+	if err := probe(ready); err != nil {
+		return err
+	}
+	time.Sleep(31 * time.Second)
+	reset.CancelWrite(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
+	reset.CancelRead(quic.StreamErrorCode(http3.ErrCodeRequestCanceled))
+	if err := probe(delayed); err != nil {
+		return err
+	}
+	return waitIdle(conn)
 }
 
 func keepActive(client *http3.Transport, address, banner, auth string) error {
