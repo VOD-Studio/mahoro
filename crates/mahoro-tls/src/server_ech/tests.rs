@@ -110,6 +110,25 @@ async fn opens_each_cipher_suite_and_retains_keys_during_retry() {
             let mut result = [0; 4];
             server.read_exact(&mut result).await.unwrap();
             assert_eq!(&result, b"echo");
+
+            // A TLS record is larger than the mKCP byte pipe. Re-polling
+            // the blocked transport must never encrypt accepted bytes twice.
+            let data: Vec<u8> = (0..48_896u32).map(|i| (i / 257) as u8).collect();
+            let mut echoed = vec![0; data.len()];
+            let transfer = async {
+                tokio::try_join!(
+                    async {
+                        server.write_all(&data).await?;
+                        server.flush().await
+                    },
+                    client.read_exact(&mut echoed),
+                )
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(3), transfer)
+                .await
+                .expect("stalled TLS write under backpressure")
+                .unwrap();
+            assert!(echoed == data, "duplicated a partial record");
         }
     }
 }

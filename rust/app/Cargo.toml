@@ -35,4 +35,6 @@ hickory-proto = { path = "../../vendor/hickory-proto" }
 hyper = { path = "../../vendor/hyper" }
 quinn-proto-jls = { path = "../../vendor/quinn-proto-jls" }
 rustls-jls = { path = "../../vendor/rustls-jls" }
+# Report accepted TLS writes when the transport blocks.
+tokio-rustls-jls = { path = "../../vendor/tokio-rustls-jls" }
 serde-saphyr = { path = "../../vendor/serde-saphyr" }

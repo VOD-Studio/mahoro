@@ -15,6 +15,7 @@ exclude = [
     "vendor/shaped-rustls",
     "vendor/smoltcp-tailscale",
     "vendor/tcpip",
+    "vendor/tokio-rustls-jls",
 ]
 members = [
     "crates/mahoro-common",
@@ -87,7 +88,9 @@ hickory-proto = { path = "vendor/hickory-proto" }
 # Observe completed HTTP/1 request writes for response-header timeouts.
 hyper = { path = "vendor/hyper" }
 quinn-proto-jls = { path = "vendor/quinn-proto-jls" }
-# Preserve Unicode SNI on authenticated ShadowQUIC connections.
+# Preserve ShadowQUIC SNI and accept encrypted ClientHello on TLS and QUIC.
 rustls-jls = { path = "vendor/rustls-jls" }
+# Report accepted TLS writes when the transport blocks.
+tokio-rustls-jls = { path = "vendor/tokio-rustls-jls" }
 # Scope literal, ordered YAML entries to the DNS policy maps.
 serde-saphyr = { path = "vendor/serde-saphyr" }
