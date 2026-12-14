@@ -108,24 +108,36 @@ mod tests {
 
     #[test]
     fn registers_delivers_and_unregisters_notifications() {
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let registration = Registration::new(sender).unwrap();
-        let context = ptr::without_provenance(registration.id);
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        // Use the same callback and context passed to Win32 by the public
+        // subscription. No machine-wide sleep or wake event is required.
+        let mut first = super::super::subscribe().unwrap();
+        let mut second = super::super::subscribe().unwrap();
+        let parameters = first._registration.parameters.as_deref().unwrap();
+        let callback = parameters.Callback.unwrap();
+        let context = parameters.Context;
+        assert_eq!(context.addr(), first._registration.id);
+        assert_ne!(first._registration.id, second._registration.id);
+        // SAFETY: Both callbacks treat the context as an opaque numeric ID.
+        let notify = |context, kind| unsafe { callback(context, kind, ptr::null()) };
+        assert_eq!(notify(context, u32::MAX), ERROR_SUCCESS);
+        assert_eq!(first.receiver.try_recv(), Err(TryRecvError::Empty));
         for (kind, name) in [
             (PBT_APMSUSPEND, "SUSPEND"),
             (PBT_APMRESUMESUSPEND, "RESUME"),
             (PBT_APMRESUMEAUTOMATIC, "RESUMEAUTOMATIC"),
         ] {
-            // SAFETY: The callback uses the context as an integer ID and ignores the setting.
-            unsafe { deliver(context, kind, ptr::null()) };
-            assert_eq!(receiver.try_recv().unwrap().to_string(), name);
+            assert_eq!(notify(context, kind), ERROR_SUCCESS);
+            assert_eq!(first.receiver.try_recv().unwrap().to_string(), name);
+            assert_eq!(second.receiver.try_recv(), Err(TryRecvError::Empty));
         }
-        drop(registration);
-        // SAFETY: Stale callback contexts are looked up by ID without dereferencing the pointer.
-        unsafe { deliver(context, PBT_APMSUSPEND, ptr::null()) };
-        assert_eq!(
-            receiver.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
-        );
+        drop(first._registration);
+        assert_eq!(notify(context, PBT_APMSUSPEND), ERROR_SUCCESS);
+        assert_eq!(first.receiver.try_recv(), Err(TryRecvError::Disconnected));
+        assert_eq!(second.receiver.try_recv(), Err(TryRecvError::Empty));
+        let other = second._registration.parameters.as_deref().unwrap();
+        assert_eq!(notify(other.Context, PBT_APMRESUMESUSPEND), ERROR_SUCCESS);
+        assert_eq!(second.receiver.try_recv().unwrap(), PowerEvent::Resume);
     }
 }
