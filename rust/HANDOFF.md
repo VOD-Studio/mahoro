@@ -1,6 +1,16 @@
-# Mahoro Phase 2 资源 provider 交接
+# Mahoro 迁移与验收记录
 
-整单元进度 **181 / 187（96.8%）**，其余 6 项进行中。REALITY（`listener/reality/` 及出/入站 `reality-opts` / `reality-config`）已以零 `unsafe` 纯 Rust 实现完成迁移，覆盖客户端 `X25519`/`X25519MLKEM768` 浏览器指纹、主动探测回落、服务端记录长度镜像与合并填充、限速透传回落、VLESS Vision 零拷贝直通以及 VLESS/VMess/Trojan 出入站与命名 HTTP/SOCKS/Mixed 入站。VLESS Encryption（`transport/vless/encryption/`）与 VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 实现完成迁移，并接入 VLESS 出站、命名入站、`vless://` 订阅与 Linux `controller-ech` ECH。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。VLESS XHTTP（`transport/xhttp/`）已完成迁移，HTTP/1.1、HTTP/2 和 HTTP/3 均接入 VLESS 出站，命名入站支持 HTTP/1.1 与 HTTP/2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+整单元进度 **182 / 187（97.3%）**，其余 5 项进行中。
+
+REALITY（`listener/reality/` 及出/入站 `reality-opts` / `reality-config`）已以零 `unsafe` 纯 Rust 实现完成迁移，覆盖客户端 `X25519`/`X25519MLKEM768` 浏览器指纹、主动探测回落、服务端记录长度镜像与合并填充、限速透传回落、VLESS Vision 零拷贝直通以及 VLESS/VMess/Trojan 出入站与命名 HTTP/SOCKS/Mixed 入站。VLESS Encryption（`transport/vless/encryption/`）与 VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 实现完成迁移，并接入 VLESS 出站、命名入站、`vless://` 订阅与 Linux `controller-ech` ECH。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。VLESS XHTTP（`transport/xhttp/`）已完成迁移，HTTP/1.1、HTTP/2 和 HTTP/3 均接入 VLESS 出站，命名入站支持 HTTP/1.1 与 HTTP/2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
+
+## 2026-12-14 真实 TUN 与系统集成
+
+- [原生 Windows Wintun](https://github.com/VOD-Studio/mahoro/actions/runs/49224245275/job/151432724034) 在一次性运行器上校验了压缩包、DLL 和签名。固定版、独立 Rust 与 Front Door 各完成两轮临时网卡创建、TCP 和 UDP 本地通信与清理。[测试](app-cases/tun-windows-parity.py)检查了 GUID、LUID、MTU 和专用地址路由。三次收尾检查均确认原网卡清单、默认路由和系统 DNS 未变。[ADR-014](DECISIONS.md#adr-014-windows-tun-使用旁置的-wintun-库)记录了用户批准的旁置 DLL 方式。仓库不分发驱动。
+- [原生 Windows 路由监视](https://github.com/VOD-Studio/mahoro/actions/runs/49218318332/job/151413838914)通过 7 项对照。旧版 Windows 的 DNS 回退在 Wine 私有注册表中验证，共 14 项通过。未在运行器上改写默认路由、系统 DNS 或全局过滤策略。
+- [macOS 临时解析器](https://github.com/VOD-Studio/mahoro/actions/runs/49218318332/job/151413838593)用隔离的动态存储键验证注册和释放，未改动系统主解析器。另见下方的原生 utun 测试。FreeBSD 虚拟机验证了 4 项不支持的描述符处理。
+- [TUN 与 SOCKS5 共享 UDP 会话](app-cases/tun-udp-associations-parity.py)通过 24 项检查，涵盖 MTU 变化和描述符替换。
+- 本轮独立版和 Front Door 分别通过 419 个配置用例和 20 个历史应用回放，未触发回退。四个自动桥接单元都通过 gate。单元表与 `rust-anything obligations` 分开统计，当前检查仍列出 2,463 项待举证及 6 类待确认。
 
 ## 2026-12-14 核心更新与电源通知
 

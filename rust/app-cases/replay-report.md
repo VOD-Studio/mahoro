@@ -1,6 +1,6 @@
 # App replay
 
-Build: `target/debug/mihomo`
+Build: `target/acceptance/ns-8/mihomo`
 
 Passed: 20/20
 
