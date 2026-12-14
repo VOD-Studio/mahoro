@@ -85,3 +85,16 @@ Consequences: 版本号直接表明对齐的 mihomo 发行版。基线不变时�
 [Windows 原生测试](https://github.com/VOD-Studio/mahoro/actions/runs/49211876876/job/151393228701)执行真实注册和注销，三个通知通过模拟回调投递。未对运行器执行物理睡眠。OpenBSD 使用独立虚拟机。Kcptun 的正常参数仍按数据报和双向互通结果验收。
 
 后续基线若修复相应问题，应重新执行这些对照。本次决定只适用于表内场景，迁移证据中的逐项绑定、豁免和覆盖范围确认另行处理。
+
+## ADR-013 配置校验和连接故障的处理范围
+
+2026-12-14 用户逐项批准。以下决定仅覆盖四类故障，正常输入和有效流量继续与固定版 `0455d0d28c4526937380505153e65a843d8612e8` 对照。
+
+| 场景 | 固定版表现 | 保留的 Rust 行为 |
+| --- | --- | --- |
+| `hosts`、`dns.nameserver-policy`、`dns.proxy-server-nameserver-policy` 中某一项的值为单个 `null` | `utils.ToStringSlice` 对空类型调用 `Kind` 导致崩溃。三项均在独立的 `-t` 子进程中复现。 | `-t` 返回 1 并报告 `value format error, must be string or array`。重载返回 HTTP 400 并保留原配置和监听器。列表内的 `null` 仍按 `<nil>` 转换。 |
+| 订阅源健康检查的无效计时间隔 | 无效间隔可能传入 `time.NewTicker`，导致进程崩溃。 | 沿用零值默认间隔。若换算为纳秒后为非正值，不启动该定时检查。 |
+| TUIC v5 原生 UDP 分片大小为零 | 计算分片数量时除以零。 | 放弃这次无效分片，不发送数据报。正常分片的数量、编号和线格式保持兼容。 |
+| FakeTCP 新连接无法设置 TTL 或建连中途失败 | 监听端可能崩溃，建连失败或进程退出时可能遗留套接字或连接规则。 | 跳过无法设置 TTL 的新连接，监听器继续工作。在失败或退出时释放本连接持有的资源。 |
+
+[DNS 重载对照](app-cases/dns-policy-parity.py)在拒绝每个输入后查询一个新域名，验证旧策略仍然生效。固定版的崩溃输入仅传给独立校验进程。其他三项的实现分别见 [订阅健康检查](../crates/mahoro-core/src/proxy_provider.rs)、[TUIC 分片](../crates/mahoro-transport/src/tuic/v5/frag.rs)和 [FakeTCP 连接管理](../crates/mahoro-transport/src/hysteria/faketcp.rs)。这些选择不改变迁移证据清单中的任何绑定、豁免或覆盖确认。

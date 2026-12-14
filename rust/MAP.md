@@ -2,7 +2,7 @@
 
 - **Goal**: 将 `metacubex/mihomo`（`Meta` 分支 @ `0455d0d28c4526937380505153e65a843d8612e8`）全量重写为纯 Rust 代理内核 **Mahoro**（GPL-3.0），100% 兼容 mihomo 配置、CLI、环境变量与 External Controller REST/WS API。
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
-- **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-012）
+- **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-013）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
 - 整单元进度 **181 / 187（96.8%）**，其余 6 项进行中。独立版和 Front Door 历史回放均为 **20/20**，Front Door 回退 **0/20**。跨架构、订阅、平台运行及回放之外的配置诊断见 [HANDOFF.md](HANDOFF.md)。
 - [桥接自动报告](PORT_MAP.md)仅包含四个桥接单元。其余单元以工作区原生测试、应用回放和互通记录验收。
@@ -25,6 +25,7 @@
 | ADR-010 | 重型 VPN 协议独立 Cargo Feature 隔离路线 | accepted (2026-12-08) |
 | ADR-011 | 版本号与 mihomo 基线对齐 | accepted (2026-12-10) |
 | ADR-012 | 保留四项已经确认的故障处理差异 | accepted (2026-12-14) |
+| ADR-013 | 配置校验和连接故障的处理范围 | accepted (2026-12-14) |
 
 ## Research Backlog (`rust/research/`)
 
