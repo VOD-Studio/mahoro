@@ -45,7 +45,9 @@ def build(directory):
         "TestHelloIdentityCollisionDoesNotRequireValidCollidingIdentity",
         "TestHelloCommitsPeerVersionBeforeReplayingQueuedPackets",
         "TestEncryptedHelloConfirmsUnknownPath", "TestHelloProtocolRange",
-        "TestRecentPathProbeSuppressesDuplicate",
+        "TestRecentPathProbeSuppressesDuplicate", "TestLocalSurfaceChangeEventMatchesPathReset",
+        "TestTrustedPeerReceivesParseableDirectPathPush", "TestEmptyDirectPathPushAttemptIsRateLimited",
+        "TestLowBandwidthKeepsNoPathDirectPushInterval",
     ])
     if not tests:
         raise RuntimeError("no Go trace tests found")

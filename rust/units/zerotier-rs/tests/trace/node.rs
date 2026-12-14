@@ -5,6 +5,7 @@
 //! Exercise actual Node::process on the same wire data as the pinned Go peer.
 
 use super::*;
+use std::sync::Arc;
 use zerotier_rs::{
     Identity,
     node::{Event, Node, Options},
@@ -26,6 +27,10 @@ struct Pair {
 
 impl Pair {
     fn new(receive: bool, level: u64) -> Self {
+        Self::with_paths(receive, level, false, Vec::new())
+    }
+
+    fn with_paths(receive: bool, level: u64, low_bandwidth: bool, direct: Vec<SocketAddr>) -> Self {
         let local = Identity::generate().unwrap();
         let peer = Identity::generate().unwrap();
         let path = PathKey {
@@ -38,6 +43,7 @@ impl Pair {
             oracle.response(&json!({
                 "Local":local.secret_string().unwrap().as_str(), "Peer":peer.public_string(),
                 "Endpoint":path.endpoint, "Level":level, "Receive":receive,
+                "Direct":direct,"LowBandwidth":low_bandwidth,
             })),
             "ready"
         );
@@ -58,6 +64,8 @@ impl Pair {
             remote_trace_target: peer.address,
             remote_trace_level: level,
             receive_remote_traces: receive,
+            low_bandwidth,
+            direct_paths: Some(Arc::new(move || direct.clone())),
             ..Options::default()
         })
         .unwrap();
@@ -89,7 +97,10 @@ impl Pair {
         let ok = pair.wire(verb::OK, &payload);
         let first = pair.process(path, 0, ok);
         assert_eq!(first[0], "");
-        assert_eq!(first[1][0][2], verb::REMOTE_TRACE);
+        assert_eq!(
+            first[1].as_array().unwrap().last().unwrap()[2],
+            verb::REMOTE_TRACE
+        );
         assert_eq!(pair.node.best_path(pair.peer.address), Some(path));
         pair
     }
@@ -112,7 +123,7 @@ impl Pair {
     fn process(&mut self, path: PathKey, millis: u64, wire: Vec<u8>) -> Value {
         let expected = self.oracle.response(&json!({
             "Wire":hex::encode(&wire), "Socket":path.local_socket, "Endpoint":path.endpoint,
-            "Millis": millis, "Hello": std::mem::take(&mut self.hello),
+            "Millis": millis, "Hello": if millis == 0 {self.hello} else {0},
         }));
         let reason = self
             .node
@@ -120,6 +131,7 @@ impl Pair {
             .err()
             .unwrap_or_default();
         let mut records = Vec::new();
+        let mut changes = Vec::new();
         let mut sends = Vec::new();
         while let Some(event) = self.node.pop_event() {
             match event {
@@ -140,13 +152,35 @@ impl Pair {
                         data
                     ]));
                 }
+                Event::LocalSurfaceChanged {
+                    reporter,
+                    moon,
+                    endpoint,
+                    previous_endpoint,
+                    path_count,
+                } => {
+                    changes.push(json!([
+                        reporter,
+                        moon,
+                        endpoint,
+                        previous_endpoint,
+                        path_count
+                    ]));
+                }
                 Event::RemoteTrace { origin, data } => {
                     records.push(json!([origin, hex::encode(data)]))
                 }
                 _ => (),
             }
         }
-        let actual = json!([reason, sends, records]);
+        let mut surfaces: Vec<_> = self
+            .node
+            .surface_addresses()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        surfaces.sort();
+        let actual = json!([reason, sends, records, changes, surfaces]);
         assert_eq!(
             actual, expected,
             "wire case {} at {millis} ms",
@@ -228,6 +262,102 @@ fn receive_records_confirmation_gate_and_thresholds_match() {
         let wire = pair.wire(verb::OK, b"");
         let result = pair.process(pair.path, 2000, wire);
         assert_eq!(result[1], json!([]));
+        pair.oracle.finish();
+    }
+}
+
+#[test]
+#[ignore = "run zerotier-trace-parity.py"]
+fn trusted_surface_changes_revalidate_only_matching_paths() {
+    let mut pair = Pair::new(false, trace::NORMAL);
+    let mut ok = vec![verb::HELLO];
+    ok.extend(pair.hello.to_be_bytes());
+    ok.extend(0_u64.to_be_bytes());
+    Version::append_local(&mut ok);
+    zerotier_rs::wire::append_socket(&mut ok, Some("203.0.113.1:40999".parse().unwrap()));
+    let wire = pair.wire(verb::OK, &ok);
+    let response = pair.process(pair.path, 1, wire);
+    assert_eq!(response[4], json!(["203.0.113.1:40999"]));
+    let mut hello = Vec::new();
+    Version::append_local(&mut hello);
+    hello.extend(0_u64.to_be_bytes());
+    pair.peer.append_binary(&mut hello, false);
+    for (millis, endpoint, hops, reset) in [
+        (1, "203.0.113.1:41000", 0, false),
+        (5, "203.0.113.1:41001", 0, false),
+        (10, "[fd00::3]:42000", 0, false),
+        (11, "127.0.0.1:42000", 0, false),
+        (12, "203.0.113.6:42000", 1, false),
+        (119_999, "203.0.113.1:41002", 0, false),
+        (120_000, "203.0.113.2:41003", 0, true),
+        (120_001, "203.0.113.2:41004", 0, false),
+        (122_000, "203.0.113.1:41005", 0, true),
+        (722_000, "203.0.113.3:41006", 0, false),
+    ] {
+        let mut payload = hello.clone();
+        zerotier_rs::wire::append_socket(&mut payload, Some(endpoint.parse().unwrap()));
+        let mut wire = pair.wire(verb::HELLO, &payload);
+        wire[18] |= hops;
+        let result = pair.process(pair.path, millis, wire);
+        assert_eq!(result[0], "");
+        assert_eq!(result[3].as_array().unwrap().len(), usize::from(reset));
+        if reset {
+            assert_eq!(result[3][0][4], 1);
+            assert_eq!(result[1][0][2], verb::REMOTE_TRACE);
+            assert_eq!(result[1][1][2], verb::ECHO);
+        }
+    }
+    pair.oracle.finish();
+}
+
+#[test]
+#[ignore = "run zerotier-trace-parity.py"]
+fn advertisements_filter_deduplicate_split_and_respect_bandwidth() {
+    for low in [false, true] {
+        let mut paths: Vec<SocketAddr> = (1..=125)
+            .map(|i| format!("192.0.2.{i}:9993").parse().unwrap())
+            .collect();
+        paths.extend((1..=64).map(|i| format!("[fd00::{i}]:9993").parse::<SocketAddr>().unwrap()));
+        paths.extend(
+            [
+                "192.0.2.1:9993",
+                "192.0.2.2:0",
+                "127.0.0.1:9993",
+                "[::1]:9993",
+            ]
+            .map(|s| s.parse::<SocketAddr>().unwrap()),
+        );
+        let mut pair = Pair::with_paths(false, trace::NORMAL, low, paths);
+        let interval = if low { 1_920_000 } else { 120_000 };
+        for (millis, socket, count) in [
+            (14_999, 4, 0),
+            (15_000, 4, 3),
+            (15_000 + interval - 1, 3, 0),
+            (15_000 + interval, 3, 3),
+        ] {
+            let wire = pair.wire(verb::NOP, b"");
+            let result = pair.process(
+                PathKey {
+                    local_socket: socket,
+                    ..pair.path
+                },
+                millis,
+                wire,
+            );
+            let mut actual = 0;
+            let mut addresses = 0;
+            for sent in result[1].as_array().unwrap() {
+                if sent[2] != verb::PUSH_DIRECT_PATHS {
+                    continue;
+                }
+                let payload = hex::decode(sent[3].as_str().unwrap()).unwrap();
+                assert!(packet::MIN_SIZE + payload.len() < 1200);
+                actual += 1;
+                addresses += usize::from(u16::from_be_bytes(payload[..2].try_into().unwrap()));
+            }
+            assert_eq!(actual, count);
+            assert_eq!(addresses, if count == 0 { 0 } else { 189 });
+        }
         pair.oracle.finish();
     }
 }

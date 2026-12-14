@@ -174,7 +174,7 @@ impl Node {
             ));
         }
         let mut input = Reader::new(&packet.payload()[position..]);
-        let _surface = if input.remaining() > 0 {
+        let surface = if input.remaining() > 0 {
             input.socket()?
         } else {
             None
@@ -222,6 +222,11 @@ impl Node {
         if !existing {
             self.learn(identity, false, Version::default())?;
         }
+        if packet.hops() == 0
+            && let Some(endpoint) = surface
+        {
+            self.observe_surface(address, path, endpoint);
+        }
         // First reply uses the default cipher. Subsequent traffic may use AES.
         let _ = self.reply(path, address, verb::OK, &payload);
         self.peers.get_mut(&address).ok_or(UNKNOWN)?.version = version;
@@ -268,9 +273,11 @@ impl Node {
                 if version.protocol < 4 {
                     return Err(INVALID.into());
                 }
-                if input.remaining() > 0 {
-                    let _ = input.socket()?;
-                }
+                let surface = if input.remaining() > 0 {
+                    input.socket()?
+                } else {
+                    None
+                };
                 if input.remaining() >= 2 {
                     let mut worlds = Reader::new(input.sized()?);
                     if self.peers[&address].bond.root
@@ -284,6 +291,11 @@ impl Node {
                     }
                 }
                 self.peers.get_mut(&address).ok_or(UNKNOWN)?.version = version;
+                if packet.hops() == 0
+                    && let Some(endpoint) = surface
+                {
+                    self.observe_surface(address, path, endpoint);
+                }
             }
             verb::WHOIS if self.peers[&address].bond.root => {
                 while input.remaining() > 0 {

@@ -144,6 +144,7 @@ impl Node {
         if let Some(state) = peer.bond.paths.get_mut(&path) {
             state.last_receive = Some(self.now);
             peer.probes.remove(&path);
+            self.advertise_paths(address, path, true);
             return;
         }
         if peer.bond.policy() == Policy::None
@@ -165,6 +166,7 @@ impl Node {
                         .peer_confirming_path(network, address, path, packet_id, kind),
                 );
             }
+            self.advertise_paths(address, path, false);
             return;
         }
         let peer = self.peers.get_mut(&address).unwrap();
@@ -189,6 +191,7 @@ impl Node {
         self.wire_users.entry(path).or_default().insert(address);
         peer.bond.invalidate();
         peer.probes.remove(&path);
+        self.advertise_paths(address, path, true);
         self.actions.push_back(Event::PathLearned { address, path });
         self.trace_messages(
             self.trace
@@ -350,6 +353,7 @@ impl Node {
         }
         self.maintain_network(contact);
         self.fragments.expire(now);
+        self.surfaces.expire(now);
         self.pending
             .retain(|_, p| now.saturating_duration_since(p.sent) <= SECOND * 30);
         self.whois

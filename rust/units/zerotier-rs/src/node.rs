@@ -27,6 +27,7 @@ use zerotier_transport_rs::path_scope;
 
 mod credentials;
 mod diagnostics;
+mod discovery;
 use diagnostics::{IncomingResult, Rejection};
 mod frames;
 mod handshake;
@@ -57,6 +58,8 @@ pub struct Options {
     pub encrypted_hello: bool,
     pub physical_mtu: usize,
     pub bonding: Bond,
+    /// Current interface endpoints, sampled only for a trusted peer when due.
+    pub direct_paths: Option<Arc<dyn Fn() -> Vec<SocketAddr> + Send + Sync>>,
     pub remote_trace_target: u64,
     pub remote_trace_level: u64,
     /// Queue incoming diagnostic records as events for the embedding application.
@@ -70,9 +73,25 @@ pub enum Event {
     Send(PathKey, Vec<u8>),
     Online(bool),
     Collision,
-    RemoteTrace { origin: u64, data: Vec<u8> },
-    PeerLearned { address: u64, root: bool },
-    PathLearned { address: u64, path: PathKey },
+    RemoteTrace {
+        origin: u64,
+        data: Vec<u8>,
+    },
+    PeerLearned {
+        address: u64,
+        root: bool,
+    },
+    PathLearned {
+        address: u64,
+        path: PathKey,
+    },
+    LocalSurfaceChanged {
+        reporter: u64,
+        moon: bool,
+        endpoint: SocketAddr,
+        previous_endpoint: SocketAddr,
+        path_count: usize,
+    },
 }
 
 struct Peer {
@@ -83,6 +102,7 @@ struct Peer {
     last_receive: Option<Instant>,
     last_traffic: Option<Instant>,
     last_hello: Option<Instant>,
+    last_path_push: Option<Instant>,
     probes: BTreeMap<PathKey, Instant>,
     echo: BTreeMap<PathKey, Instant>,
     whois: Option<Instant>,
@@ -115,6 +135,7 @@ struct Incoming {
 
 pub struct Node {
     trace: crate::trace::Trace,
+    surfaces: discovery::Surfaces,
     network: Network,
     options: Options,
     local: Identity,
@@ -210,6 +231,7 @@ impl Node {
                 options.remote_trace_target,
                 options.remote_trace_level,
             )?,
+            surfaces: discovery::Surfaces::default(),
             network: Network::default(),
             options,
             local,
@@ -358,6 +380,7 @@ impl Node {
                 last_receive: None,
                 last_traffic: None,
                 last_hello: None,
+                last_path_push: None,
                 probes: BTreeMap::new(),
                 echo: BTreeMap::new(),
                 whois: None,

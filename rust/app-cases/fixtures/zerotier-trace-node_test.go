@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"sort"
 	"testing"
 	"time"
 )
@@ -21,7 +22,8 @@ func TestMahoroTraceNode(t *testing.T) {
 	var start struct {
 		Local, Peer, Endpoint string
 		Level                 uint64
-		Receive               bool
+		Receive, LowBandwidth bool
+		Direct                []netip.AddrPort
 	}
 	if err := dec.Decode(&start); err != nil {
 		t.Fatal(err)
@@ -40,9 +42,16 @@ func TestMahoroTraceNode(t *testing.T) {
 	}
 	root := WorldRoot{Identity: peer, Endpoints: []netip.AddrPort{netip.MustParseAddrPort(start.Endpoint)}}
 	planet := World{Type: WorldTypePlanet, ID: 1, Timestamp: 1, UpdatesMustBeSignedBy: peer.PublicKey(), Roots: []WorldRoot{root}}
-	var sends, records []any
+	var sends, records, changes []any
 	config := NodeConfig{Identity: local, Planet: &planet,
 		RemoteTraceTarget: peer.Address(), RemoteTraceLevel: start.Level,
+		LowBandwidth: start.LowBandwidth,
+		DirectPaths:  func() []netip.AddrPort { return start.Direct },
+		OnEvent: func(event Event) {
+			if event.Type == EventLocalSurfaceChanged {
+				changes = append(changes, []any{event.ReporterAddress.Uint64(), event.PeerRole == PeerRoleMoon, event.Endpoint.String(), event.PreviousEndpoint.String(), event.PathCount})
+			}
+		},
 		Sender: WireSenderFunc(func(socket int64, endpoint netip.AddrPort, wire []byte) error {
 			p, e := ParsePacket(wire)
 			if e != nil {
@@ -88,7 +97,7 @@ func TestMahoroTraceNode(t *testing.T) {
 		} else if err != nil {
 			t.Fatal(err)
 		}
-		sends, records = []any{}, []any{}
+		sends, records, changes = []any{}, []any{}, []any{}
 		wire, e := hex.DecodeString(in.Wire)
 		if e != nil {
 			t.Fatal(e)
@@ -102,7 +111,12 @@ func TestMahoroTraceNode(t *testing.T) {
 		if e = n.ProcessWirePacket(in.Socket, netip.MustParseAddrPort(in.Endpoint), wire, now); e != nil {
 			reason = e.Error()
 		}
-		if err = enc.Encode([]any{reason, sends, records}); err != nil {
+		surfaces := []string{}
+		for _, address := range n.SurfaceAddresses() {
+			surfaces = append(surfaces, address.String())
+		}
+		sort.Strings(surfaces)
+		if err = enc.Encode([]any{reason, sends, records, changes, surfaces}); err != nil {
 			t.Fatal(err)
 		}
 	}
