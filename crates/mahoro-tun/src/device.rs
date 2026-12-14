@@ -25,6 +25,8 @@ pub use tcpip::{Datagram, Ping, Pings, TcpListener, TcpStream, UdpSocket};
 mod loopback;
 #[cfg(any(windows, test))]
 mod windows;
+#[cfg(windows)]
+pub use windows::network::WindowsNetwork;
 
 /// How a TUN interface is created.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,15 +61,15 @@ pub struct TunDevice {
     drivers: JoinSet<io::Result<()>>,
 }
 
-/// The routes installed on this utun. Retain the device until they are
+/// The routes installed on this interface. Retain the device until they are
 /// removed so partial setup, cancellation and normal shutdown share cleanup.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", windows))]
 pub struct InstalledRoutes {
     device: xtun::Device,
     routes: Vec<(IpNet, IpAddr)>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", windows))]
 impl Drop for InstalledRoutes {
     fn drop(&mut self) {
         for (network, gateway) in self.routes.drain(..).rev() {
@@ -117,10 +119,6 @@ impl TunDevice {
             |address| device.set_address(address),
             |address| device.add_address(address),
         )?;
-        #[cfg(windows)]
-        if !config.addresses.is_empty() {
-            device.set_dns_servers(&[])?;
-        }
         #[cfg(not(windows))]
         let (device, queues) = builder.build()?;
         Self::start_stack(device, queues, config.mtu, &config.loopback_addresses)
@@ -193,7 +191,7 @@ impl TunDevice {
     }
 
     /// Install the host routes associated with this device.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", windows))]
     pub fn install_routes(&self, routes: Vec<(IpNet, IpAddr)>) -> io::Result<InstalledRoutes> {
         let mut installed = InstalledRoutes {
             device: self.device.clone(),

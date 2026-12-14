@@ -39,6 +39,30 @@ pub fn tun_dns_servers(inet4: &[IpNet], inet6: &[IpNet]) -> io::Result<Vec<IpAdd
     Ok(servers)
 }
 
+/// Build the Wintun routes for both configured address families, using
+/// the local endpoint as gateway only when there is no next address.
+#[cfg(any(windows, test))]
+pub fn windows_routes(
+    inet4: &[IpNet],
+    inet6: &[IpNet],
+    include: &[IpNet],
+    exclude: &[IpNet],
+) -> Vec<(IpNet, IpAddr)> {
+    let mut routes = Vec::new();
+    for (v4, addresses) in [(true, inet4), (false, inet6)] {
+        let Some(first) = addresses.first() else {
+            continue;
+        };
+        let gateway = next_address_on_link(*first).unwrap_or_else(|| first.addr());
+        routes.extend(
+            route_destinations(v4, include, exclude)
+                .into_iter()
+                .map(|net| (net, gateway)),
+        );
+    }
+    routes
+}
+
 /// Build the route and gateway pairs used by an automatically routed utun.
 /// Explicit destinations also route the device subnet. Without a configured
 /// destination the gateway used for the system default must remain reachable.
@@ -162,6 +186,29 @@ fn subnets(ipv4: bool, first: u128, last: u128) -> IpSubnets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_routes_choose_per_family_gateways_and_subtract_excluded_networks() {
+        let v4 = "198.19.253.1/30".parse().unwrap();
+        let v6 = "fd00:4321::1/128".parse().unwrap();
+        let gateway = "198.19.253.2".parse().unwrap();
+        assert_eq!(
+            windows_routes(&[v4], &[v6], &[], &[]),
+            vec![
+                ("0.0.0.0/0".parse().unwrap(), gateway),
+                ("::/0".parse().unwrap(), v6.addr()),
+            ]
+        );
+        let include = [
+            "198.19.253.8/30".parse().unwrap(),
+            "fd00:cafe::/64".parse().unwrap(),
+        ];
+        let exclude = ["198.19.253.10/31".parse().unwrap()];
+        assert_eq!(
+            windows_routes(&[v4], &[], &include, &exclude),
+            vec![("198.19.253.8/31".parse().unwrap(), gateway)]
+        );
+    }
 
     #[test]
     fn tun_dns_uses_only_the_first_address_of_each_family_and_rejects_overflow() {

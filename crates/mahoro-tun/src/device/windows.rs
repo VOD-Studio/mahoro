@@ -5,6 +5,9 @@ use std::io;
 use ipnet::IpNet;
 use md5::{Digest, Md5};
 
+#[cfg(windows)]
+pub(super) mod network;
+
 pub(super) fn adapter_guid(name: &str) -> u128 {
     // sing-tun reads the digest directly as a Windows GUID. xtun accepts
     // its standard textual byte order, with the first three fields reversed.

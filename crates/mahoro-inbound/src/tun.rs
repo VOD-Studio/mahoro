@@ -24,8 +24,10 @@ use mahoro_dns::{SystemDnsBlacklist, server::relay_dns_message};
 use mahoro_net::dialer::IcmpSocket;
 use mahoro_transport::socks5::SocksAddr;
 pub use mahoro_tun::device::Congestion;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", windows))]
 pub use mahoro_tun::device::InstalledRoutes;
+#[cfg(windows)]
+pub use mahoro_tun::device::WindowsNetwork;
 use mahoro_tun::device::{
     Datagram, DeviceConfig, Ping, Pings, TcpListener, TcpStream, TunDevice, UdpSocket,
 };
@@ -164,6 +166,12 @@ impl TunListener {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub fn install_routes(&self, routes: Vec<(IpNet, IpAddr)>) -> io::Result<InstalledRoutes> {
         self.device.install_routes(routes)
+    }
+
+    /// Apply the per-adapter IP options, DNS servers and routes to this Wintun.
+    #[cfg(windows)]
+    pub fn install_windows_network(&self, network: WindowsNetwork) -> io::Result<InstalledRoutes> {
+        network.install(&self.device)
     }
 
     /// Stops routing, ends the connections it accepted and closes its device handle.

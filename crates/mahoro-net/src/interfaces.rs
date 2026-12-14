@@ -12,7 +12,8 @@ pub mod auto_route;
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
-    target_os = "ios"
+    target_os = "ios",
+    windows
 ))]
 mod route_prefixes;
 
@@ -22,9 +23,12 @@ pub use route_prefixes::apple_routes;
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
-    target_os = "ios"
+    target_os = "ios",
+    windows
 ))]
 pub use route_prefixes::tun_dns_servers;
+#[cfg(windows)]
+pub use route_prefixes::windows_routes;
 
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};

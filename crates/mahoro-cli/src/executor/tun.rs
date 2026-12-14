@@ -32,7 +32,7 @@ use mahoro_core::config::{
     DEFAULT_TUN_DEVICE, DEFAULT_TUN_MTU, NamedTunConfig, RawConfig, RawTun, check_dns_mode,
     parse_dns_hijack, tun_inet4_address,
 };
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", windows))]
 use mahoro_inbound::tun::InstalledRoutes as TunRouting;
 use mahoro_inbound::tun::{Congestion, CurrentTunnel, TunListener, TunOptions};
 use mahoro_inbound::tunnel::TunnelRoute;
@@ -42,7 +42,8 @@ use mahoro_net::dialer::TunDialMark;
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
-    target_os = "ios"
+    target_os = "ios",
+    windows
 ))]
 use mahoro_net::interfaces::auto_detect::InterfaceMonitor;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -201,7 +202,8 @@ struct TunRuntime {
         target_os = "linux",
         target_os = "android",
         target_os = "macos",
-        target_os = "ios"
+        target_os = "ios",
+        windows
     ))]
     routing: Option<TunRouting>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -210,7 +212,8 @@ struct TunRuntime {
         target_os = "linux",
         target_os = "android",
         target_os = "macos",
-        target_os = "ios"
+        target_os = "ios",
+        windows
     ))]
     interface_monitor: Option<InterfaceMonitor>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -274,7 +277,8 @@ impl TunRuntime {
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
-            target_os = "ios"
+            target_os = "ios",
+            windows
         ))]
         let (routing, interface_monitor) = {
             let monitor = if tun.auto_route || tun.auto_detect_interface {
@@ -316,8 +320,11 @@ impl TunRuntime {
                 None
             };
             let routing = if tun.file_descriptor == 0
-                && (tun.auto_route || cfg!(any(target_os = "linux", target_os = "android")))
+                && (tun.auto_route
+                    || cfg!(any(target_os = "linux", target_os = "android", windows)))
             {
+                #[cfg(windows)]
+                let setup = install_windows_network(&listener, &options, tun);
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 let setup = install_apple_routes(&listener, &options, tun);
                 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -389,14 +396,16 @@ impl TunRuntime {
                 target_os = "linux",
                 target_os = "android",
                 target_os = "macos",
-                target_os = "ios"
+                target_os = "ios",
+                windows
             ))]
             routing,
             #[cfg(any(
                 target_os = "linux",
                 target_os = "android",
                 target_os = "macos",
-                target_os = "ios"
+                target_os = "ios",
+                windows
             ))]
             interface_monitor,
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -417,13 +426,14 @@ impl TunRuntime {
         if let Some(routing) = self.routing {
             routing.close().await;
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", windows))]
         drop(self.routing);
         #[cfg(any(
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
-            target_os = "ios"
+            target_os = "ios",
+            windows
         ))]
         if let Some(monitor) = self.interface_monitor {
             monitor.close().await;
@@ -536,6 +546,38 @@ fn install_apple_routes(
         &exclude,
     );
     listener.install_routes(routes)
+}
+
+#[cfg(windows)]
+fn install_windows_network(
+    listener: &TunListener,
+    options: &TunOptions,
+    tun: &RawTun,
+) -> std::io::Result<TunRouting> {
+    use mahoro_inbound::tun::WindowsNetwork;
+    use mahoro_net::interfaces::{tun_dns_servers, windows_routes};
+
+    let inet4 = &options.inet4_address;
+    let inet6 = &options.inet6_address;
+    let dns = match tun.dns_mode.as_str() {
+        "disabled" => Vec::new(),
+        "" if !tun.auto_route => Vec::new(),
+        _ => tun_dns_servers(inet4, inet6)?,
+    };
+    let routes = if tun.auto_route {
+        let (include, exclude) = tun_route_prefixes(tun)?;
+        windows_routes(inet4, inet6, &include, &exclude)
+    } else {
+        Vec::new()
+    };
+    listener.install_windows_network(WindowsNetwork {
+        mtu: options.mtu,
+        ipv4: !inet4.is_empty(),
+        ipv6: !inet6.is_empty(),
+        auto_route: tun.auto_route,
+        dns,
+        routes,
+    })
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -783,7 +825,8 @@ fn number_ranges<T: Copy>(
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
-    target_os = "ios"
+    target_os = "ios",
+    windows
 ))]
 fn tun_route_prefixes(tun: &RawTun) -> std::io::Result<(Vec<IpNet>, Vec<IpNet>)> {
     let include = route_prefixes([
@@ -803,7 +846,8 @@ fn tun_route_prefixes(tun: &RawTun) -> std::io::Result<(Vec<IpNet>, Vec<IpNet>)>
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
-    target_os = "ios"
+    target_os = "ios",
+    windows
 ))]
 fn route_prefixes(fields: [&[String]; 3]) -> std::io::Result<Vec<IpNet>> {
     fields
@@ -965,10 +1009,7 @@ pub(crate) fn ensure_supported(tun: &RawTun, raw: &RawConfig) -> Result<(), Stri
     }
     let apple = cfg!(any(target_os = "macos", target_os = "ios"))
         && (tun.file_descriptor != 0 || matches!(tun.dns_mode.as_str(), "" | "disabled"));
-    let windows = cfg!(windows)
-        && !tun.auto_route
-        && !tun.auto_detect_interface
-        && matches!(tun.dns_mode.as_str(), "" | "disabled");
+    let windows = cfg!(windows) && !(tun.auto_route && tun.strict_route);
     if !cfg!(any(target_os = "linux", target_os = "android")) && !apple && !windows {
         return Err("TUN is unavailable on this platform".to_owned());
     }
