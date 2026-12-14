@@ -23,7 +23,9 @@ salsa20 = { version = "0.11", features = ["zeroize"] }
 sha2 = "0.11"
 subtle = "2"
 x25519-dalek = "3"
+zerotier-bonding-rs = { path = "../zerotier-bonding-rs" }
 zerotier-iplink-rs = { path = "../zerotier-iplink-rs" }
+zerotier-transport-rs = { path = "../zerotier-transport-rs" }
 zeroize = "1"
 
 [dev-dependencies]

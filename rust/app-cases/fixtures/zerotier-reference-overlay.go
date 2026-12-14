@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/netip"
+	"time"
 )
 
 func MahoroSplitPacket(packet []byte, mtu int) ([][]byte, error) {
@@ -173,4 +174,39 @@ func MahoroCache(id Identity) string {
 		panic(err)
 	}
 	return hex.EncodeToString(data)
+}
+
+// MahoroExchange submits raw packets to a real reference leaf with a private
+// world and captures its wire responses without opening a network socket.
+func MahoroExchange(local, peer, advertised Identity, inputs []string, known bool) []string {
+	result := []string{}
+	remote := netip.MustParseAddrPort("192.0.2.2:1234")
+	world := World{Type: WorldTypePlanet, ID: 42, Timestamp: 1, Roots: []WorldRoot{{Identity: local, Endpoints: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:9993")}}}}
+	node, err := NewNode(NodeConfig{Identity: local, Planet: &world, Sender: WireSenderFunc(func(_ int64, _ netip.AddrPort, packet []byte) error {
+		result = append(result, hex.EncodeToString(packet))
+		return nil
+	})})
+	if err != nil {
+		panic(err)
+	}
+	defer node.Close()
+	if err := node.addPeerLocked(advertised, false); err != nil {
+		panic(err)
+	}
+	if known {
+		if err := node.addPeerLocked(peer, false); err != nil {
+			panic(err)
+		}
+		node.peers[peer.Address()].protocol = ProtocolVersion
+	}
+	for _, input := range inputs {
+		wire, err := hex.DecodeString(input)
+		if err != nil {
+			panic(err)
+		}
+		if err = node.ProcessWirePacket(7, remote, wire, time.Now()); err != nil {
+			panic(err)
+		}
+	}
+	return result
 }

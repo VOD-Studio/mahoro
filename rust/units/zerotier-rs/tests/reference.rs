@@ -523,3 +523,109 @@ fn learned_peer_cache_is_interchangeable_and_preserves_only_public_identity() {
     .map(|s| s.parse().unwrap());
     assert_eq!(CachedPeer::encode(&member, version, paths), bytes);
 }
+
+#[test]
+#[ignore = "requires pinned local zerotier-reference fixture"]
+fn pinned_leaf_accepts_encrypted_and_plain_hello_then_aes_echo_and_whois() {
+    use std::time::{Duration, Instant};
+    use zerotier_rs::{
+        node::{Event, Node, Options, PathKey},
+        packet::{Keys, Packet, verb},
+        world::{PLANET, Root, World},
+    };
+    let fixture = reference(&json!({}));
+    let root = Identity::parse(fixture["local"].as_str().unwrap()).unwrap();
+    let advertised = Identity::parse(fixture["peer"].as_str().unwrap()).unwrap();
+    let local = Identity::generate().unwrap();
+    let path = PathKey {
+        local_socket: 3,
+        endpoint: "192.0.2.1:9993".parse().unwrap(),
+    };
+    let planet = World {
+        kind: PLANET,
+        id: 42,
+        timestamp: 1,
+        signer: *root.public_key(),
+        signature: [0; 96],
+        roots: vec![Root {
+            identity: root.public(),
+            endpoints: vec![path.endpoint],
+        }],
+    };
+    let drain = |node: &mut Node| {
+        let mut packets = Vec::new();
+        while let Some(event) = node.pop_event() {
+            if let Event::Send(route, wire) = event {
+                assert_eq!(route.endpoint, path.endpoint);
+                packets.push(hex::encode(wire));
+            }
+        }
+        packets
+    };
+    let exchange = |inputs: Vec<String>, known: bool| {
+        let go = reference(
+            &json!({"Case":"exchange","Local":fixture["local"],"Peer":local.public_string(),"Advertised":advertised.public_string(),"Exchange":inputs,"Known":known}),
+        );
+        go["exchange"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|raw| hex::decode(raw.as_str().unwrap()).unwrap())
+            .collect::<Vec<_>>()
+    };
+    for encrypted in [false, true] {
+        let mut node = Node::new(Options {
+            identity: Some(local.clone()),
+            planet: Some(planet.clone()),
+            physical_mtu: 510,
+            encrypted_hello: encrypted,
+            ..Default::default()
+        })
+        .unwrap();
+        let now = Instant::now();
+        node.tick(now);
+        assert!(!node.online());
+        let hello = drain(&mut node);
+        assert_eq!(hello.len(), 1);
+        let replies = exchange(hello, encrypted);
+        assert!(replies.len() >= 2);
+        for packet in replies {
+            node.process(path, packet, now).unwrap();
+        }
+        assert!(node.online());
+        assert_eq!(node.best_path(root.address), Some(path));
+        let _ = drain(&mut node);
+        let data = vec![0x55; 2900];
+        node.send_echo(root.address, &data).unwrap();
+        node.query(advertised.address);
+        let echoes = drain(&mut node);
+        assert_eq!(echoes.len(), 7);
+        let replies = exchange(echoes, true);
+        assert!(replies.len() >= 3);
+        let keys = Keys::new(local.agree(&root).unwrap());
+        let mut reassembler = zerotier_rs::fragment::Reassembler::default();
+        let mut confirmed = false;
+        for packet in replies {
+            let route = zerotier_rs::fragment::Path {
+                socket: 3,
+                remote: path.endpoint,
+            };
+            if let Some(wire) = reassembler
+                .accept(local.address, route, packet.clone(), now)
+                .unwrap()
+            {
+                let mut decoded = Packet::parse(wire.data).unwrap();
+                decoded.open(&keys, &local).unwrap();
+                if decoded.verb() == verb::OK && decoded.payload()[0] == verb::ECHO {
+                    assert_eq!(&decoded.payload()[9..], data);
+                    confirmed = true;
+                }
+            }
+            node.process(path, packet, now).unwrap();
+        }
+        assert!(confirmed);
+        assert_eq!(node.peer(advertised.address), Some(&advertised));
+        node.tick(now + Duration::from_secs(501));
+        assert!(!node.online());
+    }
+}

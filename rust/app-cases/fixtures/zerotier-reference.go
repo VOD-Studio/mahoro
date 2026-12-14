@@ -33,6 +33,9 @@ func main() {
 	var request struct {
 		Local, Peer, Message, Case string
 		Rules                      []zt.MahoroRule
+		Exchange                   []string
+		Advertised                 string
+		Known                      bool
 		Fragments                  []struct {
 			Data string
 			MTU  int
@@ -67,6 +70,9 @@ func main() {
 	}
 	if request.Case == "cache" {
 		results["cache"] = zt.MahoroCache(peer)
+	}
+	if request.Case == "exchange" {
+		results["exchange"] = zt.MahoroExchange(local, peer, identity(request.Advertised), request.Exchange, request.Known)
 	}
 	if request.Case == "world" {
 		builtin, err := zt.DefaultPlanet()
