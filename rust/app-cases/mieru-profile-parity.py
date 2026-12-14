@@ -45,6 +45,17 @@ def profiles():
     yield {"proxies": [proxy | {"tfo": "no", "mptcp": "yes", "interface-name": True,
                                  "routing-mark": False, "ip-version": [], "dialer-proxy": True,
                                  "username": False, "port": "x", "udp": "yes"}]}
+    for ports in (
+        "", "1010", "1010-1011", "1010-1011x", "1010-1011 ", " 1010-1011", "1010 -1011",
+        "1010- 1011", "01010-01011", "+1010-+1011", "-1-0", "1--2", "2020-1020", "0-1",
+        "1-0", "65536-65537", "65535-65536", "9" * 21 + "-2", "1-" + "9" * 21,
+        "1010-1011-1012", "1010-1011,1012", "\t1010-1011", "1010-001011", "1010-1011\n",
+        "1010-1011/%", "1010-001011.10", "\u00a01010-1011",
+    ):
+        yield {"proxies": [proxy | {"port": 0, "port-range": ports}]}
+    for overrides in ({"password": ""}, {"username": "u" * 65}, {"transport": "bad"},
+                      {"traffic-pattern": "%%x"}):
+        yield {"proxies": [proxy | {"port": 0, "port-range": "1000-1001!"} | overrides]}
 
 
 def observed(binary, home, config, fallback):

@@ -40,6 +40,14 @@ pub(super) struct Config {
 
 impl Config {
     pub(super) fn parse(name: &str, fields: &StructureDecoder<'_>) -> Result<Self, String> {
+        Self::parse_with_quote(name, fields, |value| format!("{value:?}"))
+    }
+
+    pub(super) fn parse_with_quote(
+        name: &str,
+        fields: &StructureDecoder<'_>,
+        quote: fn(&str) -> String,
+    ) -> Result<Self, String> {
         let missing: Vec<_> = ["name", "password", "server", "transport", "username"]
             .into_iter()
             .filter(|field| fields.get(field).is_none())
@@ -125,6 +133,18 @@ impl Config {
                 "failed to store mieru client config: invalid client config: user {field} exceeds 64 bytes"
             ));
         }
+        // The client stores the original range after scanning the option.
+        // Its port binding parser then accepts only two unsigned decimals.
+        if !port_range.is_empty()
+            && !port_range.split_once('-').is_some_and(|(start, end)| {
+                start.bytes().all(|c| c.is_ascii_digit()) && end.bytes().all(|c| c.is_ascii_digit())
+            })
+        {
+            return Err(format!(
+                "failed to store mieru client config: invalid client config: unable to parse port range {}",
+                quote(&port_range)
+            ));
+        }
         let interface = text("interface-name")?;
         let routing_mark = number("routing-mark")? as u32;
         Ok(Self {
@@ -144,6 +164,15 @@ impl Config {
     }
 }
 
+// fmt.Sscanf("%d-%d") reads two signed integers, skipping leading
+// non-newline whitespace at each number and leaving any trailing text.
+fn scan_port(text: &str) -> Option<(isize, &str)> {
+    let text = text.trim_start_matches(|c: char| c != '\n' && c.is_whitespace());
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let tail = digits.trim_start_matches(|c: char| c.is_ascii_digit());
+    Some((text[..text.len() - tail.len()].parse().ok()?, tail))
+}
+
 fn parse_ports(port: i64, range: &str) -> Result<RangeInclusive<u16>, &'static str> {
     if range.is_empty() {
         if port == 0 {
@@ -155,20 +184,16 @@ fn parse_ports(port: i64, range: &str) -> Result<RangeInclusive<u16>, &'static s
     if port != 0 {
         return Err("port and port-range cannot be set at the same time");
     }
-    let (start, end) = range.split_once('-').ok_or("invalid port-range format")?;
-    if [start, end]
-        .into_iter()
-        .any(|value| value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return Err("invalid port-range format");
-    }
-    let start = start
-        .parse::<u16>()
+    let (start, rest) = scan_port(range).ok_or("invalid port-range format")?;
+    let (end, _) = rest
+        .strip_prefix('-')
+        .and_then(scan_port)
+        .ok_or("invalid port-range format")?;
+    let start = u16::try_from(start)
         .ok()
         .filter(|port| *port != 0)
         .ok_or("begin port must be between 1 and 65535")?;
-    let end = end
-        .parse::<u16>()
+    let end = u16::try_from(end)
         .ok()
         .filter(|port| *port != 0)
         .ok_or("end port must be between 1 and 65535")?;
@@ -465,4 +490,25 @@ async fn resolve_udp(
     resolved
         .choose_socket_addr(preference.preferred().unwrap_or(IpFamily::V4), port)
         .ok_or_else(|| io::Error::other("UDP destination did not resolve"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn option_scanning_distinguishes_integer_overflow_from_port_bounds() {
+        for invalid in ["", "-", "123 -1", "1-\n2", "999999999999999999999-1"] {
+            assert!(parse_ports(0, invalid).is_err());
+        }
+        assert_eq!(
+            parse_ports(0, " -1-0"),
+            Err("begin port must be between 1 and 65535")
+        );
+        assert_eq!(
+            parse_ports(0, "1--2"),
+            Err("end port must be between 1 and 65535")
+        );
+        assert_eq!(parse_ports(0, "+1- 02trailing"), Ok(1..=2));
+    }
 }

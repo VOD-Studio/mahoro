@@ -4155,6 +4155,15 @@ pub fn validate_mieru(name: &str, decoder: &StructureDecoder<'_>) -> Result<(), 
     mieru::Config::parse(name, decoder).map(drop)
 }
 
+/// Uses the caller's string quoting rules for Mieru option diagnostics.
+pub fn validate_mieru_with_quote(
+    name: &str,
+    decoder: &StructureDecoder<'_>,
+    quote: fn(&str) -> String,
+) -> Result<(), String> {
+    mieru::Config::parse_with_quote(name, decoder, quote).map(drop)
+}
+
 /// Validates OpenVPN's local configuration without negotiating with its peer.
 pub fn validate_openvpn(decoder: &StructureDecoder<'_>) -> Result<(), String> {
     #[cfg(feature = "proto-openvpn")]
