@@ -31,3 +31,4 @@ pub mod config_updates;
 pub mod node;
 pub mod rules;
 pub mod state;
+pub mod trace;
