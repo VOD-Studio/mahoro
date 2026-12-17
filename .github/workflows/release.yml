@@ -71,6 +71,15 @@ jobs:
             exit 1
           fi
 
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag"
+            exit 1
+          fi
+          if [[ "$should_publish" == true && "$GITHUB_REF" != "refs/tags/$tag" ]]; then
+            echo "::error::Publish from the matching tag so builds and provenance reference the same commit"
+            exit 1
+          fi
+
           prerelease="false"
           if [[ "${tag}" == *-* ]]; then
             prerelease="true"
@@ -93,7 +102,6 @@ jobs:
           - asset: linux-amd64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            archive: tar.gz
             cargo_args: ''
             musl: false
             zigbuild: false
@@ -104,7 +112,6 @@ jobs:
           - asset: linux-amd64-musl
             os: ubuntu-latest
             target: x86_64-unknown-linux-musl
-            archive: tar.gz
             cargo_args: ''
             musl: true
             zigbuild: false
@@ -115,7 +122,6 @@ jobs:
           - asset: linux-arm64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            archive: tar.gz
             cargo_args: ''
             musl: false
             zigbuild: false
@@ -126,7 +132,6 @@ jobs:
           - asset: linux-arm64-musl
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
-            archive: tar.gz
             cargo_args: ''
             musl: true
             zigbuild: false
@@ -137,7 +142,6 @@ jobs:
           - asset: linux-armv7-musl-low-memory
             os: ubuntu-latest
             target: armv7-unknown-linux-musleabihf
-            archive: tar.gz
             cargo_args: --no-default-features --features low-memory
             musl: false
             zigbuild: true
@@ -148,7 +152,6 @@ jobs:
           - asset: linux-riscv64-musl-low-memory
             os: ubuntu-latest
             target: riscv64gc-unknown-linux-musl
-            archive: tar.gz
             cargo_args: --no-default-features --features low-memory
             musl: false
             zigbuild: true
@@ -159,7 +162,6 @@ jobs:
           - asset: darwin-arm64
             os: macos-latest
             target: aarch64-apple-darwin
-            archive: tar.gz
             cargo_args: ''
             musl: false
             zigbuild: false
@@ -170,7 +172,6 @@ jobs:
           - asset: darwin-amd64
             os: macos-latest
             target: x86_64-apple-darwin
-            archive: tar.gz
             cargo_args: ''
             musl: false
             zigbuild: false
@@ -181,7 +182,6 @@ jobs:
           - asset: windows-amd64
             os: windows-latest
             target: x86_64-pc-windows-msvc
-            archive: zip
             cargo_args: ''
             musl: false
             zigbuild: false
@@ -192,7 +192,6 @@ jobs:
           - asset: windows-arm64
             os: windows-latest
             target: aarch64-pc-windows-msvc
-            archive: zip
             cargo_args: ''
             musl: false
             zigbuild: false
@@ -235,7 +234,6 @@ jobs:
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: actions/setup-python@v7
-        if: ${{ matrix.smoke }}
         with:
           python-version: '3.13'
       - name: Build release binary
@@ -291,22 +289,12 @@ jobs:
           TAG: ${{ needs.validate-tag.outputs.tag }}
           ASSET: ${{ matrix.asset }}
           TARGET: ${{ matrix.target }}
-          ARCHIVE: ${{ matrix.archive }}
         run: |
-          mkdir -p dist stage
           ext=""
           if [ "${RUNNER_OS}" = "Windows" ]; then
             ext=".exe"
           fi
-          cp "target/${TARGET}/release/mahoro${ext}" "stage/mahoro${ext}"
-          cp LICENSE stage/LICENSE
-
-          archive_base="mahoro-${ASSET}-${TAG}"
-          if [ "${ARCHIVE}" = "zip" ]; then
-            pwsh -NoProfile -Command "Compress-Archive -Path stage/* -DestinationPath 'dist/${archive_base}.zip' -Force"
-          else
-            tar -C stage -czf "dist/${archive_base}.tar.gz" "mahoro${ext}" LICENSE
-          fi
+          python scripts/package-release.py "target/${TARGET}/release/mahoro${ext}" "${ASSET}" "${TAG}"
           ls -lh dist/
       - uses: actions/upload-artifact@v7
         with:
@@ -325,15 +313,34 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: dist
           merge-multiple: true
-      - name: Generate SHA256SUMS.txt
+      - name: Check asset set and generate version and checksums
+        env:
+          TAG: ${{ needs.validate-tag.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          # Exercise repository resolution in dry runs as well.
+          gh repo view "$GH_REPO" --json nameWithOwner --jq .nameWithOwner
           cd dist
-          LC_ALL=C sha256sum mahoro-* > SHA256SUMS.txt
+          printf '%s\n' "$TAG" > version.txt
+          for asset in linux-amd64-v1 linux-amd64-v1-musl linux-arm64 linux-arm64-musl \
+                       linux-armv7-musl-low-memory linux-riscv64-musl-low-memory darwin-amd64-v1 darwin-arm64; do
+            test -s "mahoro-${asset}-${TAG}.gz"
+            test -s "mahoro-${asset/-amd64-v1/-amd64}-${TAG}.tar.gz"
+          done
+          for asset in windows-amd64-v1 windows-arm64; do
+            test -s "mahoro-${asset}-${TAG}.zip"
+          done
+          LC_ALL=C sha256sum mahoro-* version.txt > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
           cat SHA256SUMS.txt
       - uses: actions/upload-artifact@v7
         with:
@@ -346,22 +353,25 @@ jobs:
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
-            dist/*.tar.gz
+            dist/*.gz
             dist/*.zip
+            dist/version.txt
             dist/SHA256SUMS.txt
       - name: Publish GitHub Release
         if: ${{ needs.validate-tag.outputs.should_publish == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.validate-tag.outputs.tag }}
           PRERELEASE: ${{ needs.validate-tag.outputs.prerelease }}
         run: |
-          args=(--title "Mahoro ${TAG}" --generate-notes)
+          args=(--title "Mahoro ${TAG}" --verify-tag)
           if [ "${PRERELEASE}" = "true" ]; then
             args+=(--prerelease)
           fi
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt --clobber
+          if [ -s "docs/releases/${TAG}.md" ]; then
+            args+=(--notes-file "docs/releases/${TAG}.md")
           else
-            gh release create "${TAG}" dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt "${args[@]}"
+            args+=(--generate-notes)
           fi
+          gh release create "${TAG}" dist/*.gz dist/*.zip dist/version.txt dist/SHA256SUMS.txt "${args[@]}"

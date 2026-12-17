@@ -107,16 +107,24 @@ def verify(binary, server, home, asset_base, *, env=None, wine=None):
     saved = digest(executable)
     payload_digest = digest(payload)
     assert payload_digest != saved
-    archive = io.BytesIO()
-    if windows:
-        with zipfile.ZipFile(archive, mode="w", compression=zipfile.ZIP_DEFLATED) as stream:
-            stream.write(payload, f"{asset_base}.exe")
-    else:
-        with gzip.GzipFile(filename=asset_base, fileobj=archive, mode="wb") as stream, payload.open("rb") as source:
-            shutil.copyfileobj(source, stream)
-    package = archive.getvalue()
-    assert len(package) < LIMIT, (asset_base, len(package), LIMIT)
     package_name = f"{asset_base}-{VERSION}.{'zip' if windows else 'gz'}"
+    if asset_base.startswith("mahoro-"):
+        # Serve the exact archive layout used by the release workflow.
+        pack = runpy.run_path(str(ROOT / "scripts/package-release.py"))["package"]
+        asset = asset_base.removeprefix("mahoro-").replace("-amd64-v1", "-amd64")
+        archive = pack(payload, asset, VERSION, home / "dist")
+        assert archive.name == package_name, (archive.name, package_name)
+        package = archive.read_bytes()
+    else:
+        data = io.BytesIO()
+        if windows:
+            with zipfile.ZipFile(data, mode="w", compression=zipfile.ZIP_DEFLATED) as stream:
+                stream.write(payload, f"{asset_base}.exe")
+        else:
+            with gzip.GzipFile(filename=asset_base, fileobj=data, mode="wb") as stream, payload.open("rb") as source:
+                shutil.copyfileobj(source, stream)
+        package = data.getvalue()
+    assert len(package) < LIMIT, (asset_base, len(package), LIMIT)
     stable_version = f"{STABLE}/version.txt"
     alpha_version = f"{ALPHA}/version.txt"
     stable_asset, alpha_asset = f"{STABLE}/{package_name}", f"{ALPHA}/{package_name}"
