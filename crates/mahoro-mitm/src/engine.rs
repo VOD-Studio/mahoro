@@ -11,7 +11,7 @@ use mahoro_tls::ca::default_crypto_provider;
 use rustls::server::Acceptor;
 use rustls::sign::SingleCertAndKey;
 use rustls::{AlertDescription, ServerConfig};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, copy_bidirectional};
 use tokio_rustls::LazyConfigAcceptor;
 use tokio_rustls::server::TlsStream;
 
@@ -19,6 +19,29 @@ use crate::MitmError;
 use crate::cert::{CertIdentity, CertIssuer};
 use crate::http_engine::{ConnectionContext, HttpEngine};
 use crate::interceptor::{Interceptor, MitmEvent};
+use crate::upstream::UpstreamTarget;
+
+const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// Standard HTTP/1.x (RFC 9110, RFC 5789, RFC 4918) request method prefixes.
+const HTTP1_METHODS: &[&[u8]] = &[
+    b"GET ",
+    b"POST ",
+    b"PUT ",
+    b"DELETE ",
+    b"HEAD ",
+    b"OPTIONS ",
+    b"PATCH ",
+    b"CONNECT ",
+    b"TRACE ",
+    b"PROPFIND ",
+    b"PROPPATCH ",
+    b"MKCOL ",
+    b"COPY ",
+    b"MOVE ",
+    b"LOCK ",
+    b"UNLOCK ",
+];
 
 /// Configuration for [`MitmEngine`].
 #[derive(Clone, Debug, Default)]
@@ -214,8 +237,15 @@ impl MitmEngine {
         })
     }
 
-    /// Terminates downstream TLS and dispatches the decrypted stream to [`HttpEngine`]
-    /// based on the negotiated ALPN protocol (`h2` vs HTTP/1.1).
+    /// Terminates downstream TLS, peeks initial decrypted plaintext bytes, and
+    /// dispatches valid HTTP/1.x or HTTP/2 streams to [`HttpEngine`] while
+    /// degrading non-HTTP protocols to transparent TLS-to-TLS Raw TLS Fallback.
+    ///
+    /// Note: this waits for enough client-sent plaintext to distinguish HTTP
+    /// from non-HTTP without using a speculative timeout (avoiding spurious
+    /// fallbacks on slow HTTP clients). Server-speaks-first TLS protocols (such
+    /// as SMTPS or IMAPS) should be excluded with `-host` rules until a
+    /// dedicated server-first peek path is added.
     pub async fn handle_tls<IO>(
         &self,
         stream: IO,
@@ -227,7 +257,7 @@ impl MitmEngine {
         if ctx.connection_id == 0 {
             ctx.connection_id = self.next_connection_id();
         }
-        let accepted = self.accept_tls(stream, &ctx).await?;
+        let mut accepted = self.accept_tls(stream, &ctx).await?;
         ctx.is_tls = true;
         if ctx.target_host.is_empty() {
             ctx.target_host = accepted.identity.as_display_string();
@@ -237,14 +267,157 @@ impl MitmEngine {
         {
             ctx.sni = Some(sni.clone());
         }
-        self.http_engine
-            .serve_connection_internal(
-                accepted.stream,
-                accepted.alpn.as_deref(),
-                ctx,
-                self.config.h2_enabled,
-            )
+        let (decision, prefix) =
+            peek_protocol(&mut accepted.stream, accepted.alpn.as_deref()).await?;
+        match decision {
+            PeekDecision::Eof => Ok(()),
+            PeekDecision::Http1 => {
+                let prefixed = PrefixedStream::new(prefix, accepted.stream);
+                let alpn = accepted.alpn.as_deref().filter(|proto| *proto != b"h2");
+                self.http_engine
+                    .serve_connection_internal(prefixed, alpn, ctx, self.config.h2_enabled)
+                    .await
+            }
+            PeekDecision::Http2 => {
+                let prefixed = PrefixedStream::new(prefix, accepted.stream);
+                self.http_engine
+                    .serve_connection_internal(prefixed, Some(b"h2"), ctx, self.config.h2_enabled)
+                    .await
+            }
+            PeekDecision::RawFallback => {
+                self.raw_tls_fallback(accepted.stream, prefix, accepted.alpn, &ctx)
+                    .await
+            }
+        }
+    }
+
+    async fn raw_tls_fallback<IO>(
+        &self,
+        mut client: TlsStream<IO>,
+        prefix: Vec<u8>,
+        alpn: Option<Vec<u8>>,
+        ctx: &ConnectionContext,
+    ) -> Result<(), MitmError>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let alpn_list: Vec<String> = alpn
+            .as_deref()
+            .and_then(|proto| std::str::from_utf8(proto).ok())
+            .map(|proto| vec![proto.to_owned()])
+            .unwrap_or_default();
+        let target = UpstreamTarget {
+            host: ctx.target_host.clone(),
+            dst_ip: ctx.dst_ip,
+            port: ctx.target_port,
+            is_tls: true,
+            sni: ctx.sni.clone(),
+            alpn: alpn_list.clone(),
+        };
+        let upstream_stream = self.http_engine.dialer().dial(&target).await?;
+        let server_name = ctx.sni.as_deref().unwrap_or(&ctx.target_host);
+        let mut upstream_tls = self
+            .http_engine
+            .upstream_tls()
+            .connect_with_alpn(upstream_stream, server_name, &alpn_list)
+            .await?;
+
+        if !prefix.is_empty() {
+            upstream_tls.write_all(&prefix).await.map_err(|error| {
+                MitmError::Io(format!("write raw TLS fallback prefix: {error}"))
+            })?;
+            upstream_tls.flush().await.map_err(|error| {
+                MitmError::Io(format!("flush raw TLS fallback prefix: {error}"))
+            })?;
+        }
+
+        copy_bidirectional(&mut client, &mut upstream_tls)
             .await
+            .map_err(|error| MitmError::Io(format!("raw TLS fallback copy: {error}")))?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeekDecision {
+    Eof,
+    Http1,
+    Http2,
+    RawFallback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClassifyResult {
+    Match(PeekDecision),
+    NeedMore,
+    Raw,
+}
+
+fn classify_prefix(prefix: &[u8], alpn: Option<&[u8]>) -> ClassifyResult {
+    if alpn == Some(b"h2") {
+        return if prefix.starts_with(H2_PREFACE) {
+            ClassifyResult::Match(PeekDecision::Http2)
+        } else if H2_PREFACE.starts_with(prefix) {
+            ClassifyResult::NeedMore
+        } else {
+            ClassifyResult::Raw
+        };
+    }
+
+    if prefix.starts_with(H2_PREFACE) {
+        return ClassifyResult::Match(PeekDecision::Http2);
+    }
+    let mut need_more = H2_PREFACE.starts_with(prefix);
+
+    for method in HTTP1_METHODS {
+        if prefix.starts_with(method) {
+            return ClassifyResult::Match(PeekDecision::Http1);
+        }
+        if method.starts_with(prefix) {
+            need_more = true;
+        }
+    }
+
+    if need_more {
+        ClassifyResult::NeedMore
+    } else {
+        ClassifyResult::Raw
+    }
+}
+
+async fn peek_protocol<IO>(
+    stream: &mut IO,
+    alpn: Option<&[u8]>,
+) -> Result<(PeekDecision, Vec<u8>), MitmError>
+where
+    IO: AsyncRead + Unpin,
+{
+    let mut prefix = Vec::with_capacity(H2_PREFACE.len());
+    let mut buf = [0u8; H2_PREFACE.len()];
+
+    loop {
+        let remaining = H2_PREFACE.len() - prefix.len();
+        if remaining == 0 {
+            return Ok((PeekDecision::RawFallback, prefix));
+        }
+        let read = stream
+            .read(&mut buf[..remaining])
+            .await
+            .map_err(|error| MitmError::Io(format!("peek decrypted client stream: {error}")))?;
+        if read == 0 {
+            let decision = if prefix.is_empty() {
+                PeekDecision::Eof
+            } else {
+                PeekDecision::RawFallback
+            };
+            return Ok((decision, prefix));
+        }
+        prefix.extend_from_slice(&buf[..read]);
+        match classify_prefix(&prefix, alpn) {
+            ClassifyResult::Match(decision) => return Ok((decision, prefix)),
+            ClassifyResult::Raw => return Ok((PeekDecision::RawFallback, prefix)),
+            ClassifyResult::NeedMore => {}
+        }
     }
 }
 
