@@ -1,6 +1,6 @@
 # Mahoro
 
-[English](README.md) · [下载](https://github.com/VOD-Studio/mahoro/releases/latest) · [更新记录](CHANGELOG.md)
+[English](README.md) · [下载](https://github.com/VOD-Studio/mahoro/releases/latest) · [性能基准](docs/benchmarks/mihomo.md) · [更新记录](CHANGELOG.md)
 
 Mahoro 是用 Rust 编写的代理内核，面向使用 Mihomo 配置文件和控制器 API 的客户端。单个可执行文件提供 HTTP 和 SOCKS 监听、DNS、规则分流及 TUN。版本号与 [Mihomo 兼容基线](https://github.com/MetaCubeX/mihomo/tree/v1.19.34) 对齐。
 
@@ -47,6 +47,25 @@ rules:
 ```
 
 从 Mihomo 切换时，建议使用独立数据目录。Mahoro 使用 redb 保存缓存，请保留原配置和数据以便回退。错误处理、系统支持及升级行为的已知差异见[架构决策](docs/architecture/DECISIONS.md)。
+
+## 性能与资源对比
+
+在 Linux x86-64（Ryzen 7 5800，本机回环）上对比同版本 Mihomo `v1.19.34`（`with_gvisor`）与 Mahoro 默认 Release 构建：
+
+| 指标 | Mihomo v1.19.34 | Mahoro v1.19.34 | 对比 |
+| --- | ---: | ---: | --- |
+| 空闲内存（`VmRSS`） | 44.1 MiB | **25.3 MiB** | **-42.5%** |
+| 1 万条规则内存（`VmRSS` / 私有脏页） | 47.4 / 14.4 MiB | **27.3 / 5.8 MiB** | **-42.4% / -59.7%** |
+| 全程压测峰值内存（`VmHWM`） | 53.6 MiB | **43.1 MiB** | **-19.6%** |
+| 1 万条规则启动 / 热重载 | 54.3 / 15.9 ms | **27.3 / 10.4 ms** | **快 2.0× / 1.5×** |
+| SOCKS5 建连 + 1B RTT（p50 / p99） | 0.243 / 0.303 ms | **0.198 / 0.246 ms** | **-18.5% / -18.8%** |
+| DNS 缓存命中 QPS / 每千次 CPU（16 并发） | 24.9k / 30.0 ms | **26.5k / 14.0 ms** | **+6.2% / CPU -53.3%** |
+| DNS 未命中转发 QPS / 每千次 CPU（16 并发） | 17.6k / 115.0 ms | **18.9k / 65.0 ms** | **+7.4% / CPU -43.5%** |
+| DIRECT TCP 64 并发流（共 1 GiB） | 6,058 MiB/s | **7,007 MiB/s** | **+15.7%（CPU -34.6%）** |
+| Shadowsocks AEAD 16 并发流（共 256 MiB） | **3,463 MiB/s** | 3,073 MiB/s | -11.3%（CPU -3.4%） |
+| 二进制体积（stripped） | **58.3 MiB** | 72.7 MiB | +24.7% |
+
+> 单流回环 `DIRECT` TCP 下 Mihomo 借助 Linux `splice(2)` 零拷贝更快（6,538 vs 3,108 MiB/s），单流 Shadowsocks AEAD 也更高（1,222 vs 862 MiB/s）；Mahoro 在内存占用、CPU 效率、启动与重载速度、建连延迟、DNS 以及多流并发 `DIRECT` 吞吐上表现更优。完整数据见[性能基准报告](docs/benchmarks/mihomo.md)。
 
 ## 编译和测试
 
