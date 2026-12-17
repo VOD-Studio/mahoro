@@ -4251,6 +4251,8 @@ dependencies = [
  "notify",
  "openssl",
  "quinn-jls",
+ "rcgen",
+ "rustls",
  "serde_json",
  "socket2",
  "system-configuration",

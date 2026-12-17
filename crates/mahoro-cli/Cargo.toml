@@ -83,3 +83,5 @@ libloading = "0.8.9"
 trycmd = "1"
 tempfile = "3"
 x509-parser = "0.18"
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+rustls = { version = "0.23", default-features = false }
