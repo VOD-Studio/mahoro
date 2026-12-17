@@ -39,7 +39,7 @@ jobs:
       prerelease: ${{ steps.meta.outputs.prerelease }}
       should_publish: ${{ steps.meta.outputs.should_publish }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - id: meta
@@ -206,7 +206,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install musl-tools
@@ -234,7 +234,7 @@ jobs:
         if: ${{ matrix.needs_protoc }}
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         if: ${{ matrix.smoke }}
         with:
           python-version: '3.13'
@@ -298,7 +298,7 @@ jobs:
             tar -C stage -czf "dist/${archive_base}.tar.gz" "mahoro${ext}" LICENSE
           fi
           ls -lh dist/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.asset }}
           path: dist/*
@@ -315,7 +315,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: dist
@@ -325,7 +325,7 @@ jobs:
           cd dist
           LC_ALL=C sha256sum mahoro-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-bundle
           path: dist/*
@@ -333,7 +333,7 @@ jobs:
           retention-days: 14
       - name: Attest SLSA build provenance
         if: ${{ needs.validate-tag.outputs.should_publish == 'true' }}
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/*.tar.gz
