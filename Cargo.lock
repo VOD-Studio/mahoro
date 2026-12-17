@@ -4479,8 +4479,14 @@ dependencies = [
 name = "mahoro-mitm"
 version = "1.19.34"
 dependencies = [
+ "bytes",
+ "futures-util",
  "getrandom 0.4.4",
  "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "lru 0.18.5",
  "mahoro-tls",
