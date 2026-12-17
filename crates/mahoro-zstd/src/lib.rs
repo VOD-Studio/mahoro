@@ -10,18 +10,6 @@ use std::marker::PhantomData;
 use ruzstd::decoding::errors::FrameDecoderError;
 use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 
-#[cfg(windows)]
-pub use zstd_stream::{DEFAULT_COMPRESSION_LEVEL, compression_level_range};
-
-/// Streaming API used by the ZIP build dependency on Windows.
-#[cfg(windows)]
-pub mod stream {
-    /// Streaming Zstandard encoder.
-    pub mod write {
-        pub use zstd_stream::stream::write::Encoder;
-    }
-}
-
 const MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 const MIN_WINDOW: u64 = 1024;
 const SKIPPABLE_MAGIC: std::ops::RangeInclusive<u32> = 0x184d_2a50..=0x184d_2a5f;
@@ -290,27 +278,6 @@ mod tests {
         let mut remaining = Vec::new();
         reader.read_to_end(&mut remaining)?;
         assert_eq!(remaining, b"next entry");
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn zip_stream_encoder_round_trips_across_a_flush() -> io::Result<()> {
-        use io::Write;
-
-        let payload = b"zstd-compressed archive entry".repeat(1024);
-        let mut encoder = stream::write::Encoder::new(Vec::new(), DEFAULT_COMPRESSION_LEVEL)?;
-        encoder.write_all(&payload[..1024])?;
-        encoder.flush()?;
-        encoder.write_all(&payload[1024..])?;
-        let compressed = encoder.finish()?;
-        assert!(compressed.len() < payload.len());
-
-        let mut decoder = Decoder::with_buffer(compressed.as_slice())?;
-        let mut decoded = Vec::new();
-        decoder.read_to_end(&mut decoded)?;
-        assert_eq!(decoded, payload);
-        assert!(decoder.finish().is_empty());
         Ok(())
     }
 }

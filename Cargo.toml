@@ -4,6 +4,7 @@ exclude = [
     "rust/app",
     "rust/units",
     "vendor/crabtables",
+    "vendor/easytier-proto",
     "vendor/geiserx-tailscale",
     "vendor/geiserx-ts-control",
     "vendor/geiserx-ts-derp",
@@ -90,6 +91,10 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+[patch."https://github.com/easytier/easytier"]
+# Use zip 9 for the pinned Windows protoc bootstrap.
+easytier-proto = { path = "vendor/easytier-proto" }
 
 [patch.crates-io]
 # Thread Mahoro underlay dialer, custom trust roots, UDP binder, and WireGuard-only peers through Tailscale.

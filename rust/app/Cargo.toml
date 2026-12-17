@@ -54,6 +54,10 @@ codegen-units = 1
 strip = "symbols"
 panic = "abort"
 
+[patch."https://github.com/easytier/easytier"]
+# Use zip 9 for the pinned Windows protoc bootstrap.
+easytier-proto = { path = "../../vendor/easytier-proto" }
+
 [patch.crates-io]
 geiserx_tailscale = { path = "../../vendor/geiserx-tailscale" }
 geiserx_ts_control = { path = "../../vendor/geiserx-ts-control" }

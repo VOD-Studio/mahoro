@@ -14,7 +14,3 @@ workspace = true
 
 [dependencies]
 ruzstd = "0.9.1"
-
-[target.'cfg(windows)'.dependencies]
-# EasyTier's Windows protoc bootstrap enables zip's Zstandard writer.
-zstd-stream = { package = "zstd", version = "=0.14.5", default-features = false, features = ["rust-backend"] }

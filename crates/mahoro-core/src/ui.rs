@@ -100,7 +100,8 @@ fn extract(data: &[u8], staging: &Path) -> Result<(), String> {
             zip::ZipArchive::new(Cursor::new(data)).map_err(|error| error.to_string())?;
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i).map_err(|error| error.to_string())?;
-            let file = archive_path(staging, Path::new(entry.name()))?;
+            let name = entry.name().map_err(|error| error.to_string())?;
+            let file = archive_path(staging, Path::new(name.as_ref()))?;
             if entry.is_dir() {
                 fs::create_dir_all(file).map_err(|error| error.to_string())?;
             } else if !entry.is_symlink() {
