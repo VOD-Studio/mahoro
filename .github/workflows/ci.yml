@@ -4,33 +4,281 @@ on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  PYTHONUTF8: '1'
 
 jobs:
-  check:
-    name: ${{ matrix.os }} (${{ matrix.target }})
+  fmt:
+    name: Format & Pure-Rust Invariants
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check workspace formatting
+        run: cargo fmt --all -- --check
+      - name: Check lifted rust/app formatting
+        run: cargo fmt --manifest-path rust/app/Cargo.toml -- --check
+      - name: Check bridged unit crates formatting
+        run: |
+          for unit in murmur3-rs wildcard-rs ss-core-rs ssr-tools-rs; do
+            cargo fmt --manifest-path "rust/units/$unit/Cargo.toml" -- --check
+          done
+      - name: Verify lifted rust/app has no Go fallback or unsafe code
+        run: |
+          if [ -e rust/app/src/original.rs ]; then
+            echo "::error::rust/app/src/original.rs must not exist in the lifted binary"
+            exit 1
+          fi
+          if grep -rnE 'original|reference/mihomo|RUST_ANYTHING_|unsafe' rust/app/src/; then
+            echo "::error::Forbidden Go fallback, kill-switch, or unsafe reference found in rust/app/src/"
+            exit 1
+          fi
+
+  test:
+    name: Test (${{ matrix.label }})
+    needs: [fmt]
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
+          - label: linux-x86_64
+            os: ubuntu-latest
+          - label: linux-arm64
+            os: ubuntu-24.04-arm
+          - label: macos-arm64
+            os: macos-latest
+          - label: windows-x86_64
+            os: windows-latest
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ matrix.label }}
+          workspaces: |
+            . -> target
+            rust/app -> rust/app/target
       # easytier-proto generates its protobuf types with protoc.
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Clippy workspace
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace --locked
+      - name: Clippy lifted rust/app
+        run: cargo clippy --manifest-path rust/app/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Test lifted rust/app (trycmd & ADR-006/011 checks)
+        run: cargo test --manifest-path rust/app/Cargo.toml --locked
+      - name: Build mahoro-cli & verify version contract
+        run: |
+          cargo build -p mahoro-cli --locked
+          ext=""
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            ext=".exe"
+          fi
+          python -u rust/app-cases/version-contract.py \
+            "target/debug/mahoro${ext}" \
+            "rust/app/target/debug/mihomo${ext}"
+
+  features:
+    name: Feature Matrix (${{ matrix.name }})
+    needs: [fmt]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: low-memory
+            cli_args: --no-default-features --features low-memory
+            app_args: --no-default-features --features low-memory
+            test_cmd: cargo test -p mahoro-transport --test anytls_session --features mahoro-common/low-memory --locked
+            version_args: --no-default-features --low-memory
+            install_openssl: false
+          - name: proto-tailscale
+            cli_args: --features proto-tailscale
+            app_args: --features proto-tailscale
+            test_cmd: cargo test -p mahoro-outbound --features proto-tailscale --locked
+            version_args: --proto-tailscale
+            install_openssl: false
+          - name: proto-zerotier
+            cli_args: --features proto-zerotier
+            app_args: --features proto-zerotier
+            test_cmd: cargo test -p mahoro-outbound --features proto-zerotier --locked
+            version_args: --proto-zerotier
+            install_openssl: false
+          - name: proto-extras
+            cli_args: --features proto-ssh,proto-mieru,proto-sudoku
+            app_args: --features proto-ssh
+            test_cmd: cargo test -p mahoro-outbound --features proto-ssh,proto-mieru,proto-sudoku --locked
+            version_args: ''
+            install_openssl: false
+          - name: controller-ech
+            cli_args: --features controller-ech
+            app_args: --features controller-ech
+            test_cmd: cargo test -p mahoro-tls --features openssl-ech --locked
+            version_args: ''
+            install_openssl: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install OpenSSL development headers
+        if: ${{ matrix.install_openssl }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: features-${{ matrix.name }}
+          workspaces: |
+            . -> target
+            rust/app -> rust/app/target
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Clippy mahoro-cli (${{ matrix.name }})
+        run: cargo clippy -p mahoro-cli ${{ matrix.cli_args }} --all-targets --locked -- -D warnings
+      - name: Clippy rust/app (${{ matrix.name }})
+        run: cargo clippy --manifest-path rust/app/Cargo.toml ${{ matrix.app_args }} --all-targets --locked -- -D warnings
+      - name: Run feature-specific tests (${{ matrix.name }})
+        run: ${{ matrix.test_cmd }}
+      - name: Verify version contract (${{ matrix.name }})
+        if: ${{ matrix.version_args != '' }}
+        run: |
+          cargo build -p mahoro-cli ${{ matrix.cli_args }} --locked
+          python -u rust/app-cases/version-contract.py ${{ matrix.version_args }} target/debug/mahoro
+
+  units:
+    name: Bridged Unit Crates
+    needs: [fmt]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bridged-units
+          workspaces: |
+            rust/units/murmur3-rs -> target
+            rust/units/wildcard-rs -> target
+            rust/units/ss-core-rs -> target
+            rust/units/ssr-tools-rs -> target
+      - name: Clippy & test bridged unit crates
+        run: |
+          for unit in murmur3-rs wildcard-rs ss-core-rs ssr-tools-rs; do
+            echo "::group::Unit $unit"
+            cargo clippy --manifest-path "rust/units/$unit/Cargo.toml" --all-targets -- -D warnings
+            cargo test --manifest-path "rust/units/$unit/Cargo.toml"
+            echo "::endgroup::"
+          done
+
+  musl:
+    name: Static Linux musl (x86_64)
+    needs: [fmt]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: musl-x86_64
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Build static musl binary & verify
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          cargo build -p mahoro-cli --target x86_64-unknown-linux-musl --locked
+          bin="target/x86_64-unknown-linux-musl/debug/mahoro"
+          file_info="$(file "$bin")"
+          echo "$file_info"
+          echo "$file_info" | grep -Eq 'statically linked|static-pie linked'
+          python -u rust/app-cases/version-contract.py "$bin"
+
+  ci-pass:
+    name: All checks passed
+    needs: [fmt, test, features, units, musl]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RESULT_FMT: ${{ needs.fmt.result }}
+      RESULT_TEST: ${{ needs.test.result }}
+      RESULT_FEATURES: ${{ needs.features.result }}
+      RESULT_UNITS: ${{ needs.units.result }}
+      RESULT_MUSL: ${{ needs.musl.result }}
+    steps:
+      - name: Verify all required jobs succeeded
+        run: |
+          for pair in \
+            "fmt:${RESULT_FMT}" \
+            "test:${RESULT_TEST}" \
+            "features:${RESULT_FEATURES}" \
+            "units:${RESULT_UNITS}" \
+            "musl:${RESULT_MUSL}"
+          do
+            name="${pair%%:*}"
+            result="${pair#*:}"
+            echo "$name: $result"
+            if [ "$result" != "success" ]; then
+              echo "::error::Required CI job '$name' finished with status '$result'"
+              exit 1
+            fi
+          done

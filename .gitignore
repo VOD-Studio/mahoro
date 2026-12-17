@@ -2,6 +2,8 @@
 /target/
 **/*.rs.bk
 Cargo.lock
+!/Cargo.lock
+!/rust/app/Cargo.lock
 
 # Reference mihomo source & built reference binary (ADR-003)
 /reference/
