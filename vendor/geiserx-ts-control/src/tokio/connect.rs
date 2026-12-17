@@ -225,7 +225,7 @@ fn key_fetch_url(control_url: &Url, allow_http_key_fetch: bool) -> Result<Url, u
     Ok(key_url)
 }
 
-/// Fetch the control server's machine public key from `GET /key`.
+/// Fetch the control server's machine public key from `GET /key` using `underlay`.
 ///
 /// The `/key` bootstrap is unauthenticated, so by default it is forced over `https` even when the
 /// control URL is `http://`. Pass `allow_http_key_fetch = true` (from
@@ -234,20 +234,6 @@ fn key_fetch_url(control_url: &Url, allow_http_key_fetch: bool) -> Result<Url, u
 /// Headscale on a `http://host:port` LAN endpoint), and only safe over a trusted network path. The
 /// compile-time `insecure-keyfetch` feature forces http unconditionally (build-time escape hatch);
 /// the runtime flag is the per-deployment knob and supersedes the need for that feature.
-#[tracing::instrument(skip_all, fields(%control_url, allow_http_key_fetch), ret, err, level = "trace")]
-pub async fn fetch_control_key(
-    control_url: &Url,
-    allow_http_key_fetch: bool,
-) -> Result<MachinePublicKey, ConnectionError> {
-    fetch_control_key_with(
-        control_url,
-        allow_http_key_fetch,
-        &ts_tls_util::NetUnderlay::default(),
-    )
-    .await
-}
-
-/// Fetch the control server's machine public key from `GET /key` using `underlay`.
 #[tracing::instrument(skip_all, fields(%control_url, allow_http_key_fetch), ret, err, level = "trace")]
 pub async fn fetch_control_key_with(
     control_url: &Url,

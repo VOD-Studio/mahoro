@@ -1,8 +1,7 @@
 pub use client::{AsyncControlClient, ControlHandle, LoginFlags, LoginPermit, SubmitError};
 use connect::{connect, connect_with};
 pub use connect::{
-    CONTROL_PROTOCOL_VERSION, fetch_control_key, fetch_control_key_with, read_challenge_packet,
-    upgrade_ts2021,
+    CONTROL_PROTOCOL_VERSION, fetch_control_key_with, read_challenge_packet, upgrade_ts2021,
 };
 pub use fold::{
     ControlKnobs, DerpHomeParams, DisplayMessage, FilterChunk, FoldedDerpMap, FoldedMap,

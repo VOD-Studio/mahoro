@@ -3,10 +3,7 @@
 use std::sync::{Arc, LazyLock};
 
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_rustls::{
-    TlsConnector,
-    rustls::{ClientConfig, crypto::ring::default_provider},
-};
+use tokio_rustls::{TlsConnector, rustls::ClientConfig};
 pub use tokio_rustls::{
     client::TlsStream,
     rustls::{RootCertStore, pki_types::ServerName},
@@ -24,6 +21,14 @@ pub mod underlay;
 
 pub use pinned::connect_pinned;
 pub use underlay::{AsyncStream, BoxAsyncStream, NetUnderlay, UnderlayTcpDialer, unbracket_host};
+
+pub(crate) fn ring_provider() -> tokio_rustls::rustls::crypto::CryptoProvider {
+    #[expect(
+        deprecated,
+        reason = "ring backend keeps cross-compilation portable without CMake"
+    )]
+    tokio_rustls::rustls::crypto::ring::default_provider()
+}
 
 /// Env var naming a PEM file of additional trust-anchor certificate(s) to add to
 /// the root store, on top of the public webpki roots. This is how a self-hosted
@@ -120,7 +125,7 @@ where
     // process-default provider and panics when feature unification enables both
     // ring and aws-lc-rs (e.g. another dependency pulls aws-lc-rs into the final
     // binary). Being explicit keeps this ring-only and panic-free.
-    let mut rustls_config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+    let mut rustls_config = ClientConfig::builder_with_provider(Arc::new(ring_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|e| {
             std::io::Error::new(

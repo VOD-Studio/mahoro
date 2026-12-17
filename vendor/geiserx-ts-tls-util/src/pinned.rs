@@ -20,9 +20,7 @@ use tokio_rustls::{
     rustls::{
         self, ClientConfig, DigitallySignedStruct, SignatureScheme,
         client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-        crypto::{
-            CryptoProvider, ring::default_provider, verify_tls12_signature, verify_tls13_signature,
-        },
+        crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature},
         pki_types::{CertificateDer, ServerName, UnixTime},
     },
 };
@@ -42,7 +40,7 @@ pub async fn connect_pinned<Io>(
 where
     Io: AsyncRead + AsyncWrite + Unpin,
 {
-    let provider = Arc::new(default_provider());
+    let provider = Arc::new(crate::ring_provider());
     let verifier = Arc::new(PinnedCertVerifier::with_provider(
         pin_sha256,
         provider.clone(),
@@ -90,7 +88,7 @@ impl PinnedCertVerifier {
 
     #[cfg(test)]
     fn new(pin_sha256: [u8; 32]) -> Self {
-        Self::with_provider(pin_sha256, Arc::new(default_provider()))
+        Self::with_provider(pin_sha256, Arc::new(crate::ring_provider()))
     }
 
     /// Constant-time check that `end_entity`'s DER hashes to the pin.

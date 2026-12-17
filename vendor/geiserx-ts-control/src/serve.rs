@@ -26,7 +26,6 @@ use tokio_rustls::{
     TlsAcceptor,
     rustls::{
         ServerConfig,
-        crypto::ring::default_provider,
         server::{ClientHello, ResolvesServerCert},
         sign::CertifiedKey,
     },
@@ -213,7 +212,12 @@ impl ResolvesServerCert for SingleCert {
 /// auto-detects the process-default provider, which panics under ring+aws-lc
 /// feature unification.
 pub fn tls_acceptor(cert: CertifiedKey) -> Result<TlsAcceptor, CertError> {
-    let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+    #[expect(
+        deprecated,
+        reason = "ring backend keeps cross-compilation portable without CMake"
+    )]
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(CertError::Rustls)?
         .with_no_client_auth()

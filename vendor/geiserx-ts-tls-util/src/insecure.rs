@@ -72,7 +72,7 @@ impl ServerCertVerifier for InsecureCertVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crate::ring_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }

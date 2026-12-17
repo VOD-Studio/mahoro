@@ -51,6 +51,7 @@ pub struct Client<Io> {
 }
 
 /// Establish and upgrade a http connection to the derp region.
+#[cfg(test)]
 #[tracing::instrument(skip_all, err)]
 pub async fn connect<'c>(
     region: impl IntoIterator<Item = &'c ServerConnInfo>,
