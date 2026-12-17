@@ -597,7 +597,7 @@ Linux 下从仓库根目录运行 `python3 -B rust/app-cases/workspace-ignored-p
 
 ## WireGuard 出站
 
-- `type: wireguard` 支持用户态 IPv4/IPv6 TCP、UDP、预共享密钥、单对端和多对端 `allowed-ips`，可通过 `dialer-proxy` 接入命名上游。隧道转发无需创建宿主机接口或路由。`proto-wireguard` 可在构建时关闭。[GotaTun](https://docs.rs/gotatun/0.7.0/gotatun/) · [tokio-smoltcp](https://docs.rs/tokio-smoltcp/0.5.2/tokio_smoltcp/)
+- `type: wireguard` 支持用户态 IPv4/IPv6 TCP、UDP、预共享密钥、单对端和多对端 `allowed-ips`，可通过 `dialer-proxy` 接入命名上游。隧道转发无需创建宿主机接口或路由。`proto-wireguard` 可在构建时关闭。[GotaTun](https://docs.rs/gotatun/0.10.3/gotatun/) · [tokio-smoltcp](https://docs.rs/tokio-smoltcp/0.5.2/tokio_smoltcp/)
 - 固定版 Mihomo、独立 Mahoro 和 Front Door 各通过 3 组回环互通用例，覆盖控制面出站类型、单对端、双对端和带鉴权的 SOCKS5 上游。每组都验证了 IPv4/IPv6 TCP 和 UDP，Front Door 回退日志为空。[WireGuard 实机对照](app-cases/wireguard-parity.py)
 - Linux WireGuard 单对端直连的外层 UDP 按目标地址应用路由标记。固定版 Mihomo、独立 Mahoro 和 Front Door 在私有网络命名空间各通过 **5/5** 个端点，覆盖单对端 IPv4/IPv6 回环、私有单播和跨地址族的双对端。单对端回环使用零标记，私有单播和双对端使用带高位的全局标记，同时通过隧道内 TCP、UDP 回显。[WireGuard 路由标记对照](app-cases/wireguard-routing-mark-parity.py)
 - 双对端直连时，报文发往配置端点使用该端点的 `reserved` 覆盖值，发往漫游后学习到的新端点使用节点级 `reserved`。三端实机核对了 IPv6 外层 UDP 端口切换前后的三个保留字节、入方向保留字节清零、已有 TCP 流连续传输、IPv4/IPv6 UDP 及另一对端的正常转发。[WireGuard 实机对照](app-cases/wireguard-parity.py)

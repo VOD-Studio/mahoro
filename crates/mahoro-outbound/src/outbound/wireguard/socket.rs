@@ -263,41 +263,25 @@ struct Sockets {
     local: Option<SocketAddr>,
 }
 
-type Sides = ((Sender, Receiver), (Sender, Receiver));
-
 impl UdpTransportFactory for Transport {
-    type SendV4 = Sender;
-    type SendV6 = Sender;
-    type RecvV4 = Receiver;
-    type RecvV6 = Receiver;
+    type Send = Self;
+    type Recv = DualStackReceiver;
 
-    async fn bind(&mut self, params: &UdpTransportFactoryParams) -> io::Result<Sides> {
-        let [rx4, rx6] = self.open(params.port).await?;
-        let side = |index, recv| {
-            (
-                Sender {
-                    transport: self.clone(),
-                    index,
-                },
-                recv,
-            )
-        };
-        Ok((side(0, rx4), side(1, rx6)))
+    async fn bind(
+        &mut self,
+        params: &UdpTransportFactoryParams,
+    ) -> io::Result<(Self::Send, Self::Recv)> {
+        let receivers = self.open(params.port).await?;
+        Ok((self.clone(), DualStackReceiver(receivers)))
     }
 }
 
-#[derive(Clone)]
-pub(super) struct Sender {
-    transport: Transport,
-    index: usize,
-}
-
-impl UdpSend for Sender {
+impl UdpSend for Transport {
     type SendManyBuf = ();
 
     async fn send_to(&self, mut packet: Packet, destination: SocketAddr) -> io::Result<()> {
-        let binding = self.transport.current()?;
-        if let Some(default) = self.transport.state.wireguard_reserved
+        let binding = self.current()?;
+        if let Some(default) = self.state.wireguard_reserved
             && let Some(field) = packet.get_mut(1..4)
         {
             let reserved = binding
@@ -311,7 +295,7 @@ impl UdpSend for Sender {
     }
 
     fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
-        Ok(self.transport.current()?.sides[self.index].local)
+        Ok(self.current()?.sides.iter().find_map(|side| side.local))
     }
 }
 
@@ -428,11 +412,19 @@ impl Receiver {
     }
 }
 
-impl UdpRecv for Receiver {
+// GotaTun consumes a single receive stream. Keep independent queues so a
+// full queue for one address family cannot block the other.
+pub(super) struct DualStackReceiver([Receiver; 2]);
+
+impl UdpRecv for DualStackReceiver {
     type RecvManyBuf = ();
 
     async fn recv_from(&mut self, _: &mut PacketBufPool) -> Received {
-        self.receive().await
+        let [ipv4, ipv6] = &mut self.0;
+        tokio::select! {
+            received = ipv4.receive() => received,
+            received = ipv6.receive() => received,
+        }
     }
 }
 
