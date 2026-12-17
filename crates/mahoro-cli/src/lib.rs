@@ -37,7 +37,6 @@ use mahoro_crypto::{age, generator};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-pub use crate::config_test::try_run_config_test;
 use crate::controller_listeners::ControllerListeners;
 use crate::executor::{ConfigSource, Executor, ensure_supported_inbounds};
 pub use crate::flags::Flags;
@@ -156,7 +155,7 @@ fn run_command(args: &[impl AsRef<OsStr>]) -> Result<(), (u8, String)> {
             .map_err(|error| (1, format!("Parse config error: {error}")))?;
         return start(settings, config).map_err(|error| (daemon_error_code(&error), error));
     }
-    if config_test::run(&settings, false) == Some(true) {
+    if config_test::run(&settings) {
         Ok(())
     } else {
         Err((1, String::new()))
@@ -214,13 +213,6 @@ fn collect_feature_tags() -> Vec<&'static str> {
 fn version_mode(flags: &Flags) -> Option<bool> {
     let compatible = flags.enabled("compat-version");
     (flags.enabled("v") || compatible).then_some(compatible)
-}
-
-/// Handles a supported version request without loading configuration.
-pub fn try_run_version(args: &[impl AsRef<OsStr>]) -> Option<ExitCode> {
-    let flags = Flags::parse(args).ok()?;
-    print_version(version_mode(&flags)?);
-    Some(ExitCode::SUCCESS)
 }
 
 fn platform_os() -> &'static str {
@@ -521,81 +513,6 @@ fn invalid_base64_offset(input: &[u8]) -> usize {
     }
     // A short final group counts backwards from the original input, including newlines.
     input.len() - digits
-}
-
-/// Runs supported daemon invocations from the migration front door.
-pub fn try_run_daemon(args: &[impl AsRef<OsStr>]) -> Option<ExitCode> {
-    try_run_daemon_with_input(args, None)
-}
-
-/// Uses the Front Door's copy of standard input, which is also available to its fallback.
-pub fn try_run_daemon_from_stdin(args: &[impl AsRef<OsStr>], bytes: &[u8]) -> Option<ExitCode> {
-    try_run_daemon_with_input(args, Some(bytes))
-}
-
-fn try_run_daemon_with_input(args: &[impl AsRef<OsStr>], stdin: Option<&[u8]>) -> Option<ExitCode> {
-    mahoro_common::local_time::initialize();
-    let flags = Flags::parse(args).ok()?;
-    if ["t", "v", "compat-version"]
-        .iter()
-        .any(|flag| flags.enabled(flag))
-    {
-        return None;
-    }
-    if !flags.value_os("config").is_empty() {
-        if decode_config_string(flags.value_os("config")).is_err() {
-            return Some(run(args));
-        }
-    } else if flags.value_os("f") == "-" && stdin.is_none() {
-        return None;
-    }
-    let settings = Settings::new(flags, || Ok(stdin.unwrap_or_default().to_vec())).ok()?;
-    if let Err(error) = settings.initialize() {
-        report_config_init_error(&error);
-        return Some(ExitCode::FAILURE);
-    }
-    let config = match settings.load() {
-        Ok(config) => config,
-        Err(error) => return native_profile_rejection(error),
-    };
-    #[cfg(target_os = "linux")]
-    if let Err(error) = executor::validate_tun_route_indices(&config) {
-        eprintln!("{error}");
-        return Some(ExitCode::FAILURE);
-    }
-    ensure_supported_inbounds(&config).ok()?;
-    check_controller(&config.raw).ok()?;
-    let runtime = runtime().ok()?;
-    if let Err(error) = runtime.block_on(Tunnel::prepare_geodata(&config, &settings.home)) {
-        eprintln!("{error}");
-        return Some(ExitCode::FAILURE);
-    }
-    if let Err(error) = Tunnel::from_validated_config_at_with_diagnostic(
-        &config,
-        None,
-        ConnectionManager::new(),
-        &settings.home,
-    ) {
-        return native_profile_rejection(error);
-    }
-    Some(match run_daemon(runtime, settings, config) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            if !error.is_empty() {
-                eprintln!("{error}");
-            }
-            ExitCode::from(daemon_error_code(&error))
-        }
-    })
-}
-
-fn native_profile_rejection(error: ConfigError) -> Option<ExitCode> {
-    if matches!(error, ConfigError::NativeProfile(_)) {
-        eprintln!("Parse config error: {error}");
-        Some(ExitCode::FAILURE)
-    } else {
-        None
-    }
 }
 
 fn daemon_error_code(error: &str) -> u8 {

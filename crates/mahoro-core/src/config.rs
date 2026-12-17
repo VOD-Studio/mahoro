@@ -1,7 +1,7 @@
 //! Complete mihomo YAML configuration schema (all 65 top-level keys), `age` pre-decryption,
 //! `DefaultRawConfig` defaults, and `-t` configuration validation.
 //!
-//! Ported from `reference/mihomo/config/config.go` following `rust/research/yaml-and-structure.md`.
+//! Ported from `reference/mihomo/config/config.go` following `docs/research/yaml-and-structure.md`.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -1101,8 +1101,7 @@ fn validate_proxies(
                         mahoro_transport::vless::encryption::ClientInstance::parse(&encryption)
                             .map_err(diagnostic)?;
                     }
-                    // XHTTP options are checked by the reference constructor. Features that are
-                    // not ported yet fail later so the Front Door can fall back.
+                    // Validate XHTTP options here. Disabled features are reported at startup.
                     if matches!(proxy.get("network"), Some(DynValue::String(network)) if network == "xhttp")
                         && let Err(error) = parse_proxy_at(proxy, std::path::Path::new("."))
                         && !error.ends_with(" is unavailable")

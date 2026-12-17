@@ -4,7 +4,7 @@
 
 Mahoro is a Rust proxy kernel that aims to preserve Mihomo compatibility. The Cargo workspace members are under `crates/`. Start in `mahoro-cli` for the `mahoro` binary and daemon, `mahoro-core` for configuration and runtime logic, and `mahoro-api` for the controller API. Protocol code lives in `mahoro-inbound`, `mahoro-outbound`, and `mahoro-transport`. DNS, routing rules, TLS, and TUN have dedicated crates. `vendor/` holds patched dependencies.
 
-`rust/app/` contains the migration Front Door, `rust/units/` holds standalone ports, and `rust/app-cases/` contains replay cases, fixtures, and Python parity scripts. See [the port map](rust/MAP.md), [handoff](rust/HANDOFF.md), and [architecture decisions](rust/DECISIONS.md) for migration context.
+CLI integration cases live in `crates/mahoro-cli/tests/`. Shared fixtures and differential scripts live in `tests/fixtures/` and `tests/parity/`. See the [architecture decisions](docs/architecture/DECISIONS.md), [research](docs/research/) and [historical acceptance records](docs/archive/README.md).
 
 ## Build, Test, and Run
 
@@ -22,7 +22,7 @@ Follow Rust 2024 and rustfmt defaults, including four-space indentation. Use `sn
 
 ## Testing and Compatibility
 
-Use source-local `#[test]` or `#[tokio::test]` tests and crate-level `tests/` for integration coverage. Name tests for the behavior they verify, such as `randomized_sizes_stay_below_the_upper_bound`. CI runs formatting, Clippy, and tests on Linux, macOS, and Windows. For changes to configuration, CLI, controller, or wire behavior, run the relevant parity cases against the pinned Mihomo reference in the ignored `reference/mihomo/` directory. Setup and commands are in [the phased plan](docs/phased-plan.md) and [handoff](rust/HANDOFF.md).
+Use source-local `#[test]` or `#[tokio::test]` tests and crate-level `tests/` for integration coverage. Name tests for the behavior they verify, such as `randomized_sizes_stay_below_the_upper_bound`. CI runs formatting, Clippy, and tests on Linux, macOS, and Windows. For changes to configuration, CLI, controller, or wire behavior, run the relevant parity cases against the pinned Mihomo reference in the ignored `reference/mihomo/` directory. Setup and commands are in [the test guide](tests/README.md).
 
 ## Commits and Pull Requests
 

@@ -1357,15 +1357,6 @@ pub(crate) fn read_reload_path(home: &Path, path: &Path) -> Result<Vec<u8>, Stri
     crate::read_config_file(&resolved).map_err(|error| error.to_string())
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn validate_tun_route_indices(config: &ValidatedConfig) -> Result<(), String> {
-    tun::validate_route_indices(&config.raw.tun)?;
-    for inbound in &config.named_tun {
-        tun::validate_route_indices(&inbound.tun)?;
-    }
-    Ok(())
-}
-
 pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String> {
     let raw = &config.raw;
     // REDIR and TPROXY are opened independently. On platforms without

@@ -75,7 +75,7 @@ root on a disposable rooted emulator. The probe builds the pinned Go CMFA
 resolver and compares it with both host APIs inside private networks.
 
 ```sh
-python3 rust/app-cases/android-dns-parity.py --serial "$ANDROID_SERIAL" \
+python3 tests/parity/android-dns-parity.py --serial "$ANDROID_SERIAL" \
     --cc "$CC_x86_64_linux_android" --library "$LIBMAHORO" \
     --android-jar "$ANDROID_JAR" --d8 "$D8"
 ```
@@ -86,9 +86,9 @@ binary built with `with_gvisor,cmfa`, and Rust binaries built with
 repository root, run
 
 ```sh
-python3 rust/app-cases/tun-android-parity.py --serial "$ANDROID_SERIAL" \
+python3 tests/parity/tun-android-parity.py --serial "$ANDROID_SERIAL" \
     --cc "$CC_x86_64_linux_android" --cmfa --original "$GO_REFERENCE" \
-    --build "$MAHORO" --front-door "$FRONT_DOOR" --library "$LIBMAHORO" \
+    --build "$MAHORO" --library "$LIBMAHORO" \
     --android-jar "$ANDROID_JAR" --d8 "$D8"
 ```
 

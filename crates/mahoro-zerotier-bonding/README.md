@@ -9,7 +9,7 @@ Run the differential suite from the repository root with the pinned Go
 dependencies cached locally.
 
 ```sh
-python3 rust/app-cases/fixtures/zerotier-bonding-parity.py
+python3 tests/fixtures/zerotier-bonding-parity.py
 ```
 
 The fixture compiles an ephemeral copy under Mihomo's module graph with

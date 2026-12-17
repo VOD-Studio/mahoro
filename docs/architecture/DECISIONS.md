@@ -1,3 +1,5 @@
+> Historical decisions for the initial Rust implementation. Retired tools and paths are available in the [migration archive](../archive/README.md).
+
 # Mahoro Architecture Decision Records
 
 > Source of truth for the Mahoro (mihomo → Rust) whole-app port. ADRs are numbered in order and never renumbered; a changed decision gets a new ADR that supersedes the old one.
@@ -66,7 +68,7 @@ Consequences: 核心代理内核保持精简，全功能版与路由器裁剪版
 ## ADR-011: 版本号与 mihomo 基线对齐
 Status: accepted (2026-12-10)
 Context: 面板、GUI 启动器和订阅服务会读取内核版本号。Mahoro 原先使用独立的 `0.1.0`，看不出对齐的是哪个 mihomo 发行版。
-Decision: 工作区版本号取固定基线的 mihomo 发行标签去掉 `v`（基线 `0455d0d2` 即 `v1.19.34`，工作区为 `1.19.34`）。运行时版本串与 mihomo 发行构建一致，带 `v` 前缀（`mahoro_common::constant::VERSION`），用于 `-v`、`--compat-version`、`/version`（保留 ADR-006 的 `mahoro-` 前缀）、默认 `global-ua`（`clash.meta/v1.19.34`）和内核升级的版本比较。参考基线只能锁定在发行标签上，升级基线时同步修改版本号，[版本契约用例](app-cases/version-contract.py)会核对两者一致。
+Decision: 工作区版本号取固定基线的 mihomo 发行标签去掉 `v`（基线 `0455d0d2` 即 `v1.19.34`，工作区为 `1.19.34`）。运行时版本串与 mihomo 发行构建一致，带 `v` 前缀（`mahoro_common::constant::VERSION`），用于 `-v`、`--compat-version`、`/version`（保留 ADR-006 的 `mahoro-` 前缀）、默认 `global-ua`（`clash.meta/v1.19.34`）和内核升级的版本比较。参考基线只能锁定在发行标签上，升级基线时同步修改版本号，[版本契约用例](../../tests/parity/version-contract.py)会核对两者一致。
 Consequences: 版本号直接表明对齐的 mihomo 发行版。基线不变时，Mahoro 自身的修复不会产生新的版本号。
 
 ## ADR-012 保留四项已经确认的故障处理差异
@@ -97,7 +99,7 @@ Consequences: 版本号直接表明对齐的 mihomo 发行版。基线不变时�
 | TUIC v5 原生 UDP 分片大小为零 | 计算分片数量时除以零。 | 放弃这次无效分片，不发送数据报。正常分片的数量、编号和线格式保持兼容。 |
 | FakeTCP 新连接无法设置 TTL 或建连中途失败 | 监听端可能崩溃，建连失败或进程退出时可能遗留套接字或连接规则。 | 跳过无法设置 TTL 的新连接，监听器继续工作。在失败或退出时释放本连接持有的资源。 |
 
-[DNS 重载对照](app-cases/dns-policy-parity.py)在拒绝每个输入后查询一个新域名，验证旧策略仍然生效。固定版的崩溃输入仅传给独立校验进程。其他三项的实现分别见 [订阅健康检查](../crates/mahoro-core/src/proxy_provider.rs)、[TUIC 分片](../crates/mahoro-transport/src/tuic/v5/frag.rs)和 [FakeTCP 连接管理](../crates/mahoro-transport/src/hysteria/faketcp.rs)。这些选择不改变迁移证据清单中的任何绑定、豁免或覆盖确认。
+[DNS 重载对照](../../tests/parity/dns-policy-parity.py)在拒绝每个输入后查询一个新域名，验证旧策略仍然生效。固定版的崩溃输入仅传给独立校验进程。其他三项的实现分别见 [订阅健康检查](../../crates/mahoro-core/src/proxy_provider.rs)、[TUIC 分片](../../crates/mahoro-transport/src/tuic/v5/frag.rs)和 [FakeTCP 连接管理](../../crates/mahoro-transport/src/hysteria/faketcp.rs)。这些选择不改变迁移证据清单中的任何绑定、豁免或覆盖确认。
 
 ## ADR-014 Windows TUN 使用旁置的 Wintun 库
 
@@ -106,7 +108,7 @@ Consequences: 版本号直接表明对齐的 mihomo 发行版。基线不变时�
 使用 Windows TUN 时，从 [Wintun 官方下载页](https://www.wintun.net/)取得 [0.14.1 压缩包](https://www.wintun.net/builds/wintun-0.14.1.zip)，核对摘要和签名，将对应架构的原始 DLL 放在程序旁。仓库不提交 DLL。可从仓库根目录执行以下命令，仅校验文件，不加载驱动。
 
 ```sh
-python3 rust/app-cases/tun-windows-parity.py --verify-archive /path/to/wintun-0.14.1.zip
+python3 tests/parity/tun-windows-parity.py --verify-archive /path/to/wintun-0.14.1.zip
 ```
 
 压缩包 SHA-256 为 `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`。脚本还校验四种 DLL 的摘要。在一次性 Windows 运行器上，脚本先检查 Authenticode，再创建临时网卡。实机测试仅使用专用网段，不修改系统默认路由或其他网卡的 DNS。该决定未授权发布安装包或变更用户设备。

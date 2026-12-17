@@ -1,8 +1,6 @@
 [workspace]
 resolver = "2"
 exclude = [
-    "rust/app",
-    "rust/units",
     "vendor/crabtables",
     "vendor/easytier-proto",
     "vendor/geiserx-tailscale",

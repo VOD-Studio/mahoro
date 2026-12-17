@@ -4,8 +4,9 @@
 Cargo.lock
 !/Cargo.lock
 
-# Reference mihomo source & built reference binary (ADR-003)
+# Local Mihomo reference and test outputs
 /reference/
+__pycache__/
 
 # Local runtime / test scratch artifacts
 *.db

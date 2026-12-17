@@ -1,6 +1,6 @@
-# Mahoro Phase 5 Benchmark Report (Mahoro Release vs Pinned Go Mihomo)
+# Mahoro Benchmark Report (Mahoro Release vs Pinned Go Mihomo)
 
-Measured on Linux x86_64 via [benchmark-vs-mihomo.py](../rust/app-cases/benchmark-vs-mihomo.py) comparing:
+Measured on Linux x86_64 via [benchmark-vs-mihomo.py](../../tests/parity/benchmark-vs-mihomo.py) comparing:
 - **Pinned Go Mihomo**: `reference/mihomo/bin/mihomo` (`Meta` @ `0455d0d28c4526937380505153e65a843d8612e8`, `CGO_ENABLED=0`, `-tags with_gvisor`)
 - **Mahoro Release**: `cargo build --release -p mahoro-cli` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`)
 

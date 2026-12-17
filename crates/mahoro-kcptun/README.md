@@ -146,7 +146,7 @@ An AES-128-GCM UDP loopback captures two complete 254+3 groups each with 128-byt
 
 A wide `PacketSession` starts receive ratio detection at 1+1 when the first FEC datagram arrives, matching the pinned Go receiver. The original KCP datagrams still reach the application's byte stream. Both peers exchange 52,118 exact bytes through the real UDP listener and connected stream in each endpoint role. Both emit parity and the pinned receiver reports zero wide parity recovery. The asymmetric regression also checks a wide sender receiving a 3+2 stream with one missing original. Its receiver recovers the same bytes as pinned Go while its outgoing acknowledgments stay wrapped as wide-profile data shards.
 
-Named Shadowsocks profiles compare aligned and unaligned groups of 254+3, 1022+3 and 2045+3. The 2045+3 tests include 1,442 and 1,500-byte packets and a request for MTU 85 that retains the 1,400-byte constructor setting. The 3+1024 test reserves parity when no aligned body fits. Both roles exchange authenticated TCP and UDP-over-TCP with 65,535+1 and use ordinary KCP at MTUs 78 and 82 above the total shard limit. [Named replay](../../app-cases/shadowsocks-kcptun-wide-fec-parity.py)
+Named Shadowsocks profiles compare aligned and unaligned groups of 254+3, 1022+3 and 2045+3. The 2045+3 tests include 1,442 and 1,500-byte packets and a request for MTU 85 that retains the 1,400-byte constructor setting. The 3+1024 test reserves parity when no aligned body fits. Both roles exchange authenticated TCP and UDP-over-TCP with 65,535+1 and use ordinary KCP at MTUs 78 and 82 above the total shard limit. [Named replay](../../tests/parity/shadowsocks-kcptun-wide-fec-parity.py)
 
 Run with the pinned Go dependencies cached.
 

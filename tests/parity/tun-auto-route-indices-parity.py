@@ -99,7 +99,7 @@ def assert_bad_indices(binary, ctl, mixed, folder, env):
         assert key in response["message"], response
         assert device()["ifindex"] == ifindex and kernel_state() == baseline
 
-        # Even when an otherwise unsupported selector is present, a dangerous index
+        # Even when auto-redirect is present, a dangerous index
         # must be rejected before startup.
         config["tun"]["auto-redirect"] = True
         config["mixed-port"] = 0
@@ -124,36 +124,33 @@ def assert_runtime_error(binary, folder, path, env, diagnostic):
             tun["stop"](process)
 
 
-def assert_other_selector_dispatch(binary, kind, folder, env, baseline):
+def assert_auto_redirect_cleanup(binary, folder, env, baseline):
     config = configuration(0, table=1201, priority=3000, **{"auto-redirect": True})
-    path = folder / "unsupported-selector.json"
+    path = folder / "auto-redirect.json"
     path.write_text(json.dumps(config))
-    if kind == "native":
-        assert_runtime_error(binary, folder, path, env, "TUN auto-redirect is unavailable")
-    else:
-        ctl, = controller["free_ports"](1)
-        command = [binary, "-d", str(folder), "-f", str(path),
-                   "-ext-ctl", f"127.0.0.1:{ctl}", "-secret", controller["SECRET"]]
-        process = subprocess.Popen(command, env=os.environ | env, start_new_session=True,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ctl, = controller["free_ports"](1)
+    command = [binary, "-d", str(folder), "-f", str(path),
+               "-ext-ctl", f"127.0.0.1:{ctl}", "-secret", controller["SECRET"]]
+    process = subprocess.Popen(command, env=os.environ | env, start_new_session=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        def controller_ready():
-            try:
-                status, _, current = controller["request"](ctl, "GET", "/configs")
-                return status == 200 and current["tun"]["enable"] and device() is not None
-            except OSError:
-                return False
-
+    def controller_ready():
         try:
-            tun["wait_for"](controller_ready, "auto-redirect fallback controller")
-            # The reference registers its shutdown signal handler after bringing up the TUN.
-            response = controller["request"](ctl, "PATCH", "/configs", {"tun": {"enable": False}})
-            assert response[0] == 204, response
-            tun["wait_for"](lambda: device() is None, "auto-redirect fallback cleanup")
-            state = kernel_state()
-            assert state == baseline, (baseline, state)
-        finally:
-            tun["stop"](process)
+            status, _, current = controller["request"](ctl, "GET", "/configs")
+            return status == 200 and current["tun"]["enable"] and device() is not None
+        except OSError:
+            return False
+
+    try:
+        tun["wait_for"](controller_ready, "auto-redirect controller")
+        # The reference registers its shutdown signal handler after bringing up the TUN.
+        response = controller["request"](ctl, "PATCH", "/configs", {"tun": {"enable": False}})
+        assert response[0] == 204, response
+        tun["wait_for"](lambda: device() is None, "auto-redirect cleanup")
+        state = kernel_state()
+        assert state == baseline, (baseline, state)
+    finally:
+        tun["stop"](process)
     link, state = device(), kernel_state()
     assert link is None and state == baseline, (link, baseline, state)
 
@@ -213,7 +210,7 @@ def exercise(binary, kind):
         assert device() is None and kernel_state() == cleanup
         if kind != "reference":
             ip("-4", "rule", "del", *external)
-            assert_other_selector_dispatch(binary, kind, folder, env, baseline)
+        assert_auto_redirect_cleanup(binary, folder, env, baseline)
     print(json.dumps(result), flush=True)
 
 

@@ -4,4 +4,4 @@ Mahoro vendors [tokio-rustls-jls 0.1.0](https://crates.io/crates/tokio-rustls-jl
 
 The TLS session owns ciphertext awaiting a transport write. The short-lived stream adapter is recreated on each poll. Reporting Pending after accepting plaintext caused the next poll to append the same bytes again. The scalar write path now reports the number of bytes accepted, as in the vectored path and tokio-rustls 0.26.6. The server trace omits decrypted data and JLS identifiers. Rejected JLS handshakes and early data read failures return I/O errors. Mahoro handles JLS fallback separately in its inbound crate.
 
-[Backpressure regression test](../../crates/mahoro-tls/src/server_ech/tests.rs) · [VMess over mKCP with ECH](../../rust/app-cases/vmess-inbound-parity.py)
+[Backpressure regression test](../../crates/mahoro-tls/src/server_ech/tests.rs) · [VMess over mKCP with ECH](../../tests/parity/vmess-inbound-parity.py)

@@ -1,8 +1,0 @@
-# Keep the pinned Go tree available to rust-anything without tracking it in Git.
-!/reference/
-/reference/*
-!/reference/mihomo/
-/reference/mihomo/rust/
-# A local self-link and build outputs are not part of the upstream checkout.
-/reference/mihomo/mihomo
-/reference/mihomo/bin/

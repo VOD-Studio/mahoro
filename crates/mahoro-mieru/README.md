@@ -275,8 +275,8 @@ Both daemon roles parse the pinned base64 protobuf and apply nonce prefixes befo
 Run the two Rust builds against the pinned Go daemon on loopback. The test validates both configuration paths and observes the nonce prefixes and the encoded length of 160 KiB in each direction. It also covers independent mode selection, a plain peer, standard and no-wait handshakes, and mandatory hints.
 
 ```sh
-python3 rust/app-cases/mieru-traffic-parity.py \
-  --build target/debug/mahoro --front-door target/debug/mihomo
+python3 tests/parity/mieru-traffic-parity.py \
+  --build target/debug/mahoro
 ```
 
 ### Reliable sessions over a UDP carrier
@@ -306,15 +306,15 @@ The daemon check exercises both Rust executables in both roles against pinned Go
 On account replacement, each Rust listener must send a matching close request and cause EOF at the client. The fixture verifies the control and session ID with the pinned Go packet cipher. A Go listener can close its socket before the final control reaches the relay. The test checks that the stale stream stops forwarding in this case. All listeners must remove the old connection from the controller and accept a new session with the rotated password.
 
 ```sh
-python3 rust/app-cases/mieru-packet-parity.py \
-  --build target/debug/mahoro --front-door target/debug/mihomo
+python3 tests/parity/mieru-packet-parity.py \
+  --build target/debug/mahoro
 ```
 
 The longer test holds all client and server combinations open in parallel. After 63 seconds, it checks that five fresh streams per pair use other carriers while the original stream continues to work. At 245 seconds, it checks the original stream again after two full key periods.
 
 ```sh
-python3 rust/app-cases/mieru-packet-lifetime-parity.py \
-  --build target/debug/mahoro --front-door target/debug/mihomo
+python3 tests/parity/mieru-packet-lifetime-parity.py \
+  --build target/debug/mahoro
 ```
 
 ### Windows executables under Wine
@@ -326,9 +326,9 @@ With MinGW, `CARGO_PROFILE_DEV_OPT_LEVEL=1` and `CARGO_PROFILE_DEV_DEBUG=0` keep
 ```bash
 wine_bin="$(command -v wine)"
 args=(--wine "$wine_bin" --original "$win/reference.exe"
-      --build "$win/mahoro.exe" --front-door "$win/mihomo.exe")
+      --build "$win/mahoro.exe")
 for suite in outbound traffic packet packet-lifetime; do
-    python3 "rust/app-cases/mieru-$suite-parity.py" "${args[@]}" || exit 1
+    python3 "tests/parity/mieru-$suite-parity.py" "${args[@]}" || exit 1
 done
 ```
 
@@ -337,9 +337,9 @@ To check account changes, user hints, no-wait handshakes and TCP idle expiry, pr
 The inbound case keeps both TCP ports busy during two additional account changes. For a longer Windows rebind stress run, set `MAHORO_MIERU_TCP_ROTATIONS=350` and increase the Go timeout to 30 minutes. Each successful rotation establishes new authenticated streams on both ports and checks that the previous carriers have closed.
 
 ```bash
-cp rust/app-cases/mieru-*_test.go "$scratch/reference/pkg/protocol/"
+cp tests/parity/mieru-*_test.go "$scratch/reference/pkg/protocol/"
 export MAHORO_MIERU_WINE="$wine_bin"
-for flavor in go native front; do
+for flavor in go native; do
     case "$flavor" in
         go) binary=reference ;;
         native) binary=mahoro ;;
@@ -359,9 +359,9 @@ done
 Use a disposable emulator with root ADB access, a matching NDK clang wrapper, the corresponding Rust target, and three Android binaries. The host needs Linux and CPython on the same CPU architecture as the emulator for the Python test driver. The driver stages its interpreter, standard library and supporting libraries in a private temporary directory. The Go probes and Rust unit tests cross-compile for Android. Each suite runs with a private loopback interface in a new network namespace and the launcher removes its files on exit.
 
 ```sh
-python3 rust/app-cases/mieru-android-parity.py \
+python3 tests/parity/mieru-android-parity.py \
   --serial "$ANDROID_SERIAL" --cc "$CC_x86_64_linux_android" \
-  --original "$android/reference" --build "$android/mahoro" --front-door "$android/mihomo"
+  --original "$android/reference" --build "$android/mahoro"
 ```
 
 Use `--suite unit named` for standalone tests and named listener checks. Use `--suite outbound traffic packet packet-lifetime` for the daemon comparisons. All six suites run by default.

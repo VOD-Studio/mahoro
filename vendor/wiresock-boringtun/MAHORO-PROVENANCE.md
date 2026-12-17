@@ -24,5 +24,5 @@ release application data.
 Run the library tests with
 `cargo test --manifest-path vendor/wiresock-boringtun/Cargo.toml --lib --features mock-instant`.
 The loopback differential test is
-`python3 rust/app-cases/wireguard-parity.py --only-awg-retry-budget`.
+`python3 tests/parity/wireguard-parity.py --only-awg-retry-budget`.
 Run `--only-awg-key-expiry` for real-time expiry and overlapping rekeys.

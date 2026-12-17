@@ -11,11 +11,11 @@ functions.
 
 ```sh
 unit=crates/mahoro-zerotier-transport
-go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/zerotier-tcpfallback.go | cmp - "$unit/tests/records.jsonl"
-go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/zerotier-tcpfallback-session.go | cmp - "$unit/tests/session.jsonl"
-go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/zerotier-transport-config.go | cmp - "$unit/tests/config.jsonl"
-go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/zerotier-transport.go | cmp - "$unit/tests/transport.jsonl"
-bash rust/app-cases/fixtures/zerotier-transport-scope.sh | cmp - "$unit/tests/scope.jsonl"
+go -C reference/mihomo run -mod=readonly ../../tests/fixtures/zerotier-tcpfallback.go | cmp - "$unit/tests/records.jsonl"
+go -C reference/mihomo run -mod=readonly ../../tests/fixtures/zerotier-tcpfallback-session.go | cmp - "$unit/tests/session.jsonl"
+go -C reference/mihomo run -mod=readonly ../../tests/fixtures/zerotier-transport-config.go | cmp - "$unit/tests/config.jsonl"
+go -C reference/mihomo run -mod=readonly ../../tests/fixtures/zerotier-transport.go | cmp - "$unit/tests/transport.jsonl"
+bash tests/fixtures/zerotier-transport-scope.sh | cmp - "$unit/tests/scope.jsonl"
 cargo test --locked --manifest-path "$unit/Cargo.toml"
 cargo clippy --locked --manifest-path "$unit/Cargo.toml" --all-targets -- -D warnings
 ```

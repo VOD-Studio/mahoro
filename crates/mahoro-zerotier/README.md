@@ -8,5 +8,5 @@ Run the following command from the repository root. The fixture exchanges
 disposable identities over standard input and output and opens no external network.
 
 ```sh
-python3 rust/app-cases/zerotier-protocol-parity.py
+python3 tests/parity/zerotier-protocol-parity.py
 ```

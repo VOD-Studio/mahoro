@@ -1,6 +1,8 @@
+> Historical plan, frozen before the workspace consolidation. See [the archive index](README.md) for the original paths and acceptance records.
+
 # Mahoro — Mihomo Rust 全量重写终版分期实施方案
 
-> **状态**：架构决策已全部冻结（详见 [rust/DECISIONS.md](../rust/DECISIONS.md)，ADR-001 ~ ADR-010），单元总表见 [rust/MAP.md](../rust/MAP.md)，领域术语映射见 [rust/GLOSSARY.md](../rust/GLOSSARY.md)。
+> **状态**：架构决策已全部冻结（详见 [rust/DECISIONS.md](https://github.com/VOD-Studio/mahoro/blob/7796711c54f9640e0d4e442a7f6f6d138df33d8f/rust/DECISIONS.md)，ADR-001 ~ ADR-010），单元总表见 [rust/MAP.md](https://github.com/VOD-Studio/mahoro/blob/7796711c54f9640e0d4e442a7f6f6d138df33d8f/rust/MAP.md)，领域术语映射见 [rust/GLOSSARY.md](https://github.com/VOD-Studio/mahoro/blob/7796711c54f9640e0d4e442a7f6f6d138df33d8f/rust/GLOSSARY.md)。
 > **对齐基线**：`https://github.com/metacubex/mihomo` `Meta` 分支 @ `0455d0d28c4526937380505153e65a843d8612e8`（`v1.19.34`，2026-11-11，857 源码文件 / 112,595 有效行 / 187 单元 / 20 波次）
 > **项目定位**：完全兼容 mihomo 配置、CLI、`CLASH_*` 环境变量与 External Controller REST/WS API 的纯 Rust 代理内核，许可证 **GPL-3.0**。
 
@@ -8,7 +10,7 @@
 
 ## 一、核心决策摘要（ADR-001 ~ ADR-010）
 
-完整 ADR 上下文与推论见 [rust/DECISIONS.md](../rust/DECISIONS.md)：
+完整 ADR 上下文与推论见 [rust/DECISIONS.md](https://github.com/VOD-Studio/mahoro/blob/7796711c54f9640e0d4e442a7f6f6d138df33d8f/rust/DECISIONS.md)：
 
 | ADR | 决策结论 |
 | --- | --- |
@@ -102,7 +104,7 @@ mahoro/
 2. **治理配置**：
    * 创建 `rust/obligations-source.toml` 指向 `reference/mihomo/`（`lang = "go"`）。
    * 在仓库根目录执行 `.codex/bin/rust-anything obligations . --check --json`。Git 继续忽略参考目录，`.ignore` 让扫描器读取完整的固定版 Go 源码，排除本地构建、审计输出和自指链接。若只扫描 `main.go`，会遗漏其他包的导出函数和错误路径。
-   * 用 `.codex/bin/rust-anything map . --check --write` 核对固定源码与桥接录制。桥接清单以仓库根目录为准，`rust/` 下的相对链接指向 `rust/units/`，使 `obligations --evidence` 能直接读取同一份用例。检出时需保留符号链接。[自动报告](../rust/PORT_MAP.md)只统计生成过桥接清单的单元，原生实现与应用对照见 [迁移地图](../rust/MAP.md)。
+   * 用 `.codex/bin/rust-anything map . --check --write` 核对固定源码与桥接录制。桥接清单以仓库根目录为准，`rust/` 下的相对链接指向 `rust/units/`，使 `obligations --evidence` 能直接读取同一份用例。检出时需保留符号链接。[自动报告](https://github.com/VOD-Studio/mahoro/blob/7796711c54f9640e0d4e442a7f6f6d138df33d8f/rust/PORT_MAP.md)只统计生成过桥接清单的单元，原生实现与应用对照见 [迁移地图](https://github.com/VOD-Studio/mahoro/blob/7796711c54f9640e0d4e442a7f6f6d138df33d8f/rust/MAP.md)。
 3. **契约录制与 Front Door**：
    * 运行 `rust-anything app record` 录制 CLI（`-v`、`-t`、`-d`、`-f`、`-f -`、`-config`、`-m`、`-age-secret-key`、13 个 `CLASH_*` 环境变量、`convert-ruleset`、`generate`、`age`）与 External Controller HTTP 18 组路由；
    * 排查所有 `order`/`lines` 噪声，确认契约边界；

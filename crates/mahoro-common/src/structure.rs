@@ -1,6 +1,6 @@
 //! Weak-typed dynamic value and structure decoder mirroring `reference/mihomo/common/structure/`.
 //!
-//! Preserves mihomo's exact coercion rules (`rust/research/yaml-and-structure.md`):
+//! Preserves mihomo's exact coercion rules (`docs/research/yaml-and-structure.md`):
 //! - `int*` accepts `int`, `uint`, `float` (truncated), and `string` (base-0: `0x`/`0o`/`0b`/`0`).
 //! - `uint*` accepts `uint`, `int` (wrapping), `float`, and `string` (base-0).
 //! - `bool` accepts `bool`, `int != 0`, `uint != 0` — rejects `string` and `float`.

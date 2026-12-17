@@ -14,7 +14,7 @@ check that the old addresses, routes and subscriptions survive. Reproduce them f
 
 ```sh
 unit=crates/mahoro-zerotier-iplink
-python3 -B rust/app-cases/zerotier-iplink-parity.py
+python3 -B tests/parity/zerotier-iplink-parity.py
 go -C reference/mihomo test -mod=readonly github.com/metacubex/zerotier-go/iplink
 cargo test --manifest-path "$unit/Cargo.toml"
 cargo clippy --manifest-path "$unit/Cargo.toml" --all-targets -- -D warnings
