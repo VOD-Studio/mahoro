@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -74,7 +74,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -90,7 +90,7 @@ jobs:
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
       - name: Clippy workspace
@@ -126,40 +126,68 @@ jobs:
             app_args: --no-default-features --features low-memory
             test_cmd: cargo test -p mahoro-transport --test anytls_session --features mahoro-common/low-memory --locked
             version_args: --no-default-features --low-memory
-            install_openssl: false
+            needs_openssl4: false
           - name: proto-tailscale
             cli_args: --features proto-tailscale
             app_args: --features proto-tailscale
             test_cmd: cargo test -p mahoro-outbound --features proto-tailscale --locked
             version_args: --proto-tailscale
-            install_openssl: false
+            needs_openssl4: false
           - name: proto-zerotier
             cli_args: --features proto-zerotier
             app_args: --features proto-zerotier
             test_cmd: cargo test -p mahoro-outbound --features proto-zerotier --locked
             version_args: --proto-zerotier
-            install_openssl: false
+            needs_openssl4: false
           - name: proto-extras
             cli_args: --features proto-ssh,proto-mieru,proto-sudoku
             app_args: --features proto-ssh
             test_cmd: cargo test -p mahoro-outbound --features proto-ssh,proto-mieru,proto-sudoku --locked
             version_args: ''
-            install_openssl: false
+            needs_openssl4: false
           - name: controller-ech
             cli_args: --features controller-ech
             app_args: --features controller-ech
             test_cmd: cargo test -p mahoro-tls --features openssl-ech --locked
             version_args: ''
-            install_openssl: true
+            needs_openssl4: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install OpenSSL development headers
-        if: ${{ matrix.install_openssl }}
+      - name: Cache OpenSSL 4.1.1 (for controller-ech)
+        if: ${{ matrix.needs_openssl4 }}
+        id: cache-openssl4
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/openssl-4.1.1
+          key: openssl-4.1.1-linux-x86_64-v1
+      - name: Build OpenSSL 4.1.1 (cache miss)
+        if: ${{ matrix.needs_openssl4 && steps.cache-openssl4.outputs.cache-hit != 'true' }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+          prefix="${HOME}/.local/openssl-4.1.1"
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          curl -fsSL -o "${tmpdir}/openssl-4.1.1.tar.gz" \
+            "https://github.com/openssl/openssl/releases/download/openssl-4.1.1/openssl-4.1.1.tar.gz"
+          echo "cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62  ${tmpdir}/openssl-4.1.1.tar.gz" | sha256sum -c -
+          tar -C "${tmpdir}" -xzf "${tmpdir}/openssl-4.1.1.tar.gz"
+          (
+            cd "${tmpdir}/openssl-4.1.1"
+            ./Configure linux-x86_64 "--prefix=${prefix}" --libdir=lib no-tests no-docs
+            make -j"$(nproc)"
+            make install_sw
+          )
+      - name: Export OpenSSL 4.1.1 environment
+        if: ${{ matrix.needs_openssl4 }}
+        run: |
+          prefix="${HOME}/.local/openssl-4.1.1"
+          {
+            echo "OPENSSL_DIR=${prefix}"
+            echo "LD_LIBRARY_PATH=${prefix}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+            echo "PKG_CONFIG_PATH=${prefix}/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}"
+          } >> "${GITHUB_ENV}"
+          LD_LIBRARY_PATH="${prefix}/lib" "${prefix}/bin/openssl" version
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -172,7 +200,7 @@ jobs:
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
       - name: Clippy mahoro-cli (${{ matrix.name }})
@@ -193,7 +221,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -222,7 +250,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install musl-tools
@@ -238,7 +266,7 @@ jobs:
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
       - name: Build static musl binary & verify

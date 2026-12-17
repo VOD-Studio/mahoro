@@ -6,12 +6,14 @@ on:
     paths:
       - '**/Cargo.toml'
       - '**/Cargo.lock'
+      - '.cargo/audit.toml'
       - '.github/**'
   pull_request:
     branches: [main]
     paths:
       - '**/Cargo.toml'
       - '**/Cargo.lock'
+      - '.cargo/audit.toml'
       - '.github/**'
   schedule:
     # Weekly Monday 03:00 UTC advisory scan.
@@ -31,27 +33,34 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
       - name: Audit root Cargo.lock
-        run: cargo audit --file Cargo.lock
+        run: cargo audit --config .cargo/audit.toml --file Cargo.lock
       - name: Audit rust/app/Cargo.lock
-        run: cargo audit --file rust/app/Cargo.lock
+        run: cargo audit --config .cargo/audit.toml --file rust/app/Cargo.lock
 
   workflow-lint:
     name: Lint GitHub Actions Workflows
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: actionlint,shellcheck
-      - name: Run actionlint
+      - name: Install verified actionlint v1.7.12
+        run: |
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          curl -fsSL -o "${tmpdir}/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  ${tmpdir}/actionlint.tar.gz" | sha256sum -c -
+          mkdir -p "${HOME}/.local/bin"
+          tar -C "${HOME}/.local/bin" -xzf "${tmpdir}/actionlint.tar.gz" actionlint
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+      - name: Run actionlint (with shellcheck)
         run: actionlint -color

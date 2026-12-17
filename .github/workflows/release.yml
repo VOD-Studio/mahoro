@@ -39,7 +39,7 @@ jobs:
       prerelease: ${{ steps.meta.outputs.prerelease }}
       should_publish: ${{ steps.meta.outputs.should_publish }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - id: meta
@@ -206,7 +206,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install musl-tools
@@ -234,7 +234,7 @@ jobs:
         if: ${{ matrix.needs_protoc }}
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         if: ${{ matrix.smoke }}
         with:
           python-version: '3.13'
@@ -244,10 +244,20 @@ jobs:
           CARGO_ARGS: ${{ matrix.cargo_args }}
           USE_MUSL: ${{ matrix.musl }}
           USE_ZIGBUILD: ${{ matrix.zigbuild }}
+          USE_MSVC_ARM64: ${{ matrix.msvc_arm64 }}
         run: |
           if [ "${USE_MUSL}" = "true" ]; then
             cc_env="CC_${TARGET//-/_}"
             export "${cc_env}=musl-gcc"
+          fi
+          if [ "${USE_MSVC_ARM64}" = "true" ]; then
+            # Avoid Git Bash's /usr/bin/link shadowing MSVC's ARM64 link.exe.
+            msvc_link="${VCToolsInstallDir}bin\\Hostx64\\arm64\\link.exe"
+            if [ ! -f "${msvc_link}" ]; then
+              echo "::error::MSVC ARM64 linker not found at ${msvc_link}"
+              exit 1
+            fi
+            export CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER="${msvc_link}"
           fi
           # shellcheck disable=SC2086
           if [ "${USE_ZIGBUILD}" = "true" ]; then
@@ -298,7 +308,7 @@ jobs:
             tar -C stage -czf "dist/${archive_base}.tar.gz" "mahoro${ext}" LICENSE
           fi
           ls -lh dist/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.asset }}
           path: dist/*
@@ -315,7 +325,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: dist
@@ -325,7 +335,7 @@ jobs:
           cd dist
           LC_ALL=C sha256sum mahoro-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-bundle
           path: dist/*
@@ -333,7 +343,7 @@ jobs:
           retention-days: 14
       - name: Attest SLSA build provenance
         if: ${{ needs.validate-tag.outputs.should_publish == 'true' }}
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/*.tar.gz

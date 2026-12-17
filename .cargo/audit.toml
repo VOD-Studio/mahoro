@@ -1,0 +1,43 @@
+# Baseline RustSec advisory policy for `cargo audit --config .cargo/audit.toml`.
+# Any NEW vulnerability advisory not listed below fails `.github/workflows/security.yml`.
+# Remove each entry as soon as the corresponding dependency is upgraded.
+
+[advisories]
+ignore = [
+    # --- Pinned upstream transitive: easytier-core rev=2abb1676 -> hickory-proto 0.25.2 ---
+    # Mahoro's own DNS engine uses patched hickory-proto 0.26.4 (vendor/hickory-proto).
+    "RUSTSEC-2026-0118",
+    "RUSTSEC-2026-0119",
+    "RUSTSEC-2026-0487",
+    "RUSTSEC-2026-0489",
+    "RUSTSEC-2026-0490",
+    "RUSTSEC-2026-0491",
+    "RUSTSEC-2026-0504",
+    "RUSTSEC-2026-0505",
+    "RUSTSEC-2026-0511",
+    "RUSTSEC-2026-0512",
+    "RUSTSEC-2026-0530",
+    "RUSTSEC-2026-0531",
+    "RUSTSEC-2026-0532",
+    "RUSTSEC-2026-0549",
+    "RUSTSEC-2026-0550",
+    "RUSTSEC-2026-0551",
+
+    # --- Vendored transitive: geiserx-ts-derp 0.63.0 -> crypto_box 0.9.1 -> curve25519-dalek 4.1.3 ---
+    "RUSTSEC-2026-0620",
+
+    # --- Direct dependency upgrade backlog (tracked for post-migration dep bump) ---
+    # gotatun 0.7.0 -> >=0.10.0 (crates/mahoro-outbound)
+    "RUSTSEC-2026-0663",
+    # sevenz-rust2 0.20.2 -> >=0.21.1 (crates/mahoro-core)
+    "RUSTSEC-2026-0624",
+    # zip 8.6.0 -> >=9.0.5 (crates/mahoro-core)
+    "RUSTSEC-2026-0367",
+    "RUSTSEC-2026-0368",
+    "RUSTSEC-2026-0369",
+    "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0546",
+    "RUSTSEC-2026-0547",
+    "RUSTSEC-2026-0548",
+]
