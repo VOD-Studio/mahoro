@@ -46,43 +46,40 @@ def reload_listener(controller, config, listener):
 
 def exercise(runtime, original, cert, key, echo, banner, echo6, dest4, alternate, dest6, limit, probe):
     controller, mixed, port = free_ports(3)
-    with tempfile.TemporaryDirectory(prefix="mahoro-trusttunnel-quic-inbound-") as directory:
-        fallback = Path(directory, "fallback")
-        config = {
-            "mixed-port": mixed, "mode": "rule", "ipv6": True, "log-level": "warning",
-            "hosts": {TARGET: LOCAL}, "rules": cases["FORWARD"],
-        }
-        start = config | {"listeners": [listener_config(port, ["udp"])]}
-        with daemon(runtime, json.dumps(start), controller, mixed, {
-            "cert.pem": cert.read_bytes(), "key.pem": key.read_bytes(),
-        }, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            tcp["exercise"](original, controller, port, echo, banner, echo6, cert, quic=True)
-            assert_tcp_unbound(port)
-            udp_cases["exercise"](original, port, dest4, alternate, dest6, cert, limit, quic=True)
+    config = {
+        "mixed-port": mixed, "mode": "rule", "ipv6": True, "log-level": "warning",
+        "hosts": {TARGET: LOCAL}, "rules": cases["FORWARD"],
+    }
+    start = config | {"listeners": [listener_config(port, ["udp"])]}
+    with daemon(runtime, json.dumps(start), controller, mixed, {
+        "cert.pem": cert.read_bytes(), "key.pem": key.read_bytes(),
+    }):
+        tcp["exercise"](original, controller, port, echo, banner, echo6, cert, quic=True)
+        assert_tcp_unbound(port)
+        udp_cases["exercise"](original, port, dest4, alternate, dest6, cert, limit, quic=True)
 
-            reload_listener(controller, config, listener_config(
-                port, ["TCP", "UDP"], **{"congestion-controller": "bbr_meta_v2", "cwnd": 32},
-            ))
+        reload_listener(controller, config, listener_config(
+            port, ["TCP", "UDP"], **{"congestion-controller": "bbr_meta_v2", "cwnd": 32},
+        ))
+        tcp["assert_pinned_tls"](port, cert)
+        tcp["exercise"](original, controller, port, echo, banner, echo6, cert, quic=True)
+        tcp["exercise"](original, controller, port, echo, banner, echo6, cert)
+
+        reload_listener(controller, config, listener_config(port, ["tcp"]))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as released:
+            released.bind((LOCAL, port))
             tcp["assert_pinned_tls"](port, cert)
-            tcp["exercise"](original, controller, port, echo, banner, echo6, cert, quic=True)
-            tcp["exercise"](original, controller, port, echo, banner, echo6, cert)
 
-            reload_listener(controller, config, listener_config(port, ["tcp"]))
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as released:
-                released.bind((LOCAL, port))
-                tcp["assert_pinned_tls"](port, cert)
-
-            reload_listener(controller, config, listener_config(
-                port, ["udp"], **{"congestion-controller": "cubic"},
-            ))
-            assert_tcp_unbound(port)
-            udp_cases["exercise"](original, port, dest4, alternate, dest6, cert, limit, quic=True)
-            if probe:
-                subprocess.run(
-                    [probe, f"{LOCAL}:{port}", SERVER, str(cert), f"{LOCAL}:{banner}"],
-                    check=True, timeout=76,
-                )
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+        reload_listener(controller, config, listener_config(
+            port, ["udp"], **{"congestion-controller": "cubic"},
+        ))
+        assert_tcp_unbound(port)
+        udp_cases["exercise"](original, port, dest4, alternate, dest6, cert, limit, quic=True)
+        if probe:
+            subprocess.run(
+                [probe, f"{LOCAL}:{port}", SERVER, str(cert), f"{LOCAL}:{banner}"],
+                check=True, timeout=76,
+            )
     print(f"{runtime}: QUIC-only and dual-transport TrustTunnel routing and reload passed", flush=True)
 
 
@@ -90,7 +87,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     parser.add_argument("--probe", type=lambda binary: str(Path(binary).resolve()))
     parser.add_argument("--limit", type=int, choices=(8192, 16384), default=16384)
     args = parser.parse_args()
@@ -108,7 +104,7 @@ def main():
             for _ in range(2)
         ]
         dest6 = stack.enter_context(serving(udp["UdpServerV6"](("::1", 0), udp["DatagramPeer"])))
-        for runtime in (original, args.build, args.front_door):
+        for runtime in (original, args.build):
             if runtime:
                 exercise(
                     str(Path(runtime).resolve()), original, cert, key, echo, banner, echo6,

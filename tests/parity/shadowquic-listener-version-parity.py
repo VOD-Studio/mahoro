@@ -52,23 +52,21 @@ def await_result(check):
 def daemon(binary, ctl, mixed, contents):
     with tempfile.TemporaryDirectory(prefix="shadowquic-listener-versions-") as directory:
         home = Path(directory)
-        path, log, fallback = (home / name for name in ("config.yaml", "process.log", "fallback.log"))
+        path, log = home / "config.yaml", home / "process.log"
         path.write_text(contents)
-        env = {**os.environ, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {**os.environ, }
         with log.open("w") as output, subprocess.Popen(
             [binary, "-d", home, "-f", path], stdout=output, stderr=subprocess.STDOUT,
             env=env, start_new_session=os.name == "posix",
         ) as process:
             def ready():
                 assert process.poll() is None, log.read_text()
-                assert not fallback.exists() or not fallback.read_bytes(), fallback
                 status, _, settings = request(ctl, "GET", "/configs", timeout=0.4)
                 return status == 200 and settings["mixed-port"] == mixed
 
             try:
                 await_result(ready)
                 yield process, path, log
-                assert not fallback.exists() or not fallback.read_bytes(), fallback
             except Exception:
                 print(log.read_text())
                 raise
@@ -200,10 +198,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", required=True, type=Path)
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
 
-    for binary in (args.original, args.build, args.front_door):
+    for binary in (args.original, args.build):
         if binary is not None:
             binary = binary.resolve()
             verify_startup(binary)

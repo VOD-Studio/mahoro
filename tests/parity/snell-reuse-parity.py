@@ -8,7 +8,6 @@ from pathlib import Path
 import runpy
 import socket
 import socketserver
-import tempfile
 import time
 
 
@@ -77,50 +76,46 @@ proxies: {json.dumps(nodes)}
 proxy-groups: [{{name: Choose, type: select, proxies: {json.dumps(names)}}}]
 rules: ['MATCH,Choose']
 """
-    with tempfile.TemporaryDirectory(prefix="mahoro-snell-reuse-") as home:
-        fallback = Path(home, "fallback")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with (daemon(relay_binary, relay, relay_ctl, relay_mixed, env=env),
-              daemon(client_binary, config, ctl, mixed, env=env)):
-            for name in names:
-                assert request(ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
-                with proxy_client(mixed, primary, "socks5") as stream:
-                    exchange(stream, b"one")
-                    carrier = ingress(relay_ctl, name, primary)
-                    source = str(stream.getsockname()[1])
-                    finish(stream)
-                wait_for_close(ctl, source)
-                with proxy_client(mixed, alternate, "socks5") as reused:
-                    exchange(reused, b"two")
-                    assert ingress(relay_ctl, name, alternate) == carrier
-                    with proxy_client(mixed, primary, "socks5") as concurrent:
-                        exchange(concurrent, b"concurrent")
-                        assert ingress(relay_ctl, name, primary) != carrier
-                        finish(concurrent)
-                    exchange_tail = b"still active"
-                    reused.sendall(exchange_tail)
-                    assert read(reused, len(exchange_tail)) == exchange_tail
-                    finish(reused)
-                with proxy_client(mixed, primary, "socks5") as canceled:
-                    payload = b"cancel"
-                    exchange(canceled, payload)
-                    canceled_carrier = ingress(relay_ctl, name, primary)
-                    flow = get_connection(ctl, canceled, len(payload), len(GREETING) + len(payload))
-                    assert request(ctl, "DELETE", "/connections/" + flow["id"])[0] == 204
-                    wait_for_close(ctl, str(canceled.getsockname()[1]))
-                with proxy_client(mixed, alternate, "socks5") as recovered:
-                    exchange(recovered, b"after cancel")
-                    assert ingress(relay_ctl, name, alternate) != canceled_carrier
-                    finish(recovered)
-                print(f"{binary}: {name} Snell v{version} reuse, concurrency and cancellation passed", flush=True)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
+    env = {}
+    with (daemon(relay_binary, relay, relay_ctl, relay_mixed, env=env),
+          daemon(client_binary, config, ctl, mixed, env=env)):
+        for name in names:
+            assert request(ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
+            with proxy_client(mixed, primary, "socks5") as stream:
+                exchange(stream, b"one")
+                carrier = ingress(relay_ctl, name, primary)
+                source = str(stream.getsockname()[1])
+                finish(stream)
+            wait_for_close(ctl, source)
+            with proxy_client(mixed, alternate, "socks5") as reused:
+                exchange(reused, b"two")
+                assert ingress(relay_ctl, name, alternate) == carrier
+                with proxy_client(mixed, primary, "socks5") as concurrent:
+                    exchange(concurrent, b"concurrent")
+                    assert ingress(relay_ctl, name, primary) != carrier
+                    finish(concurrent)
+                exchange_tail = b"still active"
+                reused.sendall(exchange_tail)
+                assert read(reused, len(exchange_tail)) == exchange_tail
+                finish(reused)
+            with proxy_client(mixed, primary, "socks5") as canceled:
+                payload = b"cancel"
+                exchange(canceled, payload)
+                canceled_carrier = ingress(relay_ctl, name, primary)
+                flow = get_connection(ctl, canceled, len(payload), len(GREETING) + len(payload))
+                assert request(ctl, "DELETE", "/connections/" + flow["id"])[0] == 204
+                wait_for_close(ctl, str(canceled.getsockname()[1]))
+            with proxy_client(mixed, alternate, "socks5") as recovered:
+                exchange(recovered, b"after cancel")
+                assert ingress(relay_ctl, name, alternate) != canceled_carrier
+                finish(recovered)
+            print(f"{binary}: {name} Snell v{version} reuse, concurrency and cancellation passed", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--versions", type=int, nargs="+", choices=(2, 4, 5, 6), default=(2,))
     parser.add_argument("--inbound", action="store_true", help="Run mihomo as the client and check the Rust listener")
     args = parser.parse_args()
@@ -128,7 +123,7 @@ def main():
     with ExitStack() as resources:
         primary, alternate = [resources.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), tcp["Echo"])))
                               for _ in range(2)]
-        for binary in (original, args.build, args.front_door):
+        for binary in (original, args.build):
             if binary:
                 for version in args.versions:
                     verify(str(Path(binary).resolve()), original, primary, alternate, version, args.inbound)

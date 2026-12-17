@@ -13,7 +13,6 @@ import socket
 import socketserver
 import ssl
 import struct
-import tempfile
 
 
 CASES = Path(__file__).resolve().parent
@@ -173,9 +172,8 @@ proxies: {json.dumps(proxies)}
 proxy-groups: [{{name: Route, type: select, proxies: {json.dumps(carriers)}}}]
 rules: ["MATCH,Route"]
 """
-    with tempfile.TemporaryDirectory(prefix="mahoro-shadowtls-v2-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with ExitStack() as stack:
+        env = {}
         stack.enter_context(daemon(server, config, control, mixed, env=env))
         stack.enter_context(daemon(client, client_config, client_control, client_mixed, env=env))
         for name in carriers:
@@ -200,7 +198,6 @@ rules: ["MATCH,Route"]
         verify_handoff(wire, script, tcp, previous=True)
         verify_fallback(wire, script)
         verify_tls_fallback(transparent, default.identity)
-        assert not fallback.exists() or not fallback.read_bytes(), (client, server, fallback.read_text())
     profile = f" ({fingerprint})" if fingerprint else ""
     print(f"{client} -> {server}{profile}: ShadowTLS v2 TLS 1.2 and 1.3, TCP/UDP, SNI, tag handoff and fallback passed",
           flush=True)
@@ -210,7 +207,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -231,7 +227,7 @@ def main():
         stack.enter_context(serving(tls_echo))
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), v1["h2"]["shared"]["TcpEcho"])))
         udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), v1["h2"]["vmess"]["Echo"])))
-        for binary in (original, args.build, args.front_door):
+        for binary in (original, args.build):
             if binary:
                 binary = str(Path(binary).resolve())
                 run(original, binary, (default, mapped), script, tls_echo, tcp, udp)

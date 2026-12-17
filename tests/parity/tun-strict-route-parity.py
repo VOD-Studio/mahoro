@@ -128,8 +128,7 @@ def exercise(binary, native):
     with base["network"](), tempfile.TemporaryDirectory(prefix="mahoro-strict-oracle-") as scratch:
         ip("-6", "rule", "add", "pref", PRIORITY - 1, "to", "fd00:2200::/64", "lookup", "main")
         baseline = policy()
-        fallback = Path(scratch, "fallback.log")
-        env = {"PATH": scratch, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {"PATH": scratch, }
         with controller["daemon"](binary, json.dumps(config(mixed, enabled=False)), ctl, mixed,
                                   env=env) as home:
             update(ctl, config(mixed, enabled=False))
@@ -221,18 +220,15 @@ def exercise(binary, native):
             assert_clean(conflict)
             ip("-4", "rule", "del", *external)
             assert_clean(baseline)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     expected = None
-    for kind, binary in (("reference", args.original), ("native", args.build),
-                         ("front-door", args.front_door)):
+    for kind, binary in (("reference", args.original), ("native", args.build)):
         if not binary:
             continue
         binary = str(Path(binary).resolve())

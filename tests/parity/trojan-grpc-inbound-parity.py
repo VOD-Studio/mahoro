@@ -99,75 +99,72 @@ rules: ["IN-USER,grpc,DIRECT", "MATCH,REJECT"]
             return vless["udp_echo"](wire, payload, b"U")
         return trojan["udp"](wire, target(LOOPBACK, udp), payload, b"U")
 
-    with tempfile.TemporaryDirectory(prefix=f"mahoro-{protocol}-grpc-inbound-") as directory:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with daemon(binary, config, ctl, mixed, fixtures, env=env):
-            for name, port, service, secure in (
-                ("Clear", clear, "Service", False),
-                ("Secure", tls, "/custom/route?source=probe", True),
+    env = {}
+    with daemon(binary, config, ctl, mixed, fixtures, env=env):
+        for name, port, service, secure in (
+            ("Clear", clear, "Service", False),
+            ("Secure", tls, "/custom/route?source=probe", True),
+        ):
+            encrypted = ech_config if secure else ""
+            with probe(executable, port, service, secure, encrypted) as (process, entry), ExitStack() as clients:
+                first = open_stream(clients.enter_context(trojan["connect"](entry)), "tcp")
+                trojan["tcp_echo"](first, b"T", b"first stream")
+                physical = h2["read_event"](process)
+                assert physical["event"] == "transport", physical
+                second = open_stream(clients.enter_context(trojan["connect"](entry)), "udp")
+                udp_source = udp_echo(second, b"second stream")
+                third = open_stream(clients.enter_context(trojan["connect"](entry)), "udp")
+                assert udp_echo(third, b"third stream") != udp_source
+                continued = b"continued datagrams" if protocol == "vless" else b""
+                assert udp_echo(second, continued) == udp_source
+                trojan["tcp_echo"](first, b"T", b"interleaved")
+                assert not select.select([process.stdout], [], [], 0)[0], "the probe opened another connection"
+                status, _, info = trojan["request"](ctl, "GET", "/connections")
+                assert status == 200, info
+                entries = [row for row in info["connections"] if row["metadata"]["inboundName"] == name]
+                assert sorted(row["metadata"]["network"] for row in entries) == ["tcp", "udp", "udp"], entries
+                for row in entries:
+                    meta = row["metadata"]
+                    assert (meta["type"], meta["inboundUser"], meta["inboundPort"], meta["sourcePort"]) == (
+                        protocol.capitalize(), "grpc", str(port), str(physical["port"]),
+                    ), row
+                    assert row["chains"] == ["DIRECT"] and row["rule"] == "InUser", row
+
+                if protocol == "vless":
+                    mux = vless["mux"]
+                    with trojan["connect"](entry) as packed:
+                        vless["handshake"](packed, vless["ALIAS"], vless["MUX"])
+                        session = mux["Session"](vless["Reply"](packed))
+                        destination = vless["address"](LOOPBACK, udp)
+                        session.send(2, mux["NEW"], destination=bytes([mux["UDP"]]) + destination,
+                                     payload=b"XUDP in gRPC")
+                        source = session.udp(2, destination, b"U", b"XUDP in gRPC")
+                        assert source != int.from_bytes(udp_source, "big")
+
+                with trojan["connect"](entry) as denied:
+                    open_stream(denied, "tcp", denied=True)
+                    trojan["expect_closed"](denied)
+                trojan["tcp_echo"](first, b"T", b"still multiplexed")
+                assert not select.select([process.stdout], [], [], 0)[0], "the probe opened another connection"
+
+            for path, method, content in (
+                ("/wrong", "POST", "application/grpc"),
+                (service, "GET", "application/grpc"),
+                (service, "POST", "text/plain"),
             ):
-                encrypted = ech_config if secure else ""
-                with probe(executable, port, service, secure, encrypted) as (process, entry), ExitStack() as clients:
-                    first = open_stream(clients.enter_context(trojan["connect"](entry)), "tcp")
-                    trojan["tcp_echo"](first, b"T", b"first stream")
-                    physical = h2["read_event"](process)
-                    assert physical["event"] == "transport", physical
-                    second = open_stream(clients.enter_context(trojan["connect"](entry)), "udp")
-                    udp_source = udp_echo(second, b"second stream")
-                    third = open_stream(clients.enter_context(trojan["connect"](entry)), "udp")
-                    assert udp_echo(third, b"third stream") != udp_source
-                    continued = b"continued datagrams" if protocol == "vless" else b""
-                    assert udp_echo(second, continued) == udp_source
-                    trojan["tcp_echo"](first, b"T", b"interleaved")
-                    assert not select.select([process.stdout], [], [], 0)[0], "the probe opened another connection"
-                    status, _, info = trojan["request"](ctl, "GET", "/connections")
-                    assert status == 200, info
-                    entries = [row for row in info["connections"] if row["metadata"]["inboundName"] == name]
-                    assert sorted(row["metadata"]["network"] for row in entries) == ["tcp", "udp", "udp"], entries
-                    for row in entries:
-                        meta = row["metadata"]
-                        assert (meta["type"], meta["inboundUser"], meta["inboundPort"], meta["sourcePort"]) == (
-                            protocol.capitalize(), "grpc", str(port), str(physical["port"]),
-                        ), row
-                        assert row["chains"] == ["DIRECT"] and row["rule"] == "InUser", row
+                expect_not_found(executable, port, path, secure, encrypted, method, content)
 
-                    if protocol == "vless":
-                        mux = vless["mux"]
-                        with trojan["connect"](entry) as packed:
-                            vless["handshake"](packed, vless["ALIAS"], vless["MUX"])
-                            session = mux["Session"](vless["Reply"](packed))
-                            destination = vless["address"](LOOPBACK, udp)
-                            session.send(2, mux["NEW"], destination=bytes([mux["UDP"]]) + destination,
-                                         payload=b"XUDP in gRPC")
-                            source = session.udp(2, destination, b"U", b"XUDP in gRPC")
-                            assert source != int.from_bytes(udp_source, "big")
-
-                    with trojan["connect"](entry) as denied:
-                        open_stream(denied, "tcp", denied=True)
-                        trojan["expect_closed"](denied)
-                    trojan["tcp_echo"](first, b"T", b"still multiplexed")
-                    assert not select.select([process.stdout], [], [], 0)[0], "the probe opened another connection"
-
-                for path, method, content in (
-                    ("/wrong", "POST", "application/grpc"),
-                    (service, "GET", "application/grpc"),
-                    (service, "POST", "text/plain"),
-                ):
-                    expect_not_found(executable, port, path, secure, encrypted, method, content)
-
-            with socket.create_connection((LOOPBACK, clear), timeout=4) as raw:
-                raw.sendall(b"GET /Service/Tun HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                trojan["expect_closed"](raw)
-            if protocol == "vless":
-                listeners[0]["grpc-service-name"] = "Changed"
-                updated = settings + "listeners: " + json.dumps(listeners) + "\n"
-                assert trojan["request"](ctl, "PUT", "/configs", {"payload": updated})[0] == 204
-                expect_not_found(executable, clear, "Service", False, "")
-                with probe(executable, clear, "Changed", False, "") as (_, entry):
-                    with trojan["connect"](entry) as wire:
-                        trojan["tcp_echo"](open_stream(wire, "tcp"), b"T", b"after path reload")
-        assert not fallback.exists() or not fallback.read_bytes(), binary
+        with socket.create_connection((LOOPBACK, clear), timeout=4) as raw:
+            raw.sendall(b"GET /Service/Tun HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            trojan["expect_closed"](raw)
+        if protocol == "vless":
+            listeners[0]["grpc-service-name"] = "Changed"
+            updated = settings + "listeners: " + json.dumps(listeners) + "\n"
+            assert trojan["request"](ctl, "PUT", "/configs", {"payload": updated})[0] == 204
+            expect_not_found(executable, clear, "Service", False, "")
+            with probe(executable, clear, "Changed", False, "") as (_, entry):
+                with trojan["connect"](entry) as wire:
+                    trojan["tcp_echo"](open_stream(wire, "tcp"), b"T", b"after path reload")
     tls_mode = "TLS with ECH" if ech_keys is not None else "TLS"
     checks = "stream isolation, rejection and metadata"
     if protocol == "vless":
@@ -179,7 +176,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--protocol", choices=("trojan", "vless"), default="trojan")
     parser.add_argument("--ech", action="store_true", help="exercise ECH on the TLS listener")
     args = parser.parse_args()
@@ -197,7 +193,7 @@ def main():
         tcp = stack.enter_context(serving(tcp_server))
         udp = stack.enter_context(serving(udp_server))
         ech_keys = ech["ech_key"](args.original) if args.ech else None
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary:
                 verify(str(Path(binary).resolve()), executable, tcp, udp, cert, key, ech_keys, args.protocol)
 

@@ -53,10 +53,8 @@ def verify(binary, client, identity, ca, trusted, foreign, destination, udp_targ
                 "proxy-groups": [{"name": "Route", "type": "select", "proxies": [node["name"] for node in nodes]}],
                 "rules": ["MATCH,Route"]}
     wire = shared["wire"]
-    with tempfile.TemporaryDirectory(prefix="mahoro-vless-mtls-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
-        stack.enter_context(daemon(binary, json.dumps(config), control, mixed, files,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+    with ExitStack() as stack:
+        stack.enter_context(daemon(binary, json.dumps(config), control, mixed, files))
         assert request(control, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
         stack.enter_context(daemon(client, json.dumps(outbound), client_ctl, client_mixed))
         assert request(client_ctl, "PUT", "/configs", {"payload": json.dumps(outbound)})[0] == 204
@@ -74,7 +72,6 @@ def verify(binary, client, identity, ca, trusted, foreign, destination, udp_targ
             with ExitStack() as sockets:
                 datagrams = udp["start_client"](sockets, seconds=5)
                 udp["exchange"](datagrams, client_mixed, udp["target"](LOOPBACK, udp_target), b"CA-only VLESS UDP")
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: 12 mTLS checks and 10 authenticated shared VLESS TCP/UDP flows passed", flush=True)
 
 
@@ -82,10 +79,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    binaries = [original, *[str(Path(binary).resolve()) for binary in (args.build, args.front_door) if binary]]
+    binaries = [original, *[str(Path(binary).resolve()) for binary in (args.build,) if binary]]
     with ExitStack() as stack:
         path = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-vless-mtls-fixtures-"))
         ca, trusted, foreign = mtls["credentials"](Path(path))

@@ -157,7 +157,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
     parser.add_argument("--build", type=Path, default=ROOT / "target/debug/mahoro")
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-controller-ech-") as directory:
         root = Path(directory)
@@ -172,17 +171,12 @@ def main():
         roots.write_bytes(original_pem[0].read_bytes() + new_pem[0].read_bytes())
         ca, client, foreign = mtls["credentials"](root)
         binaries = [args.original, args.build]
-        if args.front_door:
-            binaries.append(args.front_door)
         for binary in binaries:
-            fallback = root / "fallback.log"
-            env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if binary == args.front_door else {}
+            env = {}
             verify(
                 binary.resolve(), probe, first, second,
                 original_pem, new_pem, roots, ca, client, foreign, env,
             )
-            if env:
-                assert not fallback.read_bytes()
 
 
 if __name__ == "__main__":

@@ -112,7 +112,7 @@ rules: ["MATCH,REJECT"]
 listeners: {json.dumps(entries)}
 """
 
-    with (tempfile.TemporaryDirectory(prefix="mahoro-ss2022-inbound-") as directory,
+    with (tempfile.TemporaryDirectory(prefix="mahoro-ss2022-inbound-"),
           ExitStack() as stack):
         capture = socketserver.ThreadingTCPServer((LOOPBACK, 0), CaptureOpening)
         capture.relay = ports[3]
@@ -124,8 +124,7 @@ listeners: {json.dumps(entries)}
                          f"proxies: {json.dumps(proxies)}\n"
                          f"proxy-groups: [{{name: Choose, type: select, proxies: {json.dumps(names)}}}]\n"
                          'rules: ["MATCH,Choose"]\n')
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         stack.enter_context(daemon(binary, config(listeners), ctl, mixed, env=env))
         stack.enter_context(daemon(original, client_config, client_ctl, client_mixed))
         classic["tunnel"]["closed"](unsupported)
@@ -169,7 +168,6 @@ listeners: {json.dumps(entries)}
 
             client.sendall(b"retained")
             assert read(client, 8) == b"retained"
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{binary}: SS2022 listener-wide replay tracking and reload passed", flush=True)
 
 
@@ -177,11 +175,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), outbound["Echo"])) as endpoint:
-        for binary in (original, args.build, args.front_door):
+        for binary in (original, args.build):
             if binary:
                 verify(str(Path(binary).resolve()), original, endpoint)
 

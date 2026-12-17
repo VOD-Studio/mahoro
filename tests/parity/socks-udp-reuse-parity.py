@@ -6,7 +6,6 @@ import errno
 from pathlib import Path
 import runpy
 import socket
-import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -64,16 +63,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
     parser.add_argument("--build", type=Path, default=ROOT / "target/debug/mahoro")
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
 
-    with tempfile.TemporaryDirectory(prefix="mahoro-socks-udp-reuse-") as path:
-        fallback = Path(path) / "fallback.jsonl"
-        for binary in (args.original, args.build, args.front_door):
-            if binary is not None:
-                env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if binary == args.front_door else {}
-                exercise(binary.resolve(), env)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
+    for binary in (args.original, args.build):
+        if binary is not None:
+            env = {}
+            exercise(binary.resolve(), env)
 
 
 if __name__ == "__main__":

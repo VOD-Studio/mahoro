@@ -185,98 +185,95 @@ listeners: {json.dumps(listeners)}
 """
     context = ssl.create_default_context(cafile=str(cert))
     context.set_alpn_protocols(["http/1.1"])
-    with tempfile.TemporaryDirectory(prefix=f"mahoro-{protocol}-ws-inbound-") as directory:
-        fallback = Path(directory, "fallback.log")
-        with daemon(binary, config, ctl, mixed, fixtures, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            check_http2_routes(executable, clear)
+    with daemon(binary, config, ctl, mixed, fixtures):
+        check_http2_routes(executable, clear)
+        with trojan["connect"](clear) as stream:
+            split = len(tcp_header) // 2
+            prefix, rest = tcp_header[:split], tcp_header[split:]
+            upgrade(stream, "/bridge/child?test=1", framed=True, early=prefix, prior=frame(rest))
+            ws = reply(WebSocket(stream))
+            trojan["tcp_echo"](ws, b"T", b"headers then buffered frame")
+            stream.sendall(frame(b"health", opcode=9))
+            assert read_frame(stream) == (10, b"health")
+            stream.sendall(frame(b"frag", final=False) + frame(b"mented", opcode=0))
+            # The origin can receive each fragment in a separate TCP read.
+            payload(ws, b"fragmented")
+            large = b"x" * 70000
+            packet = frame(large)
+            stream.sendall(packet[:14 + 23])
+            payload(ws, large[:23])
+            stream.sendall(packet[14 + 23:])
+            payload(ws, large[23:])
+            expect_route(stream, "tcp", "Clear", clear)
+
+        with trojan["connect"](secure, context) as stream:
+            assert stream.selected_alpn_protocol() == "http/1.1"
+            upgrade(stream, "/secure", framed=True, prior=frame(udp_header))
+            ws = reply(WebSocket(stream))
+            source = udp_echo(ws, b"one")
+            assert udp_echo(ws, b"") == source
+            expect_route(stream, "udp", "Secure", secure)
+
+        with trojan["connect"](clear) as stream:
+            split = len(tcp_header) // 2
+            upgrade(stream, "/bridge/", framed=False, early=tcp_header[:split], prior=tcp_header[split:])
+            trojan["tcp_echo"](reply(stream), b"T", b"raw HTTPUpgrade with pipelining")
+        with trojan["connect"](secure, context) as stream:
+            upgrade(stream, "/secure", framed=False, prior=udp_header)
+            udp_echo(reply(stream), b"raw UDP over TLS")
+
+        if protocol == "vless":
+            denied = vless["request_header"]("unknown", vless["TCP"], vless["address"](LOOPBACK, tcp))
+            with trojan["connect"](clear) as stream:
+                upgrade(stream, "/bridge/", framed=False, early=denied, prior=b"reject unauthenticated data")
+                trojan["expect_closed"](stream)
+
+        with trojan["connect"](clear) as stream:
+            assert upgrade(stream, "/bridge", framed=True, status=307)["Location"] == "/bridge/"
+        with trojan["connect"](clear) as stream:
+            upgrade(stream, "/other", framed=True, status=404)
+        with trojan["connect"](clear) as stream:
+            assert upgrade(stream, "/bridge//child?a=1", framed=True, status=307)["Location"] == "/bridge/child?a=1"
+
+        with trojan["connect"](lone) as stream:
+            upgrade(stream, "/single/a%20b/", framed=True, prior=frame(tcp_header), protocol="WebSocket")
+            trojan["tcp_echo"](reply(WebSocket(stream)), b"T", b"host and method pattern")
+        for protocol_header in (None, "example", "WebSocket"):
             with trojan["connect"](clear) as stream:
                 split = len(tcp_header) // 2
-                prefix, rest = tcp_header[:split], tcp_header[split:]
-                upgrade(stream, "/bridge/child?test=1", framed=True, early=prefix, prior=frame(rest))
-                ws = reply(WebSocket(stream))
-                trojan["tcp_echo"](ws, b"T", b"headers then buffered frame")
-                stream.sendall(frame(b"health", opcode=9))
-                assert read_frame(stream) == (10, b"health")
-                stream.sendall(frame(b"frag", final=False) + frame(b"mented", opcode=0))
-                # The origin can receive each fragment in a separate TCP read.
-                payload(ws, b"fragmented")
-                large = b"x" * 70000
-                packet = frame(large)
-                stream.sendall(packet[:14 + 23])
-                payload(ws, large[:23])
-                stream.sendall(packet[14 + 23:])
-                payload(ws, large[23:])
-                expect_route(stream, "tcp", "Clear", clear)
-
+                upgrade(stream, "/bridge/", framed=False, protocol=protocol_header,
+                        early=tcp_header[:split], prior=frame(tcp_header[split:]))
+                trojan["tcp_echo"](reply(WebSocket(stream)), b"T", b"matched route takes framed data")
+        for key_header in ("short", KEY + "extra"):
             with trojan["connect"](secure, context) as stream:
-                assert stream.selected_alpn_protocol() == "http/1.1"
-                upgrade(stream, "/secure", framed=True, prior=frame(udp_header))
-                ws = reply(WebSocket(stream))
-                source = udp_echo(ws, b"one")
-                assert udp_echo(ws, b"") == source
-                expect_route(stream, "udp", "Secure", secure)
+                upgrade(stream, "/secure", framed=True, key=key_header, prior=frame(tcp_header))
+                trojan["tcp_echo"](reply(WebSocket(stream)), b"T", b"fixed width websocket nonce")
+        with trojan["connect"](lone) as stream:
+            headers = upgrade(stream, "/single/name/", framed=True, method="POST", status=405)
+            assert headers["Allow"] == "GET, HEAD"
+        with trojan["connect"](lone) as stream:
+            upgrade(stream, "/single/name/", framed=True, host="other.test", status=404)
 
-            with trojan["connect"](clear) as stream:
-                split = len(tcp_header) // 2
-                upgrade(stream, "/bridge/", framed=False, early=tcp_header[:split], prior=tcp_header[split:])
-                trojan["tcp_echo"](reply(stream), b"T", b"raw HTTPUpgrade with pipelining")
-            with trojan["connect"](secure, context) as stream:
-                upgrade(stream, "/secure", framed=False, prior=udp_header)
-                udp_echo(reply(stream), b"raw UDP over TLS")
-
-            if protocol == "vless":
-                denied = vless["request_header"]("unknown", vless["TCP"], vless["address"](LOOPBACK, tcp))
-                with trojan["connect"](clear) as stream:
-                    upgrade(stream, "/bridge/", framed=False, early=denied, prior=b"reject unauthenticated data")
-                    trojan["expect_closed"](stream)
-
-            with trojan["connect"](clear) as stream:
-                assert upgrade(stream, "/bridge", framed=True, status=307)["Location"] == "/bridge/"
-            with trojan["connect"](clear) as stream:
-                upgrade(stream, "/other", framed=True, status=404)
-            with trojan["connect"](clear) as stream:
-                assert upgrade(stream, "/bridge//child?a=1", framed=True, status=307)["Location"] == "/bridge/child?a=1"
-
-            with trojan["connect"](lone) as stream:
-                upgrade(stream, "/single/a%20b/", framed=True, prior=frame(tcp_header), protocol="WebSocket")
-                trojan["tcp_echo"](reply(WebSocket(stream)), b"T", b"host and method pattern")
-            for protocol_header in (None, "example", "WebSocket"):
-                with trojan["connect"](clear) as stream:
-                    split = len(tcp_header) // 2
-                    upgrade(stream, "/bridge/", framed=False, protocol=protocol_header,
-                            early=tcp_header[:split], prior=frame(tcp_header[split:]))
-                    trojan["tcp_echo"](reply(WebSocket(stream)), b"T", b"matched route takes framed data")
-            for key_header in ("short", KEY + "extra"):
-                with trojan["connect"](secure, context) as stream:
-                    upgrade(stream, "/secure", framed=True, key=key_header, prior=frame(tcp_header))
-                    trojan["tcp_echo"](reply(WebSocket(stream)), b"T", b"fixed width websocket nonce")
-            with trojan["connect"](lone) as stream:
-                headers = upgrade(stream, "/single/name/", framed=True, method="POST", status=405)
-                assert headers["Allow"] == "GET, HEAD"
-            with trojan["connect"](lone) as stream:
-                upgrade(stream, "/single/name/", framed=True, host="other.test", status=404)
-
-            for port, secure_transport in ((clear, False), (secure, True)):
-                config_for_probe = ech_config if secure_transport else ""
-                with grpc["probe"](executable, port, "Coexist", secure_transport, config_for_probe) as (_, entry):
+        for port, secure_transport in ((clear, False), (secure, True)):
+            config_for_probe = ech_config if secure_transport else ""
+            with grpc["probe"](executable, port, "Coexist", secure_transport, config_for_probe) as (_, entry):
+                with trojan["connect"](entry) as stream:
+                    stream.sendall(tcp_header)
+                    h2_stream = reply(stream)
+                    trojan["tcp_echo"](h2_stream, b"T", b"gRPC on the same port")
+                    with trojan["connect"](port, context if secure_transport else None) as web:
+                        path = "/secure" if secure_transport else "/bridge/"
+                        upgrade(web, path, framed=True, prior=frame(tcp_header))
+                        trojan["tcp_echo"](reply(WebSocket(web)), b"T", b"WebSocket with open gRPC stream")
+                    trojan["tcp_echo"](h2_stream, b"T", b"gRPC stays open")
+        if ech_keys:
+            with grpc["probe"](executable, secure, "", True, ech_config, tls_bridge=True) as (_, entry):
+                for framed in (True, False):
                     with trojan["connect"](entry) as stream:
-                        stream.sendall(tcp_header)
-                        h2_stream = reply(stream)
-                        trojan["tcp_echo"](h2_stream, b"T", b"gRPC on the same port")
-                        with trojan["connect"](port, context if secure_transport else None) as web:
-                            path = "/secure" if secure_transport else "/bridge/"
-                            upgrade(web, path, framed=True, prior=frame(tcp_header))
-                            trojan["tcp_echo"](reply(WebSocket(web)), b"T", b"WebSocket with open gRPC stream")
-                        trojan["tcp_echo"](h2_stream, b"T", b"gRPC stays open")
-            if ech_keys:
-                with grpc["probe"](executable, secure, "", True, ech_config, tls_bridge=True) as (_, entry):
-                    for framed in (True, False):
-                        with trojan["connect"](entry) as stream:
-                            data = frame(tcp_header) if framed else tcp_header
-                            upgrade(stream, "/secure", framed=framed, prior=data)
-                            wire = WebSocket(stream) if framed else stream
-                            trojan["tcp_echo"](reply(wire), b"T", b"encrypted client hello")
-        assert not fallback.exists() or not fallback.read_bytes(), binary
+                        data = frame(tcp_header) if framed else tcp_header
+                        upgrade(stream, "/secure", framed=framed, prior=data)
+                        wire = WebSocket(stream) if framed else stream
+                        trojan["tcp_echo"](reply(wire), b"T", b"encrypted client hello")
     tls_mode = "TLS with ECH" if ech_keys else "TLS"
     print(f"{binary}: {protocol} inbound WebSocket, HTTPUpgrade, early data and gRPC coexistence passed ({tls_mode})",
           flush=True)
@@ -286,7 +283,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--protocol", choices=("trojan", "vless"), default="trojan")
     parser.add_argument("--ech", action="store_true", help="exercise ALPN on the ECH-enabled listener")
     args = parser.parse_args()
@@ -304,7 +300,7 @@ def main():
         tcp = stack.enter_context(serving(tcp_server))
         udp = stack.enter_context(serving(udp_server))
         ech_keys = grpc["ech"]["ech_key"](args.original) if args.ech else None
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary:
                 verify(str(Path(binary).resolve()), executable, tcp, udp, cert, key, ech_keys, args.protocol)
 

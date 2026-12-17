@@ -9,7 +9,6 @@ import runpy
 import socket
 import socketserver
 import struct
-import tempfile
 
 CASES = Path(__file__).resolve().parent
 anytls = runpy.run_path(str(CASES / "anytls-inbound-parity.py"))
@@ -37,11 +36,9 @@ def verify(binary, tcp_ports, udp_ports, version):
             return anytls["address"]("sp.udp-over-tcp.arpa", 0), b"", b"\0" + address
         return anytls["address"]("sp.v2.udp-over-tcp.arpa", 0), b"\x01\x01" + address, b""
 
-    with tempfile.TemporaryDirectory(prefix="mahoro-anytls-routing-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
+    with ExitStack() as stack:
         before = config("Before")
-        stack.enter_context(daemon(binary, json.dumps(before), control, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(binary, json.dumps(before), control, mixed))
         assert request(control, "PUT", "/configs", {"payload": json.dumps(before)})[0] == 204
         wire = stack.enter_context(anytls["connect"](inbound))
         carrier = wire.getsockname()[1]
@@ -83,7 +80,6 @@ def verify(binary, tcp_ports, udp_ports, version):
         udp(3, udp_ports[1], b"first UDP after reload")
         for port in (tcp_ports[1], udp_ports[1]):
             reload["expect_chain"](control, carrier, port, "After", USER)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{binary}: AnyTLS {version} held TCP/UDP and resolved new TCP and first datagram", flush=True)
 
 
@@ -91,7 +87,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     with ExitStack() as stack:
         tcp, udp = [], []
@@ -101,7 +96,7 @@ def main():
         ):
             for _ in range(2):
                 ports.append(stack.enter_context(serving(server((LOOPBACK, 0), handler))))
-        for binary in filter(None, (args.original, args.build, args.front_door)):
+        for binary in filter(None, (args.original, args.build)):
             for version in ("v1", "v2"):
                 verify(str(Path(binary).resolve()), tcp, udp, version)
 

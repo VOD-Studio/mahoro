@@ -780,8 +780,7 @@ def main():
         def check(index, binary):
             per_binary = home / str(index)
             per_binary.mkdir()
-            fallback = per_binary / "fallback.log"
-            env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback), "SKIP_SYSTEM_IPV6_CHECK": "true"}
+            env = {"SKIP_SYSTEM_IPV6_CHECK": "true"}
             if args.subscription:
                 exercise_real_endpoints(args.original, args.original, env, client_binary=binary, scenario="subscription")
             elif args.outbound:
@@ -802,7 +801,6 @@ def main():
                 exercise_api(binary, env)
                 exercise_tls(binary, env, server, ca, client, foreign, keys, args.ech_probe)
                 exercise_real_endpoints(binary, args.original, env)
-            assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
 
         with ThreadPoolExecutor() as pool:
             futures = [pool.submit(check, i, binary) for i, binary in enumerate([args.original, *args.binaries])]

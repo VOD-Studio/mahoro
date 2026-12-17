@@ -12,7 +12,6 @@ import socket
 import socketserver
 import struct
 import subprocess
-import tempfile
 
 
 CASES = Path(__file__).resolve().parent
@@ -93,7 +92,7 @@ def first_hello(mixed, port, capture):
 
 
 def exercise(binary, public_key):
-    with tempfile.TemporaryDirectory(prefix="mahoro-random-fingerprint-") as home, ExitStack() as stack:
+    with ExitStack() as stack:
         captures = []
         for _ in CARRIERS:
             capture = socketserver.ThreadingTCPServer((LOOPBACK, 0), Capture)
@@ -109,9 +108,7 @@ def exercise(binary, public_key):
             + ["MATCH,REJECT"],
         }
         body = json.dumps(settings)
-        fallback = Path(home, "fallback.log")
-        stack.enter_context(daemon(binary, body, ctl, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(binary, body, ctl, mixed))
         observed = [("start", CARRIERS[0], first_hello(mixed, targets[0], captures[0]))]
         for phase in ("start", "reload"):
             if phase == "reload":
@@ -132,7 +129,6 @@ def exercise(binary, public_key):
         assert len(presets) == 1, (binary, observed)
         preset, = presets
         assert preset in RANDOM_FINGERPRINTS.values(), (binary, preset)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
         return preset
 
 
@@ -147,7 +143,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", required=True, help="pinned mihomo binary")
     parser.add_argument("--runs", type=int, default=12, help="daemon processes per binary")
-    parser.add_argument("binaries", nargs="*", help="standalone Mahoro and Front Door binaries")
+    parser.add_argument("binaries", nargs="*", help="Mahoro binaries")
     args = parser.parse_args()
     public_key = reality_public_key(args.original)
     for binary in (args.original, *args.binaries):

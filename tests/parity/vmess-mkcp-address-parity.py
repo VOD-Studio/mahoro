@@ -6,7 +6,6 @@ from contextlib import ExitStack
 from pathlib import Path
 import runpy
 import socketserver
-import tempfile
 
 
 vmess = runpy.run_path(str(Path(__file__).with_name("vmess-inbound-parity.py")))
@@ -40,8 +39,7 @@ def exercise(client, server, target):
     client_config = config(mixed, ipv6=True, hosts=hosts, proxies=proxies, rules=["MATCH,Route"],
                            **{"proxy-groups": [group], "dns": {"ipv6": True}})
     with ExitStack() as stack:
-        fallback = Path(stack.enter_context(tempfile.TemporaryDirectory()), "fallback.log")
-        env = {"SKIP_SYSTEM_IPV6_CHECK": "true", "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {"SKIP_SYSTEM_IPV6_CHECK": "true", }
         stack.enter_context(daemon(server, server_config, server_ctl, server_mixed, env=env))
         stack.enter_context(daemon(client, client_config, ctl, mixed, env=env))
         for index, (preference, host, expected) in enumerate(cases):
@@ -53,7 +51,6 @@ def exercise(client, server, target):
                 assert [row["inboundName"] for row in entries] == [expected], (
                     preference, host, expected, entries,
                 )
-        assert not fallback.exists() or not fallback.read_bytes()
     print(f"{client} -> {server}: {len(cases)} mKCP address-family checks passed", flush=True)
 
 

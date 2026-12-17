@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 import runpy
 import socketserver
-import tempfile
 from urllib.parse import quote
 
 
@@ -87,8 +86,7 @@ class Relay(proxy["Relay"]):
 
 def check(binary, backend, tcp_port, udp_ports, mode, through_proxy=False):
     serving = sudoku["serving"]
-    with tempfile.TemporaryDirectory(prefix="mahoro-sudoku-redirect-") as state, ExitStack() as stack:
-        fallback = Path(state) / "fallback.log"
+    with ExitStack() as stack:
         target = Relay("forward" if through_proxy else "target", mode, (LOOPBACK, backend))
         target_port = stack.enter_context(serving(target))
         redirect = Relay("redirect", mode)
@@ -108,7 +106,7 @@ def check(binary, backend, tcp_port, udp_ports, mode, through_proxy=False):
             "proxy-groups": [{"name": "Choose", "type": "select", "proxies": [mode]}],
             "rules": ["MATCH,Choose"],
         }
-        env = proxy["PROXY_ENV"] | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = proxy["PROXY_ENV"]
         # The cover host uses the environment proxy. The redirected loopback
         # authority must bypass it and must never receive proxy credentials.
         forward_proxy = None
@@ -134,7 +132,6 @@ def check(binary, backend, tcp_port, udp_ports, mode, through_proxy=False):
                 forward_proxy.check_errors()
         if forward_proxy is not None:
             assert forward_proxy.events, "expected the original requests to use the proxy"
-        assert not fallback.exists() or not fallback.read_bytes()
         visited = {(method, path) for method, path, _ in target.events}
         assert (b"GET", "/") in visited, visited
         assert (b"GET", ROOT + "/session") in visited, visited
@@ -151,8 +148,7 @@ def check(binary, backend, tcp_port, udp_ports, mode, through_proxy=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
-    parser.add_argument("--build", default="rust/app/target/debug/mahoro")
-    parser.add_argument("--front-door")
+    parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
@@ -173,7 +169,7 @@ def main():
         }
         stack.enter_context(sudoku["daemon"](original, json.dumps(server), ctl, mixed, env=proxy["PROXY_ENV"]))
         sudoku["wait_for_listener"](backend)
-        builds = [original] if args.reference_only else [original, args.build, args.front_door]
+        builds = [original] if args.reference_only else [original, args.build]
         for binary in filter(None, builds):
             binary = str(Path(binary).resolve())
             for mode in ("stream", "poll"):

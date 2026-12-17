@@ -10,7 +10,6 @@ import runpy
 import socket
 import socketserver
 import struct
-import tempfile
 
 
 CASES = Path(__file__).resolve().parent
@@ -169,38 +168,35 @@ hosts: {{mux-fixture.test: {LOOPBACK}}}
 rules: ["IN-USER,mux,DIRECT", "MATCH,REJECT"]
 listeners: {json.dumps(listeners)}
 """
-    with tempfile.TemporaryDirectory(prefix="mahoro-trojan-vmess-mux-") as directory:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with daemon(binary, config, ctl, mixed, env=env):
-            for carrier in ("plain", "websocket", "smux", "sing"):
-                name, port = ("Framed", framed) if carrier == "websocket" else ("Raw", plain)
-                with trojan["connect"](port) as stream:
-                    wire = stream
-                    if carrier == "websocket":
-                        ws["upgrade"](stream, "/vmess-mux", framed=True)
-                        wire = ws["WebSocket"](stream)
-                    if carrier == "smux":
-                        trojan["handshake"](wire, "local", target("0.0.0.0", 0), command=127)
-                        outer = smux["Session"](wire)
-                        outer.open(3, TCP, DESTINATION)
-                        wire = Child(outer, 3)
-                    elif carrier == "sing":
-                        trojan["handshake"](wire, "local", sing["MUX_ADDRESS"])
-                        wire.sendall(b"\0\0")
-                        outer = smux["Session"](wire)
-                        sing["open_stream"](outer, 3, 0, DESTINATION)
-                        wire = Child(outer, 3)
-                    else:
-                        trojan["handshake"](wire, "local", DESTINATION)
-                    verify(Session(wire, sing_status=carrier == "sing"), ctl, name, stream.getsockname()[1],
-                           tcp, eof, greeting, udp, second, ipv6)
+    env = {}
+    with daemon(binary, config, ctl, mixed, env=env):
+        for carrier in ("plain", "websocket", "smux", "sing"):
+            name, port = ("Framed", framed) if carrier == "websocket" else ("Raw", plain)
+            with trojan["connect"](port) as stream:
+                wire = stream
+                if carrier == "websocket":
+                    ws["upgrade"](stream, "/vmess-mux", framed=True)
+                    wire = ws["WebSocket"](stream)
+                if carrier == "smux":
+                    trojan["handshake"](wire, "local", target("0.0.0.0", 0), command=127)
+                    outer = smux["Session"](wire)
+                    outer.open(3, TCP, DESTINATION)
+                    wire = Child(outer, 3)
+                elif carrier == "sing":
+                    trojan["handshake"](wire, "local", sing["MUX_ADDRESS"])
+                    wire.sendall(b"\0\0")
+                    outer = smux["Session"](wire)
+                    sing["open_stream"](outer, 3, 0, DESTINATION)
+                    wire = Child(outer, 3)
+                else:
+                    trojan["handshake"](wire, "local", DESTINATION)
+                verify(Session(wire, sing_status=carrier == "sing"), ctl, name, stream.getsockname()[1],
+                       tcp, eof, greeting, udp, second, ipv6)
 
-            with trojan["connect"](plain) as stream:
-                trojan["handshake"](stream, "local", DESTINATION)
-                Session(stream).send(2, NEW, destination=b"\x03" + mux_address(LOOPBACK, tcp))
-                trojan["expect_closed"](stream)
-        assert not fallback.exists() or not fallback.read_bytes(), binary
+        with trojan["connect"](plain) as stream:
+            trojan["handshake"](stream, "local", DESTINATION)
+            Session(stream).send(2, NEW, destination=b"\x03" + mux_address(LOOPBACK, tcp))
+            trojan["expect_closed"](stream)
     print(f"{binary}: Trojan VMess Mux TCP, UDP, metadata, nesting, keepalive and errors passed", flush=True)
 
 
@@ -208,7 +204,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     with ExitStack() as stack:
         tcp = socketserver.ThreadingTCPServer((LOOPBACK, 0), trojan["tunnel"]["TcpEcho"])
@@ -221,7 +216,7 @@ def main():
         ipv6 = Udp6Server(("::1", 0), trojan["tunnel"]["UdpEcho"])
         ipv6.tag = b"V"
         ports = [stack.enter_context(serving(server)) for server in (tcp, eof, greeting, *peers, ipv6)]
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary:
                 exercise(str(Path(binary).resolve()), *ports)
 

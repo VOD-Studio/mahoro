@@ -8,7 +8,6 @@ from pathlib import Path
 import runpy
 import socket
 import socketserver
-import tempfile
 import time
 
 
@@ -150,7 +149,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     parser.add_argument("--wait-for-expiry", action="store_true")
     args = parser.parse_args()
     with ExitStack() as stack:
@@ -160,10 +158,6 @@ def main():
         stack.enter_context(serving(tcp))
         stack.enter_context(serving(udp))
         binaries = [(args.original, None), (args.build, None)]
-        if args.front_door:
-            directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-reject-"))
-            fallback = Path(directory, "fallback.jsonl")
-            binaries.append((args.front_door, {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
         with ThreadPoolExecutor(max_workers=len(binaries)) as pool:
             runs = [
                 pool.submit(exercise, binary, tcp, udp, args.wait_for_expiry, env)
@@ -171,8 +165,6 @@ def main():
             ]
             for run in runs:
                 run.result()
-        if args.front_door:
-            assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 
 if __name__ == "__main__":

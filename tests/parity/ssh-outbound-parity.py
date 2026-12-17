@@ -87,103 +87,99 @@ def verify_forwarding(binary, server, host, identity, echo, relay_control, relay
             }}
             config["proxy-groups"][0]["use"] = ["LocalSSH"]
             files = {"fixture-identity": identity.read_bytes()}
-            with tempfile.TemporaryDirectory(prefix="mahoro-ssh-") as directory:
-                fallback = Path(directory, "fallback.log")
-                with daemon(binary, json.dumps(config), control, mixed, files,
-                            env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-                    assert request(control, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
-                    def select(name):
-                        assert request(control, "PUT", "/proxies/SSH", {"name": name})[0] == 204
+            with daemon(binary, json.dumps(config), control, mixed, files):
+                assert request(control, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
+                def select(name):
+                    assert request(control, "PUT", "/proxies/SSH", {"name": name})[0] == 204
 
-                    def connected(method):
-                        active = peer.event("transport")["id"]
-                        peer.event(method)
-                        assert peer.event("authenticated") == {"event": "authenticated", "id": active, "method": method}
-                        return active
+                def connected(method):
+                    active = peer.event("transport")["id"]
+                    peer.event(method)
+                    assert peer.event("authenticated") == {"event": "authenticated", "id": active, "method": method}
+                    return active
 
-                    def channel(active):
-                        assert peer.event("channel") == {"event": "channel", "id": active, "target": LOOPBACK,
-                                                        "port": echo, "origin": "0.0.0.0", "origin_port": 0}
+                def channel(active):
+                    assert peer.event("channel") == {"event": "channel", "id": active, "target": LOOPBACK,
+                                                    "port": echo, "origin": "0.0.0.0", "origin_port": 0}
 
-                    select("Password")
-                    with ExitStack() as flows:
-                        a, b = [flows.enter_context(proxy_client(mixed, echo, "socks5")) for _ in range(2)]
-                        with ThreadPoolExecutor(2) as senders:
-                            replies = [senders.submit(check_echo, stream, payload * 4096)
-                                       for stream, payload in ((a, b"first password channel"), (b, b"second password channel"))]
-                            for reply in replies:
-                                reply.result()
-                        transport = connected("password")
-                        channel(transport)
-                        channel(transport)
-                        check_echo(a, b"first still active")
-                        peer.close_transport(transport)
-                        assert not a.recv(1)
-                    time.sleep(0.15)
-                    with proxy_client(mixed, echo, "socks5") as renewed:
-                        check_echo(renewed, b"new carrier after ordinary close")
-                        reopened = connected("password")
-                        assert reopened != transport
-                        channel(reopened)
+                select("Password")
+                with ExitStack() as flows:
+                    a, b = [flows.enter_context(proxy_client(mixed, echo, "socks5")) for _ in range(2)]
+                    with ThreadPoolExecutor(2) as senders:
+                        replies = [senders.submit(check_echo, stream, payload * 4096)
+                                   for stream, payload in ((a, b"first password channel"), (b, b"second password channel"))]
+                        for reply in replies:
+                            reply.result()
+                    transport = connected("password")
+                    channel(transport)
+                    channel(transport)
+                    check_echo(a, b"first still active")
+                    peer.close_transport(transport)
+                    assert not a.recv(1)
+                time.sleep(0.15)
+                with proxy_client(mixed, echo, "socks5") as renewed:
+                    check_echo(renewed, b"new carrier after ordinary close")
+                    reopened = connected("password")
+                    assert reopened != transport
+                    channel(reopened)
 
-                    select("Identity")
-                    with proxy_client(mixed, echo, "socks5") as authenticated:
-                        check_echo(authenticated, b"Ed25519 private key channel")
-                        channel(connected("public-key"))
+                select("Identity")
+                with proxy_client(mixed, echo, "socks5") as authenticated:
+                    check_echo(authenticated, b"Ed25519 private key channel")
+                    channel(connected("public-key"))
 
-                    select("Provider-Selected")
-                    with proxy_client(mixed, echo, "socks5") as provided:
-                        check_echo(provided, b"authenticated effective provider SSH node")
-                        channel(connected("public-key"))
+                select("Provider-Selected")
+                with proxy_client(mixed, echo, "socks5") as provided:
+                    check_echo(provided, b"authenticated effective provider SSH node")
+                    channel(connected("public-key"))
 
-                    select("Routed")
-                    with proxy_client(mixed, echo, "socks5") as routed:
-                        check_echo(routed, b"SSH over the named SOCKS5 upstream")
-                        channel(connected("password"))
-                        status, _, active = request(relay_control, "GET", "/connections")
-                        assert status == 200
-                        assert any(row["metadata"]["destinationPort"] == str(port)
-                                   for row in active["connections"]), active
+                select("Routed")
+                with proxy_client(mixed, echo, "socks5") as routed:
+                    check_echo(routed, b"SSH over the named SOCKS5 upstream")
+                    channel(connected("password"))
+                    status, _, active = request(relay_control, "GET", "/connections")
+                    assert status == 200
+                    assert any(row["metadata"]["destinationPort"] == str(port)
+                               for row in active["connections"]), active
 
-                    def expect_denied():
+                def expect_denied():
+                    try:
+                        with proxy_client(mixed, echo, "socks5") as client:
+                            client.sendall(b"not authenticated")
+                            assert not client.recv(1)
+                    except OSError:
+                        pass
+
+                def rejected_transports(expected):
+                    actual = []
+                    while True:
                         try:
-                            with proxy_client(mixed, echo, "socks5") as client:
-                                client.sendall(b"not authenticated")
-                                assert not client.recv(1)
-                        except OSError:
-                            pass
+                            actual.append(peer.events.get(timeout=0.3)["event"])
+                        except queue.Empty:
+                            break
+                    assert actual and len(actual) % len(expected) == 0, actual
+                    assert actual == expected * (len(actual) // len(expected)), actual
 
-                    def rejected_transports(expected):
-                        actual = []
-                        while True:
-                            try:
-                                actual.append(peer.events.get(timeout=0.3)["event"])
-                            except queue.Empty:
-                                break
-                        assert actual and len(actual) % len(expected) == 0, actual
-                        assert actual == expected * (len(actual) // len(expected)), actual
-
-                    select("WrongHost")
-                    expect_denied()
-                    rejected_transports(["transport", "handshake-ended"])
-                    select("WrongPassword")
-                    expect_denied()
-                    rejected_transports(["transport", "password", "handshake-ended"])
-                assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+                select("WrongHost")
+                expect_denied()
+                rejected_transports(["transport", "handshake-ended"])
+                select("WrongPassword")
+                expect_denied()
+                rejected_transports(["transport", "password", "handshake-ended"])
             print(f"{binary}: password/key auth, two shared channels, reconnect, provider override, SOCKS5 upstream and pre-auth key rejection", flush=True)
         finally:
             process.terminate()
             process.wait(timeout=5)
 
 
-def configure(binary, home, config, fallback, *, run=False):
+def configure(binary, home, config, *, run=False):
     path = home / "config.json"
     path.write_text(json.dumps(config))
     args = [binary, "-d", home, "-f", path]
     if not run:
         args.append("-t")
     return subprocess.run(args, timeout=7, capture_output=True, text=True,
-                          env=os.environ | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)})
+                          env=os.environ)
 
 
 def verify_diagnostics(binary, host_key, negative):
@@ -194,65 +190,28 @@ def verify_diagnostics(binary, host_key, negative):
                 "port": listener.getsockname()[1], "username": "fixture",
                 "password": "test", "host-key": [host_key]}
         home = Path(directory)
-        fallback = home / "fallback.log"
         count = 0
         for field, value, message in negative:
             config = {"proxies": [base | {field: value}], "rules": ["MATCH,Secure"]}
             for run in (False, True):
-                result = configure(binary, home, config, fallback, run=run)
+                result = configure(binary, home, config, run=run)
                 output = result.stdout + result.stderr
                 assert result.returncode and message in output, (field, run, output)
-                assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
                 count += 1
         config = {"proxies": [base | {"ip-version": "dual", "routing-mark": 0}], "rules": ["MATCH,Secure"]}
-        valid = configure(binary, home, config, fallback)
+        valid = configure(binary, home, config)
         assert valid.returncode == 0, valid.stdout + valid.stderr
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
         assert not select.select([listener], [], [], 0.1)[0], "SSH carrier unexpectedly dialed"
-        print(f"{binary}: {count} terminal diagnostics, explicit default options accepted, no fallback or SSH dial")
-
-
-def verify_mixed_front(binary, host_key):
-    with tempfile.TemporaryDirectory() as directory:
-        home = Path(directory)
-        fallback = home / "fallback.log"
-        unrelated = {"name": "Unrecognized", "type": "unrecognized"}
-        node = {"name": "Secure", "type": "ssh", "server": "127.0.0.1",
-                "port": 1, "username": "fixture", "password": "test"}
-        for run in (False, True):
-            invalid = configure(binary, home, {"proxies": [unrelated, node]}, fallback, run=run)
-            output = invalid.stdout + invalid.stderr
-            assert invalid.returncode and "requires at least one pinned host key" in output, output
-            assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
-        valid = node | {"host-key": [host_key]}
-        unrelated_failure = configure(binary, home, {"proxies": [unrelated, valid]}, fallback)
-        assert unrelated_failure.returncode
-        assert len(fallback.read_text().splitlines()) == 1
-        print(f"{binary}: invalid SSH takes precedence over fallback, unrelated fallback retained")
-
-
-def verify_disabled(binary, host_key):
-    with tempfile.TemporaryDirectory() as directory:
-        home = Path(directory)
-        fallback = home / "fallback.log"
-        config = {"proxies": [{"name": "Secure", "type": "ssh", "server": "127.0.0.1",
-                               "port": 1, "username": "fixture", "password": "test",
-                               "host-key": [host_key]}], "rules": ["MATCH,Secure"]}
-        checked = configure(binary, home, config, fallback)
-        assert checked.returncode == 0, checked.stdout + checked.stderr
-        assert len(fallback.read_text().splitlines()) == 1
-        print(f"{binary}: opt-out preserves the stock Front Door fallback")
+        print(f"{binary}: {count} terminal diagnostics, explicit default options accepted, no SSH dial")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
-    parser.add_argument("--disabled-front", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    candidates = [str(Path(path).resolve()) for path in (args.build, args.front_door) if path]
+    candidates = [str(Path(path).resolve()) for path in (args.build,) if path]
     negative = (
         ("host-key", [], "requires at least one pinned host key"),
         ("host-key", ["malformed"], "SSH host key"),
@@ -284,10 +243,6 @@ def main():
         host_key = host.with_suffix(".pub").read_text().strip()
         for binary in candidates:
             verify_diagnostics(binary, host_key, negative)
-        if args.front_door:
-            verify_mixed_front(str(Path(args.front_door).resolve()), host_key)
-        if args.disabled_front:
-            verify_disabled(str(Path(args.disabled_front).resolve()), host_key)
 
 
 if __name__ == "__main__":

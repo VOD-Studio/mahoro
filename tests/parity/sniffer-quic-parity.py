@@ -10,7 +10,6 @@ import runpy
 import socket
 import socketserver
 import subprocess
-import tempfile
 import time
 
 
@@ -100,15 +99,12 @@ rules:
   - MATCH,DIRECT
 """
         try:
-            with tempfile.TemporaryDirectory(prefix="mahoro-sniffer-quic-") as directory:
-                fallback = Path(directory, "fallback.log")
-                env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-                with controller["daemon"](binary, yaml, ctl, mixed, env=env):
-                    exchange(
-                        ctl, mixed, port, chunks, origin, destination, rule,
-                        incomplete=name == "incomplete", fragmented=len(chunks) > 1,
-                    )
-                assert not fallback.exists() or not fallback.read_bytes(), binary
+            env = {}
+            with controller["daemon"](binary, yaml, ctl, mixed, env=env):
+                exchange(
+                    ctl, mixed, port, chunks, origin, destination, rule,
+                    incomplete=name == "incomplete", fragmented=len(chunks) > 1,
+                )
         except Exception as error:
             raise AssertionError(f"{binary}: {name}") from error
     print(f"{binary}: {len(cases)} QUIC sniffing cases passed")
@@ -118,14 +114,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     packets = quic_packets()
     with ExitStack() as stack:
         serving = controller["serving"]
         port = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), Echo)))
         stack.enter_context(serving(socketserver.UDPServer((OTHER, port), Echo)))
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary:
                 verify(str(Path(binary).resolve()), port, packets)
 

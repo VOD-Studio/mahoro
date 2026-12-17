@@ -308,8 +308,7 @@ def verify(binary, expected):
     results = []
     with tempfile.TemporaryDirectory(prefix="mahoro-yaml-") as directory:
         home = Path(directory)
-        fallback = home / "fallback.log"
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback), "SKIP_SYSTEM_IPV6_CHECK": "1"}
+        env = {"SKIP_SYSTEM_IPV6_CHECK": "1"}
         ctl, mixed = free_ports(2)
         with daemon(binary, f"mixed-port: {mixed}\n", ctl, mixed, env=env):
             for index, (payload, valid) in enumerate(cases()):
@@ -326,7 +325,6 @@ def verify(binary, expected):
                 if expected is not None:
                     assert result == expected[index], (binary, payload, result, expected[index])
                 results.append(result)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: {len(results)} YAML cases through stdin, file, Base64 and PUT passed", flush=True)
     return results
 
@@ -335,10 +333,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", required=True)
-    parser.add_argument("--front-door", required=True)
     args = parser.parse_args()
     expected = verify(args.original, None)
-    for binary in (args.build, args.front_door):
+    for binary in (args.build,):
         verify(binary, expected)
 
 

@@ -369,12 +369,11 @@ def verify_provider_dependencies(binary, ctl, mixed, env):
 def run(binary, parent, native, without_nft_dependencies=False):
     assert str(Path("/proc/self/ns/net").readlink()) != parent
     with base["network"]() as peer_pid, tempfile.TemporaryDirectory(prefix="mahoro-tun-nft-redirect-") as directory:
-        fallback = Path(directory, "fallback.log")
         resolver = Path(directory, "resolvectl")
         resolver.write_text("#!/bin/sh\nexit 0\n")
         resolver.chmod(0o755)
         env = {"DISABLE_NFTABLES": "false", "PATH": directory + os.pathsep + os.environ["PATH"],
-               "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+               }
         if without_nft_dependencies:
             isolate_nft_dependencies(directory, env)
         assert not table()
@@ -467,7 +466,6 @@ def run(binary, parent, native, without_nft_dependencies=False):
         checks.extend(verify_loopback(binary, ctl, mixed, env))
         checks.extend(verify_provider_dependencies(binary, ctl, mixed, env))
         checks.extend(verify_mac(binary, peer_pid, ctl, mixed, env))
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(json.dumps(checks), flush=True)
 
 
@@ -475,14 +473,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     parser.add_argument("--without-nft-dependencies", action="store_true")
     args = parser.parse_args()
     parent = str(Path("/proc/self/ns/net").readlink())
     backend = "netlink" if args.without_nft_dependencies else "path"
     expected = None
-    for kind, binary in (("reference", args.original), ("native", args.build),
-                         ("front-door", args.front_door)):
+    for kind, binary in (("reference", args.original), ("native", args.build)):
         if binary is None:
             continue
         result = subprocess.run(["unshare", "--user", "--map-root-user", "--net", sys.executable,

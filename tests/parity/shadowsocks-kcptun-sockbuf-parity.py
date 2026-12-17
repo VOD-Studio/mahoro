@@ -4,7 +4,6 @@
 import argparse
 from contextlib import ExitStack
 import ctypes
-import os
 from pathlib import Path
 import re
 import runpy
@@ -61,12 +60,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=Path("reference/mihomo/bin/mihomo"))
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
     original = str(args.original.resolve())
-    os.environ.setdefault("RUST_ANYTHING_ORIGINAL", original)
     cases = [(original, original)]
-    for candidate in (args.build, args.front_door):
+    for candidate in (args.build,):
         if candidate:
             binary = str(candidate.resolve())
             cases.extend(((binary, original), (original, binary)))

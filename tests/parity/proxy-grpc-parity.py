@@ -75,7 +75,7 @@ def tunnel(mixed, port, payload, *, listen=LOOPBACK):
         yield client
 
 
-def verify(binary, relays, hop, tcp, udp, ping_log, *, front_door=False):
+def verify(binary, relays, hop, tcp, udp, ping_log):
     ctl, mixed = vmess["free_ports"](2)
     grpc = "    network: grpc\n"
     tls = "    tls: true\n    skip-cert-verify: true\n    servername: tunnel-sni.test\n"
@@ -123,57 +123,53 @@ rules: ["MATCH,Choose"]
         "rejected": (f"{LOOPBACK}:{relays['rejected'][1]}", "/non-ok"),
         "grpc-error": (f"{LOOPBACK}:{relays['grpc-error'][1]}", "/grpc-error"),
     }
-    with tempfile.TemporaryDirectory(prefix="mahoro-proxy-grpc-") as directory:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with daemon(binary, config, ctl, mixed, env=env):
-            def select(name):
-                assert vmess["request"](ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
+    env = {}
+    with daemon(binary, config, ctl, mixed, env=env):
+        def select(name):
+            assert vmess["request"](ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
 
-            for name in ("vmess", "vless", "trojan", "payload-length"):
-                select(name)
-                h2["tcp_roundtrip"](mixed, tcp)
-                first = request(processes[name], *authorities[name])
-                h2["shared"]["udp_roundtrip"](ctl, mixed, udp)
-                assert request(processes[name], *authorities[name]) == first
+        for name in ("vmess", "vless", "trojan", "payload-length"):
+            select(name)
+            h2["tcp_roundtrip"](mixed, tcp)
+            first = request(processes[name], *authorities[name])
+            h2["shared"]["udp_roundtrip"](ctl, mixed, udp)
+            assert request(processes[name], *authorities[name]) == first
 
-            for name, order in (("pool", [0, 0, 1, 1, 0]), ("streams", [0, 0, 1, 1, 2]),
-                                ("peer-limit", [0, 1]), ("peer-groups", [0, 0, 1, 2, 2, 3, 1])):
-                select(name)
-                with ExitStack() as clients:
-                    numbers = {}
-                    connections = []
-                    handles = []
-                    for sequence in range(len(order)):
-                        try:
-                            handles.append(clients.enter_context(tunnel(mixed, tcp, bytes([sequence]) * 100)))
-                        except (AssertionError, OSError) as error:
-                            raise AssertionError(f"{binary}: {name} stream {sequence + 1} failed") from error
-                        connection = request(processes[name], *authorities[name])
-                        connections.append(numbers.setdefault(connection, len(numbers)))
-                    assert connections == order, (name, connections)
-                    handles[0].sendall(b"first carrier remains active")
-                    assert socks["read"](handles[0], 28) == b"first carrier remains active"
+        for name, order in (("pool", [0, 0, 1, 1, 0]), ("streams", [0, 0, 1, 1, 2]),
+                            ("peer-limit", [0, 1]), ("peer-groups", [0, 0, 1, 2, 2, 3, 1])):
+            select(name)
+            with ExitStack() as clients:
+                numbers = {}
+                connections = []
+                handles = []
+                for sequence in range(len(order)):
+                    try:
+                        handles.append(clients.enter_context(tunnel(mixed, tcp, bytes([sequence]) * 100)))
+                    except (AssertionError, OSError) as error:
+                        raise AssertionError(f"{binary}: {name} stream {sequence + 1} failed") from error
+                    connection = request(processes[name], *authorities[name])
+                    connections.append(numbers.setdefault(connection, len(numbers)))
+                assert connections == order, (name, connections)
+                handles[0].sendall(b"first carrier remains active")
+                assert socks["read"](handles[0], 28) == b"first carrier remains active"
 
-            select("ping")
-            with tunnel(mixed, tcp, b"before idle") as client:
-                request(processes["ping"], *authorities["ping"])
-                deadline = time.monotonic() + 5
-                while True:
-                    observed = ping_log.read_bytes()
-                    if b"read PING len=8" in observed and b"wrote PING flags=ACK len=8" in observed:
-                        break
-                    assert time.monotonic() < deadline, observed[-4000:]
-                    time.sleep(0.05)
-                client.sendall(b"after idle")
-                assert socks["read"](client, len(b"after idle")) == b"after idle"
+        select("ping")
+        with tunnel(mixed, tcp, b"before idle") as client:
+            request(processes["ping"], *authorities["ping"])
+            deadline = time.monotonic() + 5
+            while True:
+                observed = ping_log.read_bytes()
+                if b"read PING len=8" in observed and b"wrote PING flags=ACK len=8" in observed:
+                    break
+                assert time.monotonic() < deadline, observed[-4000:]
+                time.sleep(0.05)
+            client.sendall(b"after idle")
+            assert socks["read"](client, len(b"after idle")) == b"after idle"
 
-            for name in ("rejected", "grpc-error"):
-                select(name)
-                h2["expect_rejected"](mixed, tcp)
-                request(processes[name], *authorities[name])
-        if front_door:
-            assert fallback.read_bytes() == b"", binary
+        for name in ("rejected", "grpc-error"):
+            select(name)
+            h2["expect_rejected"](mixed, tcp)
+            request(processes[name], *authorities[name])
     print(f"{binary}: outbound gRPC TCP, UDP, payload framing, multiplexing, peer stream limits, PING and rejection passed", flush=True)
 
 
@@ -181,7 +177,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -197,7 +192,7 @@ def main():
         backend += vmess["listener"]("vmess", vm) + vless["listener"]("vless", vl) + trojan["listener"]("trojan", tr)
         stack.enter_context(daemon(original, backend, ctl, mixed,
                                    {"cert.pem": cert.read_bytes(), "key.pem": key.read_bytes()}))
-        for binary in (original, args.build, args.front_door):
+        for binary in (original, args.build):
             if binary:
                 with ExitStack() as probes:
                     ping_log = directory / "ping.log"
@@ -212,8 +207,7 @@ def main():
                                                    ("payload-length", vm, False),
                                                    ("rejected", vm, False), ("grpc-error", vm, False))
                     }
-                    verify(str(Path(binary).resolve()), relays, mixed, tcp, udp, ping_log,
-                           front_door=binary == args.front_door)
+                    verify(str(Path(binary).resolve()), relays, mixed, tcp, udp, ping_log)
 
 
 if __name__ == "__main__":

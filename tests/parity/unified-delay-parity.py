@@ -112,9 +112,8 @@ def verify(binary, home):
                 },
             },
         }
-        fallback = home / "fallback"
         stack.enter_context(daemon(
-            binary, json.dumps(config), ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)},
+            binary, json.dumps(config), ctl, mixed,
         ))
 
         def reload(enabled):
@@ -179,20 +178,17 @@ def verify(binary, home):
         status, _, provider = request(ctl, "GET", "/providers/proxies/inline")
         assert status == 200 and len(provider["proxies"]) == 1, provider
         verify_history(provider["proxies"][0], origin.url("provider"), 0)
-
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
         print(f"{binary}: 10 unified-delay checks passed", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
-    parser.add_argument("--build", default="rust/app/target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
+    parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
 
-    paths = (args.original,) if args.reference_only else (args.original, args.build, args.front_door)
+    paths = (args.original,) if args.reference_only else (args.original, args.build)
     for path in filter(None, paths):
         with tempfile.TemporaryDirectory(prefix="mahoro-unified-delay-") as directory:
             verify(str(Path(path).resolve()), Path(directory))

@@ -3,7 +3,6 @@
 
 import argparse
 from contextlib import ExitStack
-import os
 from pathlib import Path
 import runpy
 import socket
@@ -87,12 +86,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=Path("reference/mihomo/bin/mihomo"))
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--relay", type=Path, required=True)
     args = parser.parse_args()
     original = str(args.original.resolve())
     relay = str(args.relay.resolve())
-    os.environ.setdefault("RUST_ANYTHING_ORIGINAL", original)
     with ExitStack() as stack:
         work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="kcptun-receive-window-")))
         tcp_echo = outbound["TcpEcho"]
@@ -101,7 +98,7 @@ def main():
             stack.enter_context(named["serving"](socketserver.UDPServer((LOOPBACK, 0), socks["Echo"]))),
             stack.enter_context(named["serving"](socketserver.ThreadingTCPServer((LOOPBACK, 0), tcp_echo))),
         )
-        for executable in (args.original, args.build, args.front_door):
+        for executable in (args.original, args.build):
             if executable:
                 binary = str(executable.resolve())
                 for inbound, server, client in ((True, binary, original), (False, original, binary)):

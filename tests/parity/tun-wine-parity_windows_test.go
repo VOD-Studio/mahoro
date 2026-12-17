@@ -55,10 +55,10 @@ func TestMissingWintun(t *testing.T) {
 	if err := syscall.NewLazyDLL("ntdll.dll").NewProc("wine_get_version").Find(); err != nil {
 		t.Skip("requires Wine without a driver")
 	}
-	if *original == "" || *build == "" || *frontDoor == "" {
-		t.Fatal("supply all three executables")
+	if *original == "" || *build == "" {
+		t.Fatal("supply both executables")
 	}
-	for _, dir := range []string{filepath.Join(os.Getenv("WINDIR"), "System32"), filepath.Dir(*original), filepath.Dir(*build), filepath.Dir(*frontDoor)} {
+	for _, dir := range []string{filepath.Join(os.Getenv("WINDIR"), "System32"), filepath.Dir(*original), filepath.Dir(*build)} {
 		if _, err := os.Stat(filepath.Join(dir, "wintun.dll")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("requires a private test prefix without wintun.dll in %s", dir)
 		}
@@ -72,7 +72,7 @@ func TestMissingWintun(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			want := snapshot(t, *original, c)
-			for _, binary := range []string{*build, *frontDoor} {
+			for _, binary := range []string{*build} {
 				if got := snapshot(t, binary, c); !reflect.DeepEqual(got, want) {
 					t.Errorf("%s: got %+v, want %+v", binary, got, want)
 				}

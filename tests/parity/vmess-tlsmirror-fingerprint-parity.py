@@ -219,7 +219,7 @@ class Capture(socketserver.BaseRequestHandler):
 
 def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_factory=fixture["cover"],
              client_identity=None, reject_client=False, certificate_options=None, gun=False):
-    with tempfile.TemporaryDirectory(prefix="mahoro-vmess-fingerprint-") as home, ExitStack() as stack:
+    with ExitStack() as stack:
         address, pin = cover_factory(stack, peer, profile)
         capture = socketserver.ThreadingTCPServer((LOOPBACK, 0), Capture)
         capture.daemon_threads = True
@@ -263,8 +263,7 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_f
         if gun:
             node.update({"network": "grpc", "grpc-opts": {"grpc-service-name": "Mirror"}})
             listener["grpc-service-name"] = "Mirror"
-        fallback = Path(home, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         stack.enter_context(daemon(server, config(remote_mixed, listeners=[listener],
                                                   rules=["IN-USER,inside,DIRECT", "MATCH,REJECT"]),
                                    remote_ctl, remote_mixed, env=env))
@@ -278,7 +277,6 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_f
         stack.enter_context(daemon(client, client_config, ctl, mixed, env=env))
         if reject_client:
             vmess["brutal"]["failed_tunnel"](mixed, tcp)
-            assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
             return capture.hellos.get(timeout=5)[0]
         if fingerprint in PSK_PRESETS:
             vmess["brutal"]["failed_tunnel"](mixed, tcp)
@@ -290,7 +288,6 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_f
             else:
                 raise AssertionError("TLSMirror forwarded UDP with an empty PSK")
             assert capture.hellos.empty(), "TLSMirror sent bytes to the cover with an empty PSK"
-            assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
             return
         if capture.alerts is not None:
             with socket.create_connection((LOOPBACK, mixed), timeout=5) as conn:
@@ -302,7 +299,6 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_f
                 assert capture.alerts.get(timeout=5) == b"\x02\x2f"
                 with suppress(ConnectionResetError):
                     assert not conn.recv(1)
-            assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
             return capture.hellos.get(timeout=5)[0]
         with mux["grpc"]["tunnel"](mixed, tcp, b"TLSMirror TCP") as conn, ExitStack() as association:
             tcp_hello, tcp_order = capture.hellos.get(timeout=5)
@@ -324,7 +320,6 @@ def exercise(client, server, peer, tcp, target, profile, fingerprint, *, cover_f
                     # With 16 independently shuffled extensions, repeating an entire
                     # order is vanishingly unlikely across two fresh TLS connections.
                     assert tcp_order != udp_order, tcp_order
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
         return tcp_hello
 
 
@@ -424,7 +419,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--client-fingerprint", choices=(*FINGERPRINTS, "random"))
     covers = parser.add_mutually_exclusive_group()
     covers.add_argument("--tls12-cbc", action="store_true", help="compare a fixed fingerprint against TLS 1.2 CBC covers")
@@ -448,7 +442,7 @@ def main():
     if args.certificate_alerts and args.client_fingerprint:
         parser.error("--certificate-alerts uses fixed fingerprints for each cover")
     original = str(Path(args.original).resolve())
-    binaries = [str(Path(binary).resolve()) for binary in (args.build, args.front_door) if binary]
+    binaries = [str(Path(binary).resolve()) for binary in (args.build,) if binary]
     with tempfile.TemporaryDirectory(prefix="mahoro-fingerprint-peer-") as home, ExitStack() as stack:
         peer = str(Path(home, "peer"))
         subprocess.run(["go", "build", "-mod=readonly", "-o", peer,

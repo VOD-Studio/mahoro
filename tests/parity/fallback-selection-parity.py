@@ -9,7 +9,6 @@ from pathlib import Path
 from queue import Queue
 import runpy
 import socketserver
-import tempfile
 from threading import Event
 import time
 from urllib.parse import urlencode
@@ -185,15 +184,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     exercise(args.original)
     exercise(args.build)
-    if args.front_door:
-        with tempfile.TemporaryDirectory(prefix="mahoro-fallback-selection-") as directory:
-            fallback = Path(directory, "fallback.jsonl")
-            exercise(args.front_door, {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)})
-            assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 
 if __name__ == "__main__":

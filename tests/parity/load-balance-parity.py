@@ -8,7 +8,6 @@ from pathlib import Path
 import runpy
 import socket
 import socketserver
-import tempfile
 from urllib.parse import urlencode
 
 
@@ -139,17 +138,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     server = socketserver.ThreadingTCPServer((LOOPBACK, 0), ctl["SocksRelay"])
     with ctl["serving"](server) as relay:
         verify(args.original, relay)
         verify(args.build, relay)
-        if args.front_door:
-            with tempfile.TemporaryDirectory(prefix="mahoro-balance-") as directory:
-                fallback = Path(directory, "fallback.jsonl")
-                verify(args.front_door, relay, {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)})
-                assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 
 if __name__ == "__main__":

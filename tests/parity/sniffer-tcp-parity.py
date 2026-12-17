@@ -9,7 +9,6 @@ import socket
 import socketserver
 import ssl
 import struct
-import tempfile
 import time
 
 
@@ -155,25 +154,22 @@ rules:
   - MATCH,DIRECT
 """
         try:
-            with tempfile.TemporaryDirectory(prefix="mahoro-sniffer-") as directory:
-                fallback_log = Path(directory, "fallback.log")
-                env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}
-                with controller["daemon"](binary, config, ctl, mixed, fixtures, env=env):
-                    if mapping:
-                        query = dns["question"](MAPPED)
-                        _, answers, _ = dns["decode"](dns["wait_for_dns"](dns_port, query), query)
-                        assert answers[0][3] == socket.inet_aton(MAPPED_IP), answers
-                    if name == "failures":
-                        for _ in range(6):
-                            exchange(ctl, mixed, port, target, [b"raw payload"], LOOPBACK, "")
+            env = {}
+            with controller["daemon"](binary, config, ctl, mixed, fixtures, env=env):
+                if mapping:
+                    query = dns["question"](MAPPED)
+                    _, answers, _ = dns["decode"](dns["wait_for_dns"](dns_port, query), query)
+                    assert answers[0][3] == socket.inet_aton(MAPPED_IP), answers
+                if name == "failures":
+                    for _ in range(6):
+                        exchange(ctl, mixed, port, target, [b"raw payload"], LOOPBACK, "")
+                exchange(ctl, mixed, port, target, chunks, address, rule)
+                if name == "toggle":
+                    request = controller["request"]
+                    assert request(ctl, "PATCH", "/configs", {"sniffing": False})[0] == 204
+                    exchange(ctl, mixed, port, target, chunks, LOOPBACK, "")
+                    assert request(ctl, "PATCH", "/configs", {"sniffing": True})[0] == 204
                     exchange(ctl, mixed, port, target, chunks, address, rule)
-                    if name == "toggle":
-                        request = controller["request"]
-                        assert request(ctl, "PATCH", "/configs", {"sniffing": False})[0] == 204
-                        exchange(ctl, mixed, port, target, chunks, LOOPBACK, "")
-                        assert request(ctl, "PATCH", "/configs", {"sniffing": True})[0] == 204
-                        exchange(ctl, mixed, port, target, chunks, address, rule)
-                assert not fallback_log.exists() or not fallback_log.read_bytes(), binary
         except Exception as error:
             raise AssertionError(f"{binary}: {name}") from error
     print(f"{binary}: {len(cases)} TCP sniffing cases passed")
@@ -183,14 +179,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     with ExitStack() as stack:
         serving = controller["serving"]
         port = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), Echo)))
         stack.enter_context(serving(socketserver.ThreadingTCPServer((OTHER, port), Echo)))
         upstream = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), DnsTarget)))
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary:
                 verify(str(Path(binary).resolve()), port, upstream)
 

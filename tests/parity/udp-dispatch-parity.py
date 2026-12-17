@@ -80,7 +80,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-udp-dispatch-") as directory:
@@ -91,19 +90,15 @@ def main():
             "Path(sys.argv[3], 'daemon.pid').write_text(str(os.getpid()))\n"
             "os.execv(sys.argv[1], sys.argv[1:])\n",
         )
-        fallback = Path(directory, "fallback.jsonl")
         env = {
             "GOMAXPROCS": "1",
             "TOKIO_WORKER_THREADS": "1",
-            "RUST_ANYTHING_FALLBACK_LOG": str(fallback),
+
         }
         prefix = (sys.executable, str(registrar))
         verify(args.original, prefix, env)
         if not args.reference_only:
             verify(args.build, prefix, env)
-            if args.front_door:
-                verify(args.front_door, prefix, env)
-        assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 
 if __name__ == "__main__":

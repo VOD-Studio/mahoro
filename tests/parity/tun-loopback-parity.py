@@ -66,8 +66,7 @@ def run(binary, parent):
         port6 = servers.enter_context(controller["serving"](
             base["TcpServerV6"](("::", 0), Echo)))
         ctl, mixed = controller["free_ports"](2)
-        fallback = Path(directory, "fallback.log")
-        env = {"PATH": directory, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {"PATH": directory, }
         start = strict["config"](mixed, enabled=False)
         before = strict["policy"]()
         with controller["daemon"](binary, json.dumps(start), ctl, mixed, env=env):
@@ -111,7 +110,6 @@ def run(binary, parent):
                     pass
             results.append("clear-with-patch")
         assert device() is None and strict["policy"]() == before
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(json.dumps(results), flush=True)
 
 
@@ -119,11 +117,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     parent = str(Path("/proc/self/ns/net").readlink())
     expected = None
-    for binary in (args.original, args.build, args.front_door):
+    for binary in (args.original, args.build):
         if binary is None:
             continue
         result = subprocess.run(["unshare", "--user", "--map-root-user", "--net", sys.executable,

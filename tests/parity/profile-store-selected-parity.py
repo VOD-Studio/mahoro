@@ -58,7 +58,7 @@ def configuration(mixed, relays, enabled):
     })
 
 
-def verify(binary, relays, target, *, front_door=False):
+def verify(binary, relays, target):
     control, mixed = ctl["free_ports"](2)
     enabled = configuration(mixed, relays, True)
     disabled = configuration(mixed, relays, False)
@@ -90,8 +90,7 @@ def verify(binary, relays, target, *, front_door=False):
 
     with tempfile.TemporaryDirectory(prefix="mahoro-store-selected-") as directory:
         home = Path(directory)
-        fallback = home / "fallback.jsonl"
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if front_door else None
+        env = None
         with ctl["daemon"](binary, enabled, control, mixed, home=home, env=env):
             observe("fresh enabled profile", "A", startup=True)
             put("/proxies/Pick", {"name": "B"})
@@ -106,8 +105,6 @@ def verify(binary, relays, target, *, front_door=False):
             observe("reload restores last saved selection", "B")
         with ctl["daemon"](binary, enabled, control, mixed, home=home, env=env):
             observe("restart restores last saved selection", "B", startup=True)
-        if front_door:
-            assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
     for label, selected, echo, expected in observed:
         print(f"{binary}: {label}: controller={selected}, echo={echo}, expected={expected}")
@@ -119,7 +116,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
     with ExitStack() as stack:
@@ -134,8 +130,6 @@ def main():
         verify(args.original, relays, target)
         if not args.reference_only:
             verify(args.build, relays, target)
-            if args.front_door:
-                verify(args.front_door, relays, target, front_door=True)
 
 
 if __name__ == "__main__":

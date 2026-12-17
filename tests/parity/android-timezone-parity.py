@@ -165,7 +165,6 @@ def verify(device, binary, home, ctl, host_mixed, ports):
     for name, date in zip(("proxies.yaml", "rules.yaml"), FILE_DATES):
         device.shell("env", "TZ=UTC", "touch", "-t", date + ".00", directory / name)
 
-    fallback = directory / "fallback.log"
     zones = [
         (None, read_offset(device, None)),
         ("America/New_York", read_offset(device, "America/New_York")),
@@ -174,7 +173,7 @@ def verify(device, binary, home, ctl, host_mixed, ports):
         ("", 0), ("Unknown/Mahoro", 0), ("UTC-24", 86400), ("UTC-25", 90000),
     ]
     for zone, offset in zones:
-        env = [*environment(zone), f"RUST_ANYTHING_FALLBACK_LOG={fallback}"]
+        env = [*environment(zone)]
         earliest = int(device.shell("date", "-u", "+%s"))
         result = device.shell(*env, binary, "-d", directory, "-f", directory / "config.json", "-t")
         times = re.findall(r'(?m)^time="([^"]+)"', result)
@@ -190,9 +189,6 @@ def verify(device, binary, home, ctl, host_mixed, ports):
             verify_controller(ctl, host_mixed, ports, earliest, offset)
             verify_log_clock(ctl, ports["httpProxy"], earliest, offset)
         print(f"{binary.name}: {zone!r} CLI, REST and connection stream passed", flush=True)
-
-    if binary.name == "front-door":
-        assert not device.shell("cat", fallback)
     print(f"{binary.name}: passed {len(zones)}/{len(zones)} Android timezone cases", flush=True)
 
 
@@ -202,7 +198,6 @@ def main():
     parser.add_argument("--cc", required=True, help="NDK clang for the device ABI")
     parser.add_argument("--original", type=Path, required=True)
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
     device = Device(args.serial)
     architecture = {"x86_64": "amd64", "arm64-v8a": "arm64",
@@ -245,7 +240,7 @@ def main():
 
         ctl = forward(ports["controller"])
         host_mixed = forward(ports["mixed"])
-        for binary, name in ((args.original, "reference"), (args.build, "mahoro"), (args.front_door, "front-door")):
+        for binary, name in ((args.original, "reference"), (args.build, "mahoro")):
             if binary:
                 remote = install(binary, name)
                 verify(device, remote, home, ctl, host_mixed, ports)

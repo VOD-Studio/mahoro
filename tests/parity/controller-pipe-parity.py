@@ -109,12 +109,11 @@ def request_pipe(runner, pipe, method, path, body=""):
     return runner.access(pipe, method, path, body)
 
 
-def verify(runner, binary, home, *, front_door=False):
+def verify(runner, binary, home):
     home.mkdir()
     pipe, override = pipe_name(), pipe_name()
     port, second_port, custom_port, invalid_path_port, invalid_sddl_port = controller["free_ports"](5)
-    fallback = home / "fallback.log"
-    env = {"RUST_ANYTHING_FALLBACK_LOG": runner.path(fallback)} if front_door else {}
+    env = {}
     with runner.daemon(binary, home / "default", port, pipe, override=override, env=env):
         response = await_result(lambda: request_pipe(runner, override, "GET", "/"))
         assert response == {
@@ -161,8 +160,6 @@ def verify(runner, binary, home, *, front_door=False):
         with runner.daemon(binary, home / label, case_port, bad_pipe, sddl=sddl, env=env) as log:
             await_result(lambda: PIPE_ERROR in log.read_text(errors="replace"))
             assert REQUEST(case_port, "GET", "/configs")[0] == 200
-    if front_door:
-        assert not fallback.read_bytes()
     print(f"{binary.name}: pipe REST, WebSocket, ACLs, CLI override and listener lifecycle passed")
 
 
@@ -170,7 +167,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, required=True)
     parser.add_argument("--build", type=Path, required=True)
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--wine", help="Wine executable to run the Windows targets")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-pipe-parity-") as directory:
@@ -187,8 +183,6 @@ def main():
         runner = Runner(probe, args.wine)
         verify(runner, args.original.resolve(), home / "original")
         verify(runner, args.build.resolve(), home / "native")
-        if args.front_door:
-            verify(runner, args.front_door.resolve(), home / "front-door", front_door=True)
 
 
 if __name__ == "__main__":

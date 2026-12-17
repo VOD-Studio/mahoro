@@ -59,10 +59,8 @@ def validate(binary, path, env):
 
 def compare(reference, builds, work):
     env = dict(os.environ)
-    for key in ("RUST_ANYTHING_UNIT_CONFIG", "SAFE_PATHS", "SKIP_SAFE_PATH_CHECK"):
+    for key in ("SAFE_PATHS", "SKIP_SAFE_PATH_CHECK"):
         env.pop(key, None)
-    fallback = work / "fallback.log"
-    env.update(RUST_ANYTHING_MODE="native", RUST_ANYTHING_FALLBACK_LOG=str(fallback))
     path = work / "config.yaml"
     (work / "invalid.planet").write_bytes(b"\0" * 17)
     cases = list(profiles())
@@ -71,18 +69,10 @@ def compare(reference, builds, work):
         proxy = {"name": "Overlay", "type": "zerotier", "network": "ff0050ffff000000", **fields}
         path.write_text(json.dumps({"proxies": [proxy]}))
         expected = validate(reference, path, env)
-        for is_front_door, build in builds:
+        for build in builds:
             actual = validate(build, path, env)
             if actual != expected:
                 differences.append((i, tuple(fields), build.name, expected, actual))
-            if is_front_door:
-                assert not fallback.exists() or fallback.stat().st_size == 0, (
-                    "unexpected fallback", i, build, fallback.read_text() if fallback.exists() else None
-                )
-            else:
-                assert not fallback.exists() or fallback.stat().st_size == 0, (
-                    "unexpected fallback", i, build, fallback.read_text()
-                )
             assert not (work / "zerotier").exists() and not (work / "private").exists()
     for difference in differences:
         print(difference)
@@ -94,12 +84,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", required=True, type=Path)
     parser.add_argument("--build", required=True, type=Path)
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-zt-profiles-") as work:
-        builds = [(False, args.build)]
-        if args.front_door:
-            builds.append((True, args.front_door))
+        builds = [args.build]
         compare(args.original, builds, Path(work))
 
 

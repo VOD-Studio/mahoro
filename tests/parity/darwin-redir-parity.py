@@ -16,7 +16,6 @@ import socket
 import socketserver
 import subprocess
 import sys
-import tempfile
 import uuid
 
 
@@ -79,24 +78,21 @@ def verify(binary, target_port):
         "listeners": [{"type": "redir", "name": "Redir4", "listen": LOOPBACK, "port": named}],
         "rules": ["IN-TYPE,REDIR,DIRECT", "MATCH,REJECT"],
     }
-    with tempfile.TemporaryDirectory(prefix="mahoro-pf-") as directory:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with daemon(str(binary.resolve()), json.dumps(config), ctl, mixed, env=env):
-            def reload():
-                result = request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})
-                assert result[0] == 204, result
+    env = {}
+    with daemon(str(binary.resolve()), json.dumps(config), ctl, mixed, env=env):
+        def reload():
+            result = request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})
+            assert result[0] == 204, result
 
-            reload()
-            probe(ctl, target_port, default, "DEFAULT-REDIR")
-            probe(ctl, target_port, named, "Redir4")
-            config["listeners"][0]["port"] = replacement
-            reload()
-            probe(ctl, target_port, replacement, "Redir4")
-            with socket.socket() as retired:
-                retired.settimeout(2)
-                assert retired.connect_ex((LOOPBACK, named)) != 0
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
+        reload()
+        probe(ctl, target_port, default, "DEFAULT-REDIR")
+        probe(ctl, target_port, named, "Redir4")
+        config["listeners"][0]["port"] = replacement
+        reload()
+        probe(ctl, target_port, replacement, "Redir4")
+        with socket.socket() as retired:
+            retired.settimeout(2)
+            assert retired.connect_ex((LOOPBACK, named)) != 0
     print(f"{binary}: 3 Darwin REDIR routes and retirement passed", flush=True)
 
 
@@ -104,14 +100,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, required=True)
     parser.add_argument("--build", type=Path, required=True)
-    parser.add_argument("--front-door", type=Path, required=True)
     args = parser.parse_args()
     if sys.platform != "darwin" or os.geteuid():
         parser.error("run as root on a disposable Darwin host")
     echo = socketserver.ThreadingTCPServer((LOOPBACK, 0), redir["tunnel"]["TcpEcho"])
     echo.tag = b"darwin"
     with serving(echo) as target_port, pf_enabled():
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             verify(binary, target_port)
 
 

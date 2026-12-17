@@ -69,8 +69,7 @@ def exercise(binary, parent_namespace):
     ctl, mixed = controller["free_ports"](2)
     with base["network"](), tempfile.TemporaryDirectory(prefix="mahoro-tun-ports-") as directory:
         baseline = policy()
-        fallback = Path(directory, "fallback.log")
-        env = {"PATH": directory, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {"PATH": directory, }
         disabled = config(mixed, enabled=False)
         with controller["daemon"](binary, json.dumps(disabled), ctl, mixed, env=env) as home:
             current = update(ctl, config(mixed))
@@ -161,18 +160,16 @@ def exercise(binary, parent_namespace):
             assert controller["request"](ctl, "PATCH", "/configs", {"tun": {"enable": False}})[0] == 204
             tun["wait_for"](lambda: device() is None, "disabled port policy from startup")
         assert policy() == baseline
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     expected = None
     namespace = str(Path("/proc/self/ns/net").readlink())
-    for binary in (args.original, args.build, args.front_door):
+    for binary in (args.original, args.build):
         if binary is None:
             continue
         binary = str(Path(binary).resolve())

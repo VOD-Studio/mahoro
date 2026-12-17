@@ -79,14 +79,12 @@ def exercise(binary, flavor, fixture, transport, name, profile, error):
         configuration = json.dumps(config, ensure_ascii=False)
         config_file = home / "config-check.yaml"
         config_file.write_text(configuration, encoding="utf-8")
-        fallback = home / "fallback.log"
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         report = subprocess.run(
             [binary, "-d", str(home), "-f", str(config_file), "-t"],
             env=os.environ | env, capture_output=True, text=True, timeout=6,
         )
         assert report.returncode == 0, (name, report.stdout, report.stderr)
-        assert not fallback.exists() or not fallback.stat().st_size, fallback
         daemon_home = stack.enter_context(VPN["daemon"](binary, configuration, ctl, mixed, env=env))
         status, _, reply = VPN["request"](ctl, "PUT", "/configs?force=true", {"payload": configuration})
         assert status == 204, (status, reply)
@@ -104,7 +102,6 @@ def exercise(binary, flavor, fixture, transport, name, profile, error):
         assert VPN["line"](peer) == "authenticated"
         if error:
             assert VPN["line"](peer) == "no-data"
-        assert not fallback.exists() or not fallback.stat().st_size, fallback
     print(f"{flavor}: {transport.upper()} {name}", flush=True)
 
 
@@ -113,11 +110,10 @@ def main():
     parser.add_argument("--peer", required=True, type=Path)
     parser.add_argument("--original", type=Path, default=Path("reference/mihomo/bin/mihomo"))
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--case", action="append", choices=[name for name, _, _ in PROFILES])
     args = parser.parse_args()
     fixture = str(args.peer.resolve())
-    for flavor, candidate in [("go", args.original), ("native", args.build), ("front", args.front_door)]:
+    for flavor, candidate in [("go", args.original), ("native", args.build)]:
         if candidate:
             for index, profile in enumerate(PROFILES):
                 if not args.case or profile[0] in args.case:

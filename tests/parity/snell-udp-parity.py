@@ -8,7 +8,6 @@ from pathlib import Path
 import runpy
 import socket
 import socketserver
-import tempfile
 import time
 
 
@@ -84,9 +83,8 @@ proxy-groups: [{{name: Choose, type: select, proxies: {json.dumps([*names, "disa
 rules: ['MATCH,Choose']
 """
     hop = f"mixed-port: {hop_mixed}\nmode: direct\nlog-level: warning\n"
-    with tempfile.TemporaryDirectory(prefix="mahoro-snell-udp-") as home, ExitStack() as stack:
-        fallback = Path(home, "fallback")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with ExitStack() as stack:
+        env = {}
         stack.enter_context(daemon(relay_binary, relay, relay_ctl, relay_mixed, env=env))
         stack.enter_context(daemon(original, hop, hop_ctl, hop_mixed))
         stack.enter_context(daemon(client_binary, config, ctl, mixed, env=env))
@@ -131,14 +129,12 @@ rules: ['MATCH,Choose']
             client = start_client(clients, seconds=0.3)
             no_reply(client, mixed, b"\0\0\0" + first + b"UDP explicitly disabled")
         print(f"{binary}: Snell v{version} explicit UDP disable passed", flush=True)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--versions", type=int, nargs="+", choices=(3, 4, 5, 6), default=(3,))
     parser.add_argument("--inbound", action="store_true", help="Run mihomo as the client and check the Rust listener")
     args = parser.parse_args()
@@ -150,7 +146,7 @@ def main():
             ipv6 = resources.enter_context(serving(UdpEndpointV6(("::1", 0), socks["Echo"])))
         except OSError:
             ipv6 = None
-        for binary in (original, args.build, args.front_door):
+        for binary in (original, args.build):
             if binary:
                 for version in args.versions:
                     verify(str(Path(binary).resolve()), original, primary, alternate, ipv6, version, args.inbound)

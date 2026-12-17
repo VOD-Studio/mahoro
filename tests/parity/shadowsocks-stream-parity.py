@@ -79,7 +79,7 @@ rules: ["MATCH,REJECT"]
 listeners: {json.dumps(entries)}
 """
 
-    with (tempfile.TemporaryDirectory(prefix="mahoro-shadowsocks-stream-") as directory,
+    with (tempfile.TemporaryDirectory(prefix="mahoro-shadowsocks-stream-"),
           ExitStack() as stack):
         wire = start_client(stack)
         proxies.append(proxies[0] | {"name": "wire", "port": wire.getsockname()[1]})
@@ -92,8 +92,7 @@ proxies: {json.dumps(nodes)}
 proxy-groups: [{{name: Choose, type: select, proxies: {json.dumps(names)}}}]
 rules: ["MATCH,Choose"]
 """
-        fallback = Path(directory, "fallback")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         stack.enter_context(daemon(relay_binary, relay_config(listeners), ctl, mixed, env=env))
         if proxy_type == "ssr":
             hop_config = f"mixed-port: {hop}\nmode: direct\nlog-level: warning\n"
@@ -176,14 +175,12 @@ rules: ["MATCH,Choose"]
             with proxy_client(client_mixed, endpoint, "socks5") as fresh:
                 assert read(fresh, len(GREETING)) == GREETING
                 classic["tcp_echo"](fresh, b"stream established after reload")
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     variants = parser.add_mutually_exclusive_group()
     variants.add_argument("--embedded-aead", action="store_true")
     variants.add_argument("--ssr", action="store_true")
@@ -207,7 +204,7 @@ def main():
         destinations = [*(target(LOOPBACK, port) for port in udp), target("::1", ipv6)]
         proxy_type = "ssr" if args.ssr else "ss"
         verify(original, original, endpoint, destinations, methods, proxy_type)
-        for candidate in (args.build, args.front_door):
+        for candidate in (args.build,):
             if candidate:
                 candidate = str(Path(candidate).resolve())
                 verify(candidate, original, endpoint, destinations, methods, proxy_type)

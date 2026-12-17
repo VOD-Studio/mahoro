@@ -8,7 +8,6 @@ import json
 from pathlib import Path
 import runpy
 import struct
-import tempfile
 import time
 
 
@@ -100,20 +99,17 @@ def verify(binary, identity, long):
         if long:
             tests.extend((http1_idle, http2_idle))
         cases.extend((test, port, identity if port == tls else None) for test in tests)
-    with tempfile.TemporaryDirectory(prefix="mahoro-mekya-http-") as directory:
-        fallback = Path(directory, "fallback.log")
-        with daemon(binary, config, ctl, mixed, files, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            assert request(ctl, "PUT", "/configs", {"payload": config})[0] == 204
-            with ThreadPoolExecutor(len(cases)) as pool:
-                results = [pool.submit(test, port, key) for test, port, key in cases]
-                errors = []
-                for test, result in zip(cases, results, strict=True):
-                    try:
-                        result.result()
-                    except (OSError, AssertionError, http.client.HTTPException) as error:
-                        errors.append((test[0].__name__, bool(test[2]), repr(error)))
-                assert not errors, (binary, errors)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+    with daemon(binary, config, ctl, mixed, files):
+        assert request(ctl, "PUT", "/configs", {"payload": config})[0] == 204
+        with ThreadPoolExecutor(len(cases)) as pool:
+            results = [pool.submit(test, port, key) for test, port, key in cases]
+            errors = []
+            for test, result in zip(cases, results, strict=True):
+                try:
+                    result.result()
+                except (OSError, AssertionError, http.client.HTTPException) as error:
+                    errors.append((test[0].__name__, bool(test[2]), repr(error)))
+            assert not errors, (binary, errors)
     print(f"{binary}: {len(cases)} VMess Mekya HTTP/1.1 and HTTP/2 checks passed", flush=True)
 
 
@@ -121,10 +117,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     parser.add_argument("--idle", action="store_true", help="also wait for the 240-second idle deadlines")
     args = parser.parse_args()
-    binaries = [str(Path(path).resolve(strict=True)) for path in (args.original, args.build, args.front_door) if path]
+    binaries = [str(Path(path).resolve(strict=True)) for path in (args.original, args.build) if path]
     certificate = shared["wire"]["gun"]["shadow"]["trojan"]["mtls"]["provider"]["loopback_certificate"]
     with certificate("localhost") as identity, ThreadPoolExecutor(len(binaries)) as pool:
         for _ in pool.map(verify, binaries, [identity] * len(binaries), [args.idle] * len(binaries)):

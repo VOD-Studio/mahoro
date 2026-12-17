@@ -54,8 +54,7 @@ def verify_rates(client, server, echo, identity):
     files = {"server.pem": cert.read_bytes(), "server.key": key.read_bytes()}
     data = bytes(range(256)) * 2048
     with ExitStack() as stack:
-        fallback = Path(stack.enter_context(tempfile.TemporaryDirectory()), "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         stack.enter_context(daemon(server, server_config, server_ctl, server_mixed, files, env=env))
         stack.enter_context(daemon(client, client_config, client_ctl, mixed, env=env))
         for protocol, port in zip(protocols, ports, strict=True):
@@ -73,17 +72,15 @@ def verify_rates(client, server, echo, identity):
                 assert rates == {"server": 2_000_000, "client": upload}, (protocol, rates)
                 print(f"{client} -> {server}: {protocol} rates {rates}, {len(data)} bytes in {elapsed:.3f}s",
                       flush=True)
-        assert not fallback.exists() or not fallback.read_bytes()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--probe-dir", type=Path)
     args = parser.parse_args()
-    binaries = [str(Path(value).resolve()) for value in (args.original, args.build, args.front_door) if value]
+    binaries = [str(Path(value).resolve()) for value in (args.original, args.build) if value]
     original = binaries[0]
     with socket.socket() as probe:
         probe.setsockopt(socket.IPPROTO_TCP, socket.TCP_CONGESTION, b"brutal")

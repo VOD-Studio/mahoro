@@ -522,14 +522,12 @@ class MiniSocks5Server:
             remote_udp.close()
 
 
-def clean_env(fallback: Path):
+def clean_env():
     env = dict(os.environ)
     for key in ("SSL_CERT_FILE", "SSL_CERT_DIR", "TS_RS_EXTRA_CA_PEM"):
         env.pop(key, None)
     env["TS_NO_LOGS_NO_SUPPORT"] = "true"
     env["TS_RS_EXPERIMENT"] = "this_is_unstable_software"
-    env["RUST_ANYTHING_MODE"] = "native"
-    env["RUST_ANYTHING_FALLBACK_LOG"] = str(fallback)
     return env
 
 
@@ -537,8 +535,7 @@ def run_daemon(label, binary, home: Path, settings: dict, check_fn, *, reload_or
     controller = runpy.run_path(str(CASES / "controller-parity.py"))
     ctl_port, mixed_port, dns_port = controller["free_ports"](3)
     home.mkdir(parents=True, exist_ok=True)
-    fallback = home / "fallback.log"
-    env = clean_env(fallback)
+    env = clean_env()
 
     full = dict(settings)
     full["mixed-port"] = mixed_port
@@ -559,10 +556,6 @@ def run_daemon(label, binary, home: Path, settings: dict, check_fn, *, reload_or
             status, _, reply = controller["request"](ctl_port, "PUT", "/configs", {"payload": document})
             assert status == 204, (label, status, reply)
         check_fn(controller, ctl_port, mixed_port, dns_port, document)
-    if label == "front":
-        assert not fallback.exists() or not fallback.read_bytes(), (
-            f"front door fell back: {fallback.read_text()}"
-        )
 
 
 def detect_os_dns_servers():
@@ -660,10 +653,9 @@ def verify_dhcp_space_url_rejected(work: Path, binaries, raw_iface: str):
         "dns": {"enable": True, "nameserver": [f"dhcp://{raw_iface}"]},
     }))
     for label, binary in binaries:
-        fallback = cfg_dir / f"fallback-{label}.log"
         proc = subprocess.run(
             [str(binary), "-d", str(cfg_dir), "-f", str(cfg_file), "-t"],
-            env=clean_env(fallback),
+            env=clean_env(),
             capture_output=True,
             text=True,
             timeout=20,
@@ -671,10 +663,6 @@ def verify_dhcp_space_url_rejected(work: Path, binaries, raw_iface: str):
         combined = (proc.stdout or "") + (proc.stderr or "")
         assert proc.returncode != 0, (label, raw_iface, proc.returncode, combined)
         assert "DNS NameServer[0] format error" in combined, (label, raw_iface, combined)
-        if label == "front":
-            assert not fallback.exists() or not fallback.read_bytes(), (
-                f"front door fell back on dhcp://{raw_iface}: {fallback.read_text()}"
-            )
     print(f"All binaries identically rejected space in dhcp://{raw_iface} URL", flush=True)
 
 
@@ -1259,7 +1247,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, required=True)
     parser.add_argument("--build", dest="native", type=Path)
-    parser.add_argument("--front-door", dest="front", type=Path)
     parser.add_argument("--fixture", type=Path)
     parser.add_argument("--skip-system", action="store_true")
     parser.add_argument("--skip-dhcp", action="store_true")
@@ -1269,8 +1256,6 @@ def main():
     binaries = [("original", args.original.resolve(strict=True))]
     if args.native:
         binaries.append(("native", args.native.resolve(strict=True)))
-    if args.front:
-        binaries.append(("front", args.front.resolve(strict=True)))
 
     with tempfile.TemporaryDirectory(prefix="mahoro-native-dns-") as tmp:
         work = Path(tmp)

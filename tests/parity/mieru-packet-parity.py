@@ -10,7 +10,6 @@ import runpy
 import socket
 import socketserver
 import subprocess
-import tempfile
 import time
 
 shared = runpy.run_path(str(Path(__file__).with_name("mieru-outbound-parity.py")))
@@ -49,16 +48,13 @@ def run_profiles(server_name, server, clients, echo, datagrams, hop):
     pair = ports()
     ctl, mixed = free_ports(2)
     config = backend(mixed, pair)
-    with tempfile.TemporaryDirectory(prefix="mahoro-mieru-carrier-") as home:
-        fallback = Path(home, "fallback")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with daemon(server, json.dumps(config), ctl, mixed, env=env):
-            reload(ctl, config)
-            for name, binary in clients:
-                for mode in ("off", "default", "high"):
-                    shared["exercise"](binary, f"{name} -> {server_name}", ctl, pair, echo, datagrams,
-                                       mode, hop if mode == "high" else None, transport="UDP")
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
+    env = {}
+    with daemon(server, json.dumps(config), ctl, mixed, env=env):
+        reload(ctl, config)
+        for name, binary in clients:
+            for mode in ("off", "default", "high"):
+                shared["exercise"](binary, f"{name} -> {server_name}", ctl, pair, echo, datagrams,
+                                   mode, hop if mode == "high" else None, transport="UDP")
 
 
 class Relay(socketserver.UDPServer):
@@ -131,9 +127,8 @@ def run_faults(name, client, server, echo, *, require_close):
     config = backend(server_mixed, pair)
     listener = config["listeners"][0]
     listener["traffic-pattern"] = traffic["profile"](4, 240, traffic["SERVER_PREFIX"], 5)
-    with tempfile.TemporaryDirectory(prefix="mahoro-mieru-loss-") as home, ExitStack() as stack:
-        fallback = Path(home, "fallback")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with ExitStack() as stack:
+        env = {}
         relay = Relay(pair[0])
         observed = stack.enter_context(serving(relay))
         entry = proxy(observed) | {
@@ -182,7 +177,6 @@ def run_faults(name, client, server, echo, *, require_close):
         with socks_tcp(client_mixed, LOCAL, echo) as stream:
             roundtrip(stream, b"new account after listener replacement")
         assert not relay.bad, relay.bad[:4]
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{name}: 160 KiB no-wait, lost OPEN, reordering, duplication, data loss, "
           "both profiled packet directions and account reload", flush=True)
 

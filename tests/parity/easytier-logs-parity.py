@@ -5,13 +5,11 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import json
-import os
 from pathlib import Path
 import re
 import runpy
 import subprocess
 import sys
-import tempfile
 import time
 
 
@@ -120,20 +118,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
     parser.add_argument("--build", type=Path, default=ROOT / "target/debug/mahoro")
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
     subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
     original = args.original.resolve()
-    with tempfile.TemporaryDirectory() as scratch:
-        fallback = Path(scratch, "fallback.jsonl")
-        os.environ["RUST_ANYTHING_FALLBACK_LOG"] = str(fallback)
-        for binary in (original, args.build, args.front_door):
-            if binary is not None:
-                binary = binary.resolve()
-                connectivity(original, binary)
-                retries(binary)
-                print(f"{binary}: startup, peer and connection events, level filtering, backoff, recovery and reload passed")
-        assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
+    for binary in (original, args.build):
+        if binary is not None:
+            binary = binary.resolve()
+            connectivity(original, binary)
+            retries(binary)
+            print(f"{binary}: startup, peer and connection events, level filtering, backoff, recovery and reload passed")
 
 
 if __name__ == "__main__":

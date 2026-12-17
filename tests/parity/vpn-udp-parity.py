@@ -125,11 +125,10 @@ def verify_deadline(label, ctl, mixed, header):
 def run_app(args, scope, flavor, binary, route, config, endpoints, limit, env, seed_tcp=None):
     directory = scope / f"{flavor}-{route}"
     directory.mkdir()
-    fallback = directory / "fallback.log"
     ctl, mixed = VPN["free_ports"](2)
     config = config | {"mixed-port": mixed}
     with VPN["daemon"](binary, json.dumps(config), ctl, mixed, home=directory,
-                       env=env | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+                       env=env):
         if seed_tcp is not None:
             def warmup():
                 with VPN["socks_tcp"](mixed, endpoints[0][0], seed_tcp) as stream:
@@ -148,7 +147,6 @@ def run_app(args, scope, flavor, binary, route, config, endpoints, limit, env, s
                     verify_window(label, ctl, mixed, header, receive, args.limit)
             for job in jobs:
                 job.result()
-    TAIL["assert_no_fallback"](fallback)
 
 
 def run_tailnet(args, scope, builds):
@@ -193,7 +191,7 @@ def run(args):
     TAIL["setup_network"]()
     os.umask(0o077)
     os.environ["MAHORO_PACKET_PROBE"] = "1"
-    builds = [(label, value.resolve(strict=True)) for label in ("original", "native", "front")
+    builds = [(label, value.resolve(strict=True)) for label in ("original", "native")
               if (value := getattr(args, label))]
     with tempfile.TemporaryDirectory(prefix="mahoro-vpn-udp-") as temp:
         scope = Path(temp)
@@ -211,14 +209,14 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("original", "native", "front", "openvpn-peer", "tailnet-peer", "headscale"):
+    for flag in ("original", "native", "openvpn-peer", "tailnet-peer", "headscale"):
         parser.add_argument(f"--{flag}", type=Path)
     parser.add_argument("--deadline", action="store_true",
                         help="Exercise real 60-second UDP idle deadlines instead of receive windows.")
     parser.add_argument("--limit", type=int, choices=[8192, 16384], default=16384)
     parser.add_argument("--in-namespace", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if not (args.original or args.native or args.front):
+    if not (args.original or args.native):
         parser.error("provide at least one executable")
     if not (args.openvpn_peer or args.tailnet_peer):
         parser.error("provide a local fixture")

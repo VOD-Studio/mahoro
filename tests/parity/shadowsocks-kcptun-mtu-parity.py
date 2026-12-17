@@ -3,7 +3,6 @@
 
 import argparse
 from contextlib import ExitStack
-import os
 from pathlib import Path
 import runpy
 import socketserver
@@ -72,10 +71,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=Path("reference/mihomo/bin/mihomo"))
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
     original = str(args.original.resolve())
-    os.environ.setdefault("RUST_ANYTHING_ORIGINAL", original)
     with ExitStack() as stack:
         tcp_echo = named["outbound"]["TcpEcho"]
         endpoints = (
@@ -85,7 +82,7 @@ def main():
         )
         for profile in PROFILES:
             verify(original, original, endpoints, 1, profile)
-        for binary in (args.build, args.front_door):
+        for binary in (args.build,):
             if binary:
                 candidate = str(binary.resolve())
                 for profile in PROFILES:

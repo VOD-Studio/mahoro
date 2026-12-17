@@ -12,7 +12,6 @@ import ssl
 import struct
 import subprocess
 import sys
-import tempfile
 import time
 
 
@@ -203,74 +202,71 @@ def compare(binary, port, dns_port, loopback_port):
         },
         "rules": ["MATCH,DIRECT"],
     }
-    with tempfile.TemporaryDirectory(prefix="mahoro-tun-fallback-") as fallback_dir:
-        fallback = Path(fallback_dir, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with socks["daemon"](binary, json.dumps(config), ctl, mixed, env=env):
-            reload(ctl, config, autodetect=False)
-            same_path(mixed, port, PREFIX_TARGET, b"B", b"B")
-            same_path(mixed, port, DEFAULT_TARGET, b"B", b"B")
-            same_path(mixed, port, TUN_TARGET, b"B", b"B")
-            same_path(mixed, port, V6_PREFIX_TARGET, b"B", b"B")
+    env = {}
+    with socks["daemon"](binary, json.dumps(config), ctl, mixed, env=env):
+        reload(ctl, config, autodetect=False)
+        same_path(mixed, port, PREFIX_TARGET, b"B", b"B")
+        same_path(mixed, port, DEFAULT_TARGET, b"B", b"B")
+        same_path(mixed, port, TUN_TARGET, b"B", b"B")
+        same_path(mixed, port, V6_PREFIX_TARGET, b"B", b"B")
 
-            reload(ctl, config, autodetect=True)
-            same_path(mixed, port, PREFIX_TARGET, b"A", b"A")
-            same_path(mixed, port, DEFAULT_TARGET, b"A", b"A")
-            same_path(mixed, port, TUN_TARGET, b"A", b"A")
-            same_path(mixed, port, V6_PREFIX_TARGET, b"A", b"A")
+        reload(ctl, config, autodetect=True)
+        same_path(mixed, port, PREFIX_TARGET, b"A", b"A")
+        same_path(mixed, port, DEFAULT_TARGET, b"A", b"A")
+        same_path(mixed, port, TUN_TARGET, b"A", b"A")
+        same_path(mixed, port, V6_PREFIX_TARGET, b"A", b"A")
 
-            reload(ctl, config, autodetect=True, interface="routeb")
-            same_path(mixed, port, PREFIX_TARGET, b"B", b"B")
-            same_path(mixed, port, V6_PREFIX_TARGET, b"B", b"B")
-            reload(ctl, config, autodetect=True)
-            dns["expect_answer"](ctl, "cold.test", DNS_ANSWERS["A"])
-            dns["expect_answer"](ctl, "warm.test", DNS_ANSWERS["A"])
-            dns["expect_answer"](ctl, "plain.test", DNS_ANSWERS["A"])
+        reload(ctl, config, autodetect=True, interface="routeb")
+        same_path(mixed, port, PREFIX_TARGET, b"B", b"B")
+        same_path(mixed, port, V6_PREFIX_TARGET, b"B", b"B")
+        reload(ctl, config, autodetect=True)
+        dns["expect_answer"](ctl, "cold.test", DNS_ANSWERS["A"])
+        dns["expect_answer"](ctl, "warm.test", DNS_ANSWERS["A"])
+        dns["expect_answer"](ctl, "plain.test", DNS_ANSWERS["A"])
 
-            default_via("routeb", "198.18.2.8")
-            deadline = time.monotonic() + 6
-            while tcp_probe(mixed, DEFAULT_TARGET, port) != b"Bprobe":
-                assert time.monotonic() < deadline, "default interface remained routea"
+        default_via("routeb", "198.18.2.8")
+        deadline = time.monotonic() + 6
+        while tcp_probe(mixed, DEFAULT_TARGET, port) != b"Bprobe":
+            assert time.monotonic() < deadline, "default interface remained routea"
+            time.sleep(0.2)
+        same_path(mixed, port, DEFAULT_TARGET, b"B", b"B")
+        same_path(mixed, port, PREFIX_TARGET, b"A", b"A")
+        same_path(mixed, port, TUN_TARGET, b"B", b"B")
+        dns["expect_answer"](ctl, "after-route.test", DNS_ANSWERS["B"])
+        dns["expect_answer"](ctl, "warm.test", DNS_ANSWERS["A"])
+
+        default_via("routeb", "198.18.2.8", "del")
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            try:
+                tcp_probe(mixed, DEFAULT_TARGET, port, refused=True)
+                break
+            except AssertionError:
                 time.sleep(0.2)
-            same_path(mixed, port, DEFAULT_TARGET, b"B", b"B")
-            same_path(mixed, port, PREFIX_TARGET, b"A", b"A")
-            same_path(mixed, port, TUN_TARGET, b"B", b"B")
-            dns["expect_answer"](ctl, "after-route.test", DNS_ANSWERS["B"])
-            dns["expect_answer"](ctl, "warm.test", DNS_ANSWERS["A"])
+        else:
+            raise AssertionError("default interface remained routeb after route removal")
+        udp_probe(mixed, DEFAULT_TARGET, port, refused=True)
+        same_path(mixed, port, PREFIX_TARGET, b"A", b"A")
+        same_path(mixed, loopback_port, "127.0.0.1", b"L", b"L")
 
-            default_via("routeb", "198.18.2.8", "del")
+        ip("-6", "route", "add", "default", "via", V6_PREFIX_TARGET, "dev", "routea")
+        try:
             deadline = time.monotonic() + 6
             while time.monotonic() < deadline:
                 try:
-                    tcp_probe(mixed, DEFAULT_TARGET, port, refused=True)
+                    same_path(mixed, port, V6_DEFAULT_TARGET, b"A", b"A")
                     break
-                except AssertionError:
+                except (AssertionError, OSError):
                     time.sleep(0.2)
             else:
-                raise AssertionError("default interface remained routeb after route removal")
-            udp_probe(mixed, DEFAULT_TARGET, port, refused=True)
-            same_path(mixed, port, PREFIX_TARGET, b"A", b"A")
-            same_path(mixed, loopback_port, "127.0.0.1", b"L", b"L")
-
-            ip("-6", "route", "add", "default", "via", V6_PREFIX_TARGET, "dev", "routea")
-            try:
-                deadline = time.monotonic() + 6
-                while time.monotonic() < deadline:
-                    try:
-                        same_path(mixed, port, V6_DEFAULT_TARGET, b"A", b"A")
-                        break
-                    except (AssertionError, OSError):
-                        time.sleep(0.2)
-                else:
-                    raise AssertionError("IPv6-only default did not select routea")
-                same_path(mixed, port, V6_PREFIX_TARGET, b"A", b"A")
-                reload(ctl, config, autodetect=True, enabled=False)
-                same_path(mixed, port, PREFIX_TARGET, b"B", b"B")
-                same_path(mixed, port, V6_PREFIX_TARGET, b"B", b"B")
-                same_path(mixed, port, V6_DEFAULT_TARGET, b"B", b"B")
-            finally:
-                ip("-6", "route", "del", "default", "via", V6_PREFIX_TARGET, "dev", "routea")
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+                raise AssertionError("IPv6-only default did not select routea")
+            same_path(mixed, port, V6_PREFIX_TARGET, b"A", b"A")
+            reload(ctl, config, autodetect=True, enabled=False)
+            same_path(mixed, port, PREFIX_TARGET, b"B", b"B")
+            same_path(mixed, port, V6_PREFIX_TARGET, b"B", b"B")
+            same_path(mixed, port, V6_DEFAULT_TARGET, b"B", b"B")
+        finally:
+            ip("-6", "route", "del", "default", "via", V6_PREFIX_TARGET, "dev", "routea")
     assert not device_open()
     print(f"{binary}: Linux TUN automatic TCP, UDP and DNS interface selection matched", flush=True)
 

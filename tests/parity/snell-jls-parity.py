@@ -9,7 +9,6 @@ import runpy
 import socket
 import socketserver
 import ssl
-import tempfile
 import threading
 import time
 
@@ -73,7 +72,7 @@ rules: ['IN-USER,alice,Alice', 'IN-USER,bob,Bob', 'MATCH,REJECT']
 listeners: {json.dumps(listeners)}
 """
     hellos = {}
-    with tempfile.TemporaryDirectory(prefix="mahoro-snell-jls-") as home, ExitStack() as taps:
+    with ExitStack() as taps:
         captures = {}
         if fingerprints:
             probe = runpy.run_path(str(CASES / "vmess-tlsmirror-fingerprint-parity.py"))
@@ -88,8 +87,7 @@ proxies: {json.dumps(proxies)}
 proxy-groups: [{{name: Choose, type: select, proxies: [V3, V6, WrongPassword]}}]
 rules: ['MATCH,Choose']
 """
-        fallback = Path(home, "fallback")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         with (daemon(server, relay_config, ctl, mixed, env=env),
               daemon(client, client_config, client_ctl, client_mixed, env=env)):
             for name, version, _, user, _, _ in cases:
@@ -142,7 +140,6 @@ rules: ['MATCH,Choose']
                 assert time.monotonic() - start >= 0.65, "fallback data exceeded the configured bit rate"
             print(f"{client} -> {server}: wrong credential rejected, TLS fallback and rate limit passed",
                   flush=True)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
     return hellos
 
 
@@ -150,7 +147,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--fingerprints", action="store_true", help="compare authenticated browser ClientHellos")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
@@ -165,7 +161,7 @@ def main():
         case = (cover, echo_tcp, echo_udp)
         options = {"fingerprints": args.fingerprints}
         expected = verify(original, original, *case, reference_client=True, **options)
-        for binary in (args.build, args.front_door):
+        for binary in (args.build,):
             if binary:
                 binary = str(Path(binary).resolve())
                 actual = verify(original, binary, *case, reference_client=True, **options)

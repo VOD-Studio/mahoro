@@ -122,10 +122,9 @@ class ControllerChecks:
         self.count += 1
 
 
-def verify(device, binary, home, upstream, ui_port, *, front_door, embedded=True):
+def verify(device, binary, home, upstream, ui_port, *, embedded=True):
     directory = home / (binary.name + "-config")
     device.shell("mkdir", directory)
-    fallback = directory / "fallback.log" if front_door else None
     remote_ctl, mixed = controller["free_ports"](2)
     with ExitStack() as stack:
         ctl = int(device.adb("forward", "tcp:0", f"tcp:{remote_ctl}").stdout)
@@ -141,7 +140,7 @@ def verify(device, binary, home, upstream, ui_port, *, front_door, embedded=True
                 **base, "external-ui": "ui", "external-ui-name": "panel",
                 "external-ui-url": f"http://{LOOPBACK}:{ui_port}/archive",
             }
-            with daemon(device, binary, directory, config(mixed, **settings), ctl, remote_ctl, mixed, fallback):
+            with daemon(device, binary, directory, config(mixed, **settings), ctl, remote_ctl, mixed):
                 # Wait for the initial panel to become visible if startup provisioning is asynchronous.
                 for _ in range(100):
                     if request(ctl, "GET", "/ui/panel/", auth=None)[0] == 200:
@@ -150,19 +149,17 @@ def verify(device, binary, home, upstream, ui_port, *, front_door, embedded=True
                 checks.verify_embedded(upstream)
             with daemon(device, binary, directory,
                         config(mixed, **base, **{"external-doh-server": "/configs/geo"}),
-                        ctl, remote_ctl, mixed, fallback):
+                        ctl, remote_ctl, mixed):
                 for path in ("/configs/geo", "/configs/geo/nested"):
                     checks.check("GET", path, 500, "DNS section is disabled", auth=None)
                 checks.check("GET", "/configs/missing", 401, UNAUTHORIZED, auth=None)
                 checks.check("GET", "/rules/missing", 404, NOT_FOUND)
         else:
-            with daemon(device, binary, directory, config(mixed, **base), ctl, remote_ctl, mixed, None):
+            with daemon(device, binary, directory, config(mixed, **base), ctl, remote_ctl, mixed):
                 checks.check("PATCH", "/configs", 204, NO_BODY, data={"mode": "global"})
                 assert checks.check("GET", "/configs", 200)["mode"] == "global"
                 checks.check("PUT", "/configs", 400, {"message": "Body invalid"}, data="{")
                 checks.check("GET", "/restart", 405, NO_BODY)
-        if fallback:
-            assert not device.shell("cat", fallback)
     print(f"{binary.name}: passed {checks.count} {'embedded' if embedded else 'standalone'} controller checks", flush=True)
 
 
@@ -171,13 +168,12 @@ def main():
     parser.add_argument("--serial", required=True)
     parser.add_argument("--original", type=Path)
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--original-standalone", type=Path)
     parser.add_argument("--build-standalone", type=Path)
     args = parser.parse_args()
     binaries = (
         (args.original, "reference", True), (args.build, "mahoro", True),
-        (args.front_door, "front-door", True), (args.original_standalone, "reference-standalone", False),
+        (args.original_standalone, "reference-standalone", False),
         (args.build_standalone, "mahoro-standalone", False),
     )
     if not any(binary for binary, _, _ in binaries):
@@ -200,7 +196,7 @@ def main():
                 remote = home / name
                 device.adb("push", binary.resolve(), remote)
                 device.shell("chmod", "700", remote)
-                verify(device, remote, home, upstream, ui_port, embedded=embedded, front_door=name == "front-door")
+                verify(device, remote, home, upstream, ui_port, embedded=embedded)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,6 @@ while the flow is open and after the daemon exits.
 """
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -213,7 +212,7 @@ def config(mixed, address, port, case, cert):
 
 
 def environment(binary, original, directory, cert):
-    env = {"RUST_ANYTHING_FALLBACK_LOG": str(Path(directory, "fallback.log")), "SKIP_SYSTEM_IPV6_CHECK": "true"}
+    env = {"SKIP_SYSTEM_IPV6_CHECK": "true"}
     if binary == original and cert:
         # The pinned outbound snapshots its root pool before the daemon installs inline CAs.
         ca_file = Path(directory, "ca.pem")
@@ -264,8 +263,6 @@ def exercise(binary, original, peer_binary, address, mode, case):
             "rules after exit": firewall(port),
             "exit flags": sorted({(s["flags"], s["ttl"]) for s in sniffer.segments if s["outbound"]}),
         }
-        fallback = Path(directory, "fallback.log")
-        assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
     report["sessions"] = len(events)
     assert report["sessions"] == (1 + reconnect if expected_ok else 0), events
     if expected_ok:
@@ -288,8 +285,6 @@ def exercise_unprivileged(binary, original):
             assert (status, info["type"], info["udp"]) == (200, "Hysteria", True), info
             with tcp(mixed, "echo.example", accepted=False):
                 pass
-        fallback = Path(directory, "fallback.log")
-        assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
         result = {}
         for case in ("plain", "obfs"):
             path = Path(directory, f"{case}.yaml")

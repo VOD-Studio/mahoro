@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare REALITY client and server across mihomo, mahoro, and Front Door."""
+"""Compare REALITY client and server across Mihomo and Mahoro."""
 
 import argparse
 import base64
@@ -40,7 +40,6 @@ tls_roundtrip = vision["tls_roundtrip"]
 plain_roundtrip = vision["plain_roundtrip"]
 banner_roundtrip = vision["banner_roundtrip"]
 xudp_roundtrip = vision["xudp_roundtrip"]
-check_fallback_empty = vision["check_fallback_empty"]
 bin_label = vision["bin_label"]
 
 LOOPBACK = "127.0.0.1"
@@ -560,10 +559,6 @@ def exercise_pair(
         stack.callback(sub_srv.shutdown)
         stack.callback(sub_srv.server_close)
 
-        srv_dir = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        cli_dir = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        srv_fb = srv_dir / "fallback.jsonl"
-        cli_fb = cli_dir / "fallback.jsonl"
         initial_srv_cfg = build_server_cfg([SID1, ""])
 
         proxies = [
@@ -807,8 +802,8 @@ def exercise_pair(
             "rules": ["MATCH,PROXY"],
         }
 
-        srv_env = {"RUST_ANYTHING_FALLBACK_LOG": str(srv_fb)}
-        cli_env = {"RUST_ANYTHING_FALLBACK_LOG": str(cli_fb)}
+        srv_env = {}
+        cli_env = {}
 
         stack.enter_context(
             daemon(server_bin, json.dumps(initial_srv_cfg), srv_ctl, srv_mixed, env=srv_env)
@@ -899,13 +894,10 @@ def exercise_pair(
         expect_proxy_failure(cli_mixed, ports_map["plain"])
         select("vless-vis-sid2")
         small_tcp_roundtrip(cli_mixed, LOOPBACK, ports_map["plain"], b"after-hot-reload-sid2")
-
-        check_fallback_empty(srv_fb, f"{label} server")
-        check_fallback_empty(cli_fb, f"{label} client")
     print(f"PASS pair: {label}", flush=True)
 
 
-def run_config_test_matrix(ref_bin, mahoro_bin, front_door_bin, priv1, pub1):
+def run_config_test_matrix(ref_bin, mahoro_bin, priv1, pub1):
     cases = [
         ("vless_valid", True, {
             "proxies": [{
@@ -993,11 +985,9 @@ def run_config_test_matrix(ref_bin, mahoro_bin, front_door_bin, priv1, pub1):
         for name, expect_ok, cfg in cases:
             cfg_path = d / f"{name}.yaml"
             cfg_path.write_text(json.dumps(cfg))
-            for b in (ref_bin, mahoro_bin, front_door_bin):
+            for b in (ref_bin, mahoro_bin):
                 label = bin_label(b, ref_bin)
-                fb = d / f"{name}-{label}.jsonl"
                 env = os.environ.copy()
-                env["RUST_ANYTHING_FALLBACK_LOG"] = str(fb)
                 r = subprocess.run(
                     [str(b), "-d", str(d), "-f", str(cfg_path), "-t"],
                     env=env,
@@ -1010,8 +1000,6 @@ def run_config_test_matrix(ref_bin, mahoro_bin, front_door_bin, priv1, pub1):
                     f"-t mismatch {name} on {label}: expected ok={expect_ok}, got rc={r.returncode} "
                     f"out={r.stdout!r} err={r.stderr!r}"
                 )
-                if b == front_door_bin and expect_ok:
-                    check_fallback_empty(fb, f"-t {name}")
                 checked += 1
     print(f"PASS -t matrix: {checked} checks", flush=True)
 
@@ -1020,12 +1008,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--ref", default=str(REPO / "reference/mihomo/bin/mihomo"))
     parser.add_argument("--mahoro", default=str(REPO / "target/debug/mahoro"))
-    parser.add_argument("--front-door", default=str(REPO / "rust/app/target/debug/mihomo"))
     args = parser.parse_args()
 
     ref_bin = Path(args.ref).resolve()
     mahoro_bin = Path(args.mahoro).resolve()
-    front_door_bin = Path(args.front_door).resolve()
 
     priv1, pub1 = generate_reality_keypair(mahoro_bin)
     priv2, pub2 = generate_reality_keypair(ref_bin)
@@ -1056,9 +1042,6 @@ def main():
                 (mahoro_bin, ref_bin, "mahoro(client) -> mihomo(server)"),
                 (ref_bin, mahoro_bin, "mihomo(client) -> mahoro(server)"),
                 (mahoro_bin, mahoro_bin, "mahoro(client) -> mahoro(server)"),
-                (front_door_bin, ref_bin, "front_door(client) -> mihomo(server)"),
-                (ref_bin, front_door_bin, "mihomo(client) -> front_door(server)"),
-                (front_door_bin, front_door_bin, "front_door(client) -> front_door(server)"),
                 (ref_bin, ref_bin, "mihomo(client) -> mihomo(server)"),
             ]
             for c_bin, s_bin, label in pairs:
@@ -1077,7 +1060,7 @@ def main():
                     go_probe_bin=go_probe_bin,
                 )
 
-        run_config_test_matrix(ref_bin, mahoro_bin, front_door_bin, priv1, pub1)
+        run_config_test_matrix(ref_bin, mahoro_bin, priv1, pub1)
     print("ALL REALITY PARITY CHECKS PASSED", flush=True)
 
 

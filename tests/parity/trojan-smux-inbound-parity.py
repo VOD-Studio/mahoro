@@ -81,81 +81,78 @@ listeners: {json.dumps(listeners)}
     unused = target("0.0.0.0", 0)
     remote_tcp = target(LOOPBACK, tcp)
     remote_udp = target(LOOPBACK, udp)
-    with tempfile.TemporaryDirectory(prefix="mahoro-trojan-smux-") as directory:
-        fallback = Path(directory, "fallback.log")
-        with daemon(binary, config, ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            status, _, response = trojan["request"](ctl, "PUT", "/configs", {"payload": config})
-            assert status == 204, response
-            for name, port in (("Raw", raw), ("WebSocket", framed), ("Grpc", gun)):
-                with ExitStack() as channels:
-                    relay = None
-                    client_port = port
-                    if port == gun:
-                        relay, client_port = channels.enter_context(grpc["probe"](executable, port, "MuxService", False, ""))
-                    physical = channels.enter_context(trojan["connect"](client_port))
-                    wire = physical
-                    if port == framed:
-                        ws["upgrade"](physical, "/bridge", framed=True)
-                        wire = ws["WebSocket"](physical)
-                    trojan["handshake"](wire, "local", unused, command=127)
-                    session = Session(wire)
-                    session.send(NOP, 0)
-                    session.open(3, 1, remote_tcp)
-                    session.open(5, 1, remote_tcp)
-                    session.open(7, 3, remote_udp)
-                    session.send(PSH, 5, b"second")
-                    session.send(PSH, 3, b"first")
-                    assert session.receive_data(3, 6) == b"Tfirst"
-                    assert session.receive_data(5, 7) == b"Tsecond"
-                    session.send(PSH, 7, trojan["datagram"](remote_udp, b"udp"))
-                    size = len(remote_udp) + 4 + 6
-                    response = session.receive_data(7, size)
-                    assert response.startswith(remote_udp + b"\0\x06\r\nU") and response.endswith(b"udp"), response
+    with daemon(binary, config, ctl, mixed):
+        status, _, response = trojan["request"](ctl, "PUT", "/configs", {"payload": config})
+        assert status == 204, response
+        for name, port in (("Raw", raw), ("WebSocket", framed), ("Grpc", gun)):
+            with ExitStack() as channels:
+                relay = None
+                client_port = port
+                if port == gun:
+                    relay, client_port = channels.enter_context(grpc["probe"](executable, port, "MuxService", False, ""))
+                physical = channels.enter_context(trojan["connect"](client_port))
+                wire = physical
+                if port == framed:
+                    ws["upgrade"](physical, "/bridge", framed=True)
+                    wire = ws["WebSocket"](physical)
+                trojan["handshake"](wire, "local", unused, command=127)
+                session = Session(wire)
+                session.send(NOP, 0)
+                session.open(3, 1, remote_tcp)
+                session.open(5, 1, remote_tcp)
+                session.open(7, 3, remote_udp)
+                session.send(PSH, 5, b"second")
+                session.send(PSH, 3, b"first")
+                assert session.receive_data(3, 6) == b"Tfirst"
+                assert session.receive_data(5, 7) == b"Tsecond"
+                session.send(PSH, 7, trojan["datagram"](remote_udp, b"udp"))
+                size = len(remote_udp) + 4 + 6
+                response = session.receive_data(7, size)
+                assert response.startswith(remote_udp + b"\0\x06\r\nU") and response.endswith(b"udp"), response
 
-                    status, _, info = trojan["request"](ctl, "GET", "/connections")
-                    assert status == 200, info
-                    source = physical.getsockname()[1]
-                    if relay is not None:
-                        event = grpc["h2"]["read_event"](relay)
-                        assert event["event"] == "transport", event
-                        source = event["port"]
-                    entries = [row for row in info["connections"]
-                               if row["metadata"]["sourcePort"] == str(source)]
-                    assert sorted(row["metadata"]["network"] for row in entries) == ["tcp", "tcp", "udp"], entries
-                    for row in entries:
-                        meta = row["metadata"]
-                        assert (meta["type"], meta["inboundName"], meta["inboundPort"], meta["inboundUser"]) == (
-                            "Trojan", name, str(port), "mux",
-                        ), row
-                        assert row["chains"] == ["DIRECT"] and row["rule"] == "InUser", row
-
-                    session.send(FIN, 3)
-                    session.wait_closed(3)
-                    session.open(9, 127, unused)
-                    session.wait_closed(9)
-                    session.send(PSH, 5, b"still open")
-                    assert session.receive_data(5, 11) == b"Tstill open"
-                    session.open(11, 1, remote_tcp)
-                    payload = b"abcd" * 16384
-                    for offset in range(0, len(payload), 32768):
-                        session.send(PSH, 11, payload[offset:offset + 32768])
-                    merged = bytearray()
-                    while len(merged) < len(payload):
-                        session.recv()
-                        merged.extend(session.data[11].replace(b"T", b""))
-                        session.data[11].clear()
-                    assert merged == payload
-                for _ in range(100):
-                    _, _, info = trojan["request"](ctl, "GET", "/connections")
-                    entries = [row for row in info["connections"] or [] if row["metadata"]["inboundName"] == name]
-                    if not any(row["metadata"]["network"] == "tcp" for row in entries):
-                        break
-                    time.sleep(0.01)
-                else:
-                    raise AssertionError(info["connections"])
+                status, _, info = trojan["request"](ctl, "GET", "/connections")
+                assert status == 200, info
+                source = physical.getsockname()[1]
+                if relay is not None:
+                    event = grpc["h2"]["read_event"](relay)
+                    assert event["event"] == "transport", event
+                    source = event["port"]
+                entries = [row for row in info["connections"]
+                           if row["metadata"]["sourcePort"] == str(source)]
+                assert sorted(row["metadata"]["network"] for row in entries) == ["tcp", "tcp", "udp"], entries
                 for row in entries:
-                    assert trojan["request"](ctl, "DELETE", "/connections/" + row["id"])[0] == 204
-        assert not fallback.exists() or not fallback.read_bytes(), binary
+                    meta = row["metadata"]
+                    assert (meta["type"], meta["inboundName"], meta["inboundPort"], meta["inboundUser"]) == (
+                        "Trojan", name, str(port), "mux",
+                    ), row
+                    assert row["chains"] == ["DIRECT"] and row["rule"] == "InUser", row
+
+                session.send(FIN, 3)
+                session.wait_closed(3)
+                session.open(9, 127, unused)
+                session.wait_closed(9)
+                session.send(PSH, 5, b"still open")
+                assert session.receive_data(5, 11) == b"Tstill open"
+                session.open(11, 1, remote_tcp)
+                payload = b"abcd" * 16384
+                for offset in range(0, len(payload), 32768):
+                    session.send(PSH, 11, payload[offset:offset + 32768])
+                merged = bytearray()
+                while len(merged) < len(payload):
+                    session.recv()
+                    merged.extend(session.data[11].replace(b"T", b""))
+                    session.data[11].clear()
+                assert merged == payload
+            for _ in range(100):
+                _, _, info = trojan["request"](ctl, "GET", "/connections")
+                entries = [row for row in info["connections"] or [] if row["metadata"]["inboundName"] == name]
+                if not any(row["metadata"]["network"] == "tcp" for row in entries):
+                    break
+                time.sleep(0.01)
+            else:
+                raise AssertionError(info["connections"])
+            for row in entries:
+                assert trojan["request"](ctl, "DELETE", "/connections/" + row["id"])[0] == 204
     print(f"{binary}: Trojan smux TCP, UDP, routing, stream isolation and teardown passed", flush=True)
 
 
@@ -163,7 +160,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     with ExitStack() as stack:
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-trojan-smux-")))
@@ -176,7 +172,7 @@ def main():
         udp_server.tag = b"U"
         tcp = stack.enter_context(serving(tcp_server))
         udp = stack.enter_context(serving(udp_server))
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary:
                 exercise(str(Path(binary).resolve()), executable, tcp, udp)
 

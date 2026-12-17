@@ -6,7 +6,6 @@ from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
 import runpy
-import socket
 import socketserver
 import struct
 import subprocess

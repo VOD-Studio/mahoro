@@ -122,9 +122,8 @@ rules: ["MATCH,Route"]
 """
     fixtures = {"server.pem": cert.read_bytes(), "server.key": key.read_bytes()}
     client_fixtures = {"client.pem": client_cert.read_bytes(), "client.key": client_key.read_bytes()}
-    with tempfile.TemporaryDirectory(prefix="mahoro-shadowtls-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with ExitStack() as stack:
+        env = {}
         stack.enter_context(daemon(server, config, ctl, mixed, fixtures, env=env))
         stack.enter_context(daemon(client, client_config, client_ctl, client_mixed, client_fixtures, env=env))
         for name in carriers:
@@ -145,7 +144,6 @@ rules: ["MATCH,Route"]
         verify_pipeline(pipeline, tcp)
         trojan["tunnel"]["closed"](missing)
         trojan["tunnel"]["closed"](conflict)
-        assert not fallback.exists() or not fallback.read_bytes(), (client, server)
     print(f"{client} -> {server}: ShadowTLS v1 TCP, WebSocket, HTTPUpgrade, gRPC, UDP, mTLS and pipelined records passed",
           flush=True)
 
@@ -170,7 +168,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
@@ -183,7 +180,7 @@ def main():
         scripted = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), ScriptedServer)))
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), h2["shared"]["TcpEcho"])))
         udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), h2["vmess"]["Echo"])))
-        for binary in (original,) if args.reference_only else (original, args.build, args.front_door):
+        for binary in (original,) if args.reference_only else (original, args.build):
             if binary:
                 binary = str(Path(binary).resolve())
                 exercise(original, binary, cover, mutual, client_identity, scripted, tcp, udp)

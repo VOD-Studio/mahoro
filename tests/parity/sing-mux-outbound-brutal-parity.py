@@ -112,14 +112,13 @@ def exercise(client_binary, server_binary, ports, files, directory, shim, scenar
     tcp, udp, eof = ports
     padding = scenario == "success"
     accepted = scenario != "disabled"
-    fallback = directory / "fallback.log"
     client_rates = directory / "client-sockopt.log"
     server_rates = directory / "server-sockopt.log"
     client_rates.unlink(missing_ok=True)
     server_rates.unlink(missing_ok=True)
     server = configuration(server_mixed, listeners, client=False, padding=padding, accepted=accepted)
-    client_env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-    server_env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    client_env = {}
+    server_env = {}
     if scenario == "success" and rust_client:
         client_env.update({"LD_PRELOAD": str(shim), "MAHORO_BRUTAL_SOCKOPT_LOG": str(client_rates),
                            "MAHORO_BRUTAL_REJECT_RATE": "500000"})
@@ -148,7 +147,6 @@ def exercise(client_binary, server_binary, ports, files, directory, shim, scenar
                     wait_for_error(log, previous, expected)
                 assert not flows(server_ctl), flows(server_ctl)
             print(f"{client_binary} -> {server_binary}: TCP Brutal {protocol} {scenario} passed", flush=True)
-    assert not fallback.exists() or not fallback.read_bytes(), (client_binary, server_binary)
     if scenario == "success" and rust_client:
         assert Counter(client_rates.read_text().splitlines()) == {"1250000 20": 4, "500000 20": 2}
     if scenario == "success" and rust_server:
@@ -159,12 +157,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original, build = (str(Path(value).resolve()) for value in (args.original, args.build))
     binaries = [original, build]
-    if args.front_door:
-        binaries.append(str(Path(args.front_door).resolve()))
     with ExitStack() as stack:
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-outbound-brutal-")))
         shim = directory / "sockopt.so"

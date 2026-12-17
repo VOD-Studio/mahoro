@@ -47,8 +47,7 @@ def expect_probes(events, connection_ports, attempt, started):
 
 
 def run(binary, protocol, peer_binary, certificate, key, verify_retirement):
-    with tempfile.TemporaryDirectory(prefix="mahoro-trusttunnel-health-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
+    with ExitStack() as stack:
         peer = stack.enter_context(subprocess.Popen(
             [peer_binary, str(certificate), str(key), protocol],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
@@ -74,7 +73,7 @@ def run(binary, protocol, peer_binary, certificate, key, verify_retirement):
             "rules": ["DST-PORT,14001,Passive", "MATCH,Active"],
         }
         stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed, env={
-            "RUST_ANYTHING_FALLBACK_LOG": str(fallback), "SSL_CERT_FILE": str(certificate),
+            "SSL_CERT_FILE": str(certificate),
         }))
         deadline = time.monotonic() + 5
         while True:
@@ -114,7 +113,6 @@ def run(binary, protocol, peer_binary, certificate, key, verify_retirement):
         assert status == 204, status
         if verify_retirement:
             expect_quiet(events, 7.3)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     retirement = ", and retirement on reload" if verify_retirement else ""
     print(f"{binary}: {protocol} lazy, reset, per-carrier, unsuccessful response, redial{retirement} passed", flush=True)
 
@@ -124,9 +122,8 @@ def main():
     parser.add_argument("--peer", required=True, help="built fixtures/trusttunnel-health-peer.go")
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
-    binaries = [str(Path(binary).resolve()) for binary in (args.original, args.build, args.front_door) if binary]
+    binaries = [str(Path(binary).resolve()) for binary in (args.original, args.build) if binary]
     with tempfile.TemporaryDirectory(prefix="mahoro-trusttunnel-health-cert-") as directory:
         cert, key, _ = cases["vision"]["make_cert"](directory, "server", cn=SERVER, san=f"DNS:{SERVER}")
         with ThreadPoolExecutor(max_workers=2 * len(binaries)) as executor:

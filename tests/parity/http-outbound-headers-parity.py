@@ -83,14 +83,6 @@ def config(mixed, upstream, options, *, level="warning"):
     })
 
 
-def fallback_env(fallback):
-    return {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-
-
-def assert_native(fallback):
-    assert not fallback.exists() or not fallback.read_bytes(), fallback
-
-
 def verify_wire(binary, case, home):
     label, options, overrides = case
     with ExitStack() as stack:
@@ -100,9 +92,7 @@ def verify_wire(binary, case, home):
         upstream = stack.enter_context(serving(relay))
         ctl, mixed, destination = free_ports(3)
         address = f"{LOOPBACK}:{destination}"
-        fallback = home / "fallback.log"
-        stack.enter_context(daemon(binary, config(mixed, upstream, options, level="debug"), ctl, mixed, home=home,
-                                   env=fallback_env(fallback)))
+        stack.enter_context(daemon(binary, config(mixed, upstream, options, level="debug"), ctl, mixed, home=home))
         deadline = time.monotonic() + 2
         while True:
             with proxy_client(mixed, destination, "socks5") as stream:
@@ -122,7 +112,6 @@ def verify_wire(binary, case, home):
             **overrides,
         }
         assert fields == sorted(expected.items()), (label, fields, expected)
-        assert_native(fallback)
 
 
 def verify_config(binary, case, home):
@@ -130,8 +119,7 @@ def verify_config(binary, case, home):
     path = home / "config.yaml"
     data = config(0, 9, {"headers": options}).encode()
     path.write_bytes(data)
-    fallback = home / "fallback.log"
-    env = {**os.environ, **fallback_env(fallback)}
+    env = os.environ
     for source, args, stdin in (
         ("file", ["-f", path], None),
         ("stdin", ["-f", "-"], data),
@@ -146,16 +134,14 @@ def verify_config(binary, case, home):
             messages = [json.loads(line.split(" msg=", 1)[1]) for line in log.splitlines()
                         if " level=error " in line]
             assert result.returncode == 1 and messages == [error], (label, source, log)
-        assert_native(fallback)
 
 
 def verify_rejection(binary, headers, diagnostic, home):
     ctl, mixed, destination = free_ports(3)
-    fallback = home / "fallback.log"
     with socket.create_server((LOOPBACK, 0)) as upstream:
         upstream_port = upstream.getsockname()[1]
         with daemon(binary, config(mixed, upstream_port, {"headers": headers}, level="debug"),
-                    ctl, mixed, home=home, env=fallback_env(fallback)):
+                    ctl, mixed, home=home):
             with proxy_client(mixed, destination, "socks5"):
                 deadline = time.monotonic() + 2
                 while True:
@@ -172,17 +158,14 @@ def verify_rejection(binary, headers, diagnostic, home):
             else:
                 stream.close()
                 raise AssertionError("invalid HTTP headers reached the upstream listener")
-            assert_native(fallback)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, required=True)
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
-    for label, binary in (("pinned", args.original), ("native", args.build),
-                          ("Front Door", args.front_door)):
+    for label, binary in (("pinned", args.original), ("native", args.build)):
         if binary is None:
             continue
         with tempfile.TemporaryDirectory(prefix="mahoro-http-connect-headers-") as directory:

@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 import runpy
 import socketserver
-import tempfile
 import time
 
 
@@ -102,9 +101,8 @@ def verify(binary, original, first, second, udp, kcp_flag):
                      "cipher": CIPHER, "password": PASSWORD}],
         "rules": ["MATCH,Relay"],
     }
-    with tempfile.TemporaryDirectory(prefix="mahoro-embedded-ss-mux-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with ExitStack() as stack:
+        env = {}
         stack.enter_context(daemon(binary, json.dumps(server), server_ctl, server_mixed, env=env))
         stack.enter_context(daemon(original, json.dumps(client), client_ctl, client_mixed, env=env))
         if kcp_flag:
@@ -114,7 +112,6 @@ def verify(binary, original, first, second, udp, kcp_flag):
         else:
             verify_mux(stack, server_ctl, client_mixed, first, second, udp)
             result = "carried two VMess Mux TCP children and a UDP session"
-        assert not fallback.exists() or not fallback.read_bytes(), "unexpected Front Door fallback"
     print(f"{binary}: embedded {CIPHER} {result}", flush=True)
 
 
@@ -122,7 +119,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--kcp-flag", action="store_true",
                         help="verify ordinary TCP with the embedded listener's KCP flag enabled")
     args = parser.parse_args()
@@ -134,7 +130,7 @@ def main():
         for peer, tag in zip(peers, (b"A", b"B", b"U"), strict=True):
             peer.tag = tag
         ports = [stack.enter_context(serving(peer)) for peer in peers]
-        for binary in (original, args.build, args.front_door):
+        for binary in (original, args.build):
             if binary:
                 verify(str(Path(binary).resolve()), original, *ports, args.kcp_flag)
 

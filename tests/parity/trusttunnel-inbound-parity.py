@@ -208,7 +208,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     parser.add_argument("--limit", type=int, choices=(8192, 16384), default=16384)
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
@@ -226,7 +225,7 @@ def main():
         ]
         dest6 = stack.enter_context(serving(udp["UdpServerV6"](("::1", 0), udp["DatagramPeer"])))
         for implementation, candidate in [
-            ("reference", original), ("native", args.build), ("front-door", args.front_door),
+            ("reference", original), ("native", args.build),
         ]:
             if not candidate:
                 continue
@@ -244,17 +243,15 @@ def main():
             }
             if implementation != "reference":
                 config["listeners"][0]["network"] = ["TCP"]
-            fallback = folder / f"{implementation}.fallback"
             with daemon(binary, json.dumps(config), control, mixed, {
                 "cert.pem": cert.read_bytes(), "key.pem": key.read_bytes(),
-            }, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+            }):
                 tcp["assert_pinned_tls"](port, cert)
                 wait_for_route(port, cert, banner)
                 check_http2_settings(port, cert)
                 exercise_http1(port, control, config, cert, echo, banner, echo6, dest4, dest6, args.limit)
                 tcp["exercise"](original, control, port, echo, banner, echo6, cert)
                 udp_cases["exercise"](original, port, dest4, alternate, dest6, cert, args.limit)
-            assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
             print(f"{binary}: named TrustTunnel TCP listener passed HTTP/1 and HTTP/2 parity", flush=True)
 
 

@@ -156,12 +156,11 @@ def check_http2(binary, directory, executable, backend, endpoint, env, cert, key
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
-    parser.add_argument("--build", default="rust/app/target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
+    parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
     reference = str(Path(args.original).resolve())
-    binaries = [reference] if args.reference_only else [reference, args.build, args.front_door]
+    binaries = [reference] if args.reference_only else [reference, args.build]
     with tempfile.TemporaryDirectory(prefix="sudoku-wire-authority-") as temp, ExitStack() as stack:
         directory = Path(temp)
         ca, cert, key = tls["certificates"](directory)
@@ -183,10 +182,9 @@ def main():
             binary = str(Path(binary).resolve())
             work = directory / str(index)
             work.mkdir()
-            fallback = work / "fallback"
             env = carrier["PROXY_ENV"] | {
                 "SSL_CERT_FILE": str(ca), "DISABLE_SYSTEM_CA": "false", "DISABLE_EMBED_CA": "true",
-                "RUST_ANYTHING_FALLBACK_LOG": str(fallback),
+
             }
             for mode in ("stream", "poll"):
                 for host in (PERCENT_HOST, *INVALID_HOSTS):
@@ -197,7 +195,6 @@ def main():
                                 redirected=redirected, via_proxy=via_proxy)
                 check_connect(binary, backend, endpoint, env, cert, key, host)
                 check_http2(binary, work, relay_executable, backend, endpoint, env, cert, key, host)
-            assert not fallback.exists() or not fallback.read_bytes(), fallback
 
 
 if __name__ == "__main__":

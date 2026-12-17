@@ -137,12 +137,12 @@ def run(label, binary, owner=None, *, automatic=False):
         assert not profile["ipv6"] and not profile["tun"]["inet6-address"]
     with tempfile.TemporaryDirectory(prefix="mahoro-utun-") as directory:
         home = Path(directory)
-        config, log, fallback = home / "config.json", home / "daemon.log", home / "fallback.log"
+        config, log = home / "config.json", home / "daemon.log"
         config.write_text(json.dumps(profile))
         with log.open("w") as output:
             process = subprocess.Popen(
                 [binary, "-d", home, "-f", config], stdout=output, stderr=subprocess.STDOUT,
-                pass_fds=(fd,) if owner else (), env=dict(os.environ, RUST_ANYTHING_FALLBACK_LOG=str(fallback)),
+                pass_fds=(fd,) if owner else (), env=dict(os.environ, ),
             )
 
         def ready():
@@ -183,7 +183,6 @@ def run(label, binary, owner=None, *, automatic=False):
             if automatic:
                 for dst, expected in previous.items():
                     assert route_interface(dst) == expected, dst
-            assert not fallback.exists() or not fallback.read_bytes(), "Front Door used its fallback"
         except Exception:
             print(log.read_text(), file=sys.stderr, flush=True)
             raise
@@ -204,14 +203,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, required=True)
     parser.add_argument("--build", type=Path, required=True)
-    parser.add_argument("--front-door", type=Path, required=True)
     args = parser.parse_args()
     if sys.platform != "darwin" or os.geteuid() != 0:
         raise SystemExit("requires a disposable macOS runner and sudo")
     current = command("/sbin/ifconfig", "-a")
     if "198.19.253." in current:
         raise SystemExit("test subnet is already in use")
-    binaries = [("go", args.original), ("native", args.build), ("front", args.front_door)]
+    binaries = [("go", args.original), ("native", args.build)]
     for label, binary in binaries:
         run(label, binary.resolve())
     for label, binary in binaries:

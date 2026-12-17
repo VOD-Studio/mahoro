@@ -36,7 +36,7 @@ def process_executable():
     return Path(os.fsdecode(buffer.value))
 
 
-def verify(binary, tcp, udp, *, front_door):
+def verify(binary, tcp, udp):
     executable = process_executable()
     print(f"Checking {executable} (launcher {sys.executable})", flush=True)
     identity = (executable.name, str(executable), 0)
@@ -44,8 +44,7 @@ def verify(binary, tcp, udp, *, front_door):
     ctl, mixed = free_ports(2)
     count = 0
     with tempfile.TemporaryDirectory(prefix="mahoro-process-bsd-") as directory:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if front_door else None
+        env = None
         uid_rule = "UID,0,REJECT"
         path = Path(directory, "config.yaml")
         for fields, location in (
@@ -96,8 +95,6 @@ def verify(binary, tcp, udp, *, front_door):
                     assert status == 204, details
                     exchange(ctl, mixed, tcp, udp, expected, rule, listen=listen)
                     count += 2
-        if front_door:
-            assert not fallback.read_bytes()
     print(f"{binary}: passed {count} {platform.system()} process routing cases", flush=True)
 
 
@@ -105,7 +102,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, required=True)
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
     if platform.system() not in ("Darwin", "FreeBSD"):
         parser.error("run on macOS or FreeBSD with native binaries")
@@ -113,9 +109,9 @@ def main():
         local = (LOOPBACK, 0)
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer(local, process["TcpEcho"])))
         udp = stack.enter_context(serving(socketserver.UDPServer(local, socks["Echo"])))
-        for binary, front_door in ((args.original, False), (args.build, False), (args.front_door, True)):
+        for binary in (args.original, args.build):
             if binary:
-                verify(binary.resolve(), tcp, udp, front_door=front_door)
+                verify(binary.resolve(), tcp, udp)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,6 @@ import http.client
 import json
 from pathlib import Path
 import runpy
-import tempfile
 import time
 
 
@@ -107,27 +106,23 @@ def verify(binary, identity):
         "listeners": [listener(port, *profile) for port, profile in zip(ports, profiles, strict=True)],
     }
     files = {name: path.read_bytes() for name, path in zip(("server.pem", "server.key"), identity, strict=True)}
-    with tempfile.TemporaryDirectory(prefix="mahoro-named-http-preselection-") as folder:
-        fallback = Path(folder, "fallback.log")
-        with daemon(binary, json.dumps(config), ctl, mixed, files,
-                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
-            cases = []
-            for port, (profile, tls) in zip(ports, profiles, strict=True):
-                if not profile.endswith(" WS"):
-                    cases.append((delayed_preface, port, profile, tls))
-                checks = (mismatched_prefix,) if profile.endswith(" Gun") else (initial_header, next_header, idle_prefix)
-                cases.extend((test, port, profile, tls) for test in checks)
-            failures = []
-            with ThreadPoolExecutor(len(cases)) as pool:
-                results = [pool.submit(test, port, identity if tls else None) for test, port, _, tls in cases]
-                for result, (test, _, profile, tls) in zip(results, cases, strict=True):
-                    try:
-                        result.result()
-                    except (AssertionError, OSError, http.client.HTTPException) as error:
-                        failures.append((profile, tls, test.__name__, repr(error)))
-            assert not failures, (binary, failures)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+    with daemon(binary, json.dumps(config), ctl, mixed, files):
+        assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
+        cases = []
+        for port, (profile, tls) in zip(ports, profiles, strict=True):
+            if not profile.endswith(" WS"):
+                cases.append((delayed_preface, port, profile, tls))
+            checks = (mismatched_prefix,) if profile.endswith(" Gun") else (initial_header, next_header, idle_prefix)
+            cases.extend((test, port, profile, tls) for test in checks)
+        failures = []
+        with ThreadPoolExecutor(len(cases)) as pool:
+            results = [pool.submit(test, port, identity if tls else None) for test, port, _, tls in cases]
+            for result, (test, _, profile, tls) in zip(results, cases, strict=True):
+                try:
+                    result.result()
+                except (AssertionError, OSError, http.client.HTTPException) as error:
+                    failures.append((profile, tls, test.__name__, repr(error)))
+        assert not failures, (binary, failures)
     print(f"{binary}: {len(cases)} HTTP preselection and keep-alive checks passed", flush=True)
 
 
@@ -135,9 +130,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     args = parser.parse_args()
-    binaries = [str(Path(path).resolve(strict=True)) for path in (args.original, args.build, args.front_door) if path]
+    binaries = [str(Path(path).resolve(strict=True)) for path in (args.original, args.build) if path]
     certificate = startup["shared"]["wire"]["gun"]["shadow"]["trojan"]["mtls"]["provider"]["loopback_certificate"]
     with certificate("localhost") as identity, ThreadPoolExecutor(len(binaries)) as pool:
         for _ in pool.map(verify, binaries, [identity] * len(binaries)):

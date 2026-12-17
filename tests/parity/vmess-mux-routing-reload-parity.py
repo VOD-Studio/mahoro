@@ -67,11 +67,9 @@ def verify(original, binary, profile, tcp_ports, udp_ports):
     def target(port):
         return trojan["target"](LOOPBACK, port)
 
-    with tempfile.TemporaryDirectory(prefix="mahoro-vmess-mux-reload-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
+    with ExitStack() as stack:
         before = config("Before")
-        stack.enter_context(daemon(binary, json.dumps(before), control, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(binary, json.dumps(before), control, mixed))
         assert request(control, "PUT", "/configs", {"payload": json.dumps(before)})[0] == 204
         stack.enter_context(daemon(original, json.dumps(client), peer_control, peer_mixed))
 
@@ -120,7 +118,6 @@ def verify(original, binary, profile, tcp_ports, udp_ports):
 
         for port in (tcp_ports[1], udp_ports[1], udp_ports[2]):
             reload["expect_chain"](control, carrier_port, port, "After", user)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: {profile} kept held TCP and UDP routes, updated fresh TCP and both UDP children", flush=True)
 
 
@@ -140,12 +137,10 @@ def verify_builtin(binary, executable, tcp_ports, udp_ports):
     def address(port):
         return vmess_mux["mux_address"](LOOPBACK, port)
 
-    with (tempfile.TemporaryDirectory(prefix="mahoro-vmess-builtin-reload-") as directory,
+    with (tempfile.TemporaryDirectory(prefix="mahoro-vmess-builtin-reload-"),
           ExitStack() as stack):
-        fallback = Path(directory, "fallback.log")
         before = json.dumps(config("Before"))
-        stack.enter_context(daemon(binary, before, control, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(binary, before, control, mixed))
         assert request(control, "PUT", "/configs", {"payload": before})[0] == 204
         stream, bridge = socket.socketpair()
         stack.enter_context(stream)
@@ -189,7 +184,6 @@ def verify_builtin(binary, executable, tcp_ports, udp_ports):
         session.udp(5, fresh, b"U", b"fresh UDP")
         for port in (tcp_ports[1], udp_ports[1], udp_ports[2]):
             reload["expect_chain"](control, carrier, port, "After", user)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: built-in VMess mux kept held routes and resolved fresh TCP and UDP", flush=True)
 
 
@@ -197,7 +191,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     parser.add_argument("--case", action="append", choices=PROFILES)
     parser.add_argument("--peer", type=Path, help="prebuilt fixed-Go VMess mux fixture")
     args = parser.parse_args()
@@ -222,7 +215,7 @@ def main():
                 server = server_type((LOOPBACK, 0), trojan["tunnel"][handler])
                 server.tag = tag
                 ports.append(stack.enter_context(serving(server)))
-        for binary in filter(None, (args.original, args.build, args.front_door)):
+        for binary in filter(None, (args.original, args.build)):
             binary = str(Path(binary).resolve())
             for profile in profiles:
                 if profile == "builtin":

@@ -130,8 +130,7 @@ rules: ["MATCH,Select"]
     with tempfile.TemporaryDirectory(prefix="mahoro-outbound-ech-check-") as directory:
         invalid = Path(directory, "invalid.yaml")
         invalid.write_text(body.replace(config, "invalid*", 1))
-        log = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(log)}
+        env = {}
         result = subprocess.run([binary, "-d", directory, "-f", str(invalid), "-t"],
                                 capture_output=True, text=True, timeout=5, env={**os.environ, **env})
         assert result.returncode == 1 and "base64 decode ech config string failed" in (
@@ -152,7 +151,6 @@ rules: ["MATCH,Select"]
                 if name == "stale":
                     event = h2["read_event"](relays[name][0])
                     assert event["event"] == "handshake" and event["outer"] == OUTER and not event["accepted"], event
-        assert not log.exists() or not log.read_bytes(), binary
     queries = set(drain(dns.queries))
     assert queries == {(query, 65, 1) for query in (QUERY, INNER, MISSING)}, queries
     assert not drain(main_dns.queries)
@@ -163,7 +161,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--shadowsocks-plugin", choices=("v2ray-plugin", "gost-plugin"),
                         default="v2ray-plugin")
     args = parser.parse_args()
@@ -195,7 +192,7 @@ def main():
         vless_ws = stack.enter_context(serving(ws["Relay"](vl, None, None)))
         destinations = {"vmess": vm, "vless": vless_ws, "trojan": tr, "shadowsocks": ws_port,
                         "stale": vl, "missing": vl}
-        for binary in (original, args.build, args.front_door):
+        for binary in (original, args.build):
             if binary:
                 with ExitStack() as probes:
                     relays = {name: probes.enter_context(relay(executable, dest, cert, tls_key, ech_keys, name == "trojan"))

@@ -11,7 +11,6 @@ import socket
 import socketserver
 import ssl
 import subprocess
-import tempfile
 
 CASES = Path(__file__).resolve().parent
 xhttp = runpy.run_path(str(CASES / "vless-restls-xhttp-parity.py"))
@@ -73,19 +72,16 @@ def exercise_clients(client, listener, port, tls, websocket, grpc_service, targe
     config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning", "proxies": nodes,
               "proxy-groups": [{"name": "Route", "type": "select", "proxies": [node["name"] for node in nodes]}],
               "rules": ["MATCH,Route"]}
-    with tempfile.TemporaryDirectory(prefix="mahoro-shared-vless-client-") as directory:
-        fallback = Path(directory, "fallback.log")
-        with daemon(client, json.dumps(config), ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            for node in nodes:
-                assert request(ctl, "PUT", "/proxies/Route", {"name": node["name"]})[0] == 204
-                with proxy_client(mixed, target, "socks5") as stream:
-                    stream.sendall(wire["MESSAGE"])
-                    assert wire["tls"]["mux"]["read"](stream, len(wire["MESSAGE"])) == wire["MESSAGE"]
-                with ExitStack() as stack:
-                    udp = wire["udp"]
-                    sock = udp["start_client"](stack, seconds=5)
-                    udp["exchange"](sock, mixed, udp["target"](LOOPBACK, echo), b"verified shared VLESS UDP")
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+    with daemon(client, json.dumps(config), ctl, mixed):
+        for node in nodes:
+            assert request(ctl, "PUT", "/proxies/Route", {"name": node["name"]})[0] == 204
+            with proxy_client(mixed, target, "socks5") as stream:
+                stream.sendall(wire["MESSAGE"])
+                assert wire["tls"]["mux"]["read"](stream, len(wire["MESSAGE"])) == wire["MESSAGE"]
+            with ExitStack() as stack:
+                udp = wire["udp"]
+                sock = udp["start_client"](stack, seconds=5)
+                udp["exchange"](sock, mixed, udp["target"](LOOPBACK, echo), b"verified shared VLESS UDP")
     print(f"{client} -> {listener}: {'TLS' if tls else 'cleartext'} {websocket=} {grpc_service=} "
           f"passed authenticated TCP and UDP on {len(nodes)} carriers", flush=True)
 
@@ -145,18 +141,15 @@ def verify(executable, client, listener, identity, target, echo):
     config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning", "listeners": listeners,
               "rules": ["IN-USER,verified,DIRECT", "MATCH,REJECT"]}
     files = {name: path.read_bytes() for name, path in zip(("server.pem", "server.key"), identity, strict=True)}
-    with tempfile.TemporaryDirectory(prefix="mahoro-shared-vless-listener-") as directory:
-        fallback = Path(directory, "fallback.log")
-        with daemon(listener, json.dumps(config), ctl, mixed, files, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
-            for port, (tls, websocket, grpc_service) in zip(ports, pairs, strict=True):
-                exercise_clients(client, listener, port, tls, websocket, grpc_service, target, echo)
-                check_routes(executable, port, identity if tls else None, websocket, grpc_service, target)
-            with dial(overlap, None) as stream:
-                assert http1_response(stream, "POST", overlapping_path, HOST, "application/grpc")[0] == 400
-            response = h2_response(executable, overlap, overlapping_path, False, "POST", "application/grpc")
-            assert response["status"] == 404, response  # Host rejection stays in XHTTP.
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+    with daemon(listener, json.dumps(config), ctl, mixed, files):
+        assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
+        for port, (tls, websocket, grpc_service) in zip(ports, pairs, strict=True):
+            exercise_clients(client, listener, port, tls, websocket, grpc_service, target, echo)
+            check_routes(executable, port, identity if tls else None, websocket, grpc_service, target)
+        with dial(overlap, None) as stream:
+            assert http1_response(stream, "POST", overlapping_path, HOST, "application/grpc")[0] == 400
+        response = h2_response(executable, overlap, overlapping_path, False, "POST", "application/grpc")
+        assert response["status"] == 404, response  # Host rejection stays in XHTTP.
     print(f"{listener}: protocol routing, ALPN, path precedence and connection upgrade passed", flush=True)
 
 
@@ -164,10 +157,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    candidates = [str(Path(value).resolve()) for value in (args.build, args.front_door) if value]
+    candidates = [str(Path(value).resolve()) for value in (args.build,) if value]
     with ExitStack() as stack:
         executable = xhttp["go_fixture"](stack, "trojan-grpc-probe")
         certificate = wire["gun"]["shadow"]["trojan"]["mtls"]["provider"]["loopback_certificate"]

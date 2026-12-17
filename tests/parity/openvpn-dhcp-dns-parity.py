@@ -124,16 +124,12 @@ def exercise(binary, flavor, fixture, kind, transport, events, guard, iface):
             config["proxies"].append({
                 "name": IFACE, "type": "direct", "interface-name": IFACE, "routing-mark": PROXY_MARK,
             })
-        fallback = home / "fallback.log"
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         if kind == "interface" and transport == "tcp":
             # Go retains the fragment in the real interface name.
             option["dns"] = [f"dhcp://{IFACE}#DIRECT"]
-            fragment_fallback = home / "fragment-fallback.log"
-            fragment = check_config(binary, config, home, {"RUST_ANYTHING_FALLBACK_LOG": str(fragment_fallback)})
+            fragment = check_config(binary, config, home, {})
             assert fragment.returncode == 0, fragment
-            used_fallback = fragment_fallback.exists() and bool(fragment_fallback.stat().st_size)
-            assert not used_fallback, fragment_fallback
             option["dns"] = [upstream]
         wire = json.dumps(config)
         result = check_config(binary, config, home, env)
@@ -178,7 +174,6 @@ def exercise(binary, flavor, fixture, kind, transport, events, guard, iface):
                 "dns tcp truncate.openvpn.fixture. 1": 1,
             }, queries
         assert not guard.queries, guard.queries
-        assert not fallback.exists() or not fallback.stat().st_size, fallback
     route = f"host {iface} mark={mark:#x}" if discovered else "inside tunnel only"
     print(f"{flavor}: outer {transport.upper()}, {kind}, DNS {route}, UDP and TCP retry", flush=True)
 
@@ -201,7 +196,7 @@ def isolated(args):
         guard = socketserver.UDPServer((ISOLATION["GLOBAL_GUARD"], 53), ISOLATION["SYSTEM"]["UdpDns"])
         guard.queries = Counter()
         stack.enter_context(ISOLATION["SYSTEM"]["serving"](guard))
-        for flavor, binary in (("go", args.original), ("native", args.build), ("front", args.front_door)):
+        for flavor, binary in (("go", args.original), ("native", args.build)):
             if binary:
                 for transport in ("tcp", "udp"):
                     for kind in args.case or PROFILES:
@@ -214,7 +209,6 @@ def main():
     parser.add_argument("--peer", type=Path)
     parser.add_argument("--original", type=Path, default=Path("reference/mihomo/bin/mihomo"))
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--case", choices=PROFILES, action="append")
     parser.add_argument("--isolated", nargs=2, help=argparse.SUPPRESS)
     parser.add_argument("--server", help=argparse.SUPPRESS)
@@ -232,7 +226,7 @@ def main():
         if not selected:
             continue
         options = ["--peer", args.peer, "--original", args.original]
-        for name, path in (("--build", args.build), ("--front-door", args.front_door)):
+        for name, path in (("--build", args.build), ):
             if path:
                 options.extend((name, path))
         for case in selected:

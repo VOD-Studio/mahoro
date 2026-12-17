@@ -42,7 +42,6 @@ def exercise(binary, mode, version, port, target, echo):
     ctl, mixed = free_ports(2)
     with ExitStack() as stack:
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-xhttp-jls-")))
-        fallback = home / "fallback.log"
         probes, nodes = {}, []
         for profile in PROFILES:
             # Absent and mixed ALPN each select HTTP/2, which forces a single h2 offer under JLS.
@@ -59,8 +58,7 @@ def exercise(binary, mode, version, port, target, echo):
                 {"name": "Route", "type": "select", "proxies": [node["name"] for node in nodes]},
             ],
         }
-        stack.enter_context(daemon(binary, json.dumps(settings), ctl, mixed, home=home,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(binary, json.dumps(settings), ctl, mixed, home=home))
         assert request(ctl, "PUT", "/configs", {"payload": json.dumps(settings)})[0] == 204
         observed = {}
         for proxy in nodes:
@@ -79,7 +77,6 @@ def exercise(binary, mode, version, port, target, echo):
                 assert bytes.fromhex(extensions[0]).endswith(b"localhost"), extensions
                 assert extensions[16] == jls["ALPN_WIRE"]["gRPC" if version == "h2" else "WebSocket"], extensions
                 observed[name] = hello
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: VLESS JLS XHTTP {version}/{mode} passed TCP/UDP for {len(nodes)} profiles, "
           f"with {len(observed)} browser ClientHellos captured", flush=True)
     return observed
@@ -91,14 +88,12 @@ def check_http3_rejection(binary, mode, target):
             tempfile.TemporaryDirectory(prefix="mahoro-xhttp-jls-h3-") as directory:
         quic.bind((LOOPBACK, 0))
         home = Path(directory)
-        fallback = home / "fallback.log"
         proxy = node(quic.getsockname()[1], mode, ["h3"]) | {"name": "h3"}
         settings = {
             "mixed-port": mixed, "mode": "rule", "log-level": "warning",
             "proxies": [proxy], "rules": ["MATCH,h3"],
         }
-        with daemon(binary, json.dumps(settings), ctl, mixed, home=home,
-                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+        with daemon(binary, json.dumps(settings), ctl, mixed, home=home):
             assert request(ctl, "PUT", "/configs", {"payload": json.dumps(settings)})[0] == 204
             query = urlencode({"url": f"http://{LOOPBACK}:{target}/", "timeout": 1500})
             status, _, body = request(ctl, "GET", f"/proxies/h3/delay?{query}")
@@ -106,7 +101,6 @@ def check_http3_rejection(binary, mode, target):
                 binary, mode, status, body,
             )
             assert not select.select([quic], [], [], 0.1)[0], (binary, mode, "attempted a QUIC dial")
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: VLESS JLS XHTTP HTTP/3/{mode} dial rejected before QUIC", flush=True)
 
 
@@ -151,12 +145,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--version", action="append", choices=xhttp["VERSIONS"])
     parser.add_argument("--mode", action="append", choices=xhttp["MODES"])
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    candidates = [str(Path(value).resolve()) for value in (args.build, args.front_door) if value]
+    candidates = [str(Path(value).resolve()) for value in (args.build,) if value]
     verify(original, candidates, args.version or xhttp["VERSIONS"], args.mode or xhttp["MODES"])
 
 

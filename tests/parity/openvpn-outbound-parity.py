@@ -133,14 +133,11 @@ def validate(binary, configured, home):
         proxies = [configured | changes]
         config = home / f"{name}.yaml"
         config.write_text(json.dumps({"proxies": proxies, "rules": [f"MATCH,{NAME}"]}))
-        fallback = home / f"{name}.fallback"
         result = subprocess.run(
             [binary, "-d", str(home), "-f", str(config), "-t"], capture_output=True, text=True,
-            env=os.environ | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}, timeout=6,
+            env=os.environ, timeout=6,
         )
         assert result.returncode == bool(error) and error in result.stdout + result.stderr, (name, result)
-        used_fallback = fallback.exists() and bool(fallback.stat().st_size)
-        assert not used_fallback, (name, result)
 
 
 def exercise(binary, flavor, original, fixture, transport, proxied):
@@ -156,8 +153,7 @@ def exercise(binary, flavor, original, fixture, transport, proxied):
             stack.enter_context(daemon(original, json.dumps(relay), relay_ctl, relay_mixed))
             reload(relay_ctl, relay)
         configured = make_config(mixed, details, transport, relay_mixed if proxied else None)
-        fallback = directory / "live.fallback"
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         stack.enter_context(daemon(binary, json.dumps(configured), controller_port, mixed, env=env))
         reload(controller_port, configured)
         status, _, info = request(controller_port, "GET", "/proxies/Local%20VPN")
@@ -183,7 +179,6 @@ def exercise(binary, flavor, original, fixture, transport, proxied):
             first.settimeout(6)
             with suppress(ConnectionResetError):
                 assert first.recv(1) == b"", "ping-restart must close an idle tunnel"
-        assert not fallback.exists() or not fallback.stat().st_size, fallback
     mode = "via SOCKS5" if proxied else "direct"
     print(f"{flavor} {transport} {mode}: authenticated shared dual-stack TCP and UDP, 128 KiB, ping and idle closure", flush=True)
 
@@ -193,10 +188,9 @@ def main():
     parser.add_argument("--peer", required=True, type=Path)
     parser.add_argument("--original", type=Path, default=Path("reference/mihomo/bin/mihomo"))
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
     fixture, original = str(args.peer.resolve()), str(args.original.resolve())
-    for flavor, candidate in [("go", args.original), ("native", args.build), ("front", args.front_door)]:
+    for flavor, candidate in [("go", args.original), ("native", args.build)]:
         if candidate:
             binary = str(candidate.resolve())
             # Cover both connected carriers and named dialer-proxy chaining.

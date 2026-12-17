@@ -82,14 +82,14 @@ def verify_macho(path):
     subprocess.run([path, "-v"], check=True, timeout=15)
 
 
-def verify(binary, server, home, asset_base, *, env=None, wine=None, payload_binary=None):
+def verify(binary, server, home, asset_base, *, env=None, wine=None):
     windows = binary.suffix == ".exe"
     darwin = platform.system() == "Darwin"
     home.mkdir()
     executable = home / (f"{home.parent.name}-{home.name}.exe" if windows else "kernel")
     payload = home / "payload"
     shutil.copy2(binary, executable)
-    shutil.copy2(payload_binary or binary, payload)
+    shutil.copy2(binary, payload)
     if darwin:
         # Appending the usual marker invalidates a Mach-O signature. Give
         # the payload a distinct identifier and verify its signature instead.
@@ -206,11 +206,9 @@ def build_reference(temp, release_root, windows=False):
     return binary
 
 
-def build_rust(target, release_root, front_door, windows, wine):
-    if front_door:
-        args, name = ["--manifest-path", "rust/app/Cargo.toml"], "mihomo"
-    else:
-        args, name = ["-p", "mahoro-cli"], "mahoro"
+def build_rust(target, release_root, windows, wine):
+    name = "mahoro"
+    args = ["-p", "mahoro-cli", "--locked"]
     cmd = ["cargo", "build", "--release", "--target-dir", str(target)]
     artifact_dir = target
     if wine:
@@ -228,7 +226,6 @@ def build_rust(target, release_root, front_door, windows, wine):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target-dir", type=Path, help="Cargo target directory for the fixture builds")
-    parser.add_argument("--front-door", action="store_true", help="also verify the Rust migration Front Door")
     parser.add_argument("--entry", choices=("all", "original", "rust"), default="all",
                         help="run the pinned reference and Rust checks together or separately")
     parser.add_argument("--wine", help="run x86-64 Windows targets on Linux with this Wine executable")
@@ -252,19 +249,9 @@ def main():
             verify(original, server, temp / "original", f"mihomo-{asset_platform}-{asset_arch}", wine=args.wine)
         if args.entry == "original":
             return
-        native = build_rust(target, release_root, False, windows, args.wine)
+        native = build_rust(target, release_root, windows, args.wine)
         mahoro_asset = f"mahoro-{asset_platform}-{asset_arch}"
         verify(native, server, temp / "native", mahoro_asset, wine=args.wine)
-        if args.front_door:
-            front_door = build_rust(target, release_root, True, windows, args.wine)
-            fallback = temp / "fallback.log"
-            verify(
-                front_door, server, temp / "front-door", mahoro_asset,
-                env={"RUST_ANYTHING_FALLBACK_LOG": wine_path(fallback) if args.wine else str(fallback)},
-                wine=args.wine,
-                payload_binary=native,
-            )
-            assert not fallback.read_bytes()
 
 
 if __name__ == "__main__":

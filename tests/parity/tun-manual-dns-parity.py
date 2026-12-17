@@ -126,13 +126,12 @@ def exercise(binary, native):
     with base["network"](), tempfile.TemporaryDirectory(prefix="mahoro-manual-dns-") as scratch:
         folder = Path(scratch)
         executable, log, blocked, failure = configure_stub(folder)
-        fallback = folder / "fallback.log"
         env = {
             "PATH": str(folder),
             "MAHORO_MANUAL_DNS_LOG": str(log),
             "MAHORO_MANUAL_DNS_HOLD": str(blocked),
             "MAHORO_MANUAL_DNS_FAILURE": str(failure),
-            "RUST_ANYTHING_FALLBACK_LOG": str(fallback),
+
         }
         ctl, mixed = controller["free_ports"](2)
         baseline = query("-6", "rule")
@@ -231,18 +230,15 @@ def exercise(binary, native):
                 assert query("-6", "rule") == baseline and trace(log) == expected
                 no_cross_generation_writes(ctl, mixed, log, blocked)
             assert query("-6", "rule") == baseline
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     expected = None
-    for kind, binary in (("reference", args.original), ("native", args.build),
-                         ("front-door", args.front_door)):
+    for kind, binary in (("reference", args.original), ("native", args.build)):
         if not binary:
             continue
         binary = str(Path(binary).resolve())

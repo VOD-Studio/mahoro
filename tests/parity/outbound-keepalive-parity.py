@@ -13,7 +13,6 @@ import socket
 import socketserver
 import subprocess
 import sys
-import tempfile
 import time
 
 
@@ -128,32 +127,27 @@ def verify_case(binary, ports, case, env):
     return label, idle_ok and matches(following, expected_interval), observation
 
 
-def verify(binary, cases, *, front_door=False):
-    with tempfile.TemporaryDirectory(prefix="mahoro-outbound-keepalive-") as directory:
-        fallback = Path(directory, "fallback.jsonl")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if front_door else None
-        ports = ctl["free_ports"](2 * len(cases))
-        with ThreadPoolExecutor(max_workers=len(cases)) as workers:
-            runs = [
-                workers.submit(verify_case, binary, ports[2 * i:2 * i + 2], case, env)
-                for i, case in enumerate(cases)
-            ]
-            failures = []
-            for run in runs:
-                label, success, observation = run.result()
-                print(observation, flush=True)
-                if not success:
-                    failures.append(label)
-        if front_door:
-            assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
-        assert not failures, (binary, failures)
+def verify(binary, cases):
+    env = None
+    ports = ctl["free_ports"](2 * len(cases))
+    with ThreadPoolExecutor(max_workers=len(cases)) as workers:
+        runs = [
+            workers.submit(verify_case, binary, ports[2 * i:2 * i + 2], case, env)
+            for i, case in enumerate(cases)
+        ]
+        failures = []
+        for run in runs:
+            label, success, observation = run.result()
+            print(observation, flush=True)
+            if not success:
+                failures.append(label)
+    assert not failures, (binary, failures)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
     if sys.platform != "linux" or shutil.which("ss") is None:
@@ -173,8 +167,6 @@ def main():
     verify(args.original, cases)
     if not args.reference_only:
         verify(args.build, cases)
-        if args.front_door:
-            verify(args.front_door, cases, front_door=True)
 
 
 if __name__ == "__main__":

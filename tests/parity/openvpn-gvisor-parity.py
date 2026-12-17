@@ -68,8 +68,7 @@ def exercise(binary, flavor, fixture, transport, mtu):
     with ExitStack() as stack:
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-openvpn-gvisor-")))
         old_peer, details = stack.enter_context(VPN["peer"](fixture, transport, home, "mtu-dual-stack"))
-        fallback = home / "fallback.log"
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         value = config(mixed, details, transport, mtu)
         validate(binary, value, home, env)
         if transport == "tcp" and mtu is None:
@@ -116,7 +115,6 @@ def exercise(binary, flavor, fixture, transport, mtu):
                     VPN["echo_tcp"](new, b"stream on the replacement OpenVPN peer")
                 assert VPN["line"](new_peer) == "authenticated"
                 VPN["echo_tcp"](active, b"stream on the original OpenVPN peer")
-        assert not fallback.exists() or not fallback.stat().st_size, fallback
     result = "dual-stack TCP and UDP" if ipv6 else f"IPv4 stays usable, IPv6 stops at {blocked_dial:.2f}s"
     print(f"{flavor}: gVisor mode, outer {transport.upper()}, MTU {effective_mtu}, {result}")
 
@@ -128,8 +126,7 @@ def exercise_boundary(binary, flavor, fixture, transport, configured):
     with ExitStack() as stack:
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-openvpn-link-")))
         peer, details = stack.enter_context(VPN["peer"](fixture, transport, home, "mtu-dual-stack"))
-        fallback = home / "fallback.log"
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         value = config(mixed, details, transport, configured)
         validate(binary, value, home, env)
         stack.enter_context(VPN["daemon"](binary, json.dumps(value), ctl, mixed, env=env))
@@ -175,7 +172,6 @@ def exercise_boundary(binary, flavor, fixture, transport, configured):
             assert maximum <= effective, (effective, maximum)
             if effective <= 1500:
                 assert maximum == effective, (effective, maximum)
-        assert not fallback.exists() or not fallback.stat().st_size, fallback
     print(f"{flavor}: gVisor mode, outer {transport.upper()}, MTU {configured} normalized to {effective}", flush=True)
 
 
@@ -184,12 +180,11 @@ def main():
     parser.add_argument("--peer", required=True, type=Path)
     parser.add_argument("--original", type=Path, default=Path("reference/mihomo/bin/mihomo"))
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--mtu", type=int, action="append")
     parser.add_argument("--boundaries", action="store_true",
                         help="Check the IPv4 minimum, oversized and wrapped link MTUs.")
     args = parser.parse_args()
-    for flavor, candidate in (("go", args.original), ("native", args.build), ("front", args.front_door)):
+    for flavor, candidate in (("go", args.original), ("native", args.build)):
         if candidate:
             for transport in ("tcp", "udp"):
                 if args.boundaries:

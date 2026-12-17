@@ -122,7 +122,6 @@ def verify_client(binary, nodes, target, echo, h2_probe):
     names = [node["name"] for node in nodes]
     with tempfile.TemporaryDirectory(prefix="mahoro-restls-vision-client-") as directory:
         home = Path(directory)
-        fallback = home / "fallback.log"
         settings = {
             "mixed-port": mixed, "mode": "rule", "log-level": "warning",
             "proxies": nodes, "rules": ["MATCH,Route"],
@@ -131,7 +130,7 @@ def verify_client(binary, nodes, target, echo, h2_probe):
         body = json.dumps(settings)
         config = home / "probe.yaml"
         config.write_text(body)
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         result = subprocess.run([binary, "-d", home, "-f", config, "-t"], capture_output=True,
                                 text=True, timeout=10, env=os.environ | env)
         assert result.returncode == 0, (binary, result.stdout, result.stderr)
@@ -168,7 +167,6 @@ def verify_client(binary, nodes, target, echo, h2_probe):
             with ExitStack() as association:
                 sock = udp["start_client"](association, seconds=0.5)
                 udp["no_reply"](sock, mixed, b"\0\0\0" + udp["target"](LOOPBACK, echo) + b"must not relay")
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
 
 
 def verify(original, candidates):
@@ -200,10 +198,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    candidates = [str(Path(path).resolve()) for path in (args.build, args.front_door) if path]
+    candidates = [str(Path(path).resolve()) for path in (args.build,) if path]
     verify(original, candidates)
 
 

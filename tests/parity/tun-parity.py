@@ -259,8 +259,7 @@ def ping(address):
 
 
 def stop(process):
-    """Stops a daemon with its process group: a Front Door that fell back does not pass SIGTERM on
-    to the mihomo it started."""
+    """Stop the daemon and any child processes together."""
     try:
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -286,10 +285,9 @@ def exercise(binary):
     seen = {}
     with tempfile.TemporaryDirectory(prefix="mahoro-tun-") as home:
         log_path = Path(home, "daemon.log")
-        fallback = Path(home, "fallback.log")
         config_path = Path(home, "config.yaml")
         config_path.write_text(config())
-        env = os.environ | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = os.environ
         with open(log_path, "w") as log:
             daemon = subprocess.Popen([binary, "-d", home, "-f", str(config_path)], stdout=log,
                                       stderr=subprocess.STDOUT, env=env, start_new_session=True)
@@ -341,7 +339,6 @@ def exercise(binary):
             stop(daemon)
         seen["interface after exit"] = link() is not None
         seen["log"] = tun_lines(log_path)
-        seen["fallbacks"] = fallback.read_text() if fallback.exists() else ""
     return seen
 
 
@@ -379,15 +376,10 @@ def isolated(binaries):
             failed = False
             for label, seen in results.items():
                 for key, value in expected.items():
-                    if key == "fallbacks":
-                        continue
                     if seen.get(key) != value:
                         failed = True
                         print(f"MISMATCH {label} {key}:\n  original: {json.dumps(value)}\n  {label}: "
                               f"{json.dumps(seen.get(key))}", flush=True)
-                if seen["fallbacks"]:
-                    failed = True
-                    print(f"MISMATCH {label} fell back: {seen['fallbacks']}", flush=True)
             print(json.dumps(expected, indent=1), flush=True)
             assert not failed, "TUN parity failed"
             print("TUN link, /configs, TCP, UDP, DNS hijack, FakeIP, REJECT, ICMP, reload, PATCH and exit passed",
@@ -401,7 +393,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="rust/app/target/debug/mihomo")
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--peer", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -409,14 +400,14 @@ def main():
         peer()
         return
     binaries = [(label, str(Path(path).resolve())) for label, path in (
-        ("original", args.original), ("build", args.build), ("front-door", args.front_door)) if path]
+        ("original", args.original), ("build", args.build)) if path]
     if args.isolated:
         isolated(binaries)
     else:
         command = [sys.executable, __file__, "--isolated"]
         for label, path in binaries:
             command += [f"--{label}", path]
-        for label in ("build", "front-door"):
+        for label in ("build", ):
             if label not in dict(binaries):
                 command += [f"--{label}", ""]
         subprocess.run(["unshare", "--user", "--map-root-user", "--net", *command], check=True)

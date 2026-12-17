@@ -45,7 +45,6 @@ def tls_peer(executable, directory, version):
 
 def check(binary, executable, directory, mode, version):
     ctl, mixed, unused = sudoku["free_ports"](3)
-    fallback = directory / "fallback"
     with ExitStack() as stack:
         port, ca, event_path = stack.enter_context(tls_peer(executable, directory, version))
         # Split canonicalizes its direct lookup, while WSS remaps to the physical server.
@@ -62,7 +61,7 @@ def check(binary, executable, directory, mode, version):
         }
         env = carrier["PROXY_ENV"] | {
             "SSL_CERT_FILE": str(ca), "DISABLE_SYSTEM_CA": "false", "DISABLE_EMBED_CA": "true",
-            "RUST_ANYTHING_FALLBACK_LOG": str(fallback),
+
         }
         stack.enter_context(sudoku["daemon"](binary, json.dumps(config), ctl, mixed, env=env))
         deadline = time.monotonic() + 3
@@ -83,18 +82,16 @@ def check(binary, executable, directory, mode, version):
         assert all((item["sni"], item["alpn"], item["error"]) == (
             UNICODE_HOST, expected_alpn, ALERT,
         ) for item in handshakes), handshakes
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{binary}: Sudoku {mode} TLS {version} sent raw DNS SNI and rejected the punycode SAN", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
-    parser.add_argument("--build", default="rust/app/target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
+    parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
-    binaries = [args.original] if args.reference_only else [args.original, args.build, args.front_door]
+    binaries = [args.original] if args.reference_only else [args.original, args.build]
     with tempfile.TemporaryDirectory(prefix="sudoku-raw-sni-") as temp:
         directory = Path(temp)
         executable = directory / "tls-peer"

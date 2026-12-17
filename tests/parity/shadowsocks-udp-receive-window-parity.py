@@ -8,7 +8,6 @@ import json
 from pathlib import Path
 import runpy
 import socket
-import tempfile
 
 udp_cases = runpy.run_path(str(Path(__file__).with_name("udp-receive-window-parity.py")))
 daemon, fingerprint, free_ports, payload_bytes, serving, target = (
@@ -97,8 +96,6 @@ def exercise(binary, original, limit):
     with ExitStack() as stack:
         echo4 = stack.enter_context(serving(udp_cases["UdpServer"]((LOCAL, 0), udp_cases["DatagramPeer"])))
         echo6 = stack.enter_context(serving(udp_cases["UdpServerV6"](("::1", 0), udp_cases["DatagramPeer"])))
-        folder = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-ss-window-")))
-        fallback = folder / "fallback.log"
         config = {
             "mixed-port": mixed, "mode": "rule", "log-level": "warning", "ipv6": True,
             "rules": ["MATCH,DIRECT"], "ss-config": f"//DUMMY:@{LOCAL}:{embedded}",
@@ -112,8 +109,7 @@ def exercise(binary, original, limit):
                 ]
             ],
         }
-        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed))
         checks = []
         for name, port in [("plain", plain), ("embedded", embedded)]:
             for dest in (target(LOCAL, echo4), target("::1", echo6)):
@@ -121,7 +117,6 @@ def exercise(binary, original, limit):
         checks.extend(cipher_windows(original, [("Classic", aes, AEAD, PASSWORD),
                                                  ("Current", current, CURRENT, PSK)],
                                      target(LOCAL, echo4), limit))
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
         return checks
 
 
@@ -129,12 +124,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     parser.add_argument("--limit", type=int, choices=(8192, 16384), default=16384)
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     expected = None
-    for binary in (args.original, args.build, args.front_door):
+    for binary in (args.original, args.build):
         if binary is None:
             continue
         observed = exercise(str(Path(binary).resolve()), original, args.limit)

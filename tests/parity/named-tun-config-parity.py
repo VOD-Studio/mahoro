@@ -54,8 +54,7 @@ CASES = (
 def run(binary, directory):
     cases = []
     path = directory / "config.yaml"
-    fallback = directory / "fallback.log"
-    environment = os.environ | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    environment = os.environ
     for name, listeners, valid in CASES:
         body = json.dumps({"mode": "rule", "listeners": listeners, "rules": ["MATCH,DIRECT"]}).encode()
         path.write_bytes(body)
@@ -69,7 +68,6 @@ def run(binary, directory):
                       for line in lines if " level=error msg=" in line]
             assert len(errors) == int(not valid), (binary, name, result)
             cases.append((name, flags[0], result.returncode, errors))
-    assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     return cases
 
 
@@ -77,11 +75,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     expected = None
     with tempfile.TemporaryDirectory(prefix="mahoro-named-tun-") as directory:
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary is None:
                 continue
             observed = run(str(Path(binary).resolve()), Path(directory))

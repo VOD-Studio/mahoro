@@ -12,7 +12,6 @@ import socketserver
 import struct
 import subprocess
 import sys
-import tempfile
 
 
 ctl = runpy.run_path(str(Path(__file__).with_name("controller-parity.py")))
@@ -145,7 +144,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     parser.add_argument("--reference-only", action="store_true")
     parser.add_argument("--loopback-only", action="store_true")
     parser.add_argument("--isolated", help=argparse.SUPPRESS)
@@ -165,28 +163,22 @@ def main():
     require_unprivileged(parser)
     if not args.loopback_only and any(shutil.which(tool) is None for tool in ("unshare", "ip", "nft")):
         parser.error("private observation requires unshare, ip and nft")
-    candidates = [(args.original, False)]
+    candidates = [args.original]
     if not args.reference_only:
-        candidates.append((args.build, False))
-        if args.front_door:
-            candidates.append((args.front_door, True))
+        candidates.append(args.build)
     all_failures = []
-    with tempfile.TemporaryDirectory(prefix="mahoro-outbound-mark-") as directory:
-        fallback = Path(directory, "fallback.jsonl")
-        for binary, front_door in candidates:
-            env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if front_door else None
-            failures = verify(binary, LOOPBACK, LOOPBACK_CASES, env, isolated=False)
-            if not args.loopback_only:
-                result = subprocess.run([
-                    "unshare", "--user", "--map-root-user", "--net", sys.executable, __file__,
-                    "--original", str(Path(binary).resolve()), "--isolated", namespace(),
-                ], env={**os.environ, **(env or {})}, timeout=90)
-                if result.returncode:
-                    failures.append(("private namespace", result.returncode))
-            if front_door:
-                assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
-            if failures:
-                all_failures.append((binary, failures))
+    for binary in candidates:
+        env = None
+        failures = verify(binary, LOOPBACK, LOOPBACK_CASES, env, isolated=False)
+        if not args.loopback_only:
+            result = subprocess.run([
+                "unshare", "--user", "--map-root-user", "--net", sys.executable, __file__,
+                "--original", str(Path(binary).resolve()), "--isolated", namespace(),
+            ], env={**os.environ, **(env or {})}, timeout=90)
+            if result.returncode:
+                failures.append(("private namespace", result.returncode))
+        if failures:
+            all_failures.append((binary, failures))
     assert not all_failures, all_failures
     return 0
 

@@ -75,7 +75,7 @@ def effective_policy(state, initial, table, priority):
     return result
 
 
-def assert_bad_indices(binary, ctl, mixed, folder, env, fallback):
+def assert_bad_indices(binary, ctl, mixed, folder, env):
     cases = (
         ("iproute2-table-index", {"table": -1}),
         ("iproute2-table-index", {"table": 253}),
@@ -100,12 +100,11 @@ def assert_bad_indices(binary, ctl, mixed, folder, env, fallback):
         assert device()["ifindex"] == ifindex and kernel_state() == baseline
 
         # Even when an otherwise unsupported selector is present, a dangerous index
-        # is rejected before the Front Door can run Mihomo with it.
+        # must be rejected before startup.
         config["tun"]["auto-redirect"] = True
         config["mixed-port"] = 0
         path.write_text(json.dumps(config))
         assert_runtime_error(binary, folder, path, env, key)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
         assert device()["ifindex"] == ifindex and kernel_state() == baseline
 
     parsed = subprocess.run([binary, "-t", "-d", str(folder), "-f", str(path)],
@@ -125,7 +124,7 @@ def assert_runtime_error(binary, folder, path, env, diagnostic):
             tun["stop"](process)
 
 
-def assert_other_selector_dispatch(binary, kind, folder, env, fallback, baseline):
+def assert_other_selector_dispatch(binary, kind, folder, env, baseline):
     config = configuration(0, table=1201, priority=3000, **{"auto-redirect": True})
     path = folder / "unsupported-selector.json"
     path.write_text(json.dumps(config))
@@ -147,7 +146,6 @@ def assert_other_selector_dispatch(binary, kind, folder, env, fallback, baseline
 
         try:
             tun["wait_for"](controller_ready, "auto-redirect fallback controller")
-            assert fallback.read_bytes(), fallback
             # The reference registers its shutdown signal handler after bringing up the TUN.
             response = controller["request"](ctl, "PATCH", "/configs", {"tun": {"enable": False}})
             assert response[0] == 204, response
@@ -164,8 +162,7 @@ def exercise(binary, kind):
     result = []
     with base["network"](), tempfile.TemporaryDirectory(prefix="mahoro-tun-indices-") as temp:
         folder = Path(temp)
-        fallback = folder / "fallback.log"
-        env = {"PATH": temp, "DISABLE_NFTABLES": "false", "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {"PATH": temp, "DISABLE_NFTABLES": "false", }
         ctl, mixed = controller["free_ports"](2)
         # IPv6 duplicate-address detection can add the veth's local route after link creation.
         tun["wait_for"](
@@ -190,7 +187,7 @@ def exercise(binary, kind):
                     assert route("-4", tun["TARGET"])["dev"] == VETH
                     assert route("-6", base["V6_TARGET"])["dev"] == VETH
             if kind != "reference":
-                assert_bad_indices(binary, ctl, mixed, folder, env, fallback)
+                assert_bad_indices(binary, ctl, mixed, folder, env)
 
             # Failure on the second address family rolls back the first route for the
             # selected table and preserves the preexisting conflicting IPv6 route.
@@ -214,10 +211,9 @@ def exercise(binary, kind):
             result.append({"table": table, "priority": priority,
                            "policy": effective_policy(kernel_state(), cleanup, table, priority)})
         assert device() is None and kernel_state() == cleanup
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
         if kind != "reference":
             ip("-4", "rule", "del", *external)
-            assert_other_selector_dispatch(binary, kind, folder, env, fallback, baseline)
+            assert_other_selector_dispatch(binary, kind, folder, env, baseline)
     print(json.dumps(result), flush=True)
 
 
@@ -225,11 +221,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     expected = None
-    for kind, binary in (("reference", args.original), ("native", args.build),
-                         ("front-door", args.front_door)):
+    for kind, binary in (("reference", args.original), ("native", args.build)):
         if not binary:
             continue
         binary = str(Path(binary).resolve())

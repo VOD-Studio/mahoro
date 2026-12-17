@@ -277,7 +277,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
     parser.add_argument("--build", type=Path, default=ROOT / "target/debug/mahoro")
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--kind", choices=("socks", "mixed"), default="socks")
     parser.add_argument("--tcp-options", action="store_true", help="verify accepted keepalive timers with Linux ss")
     args = parser.parse_args()
@@ -290,13 +289,9 @@ def main():
         identity = ech["certificate"](root, "proxy")
         clients = ech["mtls"]["credentials"](root)
         binaries = [args.original, args.build]
-        if args.front_door:
-            binaries.append(args.front_door)
         for binary in binaries:
-            fallback = root / "fallback.jsonl"
-            env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if binary == args.front_door else {}
+            env = {}
             exercise(binary.resolve(), tcp, udp, identity, clients, env, args.kind, args.tcp_options)
-            assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 
 if __name__ == "__main__":

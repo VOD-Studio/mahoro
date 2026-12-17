@@ -65,8 +65,7 @@ def http_connect(mixed, destination, host=LOOPBACK, *, auth=False):
 
 def verify(binary, home, destination):
     ctl, mixed = free_ports(2)
-    fallback = home / "fallback.log"
-    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    env = {}
     initial = {"mixed-port": mixed, "mode": "rule", "rules": ["MATCH,DIRECT"]}
     errors = []
     with daemon(binary, json.dumps(initial), ctl, mixed, env=env):
@@ -121,7 +120,6 @@ def verify(binary, home, destination):
                 assert (entry["rule"], entry["rulePayload"], entry["chains"]) == (
                     kind, match, ["DIRECT"],
                 ), (binary, line, entry)
-    assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{binary}: {len(list(cases()))} CLI/reload cases and {len(routes)} live TCP routes", flush=True)
     return errors
 
@@ -130,14 +128,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=Path("reference/mihomo/bin/mihomo"))
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
     reference = None
     with ExitStack() as stack:
         destination = stack.enter_context(serving(socketserver.ThreadingTCPServer(
             (LOOPBACK, 0), process["TcpEcho"],
         )))
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary is None:
                 continue
             with tempfile.TemporaryDirectory(prefix="mahoro-rules-") as home:

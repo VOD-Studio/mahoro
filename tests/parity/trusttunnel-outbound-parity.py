@@ -62,64 +62,61 @@ def exercise(binary, backend_ctl, backend_port, echo, banner, echo6, certificate
         } | (proxy_options or {})],
         "rules": [f"MATCH,{OUTBOUND}"],
     }
-    with tempfile.TemporaryDirectory(prefix="mahoro-trusttunnel-client-") as folder:
-        fallback = Path(folder, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        if quic:
-            env["SSL_CERT_FILE"] = str(certificate)
-        with daemon(binary, json.dumps(config), ctl, mixed, env=env):
-            status, _, proxy = request(ctl, "GET", f"/proxies/{OUTBOUND}")
-            assert (status, proxy["type"], proxy["udp"], proxy["uot"]) == (
-                200, "TrustTunnel", False, True,
-            ), proxy
+    env = {}
+    if quic:
+        env["SSL_CERT_FILE"] = str(certificate)
+    with daemon(binary, json.dumps(config), ctl, mixed, env=env):
+        status, _, proxy = request(ctl, "GET", f"/proxies/{OUTBOUND}")
+        assert (status, proxy["type"], proxy["udp"], proxy["uot"]) == (
+            200, "TrustTunnel", False, True,
+        ), proxy
 
-            # Routed readiness lets the pinned daemon finish applying its initial tunnel.
-            deadline = time.monotonic() + 5
-            while True:
-                try:
-                    vision["banner_roundtrip"](mixed, LOOPBACK, banner)
-                    break
-                except (OSError, AssertionError):
-                    if time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.025)
+        # Routed readiness lets the pinned daemon finish applying its initial tunnel.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                vision["banner_roundtrip"](mixed, LOOPBACK, banner)
+                break
+            except (OSError, AssertionError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.025)
 
-            with socks_tcp(mixed, TARGET_NAME, echo) as stream, socks_tcp(mixed, LOOPBACK, echo) as sibling:
-                payload = bytes(range(256)) * 512
-                marker = b"independent stream"
-                with ThreadPoolExecutor(max_workers=1) as transfer:
-                    upload = transfer.submit(stream.sendall, payload)
-                    sibling.sendall(marker)
-                    assert read(sibling, len(marker)) == marker
-                    assert read(stream, len(payload)) == payload
-                    upload.result(timeout=10)
+        with socks_tcp(mixed, TARGET_NAME, echo) as stream, socks_tcp(mixed, LOOPBACK, echo) as sibling:
+            payload = bytes(range(256)) * 512
+            marker = b"independent stream"
+            with ThreadPoolExecutor(max_workers=1) as transfer:
+                upload = transfer.submit(stream.sendall, payload)
+                sibling.sendall(marker)
+                assert read(sibling, len(marker)) == marker
+                assert read(stream, len(payload)) == payload
+                upload.result(timeout=10)
 
-                _, _, body = request(backend_ctl, "GET", "/connections")
-                active = [entry for entry in body["connections"] or []
-                          if entry["metadata"]["destinationPort"] == str(echo)]
-                assert len(active) == 2, active
-                assert {entry["metadata"]["host"] for entry in active} == {"", TARGET_NAME}, active
-                # Both CONNECT streams are live over the same connection.
-                source_port, = {entry["metadata"]["sourcePort"] for entry in active}
-                assert int(source_port) > 0 and {
-                    entry["metadata"]["sourceIP"] for entry in active
-                } == {LOOPBACK}, active
-                for entry in active:
-                    metadata = entry["metadata"]
-                    assert (metadata["type"], metadata["inboundName"], metadata["inboundUser"],
-                            metadata["inboundPort"]) == (
-                        "TrustTunnel", INBOUND, USER, str(backend_port),
-                    ), entry
-                    assert (entry["rule"], entry["rulePayload"], entry["chains"]) == (
-                        "InUser", USER, ["DIRECT"],
-                    ), entry
+            _, _, body = request(backend_ctl, "GET", "/connections")
+            active = [entry for entry in body["connections"] or []
+                      if entry["metadata"]["destinationPort"] == str(echo)]
+            assert len(active) == 2, active
+            assert {entry["metadata"]["host"] for entry in active} == {"", TARGET_NAME}, active
+            # Both CONNECT streams are live over the same connection.
+            source_port, = {entry["metadata"]["sourcePort"] for entry in active}
+            assert int(source_port) > 0 and {
+                entry["metadata"]["sourceIP"] for entry in active
+            } == {LOOPBACK}, active
+            for entry in active:
+                metadata = entry["metadata"]
+                assert (metadata["type"], metadata["inboundName"], metadata["inboundUser"],
+                        metadata["inboundPort"]) == (
+                    "TrustTunnel", INBOUND, USER, str(backend_port),
+                ), entry
+                assert (entry["rule"], entry["rulePayload"], entry["chains"]) == (
+                    "InUser", USER, ["DIRECT"],
+                ), entry
 
-            vision["banner_roundtrip"](mixed, LOOPBACK, banner)
-            with socks_tcp(mixed, "::1", echo6) as ipv6:
-                marker = b"IPv6 TrustTunnel"
-                ipv6.sendall(marker)
-                assert read(ipv6, len(marker)) == marker
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+        vision["banner_roundtrip"](mixed, LOOPBACK, banner)
+        with socks_tcp(mixed, "::1", echo6) as ipv6:
+            marker = b"IPv6 TrustTunnel"
+            ipv6.sendall(marker)
+            assert read(ipv6, len(marker)) == marker
     transport = "QUIC/H3" if quic else "TLS/H2"
     print(f"{binary}: TrustTunnel {transport} TCP, named routing, 128 KiB, server-first, IPv6 and carrier reuse passed",
           flush=True)
@@ -141,7 +138,7 @@ def check_profiles(binary, backend_port):
         for name, options in profiles:
             config = home / f"{name}.json"
             log = home / f"{name}.fallback"
-            env = os.environ | {"RUST_ANYTHING_FALLBACK_LOG": str(log)}
+            env = os.environ
             config.write_text(json.dumps({"proxies": [proxy | options], "rules": [f"MATCH,{OUTBOUND}"]}))
             result = subprocess.run(
                 [binary, "-d", directory, "-f", str(config), "-t"],
@@ -161,14 +158,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     binaries = [original]
     if not args.reference_only:
         binaries.extend(
-            str(Path(binary).resolve()) for binary in (args.build, args.front_door) if binary
+            str(Path(binary).resolve()) for binary in (args.build,) if binary
         )
 
     with ExitStack() as stack:

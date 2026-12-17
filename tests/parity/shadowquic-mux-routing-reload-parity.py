@@ -8,7 +8,6 @@ from pathlib import Path
 import runpy
 import socketserver
 import struct
-import tempfile
 import time
 
 CASES = Path(__file__).resolve().parent
@@ -46,11 +45,9 @@ def verify(original, binary, version, tcp_ports, udp_ports):
     def target(port):
         return trojan["target"](LOOPBACK, port)
 
-    with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-mux-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
+    with ExitStack() as stack:
         before = config("Before")
-        stack.enter_context(daemon(binary, json.dumps(before), control, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(binary, json.dumps(before), control, mixed))
         assert request(control, "PUT", "/configs", {"payload": json.dumps(before)})[0] == 204
         stack.enter_context(daemon(original, json.dumps(client), peer_control, peer_mixed))
         status, _, info = request(peer_control, "GET", "/proxies/Peer")
@@ -111,7 +108,6 @@ def verify(original, binary, version, tcp_ports, udp_ports):
 
         for port in (tcp_ports[1], udp_ports[1], udp_ports[2]):
             reload["expect_chain"](control, carrier_port, port, "After", USER)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: {version} kept held TCP and UDP routes, updated fresh TCP and both UDP children", flush=True)
 
 
@@ -119,7 +115,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -132,7 +127,7 @@ def main():
                 server = server_type((LOOPBACK, 0), trojan["tunnel"][handler])
                 server.tag = tag
                 ports.append(stack.enter_context(serving(server)))
-        for binary in filter(None, (args.original, args.build, args.front_door)):
+        for binary in filter(None, (args.original, args.build)):
             for version in ("v1", "v2"):
                 verify(original, str(Path(binary).resolve()), version, tcp, udp)
 

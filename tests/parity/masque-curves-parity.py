@@ -32,9 +32,9 @@ def tcp_peer(h2):
         yield fd, far, target
 
 
-def exchange_tls12(binary, h2, relay, client, server, fd, far, target, fallback, *, signature=None):
+def exchange_tls12(binary, h2, relay, client, server, fd, far, target, *, signature=None):
     ctl, mixed = h2["free_ports"](2)
-    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    env = {}
     with h2["relay"](relay, server, client, fd, tls12=True, tls12_signature=signature) as (port, _):
         config = h2["config"](mixed, port, client, server)
         with h2["daemon"](binary, config, ctl, mixed, env=env):
@@ -48,12 +48,11 @@ def exercise_p224(binary, cases, relays, directory):
     legacy_server = identity(directory, "relay-224", "secp224r1")
     modern_client = identity(directory, "client-256", "P-256")
     modern_server = identity(directory, "relay-256", "P-256")
-    fallback = directory / "fallback.log"
-    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    env = {}
     with tcp_peer(h2) as (fd, far, target):
         for signature in ("sha256", "sha384", "sha512"):
             exchange_tls12(
-                binary, h2, relays["h2"], legacy_client, legacy_server, fd, far, target, fallback,
+                binary, h2, relays["h2"], legacy_client, legacy_server, fd, far, target,
                 signature=signature,
             )
 
@@ -76,8 +75,6 @@ def exercise_p224(binary, cases, relays, directory):
                 config = h3["config"](mixed, port, modern_client, legacy_server, **{"skip-cert-verify": skip})
                 with h2["daemon"](binary, config, ctl, mixed, env=env):
                     h2["exchange_tcp"](mixed, far, target, accepted=skip)
-
-    assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(
         f"{binary}: P-224 TLS 1.2 mTLS, TLS 1.3 optional and required client authentication, "
         "and enforced and skipped peer pins passed", flush=True,
@@ -90,8 +87,7 @@ def exercise_key_exchange(binary, cases, relays, directory):
     hybrid = (("X25519MLKEM768", 4588), ("SecP256r1MLKEM768", 4587), ("SecP384r1MLKEM1024", 4589))
     client = h2["identity"](directory, "client", "P-256")
     server = h2["identity"](directory, "relay", "P-256")
-    fallback = directory / "fallback.log"
-    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    env = {}
     with tcp_peer(h2) as (fd, far, target):
         for mode, tls12, groups in (
             ("h2", True, classical),
@@ -108,7 +104,6 @@ def exercise_key_exchange(binary, cases, relays, directory):
                     with h2["daemon"](binary, config, ctl, mixed, env=env):
                         h2["exchange_tcp"](mixed, far, target)
                 print(f"{binary}: {mode} TLS {version} {name} passed", flush=True)
-    assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
 
 
 def exercise_cbc(binary, h2, relay, directory):
@@ -123,8 +118,7 @@ def exercise_cbc(binary, h2, relay, directory):
     )
     # The reference requires an ECDSA pin in the configuration even when pinning is skipped.
     rsa_server = (rsa_cert, rsa_key, *ecdsa_server[2:])
-    fallback = directory / "fallback.log"
-    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    env = {}
     with tcp_peer(h2) as (fd, far, target):
         for server, skip_pin, ciphers in (
             (ecdsa_server, False, (0xc009, 0xc00a)),
@@ -137,7 +131,6 @@ def exercise_cbc(binary, h2, relay, directory):
                     with h2["daemon"](binary, config, ctl, mixed, env=env):
                         h2["exchange_tcp"](mixed, far, target)
                 print(f"{binary}: HTTP/2 TLS 1.2 CBC suite {cipher:04x} passed", flush=True)
-    assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
 
 
 def main():
@@ -170,16 +163,14 @@ def main():
             client = identity(directory, "client-521", "P-521")
             server = identity(directory, "relay-521", "P-521")
             foreign = identity(directory, "wrong-pin", "P-256")
-            fallback = directory / "fallback.log"
             for mode in modes:
-                cases[mode]["exercise"](binary, relays[mode], client, server, foreign, fallback)
+                cases[mode]["exercise"](binary, relays[mode], client, server, foreign)
             with tcp_peer(cases["h2"]) as (fd, far, target):
                 for signature in ("sha256", "sha384", "sha512"):
                     exchange_tls12(
-                        binary, cases["h2"], relays["h2"], client, server, fd, far, target, fallback,
+                        binary, cases["h2"], relays["h2"], client, server, fd, far, target,
                         signature=signature,
                     )
-            assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
             print(f"{binary}: P-521 HTTP/2 TLS 1.2 mutual authentication passed", flush=True)
 
 

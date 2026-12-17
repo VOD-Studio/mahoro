@@ -182,8 +182,7 @@ def verify(binary, original, destination, name):
         "rules": ["MATCH,Relay"],
     }
     with tempfile.TemporaryDirectory(prefix="mahoro-stream-sniff-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         fixtures = None
         cert = None
         if carrier.tls:
@@ -196,7 +195,6 @@ def verify(binary, original, destination, name):
         assert request(server_ctl, "PUT", "/configs", {"payload": json.dumps(server)})[0] == 204
         if name == "trust-h1":
             elapsed = verify_http1(server_ctl, inbound_port, destination, carrier, cert)
-            assert not fallback.exists() or not fallback.read_bytes(), "unexpected Front Door fallback"
             print(f"{Path(binary).name}: {name}, split HTTP after {elapsed:.3f}s, bytes and EOF matched", flush=True)
             return
         stack.enter_context(daemon(original, json.dumps(client), client_ctl, client_mixed, env=env))
@@ -229,8 +227,6 @@ def verify(binary, original, destination, name):
             assert expect_connection(server_ctl, inbound_port, destination, carrier, sniffed=False) == tracked
             stream.shutdown(socket.SHUT_WR)
             assert stream.recv(1) == b"", "split request produced extra bytes"
-
-        assert not fallback.exists() or not fallback.read_bytes(), "unexpected Front Door fallback"
     print(f"{Path(binary).name}: {name}, complete HTTP via Sniffed in {full_elapsed:.3f}s, "
           f"split HTTP via Original after {split_elapsed:.3f}s, bytes and EOF matched", flush=True)
 
@@ -239,13 +235,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--carrier", action="append", choices=CARRIERS)
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     for name in args.carrier or CARRIERS:
         with serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), Echo)) as destination:
-            for binary in (original, args.build, args.front_door):
+            for binary in (original, args.build):
                 if binary:
                     verify(str(Path(binary).resolve()), original, destination, name)
 

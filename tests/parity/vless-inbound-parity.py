@@ -10,7 +10,6 @@ import socket
 import socketserver
 import ssl
 import struct
-import tempfile
 import uuid
 
 
@@ -90,97 +89,92 @@ def exercise(binary, tcp, eof, greeting, udp, alternate, ipv6, cert, key):
               "rules": ["IN-USER,mux,DIRECT", "IN-USER,alias,DIRECT", "MATCH,REJECT"]}
     files = {"server.pem": cert.read_bytes(), "server.key": key.read_bytes()}
     tls = ssl.create_default_context(cafile=str(cert))
-    with tempfile.TemporaryDirectory(prefix="mahoro-vless-inbound-") as directory:
-        fallback = Path(directory, "fallback.log")
-        with daemon(binary, json.dumps(config), control, mixed, files,
-                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            # The pinned controller can start responding before forwarding is enabled.
+    with daemon(binary, json.dumps(config), control, mixed, files):
+        # The pinned controller can start responding before forwarding is enabled.
+        assert request(control, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
+        with trojan["connect"](plain) as wire:
+            handshake(wire, UUID, TCP, address(LOOPBACK, tcp))
+            reply = Reply(wire)
+            tcp_echo(reply, b"authenticated plaintext")
+            expect_route(control, wire, "Plain", "tcp", plain)
+        print(f"{binary}: VLESS plaintext TCP passed", flush=True)
+
+        with trojan["connect"](secure, tls) as wire:
+            handshake(wire, ALIAS, TCP, address(LOOPBACK, tcp))
+            tcp_echo(Reply(wire), b"mapped credential over TLS")
+            expect_route(control, wire, "TLS", "tcp", secure, user="alias")
+        print(f"{binary}: VLESS TLS and mapped UUID passed", flush=True)
+
+        with trojan["connect"](plain) as wire:
+            handshake(wire, UUID, TCP, address(LOOPBACK, eof))
+            wire.sendall(b"reply after EOF")
+            wire.shutdown(socket.SHUT_WR)
+            assert read(Reply(wire), 15) == b"reply after EOF"
+        print(f"{binary}: VLESS TCP half-close passed", flush=True)
+
+        with trojan["connect"](plain) as wire:
+            handshake(wire, UUID, UDP, address("mux-fixture.test", udp))
+            reply = Reply(wire)
+            source = udp_echo(reply, b"first", b"A")
+            assert udp_echo(reply, bytes(range(251)) * 30, b"A") == source
+            expect_route(control, wire, "Plain", "udp", plain)
+        print(f"{binary}: VLESS fixed-destination UDP passed", flush=True)
+
+        with trojan["connect"](plain) as wire:
+            handshake(wire, UUID, UDP, address("sp.packet-addr.v2fly.arpa", 0))
+            reply = Reply(wire)
+            first = b"\x01" + socket.inet_aton(LOOPBACK) + struct.pack("!H", udp)
+            second = b"\x01" + socket.inet_aton(LOOPBACK) + struct.pack("!H", alternate)
+            assert udp_echo(reply, b"second", b"B", second) == udp_echo(reply, b"first", b"A", first)
+        print(f"{binary}: VLESS packetaddr UDP passed", flush=True)
+
+        with trojan["connect"](plain) as wire:
+            handshake(wire, UUID, MUX)
+            mux["verify"](mux["Session"](Reply(wire)), control, "Plain", wire.getsockname()[1],
+                          tcp, eof, greeting, udp, alternate, ipv6, inbound_type="Vless")
+        print(f"{binary}: VLESS Mux.Cool TCP and XUDP passed", flush=True)
+
+        with trojan["connect"](plain) as wire:
+            handshake(wire, UUID, TCP, address("sp.mux.sing-box.arpa", 444))
+            wire.sendall(b"\0\0")
+            session = smux["Session"](Reply(wire))
+            sing["open_stream"](session, 3, 0, trojan["target"](LOOPBACK, tcp))
+            session.send(smux["PSH"], 3, b"nested stream")
+            assert session.receive_data(3, 15) == b"\0Tnested stream"
+        print(f"{binary}: VLESS sing-mux passed", flush=True)
+
+        for credential, addons in [("unknown", b""), (UUID, b"\x0a\x03bad")]:
+            with trojan["connect"](plain) as wire:
+                handshake(wire, credential, TCP, address(LOOPBACK, tcp), addons)
+                trojan["expect_closed"](wire)
+        try:
+            with trojan["connect"](disabled):
+                raise AssertionError("listener accepted without TLS or allow-insecure")
+        except ConnectionRefusedError:
+            pass
+        print(f"{binary}: VLESS invalid UUID, flow and insecure config rejected", flush=True)
+
+        with trojan["connect"](plain) as held:
+            handshake(held, UUID, TCP, address(LOOPBACK, tcp))
+            reply = Reply(held)
+            tcp_echo(reply, b"before reload")
+            listeners[0]["users"] = [{"username": "alias", "uuid": ALIAS}]
             assert request(control, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
+            tcp_echo(reply, b"after reload")
             with trojan["connect"](plain) as wire:
                 handshake(wire, UUID, TCP, address(LOOPBACK, tcp))
-                reply = Reply(wire)
-                tcp_echo(reply, b"authenticated plaintext")
-                expect_route(control, wire, "Plain", "tcp", plain)
-            print(f"{binary}: VLESS plaintext TCP passed", flush=True)
-
-            with trojan["connect"](secure, tls) as wire:
+                trojan["expect_closed"](wire)
+            with trojan["connect"](plain) as wire:
                 handshake(wire, ALIAS, TCP, address(LOOPBACK, tcp))
-                tcp_echo(Reply(wire), b"mapped credential over TLS")
-                expect_route(control, wire, "TLS", "tcp", secure, user="alias")
-            print(f"{binary}: VLESS TLS and mapped UUID passed", flush=True)
-
-            with trojan["connect"](plain) as wire:
-                handshake(wire, UUID, TCP, address(LOOPBACK, eof))
-                wire.sendall(b"reply after EOF")
-                wire.shutdown(socket.SHUT_WR)
-                assert read(Reply(wire), 15) == b"reply after EOF"
-            print(f"{binary}: VLESS TCP half-close passed", flush=True)
-
-            with trojan["connect"](plain) as wire:
-                handshake(wire, UUID, UDP, address("mux-fixture.test", udp))
-                reply = Reply(wire)
-                source = udp_echo(reply, b"first", b"A")
-                assert udp_echo(reply, bytes(range(251)) * 30, b"A") == source
-                expect_route(control, wire, "Plain", "udp", plain)
-            print(f"{binary}: VLESS fixed-destination UDP passed", flush=True)
-
-            with trojan["connect"](plain) as wire:
-                handshake(wire, UUID, UDP, address("sp.packet-addr.v2fly.arpa", 0))
-                reply = Reply(wire)
-                first = b"\x01" + socket.inet_aton(LOOPBACK) + struct.pack("!H", udp)
-                second = b"\x01" + socket.inet_aton(LOOPBACK) + struct.pack("!H", alternate)
-                assert udp_echo(reply, b"second", b"B", second) == udp_echo(reply, b"first", b"A", first)
-            print(f"{binary}: VLESS packetaddr UDP passed", flush=True)
-
-            with trojan["connect"](plain) as wire:
-                handshake(wire, UUID, MUX)
-                mux["verify"](mux["Session"](Reply(wire)), control, "Plain", wire.getsockname()[1],
-                              tcp, eof, greeting, udp, alternate, ipv6, inbound_type="Vless")
-            print(f"{binary}: VLESS Mux.Cool TCP and XUDP passed", flush=True)
-
-            with trojan["connect"](plain) as wire:
-                handshake(wire, UUID, TCP, address("sp.mux.sing-box.arpa", 444))
-                wire.sendall(b"\0\0")
-                session = smux["Session"](Reply(wire))
-                sing["open_stream"](session, 3, 0, trojan["target"](LOOPBACK, tcp))
-                session.send(smux["PSH"], 3, b"nested stream")
-                assert session.receive_data(3, 15) == b"\0Tnested stream"
-            print(f"{binary}: VLESS sing-mux passed", flush=True)
-
-            for credential, addons in [("unknown", b""), (UUID, b"\x0a\x03bad")]:
-                with trojan["connect"](plain) as wire:
-                    handshake(wire, credential, TCP, address(LOOPBACK, tcp), addons)
-                    trojan["expect_closed"](wire)
-            try:
-                with trojan["connect"](disabled):
-                    raise AssertionError("listener accepted without TLS or allow-insecure")
-            except ConnectionRefusedError:
-                pass
-            print(f"{binary}: VLESS invalid UUID, flow and insecure config rejected", flush=True)
-
-            with trojan["connect"](plain) as held:
-                handshake(held, UUID, TCP, address(LOOPBACK, tcp))
-                reply = Reply(held)
-                tcp_echo(reply, b"before reload")
-                listeners[0]["users"] = [{"username": "alias", "uuid": ALIAS}]
-                assert request(control, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
-                tcp_echo(reply, b"after reload")
-                with trojan["connect"](plain) as wire:
-                    handshake(wire, UUID, TCP, address(LOOPBACK, tcp))
-                    trojan["expect_closed"](wire)
-                with trojan["connect"](plain) as wire:
-                    handshake(wire, ALIAS, TCP, address(LOOPBACK, tcp))
-                    tcp_echo(Reply(wire), b"retained credential")
-                    expect_route(control, wire, "Plain", "tcp", plain, user="alias")
-            print(f"{binary}: VLESS credential reload passed", flush=True)
-        assert not fallback.exists() or not fallback.read_bytes(), binary
+                tcp_echo(Reply(wire), b"retained credential")
+                expect_route(control, wire, "Plain", "tcp", plain, user="alias")
+        print(f"{binary}: VLESS credential reload passed", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     with ExitStack() as stack:
         tcp = socketserver.ThreadingTCPServer((LOOPBACK, 0), trojan["tunnel"]["TcpEcho"])
@@ -194,7 +188,7 @@ def main():
         ports = [stack.enter_context(serving(server)) for server in (tcp, eof, greeting, *peers, ipv6)]
         cert = trojan["mtls"]["provider"]["loopback_certificate"]
         identity = stack.enter_context(cert("localhost"))
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary:
                 exercise(str(Path(binary).resolve()), *ports, *identity)
 

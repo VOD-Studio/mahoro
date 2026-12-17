@@ -105,9 +105,7 @@ def exercise(binary, keys, echo, *, native):
                      for name in ("client", "client-sec1", "p384", "client-encrypted")}
             with tempfile.TemporaryDirectory(prefix="mahoro-ssh-p256-") as directory:
                 home = Path(directory)
-                fallback = home / "fallback"
-                with daemon(binary, json.dumps(config), control, mixed, files,
-                            env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+                with daemon(binary, json.dumps(config), control, mixed, files):
                     assert request(control, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
                     for node in [*nodes, provided]:
                         name = node["name"]
@@ -165,15 +163,14 @@ def exercise(binary, keys, echo, *, native):
                     ]
                     for document, diagnostic in cases:
                         for run in (False, True):
-                            result = configure(binary, home, document, fallback, run=run)
+                            result = configure(binary, home, document, run=run)
                             output = result.stdout + result.stderr
                             assert passphrase not in output
                             assert result.returncode == 1 and diagnostic in output, (run, output)
                     assert peer.events.empty(), "unsupported profile produced an SSH transport"
-                assert not fallback.exists() or not fallback.read_bytes(), "unexpected Front Door fallback"
             diagnostics = f", {2 * len(cases)} terminal profile diagnostics" if native else ""
             print(f"{binary}: {len(nodes) + 1} authenticated P-256 or Ed25519 controls, "
-                  f"two pre-auth refusals{diagnostics}, zero fallback", flush=True)
+                  f"two pre-auth refusals{diagnostics}", flush=True)
         finally:
             process.terminate()
             process.wait(timeout=5)
@@ -183,7 +180,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     os.umask(0o077)
     with ExitStack() as stack:
@@ -191,7 +187,7 @@ def main():
         generate_peer(home)
         target = previous["wire"]["gun"]["shadow"]["h2"]["shared"]["TcpEcho"]
         echo = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), target)))
-        for executable, native in ((args.original, False), (args.build, True), (args.front_door, True)):
+        for executable, native in ((args.original, False), (args.build, True)):
             if executable:
                 exercise(str(Path(executable).resolve(strict=True)), home, echo, native=native)
 

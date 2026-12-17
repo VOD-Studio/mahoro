@@ -202,9 +202,8 @@ proxies: {json.dumps(proxies)}
 proxy-groups: [{{name: Route, type: select, proxies: {json.dumps(carriers)}}}]
 rules: ["MATCH,Route"]
 """
-    with tempfile.TemporaryDirectory(prefix="mahoro-shadowtls-v3-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with ExitStack() as stack:
+        env = {}
         stack.enter_context(daemon(binary, config, control, mixed, env=env))
         cert, key = client_identity
         credentials = {"client.pem": cert.read_bytes(), "client.key": key.read_bytes()}
@@ -239,7 +238,6 @@ rules: ["MATCH,Route"]
         assert wildcard.destinations.get(timeout=5) == "wild.test:443"
         verify_fallback(public, wildcard, authenticated=False, name="public.test")
         assert wildcard.destinations.get(timeout=5) == "public.test:443"
-        assert not fallback.exists() or not fallback.read_bytes(), (client, binary, fallback.read_text())
     profile = f" ({fingerprint})" if fingerprint else ""
     print(f"{client} -> {binary}{profile}: ShadowTLS v3 TCP/UDP, four carriers, TLS retry, mTLS, frame MAC, alert and fallback passed",
           flush=True)
@@ -249,7 +247,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -288,7 +285,7 @@ def main():
             scripts.append(script)
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), v1["h2"]["shared"]["TcpEcho"])))
         udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), v1["h2"]["vmess"]["Echo"])))
-        for binary in (original, args.build, args.front_door):
+        for binary in (original, args.build):
             if binary:
                 binary = str(Path(binary).resolve())
                 run(original, binary, cover, retry, mutual, client_identity, *scripts, tcp, udp)

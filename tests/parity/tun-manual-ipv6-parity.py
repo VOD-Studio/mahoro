@@ -111,8 +111,7 @@ def exercise(binary, native):
             "veth IPv6 route DAD",
         )
         baseline4, baseline6 = v4_rules(), v6_rules()
-        fallback = Path(scratch, "fallback.log")
-        env = {"PATH": scratch, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {"PATH": scratch, }
         with controller["daemon"](binary, json.dumps(config(mixed, enabled=False)), ctl, mixed, env=env) as home:
             update(ctl, config(mixed, enabled=False))
 
@@ -231,7 +230,7 @@ def exercise(binary, native):
 
             update(ctl, config(mixed, **{"iproute2-rule-index": 32766}))
             if native:
-                assert_bad_tables(binary, ctl, mixed, Path(scratch), env, fallback, private_baseline)
+                assert_bad_tables(binary, ctl, mixed, Path(scratch), env, private_baseline)
             response = controller["request"](ctl, "PATCH", "/configs", {"tun": {"enable": False}})
             assert response[0] == 204, response
             tun["wait_for"](lambda: device() is None, "manual IPv6 PATCH cleanup")
@@ -243,12 +242,11 @@ def exercise(binary, native):
             assert device()
         assert device() is None and not manual_rules()
         assert v4_rules() == baseline4 and len(v6_rules()) == len(baseline6) + 2
-        assert not fallback.exists() or not fallback.read_bytes()
         assert query("-6", "route", "show", "table", TABLE) == private_baseline
         show("exit-no-owned-rules", rules=v6_rules(), external_routes=private_baseline)
 
 
-def assert_bad_tables(binary, ctl, mixed, folder, env, fallback, external):
+def assert_bad_tables(binary, ctl, mixed, folder, env, external):
     rules = v6_rules()
     index = device()["ifindex"]
     path = folder / "unsafe.json"
@@ -262,7 +260,6 @@ def assert_bad_tables(binary, ctl, mixed, folder, env, fallback, external):
         run = subprocess.run([binary, "-d", str(folder), "-f", str(path)],
                              env=os.environ | env, capture_output=True, text=True, timeout=5)
         assert run.returncode == 1 and "iproute2-table-index" in run.stdout + run.stderr, run
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
         assert v6_rules() == rules and device()["ifindex"] == index
         routes = query("-6", "route", "show", "table", TABLE)
         assert [entry for entry in routes if entry["dev"] != TUN] == external
@@ -281,8 +278,7 @@ def priority_corner(binary, kind):
                 if rule["priority"] > 0:
                     ip("-6", "rule", "del", "pref", rule["priority"])
         baseline = v6_rules()
-        fallback = Path(scratch, "fallback.log")
-        env = {"PATH": scratch, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {"PATH": scratch, }
         with controller["daemon"](binary, json.dumps(config(mixed, enabled=False)), ctl, mixed,
                                   env=env) as home:
             update(ctl, config(mixed, enabled=False))
@@ -298,7 +294,6 @@ def priority_corner(binary, kind):
                 assert [row for row in v6_rules() if row != own] == baseline
         assert not device() and v6_rules() == baseline, (v6_rules(), baseline)
         assert not query("-6", "route", "show", "table", TABLE, allow_missing=True)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(kind, "preserved built-in and external rules")
 
 
@@ -306,11 +301,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     expected = None
-    for kind, binary in (("reference", args.original), ("native", args.build),
-                         ("front-door", args.front_door)):
+    for kind, binary in (("reference", args.original), ("native", args.build)):
         if not binary:
             continue
         binary = str(Path(binary).resolve())

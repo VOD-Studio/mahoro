@@ -10,7 +10,6 @@ from pathlib import Path
 import queue
 import runpy
 import socketserver
-import tempfile
 import threading
 
 
@@ -67,8 +66,7 @@ def expect_phase(feed, expected, limit):
 def verify(binary, limit, prefix):
     control, mixed = ctl["free_ports"](2)
     initial = {"mixed-port": mixed, "mode": "rule", "log-level": "warning", "rules": ["MATCH,DIRECT"]}
-    with tempfile.TemporaryDirectory(prefix="mahoro-provider-loading-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
+    with ExitStack() as stack:
         target = stack.enter_context(ctl["serving"](
             socketserver.ThreadingTCPServer((LOOPBACK, 0), forwarding["TcpEcho"]),
         ))
@@ -89,8 +87,7 @@ def verify(binary, limit, prefix):
             "proxy-groups": [{"name": "Selected", "type": "select", "use": ["Proxies7"]}],
             "rules": ["RULE-SET,Rules7,Selected", "MATCH,REJECT"],
         }
-        stack.enter_context(ctl["daemon"](binary, json.dumps(initial), control, mixed, prefix=prefix,
-                                          env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(ctl["daemon"](binary, json.dumps(initial), control, mixed, prefix=prefix))
         with ThreadPoolExecutor(max_workers=1) as executor:
             applying = executor.submit(ctl["request"], control, "PUT", "/configs",
                                        {"payload": json.dumps(replacement)}, timeout=20)
@@ -108,7 +105,6 @@ def verify(binary, limit, prefix):
         with ctl["proxy_client"](mixed, target, "socks5") as stream:
             assert forwarding["tcp_echo"](stream) == "echo"
             forwarding["tcp_route"](control, stream, "Node7")
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{Path(binary).name}: {COUNT} proxy feeds, {COUNT} rule feeds, peak concurrency {limit} and routed TCP",
           flush=True)
 
@@ -117,13 +113,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--limit", choices=(1, 5, COUNT), type=int, default=COUNT,
                         help="1 for MIPS32, 8 for x86 or AArch64, 5 for other architectures")
     parser.add_argument("--runner", type=Path, help="user-mode QEMU executable for cross-built daemons")
     args = parser.parse_args()
     prefix = (str(args.runner.resolve()),) if args.runner else ()
-    for binary in (args.original, args.build, args.front_door):
+    for binary in (args.original, args.build):
         if binary:
             verify(str(Path(binary).resolve()), args.limit, prefix)
 

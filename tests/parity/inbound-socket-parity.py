@@ -13,7 +13,6 @@ import socketserver
 import struct
 import tempfile
 import time
-from unittest.mock import patch
 
 
 sighup = runpy.run_path(str(Path(__file__).with_name("controller-sighup-parity.py")))
@@ -209,7 +208,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     parser.add_argument("--mptcp-fallback", action="store_true",
                         help="require an MPTCP-disabled network namespace")
     parser.add_argument("--fast-open-data", action="store_true",
@@ -230,12 +228,6 @@ def main():
             scenario = (port, fast_open, multipath, mptcp_available, args.fast_open_data)
             verify(args.original, *scenario)
             verify(args.build, *scenario)
-            if args.front_door:
-                with tempfile.TemporaryDirectory(prefix="mahoro-socket-fallback-") as directory:
-                    fallback = Path(directory, "fallback.jsonl")
-                    with patch.dict(os.environ, {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-                        verify(args.front_door, *scenario)
-                    assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 
 if __name__ == "__main__":

@@ -95,7 +95,7 @@ def udp_probe(client, listener, target, payload):
     return "echo"
 
 
-def verify(binary, *, front_door=False):
+def verify(binary):
     control, mixed = ctl["free_ports"](2)
     initial = {
         "mixed-port": mixed,
@@ -113,9 +113,8 @@ def verify(binary, *, front_door=False):
         target_tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), TcpEcho)))
         udp_port = stack.enter_context(serving(socketserver.ThreadingUDPServer((LOOPBACK, 0), socks["Echo"])))
         target_udp = socks["target"](LOOPBACK, udp_port)
-        directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-config-reload-forwarding-"))
-        fallback = Path(directory, "fallback.jsonl")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if front_door else None
+        stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-config-reload-forwarding-"))
+        env = None
         original = json.dumps(initial)
         next_config = json.dumps(initial | {
             "proxies": [],
@@ -198,8 +197,6 @@ def verify(binary, *, front_door=False):
         assert status == 204, (binary, status, result)
         check_forwarding("Before", b"after failed bind and recovery")
         print(f"{binary}: rejected configuration kept old routes, bind failure applied new routes", flush=True)
-        if front_door:
-            assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
     labels = ("existing TCP", "new TCP", "existing UDP", "new UDP")
     actual = (existing_tcp, fresh_tcp, existing_udp, fresh_udp)
@@ -214,14 +211,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
     verify(args.original)
     if not args.reference_only:
         verify(args.build)
-        if args.front_door:
-            verify(args.front_door, front_door=True)
 
 
 if __name__ == "__main__":

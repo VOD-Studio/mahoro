@@ -8,7 +8,6 @@ import json
 from pathlib import Path
 import runpy
 import struct
-import tempfile
 import time
 
 CASES = Path(__file__).resolve().parent
@@ -97,17 +96,13 @@ def verify(listener, identity):
         "rules": ["MATCH,DIRECT"],
     }
     files = {name: path.read_bytes() for name, path in zip(("server.pem", "server.key"), identity, strict=True)}
-    with tempfile.TemporaryDirectory(prefix="mahoro-vless-h2-idle-") as directory:
-        fallback = Path(directory, "fallback.log")
-        with daemon(listener, json.dumps(config), control, mixed, files,
-                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            assert request(control, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
-            with ThreadPoolExecutor(8) as pool:
-                cases = [pool.submit(exercise, port, identity if tls else None, use_request)
-                         for port, (tls, _) in zip(ports, profiles, strict=True) for use_request in (False, True)]
-                for case in cases:
-                    case.result()
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+    with daemon(listener, json.dumps(config), control, mixed, files):
+        assert request(control, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
+        with ThreadPoolExecutor(8) as pool:
+            cases = [pool.submit(exercise, port, identity if tls else None, use_request)
+                     for port, (tls, _) in zip(ports, profiles, strict=True) for use_request in (False, True)]
+            for case in cases:
+                case.result()
     print(f"{listener}: all eight HTTP/2 idle GOAWAY and drain checks passed", flush=True)
 
 
@@ -115,9 +110,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
-    binaries = [str(Path(value).resolve()) for value in (args.original, args.build, args.front_door) if value]
+    binaries = [str(Path(value).resolve()) for value in (args.original, args.build) if value]
     with ExitStack() as stack:
         certificate = shared["wire"]["gun"]["shadow"]["trojan"]["mtls"]["provider"]["loopback_certificate"]
         identity = stack.enter_context(certificate("localhost"))

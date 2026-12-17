@@ -9,7 +9,6 @@ from pathlib import Path
 import runpy
 import socket
 import ssl
-import tempfile
 
 
 proxy = runpy.run_path(str(Path(__file__).with_name("http-inbound-parity.py")))
@@ -194,7 +193,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     with ExitStack() as stack:
         ca, key = stack.enter_context(provider["loopback_certificate"]())
@@ -207,11 +205,6 @@ def main():
             stack.enter_context(serving(origin))
         for binary in (args.original, args.build):
             exercise(binary, origins, ca)
-        if args.front_door:
-            home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-http-forward-")))
-            fallback = home / "fallback.jsonl"
-            exercise(args.front_door, origins, ca, {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)})
-            assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 
 if __name__ == "__main__":

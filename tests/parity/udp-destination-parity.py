@@ -29,9 +29,7 @@ def exercise(binary, first, changed):
             "proxies": [{"name": "Relay", "type": "ss", "cipher": "none", "udp": True,
                          "server": LOOPBACK, "port": peer.getsockname()[1], "password": "local"}],
         }
-        fallback = home / "fallback.log"
-        stack.enter_context(SOCKS["daemon"](binary, json.dumps(config), ctl, mixed, home=home,
-                                           env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(SOCKS["daemon"](binary, json.dumps(config), ctl, mixed, home=home))
 
         def reload():
             response = SOCKS["request"](ctl, "PUT", "/configs", {"payload": json.dumps(config)})
@@ -66,7 +64,6 @@ def exercise(binary, first, changed):
         SOCKS["connection"](ctl, client, wanted=False)
         exchange(client, mixed, changed, 14005, b"after closure")
         assert SOCKS["connection"](ctl, client)["id"] != connection["id"]
-        assert not fallback.exists() or not fallback.read_text()
     print(f"{binary}: {first} kept across destination ports, listener changes and reload, "
           "reply address and new association after closure verified", flush=True)
 
@@ -75,9 +72,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
-    for binary in (args.original, args.build, args.front_door):
+    for binary in (args.original, args.build):
         if binary:
             for first, changed in [("127.0.0.2", "127.0.0.3"), ("2001:db8::2", "2001:db8::3")]:
                 exercise(str(Path(binary).resolve()), first, changed)

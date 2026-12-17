@@ -2,7 +2,7 @@
 """Offline parity checks for Tailscale underlay hooks, custom CA, plain HTTP control,
 dialer-proxy (SOCKS5 TCP+UDP), Linux socket/TUN options, and default/persisted state.
 
-Compares pinned Go mihomo, standalone Mahoro, and the Front Door inside an
+Compares pinned Go mihomo, and Mahoro inside an
 isolated Linux network namespace with zero external network access.
 """
 
@@ -585,8 +585,7 @@ def run_daemon(label, binary, home: Path, settings: dict, check_fn):
     controller = runpy.run_path(str(CASES / "controller-parity.py"))
     control_port, mixed_port, dns_port = controller["free_ports"](3)
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fallback = home / "fallback.log"
-    env = clean_tls_env() | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    env = clean_tls_env()
 
     full_settings = dict(settings)
     full_settings["mixed-port"] = mixed_port
@@ -611,10 +610,6 @@ def run_daemon(label, binary, home: Path, settings: dict, check_fn):
             status, _, reply = controller["request"](control_port, "PUT", "/configs", {"payload": document})
             assert status == 204, (label, status, reply)
         check_fn(control_port, mixed_port, dns_port)
-    if label == "front":
-        assert not fallback.exists() or not fallback.read_bytes(), (
-            f"front door fell back: {fallback.read_text()}"
-        )
 
 
 def setup_namespace():
@@ -635,8 +630,6 @@ def run_suite(args):
     binaries = [("original", args.original)]
     if args.native:
         binaries.append(("native", args.native))
-    if args.front:
-        binaries.append(("front", args.front))
 
     # Case 1: Non-private hostname control-url + tls.custom-certifactes + proxy-server-nameserver
     with start_network(
@@ -767,7 +760,7 @@ def run_suite(args):
                 run_daemon(label, binary, work / f"{label}-dp-direct", settings, check_dp_direct)
                 print(f"{label}: case 3a (dialer-proxy DIRECT + non-overlay split DNS) passed", flush=True)
 
-            # Case 3b: dialer-proxy: SOCKS5 TCP+UDP chaining on Rust native & Front Door.
+            # Case 3b: dialer-proxy: SOCKS5 TCP+UDP chaining on Mahoro.
             # (Pinned Go mihomo's Tailscale SystemPacketListener passes netip.AddrPort{} to
             # Socks5.ListenPacketContext -> Base.ResolveUDP(""), which fails Rebind IPv4 in Go;
             # Mahoro passes the canonical unspecified socket family and relays full TCP+UDP+split DNS.)
@@ -956,13 +949,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, required=True)
     parser.add_argument("--build", dest="native", type=Path)
-    parser.add_argument("--front-door", dest="front", type=Path)
     parser.add_argument("--fixture", type=Path)
     parser.add_argument("--work", type=Path)
     parser.add_argument("--in-namespace", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    for attr in ("original", "native", "front", "fixture"):
+    for attr in ("original", "native", "fixture"):
         val = getattr(args, attr)
         if val is not None:
             setattr(args, attr, val.resolve(strict=True))
@@ -992,8 +984,6 @@ def main():
         ]
         if args.native:
             argv += ["--build", str(args.native)]
-        if args.front:
-            argv += ["--front-door", str(args.front)]
         subprocess.run(argv, check=True, timeout=420)
 
 

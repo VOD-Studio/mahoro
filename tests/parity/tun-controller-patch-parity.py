@@ -65,9 +65,8 @@ def exercise(binary, parent, native):
     with base["network"](), tempfile.TemporaryDirectory(prefix="mahoro-tun-patch-") as directory:
         start = config(mixed, enabled=False, auto_route=False, ipv6=False, mtu=4400,
                        **{"exclude-src-port": [62001]})
-        fallback = Path(directory, "fallback.log")
         env = {"PATH": directory, "DISABLE_NFTABLES": "false",
-               "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+               }
         baseline = policy()
         with controller["daemon"](binary, json.dumps(start), ctl, mixed, env=env) as home:
             state = patch(ctl, {"tun": {"enable": True}})
@@ -191,19 +190,16 @@ def exercise(binary, parent, native):
                         event.result()
                 state = current(ctl)["tun"]
                 assert state["mtu"] == 4800 and state["dns-hijack"] == ["tcp://any:53"]
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     parent = str(Path("/proc/self/ns/net").readlink())
     expected = None
-    for kind, binary in (("reference", args.original), ("native", args.build),
-                         ("front-door", args.front_door)):
+    for kind, binary in (("reference", args.original), ("native", args.build)):
         if binary is None:
             continue
         binary = str(Path(binary).resolve())

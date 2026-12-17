@@ -70,8 +70,7 @@ def browser_cases(binary, backend, kind, network, carrier, profiles, target, ech
     _, client = endpoints(kind, network, int(carrier[-1]))
     base = {"server": LOOPBACK, "udp": True, **client}
     with ExitStack() as stack:
-        home = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-shadowtls-browser-"))
-        fallback = Path(home, "fallback.log")
+        stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-shadowtls-browser-"))
         captures, proxies = {}, []
         for profile in profiles:
             capture, port = tls["capture_client_hello"](stack, backend, profile)
@@ -84,8 +83,7 @@ def browser_cases(binary, backend, kind, network, carrier, profiles, target, ech
             "proxy-groups": [{"name": "Route", "type": "select", "proxies": list(profiles)}],
             "rules": ["MATCH,Route"], "tls": {"custom-certifactes": [cert.read_text()]},
         }
-        stack.enter_context(daemon(binary, json.dumps(settings), ctl, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(binary, json.dumps(settings), ctl, mixed))
         observed = {}
         for profile in profiles:
             assert request(ctl, "PUT", "/proxies/Route", {"name": profile})[0] == 204
@@ -103,7 +101,6 @@ def browser_cases(binary, backend, kind, network, carrier, profiles, target, ech
             assert captures[profile].hellos.empty() or all(
                 hello == observed[profile] for hello, _ in iter_queue(captures[profile].hellos)
             ), (binary, kind, network, carrier, profile)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     return observed
 
 
@@ -119,13 +116,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--carrier", action="append", choices=CARRIERS)
     parser.add_argument("--version", action="append", choices=PROFILES)
     parser.add_argument("--profile", action="append")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    binaries = [str(Path(binary).resolve()) for binary in (args.build, args.front_door) if binary]
+    binaries = [str(Path(binary).resolve()) for binary in (args.build,) if binary]
     total = 0
     for name in args.carrier or CARRIERS:
         kind, network = CARRIERS[name]

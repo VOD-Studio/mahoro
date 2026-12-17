@@ -7,7 +7,6 @@ import http.client
 import json
 from pathlib import Path
 import runpy
-import tempfile
 
 
 fallback = runpy.run_path(str(Path(__file__).with_name("named-http-fallback-parity.py")))
@@ -80,21 +79,18 @@ def verify(binary, identity, expected=None):
     config = json.dumps({"mixed-port": mixed, "listeners": entries, "log-level": "warning", "rules": ["MATCH,DIRECT"]})
     files = {name: path.read_bytes() for name, path in zip(("server.pem", "server.key"), identity, strict=True)}
     results = {}
-    with tempfile.TemporaryDirectory(prefix="mahoro-named-http1-") as directory:
-        log = Path(directory, "fallback.log")
-        with daemon(binary, config, ctl, mixed, files, env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}):
-            assert request(ctl, "PUT", "/configs", {"payload": config})[0] == 204
-            for (protocol, layers, tls), port in zip(listeners, ports, strict=True):
-                for label, inputs in cases():
-                    key = protocol, layers, tls, label
-                    try:
-                        answers = probe(port, identity if tls else None, inputs)
-                    except (AssertionError, OSError, http.client.HTTPException) as error:
-                        raise AssertionError((binary, key, error)) from error
-                    if expected is not None:
-                        assert answers == expected[key], (binary, key, expected[key], answers)
-                    results[key] = answers
-        assert not log.exists() or not log.read_bytes(), log.read_text()
+    with daemon(binary, config, ctl, mixed, files):
+        assert request(ctl, "PUT", "/configs", {"payload": config})[0] == 204
+        for (protocol, layers, tls), port in zip(listeners, ports, strict=True):
+            for label, inputs in cases():
+                key = protocol, layers, tls, label
+                try:
+                    answers = probe(port, identity if tls else None, inputs)
+                except (AssertionError, OSError, http.client.HTTPException) as error:
+                    raise AssertionError((binary, key, error)) from error
+                if expected is not None:
+                    assert answers == expected[key], (binary, key, expected[key], answers)
+                results[key] = answers
     print(f"{binary}: {len(results)} HTTP/1 checks passed across {len(listeners)} listeners", flush=True)
     return results
 
@@ -103,12 +99,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     args = parser.parse_args()
     certificate = fallback["shared"]["wire"]["gun"]["shadow"]["trojan"]["mtls"]["provider"]["loopback_certificate"]
     with certificate("localhost") as identity:
         baseline = verify(str(Path(args.original).resolve(strict=True)), identity)
-        for binary in (args.build, args.front_door):
+        for binary in (args.build,):
             if binary:
                 verify(str(Path(binary).resolve(strict=True)), identity, baseline)
 

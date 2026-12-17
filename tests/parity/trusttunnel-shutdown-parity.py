@@ -7,7 +7,6 @@ from contextlib import ExitStack
 import json
 from pathlib import Path
 import runpy
-import socket
 import tempfile
 import time
 
@@ -51,11 +50,10 @@ def exercise(server, client, network, ports, cert, key, pin):
         "rules": [f"DST-PORT,{ports[1]},H3", "MATCH,H2"],
     }
     with ExitStack() as stack:
-        folder = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-trusttunnel-drain-"))
-        fallback = Path(folder, "fallback")
+        stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-trusttunnel-drain-"))
         stack.enter_context(daemon(server, json.dumps(config), ctl, mixed, {
             "cert.pem": cert.read_bytes(), "key.pem": key.read_bytes(),
-        }, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        }))
         assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
         stack.enter_context(daemon(client, json.dumps(client_config), peer_ctl, peer_mixed))
         assert request(peer_ctl, "PUT", "/configs", {"payload": json.dumps(client_config)})[0] == 204
@@ -94,7 +92,6 @@ def exercise(server, client, network, ports, cert, key, pin):
                 assert elapsed < 3, elapsed
             for stream in streams.values():
                 expect_closed(stream)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{server}: TrustTunnel {network} listener removed in {elapsed:.2f}s", flush=True)
 
 
@@ -102,7 +99,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     args = parser.parse_args()
     original = str(Path(args.original).resolve(strict=True))
     with ExitStack() as stack:
@@ -112,7 +108,7 @@ def main():
             stack.enter_context(serving(vision["ThreadedTCPServer"]((LOCAL, 0), vision["PlainEcho"])))
             for _ in range(2)
         ]
-        for binary in filter(None, (original, args.build, args.front_door)):
+        for binary in filter(None, (original, args.build)):
             for network in (["tcp", "udp"], ["tcp"], ["udp"]):
                 exercise(str(Path(binary).resolve(strict=True)), original, network, ports, cert, key, pin)
 

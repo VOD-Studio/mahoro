@@ -165,7 +165,6 @@ def exercise(binary, original, peer_binary, address, security, expected):
                              "disable-sni": True, "sni": "localhost"})
         if security == "wrong-pin":
             outbound["fingerprint"] = "00" * 32
-        fallback = Path(directory, "fallback.log")
         ca = ssl.DER_cert_to_PEM_cert(cert)
         config = {
             "mixed-port": mixed, "ipv6": True, "mode": "rule", "log-level": "debug",
@@ -174,7 +173,7 @@ def exercise(binary, original, peer_binary, address, security, expected):
         }
         if ready_port is not None:
             config["rules"].insert(0, f"DST-PORT,{ready_port},DIRECT")
-        environment = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback), "SKIP_SYSTEM_IPV6_CHECK": "true"}
+        environment = {"SKIP_SYSTEM_IPV6_CHECK": "true"}
         if binary == original:
             # The pinned outbound snapshots its root pool before the daemon installs inline CAs.
             ca_file = Path(directory, "ca.pem")
@@ -222,7 +221,6 @@ def exercise(binary, original, peer_binary, address, security, expected):
             # Keep the connection open long enough for late events to arrive.
             time.sleep(0.3)
             result = summary(events)
-        assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
     if binary == original:
         expected[security, address] = result
     else:
@@ -248,7 +246,6 @@ def exercise_subscription(binary, original, peer_binary, expected):
         ])
         sub_file = Path(directory, "tuic-sub.txt")
         sub_file.write_bytes(base64.b64encode(links.encode()))
-        fallback = Path(directory, "fallback.log")
         ca = ssl.DER_cert_to_PEM_cert(cert4) + ssl.DER_cert_to_PEM_cert(cert6)
         config = {
             "mixed-port": mixed, "ipv6": True, "mode": "rule", "log-level": "debug",
@@ -262,7 +259,7 @@ def exercise_subscription(binary, original, peer_binary, expected):
             "proxy-groups": [{"name": "Pick", "type": "select", "use": ["TuicSub"]}],
             "rules": ["MATCH,Pick"],
         }
-        environment = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback), "SKIP_SYSTEM_IPV6_CHECK": "true"}
+        environment = {"SKIP_SYSTEM_IPV6_CHECK": "true"}
         if binary == original:
             ca_file = Path(directory, "ca.pem")
             ca_file.write_text(ca)
@@ -280,7 +277,6 @@ def exercise_subscription(binary, original, peer_binary, expected):
             assert wait_until(lambda: len(summary(events4)["tcp-eof"]) == 1 and len(summary(events6)["tcp-eof"]) == 1)
             time.sleep(0.2)
             result = {"v5": summary(events4), "v4": summary(events6)}
-        assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
     if binary == original:
         expected["subscription"] = result
     else:

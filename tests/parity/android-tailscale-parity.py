@@ -96,14 +96,13 @@ def exercise(args, device, stack, work, base, ns):
         return device.shell("grep", "^split DNS ", base / "seed.log", check=False).splitlines()
 
     print("Android private Headscale and dual-stack seed ready", flush=True)
-    for label in ("original", "native", "front"):
+    for label in ("original", "native"):
         binary = getattr(args, label)
         if not binary:
             continue
         app = install(binary, label)
         home = base / f"home-{label}"
         device.shell("mkdir", home)
-        fallback = home / "fallback.log"
         settings = document(f"{label}.json", json.dumps({
             "mode": "rule", "mixed-port": 17890, "ipv6": True, "log-level": "warning",
             "proxies": [{"type": "tailscale", "name": "Private", "hostname": f"{label}-android",
@@ -114,7 +113,7 @@ def exercise(args, device, stack, work, base, ns):
                     "listen": "127.0.0.1:19553", "nameserver": ["ts://Private"],
                     "default-nameserver": ["127.0.0.1:19953"]},
         }))
-        cmd = [*env, f"RUST_ANYTHING_FALLBACK_LOG={fallback}", app, "-d", home, "-f", settings]
+        cmd = [*env, app, "-d", home, "-f", settings]
         with ExitStack() as tasks:
             offset = len(traces())
             device.shell(*cmd, "-t")
@@ -129,7 +128,6 @@ def exercise(args, device, stack, work, base, ns):
                         for name in ("forward.split", "truncate.split", "forward.v6split", "stream.v6split")
                         for transport in ("tcp", "udp")}
             assert observed == expected, (label, observed, expected)
-            assert not device.shell("cat", fallback, check=False), label
             print(f"{label}: {result.stdout.strip()}", flush=True)
 
 
@@ -137,7 +135,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True)
     parser.add_argument("--cc", required=True, help="NDK clang wrapper matching the emulator ABI")
-    for name in ("headscale", "original", "native", "front"):
+    for name in ("headscale", "original", "native"):
         parser.add_argument(f"--{name}", type=Path, required=name in ("headscale", "original"))
     args = parser.parse_args()
     device = transparent["Device"](args.serial)

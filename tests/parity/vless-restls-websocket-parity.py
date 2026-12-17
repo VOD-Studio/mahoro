@@ -106,8 +106,6 @@ def exercise(binary, backend, cover_sessions, certificate, target, echo, network
              *, alpn="http/1.1", kinds=("tcp", "udp"), check_request=None, node_factory=config_node):
     ctl, mixed = free_ports(2)
     with ExitStack() as stack:
-        home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-vless-restls-")))
-        fallback = home / "fallback.log"
         cert = certificate.read_text()
         pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert)).hexdigest()
         captures, nodes = {}, []
@@ -143,8 +141,7 @@ def exercise(binary, backend, cover_sessions, certificate, target, echo, network
             "proxies": nodes, "rules": ["MATCH,Route"],
             "proxy-groups": [{"name": "Route", "type": "select", "proxies": list(captures)}],
         }
-        stack.enter_context(daemon(binary, json.dumps(settings), ctl, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(binary, json.dumps(settings), ctl, mixed))
         result = request(ctl, "PUT", "/configs", {"payload": json.dumps(settings)})
         assert result[0] == 204, result
         observed = {}
@@ -196,7 +193,6 @@ def exercise(binary, backend, cover_sessions, certificate, target, echo, network
                 if attempt == 2:
                     raise AssertionError((binary, network, hint, name, "traffic failed")) from failure
                 print(f"{binary}: {network}/{hint}/{name} retry after a completed TLS handshake", flush=True)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: {protocol} Restls {network}/{hint} passed {len(observed)} wire and traffic cases", flush=True)
     return observed
 
@@ -205,14 +201,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--cover", type=Path)
     parser.add_argument("--profile", action="append", choices=(*PROFILES, "default"))
     parser.add_argument("--carrier", action="append", choices=CARRIERS)
     parser.add_argument("--hint", action="append", choices=("tls12", "tls13"))
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    binaries = [str(Path(value).resolve()) for value in (args.build, args.front_door) if value]
+    binaries = [str(Path(value).resolve()) for value in (args.build,) if value]
     profiles = tuple("" if value == "default" else value for value in args.profile) if args.profile else PROFILES
     for hint in args.hint or ("tls12", "tls13"):
         with ExitStack() as stack:

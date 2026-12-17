@@ -15,7 +15,6 @@ import ssl
 import subprocess
 import tempfile
 import time
-from unittest.mock import patch
 
 
 controller = runpy.run_path(str(Path(__file__).with_name("controller-parity.py")))
@@ -230,22 +229,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     with restart["loopback_certificate"]() as (certificate, key):
-        for binary in filter(None, (args.original, args.build, args.front_door)):
+        for binary in filter(None, (args.original, args.build)):
             binary = str(Path(binary).resolve())
-            front_door = args.front_door and binary == str(Path(args.front_door).resolve())
             with tempfile.TemporaryDirectory(prefix="mahoro-sighup-") as directory:
                 home = Path(directory)
                 for name, run in (("reload", verify), ("override", verify_overrides)):
                     case = home / name
                     case.mkdir()
-                    fallback = case / "fallback.log"
-                    with patch.dict(os.environ, RUST_ANYTHING_FALLBACK_LOG=str(fallback)):
-                        run(binary, certificate, key, case)
-                    if front_door:
-                        assert fallback.read_bytes() == b""
+                    run(binary, certificate, key, case)
             print(f"{binary}: controller SIGHUP replacement, partial bind failure and CLI overrides passed")
 
 

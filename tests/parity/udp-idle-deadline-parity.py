@@ -11,7 +11,6 @@ from queue import Queue
 import runpy
 import socket
 import socketserver
-import tempfile
 import time
 
 
@@ -136,9 +135,7 @@ def exercise(binary, ctl, mixed, peer_port, route_name, original, relay_ports):
     config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
               "find-process-mode": "off", "rules": ["MATCH,DIRECT"]}
     with ExitStack() as stack:
-        folder = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-udp-idle-")))
-        fallback = folder / "fallback.log"
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         peer = socketserver.UDPServer((LOOPBACK, peer_port), Peer)
         peer.received = Queue()
         port = stack.enter_context(serving(peer))
@@ -189,7 +186,6 @@ def exercise(binary, ctl, mixed, peer_port, route_name, original, relay_ports):
 
         expired.update(expiries(ctl, {key: flows[key] for key in ("upload", "download")}))
         assert reopened.identifier in snapshots(ctl)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     return expired
 
 
@@ -197,13 +193,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--reference-only", action="store_true")
     parser.add_argument("--route", action="append", choices=DEFAULT_ROUTES + SHADOWQUIC_ROUTES)
     args = parser.parse_args()
     binaries = [args.original]
     if not args.reference_only:
-        binaries.extend(binary for binary in (args.build, args.front_door) if binary)
+        binaries.extend(binary for binary in (args.build,) if binary)
     original = str(Path(args.original).resolve())
     routes = args.route or DEFAULT_ROUTES
     relay_sizes = {"DIRECT": 0, "SOCKS5": 2}

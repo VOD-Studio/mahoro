@@ -175,7 +175,7 @@ def check_udp(mixed, services):
             assert client.recvfrom(4096) == (response, (LOOPBACK, mixed))
 
 
-def verify(binary, first, fallback_log, second=None, upstream=None, ip_stack=None, awg=None):
+def verify(binary, first, second=None, upstream=None, ip_stack=None, awg=None):
     mixed, controller_port = free_ports(2)
     if ip_stack:
         name = f"congestion {ip_stack['congestion-controller']} ({ip_stack.get('mode', 'auto')})"
@@ -187,25 +187,23 @@ def verify(binary, first, fallback_log, second=None, upstream=None, ip_stack=Non
         name = "multi-peer" if second else "SOCKS5 upstream" if upstream else "single peer"
     print(f"{binary.name}: testing {name}", flush=True)
     services = [first["echo"][0], second["echo"][1]] if second else first["echo"]
-    with daemon(str(binary), config(mixed, first, second, upstream, ip_stack, awg), controller_port, mixed,
-                env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}):
+    with daemon(str(binary), config(mixed, first, second, upstream, ip_stack, awg), controller_port, mixed):
         status, _, description = request(controller_port, "GET", "/proxies/wg")
         assert status == 200 and description["type"] == "WireGuard" and description["udp"] is True
         for service in services:
             check_tcp(mixed, service)
         check_udp(mixed, services)
-    assert not fallback_log.exists() or not fallback_log.read_text(), "unexpected Front Door fallback"
     print(f"{binary.name}: {name} IPv4/IPv6 TCP and UDP passed", flush=True)
 
 
-def verify_congestion(binary, fixture, fallback_log):
+def verify_congestion(binary, fixture):
     with peer(fixture, "10.173.0.1", "fd73::1") as first:
         for options in ({"mode": "auto", "congestion-controller": "reno"},
                         {"mode": "MiPs", "congestion-controller": "CuBiC"},
                         {"mode": "mips", "congestion-controller": "bbr"},
                         {"congestion-controller": "bbr3"},
                         {"mode": "gvisor", "congestion-controller": "bbr"}):
-            verify(binary, first, fallback_log, ip_stack=options)
+            verify(binary, first, ip_stack=options)
         with tempfile.TemporaryDirectory(prefix="mahoro-wg-config-") as home:
             path = Path(home, "config.yaml")
             path.write_text(config(0, first, ip_stack={"congestion-controller": "unknown"}))
@@ -242,7 +240,7 @@ def awg_peer_env(awg):
     }
 
 
-def verify_awg(binary, fixture, fallback_log):
+def verify_awg(binary, fixture):
     fixed = {"version": 1, "s1": 21, "s2": 29, "jc": 3, "jmin": 48, "jmax": 64,
              "h1": 100001, "h2": 200002, "h3": 300003, "h4": 400004}
     ranged = dict(fixed, version=2, s3=20, s4=11,
@@ -253,22 +251,22 @@ def verify_awg(binary, fixture, fallback_log):
                  "rekey-timeout": "2-3", "random-trailers": True, "disable-cookies": True}
     for options in (fixed, ranged, protected):
         with peer(fixture, "10.173.0.1", "fd73::1", awg=options) as first:
-            verify(binary, first, fallback_log, awg=options)
+            verify(binary, first, awg=options)
             if options is ranged:
                 with peer(fixture, "10.173.0.3", "fd73::3", first["client-public"], awg=options) as second:
-                    verify(binary, first, fallback_log, second=second, awg=options)
+                    verify(binary, first, second=second, awg=options)
                 with relay((LOOPBACK, first["port"])) as (udp, upstream):
-                    verify(binary, first, fallback_log, upstream=upstream, awg=options)
+                    verify(binary, first, upstream=upstream, awg=options)
                     assert len(udp.first_datagrams) == 4, "AmneziaWG traffic bypassed the named upstream"
                     *junk, initiation = udp.first_datagrams
                     assert all(options["jmin"] <= len(packet) <= options["jmax"] for packet in junk)
                     assert len(initiation) == 148 + options["s1"]
                     header = struct.unpack_from("<I", initiation, options["s1"])[0]
                     assert 100000 <= header <= 100019
-    verify_refresh(binary, fixture, fallback_log, use_relay=False, awg=ranged)
+    verify_refresh(binary, fixture, use_relay=False, awg=ranged)
 
 
-def verify_awg_templates(binary, fixture, fallback_log):
+def verify_awg_templates(binary, fixture):
     legacy = {
         "version": 1, "itime": 8, "jc": 2, "jmin": 32, "jmax": 36, "s1": 21,
         "h1": 100001, "h2": 200002, "h3": 300003, "h4": 400004,
@@ -292,7 +290,7 @@ def verify_awg_templates(binary, fixture, fallback_log):
         mixed, controller_port = free_ports(2)
         before = int(time.time())
         with daemon(str(binary), config(mixed, first, upstream=upstream, awg=legacy),
-                    controller_port, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}), \
+                    controller_port, mixed), \
                 socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as trigger:
             service = first["echo"][0]
             trigger.sendto(b"\0\0\0" + target(service["ip"], service["udp"]) + b"connect",
@@ -314,7 +312,6 @@ def verify_awg_templates(binary, fixture, fallback_log):
         assert j[0] == b"\xf5\x01" + ((1 << 64) - 2).to_bytes(8, "big")
         assert j[1:3] == [b"\xf5\x02", b"\xf5\x03"]
         assert all(32 <= len(packet) < 36 for burst in (first_i, j, next_i) for packet in burst[-3:-1])
-    assert not fallback_log.exists() or not fallback_log.read_text(), "unexpected Front Door fallback"
 
     protected = {
         "version": 3, "s1": 19, "s2": 26, "s3": 12, "s4": 15, "jc": 3, "jmin": 1301, "jmax": 1301,
@@ -325,7 +322,7 @@ def verify_awg_templates(binary, fixture, fallback_log):
     with peer(fixture, "10.173.0.1", "fd73::1", awg=protected) as first, \
             relay((LOOPBACK, first["port"]), capture=6) as (udp, upstream):
         before = int(time.time())
-        verify(binary, first, fallback_log, upstream=upstream, awg=protected)
+        verify(binary, first, upstream=upstream, awg=protected)
         template, last, *junk, initiation = udp.first_datagrams
         assert last == bytes.fromhex("0305") and template[:2] == bytes.fromhex("0301")
         assert before <= struct.unpack_from(">I", template, 2)[0] <= int(time.time())
@@ -336,7 +333,7 @@ def verify_awg_templates(binary, fixture, fallback_log):
     print(f"{binary.name}: AmneziaWG templates, retries, and itime passed", flush=True)
 
 
-def measure_awg_retry(binary, fixture, fallback_log, options, timeout, keepalive=1,
+def measure_awg_retry(binary, fixture, options, timeout, keepalive=1,
                       kick_keepalive=False, queue_data=False):
     attempts = []
     retried = threading.Event()
@@ -366,7 +363,7 @@ def measure_awg_retry(binary, fixture, fallback_log, options, timeout, keepalive
             })]
             destination = "10.173.0.9"
         with daemon(str(binary), json.dumps(body),
-                    controller_port, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}), \
+                    controller_port, mixed), \
                 socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as trigger:
             if queue_data:
                 trigger.sendto(b"\0\0\0" + target(destination, service["udp"]) + b"warmup",
@@ -389,14 +386,13 @@ def measure_awg_retry(binary, fixture, fallback_log, options, timeout, keepalive
             assert retried.wait(timeout), "AmneziaWG did not retry after losing its initial handshake"
             check_tcp(mixed, service)
             check_udp(mixed, first["echo"])
-    assert not fallback_log.exists() or not fallback_log.read_text(), "unexpected Front Door fallback"
     return attempts[0] - started, attempts[1] - attempts[0], udp.first_datagrams
 
 
-def verify_awg_timers(binary, fixture, fallback_log):
+def verify_awg_timers(binary, fixture):
     for timeout, earliest, latest in (("0-1", 0, 2), ("0", 4.9, 6.3)):
         options = {"version": 3, "rekey-timeout": timeout}
-        _, gap, _ = measure_awg_retry(binary, fixture, fallback_log, options, 9)
+        _, gap, _ = measure_awg_retry(binary, fixture, options, 9)
         assert earliest <= gap < latest, (timeout, gap)
         print(f"{binary.name}: AmneziaWG rekey-timeout={timeout} retried in {gap:.3f}s", flush=True)
     options = {
@@ -404,20 +400,20 @@ def verify_awg_timers(binary, fixture, fallback_log):
         "i1": "<b 0x1101><wt 3300><wt 3300>", "j1": "<b 0x2201>", "itime": 30,
     }
     for keepalive, earliest, latest in ((60, 4.9, 6.3), (1, 0.9, 2)):
-        initial, gap, packets = measure_awg_retry(binary, fixture, fallback_log, options, 17,
+        initial, gap, packets = measure_awg_retry(binary, fixture, options, 17,
                                                    keepalive=keepalive, kick_keepalive=True)
         assert packets[0] == bytes.fromhex("1101") and packets[2] == bytes.fromhex("2201"), packets
         assert initial >= 6.5 and earliest <= gap < latest, (keepalive, initial, gap)
         print(f"{binary.name}: AmneziaWG 6.6s template with keepalive={keepalive}"
               f" retried {gap:.3f}s after transmission", flush=True)
-    initial, gap, packets = measure_awg_retry(binary, fixture, fallback_log, options, 17,
+    initial, gap, packets = measure_awg_retry(binary, fixture, options, 17,
                                                keepalive=0, queue_data=True)
     assert packets[0] == bytes.fromhex("1101") and packets[2] == bytes.fromhex("2201"), packets
     assert initial >= 6.5 and gap < 0.75, (initial, gap)
     print(f"{binary.name}: AmneziaWG retried after {gap:.3f}s with another packet queued", flush=True)
 
 
-def verify_awg_key_expiry(binary, fixture, fallback_log, overlap):
+def verify_awg_key_expiry(binary, fixture, overlap):
     # Use the legacy device's real 180-second session lifetime. In the first
     # case the packet arrives during the five-second minimum rekey interval.
     # In the second it can start a fresh initiation before the delayed rekey
@@ -447,8 +443,7 @@ def verify_awg_key_expiry(binary, fixture, fallback_log, overlap):
         body = json.loads(config(mixed, first, upstream=upstream, awg=options))
         body["proxies"][0]["persistent-keepalive"] = 0
         body["log-level"] = "error"
-        with daemon(str(binary), json.dumps(body), controller_port, mixed,
-                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}), \
+        with daemon(str(binary), json.dumps(body), controller_port, mixed), \
                 socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as trigger:
             trigger.settimeout(12)
             header = b"\0\0\0" + target(service["ip"], service["udp"])
@@ -479,12 +474,11 @@ def verify_awg_key_expiry(binary, fixture, fallback_log, overlap):
                 assert 184.5 <= attempts[1] < 185.3, trace
             check_tcp(mixed, service)
             check_udp(mixed, first["echo"])
-    assert not fallback_log.exists() or not fallback_log.read_text(), "unexpected Front Door fallback"
     print(f"{binary.name}: AmneziaWG expiry with {''.join(preambles)} templates, "
           f"queued packet recovered at {data[2]:.3f}s and TCP/UDP passed", flush=True)
 
 
-def verify_awg_retry_budget(binary, fixture, fallback_log):
+def verify_awg_retry_budget(binary, fixture):
     # Go gives up when the retransmission count is strictly greater than the
     # configured limit. A data packet resets it even during the one-second
     # throttle. Losing every attempt also tests queue cleanup before recovery.
@@ -511,8 +505,7 @@ def verify_awg_retry_budget(binary, fixture, fallback_log):
             body = json.loads(config(mixed, first, upstream=upstream, awg=options))
             body["proxies"][0]["persistent-keepalive"] = 0
             body["log-level"] = "error"
-            with daemon(str(binary), json.dumps(body), controller_port, mixed,
-                        env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}), \
+            with daemon(str(binary), json.dumps(body), controller_port, mixed), \
                     socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as trigger:
                 trigger.settimeout(5)
                 header = b"\0\0\0" + target(service["ip"], service["udp"])
@@ -534,7 +527,6 @@ def verify_awg_retry_budget(binary, fixture, fallback_log):
                 assert trigger.recvfrom(4096) == (header + b"recovered", (LOOPBACK, mixed))
                 check_tcp(mixed, service)
                 check_udp(mixed, first["echo"])
-        assert not fallback_log.exists() or not fallback_log.read_text(), "unexpected Front Door fallback"
         print(f"{binary.name}: AmneziaWG limit={maximum or 'default'}, renewals={renewals}, "
               f"{expected} initiations and recovery passed", flush=True)
 
@@ -567,7 +559,7 @@ class ReservedForwarder(socketserver.BaseRequestHandler):
         udp.sendto(data[:1] + b"\0\0\0" + data[4:], state.peer)
 
 
-def verify_reserved_roaming(binary, fixture, fallback_log):
+def verify_reserved_roaming(binary, fixture):
     with ExitStack() as stack:
         first = stack.enter_context(peer(fixture, "10.173.0.1", "fd73::1", outer_ipv6=True))
         second = stack.enter_context(peer(fixture, "10.173.0.3", "fd73::3", first["client-public"],
@@ -595,8 +587,7 @@ def verify_reserved_roaming(binary, fixture, fallback_log):
         outbound["reserved"] = list(default)
         outbound["peers"][0]["reserved"] = list(override)
 
-        stack.enter_context(daemon(str(binary), json.dumps(body), controller_port, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}))
+        stack.enter_context(daemon(str(binary), json.dumps(body), controller_port, mixed))
         v4, v6 = first["echo"][0], second["echo"][1]
         wait_for_tcp(mixed, v4)
         check_tcp(mixed, v6)
@@ -613,7 +604,6 @@ def verify_reserved_roaming(binary, fixture, fallback_log):
             assert roamed.reserved == {default}, roamed.reserved
             assert configured.reserved == {override}, configured.reserved
             assert stable.reserved == {default}, stable.reserved
-    assert not fallback_log.exists() or not fallback_log.read_text(), "unexpected Front Door fallback"
     print(f"{binary.name}: WireGuard reserved bytes across peer roaming passed", flush=True)
 
 
@@ -638,7 +628,7 @@ class EndpointDns(socketserver.BaseRequestHandler):
         udp.sendto(response, self.client_address)
 
 
-def verify_refresh(binary, fixture, fallback_log, use_relay, awg=None):
+def verify_refresh(binary, fixture, use_relay, awg=None):
     with ExitStack() as stack:
         first = stack.enter_context(peer(fixture, "10.173.0.1", "fd73::1", awg=awg))
         addresses = ["127.0.0.2", "127.0.0.3"]
@@ -664,8 +654,7 @@ def verify_refresh(binary, fixture, fallback_log, use_relay, awg=None):
         body["dns"] = {"enable": True, "nameserver": [nameserver], "proxy-server-nameserver": [nameserver]}
         body["proxies"][0].update(server=ENDPOINT_HOST, port=port,
                                   **{"ip-version": "ipv4", "refresh-server-ip-interval": 1})
-        stack.enter_context(daemon(str(binary), json.dumps(body), controller_port, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}))
+        stack.enter_context(daemon(str(binary), json.dumps(body), controller_port, mixed))
         service = first["echo"][0]
         with connect_tcp(mixed, service) as established:
             payload = b"existing WireGuard connection"
@@ -689,7 +678,6 @@ def verify_refresh(binary, fixture, fallback_log, use_relay, awg=None):
             check_tcp(mixed, service)
             assert dns.queries > previous_queries, "endpoint DNS failure was not exercised"
             check_udp(mixed, [service])
-        assert not fallback_log.exists() or not fallback_log.read_text(), "unexpected Front Door fallback"
         print(f"{binary.name}: endpoint refreshed with {'SOCKS5 relay' if use_relay else 'direct UDP'}", flush=True)
 
 
@@ -742,7 +730,7 @@ def relay_control(udp, retired):
     return control
 
 
-def verify_reconnect(binary, fixture, fallback_log):
+def verify_reconnect(binary, fixture):
     with ExitStack() as stack:
         first = stack.enter_context(peer(fixture, "10.173.0.1", "fd73::1"))
         upstream_address = (LOOPBACK, first["port"])
@@ -761,8 +749,7 @@ def verify_reconnect(binary, fixture, fallback_log):
         mixed, controller_port = free_ports(2)
         body = json.loads(config(mixed, first, upstream=upstream))
         body["log-level"] = "error"
-        stack.enter_context(daemon(str(binary), json.dumps(body), controller_port, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}))
+        stack.enter_context(daemon(str(binary), json.dumps(body), controller_port, mixed))
         service = first["echo"][0]
         with connect_tcp(mixed, service) as stream:
             payload = b"same WireGuard stream after UDP relay reopens"
@@ -789,7 +776,6 @@ def verify_reconnect(binary, fixture, fallback_log):
             assert replacement.forwarded > 0
             check_tcp(mixed, service)
             check_udp(mixed, [service])
-        assert not fallback_log.exists() or not fallback_log.read_text(), "unexpected Front Door fallback"
         print(f"{binary.name}: WireGuard recovered after sustained SOCKS5 UDP relay failures", flush=True)
 
 
@@ -802,7 +788,7 @@ class GlobalDns(socketserver.BaseRequestHandler):
         udp.sendto(denied, self.client_address)
 
 
-def verify_literal_endpoints(binary, fixture, fallback_log):
+def verify_literal_endpoints(binary, fixture):
     with ExitStack() as stack:
         dns = socketserver.UDPServer((LOOPBACK, 0), GlobalDns)
         dns.questions = []
@@ -825,8 +811,7 @@ def verify_literal_endpoints(binary, fixture, fallback_log):
                     wg["ip-version"] = preference
                 services = [first["echo"][0], other["echo"][1]] if other else first["echo"]
 
-                case.enter_context(daemon(str(binary), json.dumps(body), ctl, mixed,
-                                          env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}))
+                case.enter_context(daemon(str(binary), json.dumps(body), ctl, mixed))
                 if reachable:
                     # The controller can be ready while Mihomo still starts its ingress.
                     wait_for_tcp(mixed, services[0])
@@ -841,7 +826,6 @@ def verify_literal_endpoints(binary, fixture, fallback_log):
                     else:
                         raise AssertionError((binary, host, preference, "unexpected connection"))
             assert not dns.questions, (binary, host, dns.questions)
-            assert not fallback_log.exists() or not fallback_log.read_bytes(), fallback_log
             result = "IPv4/IPv6 TCP and UDP passed" if reachable else "mismatched family rejected"
             print(f"{binary.name}: literal endpoint {host}, {preference or 'auto'}, {result}", flush=True)
 
@@ -856,7 +840,7 @@ def verify_literal_endpoints(binary, fixture, fallback_log):
         exercise(LOOPBACK, "ipv6", reachable=False)
 
 
-def verify_remote_dns(binary, fixture, fallback_log, protocol):
+def verify_remote_dns(binary, fixture, protocol):
     with ExitStack() as stack:
         peer_log = fixture.with_name("peer-dns.log")
         first = stack.enter_context(peer(fixture, "10.173.0.1", "fd73::1", log=peer_log))
@@ -881,8 +865,7 @@ def verify_remote_dns(binary, fixture, fallback_log, protocol):
             nameserver = f"tls://resolver.wg.test:{first['dot']}#DIRECT"
         body["proxies"][0].update(server=ENDPOINT_HOST, udp=(protocol == "udp"),
                                   dns=[nameserver], **{"remote-dns-resolve": True})
-        stack.enter_context(daemon(str(binary), json.dumps(body), controller_port, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}))
+        stack.enter_context(daemon(str(binary), json.dumps(body), controller_port, mixed))
         v4, v6 = first["echo"]
         service_v4 = dict(v4, ip="ipv4.wg.test", answer=v4["ip"])
         service_v6 = dict(v6, ip="ipv6.wg.test", answer=v6["ip"])
@@ -915,7 +898,6 @@ def verify_remote_dns(binary, fixture, fallback_log, protocol):
             assert "dns tcp truncated.wg.test. 1" in requests, requests
         assert endpoint_dns.queries, "outer endpoint bypassed proxy-server-nameserver"
         assert not global_dns.questions, "tunneled names reached the global resolver"
-        assert not fallback_log.exists() or not fallback_log.read_text(), "unexpected Front Door fallback"
         print(f"{binary.name}: in-tunnel DNS over {protocol.upper()} passed", flush=True)
 
 
@@ -923,7 +905,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--only-literal-endpoints", action="store_true",
                            help="only run numeric peer endpoint cases")
@@ -940,7 +921,6 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-wireguard-") as directory:
         fixture = Path(directory, "peer")
-        fallback_log = Path(directory, "fallback.log")
         subprocess.run(["go", "-C", str(ROOT / "reference/mihomo"), "build", "-mod=readonly",
                         "-tags", "with_gvisor", "-o", str(fixture),
                         str(CASES.parent / "fixtures/wireguard-peer.go")], check=True)
@@ -948,56 +928,56 @@ def main():
                 or args.only_awg_templates
                 or args.only_awg_timers or args.only_awg_retry_budget or args.only_awg_key_expiry):
             verify_bbr_v1_trace(directory)
-        for binary in (Path(path).resolve() for path in (args.original, args.build, args.front_door) if path):
+        for binary in (Path(path).resolve() for path in (args.original, args.build) if path):
             if args.only_literal_endpoints:
-                verify_literal_endpoints(binary, fixture, fallback_log)
+                verify_literal_endpoints(binary, fixture)
                 continue
             if args.only_roaming:
-                verify_reserved_roaming(binary, fixture, fallback_log)
+                verify_reserved_roaming(binary, fixture)
                 continue
             if args.only_awg_timers:
-                verify_awg_timers(binary, fixture, fallback_log)
+                verify_awg_timers(binary, fixture)
                 continue
             if args.only_awg_retry_budget:
-                verify_awg_retry_budget(binary, fixture, fallback_log)
+                verify_awg_retry_budget(binary, fixture)
                 continue
             if args.only_awg_key_expiry:
                 with ThreadPoolExecutor(max_workers=2) as pool:
-                    cases = [pool.submit(verify_awg_key_expiry, binary, fixture, fallback_log, overlap)
+                    cases = [pool.submit(verify_awg_key_expiry, binary, fixture, overlap)
                              for overlap in (False, True)]
                     for case in cases:
                         case.result()
                 continue
             if args.only_awg_templates:
-                verify_awg_templates(binary, fixture, fallback_log)
+                verify_awg_templates(binary, fixture)
                 continue
             if args.only_awg:
-                verify_awg(binary, fixture, fallback_log)
-                verify_awg_templates(binary, fixture, fallback_log)
-                verify_awg_timers(binary, fixture, fallback_log)
+                verify_awg(binary, fixture)
+                verify_awg_templates(binary, fixture)
+                verify_awg_timers(binary, fixture)
                 continue
             if args.only_congestion:
-                verify_congestion(binary, fixture, fallback_log)
+                verify_congestion(binary, fixture)
                 continue
             if not args.only_dns:
                 with peer(fixture, "10.173.0.1", "fd73::1") as first:
-                    verify(binary, first, fallback_log)
+                    verify(binary, first)
                     with peer(fixture, "10.173.0.3", "fd73::3", first["client-public"]) as second:
-                        verify(binary, first, fallback_log, second=second)
+                        verify(binary, first, second=second)
                     with relay((LOOPBACK, first["port"])) as (udp, upstream):
-                        verify(binary, first, fallback_log, upstream=upstream)
+                        verify(binary, first, upstream=upstream)
                         assert udp.forwarded > 0, "peer traffic bypassed the named upstream"
-                verify_literal_endpoints(binary, fixture, fallback_log)
+                verify_literal_endpoints(binary, fixture)
                 for use_relay in (False, True):
-                    verify_refresh(binary, fixture, fallback_log, use_relay)
-                verify_reserved_roaming(binary, fixture, fallback_log)
-                verify_reconnect(binary, fixture, fallback_log)
-                verify_congestion(binary, fixture, fallback_log)
-                verify_awg(binary, fixture, fallback_log)
-                verify_awg_templates(binary, fixture, fallback_log)
-                verify_awg_timers(binary, fixture, fallback_log)
+                    verify_refresh(binary, fixture, use_relay)
+                verify_reserved_roaming(binary, fixture)
+                verify_reconnect(binary, fixture)
+                verify_congestion(binary, fixture)
+                verify_awg(binary, fixture)
+                verify_awg_templates(binary, fixture)
+                verify_awg_timers(binary, fixture)
             for protocol in ("udp", "tcp", "tls"):
-                verify_remote_dns(binary, fixture, fallback_log, protocol)
+                verify_remote_dns(binary, fixture, protocol)
 
 
 if __name__ == "__main__":

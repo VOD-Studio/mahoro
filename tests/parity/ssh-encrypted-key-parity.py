@@ -63,7 +63,7 @@ def check_http_provider(binary, peer, echo, base, encrypt, files, env):
             peer.close_transport(physical)
 
 
-def check(binary, credentials, echo, *, native, stock=False):
+def check(binary, credentials, echo, *, native):
     passphrase = (credentials / "passphrase").read_text()
     assert passphrase and "\n" not in passphrase
     plain = credentials / "client"
@@ -105,9 +105,7 @@ def check(binary, credentials, echo, *, native, stock=False):
                       "rules": ["MATCH,SSH"]}
             with tempfile.TemporaryDirectory(prefix="mahoro-ssh-encrypted-") as directory:
                 home = Path(directory)
-                fallback = home / "fallback.log"
-                env = os.environ | {"RUST_ANYTHING_MODE": "native",
-                                    "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+                env = os.environ
                 with daemon(binary, json.dumps(config), control, mixed, files, env=env):
                     assert request(control, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
                     for node in [*nodes, provided]:
@@ -190,12 +188,9 @@ def check(binary, credentials, echo, *, native, stock=False):
                     assert event["event"] == "closed" and event["id"] > 0, event
                 if native:
                     check_http_provider(binary, peer, echo, base, encrypt, files, env)
-                fallback_seen = fallback.exists() and fallback.stat().st_size > 0
-                assert fallback_seen == stock, (binary, fallback_seen)
             provider_kind = "plain" if native else "encrypted"
             print(f"{binary}: {len(nodes) + 1} authenticated controls ({provider_kind} provider), "
-                  f"64-round boundary accepted, {2 * len(cases)} terminal diagnostics, no refused carrier, "
-                  f"fallback {'expected' if stock else 'zero'}", flush=True)
+                  f"64-round boundary accepted, {2 * len(cases)} terminal diagnostics, no refused carrier", flush=True)
             if native:
                 print("HTTP Provider refusal retained its prior authenticated SSH route", flush=True)
         finally:
@@ -235,8 +230,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
-    parser.add_argument("--stock-front", default="", help="optional Front Door without proto-ssh")
     args = parser.parse_args()
     with ExitStack() as stack:
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-ssh-key-")))
@@ -244,14 +237,12 @@ def main():
         wire = previous["wire"]
         target = wire["gun"]["shadow"]["h2"]["shared"]["TcpEcho"]
         echo = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), target)))
-        for executable, native, stock in (
-            (args.original, False, False),
-            (args.build, True, False),
-            (args.front_door, True, False),
-            (args.stock_front, False, True),
+        for executable, native in (
+            (args.original, False),
+            (args.build, True),
         ):
             if executable:
-                check(str(Path(executable).resolve()), directory, echo, native=native, stock=stock)
+                check(str(Path(executable).resolve()), directory, echo, native=native)
 
 
 if __name__ == "__main__":

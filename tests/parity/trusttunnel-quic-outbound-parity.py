@@ -53,10 +53,8 @@ def exercise_pool(binary, peer_controller, peer_port, cert, echo_servers):
             } | options],
             "rules": [f"MATCH,{OUTBOUND}"],
         }
-        with tempfile.TemporaryDirectory(prefix="mahoro-trusttunnel-pool-") as directory, ExitStack() as stack:
-            fallback = Path(directory, "fallback")
+        with ExitStack() as stack:
             stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed, env={
-                "RUST_ANYTHING_FALLBACK_LOG": str(fallback),
                 "SSL_CERT_FILE": str(cert),
             }))
             deadline = time.monotonic() + 5
@@ -78,7 +76,6 @@ def exercise_pool(binary, peer_controller, peer_port, cert, echo_servers):
                     counts = active_echo_streams(peer_controller, echo)
                     observed = tuple(sorted(counts.values(), reverse=True))
                     assert observed == expected[count], (binary, profile, count, observed, expected[count])
-            assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: default, max-connections and max-streams QUIC pool distributions passed", flush=True)
 
 
@@ -93,25 +90,22 @@ def exercise_delayed_response(binary, port, cert):
         }],
         "rules": [f"MATCH,{OUTBOUND}"],
     }
-    with tempfile.TemporaryDirectory(prefix="mahoro-trusttunnel-early-upload-") as directory:
-        fallback = Path(directory, "fallback")
-        with daemon(binary, json.dumps(config), ctl, mixed, env={
-            "SSL_CERT_FILE": str(cert), "RUST_ANYTHING_FALLBACK_LOG": str(fallback),
-        }):
-            deadline = time.monotonic() + 5
-            payload = bytes(range(256)) * 128
-            while True:
-                try:
-                    with tcp["socks_tcp"](mixed, LOCAL, 14000) as stream:
-                        stream.sendall(payload)
-                        assert tcp["read"](stream, len(payload)) == payload
-                        assert stream.recv(1) == b""
-                    break
-                except (OSError, AssertionError):
-                    if time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.025)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+    with daemon(binary, json.dumps(config), ctl, mixed, env={
+        "SSL_CERT_FILE": str(cert),
+    }):
+        deadline = time.monotonic() + 5
+        payload = bytes(range(256)) * 128
+        while True:
+            try:
+                with tcp["socks_tcp"](mixed, LOCAL, 14000) as stream:
+                    stream.sendall(payload)
+                    assert tcp["read"](stream, len(payload)) == payload
+                    assert stream.recv(1) == b""
+                break
+            except (OSError, AssertionError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.025)
     print(f"{binary}: HTTP/3 upload completed before the peer sent response headers", flush=True)
 
 
@@ -121,7 +115,6 @@ def main():
     parser.add_argument("--peer", help="listener executable, defaulting to the pinned Mihomo")
     parser.add_argument("--delayed-peer", help="built fixtures/trusttunnel-quic-delayed-peer.go")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     parser.add_argument("--limit", type=int, choices=(8192, 16384), default=16384)
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
@@ -144,10 +137,9 @@ def main():
             "hosts": {TARGET: LOCAL}, "rules": quic["cases"]["FORWARD"],
             "listeners": [quic["listener_config"](port, ["udp"])],
         }
-        fallback = folder / "listener.fallback"
         stack.enter_context(daemon(peer, json.dumps(config), ctl, mixed, {
             "cert.pem": cert.read_bytes(), "key.pem": key.read_bytes(),
-        }, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        }))
         hop = {"mixed-port": hop_mixed, "mode": "direct", "log-level": "warning"}
         stack.enter_context(daemon(original, json.dumps(hop), hop_ctl, hop_mixed))
         proxies = [{"name": "Hop", "type": "socks5", "server": LOCAL, "port": hop_mixed, "udp": True}]
@@ -161,7 +153,7 @@ def main():
             ))
             assert select.select([delayed.stdout], [], [], 3)[0], "delayed HTTP/3 peer failed to start"
             delayed_port = int(delayed.stdout.readline())
-        for binary in (original, args.build, args.front_door):
+        for binary in (original, args.build):
             if not binary:
                 continue
             binary = str(Path(binary).resolve())
@@ -183,7 +175,6 @@ def main():
                     binary, port, dest4, alternate, dest6, cert, args.limit,
                     quic=True, proxy_options=options, extra_proxies=extra,
                 )
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
 
 
 if __name__ == "__main__":

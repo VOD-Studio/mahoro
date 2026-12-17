@@ -6,7 +6,6 @@ from contextlib import ExitStack
 import json
 from pathlib import Path
 import runpy
-import socket
 import socketserver
 import struct
 import tempfile
@@ -54,7 +53,7 @@ def no_reply(ingress, port, packet):
 
 def verify(binary, original, destinations):
     ctl, mixed, client_ctl, client_mixed, *ports = free_ports(4 + 2 * len(METHODS))
-    with (tempfile.TemporaryDirectory(prefix="mahoro-ss2022-udp-inbound-") as directory,
+    with (tempfile.TemporaryDirectory(prefix="mahoro-ss2022-udp-inbound-"),
           ExitStack() as stack):
         wire = start_client(stack)
         proxies = []
@@ -91,8 +90,7 @@ proxies: {json.dumps(proxies)}
 proxy-groups: [{{name: Choose, type: select, proxies: {json.dumps(names)}}}]
 rules: ["MATCH,Choose"]
 """
-        fallback = Path(directory, "fallback")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         stack.enter_context(daemon(binary, server, ctl, mixed, env=env))
         stack.enter_context(daemon(original, client, client_ctl, client_mixed))
 
@@ -138,20 +136,18 @@ rules: ["MATCH,Choose"]
                                if row["metadata"]["inboundName"] == name]
                 assert len(connections) == 2, connections
             print(f"{binary}: {method} {name} UDP, authentication, replay and roaming passed", flush=True)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
         udp = [stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), socks["Echo"])))
                for _ in range(2)]
-        for binary in (original, args.build, args.front_door):
+        for binary in (original, args.build):
             if binary:
                 verify(str(Path(binary).resolve()), original, [target(LOOPBACK, port) for port in udp])
 

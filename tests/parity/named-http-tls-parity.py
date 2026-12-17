@@ -151,7 +151,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     with ExitStack() as stack:
         temp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-http-tls-")))
@@ -165,11 +164,6 @@ def main():
         stack.enter_context(serving(tcp))
         for binary in (args.original, args.build):
             exercise(binary, tcp, bundle, server, next_server, authority, authorized, foreign)
-        if args.front_door:
-            fallback = temp / "fallback.jsonl"
-            exercise(args.front_door, tcp, bundle, server, next_server, authority, authorized, foreign,
-                     {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)})
-            assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 
 if __name__ == "__main__":

@@ -181,8 +181,8 @@ rules: ["MATCH,Link"]
 """
 
 
-def exercise(binary, probe, client, server, foreign, fallback):
-    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+def exercise(binary, probe, client, server, foreign):
+    env = {}
     with ExitStack() as stack:
         fd = stack.enter_context(tun())
         tcp4 = stack.enter_context(socketserver.ThreadingTCPServer((FAR[0], 0), TcpEcho))
@@ -254,8 +254,6 @@ def exercise(binary, probe, client, server, foreign, fallback):
                 body = config(mixed, port, client, server, uri=uri)
                 with daemon(binary, body, control, mixed, env=env):
                     exchange_tcp(mixed, FAR[0], tcp_port)
-
-    assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: MASQUE HTTP/2 IPv4/IPv6 TCP and UDP, DNS, dialer-proxy, reconnect, mTLS, "
           "CONNECT status and URI authorities passed", flush=True)
 
@@ -264,7 +262,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default=str(REFERENCE / "bin/mihomo"))
     parser.add_argument("--build", default=str(ROOT / "target/debug/mahoro"))
-    parser.add_argument("--front-door")
     parser.add_argument("--curve", choices=("P-256", "P-384"), default="P-256")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-masque-h2-") as directory:
@@ -275,9 +272,9 @@ def main():
         client = identity(directory, "client", args.curve)
         server = identity(directory, "relay-not-the-sni", args.curve)
         foreign = identity(directory, "wrong-pin", "P-384" if args.curve == "P-256" else "P-256")
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary:
-                exercise(str(Path(binary).resolve()), probe, client, server, foreign, directory / "fallback.jsonl")
+                exercise(str(Path(binary).resolve()), probe, client, server, foreign)
 
 
 if __name__ == "__main__":

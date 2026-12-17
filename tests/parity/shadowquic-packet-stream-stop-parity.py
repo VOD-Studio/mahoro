@@ -31,14 +31,13 @@ def listener(probe, version):
 
 def verify(binary, probe, version):
     ctl, mixed = free_ports(2)
-    with listener(probe, version) as (port, peer), tempfile.TemporaryDirectory() as directory, ExitStack() as flows:
+    with listener(probe, version) as (port, peer), tempfile.TemporaryDirectory(), ExitStack() as flows:
         node = {"name": "Peer", "type": "shadowquic", "server": LOOPBACK, "port": port,
                 "quic-versions": [version], "sni": "localhost", "username": USER,
                 "password": PASSWORD, "udp-over-stream": True}
         config = json.dumps({"mixed-port": mixed, "mode": "rule", "log-level": "warning",
                              "rules": ["MATCH,Peer"], "proxies": [node]})
-        fallback = Path(directory, "fallback.log")
-        flows.enter_context(daemon(binary, config, ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        flows.enter_context(daemon(binary, config, ctl, mixed))
         assert request(ctl, "PUT", "/configs", {"payload": config})[0] == 204
         client = socks["start_client"](flows, seconds=2)
         first = socks["target"](LOOPBACK, 8080)
@@ -53,7 +52,6 @@ def verify(binary, probe, version):
         assert socks["exchange"](client, mixed, second, PAYLOAD) == 8081
         assert socks["connection"](ctl, client)["id"] == session
         assert peer.wait(timeout=5) == 0
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{binary}: {version} held UDP association survived one stopped packet stream", flush=True)
 
 
@@ -61,11 +59,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     parser.add_argument("--probe", default="target/quinn-proto-jls/debug/mahoro-shadowquic-carrier-probe")
     args = parser.parse_args()
     probe = str(Path(args.probe).resolve(strict=True))
-    binaries = [str(Path(path).resolve(strict=True)) for path in (args.original, args.build, args.front_door) if path]
+    binaries = [str(Path(path).resolve(strict=True)) for path in (args.original, args.build) if path]
     for binary in binaries:
         for version in ("v1", "v2"):
             verify(binary, probe, version)

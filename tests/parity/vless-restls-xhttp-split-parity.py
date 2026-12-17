@@ -105,18 +105,15 @@ def hello(route, route_probe):
 def client(stack, binary, nodes, identities):
     ctl, mixed = free_ports(2)
     home = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-restls-xhttp-split-"))
-    fallback = Path(home, "fallback.log")
     settings = {
         "mixed-port": mixed, "mode": "rule", "log-level": "warning",
         "proxies": nodes, "rules": ["MATCH,Route"],
         "proxy-groups": [{"name": "Route", "type": "select", "proxies": [node["name"] for node in nodes]}],
         "tls": {"custom-certifactes": [cert.read_text() for cert, _ in identities]},
     }
-    stack.enter_context(daemon(binary, json.dumps(settings), ctl, mixed, home=home,
-                               env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+    stack.enter_context(daemon(binary, json.dumps(settings), ctl, mixed, home=home))
     assert request(ctl, "PUT", "/configs", {"payload": json.dumps(settings)})[0] == 204
     yield ctl, mixed
-    assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
 
 
 def exercise(binary, name, mode, routes, endpoints, identities, target, echo):
@@ -218,10 +215,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    candidates = [str(Path(value).resolve()) for value in (args.build, args.front_door) if value]
+    candidates = [str(Path(value).resolve()) for value in (args.build,) if value]
     verify(original, candidates)
 
 

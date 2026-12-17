@@ -184,18 +184,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
     parser.add_argument("--build", type=Path, default=ROOT / "target/debug/mahoro")
-    parser.add_argument("--front-door", type=Path)
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-cli-flags-") as directory:
         home = Path(directory)
-        fallback = home / "fallback.log"
         env = {key: value for key, value in os.environ.items() if not key.startswith("CLASH_")}
         env.update(
             CLASH_HOME_DIR=".",
             CLASH_OVERRIDE_EXTERNAL_CONTROLLER_ROUTING_MARK="0010",
             CLASH_OVERRIDE_EXTERNAL_UI_DIR="relative panel",
             CLASH_OVERRIDE_SECRET="fixture-only-value",
-            RUST_ANYTHING_FALLBACK_LOG=str(fallback),
             TZ="UTC",
         )
         (home / "config.yaml").write_text("mode: rule\n")
@@ -223,7 +220,7 @@ def main():
             file_cases = config_files(reference, home, env)
             daemon_from_stdin(reference, home, env)
             non_utf8_paths(reference, home, env)
-        for binary in (options.build, options.front_door):
+        for binary in (options.build,):
             if binary is None:
                 continue
             for (arguments, _), result in zip(cases, expected, strict=True):
@@ -235,8 +232,6 @@ def main():
                 daemon_from_stdin(binary.resolve(), home, env)
                 non_utf8_paths(binary.resolve(), home, env)
             print(f"{binary}: root flags, stdin, and native path checks passed")
-        if options.front_door:
-            assert not fallback.exists() or fallback.stat().st_size == 0
 
 
 if __name__ == "__main__":

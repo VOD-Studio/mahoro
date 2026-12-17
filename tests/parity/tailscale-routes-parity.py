@@ -18,7 +18,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import time
 import urllib.request
 
 CASES = Path(__file__).resolve().parent
@@ -226,7 +225,6 @@ def run_daemon_case(label, binary, work, net, profile_name, proxy_extra, check_f
     ctl, mixed, dns_port, guard = controller["free_ports"](4)
     home = work / f"{label}-{profile_name}"
     home.mkdir(mode=0o700)
-    fallback = home / "fallback.log"
     hostname = f"{label}-{profile_name.replace('_', '-')}"
     proxy = {
         "name": "Tail",
@@ -254,19 +252,11 @@ def run_daemon_case(label, binary, work, net, profile_name, proxy_extra, check_f
             "default-nameserver": [f"127.0.0.1:{guard}"],
         },
     }
-    env = dict(net["env"]) | {
-        "RUST_ANYTHING_MODE": "native",
-        "RUST_ANYTHING_FALLBACK_LOG": str(fallback),
-        "RUST_ANYTHING_ORIGINAL_BASE": str(original_path),
-    }
+    env = dict(net["env"])
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as bootstrap:
         bootstrap.bind(("127.0.0.1", guard))
         with controller["daemon"](str(binary), json.dumps(config), ctl, mixed, home=home, env=env):
             check_fn(hostname, ctl, mixed, dns_port)
-    if label == "front":
-        assert not fallback.exists() or fallback.stat().st_size == 0, (
-            label, profile_name, fallback.exists(), fallback.read_bytes() if fallback.exists() else None
-        )
     print(f"{label}/{profile_name}: passed", flush=True)
 
 
@@ -278,7 +268,7 @@ def run_suite(args):
 
     binaries = [
         (label, getattr(args, label))
-        for label in ("original", "native", "front")
+        for label in ("original", "native")
         if getattr(args, label)
     ]
 
@@ -569,13 +559,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, required=True)
     parser.add_argument("--build", dest="native", type=Path)
-    parser.add_argument("--front-door", dest="front", type=Path)
     parser.add_argument("--fixture", type=Path)
     parser.add_argument("--work", type=Path)
     parser.add_argument("--in-namespace", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    for attr in ("original", "native", "front", "fixture"):
+    for attr in ("original", "native", "fixture"):
         val = getattr(args, attr)
         if val is not None:
             setattr(args, attr, val.resolve(strict=True))
@@ -605,8 +594,6 @@ def main():
         ]
         if args.native:
             argv += ["--build", str(args.native)]
-        if args.front:
-            argv += ["--front-door", str(args.front)]
         env = dict(os.environ) | {"MAHORO_TAIL_PARENT_NET": os.readlink("/proc/self/ns/net")}
         subprocess.run(argv, env=env, check=True, timeout=360)
 

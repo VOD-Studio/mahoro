@@ -51,11 +51,9 @@ def verify(original, binary, profile, tcp_ports, udp_ports, credentials):
     def target(port):
         return trojan["target"](LOOPBACK, port)
 
-    with tempfile.TemporaryDirectory(prefix="mahoro-trusttunnel-mux-reload-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
+    with ExitStack() as stack:
         before = config("Before")
-        stack.enter_context(daemon(binary, json.dumps(before), control, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(binary, json.dumps(before), control, mixed))
         assert request(control, "PUT", "/configs", {"payload": json.dumps(before)})[0] == 204
         stack.enter_context(daemon(original, json.dumps(client), peer_control, peer_mixed))
 
@@ -104,7 +102,6 @@ def verify(original, binary, profile, tcp_ports, udp_ports, credentials):
 
         for port in (tcp_ports[1], udp_ports[1], udp_ports[2]):
             reload["expect_chain"](control, carrier_port, port, "After", user)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: {profile} kept held TCP and UDP routes, updated fresh TCP and both UDP children", flush=True)
 
 
@@ -112,7 +109,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -127,7 +123,7 @@ def main():
                 server = server_type((LOOPBACK, 0), trojan["tunnel"][handler])
                 server.tag = tag
                 ports.append(stack.enter_context(serving(server)))
-        for binary in filter(None, (args.original, args.build, args.front_door)):
+        for binary in filter(None, (args.original, args.build)):
             for profile in ("HTTP/2", "HTTP/3"):
                 verify(original, str(Path(binary).resolve()), profile, tcp, udp, credentials)
 

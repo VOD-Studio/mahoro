@@ -68,7 +68,6 @@ def exercise(binary, mount_parent, network_parent):
         for address in (UPSTREAM, CUSTOM):
             stack.enter_context(serving(socketserver.ThreadingTCPServer((address, target_port),
                                                                        direct["TcpPeer"])))
-        fallback = Path(directory, "fallback.log")
         for override, use_hosts, expected in (
             (None, None, SYSTEM), (None, False, UPSTREAM),
             ("1", None, UPSTREAM), ("t", True, UPSTREAM), ("T", True, UPSTREAM),
@@ -88,7 +87,7 @@ def exercise(binary, mount_parent, network_parent):
             }
             if use_hosts is not None:
                 settings["dns"]["use-system-hosts"] = use_hosts
-            env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+            env = {}
             if override is not None:
                 env[VAR] = override
             with daemon(binary, json.dumps(settings), ctl, mixed, env=env):
@@ -103,18 +102,16 @@ def exercise(binary, mount_parent, network_parent):
                         verify_answers(listen, mixed, target_port, address)
                 print(json.dumps({"env": override, "config": use_hosts, "address": expected}),
                       flush=True)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     reference = None
     mount_parent, network_parent = ns("mnt"), ns("net")
-    for binary in (args.original, args.build, args.front_door):
+    for binary in (args.original, args.build):
         if binary is None:
             continue
         binary = str(Path(binary).resolve())

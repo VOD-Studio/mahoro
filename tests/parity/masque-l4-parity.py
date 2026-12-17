@@ -112,8 +112,8 @@ def exchange(mixed, host, port, accepted=True):
         assert not wire.recv(1), (host, port)
 
 
-def exercise(binary, probe, client, server, foreign, fallback):
-    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+def exercise(binary, probe, client, server, foreign):
+    env = {}
     with ExitStack() as stack:
         def serve(factory, host, handler):
             service = stack.enter_context(factory((host, 0), handler))
@@ -181,8 +181,6 @@ def exercise(binary, probe, client, server, foreign, fallback):
                 with daemon(binary, body, control, mixed, env=env):
                     exchange(mixed, LOOPBACK, tcp4, accepted=accepted)
                 assert len(events()[1:]) == int(accepted), events()
-
-    assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: MASQUE HTTP/3 L4 TCP, UDP rule bypass, DNS, gzip, CONNECT status, pooling, reconnect and mTLS passed", flush=True)
 
 
@@ -190,7 +188,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default=str(REFERENCE / "bin/mihomo"))
     parser.add_argument("--build", default=str(ROOT / "target/debug/mahoro"))
-    parser.add_argument("--front-door")
     parser.add_argument("--curve", choices=("P-256", "P-384"), default="P-256")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-masque-l4-") as directory:
@@ -201,9 +198,9 @@ def main():
         client = identity(directory, "client", args.curve)
         server = identity(directory, "relay-not-the-sni", args.curve)
         foreign = identity(directory, "other-key", "P-384" if args.curve == "P-256" else "P-256")
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary:
-                exercise(str(Path(binary).resolve()), probe, client, server, foreign, directory / "fallback.jsonl")
+                exercise(str(Path(binary).resolve()), probe, client, server, foreign)
 
 
 if __name__ == "__main__":

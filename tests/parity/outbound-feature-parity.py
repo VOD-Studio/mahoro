@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Compare outbound build profiles, config intake and exact fallback counts on loopback.
-
-Use an inert executable as the Front Door's original. Place the pinned reference
-at a distinct path for the independent configuration checks. The original path
-must point into a private fixture directory or isolated mount namespace.
-"""
+"""Compare build profiles and config intake on loopback."""
 
 import argparse
 import base64
@@ -18,7 +13,6 @@ import tempfile
 
 CASES = Path(__file__).resolve().parent
 CONTROLLER = runpy.run_path(str(CASES / "controller-parity.py"))
-SENTINEL = runpy.run_path(str(CASES / "tailscale-front-policy.py"))["SENTINEL"]
 DEFAULT = {"wireguard", "easytier", "masque", "openvpn"}
 PROFILES = {"minimal": set(), "default": DEFAULT, "selected": DEFAULT | {"tailscale", "ssh"}}
 
@@ -48,30 +42,17 @@ def nodes(work):
     }
 
 
-def verify(build, front, reference, profile, work):
-    log = work / "fallback.log"
-    marker = work / "marker"
+def verify(build, reference, profile, work):
     env = dict(os.environ)
-    for key in ("RUST_ANYTHING_UNIT_DAEMON", "RUST_ANYTHING_UNIT_CONFIG", "SAFE_PATHS", "SKIP_SAFE_PATH_CHECK"):
+    for key in ("SAFE_PATHS", "SKIP_SAFE_PATH_CHECK"):
         env.pop(key, None)
-    env.update(RUST_ANYTHING_MODE="native", RUST_ANYTHING_FALLBACK_LOG=str(log), TAILSCALE_POLICY_TRACE=str(marker))
 
-    def counts():
-        return tuple(len(path.read_text().splitlines()) if path.exists() else 0 for path in (log, marker))
-
-    def run(binary, arguments, data, expected, diagnostic="", original=False):
-        before = counts()
+    def run(binary, arguments, data, expected, diagnostic=""):
         result = subprocess.run([binary, *arguments], input=data, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, timeout=10,
-                                env=env | {"RUST_ANYTHING_MODE": "old"} if original else env)
+                                stderr=subprocess.STDOUT, timeout=10, env=env)
         assert result.returncode == expected, (binary.name, result.returncode, expected, result.stdout[-350:])
         assert diagnostic.encode() in result.stdout, (diagnostic, result.stdout[-350:])
-        delta = tuple(b - a for a, b in zip(before, counts()))
-        assert delta == ((1, 1) if expected == 77 else (0, 0)), (binary.name, expected, delta)
 
-    run(front, ["-v"], None, 77, original=True)
-    log.unlink()
-    marker.unlink()
     enabled = PROFILES[profile]
     definitions = nodes(work)
     checks = 0
@@ -92,16 +73,13 @@ def verify(build, front, reference, profile, work):
                 params = ["-d", home, *args]
                 if kind in enabled:
                     run(build, [*params, "-t"], data, 0)
-                    run(front, [*params, "-t"], data, 0)
                 else:
                     for extra in (["-t"], []):
                         run(build, [*params, *extra], data, 1, kind + " outbound is unavailable")
-                        run(front, [*params, *extra], data, 77)
                 checks += 1
             if kind in enabled:
-                for binary in (build, front):
+                for binary in (build,):
                     mixed, controller = CONTROLLER["free_ports"](2)
-                    before = counts()
                     body = json.dumps({"mixed-port": mixed, **config})
                     with CONTROLLER["daemon"](str(binary), body, controller, mixed, env=env):
                         endpoint = "/providers/proxies/local" if inline else "/proxies/Test"
@@ -109,30 +87,18 @@ def verify(build, front, reference, profile, work):
                         assert status == 200, (kind, endpoint, status)
                         proxy = response["proxies"][0] if inline else response
                         assert proxy["name"] == "Test", kind
-                    assert counts() == before, (kind, inline, before, counts())
         print(f"{profile} {kind}: {'native' if kind in enabled else 'disabled'} top-level and inline passed", flush=True)
-    expected = 12 * (len(definitions) - len(enabled))
-    assert counts() == (expected, expected), counts()
-    print(f"{profile}: {checks} input forms, {expected} expected Front Door fallbacks, 0 unexpected", flush=True)
+    print(f"{profile}: {checks} input forms passed", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=PROFILES, required=True)
     parser.add_argument("--original", type=Path, required=True)
-    parser.add_argument("--original-root", type=Path, required=True)
     parser.add_argument("--build", type=Path, required=True)
-    parser.add_argument("--front-door", type=Path, required=True)
     args = parser.parse_args()
-    sentinel = args.original_root.resolve(strict=True) / "reference/mihomo/bin/mihomo"
-    sentinel.parent.mkdir(parents=True, exist_ok=True)
-    if not sentinel.exists():
-        with sentinel.open("x") as handle:
-            handle.write(SENTINEL)
-        sentinel.chmod(0o700)
-    assert sentinel.read_bytes() == SENTINEL.encode(), "expected an inert original"
     with tempfile.TemporaryDirectory(prefix="mahoro-outbound-features-") as directory:
-        verify(args.build.resolve(strict=True), args.front_door.resolve(strict=True),
+        verify(args.build.resolve(strict=True),
                args.original.resolve(strict=True), args.profile, Path(directory))
 
 

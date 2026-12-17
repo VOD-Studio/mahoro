@@ -334,7 +334,7 @@ def shadowsocksr(original, binary):
         serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), Echo)) as destination,
         serving(socketserver.UDPServer((LOOPBACK, 0), socks["Echo"])) as udp_port,
         daemon(original, json.dumps(upstream), upstream_ctl, upstream_mixed),
-        tempfile.TemporaryDirectory(prefix="mahoro-ssr-subscription-") as directory,
+        tempfile.TemporaryDirectory(prefix="mahoro-ssr-subscription-"),
     ):
         config = {
             "mixed-port": mixed, "log-level": "warning",
@@ -346,9 +346,7 @@ def shadowsocksr(original, binary):
             "proxy-groups": [{"name": "choose", "type": "select", "use": ["file", "http"]}],
             "rules": ["MATCH,choose"],
         }
-        fallback = Path(directory, "fallback.log")
-        with daemon(binary, json.dumps(config), ctl, mixed, {"ssr.txt": raw},
-                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}) as home:
+        with daemon(binary, json.dumps(config), ctl, mixed, {"ssr.txt": raw}) as home:
             for provider in ("file", "http"):
                 cases[f"{provider} SSR provider"] = provider_state(ctl, provider, names)
                 assert all(node["type"] == "ShadowsocksR" and node["udp"] and not node["uot"]
@@ -364,7 +362,6 @@ def shadowsocksr(original, binary):
             status, _, result = request(ctl, "PUT", "/providers/proxies/file")
             assert status == 503 and result["message"].endswith("convert v2ray subscribe error: format invalid")
             cases["old SSR provider after invalid update"] = provider_state(ctl, "file", names)
-            assert not fallback.exists() or not fallback.read_bytes(), fallback
     return cases
 
 
@@ -533,7 +530,7 @@ def anytls(original, binary):
     octal_authority = f"{LOOPBACK}:0{inbound:o}"
     with (
         loopback_certificate() as (cert, key),
-        tempfile.TemporaryDirectory(prefix="mahoro-anytls-subscription-") as directory,
+        tempfile.TemporaryDirectory(prefix="mahoro-anytls-subscription-"),
         daemon(original, json.dumps(upstream), upstream_ctl, upstream_mixed,
                {"cert.pem": cert.read_bytes(), "key.pem": key.read_bytes()}),
         serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), Echo)) as destination,
@@ -548,10 +545,8 @@ def anytls(original, binary):
             f"anytls://fixture@{LOOPBACK}#MissingPort",
             f"anytls://bad%escape@{authority}#InvalidEscape",
         ]).encode()
-        fallback = Path(directory, "fallback.log")
         files = {"plain.txt": feed, "encoded.txt": base64.b64encode(feed).rstrip(b"=")}
-        with daemon(binary, json.dumps(config), ctl, mixed, files,
-                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+        with daemon(binary, json.dumps(config), ctl, mixed, files):
             usable = ["AnyTLS Node", "AnyTLS Node-01", octal_authority]
             rejected = ["WrongPin", "InvalidInsecureValue"]
             cases = {f"{name} AnyTLS provider": provider_state(ctl, name, usable + rejected)
@@ -574,7 +569,6 @@ def anytls(original, binary):
                     except ConnectionResetError:
                         pass
                 cases[f"rejected {name}"] = True
-            assert not fallback.exists() or not fallback.read_bytes(), fallback
     return cases
 
 

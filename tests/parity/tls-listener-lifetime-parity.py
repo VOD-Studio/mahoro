@@ -130,14 +130,13 @@ def exercise(label, binary, original, peer, profile, target):
     ctl, mixed, client_ctl, client_mixed, port = REAL["free_ports"](5)
     with ExitStack() as stack:
         work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-tls-lifetime-")))
-        fallback = work / "fallback.log"
         gate, buffered = bridge(stack, port, suspended=True)
         listener, nodes, tracer, sni = configure(stack, work, original, peer, profile, port, buffered)
         server = {"mixed-port": mixed, "mode": "direct", "log-level": "warning", "listeners": [listener(False)]}
         client = {"mixed-port": client_mixed, "mode": "rule", "log-level": "warning", "proxies": nodes,
                   "proxy-groups": [{"name": "Route", "type": "select", "proxies": ["Before", "Held", "After"]}],
                   "rules": ["MATCH,Route"]}
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         stack.enter_context(daemon(binary, json.dumps(server), ctl, mixed, env=env))
         stack.enter_context(daemon(original, json.dumps(client), client_ctl, client_mixed, env=env))
 
@@ -199,7 +198,6 @@ def exercise(label, binary, original, peer, profile, target):
             exchange(active, b"authenticated after")
         exchange(authenticated("After"), b"rotated credentials")
         exchange(cover(raw()), b"new ordinary")
-        assert not fallback.exists() or not fallback.read_text()
         result = held_closed, pending_closed, ordinary_closed, auth_closed
         expected = (True, False, False, False) if profile == "reality" else (True, True, True, True)
         assert result == expected, (label, profile, result, expected)
@@ -213,7 +211,6 @@ def main():
     parser.add_argument("--original", type=Path, default=CASES.parents[1] / "reference/mihomo/bin/mihomo")
     parser.add_argument("--peer", type=Path, help="prebuilt fixtures/tlsmirror-stream-probe.go")
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-lifetime-peer-") as home, ExitStack() as stack:
         peer = args.peer or Path(home, "tlsmirror-peer")
@@ -223,7 +220,7 @@ def main():
                            cwd=CASES.parents[1] / "reference/mihomo", check=True)
         target = stack.enter_context(serving(REAL["ThreadedTCPServer"]((LOCAL, 0), REAL["PlainEcho"])))
         for profile in ("reality", "tlsmirror"):
-            for label in ("original", "build", "front_door"):
+            for label in ("original", "build"):
                 if binary := getattr(args, label):
                     exercise(label, binary.resolve(), args.original.resolve(), peer.resolve(), profile, target)
 

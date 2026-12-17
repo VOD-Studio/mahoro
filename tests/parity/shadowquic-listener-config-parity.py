@@ -108,8 +108,7 @@ def verify(binary):
     with tempfile.TemporaryDirectory(prefix="shadowquic-listener-config-") as directory:
         home = Path(directory)
         config = home / "config.yaml"
-        fallback = home / "fallback.log"
-        env = {**os.environ, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {**os.environ, }
         for name, payload, diagnostic in CASES:
             contents = (LISTENER + payload).encode()
             config.write_bytes(contents)
@@ -129,7 +128,6 @@ def verify(binary):
                     messages = [json.loads(line.split(" msg=", 1)[1])
                                 for line in output.splitlines() if " msg=\"listener 0:" in line]
                     assert messages == [f"listener 0: {diagnostic}"], context
-                assert not fallback.exists() or not fallback.read_bytes(), context
     print(f"{binary}: {len(CASES)} listener cases passed through file, stdin and Base64", flush=True)
 
 
@@ -137,10 +135,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", required=True, type=Path)
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
     verify(args.original.resolve())
-    for binary in (args.build, args.front_door):
+    for binary in (args.build,):
         if binary is not None:
             verify(binary.resolve())
 

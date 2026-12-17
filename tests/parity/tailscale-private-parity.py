@@ -326,8 +326,7 @@ def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, pr
     control, mixed, dns, bootstrap = controller["free_ports"](4)
     app_home = work / label
     app_home.mkdir(mode=0o700)
-    fallback = app_home / "fallback.log"
-    environment = fixture_env | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    environment = fixture_env
     settings = {
         "mixed-port": mixed, "mode": "rule", "log-level": "warning", "ipv6": True,
         "proxies": [
@@ -485,7 +484,6 @@ def exercise(label, binary, work, contexts, identity, fixture_env, lifecycle, pr
                 dns_query(dns, "ordinary.outside.test", 1, rcode=2)
             assert not select.select([host_udp], [], [], 0.1)[0], "host bootstrap DNS was contacted"
             print(f"{label}: off-authority DNS failed without looping through host bootstrap", flush=True)
-    assert not fallback.exists() or not fallback.read_text().strip(), (label, fallback.read_text())
 
 
 def exercise_split(label, dns, logs):
@@ -583,8 +581,7 @@ def exercise_ipv6(label, binary, work, first, identity, environment, logs, prefe
     control, mixed, dns, bootstrap = controller["free_ports"](4)
     home = work / f"{label}-v6"
     home.mkdir(mode=0o700)
-    fallback = home / "fallback.log"
-    env = dict(os.environ) | environment | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    env = dict(os.environ) | environment
     # A pure IPv6 profile must also reach the control plane over IPv6.
     origin = first[1].replace("127.0.0.1", "[::1]") if preference == "ipv6" else first[1]
     proxy = {
@@ -634,7 +631,6 @@ def exercise_ipv6(label, binary, work, first, identity, environment, logs, prefe
             packet = client.recvfrom(8192)[0]
             assert packet == header + socks["target"](peer_address, udp) + payload, (host, packet)
         assert not select.select([host_udp], [], [], 0.1)[0], "host bootstrap DNS was contacted"
-    assert_no_fallback(fallback)
     print(f"{label}: {preference} overlay IPv6 PTR, simultaneous UDP/TCP split DNS, peer TCP and UDP by address and AAAA alias passed",
           flush=True)
 
@@ -646,8 +642,7 @@ def exercise_openvpn(label, binary, work, first, environment, peer_binary, trans
     ctl, mixed, bootstrap = vpn["free_ports"](3)
     scratch = work / f"{label}-openvpn-{transport}"
     scratch.mkdir()
-    fallback = scratch / "fallback.log"
-    env = dict(os.environ) | environment | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    env = dict(os.environ) | environment
     with contextlib.ExitStack() as stack:
         process, details = stack.enter_context(vpn["peer"](peer_binary, transport, scratch, "dns"))
         v4, v6 = details["targets"]
@@ -699,7 +694,6 @@ def exercise_openvpn(label, binary, work, first, environment, peer_binary, trans
         peer_log = scratch / f"peer-{transport}.log"
         assert not any(line.startswith("dns ") for line in peer_log.read_text().splitlines())
         assert not select.select([host_udp], [], [], 0.1)[0], "host bootstrap DNS was contacted"
-    assert not fallback.exists() or not fallback.read_text().strip(), (label, fallback.read_text())
     families = "IPv4/IPv6" if dual_targets else "IPv4"
     print(f"{label}: {transport.upper()} OpenVPN resolves named Tailscale DNS for {families} TCP/UDP "
           "without other DNS", flush=True)
@@ -751,13 +745,11 @@ def exercise_directory_ownership(label, binary, work, first, identity, environme
         if same_process_competitor:
             settings["proxies"].append({**proxy, "name": "AlsoConfigured", "hostname": f"{label}-duplicate"})
             settings["dns"]["nameserver-policy"] = {f"static.{DOMAIN}": ["ts://AlsoConfigured"]}
-        fallback = home / "fallback.log"
-        env = environment | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = environment
         document = json.dumps(settings)
         stack.enter_context(controller["daemon"](str(binary), document, control, mixed, home=home, env=env))
         status, _, reply = controller["request"](control, "PUT", "/configs", {"payload": document})
         assert status == 204, (label, suffix, reply)
-        stack.callback(lambda: assert_no_fallback(fallback))
         return control, dns, mixed, settings
 
     with contextlib.ExitStack() as contender:
@@ -824,15 +816,10 @@ def exercise_directory_ownership(label, binary, work, first, identity, environme
     print(f"{label}: expired authentication released state while the failed daemon stayed live", flush=True)
 
 
-def assert_no_fallback(path):
-    assert not path.exists() or not path.read_text().strip(), path
-
-
 def validate_only(label, binary):
     with tempfile.TemporaryDirectory(prefix="mahoro-private-node-") as path:
         home = Path(path)
-        fallback = home / "fallback.log"
-        env = dict(os.environ, RUST_ANYTHING_MODE="native", RUST_ANYTHING_FALLBACK_LOG=str(fallback))
+        env = dict(os.environ, )
         for key in ("SAFE_PATHS", "SKIP_SAFE_PATH_CHECK"):
             env.pop(key, None)
         alpha, beta = [
@@ -847,7 +834,6 @@ def validate_only(label, binary):
             "dns": {"enable": True, "ipv6": True, "nameserver": ["ts://Alpha"],
                     "nameserver-policy": {"dns.mahoro.test": ["tailscale://Beta"]}},
         }, env)
-        assert_no_fallback(fallback)
 
 
 def setup_network(ipv6_control=False):
@@ -924,8 +910,8 @@ def run_in_namespace(args):
         ca.write_bytes(b"".join(Path(context[3]["SSL_CERT_FILE"]).read_bytes() for context in contexts))
         env = {"SSL_CERT_FILE": str(ca), "TS_RS_EXTRA_CA_PEM": str(ca),
                "TS_RS_EXPERIMENT": "this_is_unstable_software", "TS_NO_LOGS_NO_SUPPORT": "true",
-               "RUST_ANYTHING_ORIGINAL_BASE": str(args.original)}
-        for label in ["original", "native", "front"]:
+               }
+        for label in ["original", "native"]:
             binary = getattr(args, label)
             if binary:
                 exercise(label, binary, work, contexts, seed, dict(os.environ) | env,
@@ -943,10 +929,10 @@ def run_in_namespace(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ["original", "headscale", "peer", "work", "native", "front", "openvpn-peer"]:
+    for flag in ["original", "headscale", "peer", "work", "native", "openvpn-peer"]:
         parser.add_argument(f"--{flag}", type=Path)
     parser.add_argument("--validate-only", action="store_true",
-                        help="Test opt-in --native and/or --front configuration without starting a node.")
+                        help="Test opt-in --native configuration without starting a node.")
     parser.add_argument("--lifecycle", action="store_true")
     parser.add_argument("--provider-dns", action="store_true",
                         help="Select the second private instance from an inline provider.")
@@ -962,9 +948,9 @@ def main():
     parser.add_argument("--in-namespace", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.validate_only:
-        if not (args.native or args.front):
-            parser.error("--validate-only requires --native and/or --front")
-        for label in ("native", "front"):
+        if not args.native:
+            parser.error("--validate-only requires --native")
+        for label in ("native", ):
             if binary := getattr(args, label):
                 validate_only(label, binary.resolve(strict=True))
         return
@@ -974,7 +960,7 @@ def main():
         args.split_dns = True
     if (args.split_search or args.global_dns) and not args.split_dns:
         parser.error("--split-search and --global-dns require --split-dns")
-    for key in ["original", "native", "front", "headscale", "peer", "openvpn_peer", "work"]:
+    for key in ["original", "native", "headscale", "peer", "openvpn_peer", "work"]:
         value = getattr(args, key)
         if value:
             setattr(args, key, value.resolve(strict=True))

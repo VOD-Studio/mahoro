@@ -47,9 +47,8 @@ def exercise(binary, client, probe, identity, echo, *, shim=None):
     context.set_alpn_protocols(["http/1.1"])
     results = {}
     with tempfile.TemporaryDirectory(prefix="mahoro-vless-brutal-") as directory:
-        fallback = Path(directory, "fallback.log")
         rates = Path(directory, "rates.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         if shim:
             env.update({"LD_PRELOAD": str(shim), "MAHORO_BRUTAL_SOCKOPT_LOG": str(rates)})
         with daemon(binary, json.dumps(config), control, mixed, files, env=env):
@@ -93,7 +92,6 @@ def exercise(binary, client, probe, identity, echo, *, shim=None):
                     with socks_tcp(outbound, "sp.mux.sing-box.arpa", 444) as stream:
                         stream.sendall(b"\0\0")
                         results[name] = brutal["exchange"](smux["Session"](stream), echo)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
         observed_rates = rates.read_text().splitlines() if rates.exists() else []
     return results, observed_rates
 
@@ -102,7 +100,6 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -117,7 +114,7 @@ def main():
         echo = stack.enter_context(serving(server))
         expected, _ = exercise(original, original, probe, identity, echo)
         print(f"{original}: recorded ten TCP Brutal results and verified continued relay", flush=True)
-        for binary in (args.build, args.front_door):
+        for binary in (args.build,):
             if binary:
                 path = str(Path(binary).resolve())
                 observed, _ = exercise(path, original, probe, identity, echo)

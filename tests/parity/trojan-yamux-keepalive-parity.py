@@ -8,7 +8,6 @@ from pathlib import Path
 import runpy
 import ssl
 import struct
-import tempfile
 from time import monotonic, sleep
 
 
@@ -78,26 +77,22 @@ log-level: warning
 listeners: {json.dumps(listeners)}
 rules: ["MATCH,DIRECT"]
 """
-    with tempfile.TemporaryDirectory(prefix="mahoro-yamux-keepalive-") as directory:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with daemon(binary, config, ctl, mixed, fixtures, env=env), ThreadPoolExecutor(max_workers=4) as pool:
-            scenarios = ("idle", "missed-initial", "active", "recovered")
-            for future in [pool.submit(check, listener, scenario) for scenario in scenarios]:
-                print(f"{binary} {future.result()}", flush=True)
-        assert not fallback.exists() or not fallback.read_text().strip(), binary
+    env = {}
+    with daemon(binary, config, ctl, mixed, fixtures, env=env), ThreadPoolExecutor(max_workers=4) as pool:
+        scenarios = ("idle", "missed-initial", "active", "recovered")
+        for future in [pool.submit(check, listener, scenario) for scenario in scenarios]:
+            print(f"{binary} {future.result()}", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     certificate = trojan["mtls"]["provider"]["loopback_certificate"]
     with certificate("localhost") as identity, ThreadPoolExecutor(max_workers=3) as pool:
         binaries = [
-            str(Path(binary).resolve()) for binary in (args.original, args.build, args.front_door) if binary
+            str(Path(binary).resolve()) for binary in (args.original, args.build) if binary
         ]
         for future in [pool.submit(exercise, binary, identity) for binary in binaries]:
             future.result()

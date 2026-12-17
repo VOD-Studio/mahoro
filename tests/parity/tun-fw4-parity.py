@@ -76,7 +76,7 @@ def run(binary, parent_net, parent_mount, native, backend):
 
 
 def exercise(binary, directory, native, backend):
-    fallback, trace = directory / "fallback.log", directory / "fw4.log"
+    trace = directory / "fw4.log"
     fw4 = directory / "fw4"
     fw4.write_text(FW4)
     fw4.chmod(0o755)
@@ -86,7 +86,7 @@ def exercise(binary, directory, native, backend):
     path = str(directory) if backend != "path" else str(directory) + os.pathsep + os.environ["PATH"]
     env = {"DISABLE_NFTABLES": "false", "PATH": path, "FW4_TEST_NFT": shutil.which("nft"),
            "FW4_TEST_NFT_LIBS": os.environ.get("LD_LIBRARY_PATH", ""),
-           "RUST_ANYTHING_FALLBACK_LOG": str(fallback), "FW4_TEST_LOG": str(trace)}
+           "FW4_TEST_LOG": str(trace)}
     if backend == "netlink":
         nft["isolate_nft_dependencies"](directory, env)
     nft["nft"]("add", "table", "inet", "fw4")
@@ -154,7 +154,6 @@ def exercise(binary, directory, native, backend):
         checks.append(["restore", contents])
     assert device() is None and strict["policy"]() == baseline and not nft["table"]()
     assert not RULE_PATH.exists() and not installed_rules()
-    assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     checks.append(["exit", len(trace.read_text().splitlines())])
     return checks
 
@@ -163,7 +162,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     backends = parser.add_mutually_exclusive_group()
     backends.add_argument("--without-nft-command", action="store_true")
     backends.add_argument("--without-nft-dependencies", action="store_true")
@@ -175,7 +173,7 @@ def main():
     elif args.without_nft_command:
         backend = "library"
     expected = None
-    for kind, binary in (("reference", args.original), ("native", args.build), ("front-door", args.front_door)):
+    for kind, binary in (("reference", args.original), ("native", args.build)):
         if binary is None:
             continue
         command = ["unshare", "--user", "--map-root-user", "--net", "--mount", "--propagation",

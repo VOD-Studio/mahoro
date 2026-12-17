@@ -198,9 +198,8 @@ def exercise(client, server, covers, tcp, target, *, inbound=False):
         "proxy-groups": [{"name": "Route", "type": "select", "proxies": [proxy["name"] for proxy in proxies[:-1]]}],
     })
     hop = config(hop_mixed, rules=hop_rules)
-    with tempfile.TemporaryDirectory(prefix="mahoro-vmess-tlsmirror-") as home, ExitStack() as stack:
-        fallback = Path(home, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with ExitStack() as stack:
+        env = {}
         remote_home = stack.enter_context(daemon(server, relay(), remote_ctl, remote_mixed, env=env))
         stack.enter_context(daemon(server, hop, hop_ctl, hop_mixed, env=env))
         stack.enter_context(daemon(client, outgoing, ctl, mixed, env=env))
@@ -250,18 +249,16 @@ def exercise(client, server, covers, tcp, target, *, inbound=False):
                     inspect(remote_ctl, "tcp", "TCP", "inside", tcp)
                 tls_echo(open_connections, listeners[0], ssl.TLSVersion.TLSv1_3)
             print(f"{client} -> {server}: ordinary TLS forwarding, conflicts and key reload passed", flush=True)
-        assert not fallback.exists() or not fallback.read_bytes(), client
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--inbound", action="store_true")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    clients = [str(Path(binary).resolve()) for binary in (args.original, args.build, args.front_door) if binary]
+    clients = [str(Path(binary).resolve()) for binary in (args.original, args.build) if binary]
     with tempfile.TemporaryDirectory(prefix="mahoro-vmess-tlsmirror-peer-") as home, ExitStack() as stack:
         peer = str(Path(home, "peer"))
         subprocess.run(["go", "build", "-mod=readonly", "-o", peer,

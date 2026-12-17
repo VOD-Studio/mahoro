@@ -223,10 +223,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    candidates = [str(Path(value).resolve()) for value in (args.build, args.front_door) if value]
+    candidates = [str(Path(value).resolve()) for value in (args.build,) if value]
     verify(original, candidates)
 
 

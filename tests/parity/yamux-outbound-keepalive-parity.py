@@ -7,10 +7,8 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from queue import Empty, Queue
 import runpy
-import socket
 import socketserver
 import struct
-import tempfile
 from threading import Event, Lock
 from time import monotonic, sleep
 
@@ -141,27 +139,24 @@ def verify(binary, server, port, ctl, mixed):
     proxy = {"name": "Probe", "type": "ss", "server": LOOPBACK, "port": port,
              "cipher": "none", "password": "fixture",
              "smux": {"enabled": True, "protocol": "yamux", "max-connections": 1}}
-    with tempfile.TemporaryDirectory(prefix="mahoro-client-yamux-") as directory:
-        fallback = Path(directory, "fallback.log")
-        config = mux["config"](mixed, proxies=[proxy], rules=["MATCH,Probe"])
-        with daemon(binary, config, ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            with tunnel(server, mixed) as stream:
-                result = server.results.get(timeout=47)
-                if isinstance(result, Exception):
-                    raise result
-                stream.settimeout(4)
-                try:
-                    assert stream.recv(1) == b""
-                except ConnectionResetError:
-                    pass
-            with tunnel(server, mixed):
-                reconnected = server.results.get(timeout=5)
-                if isinstance(reconnected, Exception):
-                    raise reconnected
-                assert reconnected == "reconnected", reconnected
-                server.finished.set()
-            assert server.accepts == 2, server.accepts
-        assert not fallback.exists() or not fallback.read_bytes(), binary
+    config = mux["config"](mixed, proxies=[proxy], rules=["MATCH,Probe"])
+    with daemon(binary, config, ctl, mixed):
+        with tunnel(server, mixed) as stream:
+            result = server.results.get(timeout=47)
+            if isinstance(result, Exception):
+                raise result
+            stream.settimeout(4)
+            try:
+                assert stream.recv(1) == b""
+            except ConnectionResetError:
+                pass
+        with tunnel(server, mixed):
+            reconnected = server.results.get(timeout=5)
+            if isinstance(reconnected, Exception):
+                raise reconnected
+            assert reconnected == "reconnected", reconnected
+            server.finished.set()
+        assert server.accepts == 2, server.accepts
     print(f"{binary}: outbound YAMux ping {result[0]:.2f}s, timeout {result[1]:.2f}s, reconnect passed",
           flush=True)
 
@@ -170,10 +165,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     binaries = [str(Path(binary).resolve())
-                for binary in (args.original, args.build, args.front_door) if binary]
+                for binary in (args.original, args.build) if binary]
     with ExitStack() as stack, ThreadPoolExecutor(max_workers=len(binaries)) as pool:
         carriers = [make_carrier() for _ in binaries]
         ports = [stack.enter_context(serving(server)) for server in carriers]

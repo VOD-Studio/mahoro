@@ -44,8 +44,7 @@ def exercise(binary, parent_namespace):
     ctl, mixed = controller["free_ports"](2)
     with base["network"](), tempfile.TemporaryDirectory(prefix="mahoro-tun-congestion-") as directory:
         baseline = policy()
-        fallback = Path(directory, "fallback.log")
-        env = {"PATH": directory, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {"PATH": directory, }
         off = config(mixed, enabled=False)
         with controller["daemon"](binary, json.dumps(off), ctl, mixed, env=env) as home:
             for stack, label in (("mips", ""), ("mips", "ReNo"), ("mips", "CUBIC"),
@@ -108,18 +107,16 @@ def exercise(binary, parent_namespace):
             assert controller["request"](ctl, "PATCH", "/configs", {"tun": {"enable": False}})[0] == 204
             tun["wait_for"](lambda: device() is None, "MIPS congestion cleanup")
         assert policy() == baseline
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     parent = str(Path("/proc/self/ns/net").readlink())
     expected = None
-    for binary in (args.original, args.build, args.front_door):
+    for binary in (args.original, args.build):
         if binary is None:
             continue
         binary = str(Path(binary).resolve())

@@ -129,14 +129,13 @@ def exercise(device, home, probe, binary, limit, stack):
     for index, named in enumerate((True, False)):
         directory = home / ("named" if named else "default")
         device.shell("mkdir", directory)
-        path, fallback = directory / "config.yaml", directory / "fallback.log"
+        path = directory / "config.yaml"
         device.adb("shell", f"printf '%s' {shlex.quote(config(named, 17700))} >{path}")
-        args = [*ns, "env", f"RUST_ANYTHING_FALLBACK_LOG={fallback}", binary, "-d", directory, "-f", path]
+        args = [*ns, "env", binary, "-d", directory, "-f", path]
         with device.running(args, directory / "daemon.log"):
             source = 24700 + index * 100
             verify(device, ns, probe, named, 17700, source, limit, True)
             verify(device, ns, probe, named, 17710, source + 10, limit, False, ipv4=True)
-        assert not device.shell("cat", fallback, check=False)
         print(f"{binary.name} {directory.name} passed TCP REDIR v4, TCP/UDP TPROXY v4/v6, "
               "DSCP, UDP boundaries, reuse, held connections and IPv4 wildcard replacement", flush=True)
 
@@ -147,7 +146,6 @@ def main():
     parser.add_argument("--cc", required=True, help="Path to the matching Android NDK clang wrapper")
     parser.add_argument("--original", type=Path, required=True)
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--receive-limit", type=int, choices=(8192, 16384), default=16384)
     args = parser.parse_args()
     device = Device(args.serial)
@@ -171,7 +169,7 @@ def main():
             return remote
 
         probe = install(fixture, base / "probe")
-        for path, name in ((args.original, "reference"), (args.build, "mahoro"), (args.front_door, "front-door")):
+        for path, name in ((args.original, "reference"), (args.build, "mahoro")):
             if path:
                 with ExitStack() as processes:
                     home = base / name

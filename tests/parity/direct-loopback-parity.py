@@ -7,14 +7,13 @@ from pathlib import Path
 import runpy
 import socket
 import socketserver
-import tempfile
 
 
 tunnel = runpy.run_path(str(Path(__file__).with_name("tunnel-inbound-parity.py")))
 LOOPBACK = tunnel["LOOPBACK"]
 
 
-def verify(binary, tcp_target, udp_target, proxy, disabled, fallback=None):
+def verify(binary, tcp_target, udp_target, proxy, disabled):
     ctl, mixed, tcp_entry, tcp_end, udp_entry, udp_end = tunnel["free_ports"](6)
     config = f"""
 mixed-port: {mixed}
@@ -32,8 +31,6 @@ tunnels:
     if proxy == "NamedDirect":
         config += "proxies: [{name: NamedDirect, type: direct}]\n"
     env = {"DISABLE_LOOPBACK_DETECTOR": "True" if disabled else ""}
-    if fallback is not None:
-        env["RUST_ANYTHING_FALLBACK_LOG"] = str(fallback)
 
     with tunnel["daemon"](binary, config, ctl, mixed, env=env):
         with socket.create_connection((LOOPBACK, tcp_end), timeout=2) as ordinary:
@@ -73,7 +70,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     tcp = socketserver.ThreadingTCPServer((LOOPBACK, 0), tunnel["TcpEcho"])
     udp = socketserver.ThreadingUDPServer((LOOPBACK, 0), tunnel["UdpEcho"])
@@ -81,19 +77,13 @@ def main():
     with ExitStack() as stack:
         tcp_port = stack.enter_context(tunnel["serving"](tcp))
         udp_port = stack.enter_context(tunnel["serving"](udp))
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary is None:
                 continue
-            fallback = None
-            if binary == args.front_door:
-                directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-loopback-"))
-                fallback = Path(directory, "fallback.jsonl")
             for proxy, disabled in (
                 ("DIRECT", False), ("COMPATIBLE", False), ("DIRECT", True), ("NamedDirect", False),
             ):
-                verify(binary, tcp_port, udp_port, proxy, disabled, fallback)
-            if fallback is not None:
-                assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
+                verify(binary, tcp_port, udp_port, proxy, disabled)
 
 
 if __name__ == "__main__":

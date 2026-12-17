@@ -55,7 +55,7 @@ def listening(entry, snapshot):
         return probe.connect_ex(address) == 0
 
 
-def exercise(binary, options, fallback, *, wide_marks=False):
+def exercise(binary, options, *, wide_marks=False):
     ctl, mixed, blocked, *ports = free_ports(len(options) + 3)
     base = {"mixed-port": mixed, "log-level": "warning", "rules": ["MATCH,REJECT"]}
     original = [fields | {"type": kind, "name": kind, "port": port, "listen": local}
@@ -78,7 +78,7 @@ def exercise(binary, options, fallback, *, wide_marks=False):
         assert not failures, (binary, phase, expected, failures)
         count += 1
 
-    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    env = {}
     with daemon(binary, payload(original), ctl, mixed, env=env, with_process=True) as (_, process):
         verify("initial", True)
         with socket.socket() as tcp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
@@ -122,7 +122,6 @@ def exercise(binary, options, fallback, *, wide_marks=False):
             verify("failed replacement before mark retry", False)
             reload([entry | {"routing-mark": 1 << 32} for entry in ranges])
             verify("changed mark with the same low 32 bits", True)
-    assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: {len(options)} named listeners, {count} lifecycle checks each", flush=True)
 
 
@@ -136,9 +135,9 @@ class HandoffEcho(hy["TcpEcho"]):
             pass
 
 
-def exercise_handoffs(binary, fallback):
+def exercise_handoffs(binary):
     control, mixed, port, conflict = free_ports(4)
-    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    env = {}
     count = 0
     with hy["serving"](socketserver.ThreadingTCPServer((local, 0), HandoffEcho)) as target:
         base = {"mixed-port": mixed, "log-level": "warning", "rules": ["MATCH,REJECT"]}
@@ -218,7 +217,6 @@ def exercise_handoffs(binary, fallback):
                 verify(None)
             change(forward)
             verify("tunnel")
-    assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: {count} live handoffs between top-level SOCKS, named SOCKS and named tunnel", flush=True)
 
 
@@ -226,7 +224,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     parser.add_argument("--transparent", action="store_true", help="also test Redir and TProxy in a Linux namespace")
     parser.add_argument("--wide-marks", action="store_true", help="test 64-bit marks with SO_MARK permission on Linux")
     args = parser.parse_args()
@@ -235,10 +232,10 @@ def main():
         options = profiles({"certificate": cert.read_text(), "private-key": key.read_text()})
         if args.transparent:
             options.update({"redir": {}, "tproxy": {"udp": False}})
-        for path in filter(None, (args.original, args.build, args.front_door)):
-            binary, fallback = str(Path(path).resolve(strict=True)), Path(directory, "fallback.log")
-            exercise(binary, options, fallback, wide_marks=args.wide_marks)
-            exercise_handoffs(binary, fallback)
+        for path in filter(None, (args.original, args.build)):
+            binary = str(Path(path).resolve(strict=True))
+            exercise(binary, options, wide_marks=args.wide_marks)
+            exercise_handoffs(binary)
 
 
 if __name__ == "__main__":

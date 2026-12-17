@@ -48,7 +48,7 @@ def verify(client, server, version, sent, expected, tcp):
 
         def start(label, binary, control, port, config):
             body = json.dumps({"mixed-port": port, "mode": "rule", "log-level": "warning", **config})
-            env = {"RUST_ANYTHING_FALLBACK_LOG": str(Path(directory, label))}
+            env = {}
             stack.enter_context(daemon(binary, body, control, port, env=env))
             assert request(control, "PUT", "/configs", {"payload": body})[0] == 204
 
@@ -87,10 +87,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     args = parser.parse_args()
-    original = Path(args.original).resolve(strict=True)
-    binaries = [Path(path).resolve(strict=True) for path in (args.original, args.build, args.front_door) if path]
+    Path(args.original).resolve(strict=True)
+    binaries = [Path(path).resolve(strict=True) for path in (args.original, args.build) if path]
     with serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), wire["carrier"]["http"]["shared"]["TcpEcho"])) as tcp:
         for client in binaries:
             for server in binaries:

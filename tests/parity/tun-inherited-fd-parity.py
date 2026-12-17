@@ -67,8 +67,7 @@ def run(binary, parent, native):
         policy = strict["policy"]()
         interface = query("addr", "show", "dev", NAME)
         assert interface[0]["mtu"] == 1500
-        fallback = Path(directory, "fallback.log")
-        env = {"PATH": directory, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {"PATH": directory, }
 
         for enabled in (True, False):
             ctl, mixed = controller["free_ports"](2)
@@ -112,7 +111,6 @@ def run(binary, parent, native):
                     assert patch(ctl, enable=True, **{"file-descriptor": fd})["enable"]
                     assert traffic() == paths[-1]
             assert strict["policy"]() == policy and query("addr", "show", "dev", NAME) == interface
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     assert base["device"](NAME) is None
     print(json.dumps(paths), flush=True)
 
@@ -121,12 +119,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     parent = str(Path("/proc/self/ns/net").readlink())
     expected = None
-    for kind, binary in (("reference", args.original), ("native", args.build),
-                         ("front-door", args.front_door)):
+    for kind, binary in (("reference", args.original), ("native", args.build)):
         if binary is None:
             continue
         result = subprocess.run(["unshare", "--user", "--map-root-user", "--net", sys.executable,

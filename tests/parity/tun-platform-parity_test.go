@@ -1,6 +1,6 @@
 // Build this file alone from reference/mihomo with go test -c -o probe
 // ../../tests/parity/tun-platform-parity_test.go. Run the probe with
-// -test.v -original <Go> -build <Rust> -front-door <Rust Front Door>.
+// -test.v -original <Go> -build <Rust>.
 // Windows cases use an unsupported inherited descriptor and never load a
 // driver. BSD cases run in a disposable guest with only a loopback adapter.
 package tun_test
@@ -23,9 +23,8 @@ import (
 )
 
 var (
-	original  = flag.String("original", "", "pinned Go daemon")
-	build     = flag.String("build", "", "Rust daemon")
-	frontDoor = flag.String("front-door", "", "Rust Front Door")
+	original = flag.String("original", "", "pinned Go daemon")
+	build    = flag.String("build", "", "Rust daemon")
 )
 
 type failureCase struct {
@@ -83,19 +82,17 @@ func snapshot(t *testing.T, binary string, c failureCase) map[string]any {
 		t.Fatal(err)
 	}
 	defer logFile.Close()
-	fallback := filepath.Join(home, "fallback.log")
+
 	cmd := exec.Command(binary, "-d", home, "-f", path)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
-	cmd.Env = append(os.Environ(), "RUST_ANYTHING_FALLBACK_LOG="+fallback)
+
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	defer func() {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		if trace, err := os.ReadFile(fallback); err == nil && len(trace) > 0 {
-			t.Errorf("unexpected fallback: %s", trace)
-		}
+
 		if t.Failed() {
 			log, _ := os.ReadFile(logPath)
 			t.Logf("%s: %s", binary, log)
@@ -138,7 +135,7 @@ func snapshot(t *testing.T, binary string, c failureCase) map[string]any {
 			if strings.Count(log, "Start TUN listening error: "+c.diagnostic()) >= count &&
 				strings.Contains(log, "Listener NamedTun listen err: "+c.diagnostic()) &&
 				strings.Contains(log, "RESTful API listening at:") {
-				const warning = "[TUN] get tun name failed for fd 42, fallback to use tun interface name "
+				const warning = "[TUN] get tun name failed for fd 42 to use tun interface name "
 				if c.fd > 0 && (strings.Count(log, warning+"probe42") != count || strings.Count(log, warning+"named42") != 1) {
 					t.Fatal("expected descriptor-name fallback to the configured device for every listener attempt")
 				}
@@ -192,7 +189,7 @@ func TestUnsupportedTun(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			want := snapshot(t, *original, c)
-			for _, binary := range []string{*build, *frontDoor} {
+			for _, binary := range []string{*build} {
 				if binary == "" {
 					continue
 				}

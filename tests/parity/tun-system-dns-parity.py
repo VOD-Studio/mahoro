@@ -164,15 +164,13 @@ def isolated(args):
         echo = stack.enter_context(serving(socketserver.ThreadingTCPServer(
             (LOOPBACK, 0), system["routing"]["direct"]["TcpPeer"],
         )))
-        binaries = [args.original] if args.reference_only else [args.original, args.build, args.front_door]
+        binaries = [args.original] if args.reference_only else [args.original, args.build]
         for index, binary in enumerate(filter(None, binaries)):
             binary = str(Path(binary).resolve())
-            fallback = directory / f"fallback-{index}"
-            env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+            env = {}
             lifecycle(binary, fixture, servers, env)
             ipv6_address(binary, fixture, servers, env)
             implicit_system(binary, fixture, servers, echo, env)
-            assert not fallback.exists() or not fallback.read_bytes(), fallback
             for server in servers.values():
                 server.queries.clear()
 
@@ -180,8 +178,7 @@ def isolated(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
-    parser.add_argument("--build", default="rust/app/target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
+    parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--reference-only", action="store_true")
     parser.add_argument("--isolated", nargs=2, help=argparse.SUPPRESS)
     args = parser.parse_args()

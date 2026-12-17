@@ -9,7 +9,6 @@ import runpy
 import socket
 import socketserver
 import struct
-import tempfile
 from uuid import UUID
 
 
@@ -90,29 +89,26 @@ def verify(binary, server, relay, env=None):
             assert result[0] == 204, (binary, result)
             yield
 
-    with tempfile.TemporaryDirectory(prefix="mahoro-xudp-id-") as directory:
-        fallback = Path(directory, "fallback.jsonl")
-        runtime = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback), **(env or {})}
-        with ExitStack() as stack:
-            primary = socks["start_client"](stack)
-            alternate = socks["start_client"](stack)
-            with start_loaded(control, mixed, runtime):
-                original = send(primary, mixed, first, b"first carrier")
-                assert len(original) == 8 and original != bytes(8)
-                assert send(primary, mixed, second, b"existing carrier") == b""
-                other = send(alternate, mixed, first, b"different source")
-                assert len(other) == 8 and other not in (bytes(8), original)
+    runtime = {**(env or {})}
+    with ExitStack() as stack:
+        primary = socks["start_client"](stack)
+        alternate = socks["start_client"](stack)
+        with start_loaded(control, mixed, runtime):
+            original = send(primary, mixed, first, b"first carrier")
+            assert len(original) == 8 and original != bytes(8)
+            assert send(primary, mixed, second, b"existing carrier") == b""
+            other = send(alternate, mixed, first, b"different source")
+            assert len(other) == 8 and other not in (bytes(8), original)
 
-                row = socks["connection"](control, primary)
-                assert socks["request"](control, "DELETE", "/connections/" + row["id"])[0] == 204
-                socks["connection"](control, primary, wanted=False)
-                assert send(primary, mixed, second, b"replacement carrier") == original
+            row = socks["connection"](control, primary)
+            assert socks["request"](control, "DELETE", "/connections/" + row["id"])[0] == 204
+            socks["connection"](control, primary, wanted=False)
+            assert send(primary, mixed, second, b"replacement carrier") == original
 
-            control, mixed = socks["free_ports"](2)
-            with start_loaded(control, mixed, runtime):
-                fresh = send(primary, mixed, first, b"new process, same source")
-                assert len(fresh) == 8 and fresh not in (bytes(8), original)
-        assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
+        control, mixed = socks["free_ports"](2)
+        with start_loaded(control, mixed, runtime):
+            fresh = send(primary, mixed, first, b"new process, same source")
+            assert len(fresh) == 8 and fresh not in (bytes(8), original)
     print(f"{binary}: XUDP NEW, KEEP, per-source carrier affinity and process seed passed", flush=True)
 
 
@@ -120,15 +116,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     server = socketserver.ThreadingTCPServer((LOOPBACK, 0), Relay)
     server.frames = queue.Queue()
     with socks["serving"](server) as relay:
         verify(args.original, server, relay)
         verify(args.build, server, relay)
-        if args.front_door:
-            verify(args.front_door, server, relay)
 
 
 if __name__ == "__main__":

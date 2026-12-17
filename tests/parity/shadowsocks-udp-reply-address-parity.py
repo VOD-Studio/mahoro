@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 import runpy
 import socket
-import tempfile
 
 
 socks = runpy.run_path(str(Path(__file__).with_name("socks-udp-parity.py")))
@@ -32,10 +31,7 @@ def exercise(binary):
             ],
             "proxy-groups": [{"name": "Choose", "type": "select", "proxies": ["ss", "ssr"]}],
         }
-        folder = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-ss-reply-address-")))
-        fallback = folder / "fallback.log"
-        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed))
         named = target("datagram-peer.test", 13053)
         for kind in ("ss", "ssr"):
             assert request(ctl, "PUT", "/proxies/Choose", {"name": kind})[0] == 204
@@ -86,7 +82,6 @@ def exercise(binary):
                     client.settimeout(2)
                     assert client.recv(128) == PREFIX + other + b"numeric reply"
                     checks += 1
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: {checks} Shadowsocks UDP reply address checks passed", flush=True)
 
 
@@ -94,9 +89,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
-    for binary in (args.original, args.build, args.front_door):
+    for binary in (args.original, args.build):
         if binary is not None:
             exercise(str(Path(binary).resolve()))
 

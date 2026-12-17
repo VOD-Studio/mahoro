@@ -9,7 +9,6 @@ from pathlib import Path
 import runpy
 import socket
 import socketserver
-import tempfile
 
 CASES = Path(__file__).resolve().parent
 helpers = runpy.run_path(str(CASES / "trojan-sing-mux-client-parity.py"))
@@ -144,25 +143,21 @@ def exercise(client_binary, server_binary, tcp, udp, eof, identity, protocol):
     server = config(server_mixed, listeners=listeners, rules=["MATCH,DIRECT"])
     cert, key = identity
     files = {"server.pem": cert.read_bytes(), "server.key": key.read_bytes()}
-    with tempfile.TemporaryDirectory(prefix="mahoro-sing-mux-outbound-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
+    with ExitStack() as stack:
         stack.enter_context(daemon(server_binary, server, server_ctl, server_mixed, files))
-        stack.enter_context(daemon(client_binary, client, client_ctl, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(client_binary, client, client_ctl, mixed))
         for name, options, expected_sizes in cases:
             verify_case(client_ctl, mixed, server_ctl, name, tcp, udp, eof, expected_sizes, options, protocol)
             print(f"{client_binary} -> {server_binary}: {name} outbound {protocol} passed", flush=True)
             # The UDP helper closes its local association, while a remote tracker can outlive the socket.
             status, _, _ = request(server_ctl, "DELETE", "/connections")
             assert status == 204, status
-        assert not fallback.exists() or not fallback.read_bytes(), client_binary
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--protocol", choices=("h2mux", "smux", "yamux"), default="h2mux")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
@@ -174,7 +169,7 @@ def main():
         cert = trojan["mtls"]["provider"]["loopback_certificate"]
         identity = stack.enter_context(cert("localhost"))
         exercise(original, original, *ports, identity, args.protocol)
-        for build in (args.build, args.front_door):
+        for build in (args.build,):
             if build:
                 client = str(Path(build).resolve())
                 exercise(client, original, *ports, identity, args.protocol)

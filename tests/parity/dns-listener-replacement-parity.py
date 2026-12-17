@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 import runpy
 import socket
-import tempfile
 import time
 
 
@@ -17,7 +16,7 @@ can_bind = runpy.run_path(str(CASES / "proxy-udp-reuse-parity.py"))["can_bind"]
 local = dns["LOOPBACK"]
 
 
-def exercise(binary, fallback):
+def exercise(binary):
     ctl, mixed, first, second, blocked = dns["free_ports"](5)
     base = {
         "mixed-port": mixed, "log-level": "warning", "rules": ["MATCH,REJECT"],
@@ -77,7 +76,7 @@ def exercise(binary, fallback):
             assert time.monotonic() < deadline, (binary, "missing DNS bind failure", network)
             time.sleep(0.02)
 
-    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    env = {}
     with dns["daemon"](binary, settings(f"{local}:{first}"), ctl, mixed, env=env) as home:
         verify_dns(first, first)
         named = {"name": "named", "type": "socks", "listen": local, "port": first, "udp": True}
@@ -123,7 +122,6 @@ def exercise(binary, fallback):
                 client.settimeout(1)
                 assert client.connect_ex((local, tcp)) != 0, (binary, "DNS TCP stayed open", tcp)
             assert can_bind(udp, None), (binary, "DNS UDP stayed open", udp)
-    assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: {len(checks)} DNS and SOCKS TCP/UDP bind, reuse and reload checks", flush=True)
 
 
@@ -131,11 +129,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="mahoro-dns-handoff-") as directory:
-        for value in filter(None, (args.original, args.build, args.front_door)):
-            exercise(str(Path(value).resolve(strict=True)), Path(directory, "fallback.log"))
+    for value in filter(None, (args.original, args.build)):
+        exercise(str(Path(value).resolve(strict=True)))
 
 
 if __name__ == "__main__":

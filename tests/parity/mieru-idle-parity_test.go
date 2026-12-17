@@ -32,7 +32,7 @@ func TestMahoroNamedMieruTCPIdle(t *testing.T) {
 	defer cancel()
 	home := t.TempDir()
 	path := filepath.Join(home, "config.yaml")
-	fallback := filepath.Join(home, "fallback.log")
+
 	ctl := namedMieruFreePort(t)
 	used := map[int]bool{ctl: true}
 	minimum, disabled := int(idle/time.Second), 0
@@ -67,7 +67,7 @@ func TestMahoroNamedMieruTCPIdle(t *testing.T) {
 		"rules":               []string{"IN-USER," + namedMieruUser + ",DIRECT", "MATCH,REJECT"},
 	}
 	namedMieruWriteConfig(t, path, config)
-	process := namedMieruCommand(ctx, binary, home, path, fallback)
+	process := namedMieruCommand(ctx, binary, home, path)
 	daemonLog, err := os.Create(filepath.Join(home, "daemon.log"))
 	if err != nil {
 		t.Fatal(err)
@@ -166,7 +166,5 @@ func TestMahoroNamedMieruTCPIdle(t *testing.T) {
 	stream := open(fresh, 632)
 	mahoroMuxWrite(t, stream, []byte("fresh carrier after expiry"))
 	mahoroMuxRead(t, stream, []byte("fresh carrier after expiry"))
-	if log, _ := os.ReadFile(fallback); len(log) != 0 {
-		t.Fatalf("configured idle listener used fallback: %s", log)
-	}
+
 }

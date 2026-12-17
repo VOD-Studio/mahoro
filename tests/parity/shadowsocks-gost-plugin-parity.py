@@ -85,7 +85,7 @@ rules: ['MATCH,gost']
 def verify(binary, relay, tcp, udp, options, fallback):
     ctl, mixed = free_ports(2)
     config_text = config(mixed, relay.server_address[1], options)
-    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if fallback else None
+    env = {} if fallback else None
     with daemon(binary, config_text, ctl, mixed, env=env):
         stream, _ = connect_socks(mixed, 1, target(LOOPBACK, tcp))
         with stream:
@@ -123,7 +123,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", nargs="?", const="rust/app/target/debug/mihomo")
     args = parser.parse_args()
     with ExitStack() as cleanup:
         directory = Path(cleanup.enter_context(TemporaryDirectory(prefix="mahoro-gost-ws-")))
@@ -137,8 +136,7 @@ def main():
         cleanup.enter_context(daemon(str(Path(args.original).resolve()), backend, ctl, mixed))
         tcp = cleanup.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), ws["framing"]["TcpEcho"])))
         udp = cleanup.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), ss["Echo"])))
-        for binary, fallback in ((args.original, None), (args.build, None),
-                                 (args.front_door, directory / "fallback.log")):
+        for binary, fallback in ((args.original, None), (args.build, None)):
             if not binary:
                 continue
             binary = str(Path(binary).resolve())
@@ -161,8 +159,6 @@ def main():
                         relay.RequestHandlerClass = SmuxRelay
                     with serving(relay):
                         verify(binary, relay, tcp, udp, options, fallback)
-            if fallback:
-                assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
             print(f"{binary}: GOST plugin WebSocket/TLS and SMUX TCP/UDP parity {len(matrix)}/{len(matrix)}")
 
 

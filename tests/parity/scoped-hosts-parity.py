@@ -114,9 +114,8 @@ rules:
     result = {"tcp": [], "udp": []}
     scoped = ("named.scope.test", "numeric.scope.test")
     with ExitStack() as stack:
-        directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-scoped-hosts-"))
-        fallback = Path(directory, "fallback.jsonl")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-scoped-hosts-"))
+        env = {}
         stack.enter_context(socks["daemon"](binary, config, ctl, mixed, env=env))
         assert socks["request"](ctl, "PUT", "/configs", {"payload": config})[0] == 204
         for host in (*scoped, "missing.scope.test"):
@@ -148,7 +147,6 @@ rules:
             rows = {row["id"]: row["metadata"] for row in receive()["connections"]}
             for rest in (entry, alternate_entry):
                 assert rows[rest["id"]] == rest["metadata"], rows
-        assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
     print(f"{binary}: scoped TCP/UDP, plain AAAA, and scoped REST/WS metadata: {result}", flush=True)
     return result
 
@@ -189,7 +187,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     parser.add_argument("--reference-only", action="store_true")
     parser.add_argument("--peer", nargs=4, help=argparse.SUPPRESS)
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
@@ -198,7 +195,7 @@ def main():
         interface, tag, *ports = args.peer
         peer(interface, tag, list(map(int, ports)))
     elif args.isolated:
-        binaries = (args.original,) if args.reference_only else (args.original, args.build, args.front_door)
+        binaries = (args.original,) if args.reference_only else (args.original, args.build)
         isolated(list(filter(None, binaries)))
     else:
         subprocess.run(["unshare", "--user", "--map-root-user", "--net",

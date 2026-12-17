@@ -5,7 +5,6 @@ from contextlib import ExitStack
 import json
 from pathlib import Path
 import runpy
-import tempfile
 import time
 
 packet = runpy.run_path(str(Path(__file__).with_name("mieru-packet-parity.py")))
@@ -30,9 +29,8 @@ def open_stream(stack, server_ctl, mixed, echo, expected):
 def main():
     binaries = shared["parse_binaries"](__doc__)
     vision = shared["vision"]
-    with tempfile.TemporaryDirectory(prefix="mahoro-mieru-expiration-") as home, ExitStack() as stack:
-        fallback = Path(home, "fallback")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with ExitStack() as stack:
+        env = {}
         sessions = []
         for server_name, server in binaries.items():
             pair = packet["ports"]()
@@ -70,7 +68,6 @@ def main():
         for name, stream, *_ in sessions:
             roundtrip(stream, b"existing session retains the original key")
             print(f"{name}: original packet session active after two key periods", flush=True)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
 
 
 if __name__ == "__main__":

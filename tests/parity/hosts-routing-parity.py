@@ -7,7 +7,6 @@ from pathlib import Path
 import runpy
 import socket
 import socketserver
-import tempfile
 import time
 
 
@@ -109,26 +108,23 @@ rules:
   - DOMAIN,{HOST},DIRECT
   - MATCH,REJECT
 """
-    with tempfile.TemporaryDirectory(prefix="mahoro-hosts-routing-") as directory:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with controller["daemon"](binary, config, ctl, mixed, env=env):
-            query = dns["question"](HOST)
-            _, answers, _ = dns["decode"](dns["wait_for_dns"](dns_port, query), query)
-            assert [socket.inet_ntoa(data) for kind, _, _, data in answers if kind == 1] == list(ADDRESSES), answers
-            # DNS can answer before the daemon starts routing inbound connections.
-            deadline = time.monotonic() + 5
-            while True:
-                try:
-                    assert tcp_destination(mixed, ctl, tcp_port) in ADDRESSES
-                    break
-                except (AssertionError, OSError):
-                    if time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.05)
-            assert_rotation(lambda: tcp_destination(mixed, ctl, tcp_port))
-            assert_rotation(lambda: udp_destination(mixed, udp_port))
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
+    env = {}
+    with controller["daemon"](binary, config, ctl, mixed, env=env):
+        query = dns["question"](HOST)
+        _, answers, _ = dns["decode"](dns["wait_for_dns"](dns_port, query), query)
+        assert [socket.inet_ntoa(data) for kind, _, _, data in answers if kind == 1] == list(ADDRESSES), answers
+        # DNS can answer before the daemon starts routing inbound connections.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                assert tcp_destination(mixed, ctl, tcp_port) in ADDRESSES
+                break
+            except (AssertionError, OSError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+        assert_rotation(lambda: tcp_destination(mixed, ctl, tcp_port))
+        assert_rotation(lambda: udp_destination(mixed, udp_port))
     print(f"{binary}: Hosts alias routing, TCP and UDP address selection, and DNS answer order passed")
 
 
@@ -136,7 +132,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     with ExitStack() as stack:
         serving = controller["serving"]
@@ -145,7 +140,7 @@ def main():
         udp_port = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), UdpTarget)))
         stack.enter_context(serving(socketserver.UDPServer((ADDRESSES[1], udp_port), UdpTarget)))
         upstream = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), dns["Upstream"])))
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary:
                 verify(str(Path(binary).resolve()), tcp_port, udp_port, upstream)
 

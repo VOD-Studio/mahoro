@@ -9,7 +9,6 @@ import queue
 import runpy
 import socket
 import socketserver
-import tempfile
 import threading
 import time
 
@@ -92,11 +91,9 @@ def verify(binary, protocol, failures):
             "proxies": [{"name": "outbound", "type": "socks5", "server": LOOPBACK, "port": port, "udp": True}],
             "rules": ["MATCH,outbound"],
         }
-        fallback = stack.enter_context(tempfile.TemporaryDirectory())
-        fallback = Path(fallback, "fallback.log")
         stack.enter_context(daemon(
             binary, json.dumps(config), ctl, mixed,
-            env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)},
+            env={},
         ))
         destination = socks["target"](LOOPBACK, DESTINATION)
         if protocol == "TCP":
@@ -125,7 +122,6 @@ def verify(binary, protocol, failures):
         else:
             assert payloads.empty()
             assert not request(ctl, "GET", "/connections")[2]["connections"]
-        assert not fallback.exists() or not fallback.read_text()
         print(f"{binary}: {protocol}, {failures} failed negotiations, {attempts} attempts", flush=True)
 
 

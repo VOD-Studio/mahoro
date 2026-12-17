@@ -197,7 +197,6 @@ def run(binary, kind):
     with tempfile.TemporaryDirectory(prefix="mahoro-route-oracle-") as tools:
         tools = Path(tools)
         trace = tools / "resolvectl.log"
-        fallback = tools / "fallback.log"
         slow = tools / "slow-domain"
         fail_resolved = tools / "fail-resolved"
         executable = tools / "resolvectl"
@@ -213,7 +212,7 @@ def run(binary, kind):
         executable.chmod(0o755)
         env = {"PATH": str(tools), "MAHORO_ROUTE_DNS_TRACE": str(trace),
                "MAHORO_ROUTE_SLOW_DOMAIN": str(slow), "MAHORO_ROUTE_FAIL_RESOLVED": str(fail_resolved),
-               "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+               }
         with controller["daemon"](binary, json.dumps(config), ctl, mixed, env=env) as home:
             disabled = update(ctl, config, config["tun"])
             record("disabled", disabled)
@@ -388,7 +387,6 @@ def run(binary, kind):
         assert query("-6", "rule") == stopped["rule6"]
         assert query("-4", "route", "show", "table", TABLE) == stopped["table4"]
         assert not query("-6", "route", "show", "table", TABLE, allow_missing=True)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
         print(json.dumps({"phase": "graceful-exit", "restored": True,
                           "lookup": route("-4", tun["TARGET"])}), flush=True)
         # Native netlink no longer needs an nft executable or libnftables.
@@ -412,7 +410,6 @@ def run(binary, kind):
             restored = snapshot(ctl)
             for key in ("rule4", "rule6", "table4", "table6"):
                 assert restored[key] == stopped[key], (key, restored[key])
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
         print(json.dumps({"phase": "auto-redirect", "restored": True}), flush=True)
 
 
@@ -427,11 +424,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     expected = None
-    for kind, binary in (("reference", args.original), ("native", args.build),
-                         ("front-door", args.front_door)):
+    for kind, binary in (("reference", args.original), ("native", args.build)):
         if not binary:
             continue
         binary = str(Path(binary).resolve())

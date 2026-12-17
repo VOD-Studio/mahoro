@@ -58,9 +58,8 @@ def profiles():
         yield {"proxies": [proxy | {"port": 0, "port-range": "1000-1001!"} | overrides]}
 
 
-def observed(binary, home, config, fallback):
-    result = binary.test_config(home, config, fallback)
-    assert not fallback.exists() or not fallback.read_bytes(), config.read_text()
+def observed(binary, home, config):
+    result = binary.test_config(home, config)
     messages = [line.partition("level=error msg=")[2] for line in (result.stdout + result.stderr).splitlines()
                 if "level=error msg=" in line]
     assert result.returncode in (0, 1) and bool(messages) == bool(result.returncode), result
@@ -72,12 +71,11 @@ def main():
     reference = binaries.pop("go")
     with tempfile.TemporaryDirectory(prefix="mahoro-mieru-profiles-") as home:
         config = Path(home, "config.yaml")
-        fallback = Path(home, "fallback")
         for count, body in enumerate(profiles(), 1):
             config.write_text(json.dumps(body))
-            expected = observed(reference, home, config, fallback)
+            expected = observed(reference, home, config)
             for name, binary in binaries.items():
-                actual = observed(binary, home, config, fallback)
+                actual = observed(binary, home, config)
                 assert expected == actual, (name, body, expected, actual)
         print(f"{count} Mieru profiles matched status and diagnostics for {', '.join(binaries)}")
 

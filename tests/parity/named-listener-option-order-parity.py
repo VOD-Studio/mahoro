@@ -95,8 +95,7 @@ def verify(binary, expected=None):
             "users": [options["USER"]], "ws-path": "/ws"}
     results = []
     with tempfile.TemporaryDirectory(prefix="mahoro-listener-order-") as directory:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         with daemon(binary, json.dumps(base | {"listeners": [good]}), ctl, mixed, env=env):
             with closing(http.client.HTTPConnection(LOOPBACK, port, timeout=4)) as stream:
                 stream.connect()
@@ -113,7 +112,6 @@ def verify(binary, expected=None):
                     assert reply.status == 404 and reply.read() == b"404 page not found\n"
                     assert stream.sock is held
                     results.append(message)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: {len(results)} ordered errors matched through file, stdin, Base64 and /configs", flush=True)
     return results
 
@@ -122,10 +120,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     args = parser.parse_args()
     expected = verify(str(Path(args.original).resolve(strict=True)))
-    for path in (args.build, args.front_door):
+    for path in (args.build,):
         if path:
             assert verify(str(Path(path).resolve(strict=True)), expected) == expected
 

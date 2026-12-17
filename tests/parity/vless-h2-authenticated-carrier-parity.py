@@ -10,7 +10,6 @@ import runpy
 import socket
 import socketserver
 import subprocess
-import tempfile
 import time
 
 CASES = Path(__file__).resolve().parent
@@ -104,23 +103,19 @@ def verify(binary, peer, keys, cover, echo):
         listeners.append(listener)
 
     config = {"mixed-port": mixed, "log-level": "warning", "rules": ["MATCH,DIRECT"], "listeners": listeners}
-    with tempfile.TemporaryDirectory(prefix="mahoro-authenticated-h2-") as home:
-        fallback = Path(home, "fallback.log")
-        with daemon(binary, json.dumps(config), control, mixed,
-                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            assert request(control, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
-            cases = [(port, layer, profile, mode)
-                     for port, (layer, profile) in zip(ports, profiles, strict=True)
-                     for mode in ("no-preface", "no-settings", "late-preface", "late-selection", "relay")]
-            with ThreadPoolExecutor(len(cases)) as pool:
-                trials = [pool.submit(attempt, peer, port, layer, mode, public, echo)
-                          for port, layer, _, mode in cases]
-                for (_, layer, profile, mode), trial in zip(cases, trials, strict=True):
-                    try:
-                        trial.result()
-                    except (OSError, AssertionError) as error:
-                        raise AssertionError((binary, layer, profile, mode, error)) from error
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+    with daemon(binary, json.dumps(config), control, mixed):
+        assert request(control, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
+        cases = [(port, layer, profile, mode)
+                 for port, (layer, profile) in zip(ports, profiles, strict=True)
+                 for mode in ("no-preface", "no-settings", "late-preface", "late-selection", "relay")]
+        with ThreadPoolExecutor(len(cases)) as pool:
+            trials = [pool.submit(attempt, peer, port, layer, mode, public, echo)
+                      for port, layer, _, mode in cases]
+            for (_, layer, profile, mode), trial in zip(cases, trials, strict=True):
+                try:
+                    trial.result()
+                except (OSError, AssertionError) as error:
+                    raise AssertionError((binary, layer, profile, mode, error)) from error
     print(f"{binary}: {len(cases)} authenticated JLS/REALITY HTTP/2 startup and VLESS echo checks passed",
           flush=True)
 
@@ -129,11 +124,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--peer")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    binaries = [original, *[str(Path(value).resolve()) for value in (args.build, args.front_door) if value]]
+    binaries = [original, *[str(Path(value).resolve()) for value in (args.build,) if value]]
     with ExitStack() as stack:
         wire = xhttp["wire"]
         certificate = wire["gun"]["shadow"]["trojan"]["mtls"]["provider"]["loopback_certificate"]

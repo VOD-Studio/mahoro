@@ -54,9 +54,7 @@ def verify(probe, binary, original, version, target):
                   "hosts": {"cover.test": LOOPBACK}, "listeners": [listener],
                   "proxies": [{"name": "Hop", "type": "socks5", "server": LOOPBACK, "port": hop_port, "udp": True}],
                   "rules": [f"IN-USER,{USER},DIRECT", "DOMAIN,cover.test,Hop", "MATCH,REJECT"]}
-        log = Path(directory, "fallback.log")
-        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}))
+        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed))
         command = [probe, "client", version, peer, str(target)]
         cover_command = [probe, "cover-client", version, peer, certificate]
         stats_command = [probe, "stats", version, peer, str(target), PASSWORD]
@@ -89,7 +87,6 @@ def verify(probe, binary, original, version, target):
         upstream = [row for row in snapshot(hop_ctl)["connections"] or []
                     if row["metadata"]["destinationPort"] == str(cover)]
         assert upstream, snapshot(hop_ctl)
-        assert not log.exists() or not log.read_bytes(), log
     print(f"{binary}: {version} stats, ordinary QUIC, rule-based and explicit upstream, stale credential and reload passed",
           flush=True)
 
@@ -113,14 +110,11 @@ def verify_brutal(probe, binary, version, target):
                     "jls-upstream": {"addr": f"{LOOPBACK}:1", "sni": "localhost"}, **options}
         config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning", "listeners": [listener],
                   "rules": [f"IN-USER,{USER},DIRECT", "MATCH,REJECT"]}
-        with tempfile.TemporaryDirectory(prefix="shadowquic-brutal-") as directory:
-            log = Path(directory, "fallback.log")
-            with daemon(binary, json.dumps(config), ctl, mixed,
-                        env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}):
+        with tempfile.TemporaryDirectory(prefix="shadowquic-brutal-"):
+            with daemon(binary, json.dumps(config), ctl, mixed):
                 subprocess.run([probe, "brutal-inbound", version, f"{LOOPBACK}:{port}",
                                 str(target), str(rx), str(tx),
                                 str(options.get("ignore-client-bandwidth", False)).lower()], check=True, timeout=6)
-                assert not log.exists() or not log.read_bytes(), log
         print(f"{binary}: {version} {name} Brutal negotiation passed", flush=True)
 
 
@@ -159,7 +153,7 @@ def verify_brutal_outbound(probe, binary, original, version, via_socks, timeout_
                          "zero-rtt": count > 1}
                 config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
                           "proxies": [proxy], "rules": ["MATCH,Peer"]}
-                with tempfile.TemporaryDirectory(prefix="shadowquic-brutal-outbound-") as directory, ExitStack() as stack:
+                with tempfile.TemporaryDirectory(prefix="shadowquic-brutal-outbound-"), ExitStack() as stack:
                     if via_socks:
                         hop_ctl, hop_port = free_ports(2)
                         hop = {"mixed-port": hop_port, "mode": "direct", "log-level": "warning"}
@@ -167,9 +161,7 @@ def verify_brutal_outbound(probe, binary, original, version, via_socks, timeout_
                         config["proxies"].append({"name": "Hop", "type": "socks5", "server": LOOPBACK,
                                                   "port": hop_port, "udp": True})
                         proxy["dialer-proxy"] = "Hop"
-                    log = Path(directory, "fallback.log")
-                    stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
-                                               env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}))
+                    stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed))
                     target = carrier["socks"]["target"](LOOPBACK, 8080)
                     read = carrier["socks"]["read"]
                     for _ in range(count):
@@ -192,7 +184,6 @@ def verify_brutal_outbound(probe, binary, original, version, via_socks, timeout_
                         assert event() == b"closed", name
                         time.sleep(0.05)  # Let CONNECTION_CLOSE reach the pool before redialing.
                     assert peer.wait(timeout=5) == 0, name
-                    assert not log.exists() or not log.read_bytes(), log
             finally:
                 if peer.poll() is None:
                     peer.terminate()
@@ -209,33 +200,26 @@ def verify_key_updates(probe, binary, binaries, version, target):
                 "jls-upstream": {"addr": f"{LOOPBACK}:1", "sni": "localhost"}}
     server = {"mixed-port": mixed, "mode": "rule", "log-level": "warning", "listeners": [listener],
               "rules": [f"IN-USER,{USER},DIRECT", "MATCH,REJECT"]}
-    with tempfile.TemporaryDirectory(prefix="shadowquic-key-update-") as directory:
-        server_log = Path(directory, "server-fallback.log")
-        with daemon(binary, json.dumps(server), ctl, mixed,
-                    env={"RUST_ANYTHING_FALLBACK_LOG": str(server_log)}):
-            assert request(ctl, "PUT", "/configs", {"payload": json.dumps(server)})[0] == 204
-            for suite in ("aes128", "aes256", "chacha20"):
-                command = [probe, "key-update-client", version, f"{LOOPBACK}:{listener_port}", str(target), suite]
-                if binary != original:
-                    command.append("standard")
-                subprocess.run(command, check=True, timeout=6)
-                print(f"{binary}: {version} {suite} forced key updates passed", flush=True)
-            for index, client in enumerate(binaries[1:] if binary == original else [original]):
-                client_ctl, client_port = free_ports(2)
-                proxy = {"name": "Peer", "type": "shadowquic", "server": LOOPBACK, "port": listener_port,
-                         "username": USER, "password": PASSWORD, "sni": "localhost", "quic-versions": [version]}
-                outbound_config = {"mixed-port": client_port, "mode": "rule", "log-level": "warning",
-                                   "rules": ["MATCH,Peer"], "proxies": [proxy]}
-                client_log = Path(directory, f"client-{index}-fallback.log")
-                with daemon(client, json.dumps(outbound_config), client_ctl, client_port,
-                            env={"RUST_ANYTHING_FALLBACK_LOG": str(client_log)}):
-                    assert request(client_ctl, "PUT", "/configs", {"payload": json.dumps(outbound_config)})[0] == 204
-                    with outbound["tunnel"](client_port, carrier["socks"]["target"](LOOPBACK, target)) as stream:
-                        for value in (b"a", b"b"):
-                            outbound["exchange_tcp"](stream, value * (384 * 1024))
-                    assert not client_log.exists() or not client_log.read_bytes(), client_log
-                print(f"{client} -> {binary}: {version} 768 KiB echoed across key updates", flush=True)
-            assert not server_log.exists() or not server_log.read_bytes(), server_log
+    with daemon(binary, json.dumps(server), ctl, mixed):
+        assert request(ctl, "PUT", "/configs", {"payload": json.dumps(server)})[0] == 204
+        for suite in ("aes128", "aes256", "chacha20"):
+            command = [probe, "key-update-client", version, f"{LOOPBACK}:{listener_port}", str(target), suite]
+            if binary != original:
+                command.append("standard")
+            subprocess.run(command, check=True, timeout=6)
+            print(f"{binary}: {version} {suite} forced key updates passed", flush=True)
+        for index, client in enumerate(binaries[1:] if binary == original else [original]):
+            client_ctl, client_port = free_ports(2)
+            proxy = {"name": "Peer", "type": "shadowquic", "server": LOOPBACK, "port": listener_port,
+                     "username": USER, "password": PASSWORD, "sni": "localhost", "quic-versions": [version]}
+            outbound_config = {"mixed-port": client_port, "mode": "rule", "log-level": "warning",
+                               "rules": ["MATCH,Peer"], "proxies": [proxy]}
+            with daemon(client, json.dumps(outbound_config), client_ctl, client_port):
+                assert request(client_ctl, "PUT", "/configs", {"payload": json.dumps(outbound_config)})[0] == 204
+                with outbound["tunnel"](client_port, carrier["socks"]["target"](LOOPBACK, target)) as stream:
+                    for value in (b"a", b"b"):
+                        outbound["exchange_tcp"](stream, value * (384 * 1024))
+            print(f"{client} -> {binary}: {version} 768 KiB echoed across key updates", flush=True)
 
 
 def verify_fragmented_initials(probe, binary, version, target):
@@ -261,9 +245,7 @@ def verify_fragmented_initials(probe, binary, version, target):
             config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning", "listeners": [listener],
                       "rules": [f"IN-USER,{USER},DIRECT", f"DST-PORT,{upstream.getsockname()[1]},DIRECT",
                                 "MATCH,REJECT"]}
-            log = Path(directory, "fallback.log")
-            stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
-                                       env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}))
+            stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed))
             via = f"{LOOPBACK}:{relay.getsockname()[1]}"
             if authentication == "authenticated":
                 command = [probe, "fragmented-client", version, via, str(target), PASSWORD]
@@ -279,7 +261,6 @@ def verify_fragmented_initials(probe, binary, version, target):
                     if client.poll() is None:
                         client.terminate()
                         client.wait(timeout=2)
-            assert not log.exists() or not log.read_bytes(), log
         case = {3: "ordered", 4: "reordered and duplicated"}.get(len(sequence), "replay queue saturation")
         print(f"{binary}: {version} {case} Initials, {authentication} passed", flush=True)
 
@@ -339,9 +320,7 @@ def verify_version_probe(probe, binary, client_binary, version, tcp, udp, behavi
                     "jls-upstream": {"addr": f"{LOOPBACK}:{cover}", "sni": "localhost"}}
         config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning", "listeners": [listener],
                   "rules": [f"IN-USER,{USER},DIRECT", f"DST-PORT,{cover},DIRECT", "MATCH,REJECT"]}
-        log = Path(directory, "listener-fallback.log")
-        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}))
+        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed))
         assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
         if behavior == "ordinary upstream":
             subprocess.run([probe, "cover-client", other, f"{LOOPBACK}:{inbound}", certificate],
@@ -363,9 +342,7 @@ def verify_version_probe(probe, binary, client_binary, version, tcp, udp, behavi
                 client["proxies"].append({"name": "Hop", "type": "socks5", "server": LOOPBACK,
                                           "port": hop_port, "udp": True})
                 proxy["dialer-proxy"] = "Hop"
-            client_log = Path(directory, "client-fallback.log")
-            stack.enter_context(daemon(client_binary, json.dumps(client), client_ctl, client_mixed,
-                                       env={"RUST_ANYTHING_FALLBACK_LOG": str(client_log)}))
+            stack.enter_context(daemon(client_binary, json.dumps(client), client_ctl, client_mixed))
             assert request(client_ctl, "PUT", "/configs", {"payload": json.dumps(client)})[0] == 204
             socks = carrier["socks"]
             address = socks["target"](LOOPBACK, tcp)
@@ -380,12 +357,10 @@ def verify_version_probe(probe, binary, client_binary, version, tcp, udp, behavi
                     hops = [row["metadata"] for row in snapshot(hop_ctl)["connections"] or []
                             if row["metadata"]["network"] == "udp"]
                     assert len(hops) == 1 and hops[0]["destinationPort"] == str(inbound), hops
-            assert not client_log.exists() or not client_log.read_bytes(), client_log
         connections = snapshot(ctl)["connections"] or []
         probed = any(row["metadata"]["destinationPort"] == str(cover) and
                      row["metadata"]["type"] == "Inner" for row in connections)
         assert probed == (behavior != "configured preference"), connections
-        assert not log.exists() or not log.read_bytes(), log
     route = " via SOCKS5" if hop_binary else ""
     print(f"{client_binary} -> {binary}: {version} listener, {behavior}{route} passed", flush=True)
 
@@ -412,9 +387,7 @@ def verify_path_migration(probe, binary, original, version, via_socks):
             config["rules"] = ["MATCH,REJECT"]
             config["proxies"] = [{"name": "Hop", "type": "socks5", "server": LOOPBACK,
                                   "port": hop_port, "udp": True}]
-        log = Path(directory, "fallback.log")
-        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}))
+        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed))
 
         # Preserve a distinct socket towards the cover server for each upstream source address.
         paths, clients, replied = {}, {}, set()
@@ -445,7 +418,6 @@ def verify_path_migration(probe, binary, original, version, via_socks):
                        if row["metadata"]["destinationPort"] == str(upstream_port)]
         assert len(connections) == 3, connections
         assert all(row["chains"] == (["Hop"] if via_socks else ["DIRECT"]) for row in connections), connections
-        assert not log.exists() or not log.read_bytes(), log
     route = "SOCKS5 UDP" if via_socks else "direct UDP"
     print(f"{binary}: {version} same stream across two UDP port changes via {route} passed", flush=True)
 
@@ -465,9 +437,7 @@ def verify_upstream_idle(probe, binary, version):
                     "jls-upstream": {"addr": f"{LOOPBACK}:{port}", "sni": "localhost"}}
         config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning", "listeners": [listener],
                   "rules": [f"DST-PORT,{port},DIRECT", "MATCH,REJECT"]}
-        log = Path(directory, "fallback.log")
-        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}))
+        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed))
         assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
 
         def associations():
@@ -530,7 +500,6 @@ def verify_upstream_idle(probe, binary, version):
                 resumed, = associations()
                 assert (resumed["id"] != identifier) == expired, (initial, resumed)
                 assert resumed["download"] > 0, resumed
-                assert not log.exists() or not log.read_bytes(), log
             finally:
                 if client.poll() is None:
                     client.kill()
@@ -551,10 +520,8 @@ def verify_native_migration(probe, binary, version, target, marker, controller):
     config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning", "listeners": [listener],
               "rules": [f"IN-USER,{USER},DIRECT", "MATCH,REJECT"]}
     command = [probe, "migrate-jls-client", version, f"{LOOPBACK}:{inbound}", str(target), str(marker)]
-    with tempfile.TemporaryDirectory(prefix="shadowquic-native-migration-") as directory, ExitStack() as stack:
-        log = Path(directory, "fallback.log")
-        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}))
+    with ExitStack() as stack:
+        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed))
         process = stack.enter_context(subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
         try:
             original_stream = None
@@ -579,7 +546,6 @@ def verify_native_migration(probe, binary, version, target, marker, controller):
         finally:
             if process.poll() is None:
                 process.kill()
-        assert not log.exists() or not log.read_bytes(), log
     print(f"{binary}: {version} {controller or 'default'} native JLS stream across address and port changes passed",
           flush=True)
 
@@ -592,14 +558,11 @@ def verify_dual_listener(probe, binary, target):
                              "quic-versions": ["v2", "v1", "RFC_9369"],
                              "users": [{"username": USER, "password": PASSWORD}],
                              "jls-upstream": {"addr": f"{LOOPBACK}:1", "sni": "localhost"}}]}
-    with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-dual-") as directory:
-        log = Path(directory, "fallback.log")
-        with daemon(binary, json.dumps(config), ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}):
-            assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
-            for version in ("v1", "v2"):
-                subprocess.run([probe, "stats", version, f"{LOOPBACK}:{inbound}", str(target), PASSWORD],
-                               check=True, timeout=6)
-        assert not log.exists() or not log.read_bytes(), log
+    with daemon(binary, json.dumps(config), ctl, mixed):
+        assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
+        for version in ("v1", "v2"):
+            subprocess.run([probe, "stats", version, f"{LOOPBACK}:{inbound}", str(target), PASSWORD],
+                           check=True, timeout=6)
     print(f"{binary}: v1 and v2 accepted by the same listening endpoint", flush=True)
 
 
@@ -616,47 +579,44 @@ def verify_early_data(probe, binary, version, target, scenario, *, zero_rtt):
               "rules": [f"IN-USER,{USER},DIRECT", "MATCH,REJECT"], "listeners": [listener]}
     peer = f"{LOOPBACK}:{inbound}"
     command = [probe, "early-client", version, peer, str(target)]
-    with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-early-") as directory:
-        log = Path(directory, "fallback.log")
-        with daemon(binary, json.dumps(config), ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}):
-            # Controller readiness can precede routing. The standalone client probe
-            # has its own ticket cache, leaving the resumed connection under test cold.
-            deadline = time.monotonic() + 5
-            while True:
-                ready = subprocess.run([probe, "client", version, peer, str(target), PASSWORD],
-                                       capture_output=True, text=True, timeout=5)
-                if ready.returncode == 0:
-                    break
-                assert time.monotonic() < deadline, ready.stderr
-                time.sleep(0.025)
+    with daemon(binary, json.dumps(config), ctl, mixed):
+        # Controller readiness can precede routing. The standalone client probe
+        # has its own ticket cache, leaving the resumed connection under test cold.
+        deadline = time.monotonic() + 5
+        while True:
+            ready = subprocess.run([probe, "client", version, peer, str(target), PASSWORD],
+                                   capture_output=True, text=True, timeout=5)
+            if ready.returncode == 0:
+                break
+            assert time.monotonic() < deadline, ready.stderr
+            time.sleep(0.025)
 
-            if scenario == "reload":
-                with subprocess.Popen([*command, scenario], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      text=True) as process:
-                    try:
-                        assert select.select([process.stdout], [], [], 5)[0], "ticket was not received"
-                        assert process.stdout.readline().strip() == "ticket ready"
-                        if zero_rtt is None:
-                            listener["zero-rtt"] = False
-                        else:
-                            listener["max-idle-time"] = 15000
-                        result = request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})
-                        assert result[0] == 204, result
-                        process.communicate(input="continue\n", timeout=6)
-                        assert process.returncode == 0
-                    finally:
-                        if process.poll() is None:
-                            process.kill()
-                            process.wait(timeout=5)
-                if zero_rtt is None:
-                    subprocess.run([*command, "disabled"], check=True, timeout=6)
-                    del listener["zero-rtt"]
+        if scenario == "reload":
+            with subprocess.Popen([*command, scenario], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  text=True) as process:
+                try:
+                    assert select.select([process.stdout], [], [], 5)[0], "ticket was not received"
+                    assert process.stdout.readline().strip() == "ticket ready"
+                    if zero_rtt is None:
+                        listener["zero-rtt"] = False
+                    else:
+                        listener["max-idle-time"] = 15000
                     result = request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})
                     assert result[0] == 204, result
-                    subprocess.run([*command, "resume"], check=True, timeout=6)
-            else:
-                subprocess.run([*command, scenario], check=True, timeout=6)
-        assert not log.exists() or not log.read_bytes(), log
+                    process.communicate(input="continue\n", timeout=6)
+                    assert process.returncode == 0
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=5)
+            if zero_rtt is None:
+                subprocess.run([*command, "disabled"], check=True, timeout=6)
+                del listener["zero-rtt"]
+                result = request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})
+                assert result[0] == 204, result
+                subprocess.run([*command, "resume"], check=True, timeout=6)
+        else:
+            subprocess.run([*command, scenario], check=True, timeout=6)
     option = "omitted" if zero_rtt is None else str(zero_rtt).lower()
     print(f"{binary}: {version} 0-RTT {scenario} (zero-rtt {option}) passed", flush=True)
 
@@ -675,8 +635,7 @@ def verify_early_outbound(probe, binary, version, scenario, hop_binary=None):
             config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
                       "proxies": [proxy], "rules": ["MATCH,Early"]}
             target = carrier["socks"]["target"](LOOPBACK, 8080)
-            with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-early-client-") as directory, ExitStack() as stack:
-                log = Path(directory, "fallback.log")
+            with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-early-client-"), ExitStack() as stack:
                 if hop_binary:
                     hop_ctl, hop_port = free_ports(2)
                     hop = {"mixed-port": hop_port, "mode": "direct", "log-level": "warning"}
@@ -685,8 +644,7 @@ def verify_early_outbound(probe, binary, version, scenario, hop_binary=None):
                     config["proxies"].append({"name": "Hop", "type": "socks5", "server": LOOPBACK,
                                               "port": hop_port, "udp": True})
                     proxy["dialer-proxy"] = "Hop"
-                with daemon(binary, json.dumps(config), ctl, mixed,
-                            env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}):
+                with daemon(binary, json.dumps(config), ctl, mixed):
                     assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
                     with outbound["tunnel"](mixed, target) as stream:
                         outbound["exchange_tcp"](stream, carrier["MESSAGE"])
@@ -707,7 +665,6 @@ def verify_early_outbound(probe, binary, version, scenario, hop_binary=None):
                         with outbound["tunnel"](mixed, target) as stream:
                             outbound["exchange_tcp"](stream, carrier["MESSAGE"])
                     assert server.wait(timeout=6) == 0
-                assert not log.exists() or not log.read_bytes(), log
         finally:
             if server.poll() is None:
                 server.terminate()
@@ -733,9 +690,7 @@ def verify_unverified_ticket(probe, binary, version):
                           "proxies": [proxy], "rules": ["MATCH,Early"],
                           "tls": {"custom-certifactes": [certificate_pem]}}
                 target = carrier["socks"]["target"](LOOPBACK, 8080)
-                log = Path(directory, "fallback.log")
-                with daemon(binary, json.dumps(config), ctl, mixed,
-                            env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}):
+                with daemon(binary, json.dumps(config), ctl, mixed):
                     for _ in range(2):
                         with outbound["tunnel"](mixed, target) as stream:
                             # Let the proxy's five-second outbound retry deadline expire first.
@@ -744,7 +699,6 @@ def verify_unverified_ticket(probe, binary, version):
                                 stream.sendall(carrier["MESSAGE"])
                                 assert stream.recv(len(carrier["MESSAGE"])) == b""
                     assert server.wait(timeout=6) == 0
-                assert not log.exists() or not log.read_bytes(), log
             finally:
                 if server.poll() is None:
                     server.terminate()
@@ -756,7 +710,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     parser.add_argument("--probe", default="target/quinn-proto-jls/debug/mahoro-shadowquic-carrier-probe")
     parser.add_argument("--version-probes", action="store_true", help="include locally unsupported QUIC versions")
     test_mode = parser.add_mutually_exclusive_group()
@@ -773,7 +726,7 @@ def main():
     test_mode.add_argument("--upstream-idle", action="store_true", help="verify the inner UDP idle timer with a live QUIC stream")
     parser.add_argument("--dialer-proxy", action="store_true", help="run outbound negotiation through SOCKS5 UDP")
     args = parser.parse_args()
-    binaries = [str(Path(path).resolve()) for path in (args.original, args.build, args.front_door) if path]
+    binaries = [str(Path(path).resolve()) for path in (args.original, args.build) if path]
     probe = str(Path(args.probe).resolve())
     original = binaries[0]
     if args.upstream_idle:

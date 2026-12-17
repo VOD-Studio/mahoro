@@ -106,13 +106,13 @@ rules: ['MATCH,{node["name"]}']
 """
 
 
-def verify(binary, upstream, name, options, fallback):
+def verify(binary, upstream, name, options):
     ctl, mixed = free_ports(2)
     node = {"type": "gost-relay", "name": name, "server": LOOPBACK,
             "port": upstream.server_address[1], "udp": True, **options}
     upstream.requests = []
     upstream.partial_ready = Event()
-    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if fallback else None
+    env = None
     with daemon(binary, config(node, mixed), ctl, mixed, env=env):
         status, _, info = request(ctl, "GET", f"/proxies/{name}")
         assert status == 200
@@ -149,13 +149,13 @@ def verify(binary, upstream, name, options, fallback):
     assert upstream.requests == expected, upstream.requests
 
 
-def verify_rejection(binary, upstream, fallback):
+def verify_rejection(binary, upstream):
     ctl, mixed = free_ports(2)
     upstream.requests = []
     upstream.status = 2
     node = {"name": "denied", "type": "gost-relay", "server": LOOPBACK,
             "port": upstream.server_address[1], "password": "bad", "udp": True}
-    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if fallback else None
+    env = None
     with daemon(binary, config(node, mixed), ctl, mixed, env=env) as home:
         with socket.create_connection((LOOPBACK, mixed), timeout=4) as client:
             tcp_port = client.getsockname()[1]
@@ -196,7 +196,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", nargs="?", const="rust/app/target/debug/mihomo")
     args = parser.parse_args()
     matrix = [
         ("plain", {}),
@@ -220,11 +219,10 @@ def main():
         fingerprint = subprocess.check_output([
             "openssl", "x509", "-in", cert, "-noout", "-fingerprint", "-sha256",
         ], text=True).strip().split("=")[1]
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if not binary:
                 continue
             binary = str(Path(binary).resolve())
-            fallback = path / "fallback.log" if binary == str(Path(args.front_door or ".").resolve()) else None
             for name, options in matrix:
                 with socketserver.ThreadingTCPServer((LOOPBACK, 0), Relay) as relay:
                     relay.tls = tls if options.get("tls") else None
@@ -233,13 +231,11 @@ def main():
                     if relay.tls:
                         options = options | {"fingerprint": fingerprint}
                     with serving(relay):
-                        verify(binary, relay, name, options, fallback)
+                        verify(binary, relay, name, options)
             with socketserver.ThreadingTCPServer((LOOPBACK, 0), Relay) as relay:
                 relay.tls = relay.mux = None
                 with serving(relay):
-                    verify_rejection(binary, relay, fallback)
-            if fallback:
-                assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+                    verify_rejection(binary, relay)
             print(f"{binary}: GOST relay TCP/UDP wire parity {len(matrix)}/{len(matrix)}")
 
 

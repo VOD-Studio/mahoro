@@ -348,23 +348,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
     parser.add_argument("--build", type=Path, default=ROOT / "target/debug/mahoro")
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--receive-limit", type=int, choices=(8192, 16384), default=16384)
     parser.add_argument("--top-level", nargs="?", const="tproxy", choices=("tproxy", "redir"),
                         help="exercise tproxy-port or redir-port instead of named listeners")
     args = parser.parse_args()
     binaries = [args.original, args.build]
-    if args.front_door:
-        binaries.append(args.front_door)
-    with isolated_origins() as ports, tempfile.TemporaryDirectory(prefix="mahoro-tproxy-") as directory:
-        fallback = Path(directory) / "fallback.jsonl"
+    with isolated_origins() as ports, tempfile.TemporaryDirectory(prefix="mahoro-tproxy-"):
         for binary in binaries:
-            env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if binary == args.front_door else {}
+            env = {}
             if args.top_level:
                 exercise_default(binary.resolve(), ports, env, args.top_level, args.receive_limit)
             else:
                 exercise(binary.resolve(), ports, env, args.receive_limit)
-            assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
             redir["nft"]("flush chain inet mahoro_tproxy output\n"
                          "flush chain inet mahoro_tproxy input_hook\n"
                          "flush chain inet mahoro_tproxy nat_hook")

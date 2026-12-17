@@ -507,7 +507,6 @@ func main() {
 	check(err)
 	path := filepath.Join(home, "fixture.json")
 	check(os.WriteFile(path, data, 0600))
-	fallback := filepath.Join(home, "fallback")
 	command := exec.Command(binary, "-d", home, "-f", path)
 	if mode == "c" {
 		command = exec.Command(binary, home, path)
@@ -515,7 +514,7 @@ func main() {
 		command = exec.Command("/system/bin/app_process", "/system/bin", "AndroidCmfaProbe", binary, home, path)
 	}
 	command.ExtraFiles = files
-	command.Env = append(os.Environ(), "RUST_ANYTHING_FALLBACK_LOG="+fallback, "HOME="+home, "TMPDIR="+home)
+	command.Env = append(os.Environ(), "HOME="+home, "TMPDIR="+home)
 	if monitor {
 		command.Env = append(command.Env, "DISABLE_OVERRIDE_ANDROID_VPN="+strconv.FormatBool(mode == "keep-vpn"))
 	}
@@ -552,9 +551,6 @@ func main() {
 		}
 		if !embedded && !bytes.Contains(output.Bytes(), []byte("adapter listening at: "+label)) {
 			panic(output.String())
-		}
-		if data, _ := os.ReadFile(fallback); len(data) > 0 {
-			panic(string(data))
 		}
 	}()
 	deadline := time.Now().Add(8 * time.Second)

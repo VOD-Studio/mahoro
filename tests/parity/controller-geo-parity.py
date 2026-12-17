@@ -7,7 +7,6 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from tempfile import TemporaryDirectory
 import runpy
 import socket
 from threading import Event
@@ -209,13 +208,10 @@ def main():
         for binary in (args.original, args.build):
             if not binary:
                 continue
-            with TemporaryDirectory(prefix="mahoro-geo-controller-") as directory:
-                fallback_log = Path(directory, "fallback.log")
-                env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}
-                for mode in ("dat", "mmdb"):
-                    for path in ROUTES:
-                        verify(binary, mode, path, panel, archive, primary, backup, env)
-                assert not fallback_log.exists() or not fallback_log.read_bytes(), binary
+            env = {}
+            for mode in ("dat", "mmdb"):
+                for path in ROUTES:
+                    verify(binary, mode, path, panel, archive, primary, backup, env)
     return 0
 
 

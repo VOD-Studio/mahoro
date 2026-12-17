@@ -78,8 +78,7 @@ def exercise(binary, parent_namespace, native):
     with base["network"](), tempfile.TemporaryDirectory(prefix="mahoro-tun-interface-") as directory:
         configure_ingress()
         baseline = policy()
-        fallback = Path(directory, "fallback.log")
-        env = {"PATH": directory, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {"PATH": directory, }
         disabled = config(mixed, enabled=False)
         with controller["daemon"](binary, json.dumps(disabled), ctl, mixed, env=env) as home:
             for phase, expectations, options in (
@@ -156,19 +155,16 @@ def exercise(binary, parent_namespace, native):
             tun["wait_for"](lambda: device() is None, "cleanup after filtered TUN startup")
         assert policy() == baseline
         record("startup-cleanup", baseline, (VETH, VETH, VETH))
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     baseline = None
     parent_namespace = str(Path("/proc/self/ns/net").readlink())
-    for kind, binary in (("reference", args.original), ("native", args.build),
-                         ("front-door", args.front_door)):
+    for kind, binary in (("reference", args.original), ("native", args.build)):
         if not binary:
             continue
         binary = str(Path(binary).resolve())

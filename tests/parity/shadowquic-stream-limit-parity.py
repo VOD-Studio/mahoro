@@ -32,20 +32,18 @@ def listener(probe, version, limit):
 
 def verify(binary, probe, version, value, limit):
     ctl, mixed = free_ports(2)
-    with listener(probe, version, limit) as (port, peer), tempfile.TemporaryDirectory() as directory:
+    with listener(probe, version, limit) as (port, peer), tempfile.TemporaryDirectory():
         node = {"name": "Peer", "type": "shadowquic", "server": LOOPBACK, "port": port,
                 "quic-versions": [version], "sni": "localhost", "username": USER, "password": PASSWORD}
         if value is not None:
             node["max-open-streams"] = value
         config = json.dumps({"mixed-port": mixed, "mode": "rule", "log-level": "warning",
                              "rules": ["MATCH,Peer"], "proxies": [node]})
-        fallback = Path(directory, "fallback.log")
-        with daemon(binary, config, ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+        with daemon(binary, config, ctl, mixed):
             assert request(ctl, "PUT", "/configs", {"payload": config})[0] == 204
             with tunnel(mixed, socks["target"](LOOPBACK, 8080)) as stream:
                 exchange_tcp(stream, wire["carrier"]["MESSAGE"])
                 assert peer.wait(timeout=5) == 0
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{binary}: {version} max-open-streams={value!r}, both peer stream limits {limit}, TCP echo passed",
           flush=True)
 
@@ -54,11 +52,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     parser.add_argument("--probe", default="target/quinn-proto-jls/debug/mahoro-shadowquic-carrier-probe")
     args = parser.parse_args()
     probe = str(Path(args.probe).resolve(strict=True))
-    binaries = [str(Path(path).resolve(strict=True)) for path in (args.original, args.build, args.front_door) if path]
+    binaries = [str(Path(path).resolve(strict=True)) for path in (args.original, args.build) if path]
     for binary in binaries:
         for version in ("v1", "v2"):
             for value, limit in ((None, 1024), (0, 1024), (2, 2), (-1, 0), ("-2", 0)):

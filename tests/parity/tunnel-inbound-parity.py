@@ -8,7 +8,6 @@ import runpy
 import socket
 import socketserver
 import struct
-import tempfile
 import time
 
 
@@ -265,7 +264,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     with ExitStack() as stack:
         tcp = [socketserver.ThreadingTCPServer((LOOPBACK, 0), TcpEcho) for _ in range(2)]
@@ -281,15 +279,6 @@ def main():
         exercise(args.build, tcp, udp)
         for service in services:
             exercise_services(args.build, service, tcp, udp)
-        if args.front_door:
-            directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-tunnel-"))
-            fallback = Path(directory, "fallback.jsonl")
-            exercise(args.front_door, tcp, udp, {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)})
-            for service in services:
-                exercise_services(
-                    args.front_door, service, tcp, udp, {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-                )
-            assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 
 if __name__ == "__main__":

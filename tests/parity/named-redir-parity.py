@@ -120,7 +120,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
     parser.add_argument("--build", type=Path, default=ROOT / "target/debug/mahoro")
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
     subprocess.run(["ip", "link", "set", "dev", "lo", "up"], check=True)
     nft("add table inet mahoro_redir\n"
@@ -129,15 +128,11 @@ def main():
     tcp6 = TcpEchoV6(("::1", 0), tunnel["TcpEcho"])
     tcp4.daemon_threads = tcp6.daemon_threads = True
     tcp4.tag, tcp6.tag = b"4", b"6"
-    with tempfile.TemporaryDirectory(prefix="mahoro-named-redir-") as directory, serving(tcp4), serving(tcp6):
-        fallback = Path(directory) / "fallback.jsonl"
+    with tempfile.TemporaryDirectory(prefix="mahoro-named-redir-"), serving(tcp4), serving(tcp6):
         binaries = [args.original, args.build]
-        if args.front_door:
-            binaries.append(args.front_door)
         for binary in binaries:
-            env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if binary == args.front_door else {}
+            env = {}
             exercise(binary.resolve(), tcp4.server_address, tcp6.server_address, env)
-            assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 
 if __name__ == "__main__":

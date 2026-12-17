@@ -24,7 +24,7 @@ LOOPBACK, SECRET, daemon, free_ports, request, serving = (
 )
 
 
-def verify(binary, probe, tcp, udp, wine, *, front_door=False):
+def verify(binary, probe, tcp, udp, wine):
     prefix = [wine] if wine else []
 
     def native_path(path):
@@ -54,8 +54,7 @@ def verify(binary, probe, tcp, udp, wine, *, front_door=False):
 
     count = 0
     with tempfile.TemporaryDirectory(prefix="mahoro-process-win-fallback-") as directory:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": native_path(fallback)} if front_door else None
+        env = None
         config_path = Path(directory, "config.yaml")
         uid_rule = "UID,0,REJECT"
         for fields, location in (
@@ -100,8 +99,6 @@ def verify(binary, probe, tcp, udp, wine, *, front_door=False):
                     assert status == 204, (status, data)
                     exchange(f"PATCH {mode} {find_mode}", rule, expected, listen=listen, udp_bind=any_address)
                     count += 2
-        if front_door:
-            assert not fallback.read_bytes()
     print(f"{binary}: passed {count} Windows process routing cases", flush=True)
 
 
@@ -109,7 +106,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, required=True)
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--wine", help="Wine executable for the Windows targets")
     args = parser.parse_args()
     with ExitStack() as stack:
@@ -123,9 +119,9 @@ def main():
         local = (LOOPBACK, 0)
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer(local, process["TcpEcho"])))
         udp = stack.enter_context(serving(socketserver.UDPServer(local, socks["Echo"])))
-        for binary, front_door in ((args.original, False), (args.build, False), (args.front_door, True)):
+        for binary in (args.original, args.build):
             if binary:
-                verify(binary.resolve(), probe, tcp, udp, args.wine, front_door=front_door)
+                verify(binary.resolve(), probe, tcp, udp, args.wine)
 
 
 if __name__ == "__main__":

@@ -115,7 +115,6 @@ def main():
     parser.add_argument("--cc", required=True, help="NDK clang wrapper for this guest CPU")
     parser.add_argument("--original", type=Path, required=True)
     parser.add_argument("--build", type=Path, required=True)
-    parser.add_argument("--front-door", type=Path, required=True)
     parser.add_argument("--suite", nargs="+", choices=SUITES, default=SUITES)
     args = parser.parse_args()
     device = Device(args.serial)
@@ -151,8 +150,7 @@ def main():
             run(install(path, name), "--test-threads=2")
         if "named" not in args.suite and not suites:
             return
-        paths = {"go": install(args.original, "reference"), "native": install(args.build, "mahoro"),
-                 "front": install(args.front_door, "mihomo")}
+        paths = {"go": install(args.original, "reference"), "native": install(args.build, "mahoro")}
         if "named" in args.suite:
             named = install(work / "named", "named")
             for flavor, binary in paths.items():
@@ -170,7 +168,7 @@ def main():
                 run(f"PYTHONHOME={base}", f"MAHORO_MIERU_CLOSE_PROBE={base / 'close'}",
                     base / "lib" / loader, "--library-path", base / "lib", base / "bin/python",
                     "-S", "-B", "-u", f"mieru-{suite}-parity.py", "--original", paths["go"],
-                    "--build", paths["native"], "--front-door", paths["front"])
+                    "--build", paths["native"])
 
 
 if __name__ == "__main__":

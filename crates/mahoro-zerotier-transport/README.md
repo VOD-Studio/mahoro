@@ -18,17 +18,14 @@ go -C reference/mihomo run -mod=readonly ../../rust/app-cases/fixtures/zerotier-
 bash rust/app-cases/fixtures/zerotier-transport-scope.sh | cmp - "$unit/tests/scope.jsonl"
 cargo test --locked --manifest-path "$unit/Cargo.toml"
 cargo clippy --locked --manifest-path "$unit/Cargo.toml" --all-targets -- -D warnings
-bash rust/app-cases/fixtures/zerotier-tcpfallback-gate.sh
 ```
 
-The temporary rust-anything bridge covers `HelloRecord` and `NewPolicy`.
 Go exposes no fields of Policy to its JSON encoder. The independent
 fixture therefore checks timed decisions and direct UDP recovery through
 the public methods. It also checks IPv4-only relay encoding, IPv6 reception,
 truncation and remaining input bytes. Each compact byte vector holds a
 hexadecimal prefix followed by the specified number of raw 0xa5 bytes.
-Following ADR-003, the socket and callback APIs use direct Rust integration
-tests and pinned Go probes. The generated cgo bridge stays outside production.
+The socket and callback APIs use Rust integration tests and pinned Go probes.
 
 The adapter injects interface discovery, socket policy and a node callback.
 Call `start` once. On shutdown, call `close` and then await `wait` outside

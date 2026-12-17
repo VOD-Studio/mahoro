@@ -190,7 +190,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ref", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
     parser.add_argument("--mahoro", type=Path, default=ROOT / "target/debug/mahoro")
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
     with ExitStack() as stack:
         endpoints = []
@@ -199,8 +198,7 @@ def main():
             server.fast = fast
             stack.enter_context(serving(server))
             endpoints.append(server)
-        for name, binary in (("mihomo", args.ref), ("mahoro", args.mahoro),
-                             ("front door", args.front_door)):
+        for name, binary in (("mihomo", args.ref), ("mahoro", args.mahoro)):
             if binary is not None:
                 exercise(str(binary.resolve()), endpoints)
                 exercise_retries(str(binary.resolve()))

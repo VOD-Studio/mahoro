@@ -4,7 +4,6 @@
 import argparse
 from contextlib import ExitStack, contextmanager
 import json
-import os
 from pathlib import Path
 import runpy
 import socketserver
@@ -78,8 +77,8 @@ def verify(original, candidate, receiving_side, expected, endpoints, executable,
     tcp, udp, health = endpoints
     ctl, mixed, client_ctl, client_mixed, port = named["free_ports"](5)
     log = work / f"{label}-{receiving_side}.log"
-    fallback = log.with_suffix(".fallback")
-    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    log.with_suffix(".fallback")
+    env = {}
     with ExitStack() as stack:
         server_config = {
             "mixed-port": mixed, "mode": "rule", "log-level": "warning",
@@ -107,7 +106,6 @@ def verify(original, candidate, receiving_side, expected, endpoints, executable,
         flows = named["wait_rows"](ctl, port, lambda rows: len(rows) == 2)
         assert {item["metadata"]["network"] for item in flows} == {"tcp", "udp"}, flows
         assert len({item["metadata"]["sourcePort"] for item in flows}) == 1, flows
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     send_fec = " with receiver send FEC disabled" if no_send_fec else ""
     print(f"{candidate} {receiving_side}{send_fec}: {expected} FEC original {missing}, "
           f"exact TCP and UoT v{version} passed", flush=True)
@@ -117,7 +115,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=Path("reference/mihomo/bin/mihomo"))
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--fixed-build", type=Path)
     parser.add_argument("--relay", type=Path)
     parser.add_argument("--receive-without-send-fec", action="store_true",
@@ -126,7 +123,6 @@ def main():
     if args.fixed_build and args.receive_without_send_fec:
         parser.error("--fixed-build requires the receiver to have FEC enabled")
     original = str(args.original.resolve())
-    os.environ.setdefault("RUST_ANYTHING_ORIGINAL", original)
     with tempfile.TemporaryDirectory(prefix="kcptun-adaptive-fec-") as directory, ExitStack() as stack:
         work = Path(directory)
         executable = args.relay.resolve() if args.relay else work / "fec-relay"
@@ -141,7 +137,7 @@ def main():
             stack.enter_context(named["serving"](socketserver.ThreadingTCPServer((LOOPBACK, 0), tcp_echo))),
         )
         candidates = [("go", args.original, "recovered"), ("native", args.build, "recovered"),
-                      ("front", args.front_door, "recovered"), ("fixed", args.fixed_build, "retransmitted")]
+                      ("fixed", args.fixed_build, "retransmitted")]
         for label, path, expectation in candidates:
             if path:
                 for receiving_side in ("server", "client"):

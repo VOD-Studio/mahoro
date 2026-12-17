@@ -120,24 +120,19 @@ def verify(binary, native):
     }
     with tempfile.TemporaryDirectory(prefix="mahoro-connect-replies-") as directory, serving(relay) as upstream:
         home = Path(directory)
-        fallback = home / "fallback.log"
-        with daemon(binary, config(mixed, upstream), ctl, mixed, home=home,
-                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+        with daemon(binary, config(mixed, upstream), ctl, mixed, home=home):
             for port, (case, _) in successes:
                 verify_success(ctl, mixed, port, case, native)
             for port, (_, _, error) in failures:
                 verify_rejection(mixed, port, error, home)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, required=True)
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
-    for label, binary in (("pinned", args.original), ("native", args.build),
-                          ("Front Door", args.front_door)):
+    for label, binary in (("pinned", args.original), ("native", args.build)):
         if binary:
             verify(binary.resolve(), label != "pinned")
             print(f"{label}: {len(SUCCESSES)} round trips and {len(FAILURES)} status diagnostics passed",

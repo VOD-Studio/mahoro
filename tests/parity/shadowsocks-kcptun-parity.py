@@ -150,7 +150,6 @@ def verify(binary, original, fixture, work, endpoints, label, routed, expires=Fa
                        "udp": True}],
     }
     peer_log = work / f"{label}-peer.log"
-    fallback = work / f"{label}-fallback.log"
     with ExitStack() as stack:
         stack.enter_context(daemon(original, json.dumps(relay), relay_ctl, relay_mixed))
         ready(relay_mixed, health)
@@ -174,8 +173,7 @@ def verify(binary, original, fixture, work, endpoints, label, routed, expires=Fa
             ready(hop_port, health)
         client_config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
                          "proxies": proxies, "rules": [f"DST-PORT,{health},DIRECT", "MATCH,kcptun"]}
-        stack.enter_context(daemon(binary, json.dumps(client_config), ctl, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(binary, json.dumps(client_config), ctl, mixed))
         ready(mixed, health)
 
         if expires:
@@ -195,7 +193,6 @@ def verify(binary, original, fixture, work, endpoints, label, routed, expires=Fa
                     assert socks["read"](replacement, 10) == b"still open"
             observed = [line for line in peer_log.read_text().splitlines() if line.startswith("OPEN ")]
             assert len(observed) == 2 and len(set(observed)) == carriers, observed
-            assert not fallback.exists() or not fallback.read_text().strip(), fallback.read_text()
             print(f"{binary}: {label} replaced and scavenged only the expired Kcptun carrier", flush=True)
             return
 
@@ -227,7 +224,6 @@ def verify(binary, original, fixture, work, endpoints, label, routed, expires=Fa
             assert any(entry["metadata"]["network"] == "udp" and
                        entry["metadata"]["destinationPort"] == str(relay_port)
                        for entry in (data["connections"] or [])), data
-        assert not fallback.exists() or not fallback.read_text().strip(), fallback.read_text()
     print(f"{binary}: {label} authenticated TCP, UoT and {carriers} Kcptun carrier(s)", flush=True)
 
 
@@ -252,13 +248,11 @@ def config_dispatch(binary, work, flavor):
                  "cipher": "aes-128-gcm", "password": PASSWORD, "plugin": "kcptun",
                  "plugin-opts": options}
         config = work / f"{flavor}-{index}.json"
-        fallback = config.with_suffix(".fallback")
         config.write_text(json.dumps({"proxies": [proxy], "rules": ["MATCH,kcptun"]}))
         result = subprocess.run([binary, "-d", work, "-f", config, "-t"], capture_output=True,
                                 text=True, timeout=5,
-                                env=os.environ | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)})
+                                env=os.environ)
         assert result.returncode == 0, result
-        assert not fallback.exists() or not fallback.read_text().strip(), (flavor, options)
     print(f"{binary}: {len(cases)} Kcptun configuration dispatch checks", flush=True)
 
 
@@ -266,7 +260,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=Path("reference/mihomo/bin/mihomo"))
     parser.add_argument("--build", type=Path, default=Path("target/debug/mahoro"))
-    parser.add_argument("--front", type=Path)
     parser.add_argument("--peer", type=Path)
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
@@ -274,8 +267,6 @@ def main():
     binaries = [("go", original)]
     if not args.reference_only:
         binaries.append(("rust", args.build.resolve()))
-    if args.front:
-        binaries.append(("front", args.front.resolve()))
     with ExitStack() as stack:
         work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="kcptun-parity-")))
         fixture = args.peer.resolve() if args.peer else work / "kcptun-peer"

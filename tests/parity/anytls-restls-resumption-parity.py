@@ -92,9 +92,8 @@ def verify(client, server, identity, tcp_port, udp_port, profile, protocol, carr
         else:
             node = anytls["node"]("Dedicated", capture_port, pin, **options, **{"disable-reuse": True})
         config = {"mixed-port": mixed, "mode": "rule", "proxies": [node], "rules": ["MATCH,Dedicated"]}
-        directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-anytls-restls-ticket-"))
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-anytls-restls-ticket-"))
+        env = {}
         stack.enter_context(daemon(server, json.dumps(relay), relay_ctl, relay_mixed, env=env))
         stack.enter_context(daemon(client, json.dumps(config), ctl, mixed, env=env))
         for controller, settings in ((relay_ctl, relay), (ctl, config)):
@@ -140,7 +139,6 @@ def verify(client, server, identity, tcp_port, udp_port, profile, protocol, carr
             exchange(payload)
         sessions = [cover.sessions.get(timeout=5) for _ in range(5)]
         hellos = [capture.hellos.get(timeout=5)[0] for _ in sessions]
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
 
     # Compare extension order and length, since the cover encrypts each ticket.
     def normalize(hello):
@@ -154,7 +152,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     parser.add_argument("--reference-only", action="store_true")
     parser.add_argument("--protocol", choices=("anytls", "trojan", "vmess", "vless"), default="anytls")
     parser.add_argument("--carrier", choices=("tcp", "ws", "httpupgrade"), default="tcp")
@@ -164,7 +161,7 @@ def main():
     original = str(Path(args.original).resolve())
     clients = [original]
     if not args.reference_only:
-        clients.extend(str(Path(binary).resolve()) for binary in (args.build, args.front_door) if binary)
+        clients.extend(str(Path(binary).resolve()) for binary in (args.build,) if binary)
     with ExitStack() as stack:
         identity = stack.enter_context(anytls["provider"]["loopback_certificate"](CERTIFICATE_NAME))
         echo = anytls["tcp"]["Echo"] if args.protocol == "anytls" else TrojanEcho

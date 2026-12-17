@@ -1,7 +1,7 @@
 // Compare non-Linux REDIR and unavailable TPROXY behavior. From reference/mihomo
 // run go test -c -o /tmp/transparent ../../tests/parity/transparent-platform-parity_test.go
 // (or set GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 when cross compiling).
-// Invoke the resulting test with -test.v -original <path> -build <path> -front-door <path>.
+// Invoke the resulting test with -test.v -original <path> -build <path>.
 // In a disposable FreeBSD guest with an active PF rdr rule, pass -redir-port 17839
 // -pf-source 127.0.0.2:17838 to check an actual redirect to 127.0.0.1:17839.
 package transparent_test
@@ -27,9 +27,9 @@ import (
 var (
 	original   = flag.String("original", "", "fixed Go daemon")
 	standalone = flag.String("build", "", "Rust daemon")
-	front      = flag.String("front-door", "", "Rust front door")
-	redirPort  = flag.Int("redir-port", 0, "fixed local REDIR port for a preconfigured PF rule")
-	pfSource   = flag.String("pf-source", "", "loopback endpoint redirected to the REDIR port")
+
+	redirPort = flag.Int("redir-port", 0, "fixed local REDIR port for a preconfigured PF rule")
+	pfSource  = flag.String("pf-source", "", "loopback endpoint redirected to the REDIR port")
 )
 
 func unusedPorts(t *testing.T, count int) []int {
@@ -88,9 +88,9 @@ rules: ["MATCH,REJECT"]
 	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
-	journal := filepath.Join(home, "fallback.log")
+
 	cmd := exec.Command(binary, "-d", home, "-f", path)
-	cmd.Env = append(os.Environ(), "RUST_ANYTHING_FALLBACK_LOG="+journal)
+
 	var output bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &output, &output
 	if err := cmd.Start(); err != nil {
@@ -102,9 +102,7 @@ rules: ["MATCH,REJECT"]
 		if t.Failed() {
 			t.Log(output.String())
 		}
-		if data, err := os.ReadFile(journal); len(data) != 0 || (err != nil && !os.IsNotExist(err)) {
-			t.Errorf("unexpected fallback: %q %v", data, err)
-		}
+
 	}()
 	client := http.Client{Timeout: 3 * time.Second}
 	defer client.CloseIdleConnections()
@@ -193,7 +191,7 @@ func TestTransparent(t *testing.T) {
 	if *original == "" {
 		t.Fatal("missing -original")
 	}
-	for _, item := range []struct{ name, path string }{{"reference", *original}, {"standalone", *standalone}, {"front", *front}} {
+	for _, item := range []struct{ name, path string }{{"reference", *original}, {"standalone", *standalone}} {
 		if item.path != "" {
 			t.Run(item.name, func(t *testing.T) { verify(t, item.path) })
 		}

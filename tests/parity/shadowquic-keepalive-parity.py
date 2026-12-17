@@ -8,7 +8,6 @@ import json
 from pathlib import Path
 import runpy
 import socketserver
-import tempfile
 import time
 
 CASES = Path(__file__).resolve().parent
@@ -49,36 +48,32 @@ def pair(binary, original, version, *, before, short_idle):
                     "sni": "localhost", "keep-alive-interval": interval}
             config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
                       "rules": ["MATCH,Peer"], "proxies": [node]}
-            with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-keepalive-") as directory:
-                log = Path(directory, "fallback.log")
-                with daemon(binary, json.dumps(config), ctl, mixed,
-                            env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}):
-                    assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
-                    existing = routes(server_ctl, target)
-                    with tunnel(mixed, addresses) as held:
-                        exchange_tcp(held, b"before negotiated idle")
-                        opened = routes(server_ctl, target)
-                        ports = [port for key, port in opened.items() if key not in existing]
-                        assert len(ports) == 1, opened
-                        time.sleep(2.0 if short_idle else 7.4)
-                        if survives:
-                            exchange_tcp(held, b"continued on the held stream")
-                            with tunnel(mixed, addresses) as subsequent:
-                                exchange_tcp(subsequent, b"new stream without changing the profile")
-                                updated = routes(server_ctl, target)
-                                new_ports = [port for key, port in updated.items() if key not in opened]
-                                assert new_ports == ports, (interval, new_ports, ports)
-                        else:
-                            held.settimeout(6 if short_idle else 1)
-                            try:
-                                held.sendall(b"past the negotiated idle deadline")
-                                assert held.recv(1) == b""
-                            except (ConnectionResetError, BrokenPipeError):
-                                pass
-                            except TimeoutError:
-                                if short_idle:
-                                    raise
-                assert not log.exists() or not log.read_bytes(), log
+            with daemon(binary, json.dumps(config), ctl, mixed):
+                assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
+                existing = routes(server_ctl, target)
+                with tunnel(mixed, addresses) as held:
+                    exchange_tcp(held, b"before negotiated idle")
+                    opened = routes(server_ctl, target)
+                    ports = [port for key, port in opened.items() if key not in existing]
+                    assert len(ports) == 1, opened
+                    time.sleep(2.0 if short_idle else 7.4)
+                    if survives:
+                        exchange_tcp(held, b"continued on the held stream")
+                        with tunnel(mixed, addresses) as subsequent:
+                            exchange_tcp(subsequent, b"new stream without changing the profile")
+                            updated = routes(server_ctl, target)
+                            new_ports = [port for key, port in updated.items() if key not in opened]
+                            assert new_ports == ports, (interval, new_ports, ports)
+                    else:
+                        held.settimeout(6 if short_idle else 1)
+                        try:
+                            held.sendall(b"past the negotiated idle deadline")
+                            assert held.recv(1) == b""
+                        except (ConnectionResetError, BrokenPipeError):
+                            pass
+                        except TimeoutError:
+                            if short_idle:
+                                raise
     if before:
         behavior = "affected keepalive kept the held stream" if short_idle else "unclamped keepalive lost the held stream"
     else:
@@ -91,14 +86,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--before", default="", help="optional affected native binary")
     parser.add_argument("--short-idle", action="store_true", help="test the peer timeout below the JLS floor")
     parser.add_argument("--skip-original-client", action="store_true")
     args = parser.parse_args()
     original = str(Path(args.original).resolve(strict=True))
     candidates = tuple(str(Path(path).resolve(strict=True))
-                       for path in (args.build, args.front_door) if path)
+                       for path in (args.build,) if path)
     binaries = candidates if args.skip_original_client else (original, *candidates)
     plans = [(binary, False) for binary in binaries]
     if args.before:

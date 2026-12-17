@@ -10,7 +10,6 @@ import runpy
 import socket
 import socketserver
 import struct
-import tempfile
 
 
 CASES = Path(__file__).resolve().parent
@@ -141,46 +140,42 @@ def exercise(binary, tcp_port, udp_port):
               "listeners": [listener], "rules": ["IN-USER,Alice,DIRECT", "IN-USER,Bob,DIRECT", "MATCH,REJECT"]}
     tcp_target = b"\x01" + socket.inet_aton(LOOPBACK) + struct.pack("!H", tcp_port)
     udp_addr = socket.inet_aton(LOOPBACK) + struct.pack("!H", udp_port)
-    with tempfile.TemporaryDirectory(prefix="mahoro-anytls-inbound-") as directory:
-        fallback = Path(directory, "fallback.log")
-        with daemon(binary, json.dumps(config), controller, mixed,
-                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            # The controller can listen before the initial forwarding config is active.
+    with daemon(binary, json.dumps(config), controller, mixed):
+        # The controller can listen before the initial forwarding config is active.
+        status, _, result = request(controller, "PUT", "/configs", {"payload": json.dumps(config)})
+        assert status == 204, result
+        expect_rejected(inbound, "wrong", tcp_target)
+        expect_authentication_boundaries(inbound, tcp_target)
+        with connect(inbound) as wire:
+            open_stream(wire, 1, tcp_target, b"TCP before reload", password="before")
+            assert expect_data(wire, 1, GREETING + b"TCP before reload", initial=True) == PADDING.encode()
+            expect_metadata(controller, wire, name, "Alice", "tcp", inbound)
+
+            # Legacy UDP framing encodes IPv4 as family 0. Connected v2 omits the frame address.
+            for version, begin, frame_addr in (
+                ("", b"", b"\0" + udp_addr),
+                ("v2.", b"\x01\x01" + udp_addr, b""),
+            ):
+                with connect(inbound) as datagram:
+                    payload = b"UDP through AnyTLS"
+                    frame = frame_addr + struct.pack("!H", len(payload)) + payload
+                    target = address(f"sp.{version}udp-over-tcp.arpa", 0)
+                    open_stream(datagram, 1, target, begin + frame, password="750")
+                    expect_data(datagram, 1, frame, initial=True)
+                    expect_metadata(controller, datagram, name, "Bob", "udp", inbound)
+
+            config["listeners"] = [listener | {"users": {"Alice": "after", "Bob": 750}}]
             status, _, result = request(controller, "PUT", "/configs", {"payload": json.dumps(config)})
             assert status == 204, result
-            expect_rejected(inbound, "wrong", tcp_target)
-            expect_authentication_boundaries(inbound, tcp_target)
-            with connect(inbound) as wire:
-                open_stream(wire, 1, tcp_target, b"TCP before reload", password="before")
-                assert expect_data(wire, 1, GREETING + b"TCP before reload", initial=True) == PADDING.encode()
-                expect_metadata(controller, wire, name, "Alice", "tcp", inbound)
-
-                # Legacy UDP framing encodes IPv4 as family 0. Connected v2 omits the frame address.
-                for version, begin, frame_addr in (
-                    ("", b"", b"\0" + udp_addr),
-                    ("v2.", b"\x01\x01" + udp_addr, b""),
-                ):
-                    with connect(inbound) as datagram:
-                        payload = b"UDP through AnyTLS"
-                        frame = frame_addr + struct.pack("!H", len(payload)) + payload
-                        target = address(f"sp.{version}udp-over-tcp.arpa", 0)
-                        open_stream(datagram, 1, target, begin + frame, password="750")
-                        expect_data(datagram, 1, frame, initial=True)
-                        expect_metadata(controller, datagram, name, "Bob", "udp", inbound)
-
-                config["listeners"] = [listener | {"users": {"Alice": "after", "Bob": 750}}]
-                status, _, result = request(controller, "PUT", "/configs", {"payload": json.dumps(config)})
-                assert status == 204, result
-                wire.sendall(record(DATA, 1, b"retained stream"))
-                expect_data(wire, 1, b"retained stream")
-                open_stream(wire, 2, tcp_target, b"retained authenticated carrier")
-                expect_data(wire, 2, GREETING + b"retained authenticated carrier", initial=True)
-                expect_rejected(inbound, "before", tcp_target)
-                with connect(inbound) as replacement:
-                    open_stream(replacement, 1, tcp_target, b"fresh credentials", password="after")
-                    expect_data(replacement, 1, GREETING + b"fresh credentials", initial=True)
-                    expect_metadata(controller, replacement, name, "Alice", "tcp", inbound)
-            assert not fallback.exists() or not fallback.read_bytes(), fallback
+            wire.sendall(record(DATA, 1, b"retained stream"))
+            expect_data(wire, 1, b"retained stream")
+            open_stream(wire, 2, tcp_target, b"retained authenticated carrier")
+            expect_data(wire, 2, GREETING + b"retained authenticated carrier", initial=True)
+            expect_rejected(inbound, "before", tcp_target)
+            with connect(inbound) as replacement:
+                open_stream(replacement, 1, tcp_target, b"fresh credentials", password="after")
+                expect_data(replacement, 1, GREETING + b"fresh credentials", initial=True)
+                expect_metadata(controller, replacement, name, "Alice", "tcp", inbound)
     print(f"{binary}: named users, padding negotiation, legacy and v2 UDP, rejection and reload passed", flush=True)
 
 
@@ -188,7 +183,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     parser.add_argument("--ech", action="store_true", help="include inbound ECH with ECH-enabled binaries")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
@@ -203,7 +197,7 @@ def main():
         echo = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
         echo_v6 = stack.enter_context(serving(udp["EchoV6"](("::1", 0), udp["Echo"])))
         datagram_echo = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), DatagramEcho)))
-        for path in (original, args.build, args.front_door):
+        for path in (original, args.build):
             if path:
                 binary = str(Path(path).resolve())
                 exercise(binary, first, datagram_echo)

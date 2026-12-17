@@ -50,8 +50,7 @@ def exercise(binary, probe, cert, key):
         root = Path(directory, "site ü")
         root.mkdir()
         (root / "page.txt").write_text("recovered")
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
 
         def config(mask, **extras):
             return json.dumps(base | {"listeners": [listener | {"masquerade": mask} | extras]})
@@ -103,7 +102,6 @@ def exercise(binary, probe, cert, key):
             live("http://127.0.0.1:99999", 502, b"")
             live("http://127.0.0.1:1/abc?raw=%zz", 502, b"")
             live(root.as_uri(), 200, b"recovered")
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: {len(errors)} rejected listener starts, startup and seven live HTTP/3 reloads", flush=True)
     return errors
 
@@ -112,7 +110,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     parser.add_argument("--peer")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-hy2-mask-files-") as directory:
@@ -124,7 +121,7 @@ def main():
             subprocess.run(["go", "build", "-mod=readonly", "-o", peer, CASES.parent / "fixtures/hysteria-udp-peer.go"],
                            cwd=CASES.parents[1] / "reference/mihomo", check=True)
         expected = exercise(str(Path(args.original).resolve(strict=True)), peer, cert, key)
-        for path in filter(None, (args.build, args.front_door)):
+        for path in filter(None, (args.build,)):
             actual = exercise(str(Path(path).resolve(strict=True)), peer, cert, key)
             for want, got in zip(expected, actual, strict=True):
                 assert want == got, (path, want, got)

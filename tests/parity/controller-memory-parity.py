@@ -18,7 +18,7 @@ PREFIX = (
 )
 
 
-def exercise(binary, home, fallback):
+def exercise(binary, home):
     proc = home / "proc"
     port, mixed = controller["free_ports"](2)
     page_size = os.sysconf("SC_PAGE_SIZE")
@@ -26,7 +26,7 @@ def exercise(binary, home, fallback):
         str(binary.resolve()),
         f"mixed-port: {mixed}\nlog-level: warning\n",
         port, mixed, home=home, prefix=PREFIX,
-        env={"HOST_PROC": str(proc), "RUST_ANYTHING_FALLBACK_LOG": str(fallback)},
+        env={"HOST_PROC": str(proc), },
     ):
         statm, = proc.glob("*/statm")
         with controller["websocket"](port, f"/memory?{controller['TOKEN_QUERY']}") as receive:
@@ -46,11 +46,11 @@ def exercise(binary, home, fallback):
     print(f"{binary}: process memory 5/5")
 
 
-def native_sample(binary, home, fallback):
+def native_sample(binary, home):
     port, mixed = controller["free_ports"](2)
     with controller["daemon"](
         str(binary.resolve()), f"mixed-port: {mixed}\nlog-level: warning\n",
-        port, mixed, home=home, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)},
+        port, mixed, home=home,
     ):
         with controller["websocket"](port, f"/memory?{controller['TOKEN_QUERY']}") as receive:
             assert receive() == {"inuse": 0, "oslimit": 0}
@@ -65,20 +65,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
     parser.add_argument("--build", type=Path, default=ROOT / "target/debug/mahoro")
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--native", action="store_true", help="use real OS memory samples")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-memory-parity-") as directory:
         root = Path(directory)
-        fallback = root / "fallback.log"
-        for label, binary in (("original", options.original), ("build", options.build),
-                              ("front-door", options.front_door)):
+        for label, binary in (("original", options.original), ("build", options.build)):
             if binary is not None:
                 home = root / label
                 home.mkdir()
-                (native_sample if options.native else exercise)(binary, home, fallback)
-        if options.front_door:
-            assert not fallback.exists() or fallback.stat().st_size == 0
+                (native_sample if options.native else exercise)(binary, home)
 
 
 if __name__ == "__main__":

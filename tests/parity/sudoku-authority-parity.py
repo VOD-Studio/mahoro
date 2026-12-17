@@ -145,10 +145,9 @@ def check(binary, executable, directory, backend, tcp_port, certificates, mapped
     scope = next((name for _, name in socket.if_nameindex() if name in ("lo", "lo0")), "0")
     scoped_ip = f"::1%{scope}"
     ca, cert, key = certificates
-    fallback = directory / "fallback"
     env = carrier["PROXY_ENV"] | {
         "SSL_CERT_FILE": str(ca), "DISABLE_SYSTEM_CA": "false", "DISABLE_EMBED_CA": "true",
-        "RUST_ANYTHING_FALLBACK_LOG": str(fallback),
+
     }
     cases = [
         ("stream", "Bücher.Fixture.test", "xn--Bcher-kva.Fixture.test", "127.0.0.2", False),
@@ -166,14 +165,12 @@ def check(binary, executable, directory, backend, tcp_port, certificates, mapped
     mapped_env = env | {"SSL_CERT_FILE": str(mapped_ca)}
     check_http1(binary, backend, tcp_port, mapped_cases, mapped_cert, mapped_key, mapped_env)
     check_https_proxy(binary, backend, tcp_port, mapped_cert, mapped_key, mapped_env)
-    assert not fallback.exists() or not fallback.read_bytes(), fallback
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
-    parser.add_argument("--build", default="rust/app/target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
+    parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
@@ -199,7 +196,7 @@ def main():
         }
         stack.enter_context(daemon(original, json.dumps(server), ctl, mixed, env=carrier["PROXY_ENV"]))
         sudoku["wait_for_listener"](backend)
-        binaries = [original] if args.reference_only else [original, args.build, args.front_door]
+        binaries = [original] if args.reference_only else [original, args.build]
         for index, binary in enumerate(filter(None, binaries)):
             work = directory / str(index)
             work.mkdir()

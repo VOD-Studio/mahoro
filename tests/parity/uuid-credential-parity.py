@@ -100,24 +100,21 @@ def verify(client, relay, target, identity, *, text_on_relay=False):
     }
     server_body = json.dumps(relay_cfg, ensure_ascii=False)
     client_body = json.dumps(client_cfg, ensure_ascii=False)
-    with tempfile.TemporaryDirectory(prefix="mahoro-uuid-fallback-") as directory:
-        fallback = Path(directory, "fallback.jsonl")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with ExitStack() as stack:
-            stack.enter_context(daemon(relay, server_body, relay_ctl, relay_mixed, env=env))
-            stack.enter_context(daemon(client, client_body, client_ctl, mixed, env=env))
-            assert request(relay_ctl, "PUT", "/configs", {"payload": server_body})[0] == 204
-            assert request(client_ctl, "PUT", "/configs", {"payload": client_body})[0] == 204
-            for proxy in proxies:
-                name = proxy["name"]
-                assert request(client_ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
-                try:
-                    with tuic["socks_tcp"](mixed, LOOPBACK, target) as conn:
-                        tuic["tcp_echo"](conn, name.encode())
-                except (AssertionError, ConnectionError, TimeoutError) as error:
-                    configured = "relay" if text_on_relay else "client"
-                    raise AssertionError(f"{name}: credential on {configured}") from error
-        assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
+    env = {}
+    with ExitStack() as stack:
+        stack.enter_context(daemon(relay, server_body, relay_ctl, relay_mixed, env=env))
+        stack.enter_context(daemon(client, client_body, client_ctl, mixed, env=env))
+        assert request(relay_ctl, "PUT", "/configs", {"payload": server_body})[0] == 204
+        assert request(client_ctl, "PUT", "/configs", {"payload": client_body})[0] == 204
+        for proxy in proxies:
+            name = proxy["name"]
+            assert request(client_ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
+            try:
+                with tuic["socks_tcp"](mixed, LOOPBACK, target) as conn:
+                    tuic["tcp_echo"](conn, name.encode())
+            except (AssertionError, ConnectionError, TimeoutError) as error:
+                configured = "relay" if text_on_relay else "client"
+                raise AssertionError(f"{name}: credential on {configured}") from error
     print(f"{client} → {relay}: {len(proxies)} UUID credential roundtrips passed", flush=True)
 
 
@@ -125,7 +122,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
     with ExitStack() as stack:
@@ -137,7 +133,7 @@ def main():
         verify(args.original, args.original, target, identity)
         verify(args.original, args.original, target, identity, text_on_relay=True)
         if not args.reference_only:
-            for binary in (args.build, args.front_door):
+            for binary in (args.build,):
                 if binary:
                     verify(binary, args.original, target, identity)
                     verify(args.original, binary, target, identity, text_on_relay=True)

@@ -186,8 +186,7 @@ def verify(binary):
     base = {"mixed-port": mixed, "log-level": "warning", "rules": ["MATCH,DIRECT"]}
     count = 0
     with tempfile.TemporaryDirectory(prefix="mahoro-named-options-") as directory:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         with daemon(binary, json.dumps(base), ctl, mixed, env=env) as home:
             for protocol in ("trojan", "vmess", "vless", "anytls", "shadowsocks", "snell"):
                 listener = {"name": f"Fixture-{protocol}", "type": protocol, "port": port,
@@ -220,7 +219,6 @@ def verify(binary):
                     with socket.socket() as probe:
                         probe.settimeout(2)
                         assert probe.connect_ex((LOOPBACK, port)) != 0
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: {count} nested option cases through -t and /configs plus listener startup diagnostics passed", flush=True)
 
 
@@ -228,9 +226,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     args = parser.parse_args()
-    for path in (args.original, args.build, args.front_door):
+    for path in (args.original, args.build):
         if path:
             verify(str(Path(path).resolve(strict=True)))
 

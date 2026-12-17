@@ -120,48 +120,45 @@ listeners: {json.dumps(listeners)}
     cert, key = identity
     fixtures = {"server.pem": cert.read_bytes(), "server.key": key.read_bytes()}
     result = {}
-    with tempfile.TemporaryDirectory(prefix="mahoro-trojan-brutal-") as directory:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with daemon(binary, config, ctl, mixed, fixtures, env=env):
-            for carrier in CASES_BY_CARRIER:
-                name = "wss" if carrier == "upgrade" else carrier
-                port = ports.get(name, ports["raw"])
-                context = ssl._create_unverified_context() if name in ("tls", "wss") else None
-                with ExitStack() as connections:
-                    if carrier == "grpc":
-                        _, port = connections.enter_context(grpc["probe"](tools["grpc"], port, "Brutal", False, ""))
-                    if carrier in cipher_names:
-                        port = connections.enter_context(ss["raw_bridge"](tools["ss"], port, cipher_names[carrier],
-                                                                          ss["FRAME"]))
-                    wire = connections.enter_context(trojan["connect"](port, context))
-                    if name == "wss":
-                        ws["upgrade"](wire, "/bridge", framed=carrier != "upgrade")
-                        if carrier != "upgrade":
-                            wire = ws["WebSocket"](wire)
-                    if carrier.startswith("smux"):
-                        trojan["handshake"](wire, "local", target("0.0.0.0", 0), command=127)
-                        outer = smux["Session"](wire)
-                        outer.open(3, 1, sing["MUX_ADDRESS"])
-                        wire = Child(outer, 3)
-                    else:
-                        trojan["handshake"](wire, "local", sing["MUX_ADDRESS"])
-                        if carrier.startswith("nested"):
-                            wire.sendall(b"\0\0")
-                            outer = smux["Session"](wire)
-                            sing["open_stream"](outer, 3, 0, sing["MUX_ADDRESS"])
-                            wire = Child(outer, 3, status=True)
-                    if carrier.endswith("padded"):
-                        wire.sendall(b"\x01\x00\x01\x00\x01x")
-                        wire = sing["Padding"](wire)
-                    else:
+    env = {}
+    with daemon(binary, config, ctl, mixed, fixtures, env=env):
+        for carrier in CASES_BY_CARRIER:
+            name = "wss" if carrier == "upgrade" else carrier
+            port = ports.get(name, ports["raw"])
+            context = ssl._create_unverified_context() if name in ("tls", "wss") else None
+            with ExitStack() as connections:
+                if carrier == "grpc":
+                    _, port = connections.enter_context(grpc["probe"](tools["grpc"], port, "Brutal", False, ""))
+                if carrier in cipher_names:
+                    port = connections.enter_context(ss["raw_bridge"](tools["ss"], port, cipher_names[carrier],
+                                                                      ss["FRAME"]))
+                wire = connections.enter_context(trojan["connect"](port, context))
+                if name == "wss":
+                    ws["upgrade"](wire, "/bridge", framed=carrier != "upgrade")
+                    if carrier != "upgrade":
+                        wire = ws["WebSocket"](wire)
+                if carrier.startswith("smux"):
+                    trojan["handshake"](wire, "local", target("0.0.0.0", 0), command=127)
+                    outer = smux["Session"](wire)
+                    outer.open(3, 1, sing["MUX_ADDRESS"])
+                    wire = Child(outer, 3)
+                else:
+                    trojan["handshake"](wire, "local", sing["MUX_ADDRESS"])
+                    if carrier.startswith("nested"):
                         wire.sendall(b"\0\0")
-                    result[carrier] = exchange(smux["Session"](wire), tcp)
-                    if expected is None:
-                        verify_reference(carrier, result[carrier])
-                    else:
-                        assert result[carrier] == expected[carrier], (carrier, result[carrier], expected[carrier])
-        assert not fallback.exists() or not fallback.read_bytes(), binary
+                        outer = smux["Session"](wire)
+                        sing["open_stream"](outer, 3, 0, sing["MUX_ADDRESS"])
+                        wire = Child(outer, 3, status=True)
+                if carrier.endswith("padded"):
+                    wire.sendall(b"\x01\x00\x01\x00\x01x")
+                    wire = sing["Padding"](wire)
+                else:
+                    wire.sendall(b"\0\0")
+                result[carrier] = exchange(smux["Session"](wire), tcp)
+                if expected is None:
+                    verify_reference(carrier, result[carrier])
+                else:
+                    assert result[carrier] == expected[carrier], (carrier, result[carrier], expected[carrier])
     summary = "kernel rate configured" if isinstance(result["raw"], int) else "kernel rejection matched"
     print(f"{binary}: {len(result)} TCP Brutal carriers passed ({summary})", flush=True)
     return result
@@ -171,7 +168,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     with ExitStack() as stack:
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-brutal-probes-")))
@@ -186,7 +182,7 @@ def main():
         server.tag = b"T"
         tcp = stack.enter_context(serving(server))
         expected = exercise(str(Path(args.original).resolve()), tools, tcp, identity)
-        for binary in (args.build, args.front_door):
+        for binary in (args.build,):
             if binary:
                 exercise(str(Path(binary).resolve()), tools, tcp, identity, expected)
 

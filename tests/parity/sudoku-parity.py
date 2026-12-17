@@ -203,7 +203,7 @@ def check_validation(binary):
         for options, error in cases:
             fallback.unlink(missing_ok=True)
             config.write_text(json.dumps({"proxies": [base | options]}))
-            env = dict(os.environ, RUST_ANYTHING_FALLBACK_LOG=str(fallback))
+            env = dict(os.environ, )
             result = subprocess.run(
                 [binary, "-d", home, "-f", str(config), "-t"], timeout=10, check=False,
                 capture_output=True, text=True, env=env,
@@ -213,8 +213,6 @@ def check_validation(binary):
                 assert result.returncode == 0, (options, output)
             else:
                 assert result.returncode != 0 and error in output, (options, output)
-            if error is None:
-                assert not fallback.is_file() or not fallback.read_bytes(), output
 
 
 def connect_tcp(mixed, port, data=PAYLOAD, *, half_close=True):
@@ -330,9 +328,8 @@ def exercise(client_binary, listener_binary, original, tcp_port, udp_ports, fall
         "proxy-groups": [{"name": "Choose", "type": "select", "proxies": names}], "rules": ["MATCH,Choose"],
     })
     hop = json.dumps({"mixed-port": hop_mixed, "mode": "direct", "log-level": "warning"})
-    with tempfile.TemporaryDirectory(prefix="mahoro-sudoku-parity-") as home, ExitStack() as stack:
-        fallback = Path(home, "fallback")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with ExitStack() as stack:
+        env = {}
         stack.enter_context(daemon(listener_binary, relay, relay_ctl, relay_mixed, env=env))
         for port in ports:
             wait_for_listener(port)
@@ -387,8 +384,6 @@ def exercise(client_binary, listener_binary, original, tcp_port, udp_ports, fall
             assert request(ctl, "PUT", "/proxies/Choose", {"name": "raw-packed"})[0] == 204
             connect_tcp(mixed, tcp_port)
         print(f"{Path(client_binary).name} -> {Path(listener_binary).name}: credential reload passed", flush=True)
-
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
 
 
 def check_split_fallback(port, root, mode):
@@ -457,9 +452,8 @@ def check_split_httpmask(binary, listener_binary, tcp_port, udp_ports, fallback_
     )
     ctl, mixed, relay_ctl, relay_mixed, stream_one_port, *ports = free_ports(5 + len(variants))
     proxies, listeners, cases = [], [], []
-    with tempfile.TemporaryDirectory(prefix="mahoro-sudoku-split-") as home, ExitStack() as stack:
-        fallback = Path(home, "fallback")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with ExitStack() as stack:
+        env = {}
         for (name, mode, mux, reject_stream), port in zip(variants, ports, strict=True):
             root = f"cover-{name}"
             mask = {"mode": mode, "path-root": f"/{root}/"}
@@ -558,7 +552,6 @@ def check_split_httpmask(binary, listener_binary, tcp_port, udp_ports, fallback_
                 f"TCP, UDP, prefixed paths, {expected_sessions} TCP session(s){recovery} and fallback passed",
                 flush=True,
             )
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
 
 
 def check_websocket_tls(binary, listener_binary, tcp_port):
@@ -595,7 +588,7 @@ def check_websocket_tls(binary, listener_binary, tcp_port):
         ctx.set_servername_callback(record_sni)
         relay = TlsRelay(relay_port, ctx)
         tls_port = stack.enter_context(serving(relay))
-        env = {"SSL_CERT_FILE": str(ca), "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {"SSL_CERT_FILE": str(ca), }
         stack.enter_context(daemon(listener_binary, json.dumps(listener), relay_ctl, relay_mixed, env=env))
         wait_for_listener(relay_port)
         client = {
@@ -619,7 +612,6 @@ def check_websocket_tls(binary, listener_binary, tcp_port):
         relay.strip_early = True
         connect_tcp(mixed, tcp_port, half_close=False)
         relay.requests.get(timeout=3)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(
         f"{Path(binary).name} -> {Path(listener_binary).name}: "
         "Sudoku WSS trust, host/port override and handshake with and without early data passed",
@@ -630,8 +622,7 @@ def check_websocket_tls(binary, listener_binary, tcp_port):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
-    parser.add_argument("--build", default="rust/app/target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
+    parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--direction", choices=("outbound", "inbound", "both"), default="both")
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
@@ -647,7 +638,7 @@ def main():
         check_split_httpmask(original, original, tcp_peer, udp_ports, fallback)
         if args.reference_only:
             return
-        for path in (args.build, args.front_door):
+        for path in (args.build,):
             if not path:
                 continue
             binary = str(Path(path).resolve())

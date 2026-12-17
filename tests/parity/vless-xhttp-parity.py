@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare VLESS over XHTTP outbounds and named inbounds across mihomo, mahoro, and Front Door."""
+"""Compare VLESS over XHTTP outbounds and named inbounds across Mihomo and Mahoro."""
 
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -13,7 +13,6 @@ import ssl
 import subprocess
 import tempfile
 import threading
-import time
 
 
 CASES = Path(__file__).resolve().parent
@@ -36,7 +35,6 @@ socks_tcp = vision["socks_tcp"]
 tls_roundtrip = vision["tls_roundtrip"]
 plain_roundtrip = vision["plain_roundtrip"]
 xudp_roundtrip = vision["xudp_roundtrip"]
-check_fallback_empty = vision["check_fallback_empty"]
 bin_label = vision["bin_label"]
 make_sni_cert = reality["make_sni_cert"]
 generate_reality_keypair = reality["generate_reality_keypair"]
@@ -299,45 +297,38 @@ def run_pair(client_bin, server_bin, *, label, ports, cert, key, reality_keys, e
         "rules": [f"DOMAIN,{name}.test,{name}" for name in names] + ["MATCH,REJECT"],
     }
 
-    with tempfile.TemporaryDirectory(prefix="mahoro-vless-xhttp-") as tmp:
-        srv_fb = Path(tmp, "srv-fallback.log")
-        cli_fb = Path(tmp, "cli-fallback.log")
-        with (
-            daemon(server_bin, json.dumps(server), srv_ctl, srv_mixed,
-                   {"server.pem": cert.read_bytes(), "server.key": key.read_bytes()},
-                   env={"RUST_ANYTHING_FALLBACK_LOG": str(srv_fb)}),
-            daemon(client_bin, json.dumps(client), cli_ctl, cli_mixed, {},
-                   env={"RUST_ANYTHING_FALLBACK_LOG": str(cli_fb)}),
-        ):
-            failing = ("one-mismatch", "wrong-path", "wrong-host", "h3-no-tls", "h3-reality")
-            working = [name for name in names if name not in failing]
-            only = os.environ.get("XHTTP_ONLY")
-            if only:
-                working = [name for name in working if name in only.split(",")]
-            for name in working:
-                host = f"{name}.test"
-                try:
-                    small_roundtrip(cli_mixed, host, ports["plain"], f"hello-{name}".encode())
-                    plain_roundtrip(cli_mixed, host, ports["plain"])
-                    xudp_roundtrip(cli_mixed, host, ports["udp"], f"udp-{name}".encode())
-                except Exception as error:
-                    raise AssertionError(f"{label}: {name} failed: {error!r}") from error
-            for name in ("h2c-packet", "tls-up", "reality-split", "reuse-packet", "split-reuse-up",
-                         "h3-packet", "h3-up", "h3-split-h2"):
-                bulk_roundtrip(cli_mixed, f"{name}.test", ports["plain"], 3 * 1024 * 1024 + 7)
-            tls_roundtrip(cli_mixed, "tls-one.test", ports["tls13"], ports["inner_ca"],
-                          ssl.TLSVersion.TLSv1_3, 262144)
-            for _ in range(5):
-                small_roundtrip(cli_mixed, "reuse-up.test", ports["plain"], b"reused-connection")
-            for name in failing:
-                proxy_fails(cli_mixed, f"{name}.test", ports["plain"])
+    with (
+        daemon(server_bin, json.dumps(server), srv_ctl, srv_mixed,
+               {"server.pem": cert.read_bytes(), "server.key": key.read_bytes()}),
+        daemon(client_bin, json.dumps(client), cli_ctl, cli_mixed, {}),
+    ):
+        failing = ("one-mismatch", "wrong-path", "wrong-host", "h3-no-tls", "h3-reality")
+        working = [name for name in names if name not in failing]
+        only = os.environ.get("XHTTP_ONLY")
+        if only:
+            working = [name for name in working if name in only.split(",")]
+        for name in working:
+            host = f"{name}.test"
             try:
-                with socket.create_connection((LOOPBACK, p_bad), timeout=0.5):
-                    raise AssertionError("listener with an unsupported XHTTP mode was bound")
-            except OSError:
-                pass
-        check_fallback_empty(srv_fb, f"{label} server ({server_bin})")
-        check_fallback_empty(cli_fb, f"{label} client ({client_bin})")
+                small_roundtrip(cli_mixed, host, ports["plain"], f"hello-{name}".encode())
+                plain_roundtrip(cli_mixed, host, ports["plain"])
+                xudp_roundtrip(cli_mixed, host, ports["udp"], f"udp-{name}".encode())
+            except Exception as error:
+                raise AssertionError(f"{label}: {name} failed: {error!r}") from error
+        for name in ("h2c-packet", "tls-up", "reality-split", "reuse-packet", "split-reuse-up",
+                     "h3-packet", "h3-up", "h3-split-h2"):
+            bulk_roundtrip(cli_mixed, f"{name}.test", ports["plain"], 3 * 1024 * 1024 + 7)
+        tls_roundtrip(cli_mixed, "tls-one.test", ports["tls13"], ports["inner_ca"],
+                      ssl.TLSVersion.TLSv1_3, 262144)
+        for _ in range(5):
+            small_roundtrip(cli_mixed, "reuse-up.test", ports["plain"], b"reused-connection")
+        for name in failing:
+            proxy_fails(cli_mixed, f"{name}.test", ports["plain"])
+        try:
+            with socket.create_connection((LOOPBACK, p_bad), timeout=0.5):
+                raise AssertionError("listener with an unsupported XHTTP mode was bound")
+        except OSError:
+            pass
     print(f"PASS {label}", flush=True)
 
 
@@ -395,8 +386,7 @@ def exercise_config_validation(binaries, original):
             path = Path(tmp, f"{name}.yaml")
             path.write_text(json.dumps(config))
             for binary in binaries:
-                fallback = Path(tmp, f"{name}-{binary.name}.fb")
-                env = {**os.environ, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+                env = {**os.environ, }
                 result = subprocess.run([str(binary), "-d", tmp, "-f", str(path), "-t"],
                                         capture_output=True, text=True, env=env)
                 output = result.stdout + result.stderr
@@ -408,7 +398,6 @@ def exercise_config_validation(binaries, original):
                         messages[name] = error
                     else:
                         assert error == messages[name], (binary, name, messages[name], error)
-                check_fallback_empty(fallback, f"-t {name} ({binary})")
         listener = {
             "mixed-port": 0,
             "listeners": [{"name": "bad", "type": "vless", "listen": "127.0.0.1", "port": 12345,
@@ -418,12 +407,10 @@ def exercise_config_validation(binaries, original):
         path = Path(tmp, "listener.yaml")
         path.write_text(json.dumps(listener))
         for binary in binaries:
-            fallback = Path(tmp, f"listener-{binary.name}.fb")
-            env = {**os.environ, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+            env = {**os.environ, }
             result = subprocess.run([str(binary), "-d", tmp, "-f", str(path), "-t"],
                                     capture_output=True, text=True, env=env)
             assert result.returncode == 0, (binary, result.stdout, result.stderr)
-            check_fallback_empty(fallback, f"-t listener ({binary})")
     print(f"PASS config validation ({len(VALIDATION) + 1}x{len(binaries)})", flush=True)
     return messages
 
@@ -434,7 +421,7 @@ def main():
     parser.add_argument("--directions", default="ref-ref,bin-ref,ref-bin,bin-bin",
                         help="Comma-separated subset of ref-ref, bin-ref, ref-bin, bin-bin")
     parser.add_argument("--skip-validation", action="store_true")
-    parser.add_argument("binaries", nargs="+", help="Mahoro / Front Door binaries to test")
+    parser.add_argument("binaries", nargs="+", help="Mahoro binaries to test")
     args = parser.parse_args()
 
     original = Path(args.original).resolve()

@@ -107,11 +107,9 @@ def check(binary, executable, directory, backend, certs, trust, tcp_port, udp_po
         ignored.bind((LOOPBACK, 0))
         tls_port, event_path = stack.enter_context(relay(executable, directory, backend, cert, key))
         authority = f"{HOST}:{tls_port}"
-        fallback = directory / "fallback"
         env = {
             "DISABLE_SYSTEM_CA": str(trust == "configured").lower(),
-            "DISABLE_EMBED_CA": "true", "RUST_ANYTHING_FALLBACK_LOG": str(fallback),
-            "NO_PROXY": f"{HOST},{LOOPBACK}", "no_proxy": f"{HOST},{LOOPBACK}",
+            "DISABLE_EMBED_CA": "true", "NO_PROXY": f"{HOST},{LOOPBACK}", "no_proxy": f"{HOST},{LOOPBACK}",
         }
         proxies = [
             {"name": mode, "type": "sudoku", "server": LOOPBACK, "port": ignored.getsockname()[1],
@@ -136,7 +134,6 @@ def check(binary, executable, directory, backend, certs, trust, tcp_port, udp_po
             sudoku["connect_tcp"](mixed, tcp_port)
             sudoku["check_udp_path"](mixed, ctl, udp_ports, mode)
             observations(event_path, authority, mode)
-            assert not fallback.exists() or not fallback.read_bytes(), fallback
             print(f"{binary}: Sudoku {mode} TCP/UDP over HTTP/2 with {trust} CA and Host/port/SNI passed",
                   flush=True)
 
@@ -144,8 +141,7 @@ def check(binary, executable, directory, backend, certs, trust, tcp_port, udp_po
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
-    parser.add_argument("--build", default="rust/app/target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
+    parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
 
@@ -171,7 +167,7 @@ def main():
         original = str(Path(args.original).resolve())
         stack.enter_context(daemon(original, server, ctl, mixed))
         sudoku["wait_for_listener"](backend)
-        builds = [original] if args.reference_only else [original, args.build, args.front_door]
+        builds = [original] if args.reference_only else [original, args.build]
         for index, binary in enumerate(filter(None, builds)):
             for trust in ("system", "configured"):
                 case = directory / f"{index}-{trust}"

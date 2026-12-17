@@ -7,7 +7,6 @@ from pathlib import Path
 import runpy
 import socket
 import socketserver
-import tempfile
 import time
 
 
@@ -85,12 +84,9 @@ rules:
   - MATCH,DIRECT
 """
         try:
-            with tempfile.TemporaryDirectory(prefix="mahoro-sniffer-http2-") as directory:
-                fallback = Path(directory, "fallback.log")
-                env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-                with controller["daemon"](binary, config, ctl, mixed, env=env):
-                    exchange(ctl, mixed, target_port, chunks, trailing, sniffed)
-                assert not fallback.exists() or not fallback.read_bytes(), binary
+            env = {}
+            with controller["daemon"](binary, config, ctl, mixed, env=env):
+                exchange(ctl, mixed, target_port, chunks, trailing, sniffed)
         except Exception as error:
             raise AssertionError(f"{binary}: {name}") from error
     print(f"{binary}: {len(cases)} HTTP/2 sniffing cases passed")
@@ -128,14 +124,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     with ExitStack() as stack:
         serving = controller["serving"]
         echo = tcp["Echo"]
         port = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), echo)))
         stack.enter_context(serving(socketserver.ThreadingTCPServer((OTHER, port), echo)))
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary:
                 verify(str(Path(binary).resolve()), port)
 

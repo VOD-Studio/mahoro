@@ -190,20 +190,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
     parser.add_argument("--build", type=Path, default=ROOT / "target/debug/mahoro")
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
-    with tproxy["isolated_origins"]() as ports, tempfile.TemporaryDirectory(prefix="mahoro-iptables-") as directory:
+    with tproxy["isolated_origins"]() as ports, tempfile.TemporaryDirectory(prefix="mahoro-iptables-"):
         read_command("iptables", "-t", "mangle", "-N", "foreign-chain")
         read_command("iptables", "-t", "mangle", "-A", "foreign-chain", "-j", "RETURN")
-        fallback = Path(directory) / "fallback.jsonl"
         expected = record(args.original.resolve(), ports, {}, verify_rollback=False)
-        for binary in (args.build, args.front_door):
+        for binary in (args.build,):
             if binary:
-                env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if binary == args.front_door else {}
+                env = {}
                 actual = record(binary.resolve(), ports, env, verify_rollback=True)
                 for original, migrated in zip(expected, actual, strict=True):
                     assert migrated == original, (original, migrated)
-                assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 
 if __name__ == "__main__":

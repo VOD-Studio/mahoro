@@ -204,12 +204,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     with ExitStack() as stack:
-        work = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-proxy-dns-"))
-        fallback = Path(work, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-proxy-dns-"))
+        env = {}
         port = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), SocksRelay)))
         for addr in (LOOPBACK, PROXY, POLICY):
             if addr != LOOPBACK:
@@ -222,14 +220,12 @@ def main():
         assets.files = {"/sites.dat": policy_cases["geosite"]("CN", ("geo.relay.test",), tagged=("geo.relay.test",))}
         assets.downloads = Counter()
         stack.enter_context(serving(assets))
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary:
                 binary = str(Path(binary).resolve())
                 exercise(binary, port, upstreams, assets, env)
                 original = str(Path(args.original or "reference/mihomo/bin/mihomo").resolve())
                 exercise_shadowsocks(binary, original, upstreams, env)
-        if args.front_door:
-            assert not fallback.exists() or fallback.stat().st_size == 0
 
 
 if __name__ == "__main__":

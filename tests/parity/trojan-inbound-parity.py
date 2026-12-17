@@ -122,97 +122,93 @@ sub-rules:
     missing_cert = ssl.create_default_context(cafile=str(cert))
     plain_target = target(LOOPBACK, tcp)
     domain_target = target("trojan-target.test", tcp)
-    with tempfile.TemporaryDirectory(prefix="mahoro-trojan-inbound-") as directory:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with daemon(binary, body(listeners), ctl, mixed, fixtures, env=env) as home:
-            tunnel["check_config"](binary, home, body(listeners), env=env)
-            for invalid, error in (
-                (base | {"name": "bad"}, "'' has unset fields: users"),
-                (base | {"name": "bad", "users": [{"username": "missing-password"}]},
-                 "'users[0]' has unset fields: password"),
-                (base | {"name": "bad", "users": [], "allow-insecure": "other"},
-                 "'allow-insecure' expected type 'bool', got unconvertible type 'string'"),
-            ):
-                tunnel["check_config"](binary, home, body([invalid]), "listener 0: " + error, env=env)
-            tunnel["closed"](disabled)
+    env = {}
+    with daemon(binary, body(listeners), ctl, mixed, fixtures, env=env) as home:
+        tunnel["check_config"](binary, home, body(listeners), env=env)
+        for invalid, error in (
+            (base | {"name": "bad"}, "'' has unset fields: users"),
+            (base | {"name": "bad", "users": [{"username": "missing-password"}]},
+             "'users[0]' has unset fields: password"),
+            (base | {"name": "bad", "users": [], "allow-insecure": "other"},
+             "'allow-insecure' expected type 'bool', got unconvertible type 'string'"),
+        ):
+            tunnel["check_config"](binary, home, body([invalid]), "listener 0: " + error, env=env)
+        tunnel["closed"](disabled)
 
-            with connect(raw) as client:
-                handshake(client, "before", domain_target)
-                tcp_echo(client, b"T", b"authenticated TCP")
-                entry = expect_route(ctl, client, "tcp", "Local", "local", "ByUser", "InUser", "allowed")
-                assert entry["metadata"]["host"] == "trojan-target.test", entry
+        with connect(raw) as client:
+            handshake(client, "before", domain_target)
+            tcp_echo(client, b"T", b"authenticated TCP")
+            entry = expect_route(ctl, client, "tcp", "Local", "local", "ByUser", "InUser", "allowed")
+            assert entry["metadata"]["host"] == "trojan-target.test", entry
 
-                with connect(second) as association, connect(second) as other:
-                    first, followup = udp_ports
-                    handshake(association, "before", first, command=3)
-                    handshake(other, "before", first, command=3)
-                    source = udp(association, first, b"one", b"A")
-                    assert udp(association, first, b"", b"A") == source
-                    assert udp(association, followup, b"second target", b"B") == source
-                    assert udp(other, first, b"independent", b"A") != source
-                    tracked = expect_route(ctl, association, "udp", "Local", "local", "ByUser", "InUser", "allowed")
-                    assert (tracked["upload"], tracked["download"]) == (16, 25), tracked
-                    pending = datagram(first, b"after close")
-                    association.sendall(pending[:5])
-                    assert request(ctl, "DELETE", "/connections/" + tracked["id"])[0] == 204
-                    association.sendall(pending[5:])
-                    udp_reply(association, first, b"after close", b"A")
-                    renewed = expect_route(ctl, association, "udp", "Local", "local", "ByUser", "InUser", "allowed")
-                    assert renewed["id"] != tracked["id"], renewed
+            with connect(second) as association, connect(second) as other:
+                first, followup = udp_ports
+                handshake(association, "before", first, command=3)
+                handshake(other, "before", first, command=3)
+                source = udp(association, first, b"one", b"A")
+                assert udp(association, first, b"", b"A") == source
+                assert udp(association, followup, b"second target", b"B") == source
+                assert udp(other, first, b"independent", b"A") != source
+                tracked = expect_route(ctl, association, "udp", "Local", "local", "ByUser", "InUser", "allowed")
+                assert (tracked["upload"], tracked["download"]) == (16, 25), tracked
+                pending = datagram(first, b"after close")
+                association.sendall(pending[:5])
+                assert request(ctl, "DELETE", "/connections/" + tracked["id"])[0] == 204
+                association.sendall(pending[5:])
+                udp_reply(association, first, b"after close", b"A")
+                renewed = expect_route(ctl, association, "udp", "Local", "local", "ByUser", "InUser", "allowed")
+                assert renewed["id"] != tracked["id"], renewed
 
-                with connect(second) as retiring:
-                    handshake(retiring, "before", udp_ports[0], command=3)
-                    udp(retiring, udp_ports[0], b"retained route", b"A")
-                    started = time.monotonic()
-                    retained = expect_route(ctl, retiring, "udp", "Local", "local", "ByUser", "InUser", "allowed")
+            with connect(second) as retiring:
+                handshake(retiring, "before", udp_ports[0], command=3)
+                udp(retiring, udp_ports[0], b"retained route", b"A")
+                started = time.monotonic()
+                retained = expect_route(ctl, retiring, "udp", "Local", "local", "ByUser", "InUser", "allowed")
 
-                def still_tracked():
-                    status, _, info = request(ctl, "GET", "/connections")
-                    assert status == 200, info
-                    return any(row["id"] == retained["id"] for row in info["connections"] or [])
+            def still_tracked():
+                status, _, info = request(ctl, "GET", "/connections")
+                assert status == 200, info
+                return any(row["id"] == retained["id"] for row in info["connections"] or [])
 
-                time.sleep(0.15)
-                assert still_tracked(), retained
-                if not verify_expiry:
-                    assert request(ctl, "DELETE", "/connections/" + retained["id"])[0] == 204
-                    assert not still_tracked()
+            time.sleep(0.15)
+            assert still_tracked(), retained
+            if not verify_expiry:
+                assert request(ctl, "DELETE", "/connections/" + retained["id"])[0] == 204
+                assert not still_tracked()
 
-                for password in ("anonymous", "wrong", "secret"):
-                    with connect(raw) as denied:
-                        handshake(denied, password, plain_target)
-                        expect_closed(denied)
+            for password in ("anonymous", "wrong", "secret"):
+                with connect(raw) as denied:
+                    handshake(denied, password, plain_target)
+                    expect_closed(denied)
 
-                with connect(secure, client_context) as protected:
-                    handshake(protected, "anonymous", plain_target)
-                    tcp_echo(protected, b"T", b"mutually authenticated TLS")
-                    expect_route(ctl, protected, "tcp", "TLS", "", "Forced", "", proxy="Forced")
+            with connect(secure, client_context) as protected:
+                handshake(protected, "anonymous", plain_target)
+                tcp_echo(protected, b"T", b"mutually authenticated TLS")
+                expect_route(ctl, protected, "tcp", "TLS", "", "Forced", "", proxy="Forced")
 
-                try:
-                    with connect(secure, missing_cert) as denied:
-                        handshake(denied, "before", plain_target)
-                        expect_closed(denied)
-                except ssl.SSLError:
-                    pass
+            try:
+                with connect(secure, missing_cert) as denied:
+                    handshake(denied, "before", plain_target)
+                    expect_closed(denied)
+            except ssl.SSLError:
+                pass
 
-                changed = [listeners[0] | {"users": [{"username": "local", "password": "after"}]}] + listeners[1:]
-                assert request(ctl, "PUT", "/configs", {"payload": body(changed)})[0] == 204
-                tcp_echo(client, b"T", b"existing session")
-                with connect(second) as stale:
-                    handshake(stale, "before", plain_target)
-                    expect_closed(stale)
-                with connect(second) as fresh:
-                    handshake(fresh, "after", plain_target)
-                    tcp_echo(fresh, b"T", b"updated credentials")
+            changed = [listeners[0] | {"users": [{"username": "local", "password": "after"}]}] + listeners[1:]
+            assert request(ctl, "PUT", "/configs", {"payload": body(changed)})[0] == 204
+            tcp_echo(client, b"T", b"existing session")
+            with connect(second) as stale:
+                handshake(stale, "before", plain_target)
+                expect_closed(stale)
+            with connect(second) as fresh:
+                handshake(fresh, "after", plain_target)
+                tcp_echo(fresh, b"T", b"updated credentials")
 
-            if verify_expiry:
-                while still_tracked() and time.monotonic() - started < 65:
-                    time.sleep(0.5)
-                elapsed = time.monotonic() - started
-                assert 59 <= elapsed < 65 and not still_tracked(), (elapsed, retained)
-                print(f"{binary}: UDP idle expiry after {elapsed:.1f}s", flush=True)
-
-        assert not fallback.exists() or not fallback.read_bytes(), binary
+        if verify_expiry:
+            while still_tracked() and time.monotonic() - started < 65:
+                time.sleep(0.5)
+            elapsed = time.monotonic() - started
+            assert 59 <= elapsed < 65 and not still_tracked(), (elapsed, retained)
+            print(f"{binary}: UDP idle expiry after {elapsed:.1f}s", flush=True)
     print(f"{binary}: Trojan inbound TCP, UDP, routing, authentication, mTLS and reload passed", flush=True)
 
 
@@ -220,7 +216,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--verify-expiry", action="store_true", help="wait for the UDP association's idle timeout")
     args = parser.parse_args()
     with ExitStack() as stack:
@@ -235,7 +230,7 @@ def main():
             server = socketserver.UDPServer((LOOPBACK, 0), tunnel["UdpEcho"])
             server.tag = tag
             udp_targets.append(stack.enter_context(serving(server)))
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary:
                 exercise(str(Path(binary).resolve()), tcp,
                          [target(LOOPBACK, endpoint) for endpoint in udp_targets],

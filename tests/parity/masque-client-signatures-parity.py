@@ -24,8 +24,7 @@ def wait_for_text(log, marker, relay):
 
 def exercise(binary, h2, directory):
     server = h2["identity"](directory, "relay", "P-256")
-    fallback = directory / "fallback.log"
-    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    env = {}
     cases = (
         ("P-256", "SHA384", "0503"),
         ("P-256", "SHA512", "0603"),
@@ -63,7 +62,6 @@ def exercise(binary, h2, directory):
         pattern = rf"CertificateVerify, Length=\d+\s+Signature Algorithm: [^\n]+\(0x{wire_scheme}\)"
         assert re.search(pattern, wire), wire
         print(f"{binary}: TLS 1.2 client {curve} with {digest} passed", flush=True)
-    assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
 
 
 def main():

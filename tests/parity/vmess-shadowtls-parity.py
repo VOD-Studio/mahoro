@@ -129,65 +129,61 @@ def exercise(client, server, covers, client_identity, tcp, origin, protocol="vme
     })
     files = {"server.pem": cert.read_bytes(), "server.key": key.read_bytes()}
     client_files = {"client.pem": client_cert.read_bytes(), "client.key": client_key.read_bytes()}
-    with tempfile.TemporaryDirectory(prefix="mahoro-vmess-shadowtls-") as home:
-        fallback = Path(home, "fallback")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with (daemon(server, relay, ctl, mixed, files, env=env),
-              daemon(client, outgoing, client_ctl, client_mixed, client_files, env=env)):
-            for version, carrier, cover in cases:
-                name = f"V{version}-{carrier}"
-                assert request(client_ctl, "PUT", "/proxies/Route", {"name": name})[0] == 204
-                with mux["grpc"]["tunnel"](client_mixed, tcp, b"TCP over ShadowTLS"), ExitStack() as clients:
-                    channel = udp["start_client"](clients, seconds=5)
-                    udp["exchange"](channel, client_mixed, udp["target"](LOOPBACK, origin), b"ShadowTLS UDP")
-                    vmess["inspect"](ctl, "tcp", name, "inside", tcp, protocol.capitalize())
-                    vmess["inspect"](ctl, "udp", name, "inside", origin, protocol.capitalize())
-                assert request(ctl, "DELETE", "/connections")[0] == 204
-                tls = "TLSv1.3" if cover in ("modern", "v2-modern") else "TLSv1.2"
-                for _ in range(1 if carrier == "gRPC" else 2):
-                    observed = covers[cover].observed.get(timeout=5)
-                    assert observed[0] == tls and observed[2] == (cover == "mutual"), observed
-                    expected_alpn = {"TCP": "h2", "WebSocket": "http/1.1",
-                                     "HTTPUpgrade": "http/1.1", "gRPC": "h2"}.get(carrier)
-                    if expected_alpn is not None:
-                        assert observed[1] == expected_alpn, (name, observed)
-                print(f"{client} -> {server}: {name} TCP and UDP passed", flush=True)
+    env = {}
+    with (daemon(server, relay, ctl, mixed, files, env=env),
+          daemon(client, outgoing, client_ctl, client_mixed, client_files, env=env)):
+        for version, carrier, cover in cases:
+            name = f"V{version}-{carrier}"
+            assert request(client_ctl, "PUT", "/proxies/Route", {"name": name})[0] == 204
+            with mux["grpc"]["tunnel"](client_mixed, tcp, b"TCP over ShadowTLS"), ExitStack() as clients:
+                channel = udp["start_client"](clients, seconds=5)
+                udp["exchange"](channel, client_mixed, udp["target"](LOOPBACK, origin), b"ShadowTLS UDP")
+                vmess["inspect"](ctl, "tcp", name, "inside", tcp, protocol.capitalize())
+                vmess["inspect"](ctl, "udp", name, "inside", origin, protocol.capitalize())
+            assert request(ctl, "DELETE", "/connections")[0] == 204
+            tls = "TLSv1.3" if cover in ("modern", "v2-modern") else "TLSv1.2"
+            for _ in range(1 if carrier == "gRPC" else 2):
+                observed = covers[cover].observed.get(timeout=5)
+                assert observed[0] == tls and observed[2] == (cover == "mutual"), observed
+                expected_alpn = {"TCP": "h2", "WebSocket": "http/1.1",
+                                 "HTTPUpgrade": "http/1.1", "gRPC": "h2"}.get(carrier)
+                if expected_alpn is not None:
+                    assert observed[1] == expected_alpn, (name, observed)
+            print(f"{client} -> {server}: {name} TCP and UDP passed", flush=True)
 
-            for name in ("WrongInner", "WrongOuter"):
-                covers["modern"].client_hello.clear()
-                assert request(client_ctl, "PUT", "/proxies/Route", {"name": name})[0] == 204
-                vmess["brutal"]["failed_tunnel"](client_mixed, tcp)
-                assert covers["modern"].client_hello.wait(3), name
-                if name == "WrongInner":
-                    assert covers["modern"].observed.get(timeout=5)[0] == "TLSv1.3"
-            with suppress(queue.Empty):
-                while True:
-                    covers["modern"].observed.get_nowait()
-            assert not vmess["flows"](ctl)
-            shadow["trojan"]["tunnel"]["closed"](conflict)
-            print(f"{client} -> {server}: credential and listener conflicts passed", flush=True)
+        for name in ("WrongInner", "WrongOuter"):
+            covers["modern"].client_hello.clear()
+            assert request(client_ctl, "PUT", "/proxies/Route", {"name": name})[0] == 204
+            vmess["brutal"]["failed_tunnel"](client_mixed, tcp)
+            assert covers["modern"].client_hello.wait(3), name
+            if name == "WrongInner":
+                assert covers["modern"].observed.get(timeout=5)[0] == "TLSv1.3"
+        with suppress(queue.Empty):
+            while True:
+                covers["modern"].observed.get_nowait()
+        assert not vmess["flows"](ctl)
+        shadow["trojan"]["tunnel"]["closed"](conflict)
+        print(f"{client} -> {server}: credential and listener conflicts passed", flush=True)
 
-            context = ssl._create_unverified_context()
-            with (socket.create_connection((LOOPBACK, v3["port"]), timeout=5) as raw,
-                  context.wrap_socket(raw, server_hostname="mapped.test") as stream):
-                stream.sendall(b"plain TLS")
-                assert shadow["read"](stream, 9) == b"plain TLS"
-            assert covers["modern"].observed.get(timeout=5)[0] == "TLSv1.3"
-            print(f"{server}: SNI-selected ordinary TLS fallback passed", flush=True)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
+        context = ssl._create_unverified_context()
+        with (socket.create_connection((LOOPBACK, v3["port"]), timeout=5) as raw,
+              context.wrap_socket(raw, server_hostname="mapped.test") as stream):
+            stream.sendall(b"plain TLS")
+            assert shadow["read"](stream, 9) == b"plain TLS"
+        assert covers["modern"].observed.get(timeout=5)[0] == "TLSv1.3"
+        print(f"{server}: SNI-selected ordinary TLS fallback passed", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--protocol", choices=("vmess", "vless"), default="vmess")
     parser.add_argument("--inbound-only", action="store_true", help="use only the pinned outbound")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     if args.protocol == "vmess":
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary:
                 check_configs(str(Path(binary).resolve()))
     with ExitStack() as stack:
@@ -210,7 +206,7 @@ def main():
         origin = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
         case = covers, client_identity, tcp, origin, args.protocol
         exercise(original, original, *case)
-        for binary in (args.build, args.front_door):
+        for binary in (args.build,):
             if binary:
                 native = str(Path(binary).resolve())
                 exercise(original, native, *case)

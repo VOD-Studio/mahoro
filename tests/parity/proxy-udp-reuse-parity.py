@@ -29,7 +29,7 @@ def can_bind(port, option):
     return True
 
 
-def exercise(binary, tls, fallback):
+def exercise(binary, tls):
     profiles = shared["profiles"](tls)
     ss = profiles["shadowsocks"] | {"udp": True}
     listeners = [
@@ -75,14 +75,13 @@ def exercise(binary, tls, fallback):
                 time.sleep(0.02)
         return results
 
-    with daemon(str(binary), json.dumps(settings), control, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+    with daemon(str(binary), json.dumps(settings), control, mixed):
         initial = snapshot()
         reload(base)
         for name, port in services.items():
             assert can_bind(port, None), (binary, name, "listener did not release the port")
         reload(settings)
         assert initial == snapshot(), (binary, initial)
-    assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: {len(services)} UDP sockets at startup, removal and rebind", flush=True)
     return initial
 
@@ -91,16 +90,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-proxy-udp-reuse-") as directory:
         cert, key = hy["certificate"](directory)
         tls = {"certificate": cert.read_text(), "private-key": key.read_text()}
-        fallback = Path(directory, "fallback.log")
-        expected = exercise(Path(args.original).resolve(strict=True), tls, fallback)
+        expected = exercise(Path(args.original).resolve(strict=True), tls)
         assert expected == {name: [name not in EXCLUSIVE] * len(OPTIONS) for name in expected}, expected
-        for path in filter(None, (args.build, args.front_door)):
-            actual = exercise(Path(path).resolve(strict=True), tls, fallback)
+        for path in filter(None, (args.build,)):
+            actual = exercise(Path(path).resolve(strict=True), tls)
             assert actual == expected, (path, actual, expected)
 
 

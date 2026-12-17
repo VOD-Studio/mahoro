@@ -104,8 +104,7 @@ def exercise_ech_rotation(binary, original, directory, target_port, udp_port, id
     bundle = b"".join(base64.b64decode("".join(pem.splitlines()[1:-1]))
                       for pem in (old_keys, new_keys))
     merged = b"-----BEGIN ECH KEYS-----\n" + base64.encodebytes(bundle) + b"-----END ECH KEYS-----\n"
-    fallback = Path(directory, f"ech-rotation-{port}.log")
-    env = {"SSL_CERT_FILE": str(trust), "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    env = {"SSL_CERT_FILE": str(trust), }
     listener = {
         "type": "hysteria2", "name": "ECH", "listen": LOOPBACK, "port": port,
         "certificate": "server.pem", "private-key": "server.key",
@@ -161,7 +160,6 @@ def exercise_ech_rotation(binary, original, directory, target_port, udp_port, id
         providers["wait_until"](lambda: fresh(new, next_fingerprint), bool, "new certificate was not loaded")
         tcp_echo(existing, b"original stream after ECH and certificate rotation")
         assert exchange(socket, mixed, dst, b"after ECH rotation") == upstream
-    assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{Path(binary).name}: ECH key and certificate rotation, duplicate config IDs and active TCP/UDP passed",
           flush=True)
 
@@ -246,10 +244,8 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
         "hosts": {"echo.hysteria.test": LOOPBACK},
         "listeners": [listener], "rules": ["IN-USER,fixture,DIRECT", "MATCH,REJECT"],
     }
-    fallback = Path(directory, f"fallback-{ctl}.log")
     env = {
-        "SKIP_SYSTEM_IPV6_CHECK": "true", "RUST_ANYTHING_FALLBACK_LOG": str(fallback),
-        "SSL_CERT_FILE": str(cert),
+        "SKIP_SYSTEM_IPV6_CHECK": "true", "SSL_CERT_FILE": str(cert),
     }
     with ExitStack() as stack:
         stack.enter_context(daemon(server_binary or original, json.dumps(server), server_ctl, server_mixed,
@@ -317,7 +313,6 @@ def exercise(binary, original, case, directory, target_port, udp_port, certifica
                 assert request(ctl, "PUT", "/configs?force=true", {"payload": json.dumps(config)})[0] == 204
                 with tcp_client(mixed, LOOPBACK, target_port) as replacement:
                     tcp_echo(replacement, b"using new listener credentials")
-    assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{Path(binary).name} -> {Path(server_binary or original).name}: {case} passed", flush=True)
 
 
@@ -340,9 +335,8 @@ def exercise_subscription(binary, original, directory, target_port, udp_port, ce
     links = [f"{scheme}://fixture%3akey:%40pass@{authority}/?{query}#HY%20URI"
              for scheme in ("HY2", "hysteria2")]
     wire = ("\r\n".join([*links, links[0].replace("#HY%20URI", "#bad%GG")]) + "\r\n").encode()
-    fallback = Path(directory, f"subscription-{ctl}.log")
     env = {"SSL_CERT_FILE": str(cert), "SKIP_SYSTEM_IPV6_CHECK": "true",
-           "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+           }
     provider, files = {"type": "file", "path": "nodes.txt"}, {"nodes.txt": wire}
     server = {"mixed-port": server_mixed, "mode": "direct", "ipv6": True, "listeners": [listener]}
     with ExitStack() as stack:
@@ -383,7 +377,6 @@ def exercise_subscription(binary, original, directory, target_port, udp_port, ce
             (home / "nodes.txt").write_text("invalid subscription")
         assert request(ctl, "PUT", "/providers/proxies/Nodes")[0] == 503
         assert [node["name"] for node in request(ctl, "GET", "/providers/proxies/Nodes")[2]["proxies"]] == names
-    assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{Path(binary).name}: {'HTTP Base64' if over_http else 'local file'} Hysteria 2 URI passed", flush=True)
 
 
@@ -399,9 +392,8 @@ def exercise_rotation(binary, original, probe, directory, target_port, udp_port,
     trust.write_bytes(initial[0].read_bytes() + rotated[0].read_bytes())
     original_pin, rotated_pin = (hashlib.sha256(ssl.PEM_cert_to_DER_cert(pair[0].read_text())).hexdigest()
                                  for pair in (initial, rotated))
-    fallback = root / "fallback.log"
     env = {"SSL_CERT_FILE": str(trust), "SKIP_SYSTEM_IPV6_CHECK": "true",
-           "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+           }
     framing = {"obfs": "salamander", "obfs-password": "fixture-obfs"} if mode == "salamander" else {}
     listener = {
         "type": "hysteria2", "name": "ROTATE", "listen": bind, "port": server_port,
@@ -455,7 +447,6 @@ def exercise_rotation(binary, original, probe, directory, target_port, udp_port,
         providers["wait_until"](get_pin, lambda pin: pin == original_pin, "QUIC identity did not recover")
         tcp_echo(stream, b"after recovery")
         assert exchange(datagram, mixed, dst, b"after recovery") == upstream
-    assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{Path(binary).name}: {mode} certificate rotation, invalid pair and live sessions passed", flush=True)
 
 
@@ -465,8 +456,7 @@ def exercise_ephemeral(binary, original, probe, directory, target_port, udp_port
     address = f"[{bind}]:{server_port}" if ":" in bind else f"{bind}:{server_port}"
     root = Path(directory, f"ephemeral-{ctl}")
     root.mkdir()
-    fallback = root / "fallback.log"
-    env = {"SKIP_SYSTEM_IPV6_CHECK": "true", "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    env = {"SKIP_SYSTEM_IPV6_CHECK": "true", }
     framing = {"obfs": "salamander", "obfs-password": "fixture-obfs"} if mode == "salamander" else {}
     listener = {
         "type": "hysteria2", "name": "EPHEMERAL", "listen": bind, "port": server_port,
@@ -502,7 +492,6 @@ def exercise_ephemeral(binary, original, probe, directory, target_port, udp_port
             client_socket = socks["start_client"](stack)
             exchange(client_socket, mixed, target(LOOPBACK, udp_port), b"UDP with a generated identity")
     assert pins[0] != pins[1], "a restarted listener reused the previous generated identity"
-    assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{Path(binary).name}: {mode} ephemeral RSA identity and restart passed", flush=True)
 
 
@@ -527,9 +516,8 @@ def exercise_file_masquerade(binary, original, probe, directory, target_port, ud
             path.write_bytes(payload)
     cert, key = identity
     framed = {"obfs": "salamander", "obfs-password": "fixture-obfs"} if mode == "salamander" else {}
-    fallback = root / f"fallback-{server_ctl}.log"
     env = {"SSL_CERT_FILE": str(cert), "SKIP_SYSTEM_IPV6_CHECK": "true",
-           "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+           }
     listener = {
         "type": "hysteria2", "name": "WEB", "listen": bind, "port": server_port,
         "users": {"fixture": PASSWORD}, "certificate": cert.read_text(), "private-key": key.read_text(),
@@ -587,7 +575,6 @@ def exercise_file_masquerade(binary, original, probe, directory, target_port, ud
         tcp_echo(tcp, b"TCP after HTTP/3 file requests")
         udp = socks["start_client"](stack)
         exchange(udp, mixed, target(LOOPBACK, udp_port), b"UDP after HTTP/3 file requests")
-    assert not fallback.exists() or not fallback.read_bytes(), fallback
     return cases, observed
 
 
@@ -617,7 +604,6 @@ def exercise_reverse_masquerade(binary, probe, directory, identity, origin, sche
     address = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     cert, key = identity
     framing = {"obfs": "salamander", "obfs-password": "fixture-obfs"} if mode == "salamander" else {}
-    fallback = Path(directory, f"reverse-fallback-{ctl}.log")
     listener = {
         "type": "hysteria2", "name": "REVERSE", "listen": host, "port": port,
         "users": {"fixture": PASSWORD}, "certificate": cert.read_text(), "private-key": key.read_text(),
@@ -640,13 +626,12 @@ def exercise_reverse_masquerade(binary, probe, directory, identity, origin, sche
             case("/auth", "POST", "hysteria", **{"hysteria-auth": "wrong"}),
             case("/auth", "POST", "hysteria", **{"hysteria-auth": PASSWORD}),
         ])
-    env = {"SKIP_SYSTEM_IPV6_CHECK": "true", "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    env = {"SKIP_SYSTEM_IPV6_CHECK": "true", }
     with daemon(binary, json.dumps(config), ctl, mixed, env=env):
         output = subprocess.check_output([probe, "hysteria2-http", address, mode, str(cert)],
                                          input=json.dumps(cases), text=True, timeout=8)
     rows = [json.loads(line) for line in output.splitlines()]
     statuses = [row["status"] for row in rows]
-    assert not fallback.exists() or not fallback.read_bytes(), fallback
     if reject:
         assert statuses == [502] and not rows[0]["body"], rows
         return
@@ -675,8 +660,7 @@ def exercise_gecko_configuration(binary, identity):
     diagnostic = "gecko: invalid packet size range"
     with tempfile.TemporaryDirectory(prefix="mahoro-gecko-config-") as directory:
         path = Path(directory, "config.yaml")
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         for minimum, maximum, valid in ((0, 0, True), (2048, 2048, True), (1000, 900, False),
                                         (-1, 1200, False), (0, 2049, False)):
             ctl, mixed, port = free_ports(3)
@@ -704,7 +688,6 @@ def exercise_gecko_configuration(binary, identity):
                         assert diagnostic in log.read_text(), log.read_text()
                         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
                             udp.bind((LOOPBACK, port))
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{Path(binary).name}: Gecko configuration validation 13/13 passed", flush=True)
 
 

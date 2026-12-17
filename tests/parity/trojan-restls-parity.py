@@ -151,73 +151,69 @@ rules: ['MATCH,Choose']
 """
     cert, key = covers["tls13"].identity
     fixtures = {"cover.pem": cert.read_bytes(), "cover.key": key.read_bytes()}
-    with tempfile.TemporaryDirectory(prefix=f"mahoro-{protocol}-restls-") as home:
-        fallback = Path(home, "fallback")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with (daemon(server, server_config, ctl, mixed, fixtures, env=env),
-              daemon(client, client_config, client_ctl, client_mixed, env=env)):
-            for name, hint, network in CARRIERS:
-                assert request(client_ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
-                with ExitStack() as flows:
-                    stream = flows.enter_context(proxy_client(client_mixed, tcp_port, "socks5"))
-                    if v2ray:
-                        stream.sendall(PAYLOAD)
-                    assert read(stream, len(GREETING)) == GREETING
-                    if not v2ray:
-                        stream.sendall(PAYLOAD)
-                    assert read(stream, len(PAYLOAD)) == PAYLOAD
-                    sock = udp["start_client"](flows, seconds=5)
-                    udp["exchange"](sock, client_mixed, udp["target"](LOOPBACK, udp_port), b"restls udp")
-                    ingress = {row["metadata"]["network"]: row for row in snapshot(ctl)["connections"]
-                               if row["metadata"]["inboundName"] == name}
-                    assert set(ingress) == {"tcp", "udp"}, ingress
-                    for transport, row in ingress.items():
-                        assert row["metadata"]["type"] == protocol.capitalize() and row["metadata"]["inboundUser"] == "inside", row
-                        assert row["chains"] == ["Relay" if transport == "tcp" else "Datagram"], row
-                cover = covers[hint]
-                seen = [cover.sessions.get(timeout=5) for _ in range(1 if network == "grpc" else 2)]
-                if hint == "tls12":
-                    resumes = reference_client or protocol == "trojan"
-                    assert seen == [("TLSv1.2", False), ("TLSv1.2", resumes)], seen
-                else:
-                    assert all(version == "TLSv1.3" for version, _ in seen), seen
-                print(f"{client} -> {server}: {protocol} Restls {name} TCP and UDP passed", flush=True)
+    env = {}
+    with (daemon(server, server_config, ctl, mixed, fixtures, env=env),
+          daemon(client, client_config, client_ctl, client_mixed, env=env)):
+        for name, hint, network in CARRIERS:
+            assert request(client_ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
+            with ExitStack() as flows:
+                stream = flows.enter_context(proxy_client(client_mixed, tcp_port, "socks5"))
+                if v2ray:
+                    stream.sendall(PAYLOAD)
+                assert read(stream, len(GREETING)) == GREETING
+                if not v2ray:
+                    stream.sendall(PAYLOAD)
+                assert read(stream, len(PAYLOAD)) == PAYLOAD
+                sock = udp["start_client"](flows, seconds=5)
+                udp["exchange"](sock, client_mixed, udp["target"](LOOPBACK, udp_port), b"restls udp")
+                ingress = {row["metadata"]["network"]: row for row in snapshot(ctl)["connections"]
+                           if row["metadata"]["inboundName"] == name}
+                assert set(ingress) == {"tcp", "udp"}, ingress
+                for transport, row in ingress.items():
+                    assert row["metadata"]["type"] == protocol.capitalize() and row["metadata"]["inboundUser"] == "inside", row
+                    assert row["chains"] == ["Relay" if transport == "tcp" else "Datagram"], row
+            cover = covers[hint]
+            seen = [cover.sessions.get(timeout=5) for _ in range(1 if network == "grpc" else 2)]
+            if hint == "tls12":
+                resumes = reference_client or protocol == "trojan"
+                assert seen == [("TLSv1.2", False), ("TLSv1.2", resumes)], seen
+            else:
+                assert all(version == "TLSv1.3" for version, _ in seen), seen
+            print(f"{client} -> {server}: {protocol} Restls {name} TCP and UDP passed", flush=True)
 
-            context = ssl._create_unverified_context()
-            with (socket.create_connection((LOOPBACK, ports[1]), timeout=5) as raw,
-                  context.wrap_socket(raw, server_hostname="localhost") as stream):
-                stream.sendall(b"ordinary TLS")
-                assert read(stream, 12) == b"ordinary TLS"
-            assert covers["tls13"].sessions.get(timeout=5) == ("TLSv1.3", False)
-            with socket.create_connection((LOOPBACK, raw_port), timeout=5) as stream:
-                stream.sendall(b"not TLS")
-                assert read(stream, 7) == b"not TLS"
-            print(f"{server}: {protocol} Restls TLS and raw fallback passed", flush=True)
+        context = ssl._create_unverified_context()
+        with (socket.create_connection((LOOPBACK, ports[1]), timeout=5) as raw,
+              context.wrap_socket(raw, server_hostname="localhost") as stream):
+            stream.sendall(b"ordinary TLS")
+            assert read(stream, 12) == b"ordinary TLS"
+        assert covers["tls13"].sessions.get(timeout=5) == ("TLSv1.3", False)
+        with socket.create_connection((LOOPBACK, raw_port), timeout=5) as stream:
+            stream.sendall(b"not TLS")
+            assert read(stream, 7) == b"not TLS"
+        print(f"{server}: {protocol} Restls TLS and raw fallback passed", flush=True)
 
-            for name in rejected:
-                assert request(client_ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
-                with proxy_client(client_mixed, tcp_port, "socks5") as denied:
-                    denied.sendall(b"rejected proxy credentials")
-                    trojan["expect_closed"](denied)
-                if name == "WrongInnerPassword":
-                    assert covers["tls13"].sessions.get(timeout=5) == ("TLSv1.3", False)
-            for port in (conflict, needs_cert):
-                trojan["tunnel"]["closed"](port)
-            print(f"{server}: {protocol} authentication and incompatible listener security modes passed", flush=True)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
+        for name in rejected:
+            assert request(client_ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
+            with proxy_client(client_mixed, tcp_port, "socks5") as denied:
+                denied.sendall(b"rejected proxy credentials")
+                trojan["expect_closed"](denied)
+            if name == "WrongInnerPassword":
+                assert covers["tls13"].sessions.get(timeout=5) == ("TLSv1.3", False)
+        for port in (conflict, needs_cert):
+            trojan["tunnel"]["closed"](port)
+        print(f"{server}: {protocol} authentication and incompatible listener security modes passed", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--protocol", choices=("trojan", "vmess", "vless"), default="trojan")
     parser.add_argument("--inbound-only", action="store_true", help="use only the pinned outbound")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     if args.protocol == "vmess":
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary:
                 check_vmess_configs(str(Path(binary).resolve()))
     with ExitStack() as stack:
@@ -234,7 +230,7 @@ def main():
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), restls["ConnectEcho"])))
         datagram = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
         verify(original, original, covers, raw, tcp, datagram, reference_client=True, protocol=args.protocol)
-        for binary in (args.build, args.front_door):
+        for binary in (args.build,):
             if binary:
                 binary = str(Path(binary).resolve())
                 verify(original, binary, covers, raw, tcp, datagram, reference_client=True, protocol=args.protocol)

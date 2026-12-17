@@ -38,9 +38,8 @@ def run_conversion(binary, args, log, *, stdin=None):
         input=stdin,
         capture_output=True,
         timeout=6,
-        env={**os.environ, "RUST_ANYTHING_FALLBACK_LOG": str(log)},
+        env={**os.environ, },
     )
-    assert not log.exists() or not log.read_bytes(), (binary, args, log.read_bytes())
     return result
 
 

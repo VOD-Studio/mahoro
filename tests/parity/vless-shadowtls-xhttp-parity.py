@@ -44,7 +44,6 @@ def exercise(binary, version, hint, mode, alpn, server_port, shadow, cover, cert
     profiles = ("", "chrome") if version == 1 else ("", "chrome", "firefox")
     with ExitStack() as stack:
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-shadowtls-xhttp-")))
-        fallback = home / "fallback.log"
         certificate = cert.read_text()
         pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate)).hexdigest()
         nodes, probes = [], {}
@@ -70,8 +69,7 @@ def exercise(binary, version, hint, mode, alpn, server_port, shadow, cover, cert
             "rules": ["MATCH,Route"], "tls": {"custom-certifactes": [certificate]},
             "proxy-groups": [{"name": "Route", "type": "select", "proxies": [node["name"] for node in nodes]}],
         }
-        stack.enter_context(daemon(binary, json.dumps(settings), ctl, mixed, home=home,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(binary, json.dumps(settings), ctl, mixed, home=home))
         assert request(ctl, "PUT", "/configs", {"payload": json.dumps(settings)})[0] == 204
         observed = {}
         for node in nodes:
@@ -93,7 +91,6 @@ def exercise(binary, version, hint, mode, alpn, server_port, shadow, cover, cert
                 policy = "both" if alpn == "h2" and version > 1 else alpn
                 assert extensions[16] == ALPN[policy], (binary, version, alpn, name, extensions[16])
                 observed[name] = (extensions[0], extensions[16]) if version == 1 else value
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: ShadowTLS v{version}/{hint}/{alpn}/{mode} passed TCP/UDP for {len(nodes)} profiles "
           f"and checked {len(observed)} ClientHellos", flush=True)
     return observed
@@ -105,12 +102,10 @@ def check_http3(binary, version, mode, target):
             tempfile.TemporaryDirectory(prefix="mahoro-shadowtls-xhttp-h3-") as directory:
         quic.bind((LOOPBACK, 0))
         home = Path(directory)
-        fallback = home / "fallback.log"
         _, shadow = gun["layers"](f"shadow{version}", 0)
         node = proxy(quic.getsockname()[1], shadow, mode, ["h3"]) | {"name": "h3"}
         settings = {"mixed-port": mixed, "mode": "rule", "proxies": [node], "rules": ["MATCH,h3"]}
-        with daemon(binary, json.dumps(settings), ctl, mixed, home=home,
-                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+        with daemon(binary, json.dumps(settings), ctl, mixed, home=home):
             assert request(ctl, "PUT", "/configs", {"payload": json.dumps(settings)})[0] == 204
             query = urlencode({"url": f"http://{LOOPBACK}:{target}/", "timeout": 1500})
             status, _, body = request(ctl, "GET", f"/proxies/h3/delay?{query}")
@@ -118,7 +113,6 @@ def check_http3(binary, version, mode, target):
                 binary, version, mode, status, body,
             )
             assert not select.select([quic], [], [], 0.1)[0], (binary, version, mode, "attempted a QUIC dial")
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: ShadowTLS v{version}/HTTP3/{mode} returned 503 without sending QUIC packets", flush=True)
 
 
@@ -165,13 +159,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--version", action="append", type=int, choices=(1, 2, 3))
     parser.add_argument("--carrier", action="append", choices=xhttp["VERSIONS"])
     parser.add_argument("--mode", action="append", choices=xhttp["MODES"])
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    candidates = [str(Path(value).resolve()) for value in (args.build, args.front_door) if value]
+    candidates = [str(Path(value).resolve()) for value in (args.build,) if value]
     variants = tuple((version, hint) for version, hint in VARIANTS if not args.version or version in args.version)
     verify(original, candidates, variants, args.carrier or xhttp["VERSIONS"], args.mode or xhttp["MODES"])
 

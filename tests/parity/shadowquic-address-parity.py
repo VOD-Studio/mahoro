@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 import runpy
 import socketserver
-import tempfile
 import time
 
 CASES = Path(__file__).resolve().parent
@@ -48,7 +47,7 @@ def verify(binary, original, relay, tcp, udp, upstreams, via_proxy):
                 config["hosts"] = {HOST: hosts}
             else:
                 config["dns"] = local_dns
-            with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-address-") as directory, ExitStack() as services:
+            with ExitStack() as services:
                 if via_proxy:
                     hop_ctl, hop_port = free_ports(2)
                     hop = {"ipv6": True, "mixed-port": hop_port, "mode": "direct", "log-level": "warning"}
@@ -57,9 +56,7 @@ def verify(binary, original, relay, tcp, udp, upstreams, via_proxy):
                     config["proxies"].append({"name": "Hop", "type": "socks5", "server": LOOPBACK,
                                               "port": hop_port, "udp": True})
                     proxy["dialer-proxy"] = "Hop"
-                log = Path(directory, "fallback.log")
-                services.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
-                                              env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}))
+                services.enter_context(daemon(binary, json.dumps(config), ctl, mixed))
                 assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
                 start = time.monotonic()
                 with tunnel(mixed, socks["target"](LOOPBACK, tcp)) as stream:
@@ -69,7 +66,6 @@ def verify(binary, original, relay, tcp, udp, upstreams, via_proxy):
                     client = socks["start_client"](services, seconds=2)
                     assert socks["exchange"](client, mixed, socks["target"](LOOPBACK, udp), b"UDP on the same carrier")
                     exchange_tcp(stream, b"still on the held stream")
-                assert not log.exists() or not log.read_bytes(), log
             print(f"{binary}: {version} {label} via {'SOCKS5' if via_proxy else 'direct UDP'} ({elapsed:.2f}s)",
                   flush=True)
 
@@ -78,10 +74,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     args = parser.parse_args()
     original = str(Path(args.original).resolve(strict=True))
-    binaries = [str(Path(path).resolve(strict=True)) for path in (args.original, args.build, args.front_door) if path]
+    binaries = [str(Path(path).resolve(strict=True)) for path in (args.original, args.build) if path]
     with ExitStack() as services:
         tcp = services.enter_context(serving(socketserver.ThreadingTCPServer(
             (LOOPBACK, 0), wire["carrier"]["http"]["shared"]["TcpEcho"])))

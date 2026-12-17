@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare VLESS Vision (xtls-rprx-vision) outbound and named inbound across mihomo, mahoro, and Front Door."""
+"""Compare VLESS Vision (xtls-rprx-vision) outbound and named inbound across Mihomo and Mahoro."""
 
 import argparse
 import base64
@@ -285,12 +285,6 @@ def xudp_rejected(mixed_port, host, udp_port):
         raise AssertionError("expected PacketAddr UDP over Vision to be rejected")
 
 
-def check_fallback_empty(path, label):
-    if path.exists():
-        text = path.read_text().strip()
-        assert not text, f"{label} unexpectedly fell back to Go:\n{text}"
-
-
 def exercise_pair(
     client_bin,
     server_bin,
@@ -455,65 +449,59 @@ def exercise_pair(
     srv_files = {"server.pem": outer_cert.read_bytes(), "server.key": outer_key.read_bytes()}
     cli_files = {"vision.sub": sub_b64.encode()}
 
-    with tempfile.TemporaryDirectory(prefix="mahoro-vision-") as tmp:
-        srv_fb = Path(tmp, "srv-fallback.log")
-        cli_fb = Path(tmp, "cli-fallback.log")
-        with (
-            daemon(
-                server_bin,
-                json.dumps(srv_config),
-                srv_ctl,
-                srv_mixed,
-                srv_files,
-                env={"RUST_ANYTHING_FALLBACK_LOG": str(srv_fb)},
-            ),
-            daemon(
-                client_bin,
-                json.dumps(cli_config),
-                cli_ctl,
-                cli_mixed,
-                cli_files,
-                env={"RUST_ANYTHING_FALLBACK_LOG": str(cli_fb)},
-            ),
-        ):
-            wait_for_vision(cli_ctl, cli_mixed, ports_map["plain"])
-            # 1. Inner TLS 1.3 (128 KiB bidirectional) -> triggers commandPaddingDirect on both sides!
-            tls_roundtrip(cli_mixed, "v-std.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 131072)
-            # 2. Inner TLS 1.2 (32 KiB bidirectional) -> triggers commandPaddingEnd without direct copy!
-            tls_roundtrip(cli_mixed, "v-std.test", ports_map["tls12"], inner_cert, ssl.TLSVersion.TLSv1_2, 32768)
-            # 3. Plaintext 10 packets + 24 KiB ReshapeBuffer!
-            plain_roundtrip(cli_mixed, "v-std.test", ports_map["plain"])
-            # 4. Server-speaks-first banner (empty handshake write with long padding)!
-            banner_roundtrip(cli_mixed, "v-std.test", ports_map["banner"])
-            # 5. TCP half-close!
-            half_close_roundtrip(cli_mixed, "v-std.test", ports_map["eof"])
-            # 6. XUDP over Vision!
-            xudp_roundtrip(cli_mixed, "v-std.test", ports_map["udp"], b"vision-xudp-1")
-            xudp_roundtrip(cli_mixed, "v-std.test", ports_map["udp"], b"vision-xudp-" + b"Z" * 1200)
+    with (
+        daemon(
+            server_bin,
+            json.dumps(srv_config),
+            srv_ctl,
+            srv_mixed,
+            srv_files,
+            env={},
+        ),
+        daemon(
+            client_bin,
+            json.dumps(cli_config),
+            cli_ctl,
+            cli_mixed,
+            cli_files,
+            env={},
+        ),
+    ):
+        wait_for_vision(cli_ctl, cli_mixed, ports_map["plain"])
+        # 1. Inner TLS 1.3 (128 KiB bidirectional) -> triggers commandPaddingDirect on both sides!
+        tls_roundtrip(cli_mixed, "v-std.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 131072)
+        # 2. Inner TLS 1.2 (32 KiB bidirectional) -> triggers commandPaddingEnd without direct copy!
+        tls_roundtrip(cli_mixed, "v-std.test", ports_map["tls12"], inner_cert, ssl.TLSVersion.TLSv1_2, 32768)
+        # 3. Plaintext 10 packets + 24 KiB ReshapeBuffer!
+        plain_roundtrip(cli_mixed, "v-std.test", ports_map["plain"])
+        # 4. Server-speaks-first banner (empty handshake write with long padding)!
+        banner_roundtrip(cli_mixed, "v-std.test", ports_map["banner"])
+        # 5. TCP half-close!
+        half_close_roundtrip(cli_mixed, "v-std.test", ports_map["eof"])
+        # 6. XUDP over Vision!
+        xudp_roundtrip(cli_mixed, "v-std.test", ports_map["udp"], b"vision-xudp-1")
+        xudp_roundtrip(cli_mixed, "v-std.test", ports_map["udp"], b"vision-xudp-" + b"Z" * 1200)
 
-            # 7. Truncated flow `xtls-rprx-vision-udp443` + browser fingerprint + mapped UUID + cert pin!
-            tls_roundtrip(cli_mixed, "v-udp443.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 65536)
-            xudp_roundtrip(cli_mixed, "v-udp443.test", ports_map["udp"], b"vision-udp443-xudp")
+        # 7. Truncated flow `xtls-rprx-vision-udp443` + browser fingerprint + mapped UUID + cert pin!
+        tls_roundtrip(cli_mixed, "v-udp443.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 65536)
+        xudp_roundtrip(cli_mixed, "v-udp443.test", ports_map["udp"], b"vision-udp443-xudp")
 
-            # 8. Empty client flow connecting to Vision user -> allowed!
-            plain_roundtrip(cli_mixed, "v-plain-user.test", ports_map["plain"])
+        # 8. Empty client flow connecting to Vision user -> allowed!
+        plain_roundtrip(cli_mixed, "v-plain-user.test", ports_map["plain"])
 
-            # 9. vless:// subscription import (when not ECH, since URI doesn't carry ECH config)
-            if ech_pair is None:
-                tls_roundtrip(cli_mixed, "v-sub.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 32768)
+        # 9. vless:// subscription import (when not ECH, since URI doesn't carry ECH config)
+        if ech_pair is None:
+            tls_roundtrip(cli_mixed, "v-sub.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 32768)
 
-            # 10. Negative cases: flow mismatch, PacketAddr UDP, non-TLS outer, TLS 1.2 outer!
-            with socks_tcp(cli_mixed, "v-mismatch.test", ports_map["plain"], accepted=False):
-                pass
-            xudp_rejected(cli_mixed, "v-packetaddr.test", ports_map["udp"])
-            with socks_tcp(cli_mixed, "v-nontls.test", ports_map["plain"], accepted=False):
-                pass
-            with socks_tcp(cli_mixed, "v-tls12.test", ports_map["plain"], accepted=False):
-                pass
-
-        check_fallback_empty(srv_fb, f"{label} server ({server_bin})")
-        check_fallback_empty(cli_fb, f"{label} client ({client_bin})")
-        print(f"PASS {label}", flush=True)
+        # 10. Negative cases: flow mismatch, PacketAddr UDP, non-TLS outer, TLS 1.2 outer!
+        with socks_tcp(cli_mixed, "v-mismatch.test", ports_map["plain"], accepted=False):
+            pass
+        xudp_rejected(cli_mixed, "v-packetaddr.test", ports_map["udp"])
+        with socks_tcp(cli_mixed, "v-nontls.test", ports_map["plain"], accepted=False):
+            pass
+        with socks_tcp(cli_mixed, "v-tls12.test", ports_map["plain"], accepted=False):
+            pass
+    print(f"PASS {label}", flush=True)
 
 
 def exercise_config_validation(binaries):
@@ -544,16 +532,13 @@ def exercise_config_validation(binaries):
             cfg_path = Path(tmp, f"{name}.yaml")
             cfg_path.write_text(json.dumps(cfg))
             for binary in binaries:
-                fb = Path(tmp, f"{name}-{Path(binary).name}.fb")
                 env = os.environ.copy()
-                env["RUST_ANYTHING_FALLBACK_LOG"] = str(fb)
                 res = subprocess.run(
                     [str(binary), "-d", tmp, "-f", str(cfg_path), "-t"],
                     capture_output=True, text=True, env=env,
                 )
                 if expect_ok:
                     assert res.returncode == 0, (binary, name, res.stdout, res.stderr)
-                    check_fallback_empty(fb, f"-t {name} ({binary})")
                 else:
                     assert res.returncode != 0, (binary, name, res.stdout, res.stderr)
                     combined = res.stdout + res.stderr
@@ -564,8 +549,6 @@ def exercise_config_validation(binaries):
 def bin_label(path, original):
     if path == original:
         return "mihomo(ref)"
-    if path.stem == "mihomo" and "rust/app/" in path.as_posix():
-        return "front-door"
     return path.name
 
 
@@ -573,7 +556,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--original", required=True, help="Pinned reference mihomo binary")
     parser.add_argument("--ech", action="store_true", help="Exercise VLESS Vision over ECH")
-    parser.add_argument("binaries", nargs="+", help="Mahoro / Front Door binaries to test")
+    parser.add_argument("binaries", nargs="+", help="Mahoro binaries to test")
     args = parser.parse_args()
 
     original = Path(args.original).resolve()

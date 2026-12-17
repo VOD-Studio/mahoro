@@ -126,9 +126,8 @@ rules: ["MATCH,Route"]
 """
     server_cert, server_key = identity
     fixtures = {"server.pem": server_cert.read_bytes(), "server.key": server_key.read_bytes()}
-    with tempfile.TemporaryDirectory(prefix="mahoro-trojan-ss-parity-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with ExitStack() as stack:
+        env = {}
         stack.enter_context(daemon(server, backend, relay_ctl, relay_mixed, fixtures, env=env))
         home = stack.enter_context(daemon(client, front, ctl, mixed, env=env))
         for name, _, _ in METHODS:
@@ -156,8 +155,6 @@ rules: ["MATCH,Route"]
             before = json.dumps(proxies)
             invalid = [proxies[0] | {"ss-opts": options}, *proxies[1:]]
             check_config(client, home, front.replace(before, json.dumps(invalid), 1), error, env=env)
-
-        assert not fallback.exists() or not fallback.read_bytes(), (client, server)
     print(f"{client} → {server}: {len(METHODS)} Trojan-SS TCP/UDP cases, raw ingress and rejection passed",
           flush=True)
 
@@ -166,7 +163,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     with ExitStack() as stack:
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-trojan-ss-")))
@@ -179,7 +175,7 @@ def main():
         udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), h2["vmess"]["Echo"])))
         original = str(Path(args.original).resolve())
         verify(original, original, executable, tcp, udp, identity)
-        for binary in (args.build, args.front_door):
+        for binary in (args.build,):
             if binary:
                 binary = str(Path(binary).resolve())
                 verify(binary, original, executable, tcp, udp, identity)

@@ -57,15 +57,13 @@ def exercise(binary, flavor, fixture, outer, name, mtu, ipv6, expected):
             outbound["mtu"] = mtu
         config_file = home / "config-check.yaml"
         config_file.write_text(json.dumps(config))
-        fallback = home / "fallback.log"
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         report = subprocess.run(
             [binary, "-d", str(home), "-f", str(config_file), "-t"],
             env=os.environ | env, capture_output=True, text=True, timeout=6,
         )
         tiny_ipv4 = isinstance(expected, int) and expected < 100
         assert report.returncode == 0, (name, report.stdout, report.stderr)
-        assert not fallback.exists() or not fallback.stat().st_size, fallback
 
         daemon_home = stack.enter_context(VPN["daemon"](binary, json.dumps(config), ctl, mixed, env=env))
         VPN["reload"](ctl, config)
@@ -96,7 +94,6 @@ def exercise(binary, flavor, fixture, outer, name, mtu, ipv6, expected):
                 assert sum(received) > expected, (name, received)
         else:
             assert not received, received
-        assert not fallback.exists() or not fallback.stat().st_size, fallback
     print(f"{flavor}: {outer}/{name} matches pinned MTU behavior", flush=True)
 
 
@@ -105,12 +102,11 @@ def main():
     parser.add_argument("--peer", required=True, type=Path)
     parser.add_argument("--original", type=Path, default=Path("reference/mihomo/bin/mihomo"))
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--outer", action="append", choices=("tcp", "udp"))
     parser.add_argument("--case", action="append", choices=[profile[0] for profile in PROFILES])
     args = parser.parse_args()
     fixture = str(args.peer.resolve())
-    for flavor, candidate in [("go", args.original), ("native", args.build), ("front", args.front_door)]:
+    for flavor, candidate in [("go", args.original), ("native", args.build)]:
         if candidate:
             for outer in args.outer or ["tcp"]:
                 for profile in PROFILES:

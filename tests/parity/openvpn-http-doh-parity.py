@@ -31,8 +31,7 @@ def exercise(binary, flavor, peer_binary, kind, transport, resolv, system_dns, t
         destination = details["targets"][0]
         host = destination["ip"]
         configured = config_url(kind, details)
-        fallback = home / "fallback.log"
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         config = VPN["make_config"](mixed, details, transport, None)
         config["hosts"][NAME] = host
         config["proxies"][0].update({
@@ -75,7 +74,6 @@ def exercise(binary, flavor, peer_binary, kind, transport, resolv, system_dns, t
         assert len(requests) == 3 and requests[0] == requests[1] != requests[2], trace
         assert counters(table) == before, (before, counters(table))
         assert not any(listener.queries for listener in (system_dns, tcp_dns, guard))
-        assert not fallback.exists() or not fallback.stat().st_size, fallback
     print(f"{flavor}: {transport.upper()} {kind}: H1 GET, Basic auth, reuse and no host DNS", flush=True)
 
 
@@ -92,7 +90,6 @@ def main():
     parser.add_argument("--peer", required=True, type=Path)
     parser.add_argument("--original", type=Path, default=Path("reference/mihomo/bin/mihomo"))
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--case", choices=PROFILES, action="append")
     parser.add_argument("--isolated", nargs=2, help=argparse.SUPPRESS)
     args = parser.parse_args()

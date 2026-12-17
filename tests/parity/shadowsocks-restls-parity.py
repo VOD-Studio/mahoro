@@ -11,7 +11,6 @@ import runpy
 import socket
 import socketserver
 import ssl
-import tempfile
 import time
 
 
@@ -91,76 +90,72 @@ proxies: {json.dumps(proxies)}
 proxy-groups: [{{name: Choose, type: select, proxies: {json.dumps([proxy['name'] for proxy in proxies])}}}]
 rules: ['MATCH,Choose']
 """
-    with tempfile.TemporaryDirectory(prefix="mahoro-shadowsocks-restls-") as home:
-        fallback = Path(home, "fallback")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with (daemon(server, server_config, ctl, mixed, env=env),
-              daemon(client, client_config, client_ctl, client_mixed, env=env)):
-            for name, _, _, inner, profile in METHODS:
-                user = "inner" if inner else ""
-                select(client_ctl, name)
-                with proxy_client(client_mixed, tcp_port, "socks5") as stream:
-                    assert read(stream, len(GREETING)) == GREETING
-                    stream.sendall(PAYLOAD)
-                    assert read(stream, len(PAYLOAD)) == PAYLOAD
-                    expect_session(ctl, name, "tcp", user, "Relay")
-                for version in (None, 1, 2):
-                    if version:
-                        select(client_ctl, f"{name}-Uot{version}")
-                    with ExitStack() as flows:
-                        sock = socks["start_client"](flows, seconds=5)
-                        socks["exchange"](sock, client_mixed, socks["target"](LOOPBACK, udp_port), b"restls datagram")
-                        listener = f"{name}-Uot" if version else name
-                        expect_session(ctl, listener, "udp", user, "Datagram")
-                cover = covers[profile]
-                observed = [cover.sessions.get(timeout=5) for _ in range(3)]
-                expected = "TLSv1.3" if profile == "tls13" else "TLSv1.2"
-                assert observed == [(expected, False)] * 3, observed
-                print(f"{client} -> {server}: Shadowsocks Restls {name} TCP, UDP and UoT passed", flush=True)
-
-            select(client_ctl, "Classic")
+    env = {}
+    with (daemon(server, server_config, ctl, mixed, env=env),
+          daemon(client, client_config, client_ctl, client_mixed, env=env)):
+        for name, _, _, inner, profile in METHODS:
+            user = "inner" if inner else ""
+            select(client_ctl, name)
             with proxy_client(client_mixed, tcp_port, "socks5") as stream:
                 assert read(stream, len(GREETING)) == GREETING
-            assert covers["tls12"].sessions.get(timeout=5) == ("TLSv1.2", True)
-            print(f"{client} -> {server}: Shadowsocks Restls TLS 1.2 ticket resumption passed", flush=True)
-
-            select(client_ctl, "WrongInner")
-            jls["obfs"]["named"]["denied_tcp"](client_mixed, tcp_port)
-            assert covers["force-tls12"].sessions.get(timeout=5) == ("TLSv1.2", False)
-            if not reference_client:
-                for name in ("WrongPin", "WrongOuter"):
-                    select(client_ctl, name)
-                    jls["obfs"]["named"]["denied_tcp"](client_mixed, tcp_port)
+                stream.sendall(PAYLOAD)
+                assert read(stream, len(PAYLOAD)) == PAYLOAD
+                expect_session(ctl, name, "tcp", user, "Relay")
+            for version in (None, 1, 2):
+                if version:
+                    select(client_ctl, f"{name}-Uot{version}")
                 with ExitStack() as flows:
                     sock = socks["start_client"](flows, seconds=5)
-                    socks["exchange"](sock, client_mixed, socks["target"](LOOPBACK, udp_port),
-                                      b"independent native UDP")
-                    expect_session(ctl, "Stream", "udp", "", "Datagram")
-            with socket.socket() as check:
-                assert check.connect_ex((LOOPBACK, conflict)) != 0
-            print(f"{server}: Shadowsocks authentication and exclusive security validation passed", flush=True)
+                    socks["exchange"](sock, client_mixed, socks["target"](LOOPBACK, udp_port), b"restls datagram")
+                    listener = f"{name}-Uot" if version else name
+                    expect_session(ctl, listener, "udp", user, "Datagram")
+            cover = covers[profile]
+            observed = [cover.sessions.get(timeout=5) for _ in range(3)]
+            expected = "TLSv1.3" if profile == "tls13" else "TLSv1.2"
+            assert observed == [(expected, False)] * 3, observed
+            print(f"{client} -> {server}: Shadowsocks Restls {name} TCP, UDP and UoT passed", flush=True)
 
-            with socket.create_connection((LOOPBACK, raw_port), timeout=5) as stream:
-                stream.sendall(b"raw fallback")
-                assert read(stream, 12) == b"raw fallback"
-            context = ssl._create_unverified_context()
-            with (socket.create_connection((LOOPBACK, tcp_ports[1]), timeout=5) as raw,
-                  context.wrap_socket(raw, server_hostname="localhost") as stream):
-                data = b"ordinary TLS through Shadowsocks Restls" * 1280
-                start = time.monotonic()
-                stream.sendall(data)
-                assert read(stream, len(data)) == data
-                assert time.monotonic() - start >= 0.6
-            assert covers["tls13"].sessions.get(timeout=5) == ("TLSv1.3", False)
-            print(f"{server}: Shadowsocks Restls TLS and raw fallback and rate limit passed", flush=True)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
+        select(client_ctl, "Classic")
+        with proxy_client(client_mixed, tcp_port, "socks5") as stream:
+            assert read(stream, len(GREETING)) == GREETING
+        assert covers["tls12"].sessions.get(timeout=5) == ("TLSv1.2", True)
+        print(f"{client} -> {server}: Shadowsocks Restls TLS 1.2 ticket resumption passed", flush=True)
+
+        select(client_ctl, "WrongInner")
+        jls["obfs"]["named"]["denied_tcp"](client_mixed, tcp_port)
+        assert covers["force-tls12"].sessions.get(timeout=5) == ("TLSv1.2", False)
+        if not reference_client:
+            for name in ("WrongPin", "WrongOuter"):
+                select(client_ctl, name)
+                jls["obfs"]["named"]["denied_tcp"](client_mixed, tcp_port)
+            with ExitStack() as flows:
+                sock = socks["start_client"](flows, seconds=5)
+                socks["exchange"](sock, client_mixed, socks["target"](LOOPBACK, udp_port),
+                                  b"independent native UDP")
+                expect_session(ctl, "Stream", "udp", "", "Datagram")
+        with socket.socket() as check:
+            assert check.connect_ex((LOOPBACK, conflict)) != 0
+        print(f"{server}: Shadowsocks authentication and exclusive security validation passed", flush=True)
+
+        with socket.create_connection((LOOPBACK, raw_port), timeout=5) as stream:
+            stream.sendall(b"raw fallback")
+            assert read(stream, 12) == b"raw fallback"
+        context = ssl._create_unverified_context()
+        with (socket.create_connection((LOOPBACK, tcp_ports[1]), timeout=5) as raw,
+              context.wrap_socket(raw, server_hostname="localhost") as stream):
+            data = b"ordinary TLS through Shadowsocks Restls" * 1280
+            start = time.monotonic()
+            stream.sendall(data)
+            assert read(stream, len(data)) == data
+            assert time.monotonic() - start >= 0.6
+        assert covers["tls13"].sessions.get(timeout=5) == ("TLSv1.3", False)
+        print(f"{server}: Shadowsocks Restls TLS and raw fallback and rate limit passed", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -179,7 +174,7 @@ def main():
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), restls["ConnectEcho"])))
         datagram = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), socks["Echo"])))
         verify(original, original, covers, raw, tcp, datagram, reference_client=True)
-        for binary in (args.build, args.front_door):
+        for binary in (args.build,):
             if binary:
                 binary = str(Path(binary).resolve())
                 verify(original, binary, covers, raw, tcp, datagram, reference_client=True)

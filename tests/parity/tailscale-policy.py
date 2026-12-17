@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Verify opt-in Tailscale diagnostics and feature-disabled fallback with an inert original.
-
-Build both Front Door binaries with RUST_ANYTHING_REPO set to the same isolated
-fixture directory, or use the root of an isolated source archive.
-"""
+"""Check enabled and disabled Tailscale profiles without external network access."""
 
 import argparse
 import base64
@@ -14,50 +10,24 @@ import subprocess
 import tempfile
 
 
-SENTINEL = '#!/bin/sh\nprintf "sentinel\n" >> "$TAILSCALE_POLICY_TRACE"\nexit 77\n'
-
-
-def verify(binary, environment, marker, fallback, args, data, expected, diagnostic=""):
-    marker.unlink(missing_ok=True)
-    fallback.unlink(missing_ok=True)
-    result = subprocess.run(
-        [binary, *args], env=environment, input=data, capture_output=True, timeout=8,
-    )
+def verify(binary, environment, args, data, expected, diagnostic=""):
+    result = subprocess.run([binary, *args], env=environment, input=data, capture_output=True, timeout=8)
     assert result.returncode == expected, (args, result.returncode, result.stdout, result.stderr)
     assert diagnostic.encode() in result.stdout + result.stderr, result
-    assert marker.exists() == (expected == 77), (args, marker.exists())
-    assert bool(fallback.read_bytes()) == (expected == 77), (args, fallback)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--opt-in", type=Path, required=True)
     parser.add_argument("--default", type=Path, required=True)
-    parser.add_argument("--original-root", type=Path, required=True)
     args = parser.parse_args()
-    front = args.opt_in.resolve(strict=True)
+    enabled = args.opt_in.resolve(strict=True)
     default = args.default.resolve(strict=True)
-    original = args.original_root.resolve(strict=True) / "reference/mihomo/bin/mihomo"
-    original.parent.mkdir(parents=True, exist_ok=True)
-    if not original.exists():
-        with original.open("x") as file:
-            file.write(SENTINEL)
-        original.chmod(0o700)
-    else:
-        assert original.read_bytes() == SENTINEL.encode(), "original path must be the inert fixture"
-
     with tempfile.TemporaryDirectory(prefix="mahoro-tailscale-policy-") as temp:
         work = Path(temp)
-        marker, fallback = work / "marker", work / "fallback"
         environment = dict(os.environ)
-        for name in ("SAFE_PATHS", "SKIP_SAFE_PATH_CHECK",
-                     "RUST_ANYTHING_UNIT_CONFIG", "RUST_ANYTHING_UNIT_DAEMON"):
+        for name in ("SAFE_PATHS", "SKIP_SAFE_PATH_CHECK"):
             environment.pop(name, None)
-        environment.update({"RUST_ANYTHING_MODE": "native", "TAILSCALE_POLICY_TRACE": str(marker),
-                            "RUST_ANYTHING_FALLBACK_LOG": str(fallback)})
-        for binary in (front, default):
-            # A version request cannot start a daemon even if the build points at the wrong root.
-            verify(binary, environment | {"RUST_ANYTHING_MODE": "old"}, marker, fallback, ["-v"], None, 77)
 
         base = {"proxies": [{
             "name": "Tail", "type": "tailscale", "hostname": "local-test",
@@ -100,8 +70,8 @@ def main():
             ]:
                 for mode in ([], ["-t"]):
                     cli = ["-d", home, *inputs, *mode]
-                    verify(front, environment, marker, fallback, cli, data, 1, diagnostic)
-                    verify(default, environment, marker, fallback, cli, data, 77)
+                    verify(enabled, environment, cli, data, 1, diagnostic)
+                    verify(default, environment, cli, data, 1, "tailscale outbound is unavailable")
             assert not (home / "private-state").exists()
             assert not (work / "outside").exists()
             print(f"{setting}: daemon and validation terminate natively in all three input forms", flush=True)
@@ -126,11 +96,11 @@ def main():
         ]:
             cfg_path = work / f"{label}.yaml"
             cfg_path.write_text(json.dumps(config))
-            verify(front, environment, marker, fallback, ["-d", work, "-f", cfg_path, "-t"], None, 0)
-            verify(default, environment, marker, fallback, ["-d", work, "-f", cfg_path, "-t"], None, 77)
+            verify(enabled, environment, ["-d", work, "-f", cfg_path, "-t"], None, 0)
+            verify(default, environment, ["-d", work, "-f", cfg_path, "-t"], None, 1, "tailscale outbound is unavailable")
         assert not (work / "private-state").exists()
         assert not (work / "tailscale").exists()
-        print("36 opt-in refusals, 39 expected inert default fallbacks, and 3 native acceptances",
+        print("36 opt-in refusals, 39 disabled checks, and 3 native acceptances",
               flush=True)
 
 

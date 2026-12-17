@@ -18,9 +18,8 @@ INVALID = dict(zip(PORTS, (-1, 65536, -65535, 65537, 70000), strict=True))
 OFF = dict.fromkeys(PORTS, 0)
 
 
-def verify(binary, home, front):
-    fallback = home / "fallback.log"
-    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+def verify(binary, home):
+    env = {}
     for source in (json.dumps(INVALID), "mixed-port: 0.9\nport: null\nsocks-port: -128.9\n",
                    "port: 0x10000\nsocks-port: 0b101\ntproxy-port: 0o10\n"):
         result = subprocess.run(
@@ -73,8 +72,6 @@ def verify(binary, home, front):
         ports(OFF)
         patch({"mixed-port": mixed})
         ports(live)
-    if front:
-        assert not fallback.read_bytes()
     print(f"{binary}: signed ports, invalid PATCH types, live isolation, forced reload and recovery passed")
 
 
@@ -82,12 +79,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=Path("reference/mihomo/bin/mihomo"))
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
-    for binary in (args.original, args.build, args.front_door):
+    for binary in (args.original, args.build):
         if binary:
             with tempfile.TemporaryDirectory(prefix="mahoro-listener-ports-") as directory:
-                verify(binary.resolve(), Path(directory), binary == args.front_door)
+                verify(binary.resolve(), Path(directory))
 
 
 if __name__ == "__main__":

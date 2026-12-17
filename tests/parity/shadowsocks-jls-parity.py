@@ -9,7 +9,6 @@ import runpy
 import socket
 import socketserver
 import ssl
-import tempfile
 import threading
 import time
 
@@ -103,7 +102,7 @@ rules: ['AND,((IN-USER,outer),(DST-PORT,{tcp_port})),OuterTcp',
 """
     udp_target = socks["target"](LOOPBACK, udp_port)
     hellos = {}
-    with tempfile.TemporaryDirectory(prefix="mahoro-shadowsocks-jls-") as home, ExitStack() as taps:
+    with ExitStack() as taps:
         captures = {}
         if fingerprints:
             probe = runpy.run_path(str(CASES / "vmess-tlsmirror-fingerprint-parity.py"))
@@ -119,8 +118,7 @@ proxies: {json.dumps(proxies)}
 proxy-groups: [{{name: Choose, type: select, proxies: {json.dumps([proxy['name'] for proxy in proxies])}}}]
 rules: ['MATCH,Choose']
 """
-        fallback = Path(home, "fallback")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         with (daemon(server, server_config, ctl, mixed, env=env),
               daemon(client, client_config, client_ctl, client_mixed, env=env)):
             for name, _, _, inner in METHODS:
@@ -171,7 +169,6 @@ rules: ['MATCH,Choose']
                 assert read(stream, len(data)) == data
                 assert time.monotonic() - start >= 0.6
             print(f"{server}: Shadowsocks JLS routed TLS fallback and rate limit passed", flush=True)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
     return hellos
 
 
@@ -179,7 +176,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--fingerprints", action="store_true", help="compare authenticated browser ClientHellos")
     parser.add_argument("--inbound-only", action="store_true", help="use only the pinned outbound")
     args = parser.parse_args()
@@ -195,7 +191,7 @@ def main():
         datagram = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), socks["Echo"])))
         options = {"fingerprints": args.fingerprints}
         expected = verify(original, original, cover, tcp, datagram, **options)
-        for binary in (args.build, args.front_door):
+        for binary in (args.build,):
             if binary:
                 binary = str(Path(binary).resolve())
                 actual = verify(original, binary, cover, tcp, datagram, **options)

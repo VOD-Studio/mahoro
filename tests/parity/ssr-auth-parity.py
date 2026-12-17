@@ -59,8 +59,7 @@ def verify(binary, peer, method, protocol, param, directory, cover="", cover_par
             }
             config = {"mixed-port": mixed, "log-level": "warning",
                       "proxies": [node], "rules": ["MATCH,SSR"]}
-            log = Path(directory, "fallback.log")
-            env = {"RUST_ANYTHING_FALLBACK_LOG": str(log)}
+            env = {}
             with daemon(binary, json.dumps(config), ctl, mixed, env=env), ExitStack() as stack:
                 ids = []
                 for _ in range(2):
@@ -87,7 +86,6 @@ def verify(binary, peer, method, protocol, param, directory, cover="", cover_par
                     packet = b"\0\0\0" + address + payload
                     udp.sendto(packet, (LOOPBACK, mixed))
                     assert udp.recvfrom(65535) == (packet, (LOOPBACK, mixed))
-            assert not log.exists() or not log.read_bytes(), log
         finally:
             server.terminate()
 
@@ -96,7 +94,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--protocol", choices=PROTOCOLS)
     group.add_argument("--http", action="store_true", help="check SSR HTTP cover against the peer")
@@ -111,7 +108,7 @@ def main():
              CASES.parent / "fixtures/ssr-ticket-peer.go"],
             cwd=CASES.parents[1] / "reference/mihomo", check=True,
         )
-        binaries = [binary for binary in (args.original, args.build, args.front_door) if binary]
+        binaries = [binary for binary in (args.original, args.build) if binary]
         for binary in binaries:
             if args.http or args.random_head or args.tls_ticket:
                 if args.tls_ticket:

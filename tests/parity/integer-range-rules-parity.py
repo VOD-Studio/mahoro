@@ -114,11 +114,10 @@ def check_routing(binary, destination, env):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
-    parser.add_argument("--build", default="rust/app/target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
+    parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
-    paths = (args.original,) if args.reference_only else (args.original, args.build, args.front_door)
+    paths = (args.original,) if args.reference_only else (args.original, args.build)
     with ExitStack() as stack:
         destination = stack.enter_context(serving(socketserver.ThreadingTCPServer(
             (LOOPBACK, 0), process["TcpEcho"],
@@ -127,11 +126,9 @@ def main():
             binary = str(Path(path).resolve())
             with tempfile.TemporaryDirectory(prefix="mahoro-integer-range-rules-") as home:
                 home = Path(home)
-                fallback = home / "fallback"
-                env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+                env = {}
                 parsed = check_configuration(binary, home, env)
                 routed = check_routing(binary, destination, env)
-                assert not fallback.exists() or not fallback.read_bytes(), fallback
                 print(f"{binary}: {parsed} range configuration and {routed} live TCP routing checks passed",
                       flush=True)
 

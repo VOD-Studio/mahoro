@@ -70,7 +70,6 @@ def verify(binary):
         manual_path = home / "manual-cache.json"
         manual_path.write_bytes(SEED)
         os.utime(manual_path, (mtime, mtime))
-        fallback = home / "fallback.log"
         config = {
             "mixed-port": mixed, "rules": ["RULE-SET,remote,DIRECT", "MATCH,DIRECT"], "log-level": "error",
             "proxy-providers": {
@@ -84,8 +83,7 @@ def verify(binary):
                            "behavior": "domain", "url": f"http://{LOOPBACK}:{port}/rules"},
             },
         }
-        with daemon(binary, json.dumps(config), ctl, mixed, home=home,
-                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+        with daemon(binary, json.dumps(config), ctl, mixed, home=home):
             def proxy_names(name="remote"):
                 status, _, value = request(ctl, "GET", f"/providers/proxies/{name}")
                 assert status == 200, value
@@ -121,7 +119,6 @@ def verify(binary):
 
             third_proxy = server.probes["/proxies"].get(timeout=INTERVAL + 2)
             assert INTERVAL - 1 <= third_proxy - second_proxy <= INTERVAL + 2, (second_proxy, third_proxy)
-            assert not fallback.exists() or not fallback.read_text()
     print(f"{binary}: startup retry, cache retention, shared manual failure state, 20-second backoff and 23-second reset passed",
           flush=True)
 

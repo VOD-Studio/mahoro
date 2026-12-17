@@ -9,7 +9,6 @@ from pathlib import Path
 import runpy
 import socket
 import socketserver
-import tempfile
 
 
 CASES = Path(__file__).resolve().parent
@@ -84,10 +83,8 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy,
                 relay["listeners"][0].update({"recv-window-conn": 524288, "recv-window": 1048576})
             if cubic_reno:
                 relay["listeners"][0].update({"congestion-controller": standard_controller, "cwnd": 8})
-            with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-listener-") as directory, ExitStack() as servers:
-                listener_log = Path(directory, "fallback.log")
-                servers.enter_context(daemon(listener, json.dumps(relay), server_ctl, server_mixed,
-                                             env={"RUST_ANYTHING_FALLBACK_LOG": str(listener_log)}))
+            with ExitStack() as servers:
+                servers.enter_context(daemon(listener, json.dumps(relay), server_ctl, server_mixed))
                 assert request(server_ctl, "PUT", "/configs", {"payload": json.dumps(relay)})[0] == 204
                 for binary in binaries:
                     existing = {row["id"] for row in snapshot(server_ctl)["connections"] or []}
@@ -116,7 +113,7 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy,
                         del proxy["congestion-controller"]
                     config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
                               "proxies": [proxy], "rules": ["MATCH,Peer"]}
-                    with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-") as directory, ExitStack() as proxies:
+                    with ExitStack() as proxies:
                         if dialer_proxy:
                             hop_ctl, hop_port = free_ports(2)
                             hop = {"mixed-port": hop_port, "mode": "direct", "log-level": "warning"}
@@ -124,9 +121,7 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy,
                             config["proxies"].append({"name": "Hop", "type": "socks5", "server": LOOPBACK,
                                                       "port": hop_port, "udp": True})
                             proxy["dialer-proxy"] = "Hop"
-                        log = Path(directory, "fallback.log")
-                        with (daemon(binary, json.dumps(config), ctl, mixed,
-                                     env={"RUST_ANYTHING_FALLBACK_LOG": str(log)}),
+                        with (daemon(binary, json.dumps(config), ctl, mixed),
                               ExitStack() as flows):
                             assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
                             status, _, info = request(ctl, "GET", "/proxies/Peer")
@@ -173,7 +168,6 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy,
                                 hops = [row["metadata"] for row in snapshot(hop_ctl)["connections"] or []
                                         if row["metadata"]["network"] == "udp"]
                                 assert len(hops) == 1 and hops[0]["destinationPort"] == str(inbound), hops
-                        assert not log.exists() or not log.read_bytes(), log
                     route = " via SOCKS5" if dialer_proxy else ""
                     congestion = f" {bbr}" if bbr else ""
                     if profile:
@@ -188,14 +182,12 @@ def verify(original, listener, binaries, tcp, udp, alternate, dialer_proxy,
                         congestion = " default congestion controller"
                     print(f"{binary} -> {listener}: {version}{congestion} TCP and UDP over {'stream' if over_stream else 'DATAGRAM'}{route} passed",
                           flush=True)
-                assert not listener_log.exists() or not listener_log.read_bytes(), listener_log
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     parser.add_argument("--inbound", action="store_true", help="exercise each binary as the listener")
     parser.add_argument("--dialer-proxy", action="store_true", help="send QUIC through a SOCKS5 UDP relay")
     congestion = parser.add_mutually_exclusive_group()
@@ -208,7 +200,7 @@ def main():
     congestion.add_argument("--default-congestion", action="store_true", help="test the default sender on two concurrent long streams")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    binaries = [str(Path(path).resolve()) for path in (args.original, args.build, args.front_door) if path]
+    binaries = [str(Path(path).resolve()) for path in (args.original, args.build) if path]
     with ExitStack() as stack:
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer(
             (LOOPBACK, 0), carrier["http"]["shared"]["TcpEcho"])))

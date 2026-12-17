@@ -9,7 +9,6 @@ validation errors and persisted instance identity as two reference Mihomo nodes.
 import argparse
 from contextlib import ExitStack, contextmanager
 import json
-import os
 from pathlib import Path
 import re
 import runpy
@@ -211,19 +210,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
     parser.add_argument("--build", type=Path, default=ROOT / "target/debug/mahoro")
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
     subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
     subprocess.run(["ip", "addr", "add", f"{TARGET}/32", "dev", "lo"], check=True)
     original = args.original.resolve()
-    candidates = [path.resolve() for path in (args.build, args.front_door) if path]
+    candidates = [path.resolve() for path in (args.build,) if path]
     expected_checks = validation(original)
     for binary in candidates:
         assert validation(binary) == expected_checks, (binary, validation(binary), expected_checks)
     print("validation:", json.dumps(expected_checks))
-    with echo_servers() as (tcp_port, udp_port), tempfile.TemporaryDirectory() as scratch:
-        fallback = Path(scratch, "fallback.jsonl")
-        os.environ["RUST_ANYTHING_FALLBACK_LOG"] = str(fallback)
+    with echo_servers() as (tcp_port, udp_port), tempfile.TemporaryDirectory():
 
         def run(server, client):
             ports = free_ports(5) + (tcp_port, udp_port)
@@ -254,7 +250,6 @@ def main():
                         until(time.monotonic() + 40, lambda: socks_tcp(ports[3], tcp_port, b"id"))
                     assert restart_keeps_identity(binary, ports, home), binary
             print(f"{label(binary)}: instance_id persisted")
-        assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 
 if __name__ == "__main__":

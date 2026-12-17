@@ -4,7 +4,6 @@
 import argparse
 from contextlib import ExitStack, contextmanager
 import json
-import os
 from pathlib import Path
 from queue import Queue
 import runpy
@@ -75,11 +74,9 @@ def verify(binary, original, endpoints, family, host, configured, expected, outg
     listener = named["listener"](port, options if outgoing else marked) | {"listen": listener_host}
     server = {"mixed-port": server_mixed, "mode": "direct", "listeners": [listener]}
     with ExitStack() as stack:
-        directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="kcptun-dscp-"))
-        fallback = Path(directory, "fallback.log")
+        stack.enter_context(tempfile.TemporaryDirectory(prefix="kcptun-dscp-"))
         server_binary = original if outgoing else binary
-        stack.enter_context(named["daemon"](server_binary, json.dumps(server), server_ctl, server_mixed,
-                                           env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(named["daemon"](server_binary, json.dumps(server), server_ctl, server_mixed))
         named["ready"](server_mixed, health)
         relay_port, observed = stack.enter_context(relay((backend, port), host, family, outgoing))
         proxy = named["node"]("Kcptun", relay_port, marked if outgoing else options)
@@ -87,15 +84,13 @@ def verify(binary, original, endpoints, family, host, configured, expected, outg
         client = {"ipv6": True, "mixed-port": client_mixed, "mode": "rule", "proxies": [proxy],
                   "rules": [f"DST-PORT,{health},DIRECT", "MATCH,Kcptun"]}
         client_binary = binary if outgoing else original
-        stack.enter_context(named["daemon"](client_binary, json.dumps(client), client_ctl, client_mixed,
-                                           env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(named["daemon"](client_binary, json.dumps(client), client_ctl, client_mixed))
         named["ready"](client_mixed, health)
         with named["proxy_client"](client_mixed, echo, "socks5") as stream:
             named["exchange"](stream, b"named Kcptun Traffic Class")
         values = [observed.get(timeout=1)]
         while not observed.empty():
             values.append(observed.get_nowait())
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
         role = "outbound" if outgoing else "inbound"
         endpoint = host if outgoing else listener_host
         print(f"{Path(binary).name} {role} {endpoint!r}, dscp {configured}, Traffic Class {values[0]}",
@@ -107,10 +102,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=Path("reference/mihomo/bin/mihomo"))
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
     original = str(args.original.resolve())
-    os.environ.setdefault("RUST_ANYTHING_ORIGINAL", original)
     profiles = (
         (socket.AF_INET, LOOPBACK, ((None, 0), (13, 52), (-1, 252), (255, 252), (269, 52))),
         (socket.AF_INET6, "::1", ((None, 0), (13, 13), (-1, 0), (255, 255), (269, 0))),
@@ -121,7 +114,7 @@ def main():
                 socketserver.ThreadingTCPServer((LOOPBACK, 0), named["outbound"]["TcpEcho"])))
             for _ in range(2)
         )
-        for executable in (args.original, args.build, args.front_door):
+        for executable in (args.original, args.build):
             if executable:
                 binary = str(executable.resolve())
                 for outgoing in (False, True):

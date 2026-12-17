@@ -8,7 +8,6 @@ from pathlib import Path
 import runpy
 import socket
 import socketserver
-import tempfile
 
 
 CASES = Path(__file__).resolve().parent
@@ -29,7 +28,7 @@ class Gateway(socketserver.StreamRequestHandler):
         self.rfile.read(1)
 
 
-def exercise(binary, relay, echo, fallback):
+def exercise(binary, relay, echo):
     ctl, mixed = udp["free_ports"](2)
     config = f"""mixed-port: {mixed}
 mode: rule
@@ -40,8 +39,7 @@ proxies:
   - {{name: Gateway, type: http, server: {LOOPBACK}, port: {relay}}}
 rules: ['NETWORK,UDP,DIRECT', 'MATCH,Gateway']
 """
-    with udp["daemon"](str(binary), config, ctl, mixed,
-                       env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+    with udp["daemon"](str(binary), config, ctl, mixed):
         def verify(client, network, kind, host, port):
             _, _, snapshot = udp["request"](ctl, "GET", "/connections")
             record, = [
@@ -89,18 +87,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     options = parser.parse_args()
     with ExitStack() as stack:
         relay = stack.enter_context(udp["serving"](socketserver.ThreadingTCPServer((LOOPBACK, 0), Gateway)))
         echo = stack.enter_context(udp["serving"](socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
-        home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-inbound-address-")))
-        fallback = home / "fallback.log"
-        for arg in (options.original, options.build, options.front_door):
+        for arg in (options.original, options.build):
             if arg:
-                exercise(Path(arg).resolve(), relay, echo, fallback)
-        if options.front_door:
-            assert not fallback.exists() or fallback.stat().st_size == 0
+                exercise(Path(arg).resolve(), relay, echo)
 
 
 if __name__ == "__main__":

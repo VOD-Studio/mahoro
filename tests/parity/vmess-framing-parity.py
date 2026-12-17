@@ -103,18 +103,15 @@ proxy-groups:
   - {{name: Choose, type: select, proxies: [{", ".join(case[0] for case in cases)}]}}
 rules: ["MATCH,Choose"]
 """
-    with tempfile.TemporaryDirectory(prefix="mahoro-vmess-framing-") as directory:
-        fallback = Path(directory, "fallback.log")
-        with daemon(binary, config, ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            for name, _, _, flags, security, alter_id in cases:
-                assert udp["request"](ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
-                tcp_roundtrip(mixed, tcp_port)
-                wire = read_probe(probe)
-                assert wire == (flags, security, 1, alter_id > 0), (binary, name, "TCP", wire, flags)
-                udp_roundtrip(ctl, mixed, udp_port)
-                wire = read_probe(probe)
-                assert wire == (flags or 1, security, 2, alter_id > 0), (binary, name, "UDP", wire, flags)
-        assert not fallback.exists() or not fallback.read_bytes(), binary
+    with daemon(binary, config, ctl, mixed):
+        for name, _, _, flags, security, alter_id in cases:
+            assert udp["request"](ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
+            tcp_roundtrip(mixed, tcp_port)
+            wire = read_probe(probe)
+            assert wire == (flags, security, 1, alter_id > 0), (binary, name, "TCP", wire, flags)
+            udp_roundtrip(ctl, mixed, udp_port)
+            wire = read_probe(probe)
+            assert wire == (flags or 1, security, 2, alter_id > 0), (binary, name, "UDP", wire, flags)
     print(f"{binary}: {len(cases) * 2} VMess framing cases passed")
 
 
@@ -122,7 +119,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -139,7 +135,7 @@ def main():
         relay_config += udp["listener"]("vmess", relay, alter_id=16)
         stack.enter_context(daemon(original, relay_config, ctl, mixed))
         probe, probe_port = stack.enter_context(wire_probe(executable, relay))
-        for binary in (original, args.build, args.front_door):
+        for binary in (original, args.build):
             if binary:
                 verify(str(Path(binary).resolve()), probe, probe_port, tcp_port, udp_port)
 

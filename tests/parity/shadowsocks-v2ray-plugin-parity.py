@@ -164,14 +164,11 @@ rules: ["MATCH,Choose"]
         Path(directory, "plugin.txt").write_bytes(feed["plugin.txt"])
         invalid = Path(directory, "invalid.yaml")
         invalid.write_text(config.replace("mode: websocket", "mode: http", 1))
-        diagnostic_log = Path(directory, "validation-fallback.log")
         result = subprocess.run([binary, "-d", directory, "-f", str(invalid), "-t"],
                                 capture_output=True, text=True, timeout=5,
-                                env={**os.environ, "RUST_ANYTHING_FALLBACK_LOG": str(diagnostic_log)})
+                                env={**os.environ, })
         assert result.returncode == 1 and "obfs mode error: http" in (result.stdout + result.stderr), result
-        diagnostic = " (invalid-config diagnostic from Go)" if diagnostic_log.exists() and diagnostic_log.read_bytes() else ""
-        fallback = Path(directory, "fallback.log")
-        with daemon(binary, config, ctl, mixed, feed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+        with daemon(binary, config, ctl, mixed, feed):
             ws["subscriptions"]["provider_state"](ctl, "plugin-feed", ["from-uri"])
             for name, relay, path, secure, count in (
                 ("plain", "plain", "/plain", False, 0),
@@ -190,8 +187,7 @@ rules: ["MATCH,Choose"]
                         check_request(relays[relay], path, secure, count)
                 except Exception as error:
                     raise AssertionError(f"{binary}: {name}") from error
-        assert not fallback.exists() or not fallback.read_bytes(), binary
-    print(f"{binary}: 9 Shadowsocks v2ray-plugin checks passed{diagnostic}", flush=True)
+    print(f"{binary}: 9 Shadowsocks v2ray-plugin checks passed", flush=True)
 
 
 def check_request(relay, path, secure, prefix, peer_certificate=None):
@@ -251,7 +247,7 @@ proxy-groups:
 rules: ["MATCH,Choose"]
 """
         env = {"SAFE_PATHS": str(approved), "SKIP_SAFE_PATH_CHECK": "false",
-               "RUST_ANYTHING_FALLBACK_LOG": str(base / "fallback.log")}
+               }
         feed = {"feeds/nodes.yaml": ("proxies:" + node("provider", relative_cert, relative_key)).encode()}
         config_path = home / "test-config.yaml"
         config_path.write_text(config)
@@ -300,7 +296,6 @@ rules: ["MATCH,Choose"]
                 replace_key_file(relative_key, rotated_key)
                 roundtrip("provider", new_identity)
                 roundtrip("relative", new_identity)
-        assert not (base / "fallback.log").exists() or not (base / "fallback.log").read_bytes(), binary
     print(f"{binary}: 10 file-backed Shadowsocks client-certificate checks passed", flush=True)
 
 
@@ -308,7 +303,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -329,7 +323,7 @@ def main():
         relay_config += ss["listener"]("legacy", *ss["LEGACY"][0], legacy)
         relay_config += ss["listener"]("modern", *ss["SS2022"][0], modern)
         stack.enter_context(daemon(original, relay_config, ctl, mixed))
-        for binary in (original, args.build, args.front_door):
+        for binary in (original, args.build):
             if binary:
                 with ExitStack() as probes:
                     plain, plain_port = probes.enter_context(plain_relay(legacy))

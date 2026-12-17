@@ -215,10 +215,9 @@ def check(binary, name, certs, directory, backend_port, tcp_port, udp_ports):
     role, mode, target_tls, proxy_tls, authority_port = PROFILES[name]
     ca, cert, key = certs
     ctl, mixed = free_ports(2)
-    fallback = directory / "fallback"
     env = PROXY_ENV | {
         "SSL_CERT_FILE": str(ca), "DISABLE_SYSTEM_CA": "false", "DISABLE_EMBED_CA": "true",
-        "RUST_ANYTHING_FALLBACK_LOG": str(fallback),
+
     }
     with ExitStack() as stack:
         origin = Relay((LOOPBACK, backend_port), "origin", tls_context(cert, key) if target_tls else None)
@@ -271,15 +270,13 @@ def check(binary, name, certs, directory, backend_port, tcp_port, udp_ports):
         sessions, tokens = sudoku["split_phases"](phases, PATH_ROOT, mode)
         assert len(sessions) == len(tokens) == 2, "expected distinct TCP and UDP split sessions"
         assert all(session.get("ed") for session in sessions), "expected early KIP in both authorizations"
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{binary}: Sudoku {mode} {name} TCP and UDP passed", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
-    parser.add_argument("--build", default="rust/app/target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
+    parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--reference-only", action="store_true")
     parser.add_argument("--case", action="append", choices=PROFILES)
     args = parser.parse_args()
@@ -301,7 +298,7 @@ def main():
         }
         stack.enter_context(daemon(original, json.dumps(server), ctl, mixed, env=PROXY_ENV))
         sudoku["wait_for_listener"](backend_port)
-        binaries = [original] if args.reference_only else [original, args.build, args.front_door]
+        binaries = [original] if args.reference_only else [original, args.build]
         for index, binary in enumerate(filter(None, binaries)):
             for name in args.case or PROFILES:
                 case = directory / f"{index}-{name}"

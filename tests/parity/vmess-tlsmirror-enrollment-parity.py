@@ -60,9 +60,8 @@ def exercise(client, server, covers, tcp, target, *, pooled=False):
                              "IN-USER,inside,DIRECT", "MATCH,REJECT"])
 
     hop = config(hop_mixed, rules=[f"DST-PORT,{ports[-1]},DIRECT", "MATCH,REJECT"])
-    with tempfile.TemporaryDirectory(prefix="mahoro-vmess-enrollment-") as home, ExitStack() as stack:
-        fallback = Path(home, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with ExitStack() as stack:
+        env = {}
         stack.enter_context(daemon(server, relay(), remote_ctl, remote_mixed, env=env))
         stack.enter_context(daemon(server, hop, hop_ctl, hop_mixed, env=env))
         stack.enter_context(daemon(client, outgoing, ctl, mixed, env=env))
@@ -96,7 +95,6 @@ def exercise(client, server, covers, tcp, target, *, pooled=False):
         fixture["select"](ctl, "Replacement")
         with mux["grpc"]["tunnel"](mixed, tcp, b"registered under replacement key"):
             inspect(remote_ctl, "tcp", "TCP", "inside", tcp)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
         print(f"{client} -> {server}: enrollment rejection, ordinary TLS and key reload passed", flush=True)
 
 
@@ -104,7 +102,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with tempfile.TemporaryDirectory(prefix="mahoro-vmess-enrollment-peer-") as home, ExitStack() as stack:
@@ -116,7 +113,7 @@ def main():
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), vmess["framing"]["TcpEcho"])))
         target = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
         exercise(original, original, covers, tcp, target)
-        for binary in (args.build, args.front_door):
+        for binary in (args.build,):
             if binary:
                 native = str(Path(binary).resolve())
                 exercise(original, native, covers, tcp, target)

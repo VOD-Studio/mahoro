@@ -9,7 +9,6 @@ import runpy
 import socketserver
 import ssl
 import struct
-import tempfile
 
 CASES = Path(__file__).resolve().parent
 tcp = runpy.run_path(str(CASES / "vless-mux-reload-parity.py"))
@@ -80,10 +79,8 @@ def verify(binary, identity, transport, previous, delayed, fresh):
     def config(chain):
         return base | {"proxies": [{"name": chain, "type": "direct"}], "rules": [f"MATCH,{chain}"]}
 
-    with tempfile.TemporaryDirectory(prefix="mahoro-vless-mux-udp-reload-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
-        stack.enter_context(daemon(binary, json.dumps(config("Before")), control, mixed, files,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+    with ExitStack() as stack:
+        stack.enter_context(daemon(binary, json.dumps(config("Before")), control, mixed, files))
         assert request(control, "PUT", "/configs", {"payload": json.dumps(config("Before"))})[0] == 204
         active = []
         for carrier in (mux_cool, sing_mux):
@@ -113,7 +110,6 @@ def verify(binary, identity, transport, previous, delayed, fresh):
                 except AssertionError as error:
                     mismatches.append((name, stream_id, error.args[0]))
         assert not mismatches, (binary, transport, mismatches)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: {transport} Mux.Cool and sing-mux preserved held UDP and routed fresh associations after reload",
           flush=True)
 
@@ -122,7 +118,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     with ExitStack() as stack:
         certificate = shared["wire"]["gun"]["shadow"]["trojan"]["mtls"]["provider"]["loopback_certificate"]
@@ -132,7 +127,7 @@ def main():
             peer = socketserver.UDPServer((LOOPBACK, 0), trojan["tunnel"]["UdpEcho"])
             peer.tag = b"U"
             targets.append(stack.enter_context(serving(peer)))
-        for selected in (args.original, args.build, args.front_door):
+        for selected in (args.original, args.build):
             if selected:
                 for transport in ("cleartext", "TLS", "WebSocket"):
                     verify(str(Path(selected).resolve()), identity, transport, *targets)

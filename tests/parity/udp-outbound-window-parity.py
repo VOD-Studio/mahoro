@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 import runpy
 import socket
-import tempfile
 
 
 ss = runpy.run_path(str(Path(__file__).with_name("shadowsocks-udp-receive-window-parity.py")))
@@ -64,10 +63,7 @@ def exercise(binary, original, limit):
         echo4 = stack.enter_context(serving(udp["UdpServer"]((local, 0), udp["DatagramPeer"])))
         echo6 = stack.enter_context(serving(udp["UdpServerV6"](("::1", 0), udp["DatagramPeer"])))
         stack.enter_context(daemon(original, json.dumps(peer_config), peer_ctl, 0))
-        folder = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-udp-outbound-window-")))
-        fallback = folder / "fallback.log"
-        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed))
         # SOCKS5 adds a three-byte prefix. Shadowsocks AEAD adds a salt and tag.
         # Shadowsocks 2022 replies add a session header, response metadata and tag.
         framing = [("socks", 3, False)]
@@ -91,7 +87,6 @@ def exercise(binary, original, limit):
                         except (OSError, AssertionError) as error:
                             raise AssertionError((binary, name, address, size, window)) from error
                         checks += 1
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     return checks
 
 
@@ -99,11 +94,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     parser.add_argument("--limit", type=int, choices=(8192, 16384), default=16384)
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    for binary in (args.original, args.build, args.front_door):
+    for binary in (args.original, args.build):
         if binary is not None:
             checks = exercise(str(Path(binary).resolve()), original, args.limit)
             print(f"{binary}: {checks} UDP relay reply size checks passed", flush=True)

@@ -77,8 +77,6 @@ def exercise(binary, protocol, backend, hint, sessions, certificate, echo, datag
     pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert)).hexdigest()
     ctl, mixed = free_ports(2)
     with ExitStack() as stack:
-        folder = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-restls-plugin-")))
-        fallback = folder / "fallback"
         proxies, captures = [], {}
         cases = [(profile or "default", profile, pin) for profile in PROFILES]
         cases.append(("trusted-root", "firefox", None))
@@ -96,8 +94,7 @@ def exercise(binary, protocol, backend, hint, sessions, certificate, echo, datag
             "proxies": proxies, "rules": ["MATCH,Route"],
             "proxy-groups": [{"name": "Route", "type": "select", "proxies": list(captures)}],
         }
-        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed))
         assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
         observed = {}
         for name, capture in captures.items():
@@ -127,7 +124,6 @@ def exercise(binary, protocol, backend, hint, sessions, certificate, echo, datag
                 if attempt == 2:
                     raise AssertionError((binary, protocol, hint, name)) from failure
                 print(f"{binary}: {protocol}/{hint}/{name} retried after a full TLS handshake", flush=True)
-        assert not fallback.exists() or not fallback.read_bytes()
     print(f"{binary}: {protocol} Restls {hint} passed {len(observed)} wire and traffic cases", flush=True)
     return observed
 
@@ -144,7 +140,6 @@ def exercise_empty_host(binary, protocol, backend, hint, certificate, echo):
     )
     ctl, mixed = free_ports(2)
     with ExitStack() as stack:
-        fallback = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-restls-sni-"))) / "fallback"
         probes, proxies = {}, []
         for label, fingerprint, fields, _ in scenarios:
             if label == "no-policy":
@@ -165,8 +160,7 @@ def exercise_empty_host(binary, protocol, backend, hint, certificate, echo):
             "proxies": proxies, "rules": ["MATCH,Route"],
             "proxy-groups": [{"name": "Route", "type": "select", "proxies": [row[0] for row in scenarios]}],
         }
-        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed))
         assert request(ctl, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
         read = tls["mux"]["read"]
         for label, _, _, allowed in scenarios:
@@ -186,7 +180,6 @@ def exercise_empty_host(binary, protocol, backend, hint, certificate, echo):
             else:
                 hello, _ = probes[label].hellos.get(timeout=5)
                 assert 0 not in dict(hello[-1]), (binary, protocol, label)
-        assert not fallback.exists() or not fallback.read_bytes()
     print(f"{binary}: {protocol} {hint} passed {len(scenarios)} empty-host checks", flush=True)
 
 
@@ -194,14 +187,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--cover", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--force-tls12", action="store_true")
     mode.add_argument("--empty-host", action="store_true")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    candidates = [str(Path(name).resolve()) for name in (args.build, args.front_door) if name]
+    candidates = [str(Path(name).resolve()) for name in (args.build,) if name]
     with ExitStack() as stack:
         executable = args.cover.resolve() if args.cover else None
         if executable is None:

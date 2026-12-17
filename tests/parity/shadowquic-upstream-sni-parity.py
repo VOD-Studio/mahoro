@@ -8,7 +8,6 @@ from pathlib import Path
 import runpy
 import socket
 import subprocess
-import tempfile
 
 
 CASES = Path(__file__).parent
@@ -78,60 +77,55 @@ def verify(probe, binary, version):
         response = request(ctl, "PUT", "/configs", {"payload": json.dumps(settings)})
         assert response[0] == 204, response
 
-    with tempfile.TemporaryDirectory(prefix="shadowquic-upstream-sni-") as directory:
-        fallback = Path(directory, "fallback.log")
-        with daemon(binary, json.dumps(settings), ctl, mixed,
-                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            with pending_echo(probe, version, port) as (stream, client):
-                reload()
-                upstream["sni"] = None
-                reload()
-                upstream["sni"] = ""
-                reload()
-                finish_echo(stream, client, expected=True)
-
-            with pending_echo(probe, version, port) as (stream, client):
-                upstream["sni"] = "localhost"
-                reload()
-                # An explicit name replaces the listener even though its effective SNI is unchanged.
-                finish_echo(stream, client, expected=False)
-
-            with pending_echo(probe, version, port) as (stream, client):
-                reload()
-                finish_echo(stream, client, expected=True)
-
-            # A different raw SNI also restores a listener closed by an invalid version.
-            listener["quic-versions"] = ["v3"]
+    with daemon(binary, json.dumps(settings), ctl, mixed):
+        with pending_echo(probe, version, port) as (stream, client):
             reload()
-            assert not occupied(port)
-            listener["quic-versions"] = [version]
+            upstream["sni"] = None
             reload()
-            assert not occupied(port)
-            upstream.pop("sni")
+            upstream["sni"] = ""
             reload()
-            assert occupied(port)
-            with pending_echo(probe, version, port) as (stream, client):
-                listener["alpn"] = None
-                reload()
-                listener["alpn"] = ["h3"]
-                reload()
-                finish_echo(stream, client, expected=True)
+            finish_echo(stream, client, expected=True)
 
-            with pending_echo(probe, version, port) as (stream, client):
-                # The empty list changes the listener even though it still serves h3.
-                listener["alpn"] = []
-                reload()
-                finish_echo(stream, client, expected=False)
+        with pending_echo(probe, version, port) as (stream, client):
+            upstream["sni"] = "localhost"
+            reload()
+            # An explicit name replaces the listener even though its effective SNI is unchanged.
+            finish_echo(stream, client, expected=False)
 
-            with pending_echo(probe, version, port) as (stream, client):
-                del listener["alpn"]
-                reload()
-                finish_echo(stream, client, expected=False)
+        with pending_echo(probe, version, port) as (stream, client):
+            reload()
+            finish_echo(stream, client, expected=True)
 
-            with pending_echo(probe, version, port) as (stream, client):
-                finish_echo(stream, client, expected=True)
+        # A different raw SNI also restores a listener closed by an invalid version.
+        listener["quic-versions"] = ["v3"]
+        reload()
+        assert not occupied(port)
+        listener["quic-versions"] = [version]
+        reload()
+        assert not occupied(port)
+        upstream.pop("sni")
+        reload()
+        assert occupied(port)
+        with pending_echo(probe, version, port) as (stream, client):
+            listener["alpn"] = None
+            reload()
+            listener["alpn"] = ["h3"]
+            reload()
+            finish_echo(stream, client, expected=True)
 
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
+        with pending_echo(probe, version, port) as (stream, client):
+            # The empty list changes the listener even though it still serves h3.
+            listener["alpn"] = []
+            reload()
+            finish_echo(stream, client, expected=False)
+
+        with pending_echo(probe, version, port) as (stream, client):
+            del listener["alpn"]
+            reload()
+            finish_echo(stream, client, expected=False)
+
+        with pending_echo(probe, version, port) as (stream, client):
+            finish_echo(stream, client, expected=True)
     print(f"{binary}: {version} SNI and ALPN reloads and fresh streams passed", flush=True)
 
 
@@ -139,10 +133,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", required=True, type=Path)
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--probe", required=True, type=Path)
     args = parser.parse_args()
-    for binary in (args.original, args.build, args.front_door):
+    for binary in (args.original, args.build):
         if binary is not None:
             for version in ("v1", "v2"):
                 verify(args.probe.resolve(), binary.resolve(), version)

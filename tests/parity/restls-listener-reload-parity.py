@@ -11,7 +11,6 @@ import runpy
 import socket
 import socketserver
 import ssl
-import tempfile
 import threading
 import time
 
@@ -104,7 +103,7 @@ def old_authentication_closed(stream):
 
 def verify(binary, original, target):
     ctl, mixed, client_ctl, client_mixed, port = free_ports(5)
-    with tempfile.TemporaryDirectory(prefix="mahoro-restls-reload-") as directory, ExitStack() as stack:
+    with ExitStack() as stack:
         cert, key = stack.enter_context(certificate("localhost"))
         cover = handshake_server(stack, (cert, key), handler=TrackedCover)
         cover.context.minimum_version = cover.context.maximum_version = ssl.TLSVersion.TLSv1_3
@@ -126,8 +125,7 @@ def verify(binary, original, target):
                               for name, password in (("Before", OUTER), ("After", ROTATED))],
                   "proxy-groups": [{"name": "Select", "type": "select", "proxies": ["Before", "After"]}],
                   "rules": ["MATCH,Select"]}
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed, env=env))
         stack.enter_context(daemon(original, json.dumps(client), client_ctl, client_mixed, env=env))
         reload(ctl, config)
@@ -161,7 +159,6 @@ def verify(binary, original, target):
             wait_for_authentication(ctl, port, target, {old_id})
         with ordinary_tls(port, context) as stream:
             exchange(stream, b"new trusted TLS after listener replacement")
-        assert not fallback.exists() or not fallback.read_bytes(), "unexpected Front Door fallback"
     authentication = "closed" if retired else "still echoed"
     print(f"{Path(binary).name}: old authenticated Restls {authentication} and its cover matched; "
           "old and new trusted TLS and rotated authentication echoed", flush=True)
@@ -172,10 +169,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    binaries = [str(Path(path).resolve()) for path in (args.original, args.build, args.front_door) if path]
+    binaries = [str(Path(path).resolve()) for path in (args.original, args.build) if path]
     with serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), ConnectEcho)) as target:
         results = [verify(binary, original, target) for binary in binaries]
     assert all(results), f"{sum(results)}/{len(results)} old authenticated streams closed on listener replacement"

@@ -135,8 +135,7 @@ def exercise(binary):
     snapshots = []
     with base["network"](), tempfile.TemporaryDirectory(prefix="mahoro-route-prefixes-") as temp:
         temp = Path(temp)
-        fallback = temp / "fallback.log"
-        env = {"PATH": str(temp), "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {"PATH": str(temp), }
         ctl, mixed = controller["free_ports"](2)
         baseline = rules()
         active_rules = {}
@@ -199,7 +198,6 @@ def exercise(binary):
             assert device() is not None
 
         assert device() is None and not any(routes().values()) and rules() == baseline
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(json.dumps(snapshots), flush=True)
 
 
@@ -207,10 +205,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     expected = None
-    for binary in (args.original, args.build, args.front_door):
+    for binary in (args.original, args.build):
         if not binary:
             continue
         binary = str(Path(binary).resolve())

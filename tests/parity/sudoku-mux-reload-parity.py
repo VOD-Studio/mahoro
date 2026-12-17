@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 import runpy
 import socketserver
-import tempfile
 import time
 
 
@@ -72,11 +71,10 @@ def exercise(listener_binary, original, tcp_port):
         ],
     }
     hop = {"mixed-port": hop_mixed, "mode": "direct", "log-level": "warning"}
-    with tempfile.TemporaryDirectory(prefix="mahoro-sudoku-mux-reload-") as home, ExitStack() as stack:
-        fallback = Path(home, "fallback")
+    with ExitStack() as stack:
         stack.enter_context(daemon(
             listener_binary, json.dumps(relay), relay_ctl, relay_mixed,
-            env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)},
+            env={},
         ))
         wait_for_listener(relay_port)
         stack.enter_context(daemon(original, json.dumps(hop), hop_ctl, hop_mixed))
@@ -97,22 +95,20 @@ def exercise(listener_binary, original, tcp_port):
             assert request(relay_ctl, "PUT", "/configs?force=true", {"payload": json.dumps(relay)})[0] == 204
             sudoku["connect_tcp"](client_mixed, tcp_port)
             assert carrier_ids(client_ctl, relay_port) == carrier
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{Path(listener_binary).name}: new mux streams use live rules on the same carrier", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
-    parser.add_argument("--build", default="rust/app/target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
+    parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), sudoku["tcp"]["Echo"])) as echo:
         exercise(original, original, echo)
         if not args.reference_only:
-            for path in (args.build, args.front_door):
+            for path in (args.build,):
                 if path:
                     exercise(str(Path(path).resolve()), original, echo)
 

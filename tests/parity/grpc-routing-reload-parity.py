@@ -70,9 +70,7 @@ def exercise(server, client, probe, protocol, secure, ports, files):
         assert status == 204, body
 
     with ExitStack() as stack:
-        home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-grpc-reload-")))
-        fallback = home / "fallback.log"
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         stack.enter_context(daemon(server, json.dumps(config("Before")), ctl, mixed, files, env=env))
         reload(ctl, config("Before"))
         if protocol == "trojan" and not secure:
@@ -105,7 +103,6 @@ def exercise(server, client, probe, protocol, secure, ports, files):
         reused, chains = routed_connection(ctl, second)
         assert reused == source, (source, reused)
         assert chains == ["After"], chains
-        assert not fallback.exists() or not fallback.read_bytes(), server
     print(f"{server}: {protocol} {'TLS' if secure else 'clear'} reused gRPC selects the current route",
           flush=True)
 
@@ -114,7 +111,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=REFERENCE / "bin" / "mihomo")
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--protocol", choices=("vmess", "trojan"))
     args = parser.parse_args()
     with ExitStack() as stack:
@@ -132,7 +128,7 @@ def main():
             endpoint.tag = b"T"
             ports.append(stack.enter_context(serving(endpoint)))
         client = str(args.original.resolve())
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary:
                 for protocol, secure in PROFILES:
                     if args.protocol is None or args.protocol == protocol:

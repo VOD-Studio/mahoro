@@ -8,7 +8,6 @@ from pathlib import Path
 import runpy
 import socketserver
 import ssl
-import tempfile
 
 CASES = Path(__file__).resolve().parent
 vless = runpy.run_path(str(CASES / "vless-inbound-parity.py"))
@@ -84,10 +83,8 @@ def verify(binary, tcp, extra, identity, transport):
         reload["expect_chain"](control, source, tcp, chain, "shared")
         return payload, source
 
-    with tempfile.TemporaryDirectory(prefix="mahoro-vless-mux-reload-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
-        stack.enter_context(daemon(binary, json.dumps(config("Before")), control, mixed, files,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+    with ExitStack() as stack:
+        stack.enter_context(daemon(binary, json.dumps(config("Before")), control, mixed, files))
         assert request(control, "PUT", "/configs", {"payload": json.dumps(config("Before"))})[0] == 204
         single, single_source = open_single(stack, "Before", b"single stream before reload")
         active = []
@@ -111,7 +108,6 @@ def verify(binary, tcp, extra, identity, transport):
             except AssertionError as error:
                 mismatches.append((name, error.args[0]))
         assert not mismatches, (binary, transport, mismatches)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: {transport} Mux.Cool and sing-mux reload kept held routes and updated new children", flush=True)
 
 
@@ -119,7 +115,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     with ExitStack() as stack:
         certificate = shared["wire"]["gun"]["shadow"]["trojan"]["mtls"]["provider"]["loopback_certificate"]
@@ -129,7 +124,7 @@ def main():
             peer = socketserver.ThreadingTCPServer((LOOPBACK, 0), trojan["tunnel"]["TcpEcho"])
             peer.tag = b"T"
             targets.append(stack.enter_context(serving(peer)))
-        for selected in (args.original, args.build, args.front_door):
+        for selected in (args.original, args.build):
             if selected:
                 for transport in ("cleartext", "TLS", "WebSocket"):
                     verify(str(Path(selected).resolve()), *targets, identity, transport)

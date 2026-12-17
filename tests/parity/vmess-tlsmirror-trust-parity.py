@@ -36,8 +36,7 @@ def cover(stack, peer):
 
 def verify(binary, original, target, peer):
     ctl, mixed, relay_ctl, relay_mixed, port = free_ports(5)
-    with tempfile.TemporaryDirectory(prefix="mahoro-tlsmirror-trust-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
+    with ExitStack() as stack:
         cover_address, certificate_pem = cover(stack, peer)
         relay = {
             "mixed-port": relay_mixed, "log-level": "warning", "mode": "rule",
@@ -55,7 +54,7 @@ def verify(binary, original, target, peer):
             "proxy-groups": [{"name": "Route", "type": "select", "proxies": ["Plain", "Browser"]}],
             "rules": ["MATCH,Route"], "tls": {"custom-certifactes": [certificate_pem]},
         }
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         stack.enter_context(daemon(original, json.dumps(relay), relay_ctl, relay_mixed, env=env))
         stack.enter_context(daemon(binary, json.dumps(client), ctl, mixed, env=env))
         reload(relay_ctl, relay)
@@ -81,7 +80,6 @@ def verify(binary, original, target, peer):
                 select(name)
                 with tunnel(mixed, target, b"trust root restored on reload"):
                     pass
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{Path(binary).name}: both TLS clients used the custom root and followed its reload",
           flush=True)
 
@@ -90,7 +88,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with tempfile.TemporaryDirectory(prefix="mahoro-tlsmirror-trust-peer-") as directory:
@@ -99,7 +96,7 @@ def main():
                         str(CASES.parent / "fixtures/tlsmirror-stream-probe.go")],
                        cwd=CASES.parents[1] / "reference/mihomo", check=True)
         with serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), mirror["vmess"]["framing"]["TcpEcho"])) as target:
-            for binary in (original, args.build, args.front_door):
+            for binary in (original, args.build):
                 if binary:
                     verify(str(Path(binary).resolve()), original, target, peer)
 

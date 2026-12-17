@@ -100,19 +100,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     reference = None
     with tempfile.TemporaryDirectory(prefix="mahoro-yaml-errors-") as directory:
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if not binary:
                 continue
             binary = str(Path(binary).resolve())
-            fallback = Path(directory, "fallback.log")
-            fallback.unlink(missing_ok=True)
-            env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+            env = {}
             results = cli_diagnostics(binary, Path(directory), env), controller_diagnostics(binary, env)
-            assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
             if reference is not None:
                 for expected, actual in zip(reference, results):
                     differences = {key: (expected[key], actual[key]) for key in expected if expected[key] != actual[key]}

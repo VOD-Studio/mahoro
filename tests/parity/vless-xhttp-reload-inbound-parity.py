@@ -8,7 +8,6 @@ from pathlib import Path
 import runpy
 import select
 import socketserver
-import tempfile
 
 CASES = Path(__file__).resolve().parent
 shared = runpy.run_path(str(CASES / "vless-xhttp-shared-inbound-parity.py"))
@@ -84,10 +83,8 @@ def reload_shared(executable, client, listener, identity, tcp, extra):
     }
     probe = ws["grpc"]["probe"]
     trojan = ws["trojan"]
-    with tempfile.TemporaryDirectory(prefix="mahoro-shared-vless-reload-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
-        stack.enter_context(daemon(listener, json.dumps(config(old, "Before")), ctl, mixed, files,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+    with ExitStack() as stack:
+        stack.enter_context(daemon(listener, json.dumps(config(old, "Before")), ctl, mixed, files))
         reload(old, "Before")
         stack.enter_context(daemon(client, json.dumps(outbound), client_ctl, client_mixed))
         assert request(client_ctl, "PUT", "/proxies/XHTTP", {"name": xhttp_before["name"]})[0] == 204
@@ -144,7 +141,6 @@ def reload_shared(executable, client, listener, identity, tcp, extra):
         assert request(client_ctl, "PUT", "/proxies/XHTTP", {"name": xhttp_after["name"]})[0] == 204
         with proxy_client(client_mixed, extra, "socks5") as fresh:
             echo(fresh, b"rotated XHTTP credential")
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{listener}: {'TLS' if identity else 'cleartext'} same-port reload preserves active streams, "
           "keeps old carrier credentials and applies current rules to new streams", flush=True)
 
@@ -153,10 +149,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    candidates = [str(Path(value).resolve()) for value in (args.build, args.front_door) if value]
+    candidates = [str(Path(value).resolve()) for value in (args.build,) if value]
     with ExitStack() as stack:
         executable = xhttp["go_fixture"](stack, "trojan-grpc-probe")
         certificate = wire["gun"]["shadow"]["trojan"]["mtls"]["provider"]["loopback_certificate"]

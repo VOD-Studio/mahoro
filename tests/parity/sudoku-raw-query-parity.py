@@ -63,7 +63,6 @@ def observed(path):
 
 def check(binary, executable, directory, protocol, profile, certs):
     ca, cert, key = certs
-    fallback = directory / "fallback.log"
     ctl, mixed, unused = sudoku["free_ports"](3)
     tls = protocol == "h2"
     with ExitStack() as stack:
@@ -82,7 +81,7 @@ def check(binary, executable, directory, protocol, profile, certs):
         }
         env = carrier["PROXY_ENV"] | {
             "SSL_CERT_FILE": str(ca), "DISABLE_SYSTEM_CA": "false", "DISABLE_EMBED_CA": "true",
-            "RUST_ANYTHING_FALLBACK_LOG": str(fallback),
+
         }
         stack.enter_context(sudoku["daemon"](binary, json.dumps(config), ctl, mixed, env=env))
         deadline = time.monotonic() + 4
@@ -106,18 +105,16 @@ def check(binary, executable, directory, protocol, profile, certs):
             referer = f"{scheme}://{cover}".encode() + RAW_TARGET + b"#frag%09trail"
             assert any(target == RAW_TARGET for target, _ in rows), rows
             assert (b"/end", referer) in rows, rows
-        assert not fallback.exists() or not fallback.read_bytes()
     print(f"{binary}: Sudoku {protocol} redirect query {profile} passed", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default=ROOT / "reference/mihomo/bin/mihomo")
-    parser.add_argument("--build", default=ROOT / "rust/app/target/debug/mahoro")
-    parser.add_argument("--front-door")
+    parser.add_argument("--build", default=ROOT / "target/debug/mahoro")
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
-    binaries = [args.original] if args.reference_only else [args.original, args.build, args.front_door]
+    binaries = [args.original] if args.reference_only else [args.original, args.build]
     with tempfile.TemporaryDirectory(prefix="sudoku-raw-query-") as temp:
         directory = Path(temp)
         executable = directory / "peer"

@@ -160,8 +160,7 @@ def exercise(binary, parent):
     with responders(), tempfile.TemporaryDirectory(prefix="mahoro-tun-udp-") as directory:
         ctl, mixed = controller["free_ports"](2)
         initial = strict["config"](mixed, enabled=False)
-        fallback = Path(directory, "fallback.log")
-        env = {"PATH": directory, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {"PATH": directory, }
         baseline = strict["policy"]()
         mixed_handoff(binary, env)
         assert base["device"]() is None and strict["policy"]() == baseline
@@ -242,17 +241,15 @@ def exercise(binary, parent):
                 strict["update"](ctl, initial)
                 assert base["device"]() is None and strict["policy"]() == baseline
         assert strict["policy"]() == baseline
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     expected = None
-    for binary in (args.original, args.build, args.front_door):
+    for binary in (args.original, args.build):
         if not binary:
             continue
         proc = subprocess.run(["unshare", "--user", "--map-root-user", "--net", sys.executable,

@@ -11,7 +11,6 @@ from pathlib import Path
 import runpy
 import socket
 import socketserver
-import tempfile
 
 
 tunnel = runpy.run_path(str(Path(__file__).with_name("tunnel-inbound-parity.py")))
@@ -227,7 +226,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     with ExitStack() as stack:
         tcp = socketserver.ThreadingTCPServer((LOOPBACK, 0), tunnel["TcpEcho"])
@@ -239,13 +237,6 @@ def main():
         exercise_named(args.original, tcp, origin)
         exercise(args.build, tcp)
         exercise_named(args.build, tcp, origin)
-        if args.front_door:
-            directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-http-"))
-            fallback = Path(directory, "fallback.jsonl")
-            env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-            exercise(args.front_door, tcp, env)
-            exercise_named(args.front_door, tcp, origin, env)
-            assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 
 if __name__ == "__main__":

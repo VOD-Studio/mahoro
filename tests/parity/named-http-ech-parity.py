@@ -149,7 +149,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
     parser.add_argument("--build", type=Path, default=ROOT / "target/debug/mahoro")
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--kind", choices=("http", "mixed", "socks"), default="http")
     args = parser.parse_args()
 
@@ -166,8 +165,6 @@ def main():
         roots.write_bytes(b"".join(cert.read_bytes() for cert, _ in identities))
         clients = ech["mtls"]["credentials"](root)
         binaries = [args.original, args.build]
-        if args.front_door:
-            binaries.append(args.front_door)
         server = (socketserver.ThreadingTCPServer((LOOPBACK, 0), Echo)
                   if args.kind == "socks" else http.server.ThreadingHTTPServer((LOOPBACK, 0), Origin))
         server.daemon_threads = True
@@ -176,10 +173,8 @@ def main():
             udp = (stack.enter_context(controller["serving"](socketserver.UDPServer((LOOPBACK, 0), UdpEcho)))
                    if args.kind == "socks" else None)
             for binary in binaries:
-                fallback = root / "fallback.jsonl"
-                env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if binary == args.front_door else {}
+                env = {}
                 exercise(binary.resolve(), probe, origin, udp, configs, identities, roots, clients, env, args.kind)
-                assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 
 if __name__ == "__main__":

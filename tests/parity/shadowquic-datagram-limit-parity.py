@@ -8,7 +8,6 @@ from pathlib import Path
 import runpy
 import socket
 import socketserver
-import tempfile
 
 wire = runpy.run_path(str(Path(__file__).with_name("shadowquic-outbound-parity.py")))
 daemon, free_ports, request, serving, exchange_tcp, socks, tunnel = (
@@ -41,13 +40,12 @@ def verify(binary, original, version, tcp, echo, *, listener_limit, reliable):
                          "rules": [f"IN-USER,{USER},DIRECT", "MATCH,REJECT"], "listeners": [listener]})
     client = json.dumps({"mixed-port": client_mixed, "mode": "rule", "log-level": "warning",
                          "rules": ["MATCH,Peer"], "proxies": [node]})
-    with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-datagram-limit-") as directory, ExitStack() as flows:
+    with ExitStack() as flows:
         for label, entry, config, ctl, mixed in (
             ("server", server_binary, server, server_ctl, server_mixed),
             ("client", client_binary, client, client_ctl, client_mixed),
         ):
-            fallback = Path(directory, label)
-            flows.enter_context(daemon(entry, config, ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+            flows.enter_context(daemon(entry, config, ctl, mixed))
             assert request(ctl, "PUT", "/configs", {"payload": config})[0] == 204
         with tunnel(client_mixed, socks["target"](LOOPBACK, tcp)) as stream:
             exchange_tcp(stream, b"authenticated TCP before UDP")
@@ -71,8 +69,6 @@ def verify(binary, original, version, tcp, echo, *, listener_limit, reliable):
                 sender.settimeout(0.35)
                 expect_no_datagram(sender)
             exchange_tcp(stream, b"authenticated TCP after UDP")
-        for fallback in Path(directory).iterdir():
-            assert not fallback.read_bytes(), fallback
     endpoint = "listener" if listener_limit else "outbound"
     result = "reliable UDP round trip" if reliable else ("DATAGRAM disabled inbound" if listener_limit else "DATAGRAM send only")
     print(f"{binary}: {version} {endpoint} signed limit, {result}, TCP held", flush=True)
@@ -82,10 +78,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     args = parser.parse_args()
     original = str(Path(args.original).resolve(strict=True))
-    binaries = [str(Path(path).resolve(strict=True)) for path in (args.original, args.build, args.front_door) if path]
+    binaries = [str(Path(path).resolve(strict=True)) for path in (args.original, args.build) if path]
     with serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), wire["carrier"]["http"]["shared"]["TcpEcho"])) as tcp:
         with serving(socketserver.UDPServer((LOOPBACK, 0), socks["Echo"])) as udp:
             for binary in binaries:

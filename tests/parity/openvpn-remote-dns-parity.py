@@ -49,7 +49,6 @@ def exercise(binary, flavor, fixture, protocol, transport, *, trusted=True, uppe
     with ExitStack() as stack:
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-openvpn-dns-")))
         process, details = stack.enter_context(vpn["peer"](fixture, transport, home, "dns"))
-        fallback = home / "fallback.log"
         global_dns = socketserver.UDPServer((LOCAL, 0), GlobalDNS)
         global_dns.questions = []
         global_dns.rule_name = b"".join(bytes([len(label)]) + label.encode("ascii")
@@ -96,7 +95,7 @@ def exercise(binary, flavor, fixture, protocol, transport, *, trusted=True, uppe
             *(f"DOMAIN,{host},{name}" for host in (V4_NAME, V6_NAME, TRUNCATED)),
             f"IP-CIDR,{v4['ip']}/32,{name},no-resolve", f"IP-CIDR,{RULE_IP}/32,{name}", "MATCH,REJECT",
         ]
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         daemon_home = stack.enter_context(vpn["daemon"](binary, json.dumps(config), ctl, mixed, env=env))
         vpn["reload"](ctl, config)
         peer_log = home / f"peer-{transport}.log"
@@ -132,7 +131,6 @@ def exercise(binary, flavor, fixture, protocol, transport, *, trusted=True, uppe
                 daemon_log = (daemon_home / "process.log").read_text()
                 assert "UnknownIssuer" in daemon_log, daemon_log
             assert not global_dns.questions, global_dns.questions
-            assert not fallback.exists() or not fallback.stat().st_size, fallback
             print(f"{flavor}: {protocol.upper()} DNS over OpenVPN {transport.upper()} rejects an untrusted server CA", flush=True)
             return
         tcp(V4_NAME, v4["tcp"])
@@ -160,7 +158,6 @@ def exercise(binary, flavor, fixture, protocol, transport, *, trusted=True, uppe
         if protocol in QUIC_ALPN:
             assert f"quic tls {QUIC_ALPN[protocol]} {NAMESERVER}" in trace, trace
         assert f"dns {protocol} {RULE_NAME}. 1" in trace, trace
-        assert not fallback.exists() or not fallback.stat().st_size, fallback
     print(f"{flavor}: {protocol.upper()} DNS over OpenVPN {transport.upper()}, dual-stack TCP/UDP and cache verified", flush=True)
 
 
@@ -169,7 +166,6 @@ def main():
     parser.add_argument("--peer", required=True, type=Path)
     parser.add_argument("--original", type=Path, default=Path("reference/mihomo/bin/mihomo"))
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--protocol", choices=PROTOCOLS, action="append")
     parser.add_argument("--transport", choices=("tcp", "udp"), action="append")
     parser.add_argument("--uppercase-schemes", action="store_true",
@@ -184,7 +180,7 @@ def main():
             parser.error("--query-annotations supports only UDP, TCP, DoT, and DoQ")
         protocols = args.protocol or non_http
     transports = args.transport or ("tcp", "udp")
-    for flavor, candidate in [("go", args.original), ("native", args.build), ("front", args.front_door)]:
+    for flavor, candidate in [("go", args.original), ("native", args.build)]:
         if not candidate:
             continue
         binary, fixture = str(candidate.resolve()), str(args.peer.resolve())

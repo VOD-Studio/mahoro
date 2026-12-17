@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 import runpy
 import struct
-import tempfile
 
 CASES = Path(__file__).resolve().parent
 idle = runpy.run_path(str(CASES / "vless-xhttp-h2-idle-parity.py"))
@@ -47,17 +46,13 @@ def verify(binary, identity):
         listeners.append(config)
     config = {"mixed-port": mixed, "log-level": "warning", "listeners": listeners, "rules": ["MATCH,DIRECT"]}
     files = {name: path.read_bytes() for name, path in zip(("server.pem", "server.key"), identity, strict=True)}
-    with tempfile.TemporaryDirectory(prefix="mahoro-vless-h2-settings-") as directory:
-        fallback = Path(directory, "fallback.log")
-        with daemon(binary, json.dumps(config), control, mixed, files,
-                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            assert request(control, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
-            for port, (variant, tls) in zip(ports, profiles, strict=True):
-                try:
-                    observe(port, identity if tls else None)
-                except (AssertionError, OSError) as error:
-                    raise AssertionError((binary, variant, tls, error)) from error
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+    with daemon(binary, json.dumps(config), control, mixed, files):
+        assert request(control, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
+        for port, (variant, tls) in zip(ports, profiles, strict=True):
+            try:
+                observe(port, identity if tls else None)
+            except (AssertionError, OSError) as error:
+                raise AssertionError((binary, variant, tls, error)) from error
     print(f"{binary}: six HTTP/2 profiles match ordered SETTINGS and connection window", flush=True)
 
 
@@ -65,12 +60,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     with ExitStack() as stack:
         certificate = shared["wire"]["gun"]["shadow"]["trojan"]["mtls"]["provider"]["loopback_certificate"]
         identity = stack.enter_context(certificate("localhost"))
-        for value in (args.original, args.build, args.front_door):
+        for value in (args.original, args.build):
             if value:
                 verify(str(Path(value).resolve()), identity)
 

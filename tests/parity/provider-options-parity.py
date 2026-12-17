@@ -81,8 +81,8 @@ def cases():
         yield {"proxy-providers": {"test": PROXY | extra}}
 
 
-def check(binary, home, fallback, expected):
-    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+def check(binary, home, expected):
+    env = {}
     ctl, mixed = CONTROLLER["free_ports"](2)
     request = CONTROLLER["request"]
     base = json.dumps({"mixed-port": mixed, "log-level": "silent",
@@ -108,8 +108,6 @@ def check(binary, home, fallback, expected):
                 assert status == 400 and set(body) == {"message"}, (binary, payload, status, body)
                 assert request(ctl, "GET", "/providers/rules") == keep, (binary, payload)
                 rejected += 1
-            if fallback.exists() and fallback.stat().st_size:
-                raise AssertionError((binary, payload, "unexpected fallback"))
             result = normalized_output(out.stdout), body
             if expected is not None:
                 assert result == expected[index], (binary, payload, result, expected[index])
@@ -123,16 +121,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", required=True)
-    parser.add_argument("--front-door", required=True)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-providers-") as directory:
         root = Path(directory).resolve()
         home = root / "home"
         home.mkdir()
-        fallback = root / "fallback.log"
-        expected = check(args.original, home, fallback, None)
-        for binary in (args.build, args.front_door):
-            check(binary, home, fallback, expected)
+        expected = check(args.original, home, None)
+        for binary in (args.build,):
+            check(binary, home, expected)
 
 
 if __name__ == "__main__":

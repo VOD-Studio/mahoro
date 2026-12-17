@@ -102,9 +102,8 @@ def check_events(events, h2, background, application_ready):
 
 def exercise(client, server, peer, tcp, datagram, *, h2=False, background=False, client_fingerprint=""):
     ctl, mixed, remote_ctl, remote_mixed, port = free_ports(5)
-    with tempfile.TemporaryDirectory(prefix="mahoro-vmess-tlsmirror-traffic-") as home, ExitStack() as stack:
-        fallback = Path(home, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with ExitStack() as stack:
+        env = {}
         profile = "traffic-h2" if h2 else "traffic-h1"
         if client_fingerprint == "android":
             profile = "traffic-h1-tls12"
@@ -161,7 +160,6 @@ def exercise(client, server, peer, tcp, datagram, *, h2=False, background=False,
             fixture["select"](ctl, "AfterReady")
             with mux["grpc"]["tunnel"](mixed, tcp, b"VMess after generator stopped"):
                 inspect(remote_ctl, "tcp", "TLSMirror", "inside", tcp)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
         mode = "HTTP/2 background body" if background else "HTTP/2" if h2 else "HTTP/1.1"
         print(f"{client} -> {server}: TLSMirror {mode} passed", flush=True)
 
@@ -170,7 +168,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--client-fingerprint", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
@@ -181,7 +178,7 @@ def main():
                        cwd=fixture["ROOT"] / "reference/mihomo", check=True)
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), vmess["framing"]["TcpEcho"])))
         datagram = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary:
                 client = str(Path(binary).resolve())
                 modes = ((False, False),) if args.client_fingerprint == "android" else (

@@ -9,7 +9,6 @@ from pathlib import Path
 import runpy
 import socket
 import socketserver
-import tempfile
 import time
 
 
@@ -80,12 +79,12 @@ def conflict_state(base, key, port, transport):
     return moved, moved if key == "port" else disabled
 
 
-def exercise(binary, fallback):
+def exercise(binary):
     control, http, socks, mixed, other = free_ports(5)
     ports = (http, socks, mixed)
     base = dict(zip(KEYS, ports, strict=True))
     options = {"log-level": "warning", "rules": ["IP-CIDR,127.0.0.1/32,DIRECT,no-resolve", "MATCH,REJECT"]}
-    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    env = {}
     count = 0
 
     def payload(config):
@@ -201,7 +200,6 @@ def exercise(binary, fallback):
         verify(rest)
         change("force", base)
         verify(base)
-    assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: {count} /configs and IPv4/IPv6 socket checks", flush=True)
 
 
@@ -209,11 +207,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="mahoro-top-listeners-") as directory:
-        for path in filter(None, (args.original, args.build, args.front_door)):
-            exercise(str(Path(path).resolve(strict=True)), Path(directory, "fallback.log"))
+    for path in filter(None, (args.original, args.build)):
+        exercise(str(Path(path).resolve(strict=True)))
 
 
 if __name__ == "__main__":

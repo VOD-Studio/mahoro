@@ -59,15 +59,13 @@ def check_config(flavor, binary):
     ]
     with tempfile.TemporaryDirectory(prefix="mahoro-mieru-traffic-config-") as home:
         config = Path(home, "profile.yaml")
-        fallback = Path(home, "fallback")
         for key, entry in [("listeners", listener(30121)), ("proxies", proxy(30121))]:
             for pattern, diagnostic in cases:
                 config.write_text(json.dumps({key: [entry | {"traffic-pattern": pattern}]}))
-                result = binary.test_config(home, config, fallback)
+                result = binary.test_config(home, config)
                 assert result.returncode == int(bool(diagnostic)) and diagnostic in result.stdout + result.stderr, (
                     key, pattern, diagnostic, result,
                 )
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{flavor}: {len(cases) * 2} traffic-pattern validation and dispatch checks", flush=True)
 
 
@@ -102,9 +100,8 @@ class Observe(socketserver.BaseRequestHandler):
 
 def check_transfer(client, server, echo, mode, response_mode, rotation, no_wait):
     client_ctl, mixed, server_ctl, server_mixed, port = free_ports(5)
-    with tempfile.TemporaryDirectory(prefix="mahoro-mieru-traffic-") as home, ExitStack() as stack:
-        fallback = Path(home, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with ExitStack() as stack:
+        env = {}
         relay = Relay((CARRIER, 0), Observe)
         relay.transfers = []
         relay.peer = CARRIER, port
@@ -136,7 +133,6 @@ def check_transfer(client, server, echo, mode, response_mode, rotation, no_wait)
                 assert prefix[direction].startswith(expected_prefix), prefix
                 encoded = len(payload) * 8 // (3 + effective_mode) if effective_mode else len(payload)
                 assert encoded <= total[direction] <= encoded + 16384, (mode, response_mode, total)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
 
 
 def main():

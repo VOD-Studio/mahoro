@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import runpy
 import subprocess
-import tempfile
 
 
 policy = runpy.run_path(str(Path(__file__).with_name("dns-policy-parity.py")))
@@ -270,7 +269,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     assets = ThreadingHTTPServer((LOOPBACK, 0), fallback["GeodataSource"])
     assets.files = {"/sites.dat": (
@@ -278,15 +276,11 @@ def main():
         + policy["geosite"]("OTHER", ("other.test",))
     )}
     assets.downloads = Counter()
-    with tempfile.TemporaryDirectory(prefix="mahoro-fakeip-filter-") as work:
-        fallback_log = Path(work, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback_log)}
-        with dns["serving"](fallback["server"](primary=True)) as upstream, dns["serving"](assets):
-            for binary in (args.original, args.build, args.front_door):
-                if binary:
-                    exercise(str(Path(binary).resolve()), upstream, assets, env=env)
-        if args.front_door:
-            assert not fallback_log.exists() or fallback_log.stat().st_size == 0
+    env = {}
+    with dns["serving"](fallback["server"](primary=True)) as upstream, dns["serving"](assets):
+        for binary in (args.original, args.build):
+            if binary:
+                exercise(str(Path(binary).resolve()), upstream, assets, env=env)
 
 
 if __name__ == "__main__":

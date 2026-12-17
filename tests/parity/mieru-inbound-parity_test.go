@@ -1,7 +1,7 @@
 // Set up the pinned scratch module as in crates/mahoro-mieru/README.md.
 // Copy this file and the unit's reference_{mux_trace,mux_server,mux_client,udp_session}_test.go
 // into pkg/protocol of that module. Set MAHORO_MIERU_NAMED_DAEMON to each absolute
-// binary path and MAHORO_MIERU_NAMED_FLAVOR to go, native, or front, respectively.
+// binary path and MAHORO_MIERU_NAMED_FLAVOR to go or native.
 // For Windows executables on Linux, set MAHORO_MIERU_WINE to the Wine binary.
 // Set MAHORO_MIERU_TCP_ROTATIONS=350 for a longer same-port replacement run.
 // Run from reference/mihomo with that module file:
@@ -46,12 +46,12 @@ const (
 func TestMahoroNamedMieruInbound(t *testing.T) {
 	binary := os.Getenv("MAHORO_MIERU_NAMED_DAEMON")
 	flavor := os.Getenv("MAHORO_MIERU_NAMED_FLAVOR")
-	if binary == "" || (flavor != "go" && flavor != "native" && flavor != "front") {
-		t.Fatal("Set MAHORO_MIERU_NAMED_DAEMON and MAHORO_MIERU_NAMED_FLAVOR=go|native|front")
+	if binary == "" || (flavor != "go" && flavor != "native") {
+		t.Fatal("Set MAHORO_MIERU_NAMED_DAEMON and MAHORO_MIERU_NAMED_FLAVOR=go|native")
 	}
 	home := t.TempDir()
 	configPath := filepath.Join(home, "config.yaml")
-	fallbackLog := filepath.Join(home, "fallback.log")
+
 	ctl := namedMieruFreePort(t)
 	portA, portB := namedMieruFreePort(t), namedMieruFreePort(t)
 	for portB == portA || portB == ctl {
@@ -108,21 +108,19 @@ func TestMahoroNamedMieruInbound(t *testing.T) {
 		} else {
 			listener[test.key] = test.value
 		}
-		namedMieruTestConfig(t, binary, home, configPath, fallbackLog, candidate, test.message)
+		namedMieruTestConfig(t, binary, home, configPath, candidate, test.message)
 	}
-	namedMieruTestConfig(t, binary, home, configPath, fallbackLog, valid, "")
-	namedMieruTestConfig(t, binary, home, configPath, fallbackLog, configuration("UDP", namedMieruOld, "route-old"), "")
+	namedMieruTestConfig(t, binary, home, configPath, valid, "")
+	namedMieruTestConfig(t, binary, home, configPath, configuration("UDP", namedMieruOld, "route-old"), "")
 	mandatory := configuration("TCP", namedMieruNew, "route-new")
 	mandatory["listeners"].([]map[string]any)[0]["user-hint-is-mandatory"] = true
-	namedMieruTestConfig(t, binary, home, configPath, fallbackLog, mandatory, "")
+	namedMieruTestConfig(t, binary, home, configPath, mandatory, "")
 	for _, seconds := range []int64{0, 60, 9223372036} {
 		candidate := configuration("TCP", namedMieruOld, "route-old")
 		candidate["listeners"].([]map[string]any)[0]["tcp-idle-timeout"] = seconds
-		namedMieruTestConfig(t, binary, home, configPath, fallbackLog, candidate, "")
+		namedMieruTestConfig(t, binary, home, configPath, candidate, "")
 	}
-	if log, _ := os.ReadFile(fallbackLog); len(log) != 0 {
-		t.Fatalf("supported configuration used fallback: %s", log)
-	}
+
 	rotations := 2
 	if value := os.Getenv("MAHORO_MIERU_TCP_ROTATIONS"); value != "" {
 		count, err := strconv.ParseUint(value, 10, 16)
@@ -135,7 +133,7 @@ func TestMahoroNamedMieruInbound(t *testing.T) {
 	defer cancel()
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", ctl)
 	namedMieruWriteConfig(t, configPath, valid)
-	process := namedMieruCommand(ctx, binary, home, configPath, fallbackLog)
+	process := namedMieruCommand(ctx, binary, home, configPath)
 	daemonLog, err := os.Create(filepath.Join(home, "daemon.log"))
 	if err != nil {
 		t.Fatal(err)
@@ -302,9 +300,7 @@ func TestMahoroNamedMieruInbound(t *testing.T) {
 		}
 	}
 	t.Logf("%d successful TCP account rotations over both listener ports", rotations)
-	if log, _ := os.ReadFile(fallbackLog); len(log) != 0 {
-		t.Fatalf("named TCP daemon used fallback: %s", log)
-	}
+
 }
 
 func namedMieruWriteConfig(t *testing.T, path string, config map[string]any) {
@@ -318,28 +314,28 @@ func namedMieruWriteConfig(t *testing.T, path string, config map[string]any) {
 	}
 }
 
-func namedMieruCommand(ctx context.Context, binary, home, path, fallback string, extra ...string) *exec.Cmd {
+func namedMieruCommand(ctx context.Context, binary, home, path string, extra ...string) *exec.Cmd {
 	var args []string
 	if wine := os.Getenv("MAHORO_MIERU_WINE"); wine != "" {
 		nativePath := func(name string) string {
 			return "Z:" + strings.ReplaceAll(name, "/", "\\")
 		}
-		home, path, fallback = nativePath(home), nativePath(path), nativePath(fallback)
+		home, path = nativePath(home), nativePath(path)
 		args = append(args, binary)
 		binary = wine
 	}
 	args = append(args, "-d", home, "-f", path)
 	command := exec.CommandContext(ctx, binary, append(args, extra...)...)
-	command.Env = append(os.Environ(), "RUST_ANYTHING_FALLBACK_LOG="+fallback)
+
 	return command
 }
 
-func namedMieruTestConfig(t *testing.T, binary, home, path, fallback string, config map[string]any, message string) {
+func namedMieruTestConfig(t *testing.T, binary, home, path string, config map[string]any, message string) {
 	t.Helper()
 	namedMieruWriteConfig(t, path, config)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	command := namedMieruCommand(ctx, binary, home, path, fallback, "-t")
+	command := namedMieruCommand(ctx, binary, home, path, "-t")
 	output, err := command.CombinedOutput()
 	if ctx.Err() != nil || (message == "") != (err == nil) || !strings.Contains(string(output), message) {
 		t.Fatalf("configuration test expected %q: (%v)\n%s", message, err, output)

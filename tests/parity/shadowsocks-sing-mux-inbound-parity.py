@@ -8,7 +8,6 @@ from pathlib import Path
 import runpy
 import socketserver
 import sys
-import tempfile
 
 CASES = Path(__file__).resolve().parent
 clients = runpy.run_path(str(CASES / "trojan-sing-mux-client-parity.py"))
@@ -52,11 +51,10 @@ def exercise(original, binary, tcp, udp, eof, tagged_tcp):
             proxy.update({"plugin": "obfs", "plugin-opts": {"mode": "http"}})
         proxies.append(proxy)
     groups = [{"name": "Route", "type": "select", "proxies": [case[0] for case in cases]}]
-    with tempfile.TemporaryDirectory(prefix="mahoro-ss-mux-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
+    with ExitStack() as stack:
         inbound = config(mixed, listeners=listeners, rules=["IN-USER,mux-user,DIRECT", "MATCH,DIRECT"])
         outbound = config(client_mixed, proxies=proxies, rules=["MATCH,Route"], **{"proxy-groups": groups})
-        stack.enter_context(daemon(binary, inbound, ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(binary, inbound, ctl, mixed))
         stack.enter_context(daemon(original, outbound, client_ctl, client_mixed))
         for name, _, _, user_password, protocol in cases:
             assert request(client_ctl, "PUT", "/proxies/Route", {"name": name})[0] == 204
@@ -90,7 +88,6 @@ def exercise(original, binary, tcp, udp, eof, tagged_tcp):
                 result = brutal["exchange"](session, tagged_tcp)
                 brutal["verify_reference"]("padded", result)
             print(f"{binary}: TCP Brutal exchange passed ({result})", flush=True)
-        assert not fallback.exists() or not fallback.read_bytes(), binary
         return result
 
 
@@ -98,7 +95,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -109,7 +105,7 @@ def main():
         eof = socketserver.ThreadingTCPServer((LOOPBACK, 0), clients["EofEcho"])
         ports = [stack.enter_context(serving(server)) for server in (tcp, udp, eof, tagged_tcp)]
         expected = exercise(original, original, *ports)
-        for binary in (args.build, args.front_door):
+        for binary in (args.build,):
             if binary:
                 actual = exercise(original, str(Path(binary).resolve()), *ports)
                 assert actual == expected, (binary, actual, expected)

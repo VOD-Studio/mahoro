@@ -102,13 +102,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--carrier", action="append", choices=CARRIERS)
     parser.add_argument("--hint", action="append", choices=("tls12", "tls13"))
     parser.add_argument("--profile", action="append", choices=(*wire["PROFILES"], "default"))
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    candidates = [str(Path(value).resolve()) for value in (args.build, args.front_door) if value]
+    candidates = [str(Path(value).resolve()) for value in (args.build,) if value]
     profiles = (
         tuple("" if profile == "default" else profile for profile in args.profile)
         if args.profile else wire["PROFILES"]

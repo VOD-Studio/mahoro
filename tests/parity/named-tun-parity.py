@@ -88,8 +88,7 @@ def run(binary, parent, native):
     ctl, mixed = controller["free_ports"](2)
     observations = []
     with base["network"](), tempfile.TemporaryDirectory(prefix="mahoro-named-tun-") as directory:
-        fallback = Path(directory, "fallback.log")
-        env = {"PATH": directory, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {"PATH": directory, }
         baseline = strict["policy"]()
         config = strict["config"](mixed, enabled=False)
         config.update({
@@ -161,7 +160,6 @@ def run(binary, parent, native):
         observations.append("exit-cleanup")
         finder_ownership(binary, env)
         observations.append("auto-detect-finder-ownership")
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(json.dumps(observations), flush=True)
 
 
@@ -169,12 +167,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     parent = str(Path("/proc/self/ns/net").readlink())
     expected = None
-    for kind, binary in (("reference", args.original), ("native", args.build),
-                         ("front-door", args.front_door)):
+    for kind, binary in (("reference", args.original), ("native", args.build)):
         if binary is None:
             continue
         result = subprocess.run(["unshare", "--user", "--map-root-user", "--net", sys.executable,

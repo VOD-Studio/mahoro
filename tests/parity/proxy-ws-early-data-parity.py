@@ -270,14 +270,11 @@ rules: ["MATCH,Choose"]
         invalid = Path(directory, "invalid.yaml")
         invalid.write_text(config.replace("max-early-data: 32", "max-early-data: invalid", 1))
         Path(directory, "fast-open.txt").write_bytes(feed["fast-open.txt"])
-        validation_log = Path(directory, "validation-fallback.log")
         validation = subprocess.run([binary, "-d", directory, "-f", str(invalid), "-t"],
                                     capture_output=True, text=True, timeout=5,
-                                    env={**os.environ, "RUST_ANYTHING_FALLBACK_LOG": str(validation_log)})
+                                    env={**os.environ, })
         assert validation.returncode == 1 and "max-early-data" in (validation.stdout + validation.stderr), validation
-        validation_via_go = validation_log.exists() and bool(validation_log.read_bytes())
-        fallback = Path(directory, "fallback.log")
-        with daemon(binary, config, ctl, mixed, feed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+        with daemon(binary, config, ctl, mixed, feed):
             subscriptions["provider_state"](ctl, "fast-feed", ["From-URI"])
             cases.append(("From-URI", "vless", False, False, "", "/fast-uri", "", no_early_data, 0))
             for name, proto, secure, framed, _, path, query, field, count in cases:
@@ -294,10 +291,8 @@ rules: ["MATCH,Choose"]
                         check_request(relay, proto, secure, framed, path, query, field, count)
                 except Exception as error:
                     raise AssertionError(f"{binary}: {name}") from error
-        assert not fallback.exists() or not fallback.read_bytes(), binary
-    diagnostic = " (invalid-config diagnostic from Go)" if validation_via_go else ""
     checks = len(cases) * 2 - len(rejected) + 1
-    print(f"{binary}: {checks} WebSocket early data and HTTPUpgrade checks passed{diagnostic}", flush=True)
+    print(f"{binary}: {checks} WebSocket early data and HTTPUpgrade checks passed", flush=True)
 
 
 def verify_cover_headers(binary, relays, ports, tcp_port):
@@ -386,16 +381,12 @@ rules: ["MATCH,Choose"]
         if uri:
             assert observations[0][1] == observations[1][1], (name, observations)
 
-    with tempfile.TemporaryDirectory(prefix="mahoro-ws-cover-") as directory:
-        fallback = Path(directory, "fallback.log")
-        with daemon(binary, client, ctl, mixed, {"headers.txt": ("\n".join(feed) + "\n").encode()},
-                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            subscriptions["provider_state"](ctl, "headers", [name for name, *_ in subscriptions_cases])
-            for name, secure, framed, _, host, agent in configured:
-                expect_requests(name, "vless", secure, framed, host, agent, False)
-            for name, proto, secure, framed, host in subscriptions_cases:
-                expect_requests(name, proto, secure, framed, host, None, True)
-        assert not fallback.exists() or not fallback.read_bytes(), binary
+    with daemon(binary, client, ctl, mixed, {"headers.txt": ("\n".join(feed) + "\n").encode()}):
+        subscriptions["provider_state"](ctl, "headers", [name for name, *_ in subscriptions_cases])
+        for name, secure, framed, _, host, agent in configured:
+            expect_requests(name, "vless", secure, framed, host, agent, False)
+        for name, proto, secure, framed, host in subscriptions_cases:
+            expect_requests(name, proto, secure, framed, host, None, True)
     print(f"{binary}: {(len(configured) + len(subscriptions_cases)) * 2} WebSocket and HTTPUpgrade header checks passed",
           flush=True)
 
@@ -404,7 +395,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--cover-headers", action="store_true", help="verify V2Ray and Trojan WebSocket cover headers")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
@@ -423,7 +413,7 @@ def main():
         stack.enter_context(daemon(original, config, ctl, mixed, {
             name: (directory / name).read_bytes() for name in ("cert.pem", "key.pem")
         }))
-        for binary in (original, args.build, args.front_door):
+        for binary in (original, args.build):
             if binary:
                 with ExitStack() as probes:
                     relays = {

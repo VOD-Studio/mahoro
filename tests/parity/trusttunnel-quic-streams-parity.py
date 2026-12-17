@@ -29,17 +29,14 @@ def exercise(binary, cert, key, banner, probe, identity=(), ech=None):
         "listeners": [quic["listener_config"](port, ["udp"], **options)],
         "rules": quic["cases"]["FORWARD"],
     }
-    with tempfile.TemporaryDirectory(prefix="mahoro-trusttunnel-streams-") as home:
-        fallback = Path(home, "fallback.log")
-        with daemon(binary, json.dumps(config), ctl, mixed, {
-            "cert.pem": cert.read_bytes(), "key.pem": key.read_bytes(),
-        }, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            subprocess.run(
-                [probe, f"{LOCAL}:{port}", SERVER, cert, f"{LOCAL}:{banner}", *identity],
-                env={**os.environ, "TRUSTTUNNEL_ECH_CONFIG": ech[0] if ech else ""},
-                check=True, timeout=32,
-            )
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+    with daemon(binary, json.dumps(config), ctl, mixed, {
+        "cert.pem": cert.read_bytes(), "key.pem": key.read_bytes(),
+    }):
+        subprocess.run(
+            [probe, f"{LOCAL}:{port}", SERVER, cert, f"{LOCAL}:{banner}", *identity],
+            env={**os.environ, "TRUSTTUNNEL_ECH_CONFIG": ech[0] if ech else ""},
+            check=True, timeout=32,
+        )
     profile = "mTLS" if identity else "TLS"
     if ech:
         profile += "+ECH"
@@ -50,7 +47,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     parser.add_argument("--ech", action="store_true", help="also require accepted ECH on 0-RTT connections")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-trusttunnel-streams-cert-") as folder:
@@ -65,7 +61,7 @@ def main():
         if args.ech:
             profiles.append(vision["generate_ech_keypair"](args.original, "public.trusttunnel.test"))
         with serving(vision["ThreadedTCPServer"]((LOCAL, 0), vision["BannerEcho"])) as banner:
-            for binary in filter(None, (args.original, args.build, args.front_door)):
+            for binary in filter(None, (args.original, args.build)):
                 for ech in profiles:
                     for identity in ((), (client_cert, client_key)):
                         exercise(str(Path(binary).resolve(strict=True)), cert, key, banner, probe, identity, ech)

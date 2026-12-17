@@ -35,8 +35,7 @@ def run(binary, home, tcp, udp):
     ctl, mixed = free_ports(2)
     executable = home / "ΣςStraßeİſK"
     shutil.copy2("/proc/self/exe", executable)
-    fallback = home / "fallback.log"
-    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    env = {}
     initial = {"mixed-port": mixed, "find-process-mode": "strict", "rules": ["MATCH,DIRECT"]}
     patterns = (
         ("NAME", "ςΣSTRAẞEİSk", "ProcessName"),
@@ -60,7 +59,6 @@ def run(binary, home, tcp, udp):
                 str(Path(__file__).with_name("process-routing-parity.py").resolve()),
                 str(ctl), str(mixed), str(tcp), str(udp), expected,
             ], check=True, timeout=15)
-    assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{binary}: {2 * len(patterns)} Unicode process routes passed", flush=True)
 
 
@@ -68,7 +66,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=Path("reference/mihomo/bin/mihomo"))
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
     with ExitStack() as stack:
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer(
@@ -77,7 +74,7 @@ def main():
         udp = stack.enter_context(serving(socketserver.UDPServer(
             (LOOPBACK, 0), process["socks"]["Echo"],
         )))
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary is not None:
                 with tempfile.TemporaryDirectory(prefix="mahoro-process-") as tmp:
                     run(binary, Path(tmp).resolve(), tcp, udp)

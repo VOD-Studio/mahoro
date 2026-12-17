@@ -6,7 +6,6 @@ import ipaddress
 from pathlib import Path
 import runpy
 import socketserver
-import tempfile
 
 CASES = Path(__file__).resolve().parent
 ctl = runpy.run_path(str(CASES / "controller-parity.py"))
@@ -62,33 +61,30 @@ dns:
 """
     available = system_ipv6 or override in ("1", "TRUE", "True", "T", "t", "true")
     request = ctl["request"]
-    with tempfile.TemporaryDirectory(prefix="mahoro-ipv6-config-") as temporary:
-        fallback = Path(temporary, "fallback.log")
-        env = {"SKIP_SYSTEM_IPV6_CHECK": override, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with ctl["daemon"](binary, config, control, mixed, env=env):
-            expected = [DEFAULT_TUN] if available else []
-            assert_service(control, listen, ipv6=True, addresses=expected, pool=available, real=True)
-            assert request(control, "PATCH", "/configs", {"log-level": "silent"})[0] == 204
-            assert_service(control, listen, ipv6=True, addresses=expected, pool=available, real=True)
+    env = {"SKIP_SYSTEM_IPV6_CHECK": override, }
+    with ctl["daemon"](binary, config, control, mixed, env=env):
+        expected = [DEFAULT_TUN] if available else []
+        assert_service(control, listen, ipv6=True, addresses=expected, pool=available, real=True)
+        assert request(control, "PATCH", "/configs", {"log-level": "silent"})[0] == 204
+        assert_service(control, listen, ipv6=True, addresses=expected, pool=available, real=True)
 
-            custom = config + f"tun:\n  inet6-address: ['{CUSTOM_TUN}']\n"
-            disabled = custom.replace("\nipv6: true", "\nipv6: false")
-            assert request(control, "PUT", "/configs", {"payload": disabled})[0] == 204
-            assert_service(control, listen, ipv6=False, addresses=[], pool=False)
+        custom = config + f"tun:\n  inet6-address: ['{CUSTOM_TUN}']\n"
+        disabled = custom.replace("\nipv6: true", "\nipv6: false")
+        assert request(control, "PUT", "/configs", {"payload": disabled})[0] == 204
+        assert_service(control, listen, ipv6=False, addresses=[], pool=False)
 
-            assert request(control, "PUT", "/configs", {"payload": custom})[0] == 204
-            expected = [CUSTOM_TUN] if available else []
-            assert_service(control, listen, ipv6=True, addresses=expected, pool=available, real=True)
+        assert request(control, "PUT", "/configs", {"payload": custom})[0] == 204
+        expected = [CUSTOM_TUN] if available else []
+        assert_service(control, listen, ipv6=True, addresses=expected, pool=available, real=True)
 
-            empty = custom.replace(f"['{CUSTOM_TUN}']", "[]")
-            assert request(control, "PUT", "/configs", {"payload": empty})[0] == 204
-            assert_service(control, listen, ipv6=True, addresses=[], pool=available, real=True)
+        empty = custom.replace(f"['{CUSTOM_TUN}']", "[]")
+        assert request(control, "PUT", "/configs", {"payload": empty})[0] == 204
+        assert_service(control, listen, ipv6=True, addresses=[], pool=available, real=True)
 
-            invalid = empty.replace("fd00:198:18::1/96", "invalid-prefix")
-            status, _, _ = request(control, "PUT", "/configs", {"payload": invalid})
-            assert status == (400 if available else 204), status
-            assert_service(control, listen, ipv6=True, addresses=[], pool=available, real=True)
-        assert not fallback.exists() or not fallback.read_bytes(), binary
+        invalid = empty.replace("fd00:198:18::1/96", "invalid-prefix")
+        status, _, _ = request(control, "PUT", "/configs", {"payload": invalid})
+        assert status == (400 if available else 204), status
+        assert_service(control, listen, ipv6=True, addresses=[], pool=available, real=True)
     print(f"{binary}: IPv6 unicast={system_ipv6}, override={override!r} startup, PATCH and reload passed", flush=True)
 
 
@@ -96,12 +92,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--system-ipv6", action="store_true",
                         help="the test namespace has a global-unicast IPv6 interface address")
     args = parser.parse_args()
     with ctl["serving"](socketserver.UDPServer((LOOPBACK, 0), dns["Upstream"])) as upstream:
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary:
                 for override in ("", "TrUe", "TRUE", "1"):
                     exercise(str(Path(binary).resolve()), upstream, args.system_ipv6, override)

@@ -8,7 +8,6 @@ import runpy
 import socket
 import socketserver
 import struct
-from tempfile import TemporaryDirectory
 
 
 dns = runpy.run_path(str(Path(__file__).with_name("dns-listener-parity.py")))
@@ -59,7 +58,7 @@ def expect_no_udp(client):
         client.settimeout(4)
 
 
-def exercise(binary, upstream, fallback=None, tcp_limit=16384):
+def exercise(binary, upstream, tcp_limit=16384):
     ctl, mixed, original_destination, provider_destination = dns["free_ports"](4)
     # Nothing is listening at the SOCKS destinations. They are only routing metadata.
     ip_target = target("192.0.2.53", original_destination)
@@ -102,7 +101,7 @@ rules:
   - DST-PORT,{provider_destination},provider-route
   - MATCH,REJECT
 """
-    env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if fallback else None
+    env = None
     with dns["daemon"](binary, config, ctl, mixed, env=env), ExitStack() as stack:
         api = dns["request"]
         status, _, node = api(ctl, "GET", "/proxies/dns-relay")
@@ -208,19 +207,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", nargs="?", const="rust/app/target/debug/mihomo")
     parser.add_argument("--tcp-limit", type=int, choices=(8192, 16384), default=16384)
     args = parser.parse_args()
 
-    with TemporaryDirectory() as temporary, socketserver.UDPServer((LOOPBACK, 0), dns["Upstream"]) as server:
+    with socketserver.UDPServer((LOOPBACK, 0), dns["Upstream"]) as server:
         with dns["serving"](server) as upstream:
             for binary in (args.original, args.build):
                 if binary:
                     exercise(str(Path(binary).resolve()), upstream, tcp_limit=args.tcp_limit)
-            if args.front_door:
-                fallback = Path(temporary, "fallback.jsonl")
-                exercise(str(Path(args.front_door).resolve()), upstream, fallback, args.tcp_limit)
-                assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
 
 
 if __name__ == "__main__":

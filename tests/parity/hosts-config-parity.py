@@ -7,7 +7,6 @@ import ipaddress
 import os
 from pathlib import Path
 import runpy
-import socket
 import socketserver
 import subprocess
 import sys
@@ -51,8 +50,7 @@ def validation(binary, *, pinned):
     ]
     with tempfile.TemporaryDirectory(prefix="mahoro-hosts-config-test-") as work:
         config = Path(work, "config.yaml")
-        fallback = Path(work, "fallback.jsonl")
-        env = {**os.environ, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {**os.environ, }
         configs = [(f"hosts: {body}\n", status, diagnostic)
                    for body, status, diagnostic in cases]
         transport = "proxies: [{name: extra, type: direct}]\n"
@@ -68,7 +66,6 @@ def validation(binary, *, pinned):
             )
             output = result.stdout + result.stderr
             assert result.returncode == status and diagnostic in output, (body, output)
-        assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
     print(f"{binary}: {len(configs)} configured-hosts grammar and diagnostic cases passed", flush=True)
 
 
@@ -112,30 +109,27 @@ rules:
   - DOMAIN,{HOST},DIRECT
   - MATCH,REJECT
 """
-    with tempfile.TemporaryDirectory(prefix="mahoro-hosts-fallback-") as work:
-        fallback = Path(work, "fallback.jsonl")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with controller["daemon"](binary, config, control, mixed, env=env):
-            assert controller["request"](control, "PUT", "/configs", {"payload": config})[0] == 204
-            assert address_records(port, "localhost", 1) == [LOOPBACK]
-            for host in (HOST, ALIAS):
-                assert address_records(port, host, 1) == list(ADDRESSES)
-                assert address_records(port, host, 28) == []
-            case_alias = records(port, "case.alias.test", 5)
-            assert case_alias == [b"\x04Case\x06Target\x07Invalid\0"], case_alias
-            assert records(port, "unicode.alias.test", 5) == [b"\x06" + "中文".encode() + b"\x04CaSe\x07Invalid\0"]
-            assert records(port, "number.alias.test", 5) == [b"\x03123\x0245\0"]
-            for host in ("lan-scalar.test", "lan-list.test"):
-                assert address_records(port, host, 1) == [LAN_V4]
-                assert address_records(port, host, 28) == [LAN_V6]
-            assert address_records(port, "scoped.test", 28) == ["fe80::19"]
-            fixtures["assert_rotation"](lambda: fixtures["tcp_destination"](mixed, control, tcp))
-            fixtures["assert_rotation"](lambda: fixtures["udp_destination"](mixed, udp))
-            invalid = config.replace(f"{ALIAS}: ['..{HOST}..']", f"{ALIAS}: [true]")
-            status, _, error = controller["request"](control, "PUT", "/configs", {"payload": invalid})
-            assert status == 400 and BAD_VALUE in error["message"], error
-            assert address_records(port, ALIAS, 1) == list(ADDRESSES)
-        assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
+    env = {}
+    with controller["daemon"](binary, config, control, mixed, env=env):
+        assert controller["request"](control, "PUT", "/configs", {"payload": config})[0] == 204
+        assert address_records(port, "localhost", 1) == [LOOPBACK]
+        for host in (HOST, ALIAS):
+            assert address_records(port, host, 1) == list(ADDRESSES)
+            assert address_records(port, host, 28) == []
+        case_alias = records(port, "case.alias.test", 5)
+        assert case_alias == [b"\x04Case\x06Target\x07Invalid\0"], case_alias
+        assert records(port, "unicode.alias.test", 5) == [b"\x06" + "中文".encode() + b"\x04CaSe\x07Invalid\0"]
+        assert records(port, "number.alias.test", 5) == [b"\x03123\x0245\0"]
+        for host in ("lan-scalar.test", "lan-list.test"):
+            assert address_records(port, host, 1) == [LAN_V4]
+            assert address_records(port, host, 28) == [LAN_V6]
+        assert address_records(port, "scoped.test", 28) == ["fe80::19"]
+        fixtures["assert_rotation"](lambda: fixtures["tcp_destination"](mixed, control, tcp))
+        fixtures["assert_rotation"](lambda: fixtures["udp_destination"](mixed, udp))
+        invalid = config.replace(f"{ALIAS}: ['..{HOST}..']", f"{ALIAS}: [true]")
+        status, _, error = controller["request"](control, "PUT", "/configs", {"payload": invalid})
+        assert status == 400 and BAD_VALUE in error["message"], error
+        assert address_records(port, ALIAS, 1) == list(ADDRESSES)
     print(f"{binary}: aliases, ordered IPs, LAN filtering, scoped AAAA and TCP/UDP routing passed", flush=True)
 
 
@@ -150,7 +144,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     parser.add_argument("--reference-only", action="store_true")
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -169,7 +162,7 @@ def main():
         udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), fixtures["UdpTarget"])))
         stack.enter_context(serving(socketserver.UDPServer((ADDRESSES[1], udp), fixtures["UdpTarget"])))
         upstream = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), dns["Upstream"])))
-        binaries = (args.original,) if args.reference_only else (args.original, args.build, args.front_door)
+        binaries = (args.original,) if args.reference_only else (args.original, args.build)
         for binary in filter(None, binaries):
             validation(binary, pinned=binary == args.original)
             traffic(binary, tcp, udp, upstream)

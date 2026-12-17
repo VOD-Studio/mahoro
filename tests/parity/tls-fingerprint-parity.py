@@ -70,8 +70,7 @@ def browser_cases(binary, backend, protocol, network, profiles, target, echo, ce
     base = {"server": LOOPBACK, "udp": True, **client, **extra}
     label = f"{protocol}/{network}{'/ech' if extra else ''}"
     with ExitStack() as stack:
-        home = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-tls-browser-"))
-        fallback = Path(home, "fallback.log")
+        stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-tls-browser-"))
         captures, proxies = {}, []
         for profile in profiles:
             capture, port = tls["capture_client_hello"](stack, backend, profile)
@@ -87,8 +86,7 @@ def browser_cases(binary, backend, protocol, network, profiles, target, echo, ce
             "proxy-groups": [{"name": "Route", "type": "select", "proxies": list(profiles)}],
             "rules": ["MATCH,Route"], "tls": {"custom-certifactes": [cert.read_text()]},
         }
-        stack.enter_context(daemon(binary, json.dumps(settings), ctl, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(binary, json.dumps(settings), ctl, mixed))
         observed = {}
         for profile in profiles:
             assert request(ctl, "PUT", "/proxies/Route", {"name": profile})[0] == 204
@@ -120,7 +118,6 @@ def browser_cases(binary, backend, protocol, network, profiles, target, echo, ce
             # Every later carrier, including the UDP relay, offers the same preset.
             later = list(drain(capture.hellos))
             assert all(item == hello for item in later), (binary, label, profile, hello, later)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     return observed
 
 
@@ -128,14 +125,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--protocol", action="append", choices=PROTOCOLS)
     parser.add_argument("--network", action="append", choices=NETWORKS)
     parser.add_argument("--layer", action="append", choices=LAYERS)
     parser.add_argument("--profile", action="append")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    binaries = [str(Path(binary).resolve()) for binary in (args.build, args.front_door) if binary]
+    binaries = [str(Path(binary).resolve()) for binary in (args.build,) if binary]
     total = accepted = 0
     for layer in args.layer or LAYERS:
         profiles = tuple(profile for profile in LAYERS[layer] if not args.profile or profile in args.profile)

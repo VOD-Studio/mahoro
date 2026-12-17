@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 import runpy
 import socketserver
-import tempfile
 
 CASES = Path(__file__).resolve().parent
 vless = runpy.run_path(str(CASES / "vless-xhttp-shared-inbound-parity.py"))
@@ -49,10 +48,8 @@ def verify(client, listener, identity, destination):
     before = [first, last | {"flow": VISION}, independent]
     after = [first | {"flow": VISION}, last, independent]
     cases = ((before, True), (after, False))
-    with tempfile.TemporaryDirectory(prefix="mahoro-vless-username-flow-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
-        stack.enter_context(daemon(listener, json.dumps(inbound_config(before)), control, mixed, files,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+    with ExitStack() as stack:
+        stack.enter_context(daemon(listener, json.dumps(inbound_config(before)), control, mixed, files))
         stack.enter_context(daemon(client, json.dumps(outbound_config), outbound_control, outbound_mixed))
         for users, shared_vision in cases:
             updated = {"payload": json.dumps(inbound_config(users))}
@@ -69,7 +66,6 @@ def verify(client, listener, identity, destination):
                     if reply:
                         assert reply + read(stream, len(MESSAGE) - 1) == MESSAGE
                 assert bool(reply) == expected, (listener, node["name"], shared_vision, expected, reply)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{listener}: all 12 username flow cases passed, including same-port flow reload", flush=True)
 
 
@@ -77,10 +73,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    candidates = [str(Path(binary).resolve()) for binary in (args.build, args.front_door) if binary]
+    candidates = [str(Path(binary).resolve()) for binary in (args.build,) if binary]
     with ExitStack() as stack:
         wire = vless["wire"]
         certificate = wire["gun"]["shadow"]["trojan"]["mtls"]["provider"]["loopback_certificate"]

@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 import runpy
 import socket
-import tempfile
 
 
 gun = runpy.run_path(str(Path(__file__).with_name("gun-http1-shared-parity.py")))
@@ -89,16 +88,13 @@ def verify(binary, identity):
                  for port, profile in zip(ports, profiles, strict=True)]
     config = json.dumps({"mixed-port": mixed, "log-level": "warning", "listeners": listeners, "rules": ["MATCH,DIRECT"]})
     files = {name: path.read_bytes() for name, path in zip(("server.pem", "server.key"), identity, strict=True)}
-    with tempfile.TemporaryDirectory(prefix="mahoro-gun-h2-response-") as directory:
-        fallback = Path(directory, "fallback.log")
-        with daemon(binary, config, ctl, mixed, files, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            assert request(ctl, "PUT", "/configs", {"payload": config})[0] == 204
-            for port, profile, listener in zip(ports, profiles, listeners, strict=True):
-                try:
-                    exercise(port, listener, identity if profile[1] else None)
-                except (AssertionError, OSError) as error:
-                    raise AssertionError((binary, profile, error)) from error
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+    with daemon(binary, config, ctl, mixed, files):
+        assert request(ctl, "PUT", "/configs", {"payload": config})[0] == 204
+        for port, profile, listener in zip(ports, profiles, listeners, strict=True):
+            try:
+                exercise(port, listener, identity if profile[1] else None)
+            except (AssertionError, OSError) as error:
+                raise AssertionError((binary, profile, error)) from error
     print(f"{binary}: {len(profiles)} Gun HTTP/2 response order and framing profiles passed", flush=True)
 
 
@@ -106,11 +102,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     args = parser.parse_args()
     certificate = gun["shared"]["wire"]["gun"]["shadow"]["trojan"]["mtls"]["provider"]["loopback_certificate"]
     with certificate("localhost") as identity:
-        for path in (args.original, args.build, args.front_door):
+        for path in (args.original, args.build):
             if path:
                 verify(str(Path(path).resolve(strict=True)), identity)
 

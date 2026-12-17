@@ -80,8 +80,7 @@ def exercise(binary, flavor, peer_binary, kind, transport, resolv_conf, system_d
         config["dns"] = {
             "enable": True, "nameserver": [GLOBAL_GUARD], "default-nameserver": [GLOBAL_GUARD],
         }
-        fallback = home / "fallback.log"
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         wire = json.dumps(config)
         config_file = home / "validate.yaml"
         config_file.write_text(wire)
@@ -90,7 +89,6 @@ def exercise(binary, flavor, peer_binary, kind, transport, resolv_conf, system_d
             capture_output=True, text=True, timeout=6,
         )
         assert result.returncode == 0, (kind, result.stdout, result.stderr)
-        assert not fallback.exists() or not fallback.stat().st_size, fallback
         before = MARKS["counters"](TABLE)
         stack.enter_context(VPN["daemon"](binary, wire, ctl, mixed, env=env))
         VPN["reload"](ctl, config)
@@ -131,7 +129,6 @@ def exercise(binary, flavor, peer_binary, kind, transport, resolv_conf, system_d
                 expected["dns udp truncate.openvpn.fixture. 1"] = 1
             assert queries == expected, queries
         assert not global_dns.queries, global_dns.queries
-        assert not fallback.exists() or not fallback.stat().st_size, fallback
     if missing_system:
         outcome = "explicit resolver emitted no DNS requests"
     elif direct:
@@ -161,7 +158,7 @@ def isolated(args, cases=UPSTREAMS, run_case=exercise):
         guard.queries = Counter()
         for listener in (tcp, udp, guard):
             stack.enter_context(SYSTEM["serving"](listener))
-        for flavor, binary in (("go", args.original), ("native", args.build), ("front", args.front_door)):
+        for flavor, binary in (("go", args.original), ("native", args.build)):
             if binary:
                 for transport in ("tcp", "udp"):
                     for kind in args.case or cases:
@@ -175,7 +172,6 @@ def main():
     parser.add_argument("--peer", required=True, type=Path)
     parser.add_argument("--original", type=Path, default=Path("reference/mihomo/bin/mihomo"))
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--case", choices=UPSTREAMS, action="append")
     parser.add_argument("--isolated", nargs=2, help=argparse.SUPPRESS)
     args = parser.parse_args()

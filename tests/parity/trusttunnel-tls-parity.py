@@ -23,29 +23,25 @@ def exercise(server, clients, cert, key, inbound, outbound, banner, echo6):
         "hosts": {TARGET: LOCAL}, "rules": quic["cases"]["FORWARD"],
         "listeners": [quic["listener_config"](port, ["tcp", "udp"], **inbound)],
     }
-    with tempfile.TemporaryDirectory(prefix="mahoro-trusttunnel-tls-") as home:
-        fallback = Path(home, "fallback.log")
-        with daemon(server, json.dumps(config), ctl, mixed, {
-            "cert.pem": cert.read_bytes(), "key.pem": key.read_bytes(),
-        }, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            for client in clients:
-                for h3 in (False, True):
-                    with serving(vision["ThreadedTCPServer"]((LOCAL, 0), vision["PlainEcho"])) as echo:
-                        tcp["exercise"](
-                            client, ctl, port, echo, banner, echo6, cert, quic=h3, proxy_options=outbound,
-                        )
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+    with daemon(server, json.dumps(config), ctl, mixed, {
+        "cert.pem": cert.read_bytes(), "key.pem": key.read_bytes(),
+    }):
+        for client in clients:
+            for h3 in (False, True):
+                with serving(vision["ThreadedTCPServer"]((LOCAL, 0), vision["PlainEcho"])) as echo:
+                    tcp["exercise"](
+                        client, ctl, port, echo, banner, echo6, cert, quic=h3, proxy_options=outbound,
+                    )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     parser.add_argument("--ech", action="store_true", help="also test ECH and ECH with mutual TLS")
     args = parser.parse_args()
     binaries = [str(Path(path).resolve(strict=True))
-                for path in (args.original, args.build, args.front_door) if path]
+                for path in (args.original, args.build) if path]
     original = binaries[0]
     with ExitStack() as stack:
         folder = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-trusttunnel-certs-"))

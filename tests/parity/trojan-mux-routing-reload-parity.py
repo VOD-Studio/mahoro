@@ -9,7 +9,6 @@ import runpy
 import socketserver
 import ssl
 import struct
-import tempfile
 
 CASES = Path(__file__).resolve().parent
 sing = runpy.run_path(str(CASES / "trojan-sing-mux-parity.py"))
@@ -42,11 +41,9 @@ def verify(binary, transport, identity, tcp_ports, udp_ports, builtin):
     def target(port):
         return trojan["target"](LOOPBACK, port)
 
-    with tempfile.TemporaryDirectory(prefix="mahoro-trojan-mux-reload-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
+    with ExitStack() as stack:
         before = config("Before")
-        stack.enter_context(daemon(binary, json.dumps(before), control, mixed, files,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(binary, json.dumps(before), control, mixed, files))
         assert request(control, "PUT", "/configs", {"payload": json.dumps(before)})[0] == 204
         def open_carrier():
             wire = stack.enter_context(connect(inbound, tls))
@@ -139,7 +136,6 @@ def verify(binary, transport, identity, tcp_ports, udp_ports, builtin):
             stream, source, address, port = direct[1]
             trojan["udp"](stream, address, b"first direct UDP after reload", b"U")
             reload["expect_chain"](control, source, port, "After", USER)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     protocol = "Trojan SMUX" if builtin else "sing-mux"
     print(f"{binary}: {transport} {protocol} held TCP/UDP stayed on the old route and fresh children use current rules", flush=True)
 
@@ -148,7 +144,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     with ExitStack() as stack:
         vless = runpy.run_path(str(CASES / "vless-mux-reload-parity.py"))
@@ -163,7 +158,7 @@ def main():
                 server = server_type((LOOPBACK, 0), trojan["tunnel"][handler])
                 server.tag = tag
                 ports.append(stack.enter_context(serving(server)))
-        for binary in filter(None, (args.original, args.build, args.front_door)):
+        for binary in filter(None, (args.original, args.build)):
             for transport in ("cleartext", "TLS", "WebSocket"):
                 for builtin in (False, True):
                     verify(str(Path(binary).resolve()), transport, identity, tcp, udp, builtin)

@@ -121,7 +121,7 @@ func TestMahoroMieruNoWait(t *testing.T) {
 	}
 	home := t.TempDir()
 	configPath := filepath.Join(home, "config.yaml")
-	fallback := filepath.Join(home, "fallback.log")
+
 	config := map[string]any{
 		"external-controller": fmt.Sprintf("127.0.0.1:%d", ctl),
 		"mixed-port":          mixed,
@@ -133,8 +133,8 @@ func TestMahoroMieruNoWait(t *testing.T) {
 		}},
 		"rules": []string{"MATCH,no-wait"},
 	}
-	namedMieruTestConfig(t, binary, home, configPath, fallback, config, "")
-	process := namedMieruCommand(ctx, binary, home, configPath, fallback)
+	namedMieruTestConfig(t, binary, home, configPath, config, "")
+	process := namedMieruCommand(ctx, binary, home, configPath)
 	log, err := os.Create(filepath.Join(home, "daemon.log"))
 	if err != nil {
 		t.Fatal(err)
@@ -213,9 +213,7 @@ func TestMahoroMieruNoWait(t *testing.T) {
 		_ = control.Close()
 		_ = socket.Close()
 	}
-	if forwarded, _ := os.ReadFile(fallback); len(forwarded) != 0 {
-		t.Fatalf("supported no-wait traffic used fallback: %s", forwarded)
-	}
+
 }
 
 func noWaitSocks(t *testing.T, mixed int, command byte, target int) net.Conn {

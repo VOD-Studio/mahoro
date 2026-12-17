@@ -193,7 +193,6 @@ def exercise(binary, original, peer_binary, address, mode, security, *,
             tls.update({"certificate": "client.pem", "private-key": "client.key"})
             files.update({"client.pem": client_cert.encode(), "client.key": client_key.encode()})
 
-        fallback = Path(directory, "fallback.log")
         fast_open = mode.startswith("wechat")
         expected_ok = security not in ("wrong-pin", "wrong-auth")
         with peer(peer_binary, address, mode, extra) as (port, cert, events), ExitStack() as relays:
@@ -206,7 +205,7 @@ def exercise(binary, original, peer_binary, address, mode, security, *,
                 "tls": {"custom-certifactes": [ssl.DER_cert_to_PEM_cert(cert)]},
                 "rules": ["MATCH,Hy"],
             }
-            environment = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback), "SKIP_SYSTEM_IPV6_CHECK": "true"}
+            environment = {"SKIP_SYSTEM_IPV6_CHECK": "true"}
             if binary == original:
                 # The pinned outbound snapshots its root pool before the daemon installs inline CAs.
                 ca_file = Path(directory, "ca.pem")
@@ -274,7 +273,6 @@ def exercise(binary, original, peer_binary, address, mode, security, *,
                 else:
                     with tcp(mixed, "echo.example", accepted=False):
                         pass
-            assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
         if expected_ok:
             assert len(events) == 1 + reconnect, events
             assert all(event[2] == sni for event in events), events
@@ -326,8 +324,7 @@ def exercise_subscription(binary, original, peer_binary, *, over_http):
             "proxy-groups": [{"name": "Choice", "type": "select", "use": ["Nodes"]}],
             "rules": ["MATCH,Choice"],
         }
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback), "SKIP_SYSTEM_IPV6_CHECK": "true"}
+        env = {"SKIP_SYSTEM_IPV6_CHECK": "true"}
         if binary == original:
             ca_file = Path(directory, "ca.pem")
             ca_file.write_text(ca)
@@ -357,7 +354,6 @@ def exercise_subscription(binary, original, peer_binary, *, over_http):
                 (home / "nodes.txt").write_text("invalid subscription")
             assert request(ctl, "PUT", "/providers/proxies/Nodes")[0] == 503
             assert [node["name"] for node in read_nodes()[2]["proxies"]] == names
-        assert not fallback.exists() or not fallback.read_text(), fallback
     assert len(events) == len(names), events
     print(f"{Path(binary).name} {'HTTP Base64' if over_http else 'file plaintext'} Hysteria URI: passed")
 

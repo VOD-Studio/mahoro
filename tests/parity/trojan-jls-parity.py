@@ -143,7 +143,7 @@ rules: ['AND,((IN-USER,inside),(DST-PORT,{tcp_port})),Relay',
     cert, key = cover.identity
     fixtures = {"cover.pem": cert.read_bytes(), "cover.key": key.read_bytes()}
     hellos = {}
-    with tempfile.TemporaryDirectory(prefix=f"mahoro-{protocol}-jls-") as home, ExitStack() as taps:
+    with ExitStack() as taps:
         captures = capture_jls(taps, proxies[:len(CARRIERS)]) if fingerprints else {}
         client_config = f"""mixed-port: {client_mixed}
 mode: rule
@@ -152,8 +152,7 @@ proxies: {json.dumps(proxies)}
 proxy-groups: [{{name: Choose, type: select, proxies: {json.dumps([proxy['name'] for proxy in proxies])}}}]
 rules: ['MATCH,Choose']
 """
-        fallback = Path(home, "fallback")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         with (daemon(server, server_config, ctl, mixed, fixtures, env=env),
               daemon(client, client_config, client_ctl, client_mixed, env=env)):
             for name, _ in CARRIERS:
@@ -204,7 +203,6 @@ rules: ['MATCH,Choose']
                 assert read(stream, len(payload)) == payload
                 assert time.monotonic() - start >= 0.65
             print(f"{server}: {protocol} JLS TLS fallback and rate limit passed", flush=True)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
     return hellos
 
 
@@ -249,7 +247,6 @@ def verify_v2ray_http(original, candidates, cover_port, udp_port, protocol):
         expected = None
         for binary in (original, *candidates):
             ctl, mixed = free_ports(2)
-            fallback = Path(home, "fallback")
             with ExitStack() as relays:
                 http1_relay = http1["HttpRelay"](inbound)
                 http1_port = relays.enter_context(serving(http1_relay))
@@ -272,7 +269,7 @@ def verify_v2ray_http(original, candidates, cover_port, udp_port, protocol):
                                      "proxies": proxies, "rules": ["MATCH,Choose"], "proxy-groups": [
                                          {"name": "Choose", "type": "select", "proxies": ["http", "h2"]}]})
                 hellos = {}
-                with daemon(binary, config, ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+                with daemon(binary, config, ctl, mixed):
                     for name in ("http", "h2"):
                         assert request(ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
                         framing["tcp_roundtrip"](mixed, tcp_port)
@@ -289,7 +286,6 @@ def verify_v2ray_http(original, candidates, cover_port, udp_port, protocol):
                         hello, _ = captures[name].hellos.get(timeout=5)
                         assert dict(hello[-1])[16] == ALPN_WIRE["WebSocket" if name == "http" else "gRPC"], hello
                         hellos[name] = hello
-            assert not fallback.exists() or not fallback.read_bytes(), binary
             if expected is None:
                 expected = hellos
             assert hellos == expected, (binary, hellos, expected)
@@ -300,13 +296,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--protocol", choices=("trojan", "vmess", "vless"), default="trojan")
     parser.add_argument("--fingerprints", action="store_true", help="compare authenticated browser ClientHellos")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     if args.protocol in ("vmess", "vless"):
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary:
                 check_v2ray_configs(str(Path(binary).resolve()), args.protocol)
     with ExitStack() as stack:
@@ -319,7 +314,7 @@ def main():
         datagram = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
         options = {"protocol": args.protocol, "fingerprints": args.fingerprints}
         expected = verify(original, original, cover, tcp, datagram, reference_client=True, **options)
-        for binary in (args.build, args.front_door):
+        for binary in (args.build,):
             if binary:
                 binary = str(Path(binary).resolve())
                 actual = verify(original, binary, cover, tcp, datagram, reference_client=True, **options)
@@ -331,7 +326,7 @@ def main():
             actual = verify(build, build, cover, tcp, datagram, reference_client=False, **options)
             assert actual == expected, (actual, expected)
         if args.protocol in ("vmess", "vless") and args.fingerprints:
-            candidates = [str(Path(path).resolve()) for path in (args.build, args.front_door) if path]
+            candidates = [str(Path(path).resolve()) for path in (args.build,) if path]
             verify_v2ray_http(original, candidates, cover.server_address[1], datagram, args.protocol)
 
 

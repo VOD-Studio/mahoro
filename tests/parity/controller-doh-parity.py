@@ -6,7 +6,6 @@ import base64
 import http.client
 from pathlib import Path
 import runpy
-import socket
 import socketserver
 import ssl
 import struct

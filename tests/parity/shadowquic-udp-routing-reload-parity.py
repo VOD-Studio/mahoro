@@ -9,7 +9,6 @@ import runpy
 import select
 import socketserver
 import subprocess
-import tempfile
 
 CASES = Path(__file__).resolve().parent
 mux = runpy.run_path(str(CASES / "shadowquic-mux-routing-reload-parity.py"))
@@ -38,36 +37,32 @@ def verify(binary, peer, tcp, udp, delayed, version, mode):
     def apply(chain):
         assert request(control, "PUT", "/configs", {"payload": json.dumps(config(chain))})[0] == 204
 
-    with tempfile.TemporaryDirectory(prefix="mahoro-shadowquic-udp-reload-") as work:
-        fallback = Path(work, "fallback.log")
-        with daemon(binary, json.dumps(config("Before")), control, mixed,
-                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            apply("Before")
-            command = [peer, version, mode, str(inbound), str(tcp), str(udp), str(delayed)]
-            with subprocess.Popen(command, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
-                try:
-                    assert line(proc) == "ready"
-                    entries = mux["shadow"]["snapshot"](control)["connections"]
-                    matches = [row["metadata"]["sourcePort"] for row in entries
-                               if row["metadata"]["destinationPort"] == str(tcp)
-                               and row["metadata"]["inboundName"] == "Jls"]
-                    assert len(matches) == 1, matches
-                    source = int(matches[0])
-                    assert matches == [str(source)], matches
-                    reload["expect_chain"](control, source, udp, "Before", USER)
-                    apply("After")
-                    proc.stdin.write("reload\n")
-                    proc.stdin.flush()
-                    assert line(proc) == "echoed"
-                    reload["expect_chain"](control, source, udp, "Before", USER)
-                    reload["expect_chain"](control, source, delayed, "After", USER)
-                    assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
-                    proc.stdin.close()
-                    assert proc.wait(timeout=4) == 0
-                finally:
-                    if proc.poll() is None:
-                        proc.kill()
-                        proc.wait()
+    with daemon(binary, json.dumps(config("Before")), control, mixed):
+        apply("Before")
+        command = [peer, version, mode, str(inbound), str(tcp), str(udp), str(delayed)]
+        with subprocess.Popen(command, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            try:
+                assert line(proc) == "ready"
+                entries = mux["shadow"]["snapshot"](control)["connections"]
+                matches = [row["metadata"]["sourcePort"] for row in entries
+                           if row["metadata"]["destinationPort"] == str(tcp)
+                           and row["metadata"]["inboundName"] == "Jls"]
+                assert len(matches) == 1, matches
+                source = int(matches[0])
+                assert matches == [str(source)], matches
+                reload["expect_chain"](control, source, udp, "Before", USER)
+                apply("After")
+                proc.stdin.write("reload\n")
+                proc.stdin.flush()
+                assert line(proc) == "echoed"
+                reload["expect_chain"](control, source, udp, "Before", USER)
+                reload["expect_chain"](control, source, delayed, "After", USER)
+                proc.stdin.close()
+                assert proc.wait(timeout=4) == 0
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
     print(f"{binary}: {version} {mode} kept held UDP and routed the previously idle association", flush=True)
 
 
@@ -75,7 +70,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     parser.add_argument("--peer", required=True)
     args = parser.parse_args()
     peer = str(Path(args.peer).resolve())
@@ -87,7 +81,7 @@ def main():
         for server, tag in zip(servers, (b"T", b"U", b"U"), strict=True):
             server.tag = tag
         ports = [stack.enter_context(serving(server)) for server in servers]
-        for candidate in filter(None, (args.original, args.build, args.front_door)):
+        for candidate in filter(None, (args.original, args.build)):
             binary = str(Path(candidate).resolve())
             for version in ("v1", "v2"):
                 for mode in ("datagram", "stream"):

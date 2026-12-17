@@ -7,7 +7,6 @@ from contextlib import ExitStack
 import json
 from pathlib import Path
 import runpy
-import tempfile
 import time
 
 CASES = Path(__file__).resolve().parent
@@ -128,27 +127,23 @@ def verify(binary, identity):
     config = {"mixed-port": mixed, "log-level": "warning", "rules": ["MATCH,DIRECT"],
               "listeners": [listener(port, *profile) for port, profile in zip(ports, profiles, strict=True)]}
     files = {name: path.read_bytes() for name, path in zip(("server.pem", "server.key"), identity, strict=True)}
-    with tempfile.TemporaryDirectory(prefix="mahoro-vless-h2-handshake-") as directory:
-        fallback = Path(directory, "fallback.log")
-        with daemon(binary, json.dumps(config), control, mixed, files,
-                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            assert request(control, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
-            cases = []
-            for port, (profile, tls) in zip(ports, profiles, strict=True):
-                tests = [no_settings, timely_settings]
-                if tls:
-                    tests += [no_preface, delayed_preface]
-                    if profile != "VLESS Gun":
-                        tests.append(http1_after_delay)
-                cases.extend((test, port, identity if tls else None, profile, tls) for test in tests)
-            with ThreadPoolExecutor(len(cases)) as pool:
-                results = [pool.submit(test, port, certificate) for test, port, certificate, _, _ in cases]
-                for result, (test, _, _, profile, tls) in zip(results, cases, strict=True):
-                    try:
-                        result.result()
-                    except (AssertionError, OSError) as error:
-                        raise AssertionError((binary, profile, tls, test.__name__, error)) from error
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+    with daemon(binary, json.dumps(config), control, mixed, files):
+        assert request(control, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
+        cases = []
+        for port, (profile, tls) in zip(ports, profiles, strict=True):
+            tests = [no_settings, timely_settings]
+            if tls:
+                tests += [no_preface, delayed_preface]
+                if profile != "VLESS Gun":
+                    tests.append(http1_after_delay)
+            cases.extend((test, port, identity if tls else None, profile, tls) for test in tests)
+        with ThreadPoolExecutor(len(cases)) as pool:
+            results = [pool.submit(test, port, certificate) for test, port, certificate, _, _ in cases]
+            for result, (test, _, _, profile, tls) in zip(results, cases, strict=True):
+                try:
+                    result.result()
+                except (AssertionError, OSError) as error:
+                    raise AssertionError((binary, profile, tls, test.__name__, error)) from error
     print(f"{binary}: {len(cases)} HTTP/2 handshake deadline and HTTP/1.1 coexistence checks passed",
           flush=True)
 
@@ -157,9 +152,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
-    binaries = [str(Path(value).resolve()) for value in (args.original, args.build, args.front_door) if value]
+    binaries = [str(Path(value).resolve()) for value in (args.original, args.build) if value]
     with ExitStack() as stack:
         certificate = shared["wire"]["gun"]["shadow"]["trojan"]["mtls"]["provider"]["loopback_certificate"]
         identity = stack.enter_context(certificate("localhost"))

@@ -8,7 +8,6 @@ from pathlib import Path
 import runpy
 import socketserver
 import struct
-import tempfile
 
 
 CASES = Path(__file__).resolve().parent
@@ -118,29 +117,26 @@ log-level: warning
 rules: ["IN-USER,mux,DIRECT", "MATCH,REJECT"]
 listeners: {json.dumps(listeners)}
 """
-    with tempfile.TemporaryDirectory(prefix="mahoro-trojan-sing-mux-") as directory:
-        fallback = Path(directory, "fallback.log")
-        with daemon(binary, config, ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            for port, preface in ((raw, b"\0\0"), (raw, b"\x01\0\0"), (framed, b"\x01\0\x01\0\x07" + bytes(7))):
-                with trojan["connect"](port) as stream:
-                    wire = stream
-                    if port == framed:
-                        ws["upgrade"](stream, "/bridge", framed=True)
-                        wire = ws["WebSocket"](stream)
-                    trojan["handshake"](wire, "local", MUX_ADDRESS)
-                    wire.sendall(preface)
-                    session = smux["Session"](Padding(wire) if port == framed else wire)
-                    verify_streams(session, tcp, udp, second_udp, ctl, port, stream.getsockname()[1])
-            for password in ("local", "wrong"):
-                with trojan["connect"](framed) as stream:
+    with daemon(binary, config, ctl, mixed):
+        for port, preface in ((raw, b"\0\0"), (raw, b"\x01\0\0"), (framed, b"\x01\0\x01\0\x07" + bytes(7))):
+            with trojan["connect"](port) as stream:
+                wire = stream
+                if port == framed:
                     ws["upgrade"](stream, "/bridge", framed=True)
                     wire = ws["WebSocket"](stream)
-                    trojan["handshake"](wire, password, MUX_ADDRESS)
-                    if password == "local":
-                        wire.sendall(b"\0\0")
-                    assert ws["read_frame"](stream) == (8, struct.pack("!H", 1000))
-                    trojan["expect_closed"](stream)
-        assert not fallback.exists() or not fallback.read_bytes(), binary
+                trojan["handshake"](wire, "local", MUX_ADDRESS)
+                wire.sendall(preface)
+                session = smux["Session"](Padding(wire) if port == framed else wire)
+                verify_streams(session, tcp, udp, second_udp, ctl, port, stream.getsockname()[1])
+        for password in ("local", "wrong"):
+            with trojan["connect"](framed) as stream:
+                ws["upgrade"](stream, "/bridge", framed=True)
+                wire = ws["WebSocket"](stream)
+                trojan["handshake"](wire, password, MUX_ADDRESS)
+                if password == "local":
+                    wire.sendall(b"\0\0")
+                assert ws["read_frame"](stream) == (8, struct.pack("!H", 1000))
+                trojan["expect_closed"](stream)
     print(f"{binary}: Trojan sing-mux smux TCP, fixed and addressed UDP, padding and stream isolation passed",
           flush=True)
 
@@ -149,7 +145,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     with ExitStack() as stack:
         tcp = socketserver.ThreadingTCPServer((LOOPBACK, 0), trojan["tunnel"]["TcpEcho"])
@@ -158,7 +153,7 @@ def main():
         for server in udp:
             server.tag = b"U"
         ports = [stack.enter_context(serving(server)) for server in (tcp, *udp)]
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary:
                 exercise(str(Path(binary).resolve()), *ports)
 

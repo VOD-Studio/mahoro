@@ -96,8 +96,7 @@ def exercise(label, binary, work, context, env, log, magic):
     ctl, mixed, dns, guard = controller["free_ports"](4)
     home = work / label
     home.mkdir(mode=0o700)
-    fallback = home / "fallback.log"
-    env = dict(os.environ) | env | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    env = dict(os.environ) | env
     config = {
         "mixed-port": mixed, "log-level": "silent", "rules": ["MATCH,DIRECT"],
         "proxies": [{"name": "private", "type": "tailscale", "hostname": f"resolver-{label}",
@@ -206,7 +205,6 @@ def exercise(label, binary, work, context, env, log, magic):
     assert len(remotes) == 2 and all(len(clients) == 1 for clients in remotes.values()), remotes
     assert redirects == {"moved", "found", "see-other", "temporary", "permanent"}, redirects
     assert hops == set(range(10)), hops
-    tail["assert_no_fallback"](fallback)
     print(f"{label}: TLS 1.3 global and split DNS over HTTP/1.1 and HTTP/2, connection reuse, gzip, redirects, "
           "known IP upgrade and backup, NextDNS and ControlD profiles, local UDP/TCP, NXDOMAIN, bad status, "
           "media type, TLS version, hostname and unsupported endpoints passed", flush=True)
@@ -261,8 +259,8 @@ def run_isolated(args):
         ca = context[3]["SSL_CERT_FILE"]
         env = {"SSL_CERT_FILE": ca, "TS_RS_EXTRA_CA_PEM": ca,
                "TS_RS_EXPERIMENT": "this_is_unstable_software", "TS_NO_LOGS_NO_SUPPORT": "true",
-               "RUST_ANYTHING_ORIGINAL_BASE": str(args.original)}
-        for label in ("original", "native", "front"):
+               }
+        for label in ("original", "native"):
             binary = getattr(args, label)
             if binary is None:
                 continue
@@ -288,7 +286,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("original", "headscale", "dns-peer", "work"):
         parser.add_argument("--" + key, type=Path, required=True)
-    for key in ("native", "front", "openvpn-peer"):
+    for key in ("native", "openvpn-peer"):
         parser.add_argument("--" + key, type=Path)
     parser.add_argument("--no-magic-dns", action="store_true")
     parser.add_argument("--in-namespace", action="store_true", help=argparse.SUPPRESS)

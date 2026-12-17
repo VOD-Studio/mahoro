@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import runpy
 import subprocess
-import tempfile
 
 
 dns = runpy.run_path(str(Path(__file__).with_name("dns-listener-parity.py")))
@@ -283,21 +282,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="mahoro-dns-policy-") as work:
-        fallback = Path(work, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        for index, binary in enumerate((args.original, args.build, args.front_door)):
-            if binary:
-                binary = str(Path(binary).resolve())
-                exercise(binary, env)
-                exercise_download(binary, env)
-                exercise_yaml(binary, env)
-                exercise_json(binary, env)
-                exercise_null(binary, env, pinned=index == 0)
-        if args.front_door:
-            assert not fallback.exists() or fallback.stat().st_size == 0
+    env = {}
+    for index, binary in enumerate((args.original, args.build)):
+        if binary:
+            binary = str(Path(binary).resolve())
+            exercise(binary, env)
+            exercise_download(binary, env)
+            exercise_yaml(binary, env)
+            exercise_json(binary, env)
+            exercise_null(binary, env, pinned=index == 0)
 
 
 if __name__ == "__main__":

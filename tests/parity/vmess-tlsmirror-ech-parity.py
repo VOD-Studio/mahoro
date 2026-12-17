@@ -23,7 +23,7 @@ mux, udp, vmess = fixture["mux"], fixture["udp"], fixture["vmess"]
 
 def exercise(client, original, peer, cert, key, ech_keys, tcp, target, fingerprint, active, stale,
              *, retry_group=None):
-    with tempfile.TemporaryDirectory(prefix="mahoro-vmess-tlsmirror-ech-") as home, ExitStack() as stack:
+    with ExitStack() as stack:
         relay, cover = stack.enter_context(ech["relay"](peer, tcp, cert, key, ech_keys, group=retry_group))
         capture = socketserver.ThreadingTCPServer((LOOPBACK, 0), wire["Capture"])
         capture.daemon_threads = True
@@ -44,8 +44,7 @@ def exercise(client, original, peer, cert, key, ech_keys, tcp, target, fingerpri
             "ech-opts": {"enable": True, "config": active},
         }
         expired = node | {"name": "Stale", "ech-opts": {"enable": True, "config": stale}}
-        fallback = Path(home, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         stack.enter_context(daemon(original, config(remote_mixed, listeners=[listener],
                                                    rules=["IN-USER,inside,DIRECT", "MATCH,REJECT"]),
                                    remote_ctl, remote_mixed, env=env))
@@ -59,7 +58,6 @@ def exercise(client, original, peer, cert, key, ech_keys, tcp, target, fingerpri
                 "event": "handshake", "outer": ech["OUTER"], "accepted": False,
                 "error": "tls: client didn't send one key share in second ClientHello",
             }, event
-            assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
             return capture.hellos.get(timeout=5)[0]
         with mux["grpc"]["tunnel"](mixed, tcp, b"VMess over TLSMirror and ECH"), ExitStack() as association:
             ech["accepted"](relay)
@@ -77,7 +75,6 @@ def exercise(client, original, peer, cert, key, ech_keys, tcp, target, fingerpri
         ech["h2"]["expect_rejected"](mixed, tcp)
         event = ech["h2"]["read_event"](relay)
         assert event["outer"] == ech["OUTER"] and not event["accepted"], event
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
         return hello
 
 
@@ -85,7 +82,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--client-fingerprint", default="firefox120")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
@@ -104,7 +100,7 @@ def main():
         target = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
         expected = exercise(original, original, peer, cert, key, ech_keys, tcp, target, args.client_fingerprint, active, stale)
         print(f"{original}: {args.client_fingerprint} ECH TCP, UDP and stale-key rejection passed", flush=True)
-        for binary in (args.build, args.front_door):
+        for binary in (args.build,):
             if binary:
                 client = str(Path(binary).resolve())
                 actual = exercise(client, original, peer, cert, key, ech_keys, tcp, target, args.client_fingerprint, active, stale)
@@ -115,7 +111,7 @@ def main():
             "p384" if args.client_fingerprint == "firefox" else None
         )
         if retry_group:
-            for binary in (original, args.build, args.front_door):
+            for binary in (original, args.build):
                 if binary:
                     client = str(Path(binary).resolve())
                     actual = exercise(client, original, peer, cert, key, ech_keys, tcp, target,

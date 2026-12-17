@@ -137,8 +137,7 @@ rules: ["MATCH,Choose"]
             result.stdout + result.stderr
         ), result
         checks = 1
-        fallback = Path(directory, "fallback.log")
-        with daemon(binary, config, ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
+        with daemon(binary, config, ctl, mixed):
             for name, proto, secure, _, authorities, path in cases:
                 assert vmess["request"](ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
                 process, _ = relays[proto, secure]
@@ -157,7 +156,6 @@ rules: ["MATCH,Choose"]
                         checks += 1
                 except Exception as error:
                     raise AssertionError(f"{binary}: {name}") from error
-        assert not fallback.exists() or not fallback.read_bytes(), binary
     print(f"{binary}: {checks} HTTP/2 proxy checks passed", flush=True)
 
 
@@ -165,7 +163,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -183,7 +180,7 @@ def main():
         config = f"mixed-port: {mixed}\nmode: direct\nlog-level: warning\nlisteners:"
         config += vmess["listener"]("vmess", vm_port) + vless["listener"]("vless", vl_port)
         stack.enter_context(daemon(original, config, ctl, mixed))
-        for binary, reference in ((original, True), (args.build, False), (args.front_door, False)):
+        for binary, reference in ((original, True), (args.build, False)):
             if binary:
                 with ExitStack() as probes:
                     relays = {

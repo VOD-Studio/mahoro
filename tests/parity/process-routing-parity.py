@@ -105,13 +105,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     with ExitStack() as stack:
         local = (LOOPBACK, 0)
         tcp = stack.enter_context(serving(socketserver.ThreadingTCPServer(local, TcpEcho)))
         udp = stack.enter_context(serving(socketserver.UDPServer(local, socks["Echo"])))
-        for path in (args.original, args.build, args.front_door):
+        for path in (args.original, args.build):
             if path:
                 run(str(Path(path).resolve()), tcp, udp)
 

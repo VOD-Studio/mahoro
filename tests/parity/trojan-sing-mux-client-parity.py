@@ -10,7 +10,6 @@ import socket
 import socketserver
 import ssl
 import struct
-import tempfile
 
 
 CASES = Path(__file__).resolve().parent
@@ -135,9 +134,8 @@ rules: ["MATCH,Route"]
 """
     cert, key = identity
     fixtures = {"server.pem": cert.read_bytes(), "server.key": key.read_bytes()}
-    with tempfile.TemporaryDirectory(prefix="mahoro-trojan-mux-client-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with ExitStack() as stack:
+        env = {}
         stack.enter_context(daemon(server, config, ctl, mixed, fixtures, env=env))
         stack.enter_context(daemon(original, client_config, client_ctl, client_mixed))
         for name, inbound_port in (("Plain", plain), ("Padded", padded)):
@@ -164,7 +162,6 @@ rules: ["MATCH,Route"]
                 assert read(first, 20) == b"first remains usable"
         if protocol == "yamux":
             verify_yamux_limit(plain, tcp, eager_ack=server == original)
-        assert not fallback.exists() or not fallback.read_bytes(), server
     print(f"{server}: {protocol} TCP, UDP, one shared session and half-close passed over TLS and padded WebSocket",
           flush=True)
 
@@ -173,7 +170,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--protocol", choices=("h2mux", "yamux"), action="append")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
@@ -184,7 +180,7 @@ def main():
         udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), h2["vmess"]["Echo"])))
         eof = stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), EofEcho)))
         for protocol in args.protocol or ("h2mux", "yamux"):
-            for binary in (original, args.build, args.front_door):
+            for binary in (original, args.build):
                 if binary:
                     exercise(original, str(Path(binary).resolve()), protocol, tcp, udp, eof, identity)
 

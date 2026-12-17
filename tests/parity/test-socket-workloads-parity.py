@@ -10,7 +10,6 @@ from queue import Queue
 from random import Random
 import runpy
 import socketserver
-from tempfile import TemporaryDirectory
 
 
 CASES = Path(__file__).resolve().parent
@@ -154,12 +153,9 @@ def verify(binary, original, tcp, udp_port, cert, key):
         "proxy-groups": [{"name": "Choose", "type": "select", "proxies": names}],
     })
     files = {"cert.pem": cert.read_bytes(), "key.pem": key.read_bytes()}
-    with TemporaryDirectory(prefix="mahoro-socket-workload-") as home:
-        fallback = Path(home, "fallback")
-        with (daemon(original, relay, relay_ctl, relay_mixed, files),
-              daemon(binary, client, ctl, mixed, env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)})):
-            exercise_routes(binary, ctl, mixed, ports, names, tcp, udp_port)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
+    with (daemon(original, relay, relay_ctl, relay_mixed, files),
+          daemon(binary, client, ctl, mixed)):
+        exercise_routes(binary, ctl, mixed, ports, names, tcp, udp_port)
 
 
 def exercise_routes(binary, ctl, mixed, ports, names, tcp, udp_port):
@@ -200,7 +196,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--iterations", type=int, default=128)
     args = parser.parse_args()
     if args.iterations < 1:
@@ -216,7 +211,7 @@ def main():
         udp = socketserver.UDPServer((LOOPBACK, 0), UdpTarget)
         udp.uploads = {}
         udp_port = stack.enter_context(serving(udp))
-        for binary in (original, args.build, args.front_door):
+        for binary in (original, args.build):
             if binary:
                 verify(str(Path(binary).resolve()), original, tcp, udp_port, cert, key)
 

@@ -3,7 +3,6 @@
 
 import argparse
 from contextlib import ExitStack
-import os
 from pathlib import Path
 import runpy
 import socketserver
@@ -110,11 +109,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=Path("reference/mihomo/bin/mihomo"))
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--relay", type=Path)
     args = parser.parse_args()
     original = str(args.original.resolve())
-    os.environ.setdefault("RUST_ANYTHING_ORIGINAL", original)
     with tempfile.TemporaryDirectory(prefix="kcptun-wide-fec-") as directory, ExitStack() as stack:
         work = Path(directory)
         relay = args.relay.resolve() if args.relay else work / "wide-fec-relay"
@@ -130,7 +127,7 @@ def main():
         )
         for profile in PROFILES:
             exercise(original, original, endpoints, relay, work, profile)
-        for executable in (args.build, args.front_door):
+        for executable in (args.build,):
             if executable:
                 candidate = str(executable.resolve())
                 for profile in PROFILES:

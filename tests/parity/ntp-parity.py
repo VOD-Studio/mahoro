@@ -124,10 +124,9 @@ def verify(binary, cert, key, ca, client):
         write_test = bool(os.geteuid() != 0 and not cap_permitted & (1 << 25) and shutil.which("setpriv"))
         if write_test:
             prefix = ["setpriv", "--no-new-privs"]
-        fallback = Path(stack.enter_context(tempfile.TemporaryDirectory()), "fallback.log")
         home = stack.enter_context(daemon(
             binary, json.dumps(initial), ctl, mixed, fixtures, prefix=prefix,
-            env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)},
+            env={},
         ))
         log = home / "process.log"
 
@@ -207,7 +206,6 @@ def verify(binary, cert, key, ca, client):
         wait_for(lambda: tls_status() == 200, "clock offset survived stopping the service")
         check_obfs_clock(0)
         assert direct.received.empty() and named.received.empty()
-        assert not fallback.exists() or fallback.read_text() == ""
     print(f"{binary}: IPv4/IPv6, hostname, three attempts, named outbound tracking, TLS and Simple Obfs clocks, reload passed"
           f"{', including the system-clock permission check' if write_test else ''}", flush=True)
 

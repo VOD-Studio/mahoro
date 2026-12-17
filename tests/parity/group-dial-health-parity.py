@@ -10,7 +10,6 @@ import runpy
 import socket
 import socketserver
 import struct
-import tempfile
 import time
 from urllib.parse import urlencode
 
@@ -190,15 +189,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     verify(args.original)
     verify(args.build)
-    if args.front_door:
-        with tempfile.TemporaryDirectory(prefix="mahoro-dial-health-") as directory:
-            fallback = Path(directory, "fallback.jsonl")
-            verify(args.front_door, {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)})
-            assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 
 if __name__ == "__main__":

@@ -33,7 +33,6 @@ ENDPOINTS = {
 def exercise(label, binary, home, node, url, key, env, log):
     ctl, mixed, dns, bootstrap = CTRL["free_ports"](4)
     home.mkdir()
-    fallback = home / "fallback.log"
     config = {
         "mode": "rule", "mixed-port": mixed, "ipv6": True, "log-level": "warning",
         "proxies": [{"name": "Private", "type": "tailscale", "hostname": f"peer-{label}", "udp": True,
@@ -48,7 +47,7 @@ def exercise(label, binary, home, node, url, key, env, log):
         guard = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         guard.bind(("127.0.0.1", bootstrap))
         stack.enter_context(CTRL["daemon"](binary, json.dumps(config), ctl, mixed, home=home,
-                                         env=env | {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+                                         env=env))
         query = TAIL["dns_query"]
         TAIL["wait_until"](lambda: query(dns, "static.peers.mahoro.test", 1,
                                        socket.inet_aton("100.66.77.250")), "node registration")
@@ -101,7 +100,6 @@ def exercise(label, binary, home, node, url, key, env, log):
     for code in ("refused", "servfail", "transport"):
         assert {item["path"] for item in racing if item["name"].startswith(f"{code}.")} == {"/fast", "/slow"}, racing
     assert all("rejected" not in item["name"] and "static" not in item["name"] for item in traces)
-    TAIL["assert_no_fallback"](fallback)
     print(f"{label}: global and split HTTP DNS over IPv4 and IPv6 tailnet peers, connection reuse, "
           "LAN DNS, cache, redirects, response races, errors and TCP through a resolved name passed", flush=True)
 
@@ -127,7 +125,7 @@ def run(args):
         assert (node["ipv4"], node["ipv6"]) == (V4, V6)
         settings = {"SSL_CERT_FILE": env["SSL_CERT_FILE"], "TS_RS_EXTRA_CA_PEM": env["SSL_CERT_FILE"],
                     "TS_RS_EXPERIMENT": "this_is_unstable_software", "TS_NO_LOGS_NO_SUPPORT": "true"}
-        for label in ("original", "native", "front"):
+        for label in ("original", "native"):
             if binary := getattr(args, label):
                 exercise(label, binary.resolve(), scope / label, node, url, keyfile.read_text().strip(),
                          settings, log)
@@ -135,7 +133,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("headscale", "peer", "original", "native", "front"):
+    for flag in ("headscale", "peer", "original", "native"):
         parser.add_argument(f"--{flag}", type=Path, required=flag in ("headscale", "peer", "original"))
     parser.add_argument("--in-namespace", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()

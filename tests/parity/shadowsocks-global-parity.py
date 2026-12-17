@@ -135,8 +135,7 @@ rules: ["MATCH,Choose"]
             named["tunnel"]["closed"](port)
 
     with tempfile.TemporaryDirectory(prefix="mahoro-ss-config-") as directory:
-        fallback = Path(directory, "fallback")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         named["tunnel"]["check_config"](binary, Path(directory), config(unknown, named_a), env=env)
         with daemon(binary, config(unknown, named_a), ctl, mixed, env=env, with_process=True) as (_, process):
             active()
@@ -217,7 +216,6 @@ rules: ["MATCH,Choose"]
             assert request(ctl, "PATCH", "/configs", {"ss-config": unknown})[0] == 204
             active()
             closed(legacy)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
     print(f"{binary}: global ss-config TCP/UDP, PATCH, reload, and exact status passed", flush=True)
     return snapshots
 
@@ -226,7 +224,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     ports = free_ports(11)
@@ -235,7 +232,7 @@ def main():
         udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), socks["Echo"])))
         blocked = stack.enter_context(socket.create_server((LOOPBACK, 0))).getsockname()[1]
         expected = verify(original, original, ports, tcp, udp, blocked)
-        for binary in (args.build, args.front_door):
+        for binary in (args.build,):
             if binary:
                 actual = verify(str(Path(binary).resolve()), original, ports, tcp, udp, blocked)
                 assert actual == expected, (actual, expected)

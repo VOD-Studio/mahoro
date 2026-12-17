@@ -91,20 +91,17 @@ def check_listener_conflicts(binary):
         listener | {"name": "BothDatagrams", "port": mkcp_port, "mkcp-config": {"enable": True}},
         listener | {"name": "BothHttp", "port": web_port, "ws-path": "/web", "grpc-service-name": "Web"},
     ]
-    with tempfile.TemporaryDirectory(prefix="mahoro-mekya-conflicts-") as directory:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with daemon(binary, config(mixed, listeners=listeners), ctl, mixed, env=env) as home:
-            for port in (mkcp_port, web_port):
-                with socket.socket() as probe:
-                    probe.settimeout(1)
-                    assert probe.connect_ex((LOOPBACK, port)) != 0
-            with socket.socket(type=socket.SOCK_DGRAM) as probe:
-                probe.bind((LOOPBACK, mkcp_port))
-            log = (home / "process.log").read_text()
-            assert "mkcp-config is unavailable in mekya" in log, log
-            assert "ws and grpc are unavailable in mekya" in log, log
-            assert not fallback.exists() or not fallback.read_bytes(), binary
+    env = {}
+    with daemon(binary, config(mixed, listeners=listeners), ctl, mixed, env=env) as home:
+        for port in (mkcp_port, web_port):
+            with socket.socket() as probe:
+                probe.settimeout(1)
+                assert probe.connect_ex((LOOPBACK, port)) != 0
+        with socket.socket(type=socket.SOCK_DGRAM) as probe:
+            probe.bind((LOOPBACK, mkcp_port))
+        log = (home / "process.log").read_text()
+        assert "mkcp-config is unavailable in mekya" in log, log
+        assert "ws and grpc are unavailable in mekya" in log, log
 
 
 def check_reload(ctl, mixed, remote_ctl, remote_mixed, tcp, listener):
@@ -147,9 +144,8 @@ def exercise(client, server, protocol, chained, tcp, primary, alternate, cert, k
     else:
         outgoing = config(mixed, proxies=proxies, rules=["MATCH,Mekya"])
     files = {"server.pem": cert.read_bytes(), "server.key": key.read_bytes()}
-    with tempfile.TemporaryDirectory(prefix="mahoro-vmess-mekya-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with ExitStack() as stack:
+        env = {}
         if chained:
             stack.enter_context(daemon(server, config(hop_mixed, rules=[f"DST-PORT,{port},DIRECT", "MATCH,REJECT"]),
                                        hop_ctl, hop_mixed, env=env))
@@ -185,7 +181,6 @@ def exercise(client, server, protocol, chained, tcp, primary, alternate, cert, k
             inspect(remote_ctl, "udp", "Mekya", "main", primary)
         if inbound:
             check_reload(ctl, mixed, remote_ctl, remote_mixed, tcp, listener)
-        assert not fallback.exists() or not fallback.read_bytes(), (client, server)
     mode = "TCP, UDP and credential reload" if inbound else "TCP and UDP"
     print(f"{client} -> {server}: {protocol}, dialer-proxy={chained}, VMess {mode} passed", flush=True)
 
@@ -194,7 +189,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--inbound", action="store_true", help="test named listeners, HTTP handling and reload")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
@@ -204,7 +198,7 @@ def main():
                               for _ in range(2)]
         certificate = mux["trojan"]["mtls"]["provider"]["loopback_certificate"]
         identity = stack.enter_context(certificate("localhost"))
-        for binary in (original, args.build, args.front_door):
+        for binary in (original, args.build):
             if binary:
                 native = str(Path(binary).resolve())
                 if args.inbound:

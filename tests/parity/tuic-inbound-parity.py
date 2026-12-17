@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare named type: tuic and top-level tuic-server listeners across mihomo, mahoro, and Front Door."""
+"""Compare named type: tuic and top-level tuic-server listeners across Mihomo and Mahoro."""
 
 import argparse
 from contextlib import ExitStack, contextmanager, suppress
@@ -124,10 +124,6 @@ def wait_until(predicate, seconds=5):
     return True
 
 
-def assert_no_fallback(fallback):
-    assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
-
-
 def exercise_named(binary, original, tcp_port, udp_port):
     ctl, mixed, client_ctl, client_mixed, p_dual, p_v6, p_ephem, p_mtls, p_rot = free_ports(9)
     with tempfile.TemporaryDirectory(prefix="mahoro-tuic-named-") as directory:
@@ -141,8 +137,7 @@ def exercise_named(binary, original, tcp_port, udp_port):
         cli_cert, cli_key, _ = make_cert(
             directory, "client", cn="tuic-client", san="DNS:tuic-client", eku="clientAuth",
         )
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback), "SKIP_SYSTEM_IPV6_CHECK": "true"}
+        env = {"SKIP_SYSTEM_IPV6_CHECK": "true"}
 
         def make_server_cfg(dual_users, dual_tokens):
             return json.dumps({
@@ -409,16 +404,13 @@ def exercise_named(binary, original, tcp_port, udp_port):
             pick("v4-native")
             with socks_tcp(client_mixed, LOOPBACK, tcp_port, accepted=False):
                 pass
-
-        assert_no_fallback(fallback)
     print(f"{Path(binary).name}: named TUIC parity passed (16 cases)", flush=True)
 
 
 def exercise_global(binary, original, tcp_port, udp_port, ports, cert_pem, key_pem, fp):
     ctl, mixed, client_ctl, client_mixed, p1, p2, p3 = ports
     with tempfile.TemporaryDirectory(prefix="mahoro-tuic-global-") as directory:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback), "SKIP_SYSTEM_IPV6_CHECK": "true"}
+        env = {"SKIP_SYSTEM_IPV6_CHECK": "true"}
 
         def make_cfg(tuic_section):
             return json.dumps({
@@ -567,8 +559,6 @@ def exercise_global(binary, original, tcp_port, udp_port, ports, cert_pem, key_p
             assert snapshot() == s1
             verify_flow("g3-v5-after", UUID2, "InUser")
             verify_flow("g3-v4-after", "", "InType")
-
-        assert_no_fallback(fallback)
     print(f"{Path(binary).name}: global tuic-server parity passed (8 snapshots)", flush=True)
     return snapshots
 
@@ -580,8 +570,7 @@ def exercise_ech(binary, original, client_probe, tcp_port, udp_port):
             directory, "ech", san=f"DNS:localhost,DNS:{ECH_PUBLIC_NAME}",
         )
         ech_config, ech_key = hysteria2["ech_material"](original)
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback), "SKIP_SYSTEM_IPV6_CHECK": "true"}
+        env = {"SKIP_SYSTEM_IPV6_CHECK": "true"}
         cfg = json.dumps({
             "mixed-port": mixed,
             "ipv6": True,
@@ -612,7 +601,6 @@ def exercise_ech(binary, original, client_probe, tcp_port, udp_port):
                 capture_output=True, text=True, env=probe_env, timeout=20,
             )
             assert proc.returncode == 0, (binary, proc.stdout, proc.stderr)
-        assert_no_fallback(fallback)
 
         reload = runpy.run_path(str(CASES / "controller-ech-parity.py"))
         next_config, next_key = hysteria2["ech_material"](original)
@@ -646,7 +634,6 @@ def exercise_ech(binary, original, client_probe, tcp_port, udp_port):
             reload["install_atomically"](keys, next_key.encode())
             reload["await_reply"](lambda: handshake(ech_config), rejected)
             assert handshake(next_config) == accepted
-        assert_no_fallback(fallback)
     print(f"{Path(binary).name}: TUIC QUIC ECH (v4 + v5), rejection and key rotation passed", flush=True)
 
 

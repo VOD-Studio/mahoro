@@ -92,15 +92,14 @@ def exercise(binary, limit, wine=None):
                          "target": f"127.0.0.1:{echo4}"}],
         }
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-udp-window-")))
-        fallback = home / "fallback.log"
         if wine:
             upgrade = runpy.run_path(str(Path(__file__).with_name("controller-core-upgrade-parity.py")))
             executable = home / f"{home.name}.exe"
             shutil.copy2(binary, executable)
-            env = {"RUST_ANYTHING_FALLBACK_LOG": upgrade["wine_path"](fallback)}
+            env = {}
             stack.enter_context(upgrade["upgrade_daemon"](executable, json.dumps(config), ctl, mixed, home, env, wine))
         else:
-            env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+            env = {}
             stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed, env=env))
         for listener, port, prefixes in [("socks", socks_port, headers), ("mixed", mixed, headers), ("tunnel", raw, [b""])]:
             for header in prefixes:
@@ -120,7 +119,6 @@ def exercise(binary, limit, wine=None):
                         expected = None if windows and size > limit else header + payload_bytes(min(size, limit))
                         context = ("direct reply", listener, len(header), size)
                         checks.append([*context, receive(client, 65535, expected, header, context)])
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     return checks
 
 
@@ -128,12 +126,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     parser.add_argument("--wine", help="run Windows executables with this Wine binary")
     parser.add_argument("--limit", type=int, choices=(8192, 16384), default=16384)
     args = parser.parse_args()
     expected = None
-    for binary in (args.original, args.build, args.front_door):
+    for binary in (args.original, args.build):
         if binary is None:
             continue
         if args.wine and Path(binary).suffix.lower() != ".exe":

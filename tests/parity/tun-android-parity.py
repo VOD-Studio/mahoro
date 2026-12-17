@@ -22,7 +22,6 @@ def main():
     parser.add_argument("--cc", required=True, help="NDK clang wrapper for this emulator")
     parser.add_argument("--original", type=Path, required=True)
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--case", action="append", choices=MODES)
     parser.add_argument("--cmfa", action="store_true", help="test the embedded controller policy")
     parser.add_argument("--library", type=Path, help="libmahoro_cli.so built with android-cmfa")
@@ -63,7 +62,7 @@ def main():
         peer, driver = build("transparent"), build("tun")
         modes = ("cmfa",) if args.cmfa else (args.case or MODES)
         candidates = []
-        for flavor, path in (("go", args.original), ("native", args.build), ("front", args.front_door)):
+        for flavor, path in (("go", args.original), ("native", args.build)):
             if path:
                 candidates.append((flavor, install(path, flavor), modes))
         if args.library:

@@ -49,9 +49,7 @@ def exercise(binary, upstream, tcp4, tcp6, udp4, udp6):
     config = FAKE["config_for"](upstream, plain, mixed, listen)
     with ExitStack() as stack:
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-numeric-")))
-        fallback = home / "fallback.log"
-        stack.enter_context(SOCKS["daemon"](binary, config, ctl, mixed, home=home,
-                                           env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(SOCKS["daemon"](binary, config, ctl, mixed, home=home))
         assert SOCKS["request"](ctl, "PUT", "/configs", {"payload": config})[0] == 204
         f4 = FAKE["lease"](listen, "echo.test", 1)
         f6 = FAKE["lease"](listen, "echo6.test", 28)
@@ -76,7 +74,6 @@ def exercise(binary, upstream, tcp4, tcp6, udp4, udp6):
         fresh = SOCKS["start_client"](stack, 0.25)
         SOCKS["no_reply"](fresh, mixed, b"\0\0\0" + domain(mapped, udp4) + b"expired")
         SOCKS["connection"](ctl, fresh, wanted=False)
-        assert not fallback.exists() or not fallback.read_text()
     print(f"{binary}: SOCKS4a and SOCKS5 numeric domains, dual-stack UDP leases, "
           "mapped IPv4, first reverse lease and expiration passed", flush=True)
 
@@ -85,7 +82,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     parser.add_argument("--in-namespace", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.in_namespace:
@@ -103,7 +99,7 @@ def main():
         tcp6 = stack.enter_context(serving(Echo6(("::1", 0), VISION["PlainEcho"])))
         udp4 = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), SOCKS["Echo"])))
         udp6 = stack.enter_context(serving(SOCKS["EchoV6"](("::1", 0), SOCKS["Echo"])))
-        for binary in (args.original, args.build, args.front_door):
+        for binary in (args.original, args.build):
             if binary:
                 exercise(str(Path(binary).resolve()), upstream, tcp4, tcp6, udp4, udp6)
 

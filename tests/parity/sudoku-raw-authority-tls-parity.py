@@ -81,12 +81,11 @@ def check_http2(binary, executable, directory, backend, endpoint, env, certs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
-    parser.add_argument("--build", default="rust/app/target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
+    parser.add_argument("--build", default="target/debug/mahoro")
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    binaries = [original] if args.reference_only else [original, args.build, args.front_door]
+    binaries = [original] if args.reference_only else [original, args.build]
     with tempfile.TemporaryDirectory(prefix="sudoku-raw-authority-tls-") as temp, ExitStack() as stack:
         directory = Path(temp)
         certificates = {}
@@ -119,10 +118,9 @@ def main():
             binary = str(Path(binary).resolve())
             work = directory / str(index)
             work.mkdir()
-            fallback = work / "fallback"
             env = carrier["PROXY_ENV"] | {
                 "DISABLE_SYSTEM_CA": "false", "DISABLE_EMBED_CA": "true",
-                "RUST_ANYTHING_FALLBACK_LOG": str(fallback),
+
             }
             for host, cert in ((PERCENT_HOST, "percent"), (INVALID_HOST, "invalid")):
                 check_http1(binary, backend, endpoint, env, certificates[cert], host, "stream")
@@ -136,7 +134,6 @@ def main():
             check_http1(binary, backend, endpoint, env, certificates["permitted"], PERCENT_HOST, "stream")
             check_http1(binary, backend, endpoint, env, certificates["excluded"], PERCENT_HOST, "stream",
                         accepted=False)
-            assert not fallback.exists() or not fallback.read_bytes(), fallback
             print(f"{binary}: ten raw ASCII TLS profiles matched SNI, HTTP authorities, certificate trust, DNS constraints and alerts")
 
 

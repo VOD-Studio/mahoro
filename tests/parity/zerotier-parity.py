@@ -32,9 +32,8 @@ PORT = 51234
 
 def environment(work):
     env = dict(os.environ)
-    for key in ("SAFE_PATHS", "SKIP_SAFE_PATH_CHECK", "RUST_ANYTHING_UNIT_CONFIG", "RUST_ANYTHING_UNIT_DAEMON"):
+    for key in ("SAFE_PATHS", "SKIP_SAFE_PATH_CHECK"):
         env.pop(key, None)
-    env.update(RUST_ANYTHING_MODE="native", RUST_ANYTHING_FALLBACK_LOG=str(work / "fallback.log"))
     return env
 
 
@@ -339,19 +338,12 @@ def run(label, binary, executable, profile):
                     tcp_echo(mixed, remote["ipv4"])
                     udp_echo(mixed, remote["ipv6"])
                     assert (state / "identity.secret").read_text() == generated, "identity changed across restart"
-            fallback = work / "fallback.log"
-            if label == "front-door":
-                assert not fallback.exists() or fallback.stat().st_size == 0, (
-                    "unexpected Front Door fallback", fallback.read_text() if fallback.exists() else None
-                )
-            else:
-                assert not fallback.exists(), "unexpected fallback log"
             print(label, profile, "TCP, UDP, DNS, concurrent streams and packet sockets passed", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("original", "build", "front-door"):
+    for flag in ("original", "build"):
         parser.add_argument("--" + flag, type=Path)
     parser.add_argument(
         "--profile",
@@ -375,7 +367,7 @@ def main():
     subprocess.run(["ip", "addr", "add", "192.0.0.1/24", "dev", "lo"], check=True)
     assert not subprocess.check_output(["ip", "route", "show", "default"])
     binaries = [(name, path.resolve(strict=True)) for name, path in [
-        ("original", args.original), ("standalone", args.build), ("front-door", args.front_door)] if path]
+        ("original", args.original), ("standalone", args.build)] if path]
     assert binaries, "supply at least one executable"
     for label, binary in binaries:
         for profile in args.profile or ("dual", "encrypted", "underlay", "socks5", "tcpfallback", "reload"):

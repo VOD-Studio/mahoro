@@ -157,13 +157,12 @@ def verify_marked_route(binary, ctl, mixed, env, baseline, firewall_baseline):
 def run(binary, parent, native):
     assert str(Path("/proc/self/ns/net").readlink()) != parent
     with base["network"](), tempfile.TemporaryDirectory(prefix="mahoro-tun-redirect-") as directory:
-        fallback = Path(directory, "fallback.log")
         # Keep resolver commands within the namespace and leave iptables on the command path.
         resolver = Path(directory, "resolvectl")
         resolver.write_text("#!/bin/sh\nexit 0\n")
         resolver.chmod(0o755)
         env = {"DISABLE_NFTABLES": "true", "PATH": directory + os.pathsep + os.environ["PATH"],
-               "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+               }
         before, baseline = strict["policy"](), firewall()
         assert not any(baseline.values())
         ctl, mixed = controller["free_ports"](2)
@@ -223,7 +222,6 @@ def run(binary, parent, native):
         assert device() is None and firewall() == baseline and strict["policy"]() == before
         checks.append(snapshot("shutdown"))
         checks.extend(verify_marked_route(binary, ctl, mixed, env, before, baseline))
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(json.dumps(checks), flush=True)
 
 
@@ -231,12 +229,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     parent = str(Path("/proc/self/ns/net").readlink())
     expected = None
-    for kind, binary in (("reference", args.original), ("native", args.build),
-                         ("front-door", args.front_door)):
+    for kind, binary in (("reference", args.original), ("native", args.build)):
         if binary is None:
             continue
         result = subprocess.run(["unshare", "--user", "--map-root-user", "--net", sys.executable,

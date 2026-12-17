@@ -143,9 +143,8 @@ def verify(binary, original, cert, key, first, second, echo, echo_v6, security, 
              "listeners": listeners}
     hop = {"mixed-port": hop_mixed, "mode": "direct", "log-level": "warning"}
     with ExitStack() as stack:
-        directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-anytls-outbound-"))
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-anytls-outbound-"))
+        env = {}
         stack.enter_context(daemon(relay_binary or original, json.dumps(relay), relay_ctl, relay_mixed,
                                    relay_files | {"cert.pem": cert.read_bytes(), "key.pem": key.read_bytes()}, env=env))
         stack.enter_context(daemon(original, json.dumps(hop), hop_ctl, hop_mixed))
@@ -189,7 +188,6 @@ def verify(binary, original, cert, key, first, second, echo, echo_v6, security, 
                 sock = udp["start_client"](flows, seconds=0.7)
                 payload = b"\0\0\0" + udp["target"](LOOPBACK, echo) + b"must not transit"
                 udp["no_reply"](sock, mixed, payload)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
         print(f"{Path(binary).name}: wrong password, wrong certificate pin and disabled UDP passed", flush=True)
 
 
@@ -197,7 +195,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--base-only", action="store_true", help="skip additional TLS modes")
     scope.add_argument("--restls", action="store_true", help="include Restls over TLS 1.2 and TLS 1.3")
@@ -213,7 +210,7 @@ def main():
         first, second = [stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), tcp["Echo"])))
                          for _ in range(2)]
         echo = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
-        binaries = [str(Path(binary).resolve()) for binary in (original, args.build, args.front_door)
+        binaries = [str(Path(binary).resolve()) for binary in (original, args.build)
                     if binary and (not args.reference_only or binary == original)]
         if args.jls_fallback_only:
             verify_jls_fallbacks(binaries, (cert, key), first)
@@ -340,8 +337,7 @@ def verify_fingerprint(binary, original, cert, key, target, echo, tls, profile, 
         del inbound["certificate"], inbound["private-key"]
     relay = {"mixed-port": relay_mixed, "mode": "direct", "listeners": [inbound]}
     with ExitStack() as flows:
-        directory = flows.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-anytls-browser-"))
-        fallback = Path(directory, "fallback.log")
+        flows.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-anytls-browser-"))
         capture = socketserver.ThreadingTCPServer((LOOPBACK, 0), tls["Capture"])
         capture.daemon_threads = True
         capture.upstream = (LOOPBACK, port)
@@ -363,8 +359,7 @@ def verify_fingerprint(binary, original, cert, key, target, echo, tls, profile, 
             config["rules"].insert(0, "NETWORK,udp,Datagrams")
         flows.enter_context(daemon(original, json.dumps(relay), relay_ctl, relay_mixed,
                                    {"cert.pem": cert.read_bytes(), "key.pem": key.read_bytes()}))
-        flows.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        flows.enter_context(daemon(binary, json.dumps(config), ctl, mixed))
         for controller, settings in ((relay_ctl, relay), (ctl, config)):
             status, _, result = request(controller, "PUT", "/configs", {"payload": json.dumps(settings)})
             assert status == 204, result
@@ -400,7 +395,6 @@ def verify_fingerprint(binary, original, cert, key, target, echo, tls, profile, 
                         assert capture.alerts.get(timeout=5) == b"\x02\x2f"
                     sock = udp["start_client"](flows, seconds=0.6)
                     udp["no_reply"](sock, mixed, b"\0\0\0" + udp["target"](LOOPBACK, echo) + b"rejected handshake")
-                    assert not fallback.exists() or not fallback.read_bytes(), fallback
                     print(f"{binary}: rejected unusable randomized handshake", flush=True)
                     return hello
             reuse["exchange"](stream, b"fingerprinted AnyTLS TCP")
@@ -410,7 +404,6 @@ def verify_fingerprint(binary, original, cert, key, target, echo, tls, profile, 
             udp["exchange"](sock, mixed, udp["target"](LOOPBACK, echo), b"fingerprinted AnyTLS UDP")
             udp_hello, _ = capture.hellos.get(timeout=5)
             assert hello == udp_hello, (hello, udp_hello)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
         return hello
 
 
@@ -470,17 +463,14 @@ def verify_jls_fallbacks(binaries, identity, target):
                 config = {"mixed-port": mixed, "mode": "rule", "proxies": [proxy], "rules": ["MATCH,TLS"]}
                 if trusted:
                     config["tls"] = {"custom-certifactes": [identity[0].read_text()]}
-                directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-anytls-jls-fallback-"))
-                fallback = Path(directory, "fallback.log")
-                stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed,
-                                          env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+                stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-anytls-jls-fallback-"))
+                stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed))
                 with proxy_client(mixed, target, "socks5") as stream:
                     assert stream.recv(1) == b"", "ordinary TLS unexpectedly passed JLS authentication"
                 if trusted:
                     assert cover.gets.get(timeout=5) == protocol
                 else:
                     assert cover.gets.empty(), "untrusted TLS received an HTTP request"
-                assert not fallback.exists() or not fallback.read_bytes(), fallback
         print(f"{binary}: JLS HTTP/1.1, HTTP/2, untrusted certificate and HelloRetryRequest passed", flush=True)
 
 

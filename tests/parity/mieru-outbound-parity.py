@@ -44,14 +44,12 @@ class Binary:
 
     def environment(self, env):
         result = dict(env or {})
-        if "RUST_ANYTHING_FALLBACK_LOG" in result:
-            result["RUST_ANYTHING_FALLBACK_LOG"] = self.native_path(result["RUST_ANYTHING_FALLBACK_LOG"])
         return result
 
-    def test_config(self, home, config, fallback):
+    def test_config(self, home, config):
         return subprocess.run(
             [*self.prefix, self.path, "-d", self.native_path(home), "-f", self.native_path(config), "-t"],
-            env=os.environ | self.environment({"RUST_ANYTHING_FALLBACK_LOG": fallback}),
+            env=os.environ | self.environment({}),
             capture_output=True, text=True, timeout=12,
         )
 
@@ -60,10 +58,9 @@ def parse_binaries(description):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     parser.add_argument("--wine", help="run x86-64 Windows .exe files with this Wine executable")
     args = parser.parse_args()
-    paths = {"go": args.original, "native": args.build, "front": args.front_door}
+    paths = {"go": args.original, "native": args.build}
     if args.wine and any(Path(path).suffix.lower() != ".exe" for path in paths.values() if path):
         parser.error("--wine requires Windows .exe candidates")
     return {name: Binary(path, args.wine) for name, path in paths.items() if path}
@@ -118,15 +115,11 @@ def check_profiles(binary, flavor, port):
     ]
     with tempfile.TemporaryDirectory(prefix="mahoro-mieru-outbound-config-") as home:
         for name, options, diagnostic in profiles:
-            fallback = Path(home, f"{name}.fallback")
             config = Path(home, f"{name}.yaml")
             config.write_text(json.dumps({"proxies": [proxy(port) | options], "rules": [f"MATCH,{OUTBOUND}"]}))
-            result = binary.test_config(home, config, fallback)
+            result = binary.test_config(home, config)
             assert result.returncode == int(bool(diagnostic)) and diagnostic in result.stdout + result.stderr, (
                 name, diagnostic, result,
-            )
-            assert not fallback.exists() or not fallback.read_bytes(), (
-                name, flavor, fallback.read_text() if fallback.exists() else "",
             )
     print(f"{flavor}: {len(profiles)} Mieru configuration and dispatch checks", flush=True)
 
@@ -206,55 +199,52 @@ def exercise(binary, flavor, backend_ctl, ports, echo, datagrams, profile, hop=N
         "hosts": {UDP_TARGET: LOCAL} | ({} if hop and transport == "TCP" else {SERVER: CARRIER}),
         "proxies": [*chain, entry], "rules": [f"MATCH,{OUTBOUND}"],
     }
-    with tempfile.TemporaryDirectory(prefix="mahoro-mieru-outbound-") as home:
-        fallback = Path(home, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with daemon(binary, json.dumps(config), ctl, mixed, env=env), ExitStack() as clients:
-            reload(ctl, config)
-            old_remote = {entry["id"] for entry in connections(backend_ctl)}
-            old_hop = {entry["id"] for entry in connections(hop[0])} if hop else set()
+    env = {}
+    with daemon(binary, json.dumps(config), ctl, mixed, env=env), ExitStack() as clients:
+        reload(ctl, config)
+        old_remote = {entry["id"] for entry in connections(backend_ctl)}
+        old_hop = {entry["id"] for entry in connections(hop[0])} if hop else set()
 
-            def current_tcp(entry):
-                metadata = entry["metadata"]
-                return entry["id"] not in old_remote and (
-                    metadata["network"], metadata["destinationPort"], metadata["inboundName"],
-                ) == ("tcp", str(echo), INBOUND)
+        def current_tcp(entry):
+            metadata = entry["metadata"]
+            return entry["id"] not in old_remote and (
+                metadata["network"], metadata["destinationPort"], metadata["inboundName"],
+            ) == ("tcp", str(echo), INBOUND)
 
-            status, _, info = request(ctl, "GET", f"/proxies/{OUTBOUND}")
-            assert (status, info["type"], info["udp"], info["uot"]) == (200, "Mieru", True, True), info
-            streams = [clients.enter_context(socks_tcp(mixed, TARGET if i == 0 else LOCAL, echo)) for i in range(count)]
-            for i, stream in enumerate(streams):
-                roundtrip(stream, f"logical stream {i}".encode())
-            with ThreadPoolExecutor(max_workers=1) as transfers:
-                large = transfers.submit(roundtrip, streams[0], bytes(range(256)) * 512)
-                roundtrip(streams[1], b"independent stream")
-                large.result(timeout=10)
-            remote = tracked(backend_ctl, time.monotonic() + 4, current_tcp, count)
-            metadata = [row["metadata"] for row in remote]
-            links = {(row["sourcePort"], row["inboundPort"]) for row in metadata}
-            assert {int(row["inboundPort"]) for row in metadata} <= set(ports), metadata
-            hosts = {row["host"] for row in metadata}
-            assert hosts == {"", TARGET}, hosts
-            assert {(row["type"], row["inboundUser"], row["sourceIP"]) for row in metadata} == {
-                ("Mieru", USER, CARRIER),
-            }, metadata
-            if profile == "off":
-                assert len(links) == count, links
-            else:
-                assert len(links) < count, links
-            tracked(ctl, time.monotonic() + 4,
-                    lambda row: row["metadata"]["network"] == "tcp" and row["chains"][-1] == OUTBOUND, count)
-            if hop:
-                tracked(hop[0], time.monotonic() + 4,
-                        lambda row: row["id"] not in old_hop and row["metadata"]["destinationPort"] == str(ports[0])
-                        and row["upload"] > 0 and row["download"] > 0,
-                        len(links))
+        status, _, info = request(ctl, "GET", f"/proxies/{OUTBOUND}")
+        assert (status, info["type"], info["udp"], info["uot"]) == (200, "Mieru", True, True), info
+        streams = [clients.enter_context(socks_tcp(mixed, TARGET if i == 0 else LOCAL, echo)) for i in range(count)]
+        for i, stream in enumerate(streams):
+            roundtrip(stream, f"logical stream {i}".encode())
+        with ThreadPoolExecutor(max_workers=1) as transfers:
+            large = transfers.submit(roundtrip, streams[0], bytes(range(256)) * 512)
+            roundtrip(streams[1], b"independent stream")
+            large.result(timeout=10)
+        remote = tracked(backend_ctl, time.monotonic() + 4, current_tcp, count)
+        metadata = [row["metadata"] for row in remote]
+        links = {(row["sourcePort"], row["inboundPort"]) for row in metadata}
+        assert {int(row["inboundPort"]) for row in metadata} <= set(ports), metadata
+        hosts = {row["host"] for row in metadata}
+        assert hosts == {"", TARGET}, hosts
+        assert {(row["type"], row["inboundUser"], row["sourceIP"]) for row in metadata} == {
+            ("Mieru", USER, CARRIER),
+        }, metadata
+        if profile == "off":
+            assert len(links) == count, links
+        else:
+            assert len(links) < count, links
+        tracked(ctl, time.monotonic() + 4,
+                lambda row: row["metadata"]["network"] == "tcp" and row["chains"][-1] == OUTBOUND, count)
+        if hop:
+            tracked(hop[0], time.monotonic() + 4,
+                    lambda row: row["id"] not in old_hop and row["metadata"]["destinationPort"] == str(ports[0])
+                    and row["upload"] > 0 and row["download"] > 0,
+                    len(links))
 
-            check_udp(ctl, mixed, datagrams, entry["server"])
-            streams[0].close()
-            roundtrip(streams[-1], b"live after sibling closes")
-            tracked(backend_ctl, time.monotonic() + 4, current_tcp, count - 1)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
+        check_udp(ctl, mixed, datagrams, entry["server"])
+        streams[0].close()
+        roundtrip(streams[-1], b"live after sibling closes")
+        tracked(backend_ctl, time.monotonic() + 4, current_tcp, count - 1)
     print(f"{flavor}: {profile} {len(links)}/{count} {transport} carriers, 128 KiB, sibling closure, UDP A/B/A/B and reacquisition", flush=True)
 
 

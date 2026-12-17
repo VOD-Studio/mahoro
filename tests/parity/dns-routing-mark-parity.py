@@ -172,7 +172,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     parser.add_argument("--reference-only", action="store_true")
     parser.add_argument("--quic-peer", help="use the existing doq-server fixture binary")
     parser.add_argument("--isolated", help=argparse.SUPPRESS)
@@ -186,25 +185,20 @@ def main():
         subprocess.run(["ip", "address", "add", f"{PRIVATE}/32", "dev", "lo"], check=True, timeout=5)
         return verify(args.original, args.quic_peer)
 
-    candidates = [(args.original, False)]
+    candidates = [args.original]
     if not args.reference_only:
-        candidates.append((args.build, False))
-        if args.front_door:
-            candidates.append((args.front_door, True))
+        candidates.append(args.build)
     failures = []
     with tempfile.TemporaryDirectory(prefix="mahoro-dns-mark-") as work:
         peer = str(Path(args.quic_peer).resolve()) if args.quic_peer else quic["go_server"](work)
-        fallback = Path(work, "fallback.jsonl")
-        for binary, front_door in candidates:
-            env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)} if front_door else {}
+        for binary in candidates:
+            env = {}
             result = subprocess.run([
                 "unshare", "--user", "--map-root-user", "--net", sys.executable, __file__,
                 "--isolated", namespace, "--original", str(Path(binary).resolve()), "--quic-peer", peer,
             ], env={**os.environ, **env}, timeout=35)
             if result.returncode:
                 failures.append((binary, result.returncode))
-            if front_door:
-                assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
     assert not failures, failures
     return 0
 

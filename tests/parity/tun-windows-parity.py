@@ -200,12 +200,12 @@ $sig = Get-AuthenticodeSignature -LiteralPath $env:LIBRARY
             raise RuntimeError(f"unexpected Authenticode signature {signature}")
         if label == "go":
             library.unlink()
-        config, log, fallback = home / "config.json", home / "daemon.log", home / "fallback.log"
+        config, log = home / "config.json", home / "daemon.log"
         config.write_text(json.dumps(profile(port, name)))
         with log.open("w") as output:
             process = subprocess.Popen(
                 [binary, "-d", home, "-f", config], cwd=home, stdout=output, stderr=subprocess.STDOUT,
-                env={**os.environ, "RUST_ANYTHING_FALLBACK_LOG": str(fallback)},
+                env={**os.environ, },
             )
 
         def ready():
@@ -233,7 +233,6 @@ $sig = Get-AuthenticodeSignature -LiteralPath $env:LIBRARY
                 traffic(name)
                 disable()
                 print(f"{label} cycle {cycle} GUID, MTU, route, UDP, TCP and removal passed", flush=True)
-            assert not fallback.exists() or not fallback.read_bytes(), "Front Door used its fallback"
         except Exception:
             print(log.read_text(errors="replace")[-4000:], file=sys.stderr)
             raise
@@ -257,7 +256,6 @@ def main():
     parser.add_argument("--verify-archive", type=Path, help="only check hashes, without loading a DLL")
     parser.add_argument("--original", type=Path)
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     parser.add_argument("--disposable-runner", action="store_true")
     args = parser.parse_args()
     if args.verify_archive:
@@ -268,7 +266,7 @@ def main():
             and os.getenv("RUNNER_ENVIRONMENT") == "github-hosted" and os.getenv("GITHUB_ACTIONS") == "true"
             and ctypes.windll.shell32.IsUserAnAdmin() and __debug__):
         parser.error("live mode requires an elevated disposable GitHub-hosted x64 Windows runner")
-    binaries = [("go", args.original), ("native", args.build), ("front", args.front_door)]
+    binaries = [("go", args.original), ("native", args.build)]
     if not all(path and path.is_file() for _, path in binaries):
         parser.error("provide all three binaries")
     with urllib.request.urlopen(URL, timeout=30) as response:

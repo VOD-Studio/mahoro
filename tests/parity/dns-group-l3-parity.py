@@ -9,7 +9,6 @@ import runpy
 import socket
 import socketserver
 import struct
-import tempfile
 
 
 fixtures = runpy.run_path(str(Path(__file__).with_name("dns-remote-bootstrap-parity.py")))
@@ -161,7 +160,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
     with ExitStack() as stack:
         bootstrap = socketserver.UDPServer((LOOPBACK, 0), Bootstrap)
@@ -178,11 +176,6 @@ def main():
         stack.enter_context(serving(relay))
         exercise(args.original, bootstrap, tcp, relay)
         exercise(args.build, bootstrap, tcp, relay)
-        if args.front_door:
-            directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-dns-l3-"))
-            fallback = Path(directory, "fallback.jsonl")
-            exercise(args.front_door, bootstrap, tcp, relay, {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)})
-            assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 
 if __name__ == "__main__":

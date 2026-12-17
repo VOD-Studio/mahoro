@@ -5,12 +5,10 @@ import argparse
 from contextlib import ExitStack, contextmanager
 import errno
 import json
-import os
 from pathlib import Path
 import runpy
 import socket
 import socketserver
-import tempfile
 import time
 
 
@@ -106,9 +104,8 @@ def setup(server_binary, client_binary, health, options, version, *, rotate=Fals
     client = {"mixed-port": client_mixed, "mode": "rule", "log-level": "warning", "proxies": nodes,
               "proxy-groups": [{"name": "UseKcp", "type": "select", "proxies": [p["name"] for p in nodes]}],
               "rules": [f"DST-PORT,{health},DIRECT", "MATCH,UseKcp"]}
-    with tempfile.TemporaryDirectory(prefix="mahoro-kcptun-named-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    with ExitStack() as stack:
+        env = {}
         stack.enter_context(daemon(server_binary, json.dumps(server), ctl, mixed, env=env))
         ready(mixed, health)
         if udp_relay is not None:
@@ -120,7 +117,6 @@ def setup(server_binary, client_binary, health, options, version, *, rotate=Fals
         assert_udp_only(port)
         replacement = server | {"listeners": [listener(port, rotated_options, rotated_password)]}
         yield ctl, client_ctl, client_mixed, port, replacement
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
 
 
 def verify_profile(server, client, endpoints, options, version):
@@ -230,18 +226,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    if args.front_door:
-        os.environ.setdefault("RUST_ANYTHING_ORIGINAL", original)
     with ExitStack() as stack:
         endpoints = (
             stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), outbound["TcpEcho"]))),
             stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), socks["Echo"]))),
             stack.enter_context(serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), outbound["TcpEcho"]))),
         )
-        native = [str(Path(path).resolve()) for path in (args.build, args.front_door) if path]
+        native = [str(Path(path).resolve()) for path in (args.build,) if path]
         for server in [original, *native]:
             verify_invalid_smux(server, original, endpoints, inbound=True)
             verify_invalid_smux(original, server, endpoints, inbound=False)

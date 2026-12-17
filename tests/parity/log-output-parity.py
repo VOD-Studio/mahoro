@@ -14,10 +14,10 @@ TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z")
 ELAPSED = re.compile(r"total time: \d+ms")
 
 
-def inspect(binary, home, log_level, color, fallback):
+def inspect(binary, home, log_level, color):
     config = home / "fixture.yaml"
     config.write_text(f'log-level: "{log_level}"\n')
-    env = {**os.environ, "TZ": "UTC", "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+    env = {**os.environ, "TZ": "UTC", }
     env.pop("CLICOLOR", None)
     env.pop("CLICOLOR_FORCE", None)
     env.update(color)
@@ -35,7 +35,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
     parser.add_argument("--build", type=Path, default=ROOT / "target/debug/mahoro")
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
     cases = [
         ("WARNING", {}), ("silent", {}), ("DEBUG", {"CLICOLOR": "0"}),
@@ -46,16 +45,14 @@ def main():
     ]
     with tempfile.TemporaryDirectory(prefix="mahoro-log-output-") as name:
         home = Path(name)
-        fallback = home / "fallback.log"
-        expected = [inspect(args.original.resolve(), home, level, color, fallback)
+        expected = [inspect(args.original.resolve(), home, level, color)
                     for level, color in cases]
-        for name, binary in (("standalone", args.build), ("Front Door", args.front_door)):
+        for name, binary in (("standalone", args.build), ):
             if binary is None:
                 continue
             for (level, color), baseline in zip(cases, expected, strict=True):
-                actual = inspect(binary.resolve(), home, level, color, fallback)
+                actual = inspect(binary.resolve(), home, level, color)
                 assert actual == baseline, (name, level, color, baseline, actual)
-            assert not fallback.exists() or not fallback.read_bytes(), binary
             print(f"{name} console log parity: {len(cases)}/{len(cases)}")
 
 

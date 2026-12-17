@@ -127,11 +127,9 @@ def verify(binary, identity, vmess):
                            "proxies": [{"name": route, "type": "direct"}], "rules": [f"MATCH,{route}"]})
 
     with ExitStack() as stack:
-        home = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-gun-http1-"))
-        fallback = Path(home, "fallback.log")
+        stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-gun-http1-"))
         files = {name: path.read_bytes() for name, path in zip(("server.pem", "server.key"), identity, strict=True)}
-        stack.enter_context(daemon(binary, config("Before"), ctl, mixed, files,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(binary, config("Before"), ctl, mixed, files))
         streams = []
         for route in ("Before", "After"):
             assert request(ctl, "PUT", "/configs", {"payload": config(route)})[0] == 204
@@ -153,7 +151,6 @@ def verify(binary, identity, vmess):
         for stream in streams:
             stream.sendall(b"GET /socket HTTP/1.1\r\nHost: localhost\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n")
             assert response(stream, 101) == b""
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: eight HTTP/1.1 connections passed Gun, reload, malformed and WebSocket checks", flush=True)
 
 
@@ -161,9 +158,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="target/debug/mihomo")
     args = parser.parse_args()
-    binaries = [str(Path(path).resolve(strict=True)) for path in (args.original, args.build, args.front_door) if path]
+    binaries = [str(Path(path).resolve(strict=True)) for path in (args.original, args.build) if path]
     certificate = shared["wire"]["gun"]["shadow"]["trojan"]["mtls"]["provider"]["loopback_certificate"]
     with certificate("localhost") as identity, socket.create_server((LOOPBACK, 0)) as peer:
         peer.settimeout(5)

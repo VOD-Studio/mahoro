@@ -94,12 +94,11 @@ def lifecycle(binary, directory, name, *, up, down, ready):
     port, = CONTROLLER["free_ports"](1)
     config = home / "config.yaml"
     config.write_text(f"mode: direct\nexternal-controller: 127.0.0.1:{port}\n")
-    fallback = home / "fallback.log"
     with open(home / "process.log", "w+") as log:
         with subprocess.Popen(
             [binary, "-d", home, "-f", config, "-post-up", up, "-post-down", down],
             stdout=log, stderr=subprocess.STDOUT, cwd=home,
-            env={**os.environ, "TZ": "UTC", "RUST_ANYTHING_FALLBACK_LOG": str(fallback)},
+            env={**os.environ, "TZ": "UTC", },
         ) as process:
             try:
                 if ready:
@@ -119,7 +118,6 @@ def lifecycle(binary, directory, name, *, up, down, ready):
                 if process.poll() is None:
                     process.kill()
     output = (home / "process.log").read_text()
-    assert not fallback.exists() or not fallback.read_text(), (binary, fallback)
     return code, (home / "stopped").exists(), output
 
 
@@ -144,14 +142,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ref", type=Path, default=REFERENCE / "bin/mihomo")
     parser.add_argument("--mahoro", type=Path, default=ROOT / "target/debug/mahoro")
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mahoro-lifecycle-command-") as directory:
         directory = Path(directory)
         total = commands(directory)
         print(f"pinned Go command capture: {total}/{total} exact")
-        for name, binary in (("mihomo", args.ref), ("mahoro", args.mahoro),
-                             ("front door", args.front_door)):
+        for name, binary in (("mihomo", args.ref), ("mahoro", args.mahoro)):
             if binary is not None:
                 home = directory / name
                 home.mkdir()

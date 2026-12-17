@@ -55,10 +55,9 @@ def main():
     parser.add_argument("--peer", required=True, help="compiled tlsmirror-alps-peer.c executable")
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original, peer = str(Path(args.original).resolve()), str(Path(args.peer).resolve())
-    binaries = [str(Path(binary).resolve()) for binary in (args.build, args.front_door) if binary]
+    binaries = [str(Path(binary).resolve()) for binary in (args.build,) if binary]
 
     with tempfile.TemporaryDirectory(prefix="mahoro-alps-cover-") as home, ExitStack() as stack:
         cert, key = Path(home, "cert.pem"), Path(home, "key.pem")

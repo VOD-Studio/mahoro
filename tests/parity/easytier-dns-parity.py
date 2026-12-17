@@ -3,7 +3,6 @@
 
 import argparse
 import json
-import os
 from pathlib import Path
 import runpy
 import socket
@@ -138,25 +137,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default=ROOT / "reference/mihomo/bin/mihomo")
     parser.add_argument("--build", type=Path, default=ROOT / "target/debug/mahoro")
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
     subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
     original = args.original.resolve()
     validate(original)
     expected = exchange(original, original)
     print(f"{original}: {len(expected)} DNS checks and 2 configuration errors")
-    with tempfile.TemporaryDirectory() as scratch:
-        fallback = Path(scratch, "fallback.jsonl")
-        os.environ["RUST_ANYTHING_FALLBACK_LOG"] = str(fallback)
-        for binary in (args.build, args.front_door):
-            if binary is not None:
-                binary = binary.resolve()
-                validate(binary)
-                actual = exchange(original, binary)
-                for index, (reference, result) in enumerate(zip(expected, actual, strict=True), 1):
-                    assert result == reference, (binary, index, result, reference)
-                print(f"{binary}: {len(actual)}/{len(expected)} DNS checks, 2/2 configuration errors")
-        assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
+    for binary in (args.build,):
+        if binary is not None:
+            binary = binary.resolve()
+            validate(binary)
+            actual = exchange(original, binary)
+            for index, (reference, result) in enumerate(zip(expected, actual, strict=True), 1):
+                assert result == reference, (binary, index, result, reference)
+            print(f"{binary}: {len(actual)}/{len(expected)} DNS checks, 2/2 configuration errors")
 
 
 if __name__ == "__main__":

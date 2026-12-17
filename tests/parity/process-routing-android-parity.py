@@ -57,10 +57,10 @@ class Device:
 
 
 @contextmanager
-def daemon(device, binary, directory, body, ctl, remote_ctl, mixed, fallback):
+def daemon(device, binary, directory, body, ctl, remote_ctl, mixed):
     config_path = directory / "config.yaml"
     device.adb("shell", f"printf '%s' {shlex.quote(body)} >{shlex.quote(str(config_path))}")
-    args = ["env", f"RUST_ANYTHING_FALLBACK_LOG={fallback}"] if fallback else []
+    args = []
     args.extend([binary, "-d", directory, "-f", config_path,
                  "-ext-ctl", f"{LOOPBACK}:{remote_ctl}", "-secret", SECRET])
     with device.running(args, directory / "process.log"):
@@ -77,12 +77,11 @@ def daemon(device, binary, directory, body, ctl, remote_ctl, mixed, fallback):
         yield
 
 
-def verify(device, binary, home, probe, ctl, ports, uid, *, front_door):
+def verify(device, binary, home, probe, ctl, ports, uid):
     mixed = ports["mixed"]
     remote_ctl = ports["controller"]
     directory = home / (binary.name + "-config")
     device.shell("mkdir", directory)
-    fallback = directory / "fallback.log" if front_door else None
     identity = (probe.name, probe.name, uid)
     empty = ("", "", 0)
     count = 0
@@ -112,7 +111,7 @@ def verify(device, binary, home, probe, ctl, ports, uid, *, front_door):
 
         for label, mode, rules, expected, rule in cases:
             body = config(mixed, rules=rules, **binding, **{"find-process-mode": mode})
-            with daemon(device, binary, directory, body, ctl, remote_ctl, mixed, fallback):
+            with daemon(device, binary, directory, body, ctl, remote_ctl, mixed):
                 exchange(label, listen, listen, expected, rule)
                 count += 2
                 if label == "name":
@@ -120,7 +119,7 @@ def verify(device, binary, home, probe, ctl, ports, uid, *, front_door):
                     count += 2
 
         body = config(mixed, rules=["MATCH,DIRECT"], **binding)
-        with daemon(device, binary, directory, body, ctl, remote_ctl, mixed, fallback):
+        with daemon(device, binary, directory, body, ctl, remote_ctl, mixed):
             for mode, find_mode, expected, rule in (
                 ("rule", "always", identity, "Match"),
                 ("direct", "always", identity, ""),
@@ -131,8 +130,6 @@ def verify(device, binary, home, probe, ctl, ports, uid, *, front_door):
                 exchange(f"PATCH {mode} {find_mode}", listen, any_address, expected, rule)
                 count += 2
 
-    if fallback:
-        assert not device.shell("cat", fallback)
     print(f"{binary.name}: passed {count} Android process routing cases", flush=True)
 
 
@@ -142,7 +139,6 @@ def main():
     parser.add_argument("--cc", required=True, help="NDK clang for the device ABI")
     parser.add_argument("--original", type=Path, required=True)
     parser.add_argument("--build", type=Path)
-    parser.add_argument("--front-door", type=Path)
     args = parser.parse_args()
     device = Device(args.serial)
     architecture = {"x86_64": "amd64", "arm64-v8a": "arm64",
@@ -181,10 +177,10 @@ def main():
         ctl = int(device.adb("forward", "tcp:0", f"tcp:{ports['controller']}").stdout)
         stack.callback(device.adb, "forward", "--remove", f"tcp:{ctl}")
 
-        for path, name in ((args.original, "reference"), (args.build, "mahoro"), (args.front_door, "front-door")):
+        for path, name in ((args.original, "reference"), (args.build, "mahoro")):
             if path:
                 binary = install(path, name)
-                verify(device, binary, home, remote_probe, ctl, ports, uid, front_door=name == "front-door")
+                verify(device, binary, home, remote_probe, ctl, ports, uid)
 
 
 if __name__ == "__main__":

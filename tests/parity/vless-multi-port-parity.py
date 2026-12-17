@@ -8,7 +8,6 @@ from pathlib import Path
 import runpy
 import socket
 import socketserver
-import tempfile
 
 CASES = Path(__file__).resolve().parent
 shared = runpy.run_path(str(CASES / "vless-xhttp-shared-inbound-parity.py"))
@@ -40,10 +39,8 @@ def verify(binary, echo):
         assert vless["read"](wrapped, len(payload)) == payload
         return wrapped
 
-    with tempfile.TemporaryDirectory(prefix="mahoro-vless-port-rotation-") as directory, ExitStack() as stack:
-        fallback = Path(directory, "fallback.log")
-        stack.enter_context(daemon(binary, json.dumps(config), control, mixed,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+    with ExitStack() as stack:
+        stack.enter_context(daemon(binary, json.dumps(config), control, mixed))
         assert request(control, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
         active = []
         for port in (reused, removed):
@@ -67,7 +64,6 @@ def verify(binary, echo):
                 vless["expect_route"](control, wire, "Shared", "tcp", port, user="rotated")
             with connect(port) as wire:
                 ws["trojan"]["expect_closed"](open_tcp(wire, UUID))
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     print(f"{binary}: multi-port VLESS metadata, credential rotation and active connections passed", flush=True)
 
 
@@ -75,14 +71,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     wire = shared["wire"]
     with ExitStack() as stack:
         dest = stack.enter_context(serving(socketserver.ThreadingTCPServer(
             (LOOPBACK, 0), wire["gun"]["shadow"]["h2"]["shared"]["TcpEcho"],
         )))
-        for value in (args.original, args.build, args.front_door):
+        for value in (args.original, args.build):
             if value:
                 verify(str(Path(value).resolve()), dest)
 

@@ -88,7 +88,6 @@ def browser_cases(binary, backend, protocol, carrier, profiles, target, echo, ce
     if carrier.startswith("restls"):
         base["fingerprint"] = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
     with ExitStack() as stack:
-        fallback = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-gun-")), "fallback.log")
         captures, proxies = {}, []
         for profile in profiles:
             parsed_profile = (RESTLS_PROFILE.get(profile, "chrome_psk_shuffle")
@@ -105,8 +104,7 @@ def browser_cases(binary, backend, protocol, carrier, profiles, target, echo, ce
             "proxy-groups": [{"name": "Route", "type": "select", "proxies": list(profiles)}],
             "rules": ["MATCH,Route"], "tls": {"custom-certifactes": [cert.read_text()]},
         }
-        stack.enter_context(daemon(binary, json.dumps(settings), ctl, mixed, files,
-                                   env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(daemon(binary, json.dumps(settings), ctl, mixed, files))
         observed = {}
         for profile in profiles:
             assert request(ctl, "PUT", "/proxies/Route", {"name": profile})[0] == 204
@@ -133,7 +131,6 @@ def browser_cases(binary, backend, protocol, carrier, profiles, target, echo, ce
                 with ExitStack() as association:
                     sock = udp["start_client"](association, seconds=5)
                     udp["exchange"](sock, mixed, udp["target"](LOOPBACK, echo), b"browser gun udp")
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
     return observed
 
 
@@ -141,13 +138,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     parser.add_argument("--carrier", action="append", choices=PROFILES)
     parser.add_argument("--protocol", action="append", choices=("trojan", "vmess", "vless"))
     parser.add_argument("--profile", action="append")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    binaries = [str(Path(binary).resolve()) for binary in (args.build, args.front_door) if binary]
+    binaries = [str(Path(binary).resolve()) for binary in (args.build,) if binary]
     protocols = args.protocol or ("trojan", "vmess", "vless")
     for carrier in args.carrier or PROFILES:
         profiles = tuple(profile for profile in PROFILES[carrier] if not args.profile or profile in args.profile)

@@ -87,12 +87,10 @@ def exercise(binary):
         listener.listen()
         listener.settimeout(4)
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-prefetch-")))
-        fallback = home / "fallback.log"
         config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning",
                   "proxies": [{"name": "Gate", "type": "socks5", "server": LOCAL, "port": listener.getsockname()[1]}],
                   "rules": ["MATCH,Gate"]}
-        stack.enter_context(SOCKS["daemon"](binary, json.dumps(config), ctl, mixed, home=home,
-                                           env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}))
+        stack.enter_context(SOCKS["daemon"](binary, json.dumps(config), ctl, mixed, home=home))
 
         def reload(port):
             config["mixed-port"] = port
@@ -175,16 +173,14 @@ def exercise(binary):
                 wait_gone(ctl, row["id"])
             print(f"{binary}: {protocol} prefetch, half-close, reset, reload and delete passed, "
                   f"max server greeting delay {max(waits) * 1000:.1f} ms", flush=True)
-        assert not fallback.exists() or not fallback.read_text()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     args = parser.parse_args()
-    for binary in (args.original, args.build, args.front_door):
+    for binary in (args.original, args.build):
         if binary:
             exercise(str(Path(binary).resolve()))
 

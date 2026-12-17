@@ -8,7 +8,6 @@ import json
 from pathlib import Path
 import runpy
 import socketserver
-import tempfile
 import time
 
 CASES = Path(__file__).resolve().parent
@@ -93,30 +92,26 @@ def verify(listener, client, probe_bin, identity, destination):
     config = {"mixed-port": mixed, "mode": "rule", "log-level": "warning", "listeners": listeners,
               "rules": ["MATCH,DIRECT"]}
     files = {name: path.read_bytes() for name, path in zip(("server.pem", "server.key"), identity, strict=True)}
-    with tempfile.TemporaryDirectory(prefix="mahoro-gun-h2-idle-") as directory:
-        fallback = Path(directory, "fallback.log")
-        with daemon(listener, json.dumps(config), control, mixed, files,
-                    env={"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}):
-            assert request(control, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
-            with ThreadPoolExecutor(len(ports) * 2 + 1) as pool:
-                cases = {
-                    pool.submit(probe["exercise"], port, identity if tls else None, use_request):
-                    (protocol, tls, websocket, use_request)
-                    for port, (protocol, tls, websocket) in zip(ports, profiles, strict=True)
-                    for use_request in (False, True)
-                }
-                active = pool.submit(
-                    held_streams, client, probe_bin,
-                    [config for config, (_, _, websocket) in zip(listeners, profiles, strict=True) if not websocket],
-                    destination,
-                )
-                for case, profile in cases.items():
-                    try:
-                        case.result()
-                    except (OSError, AssertionError) as error:
-                        raise AssertionError((listener, profile, error)) from error
-                active.result()
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
+    with daemon(listener, json.dumps(config), control, mixed, files):
+        assert request(control, "PUT", "/configs", {"payload": json.dumps(config)})[0] == 204
+        with ThreadPoolExecutor(len(ports) * 2 + 1) as pool:
+            cases = {
+                pool.submit(probe["exercise"], port, identity if tls else None, use_request):
+                (protocol, tls, websocket, use_request)
+                for port, (protocol, tls, websocket) in zip(ports, profiles, strict=True)
+                for use_request in (False, True)
+            }
+            active = pool.submit(
+                held_streams, client, probe_bin,
+                [config for config, (_, _, websocket) in zip(listeners, profiles, strict=True) if not websocket],
+                destination,
+            )
+            for case, profile in cases.items():
+                try:
+                    case.result()
+                except (OSError, AssertionError) as error:
+                    raise AssertionError((listener, profile, error)) from error
+            active.result()
     print(f"{listener}: 24 Gun idle GOAWAY and drain checks and six active streams passed", flush=True)
 
 
@@ -124,10 +119,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    binaries = [original, *[str(Path(value).resolve()) for value in (args.build, args.front_door) if value]]
+    binaries = [original, *[str(Path(value).resolve()) for value in (args.build,) if value]]
     with ExitStack() as stack:
         certificate = shared["wire"]["gun"]["shadow"]["trojan"]["mtls"]["provider"]["loopback_certificate"]
         identity = stack.enter_context(certificate("localhost"))

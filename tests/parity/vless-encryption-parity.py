@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
-"""Compare VLESS Encryption (mlkem768x25519plus) outbound and named inbound across mihomo, mahoro, and Front Door."""
+"""Compare VLESS Encryption (mlkem768x25519plus) outbound and named inbound across Mihomo and Mahoro."""
 
 import argparse
 import base64
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import runpy
 import socket
-import socketserver
 import ssl
 import subprocess
 import tempfile
-import threading
 import time
 
 
@@ -41,7 +39,6 @@ plain_roundtrip = vision["plain_roundtrip"]
 banner_roundtrip = vision["banner_roundtrip"]
 half_close_roundtrip = vision["half_close_roundtrip"]
 xudp_roundtrip = vision["xudp_roundtrip"]
-check_fallback_empty = vision["check_fallback_empty"]
 bin_label = vision["bin_label"]
 
 LOOPBACK = "127.0.0.1"
@@ -484,138 +481,132 @@ def exercise_pair(
     srv_files = {"server.pem": outer_cert.read_bytes(), "server.key": outer_key.read_bytes()}
     cli_files = {"enc.sub": sub_b64.encode()}
 
-    with tempfile.TemporaryDirectory(prefix="mahoro-vless-enc-") as tmp:
-        srv_fb = Path(tmp, "srv-fallback.log")
-        cli_fb = Path(tmp, "cli-fallback.log")
-        initial_srv = make_srv_config(dec_native)
-        with (
-            daemon(
-                server_bin,
-                json.dumps(initial_srv),
+    initial_srv = make_srv_config(dec_native)
+    with (
+        daemon(
+            server_bin,
+            json.dumps(initial_srv),
+            srv_ctl,
+            srv_mixed,
+            srv_files,
+            env={},
+        ),
+        daemon(
+            client_bin,
+            json.dumps(cli_config),
+            cli_ctl,
+            cli_mixed,
+            cli_files,
+            env={},
+        ),
+    ):
+        if ech_pair is not None:
+            # ECH focus: TLS + ECH + VLESS Encryption + Vision (1-RTT then 0-RTT)
+            tls_roundtrip(cli_mixed, "tls-vis.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 131072)
+            tls_roundtrip(cli_mixed, "tls-vis.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 65536)
+            xudp_roundtrip(cli_mixed, "tls-vis.test", ports_map["udp"], b"ech-enc-vis-xudp")
+        else:
+            # 1. Native + X25519 + 0-RTT (1st = 1-RTT, 2nd = 0-RTT), XUDP & PacketAddr
+            small_tcp_roundtrip(cli_mixed, "native.test", ports_map["plain"], b"native-1rtt")
+            small_tcp_roundtrip(cli_mixed, "native.test", ports_map["plain"], b"native-0rtt")
+            plain_roundtrip(cli_mixed, "native.test", ports_map["plain"])
+            xudp_roundtrip(cli_mixed, "native.test", ports_map["udp"], b"native-xudp-1")
+            xudp_roundtrip(cli_mixed, "native-pa.test", ports_map["udp"], b"native-packetaddr-1")
+
+            # 2. XorPub + ML-KEM-768 + old padding + 1-RTT (and 0-RTT client against 0s server)
+            small_tcp_roundtrip(cli_mixed, "xorpub.test", ports_map["plain"], b"xorpub-1rtt")
+            xudp_roundtrip(cli_mixed, "xorpub.test", ports_map["udp"], b"xorpub-xudp")
+            small_tcp_roundtrip(cli_mixed, "xorpub-0rtt.test", ports_map["plain"], b"0rtt-vs-0s-first")
+            small_tcp_roundtrip(cli_mixed, "xorpub-0rtt.test", ports_map["plain"], b"0rtt-vs-0s-second")
+
+            # 3. Random + multi-relay (X25519 + ML-KEM-768) + custom padding + Vision (NO TLS!)
+            # 1st = 1-RTT, subsequent = 0-RTT!
+            tls_roundtrip(cli_mixed, "random-vis.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 131072)
+            tls_roundtrip(cli_mixed, "random-vis.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 65536)
+            tls_roundtrip(cli_mixed, "random-vis.test", ports_map["tls12"], inner_cert, ssl.TLSVersion.TLSv1_2, 32768)
+            plain_roundtrip(cli_mixed, "random-vis.test", ports_map["plain"])
+            banner_roundtrip(cli_mixed, "random-vis.test", ports_map["banner"])
+            if client_bin != server_bin or "mihomo(ref)" not in label:
+                if "mihomo(ref)" not in label:
+                    half_close_roundtrip(cli_mixed, "random-vis.test", ports_map["eof"])
+            xudp_roundtrip(cli_mixed, "random-vis.test", ports_map["udp"], b"random-vis-xudp")
+
+            # 4. Reversed multi-relay (ML-KEM-768 + X25519) + XorPub + 0-RTT
+            small_tcp_roundtrip(cli_mixed, "rev-relay.test", ports_map["plain"], b"rev-1rtt")
+            small_tcp_roundtrip(cli_mixed, "rev-relay.test", ports_map["plain"], b"rev-0rtt")
+            xudp_roundtrip(cli_mixed, "rev-relay.test", ports_map["udp"], b"rev-xudp")
+
+            # 5. WebSocket (plain, no TLS) + VLESS Encryption + Vision
+            tls_roundtrip(cli_mixed, "ws-vis.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 65536)
+            tls_roundtrip(cli_mixed, "ws-vis.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 32768)
+            xudp_roundtrip(cli_mixed, "ws-vis.test", ports_map["udp"], b"ws-vis-xudp")
+
+            # 6. HTTPUpgrade Fast Open (plain, no TLS) + VLESS Encryption
+            small_tcp_roundtrip(cli_mixed, "hup.test", ports_map["plain"], b"hup-1rtt")
+            small_tcp_roundtrip(cli_mixed, "hup.test", ports_map["plain"], b"hup-0rtt")
+            xudp_roundtrip(cli_mixed, "hup.test", ports_map["udp"], b"hup-xudp")
+
+            # 7. gRPC (plain h2c, no TLS) + VLESS Encryption + Vision
+            tls_roundtrip(cli_mixed, "grpc-vis.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 65536)
+            tls_roundtrip(cli_mixed, "grpc-vis.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 32768)
+            xudp_roundtrip(cli_mixed, "grpc-vis.test", ports_map["udp"], b"grpc-vis-xudp")
+
+            # 8. TLS + VLESS Encryption + Vision
+            tls_roundtrip(cli_mixed, "tls-vis.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 65536)
+            xudp_roundtrip(cli_mixed, "tls-vis.test", ports_map["udp"], b"tls-vis-xudp")
+
+            # 9. JLS + VLESS Encryption
+            small_tcp_roundtrip(cli_mixed, "jls.test", ports_map["plain"], b"jls-enc-1rtt")
+            small_tcp_roundtrip(cli_mixed, "jls.test", ports_map["plain"], b"jls-enc-0rtt")
+            xudp_roundtrip(cli_mixed, "jls.test", ports_map["udp"], b"jls-enc-xudp")
+
+            # 10. vless:// URI subscription with encryption=...
+            small_tcp_roundtrip(cli_mixed, "sub.test", ports_map["plain"], b"sub-enc-1rtt")
+            small_tcp_roundtrip(cli_mixed, "sub.test", ports_map["plain"], b"sub-enc-0rtt")
+            xudp_roundtrip(cli_mixed, "sub.test", ports_map["udp"], b"sub-enc-xudp")
+
+            # 11. Negative cases: wrong key, mismatched XOR mode, invalid decryption listener not bound
+            with socks_tcp(cli_mixed, "wrong-key.test", ports_map["plain"], accepted=False):
+                pass
+            with socks_tcp(cli_mixed, "wrong-mode.test", ports_map["plain"], accepted=False):
+                pass
+            try:
+                with socket.create_connection((LOOPBACK, p_bad_dec), timeout=0.5):
+                    raise AssertionError("invalid decryption listener unexpectedly bound")
+            except OSError:
+                pass
+
+            # 12. Same-port key rotation via PUT /configs?force=true:
+            #     First reload with rotated key -> old-key client rejected, new-key client succeeds.
+            reloaded_srv = make_srv_config(dec_rotated)
+            status, _, body = request(
                 srv_ctl,
-                srv_mixed,
-                srv_files,
-                env={"RUST_ANYTHING_FALLBACK_LOG": str(srv_fb)},
-            ),
-            daemon(
-                client_bin,
-                json.dumps(cli_config),
-                cli_ctl,
-                cli_mixed,
-                cli_files,
-                env={"RUST_ANYTHING_FALLBACK_LOG": str(cli_fb)},
-            ),
-        ):
-            if ech_pair is not None:
-                # ECH focus: TLS + ECH + VLESS Encryption + Vision (1-RTT then 0-RTT)
-                tls_roundtrip(cli_mixed, "tls-vis.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 131072)
-                tls_roundtrip(cli_mixed, "tls-vis.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 65536)
-                xudp_roundtrip(cli_mixed, "tls-vis.test", ports_map["udp"], b"ech-enc-vis-xudp")
-            else:
-                # 1. Native + X25519 + 0-RTT (1st = 1-RTT, 2nd = 0-RTT), XUDP & PacketAddr
-                small_tcp_roundtrip(cli_mixed, "native.test", ports_map["plain"], b"native-1rtt")
-                small_tcp_roundtrip(cli_mixed, "native.test", ports_map["plain"], b"native-0rtt")
-                plain_roundtrip(cli_mixed, "native.test", ports_map["plain"])
-                xudp_roundtrip(cli_mixed, "native.test", ports_map["udp"], b"native-xudp-1")
-                xudp_roundtrip(cli_mixed, "native-pa.test", ports_map["udp"], b"native-packetaddr-1")
+                "PUT",
+                "/configs?force=true",
+                {"payload": json.dumps(reloaded_srv)},
+            )
+            assert status == 204, (status, body)
+            wait_port_ready(p_native)
+            small_tcp_roundtrip(cli_mixed, "rotated.test", ports_map["plain"], b"rotated-1rtt")
+            small_tcp_roundtrip(cli_mixed, "rotated.test", ports_map["plain"], b"rotated-0rtt")
 
-                # 2. XorPub + ML-KEM-768 + old padding + 1-RTT (and 0-RTT client against 0s server)
-                small_tcp_roundtrip(cli_mixed, "xorpub.test", ports_map["plain"], b"xorpub-1rtt")
-                xudp_roundtrip(cli_mixed, "xorpub.test", ports_map["udp"], b"xorpub-xudp")
-                small_tcp_roundtrip(cli_mixed, "xorpub-0rtt.test", ports_map["plain"], b"0rtt-vs-0s-first")
-                small_tcp_roundtrip(cli_mixed, "xorpub-0rtt.test", ports_map["plain"], b"0rtt-vs-0s-second")
-
-                # 3. Random + multi-relay (X25519 + ML-KEM-768) + custom padding + Vision (NO TLS!)
-                # 1st = 1-RTT, subsequent = 0-RTT!
-                tls_roundtrip(cli_mixed, "random-vis.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 131072)
-                tls_roundtrip(cli_mixed, "random-vis.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 65536)
-                tls_roundtrip(cli_mixed, "random-vis.test", ports_map["tls12"], inner_cert, ssl.TLSVersion.TLSv1_2, 32768)
-                plain_roundtrip(cli_mixed, "random-vis.test", ports_map["plain"])
-                banner_roundtrip(cli_mixed, "random-vis.test", ports_map["banner"])
-                if client_bin != server_bin or "mihomo(ref)" not in label:
-                    if "mihomo(ref)" not in label:
-                        half_close_roundtrip(cli_mixed, "random-vis.test", ports_map["eof"])
-                xudp_roundtrip(cli_mixed, "random-vis.test", ports_map["udp"], b"random-vis-xudp")
-
-                # 4. Reversed multi-relay (ML-KEM-768 + X25519) + XorPub + 0-RTT
-                small_tcp_roundtrip(cli_mixed, "rev-relay.test", ports_map["plain"], b"rev-1rtt")
-                small_tcp_roundtrip(cli_mixed, "rev-relay.test", ports_map["plain"], b"rev-0rtt")
-                xudp_roundtrip(cli_mixed, "rev-relay.test", ports_map["udp"], b"rev-xudp")
-
-                # 5. WebSocket (plain, no TLS) + VLESS Encryption + Vision
-                tls_roundtrip(cli_mixed, "ws-vis.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 65536)
-                tls_roundtrip(cli_mixed, "ws-vis.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 32768)
-                xudp_roundtrip(cli_mixed, "ws-vis.test", ports_map["udp"], b"ws-vis-xudp")
-
-                # 6. HTTPUpgrade Fast Open (plain, no TLS) + VLESS Encryption
-                small_tcp_roundtrip(cli_mixed, "hup.test", ports_map["plain"], b"hup-1rtt")
-                small_tcp_roundtrip(cli_mixed, "hup.test", ports_map["plain"], b"hup-0rtt")
-                xudp_roundtrip(cli_mixed, "hup.test", ports_map["udp"], b"hup-xudp")
-
-                # 7. gRPC (plain h2c, no TLS) + VLESS Encryption + Vision
-                tls_roundtrip(cli_mixed, "grpc-vis.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 65536)
-                tls_roundtrip(cli_mixed, "grpc-vis.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 32768)
-                xudp_roundtrip(cli_mixed, "grpc-vis.test", ports_map["udp"], b"grpc-vis-xudp")
-
-                # 8. TLS + VLESS Encryption + Vision
-                tls_roundtrip(cli_mixed, "tls-vis.test", ports_map["tls13"], inner_cert, ssl.TLSVersion.TLSv1_3, 65536)
-                xudp_roundtrip(cli_mixed, "tls-vis.test", ports_map["udp"], b"tls-vis-xudp")
-
-                # 9. JLS + VLESS Encryption
-                small_tcp_roundtrip(cli_mixed, "jls.test", ports_map["plain"], b"jls-enc-1rtt")
-                small_tcp_roundtrip(cli_mixed, "jls.test", ports_map["plain"], b"jls-enc-0rtt")
-                xudp_roundtrip(cli_mixed, "jls.test", ports_map["udp"], b"jls-enc-xudp")
-
-                # 10. vless:// URI subscription with encryption=...
-                small_tcp_roundtrip(cli_mixed, "sub.test", ports_map["plain"], b"sub-enc-1rtt")
-                small_tcp_roundtrip(cli_mixed, "sub.test", ports_map["plain"], b"sub-enc-0rtt")
-                xudp_roundtrip(cli_mixed, "sub.test", ports_map["udp"], b"sub-enc-xudp")
-
-                # 11. Negative cases: wrong key, mismatched XOR mode, invalid decryption listener not bound
-                with socks_tcp(cli_mixed, "wrong-key.test", ports_map["plain"], accepted=False):
-                    pass
-                with socks_tcp(cli_mixed, "wrong-mode.test", ports_map["plain"], accepted=False):
-                    pass
-                try:
-                    with socket.create_connection((LOOPBACK, p_bad_dec), timeout=0.5):
-                        raise AssertionError("invalid decryption listener unexpectedly bound")
-                except OSError:
-                    pass
-
-                # 12. Same-port key rotation via PUT /configs?force=true:
-                #     First reload with rotated key -> old-key client rejected, new-key client succeeds.
-                reloaded_srv = make_srv_config(dec_rotated)
-                status, _, body = request(
-                    srv_ctl,
-                    "PUT",
-                    "/configs?force=true",
-                    {"payload": json.dumps(reloaded_srv)},
-                )
-                assert status == 204, (status, body)
-                wait_port_ready(p_native)
-                small_tcp_roundtrip(cli_mixed, "rotated.test", ports_map["plain"], b"rotated-1rtt")
-                small_tcp_roundtrip(cli_mixed, "rotated.test", ports_map["plain"], b"rotated-0rtt")
-
-                # 13. Reload back to dec_native (fresh server session store!) ->
-                #     p-native still holds stale 0-RTT ticket from step 1:
-                #     first attempt hits expired-ticket noise and invalidates client cache,
-                #     second attempt automatically recovers via 1-RTT!
-                status, _, body = request(
-                    srv_ctl,
-                    "PUT",
-                    "/configs?force=true",
-                    {"payload": json.dumps(initial_srv)},
-                )
-                assert status == 204, (status, body)
-                wait_port_ready(p_native)
-                with socks_tcp(cli_mixed, "native.test", ports_map["plain"], accepted=False):
-                    pass
-                small_tcp_roundtrip(cli_mixed, "native.test", ports_map["plain"], b"recovered-1rtt")
-                small_tcp_roundtrip(cli_mixed, "native.test", ports_map["plain"], b"recovered-0rtt")
-
-        check_fallback_empty(srv_fb, f"{label} server ({server_bin})")
-        check_fallback_empty(cli_fb, f"{label} client ({client_bin})")
-        print(f"PASS {label}", flush=True)
+            # 13. Reload back to dec_native (fresh server session store!) ->
+            #     p-native still holds stale 0-RTT ticket from step 1:
+            #     first attempt hits expired-ticket noise and invalidates client cache,
+            #     second attempt automatically recovers via 1-RTT!
+            status, _, body = request(
+                srv_ctl,
+                "PUT",
+                "/configs?force=true",
+                {"payload": json.dumps(initial_srv)},
+            )
+            assert status == 204, (status, body)
+            wait_port_ready(p_native)
+            with socks_tcp(cli_mixed, "native.test", ports_map["plain"], accepted=False):
+                pass
+            small_tcp_roundtrip(cli_mixed, "native.test", ports_map["plain"], b"recovered-1rtt")
+            small_tcp_roundtrip(cli_mixed, "native.test", ports_map["plain"], b"recovered-0rtt")
+    print(f"PASS {label}", flush=True)
 
 
 def exercise_config_validation(binaries, keys):
@@ -654,9 +645,7 @@ def exercise_config_validation(binaries, keys):
             cfg_path = Path(tmp, f"{name}.yaml")
             cfg_path.write_text(json.dumps(cfg))
             for binary in binaries:
-                fb = Path(tmp, f"{name}-{Path(binary).name}.fb")
                 env = os.environ.copy()
-                env["RUST_ANYTHING_FALLBACK_LOG"] = str(fb)
                 res = subprocess.run(
                     [str(binary), "-d", tmp, "-f", str(cfg_path), "-t"],
                     capture_output=True, text=True, env=env,
@@ -667,7 +656,6 @@ def exercise_config_validation(binaries, keys):
                     assert res.returncode != 0, (binary, name, res.stdout, res.stderr)
                     combined = res.stdout + res.stderr
                     assert expected_substr in combined, (binary, name, expected_substr, combined)
-                check_fallback_empty(fb, f"-t {name} ({binary})")
 
         # Listener with invalid decryption succeeds `-t` (rejected at Listen time, matching reference).
         listener_cfg = {
@@ -687,15 +675,12 @@ def exercise_config_validation(binaries, keys):
         lpath = Path(tmp, "listener-bad-dec.yaml")
         lpath.write_text(json.dumps(listener_cfg))
         for binary in binaries:
-            fb = Path(tmp, f"listener-bad-dec-{Path(binary).name}.fb")
             env = os.environ.copy()
-            env["RUST_ANYTHING_FALLBACK_LOG"] = str(fb)
             res = subprocess.run(
                 [str(binary), "-d", tmp, "-f", str(lpath), "-t"],
                 capture_output=True, text=True, env=env,
             )
             assert res.returncode == 0, (binary, res.stdout, res.stderr)
-            check_fallback_empty(fb, f"-t listener-bad-dec ({binary})")
 
         print(f"PASS config validation ({len(cases) + 1}x{len(binaries)})", flush=True)
 
@@ -704,7 +689,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--original", required=True, help="Pinned reference mihomo binary")
     parser.add_argument("--ech", action="store_true", help="Exercise VLESS Encryption + Vision over ECH")
-    parser.add_argument("binaries", nargs="+", help="Mahoro / Front Door binaries to test")
+    parser.add_argument("binaries", nargs="+", help="Mahoro binaries to test")
     args = parser.parse_args()
 
     original = Path(args.original).resolve()

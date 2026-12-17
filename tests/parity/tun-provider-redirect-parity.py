@@ -150,13 +150,12 @@ def check_uids(ctl, config, home, baseline):
 def run(binary, parent, backend):
     assert str(Path("/proc/self/ns/net").readlink()) != parent
     with base["network"](), tempfile.TemporaryDirectory(prefix="mahoro-tun-provider-") as directory:
-        fallback = Path(directory, "fallback.log")
         resolver = Path(directory, "resolvectl")
         resolver.write_text("#!/bin/sh\nexit 0\n")
         resolver.chmod(0o755)
         path = directory if backend != "path" else directory + os.pathsep + os.environ["PATH"]
         env = {"DISABLE_NFTABLES": "false", "PATH": path,
-               "RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+               }
         if backend == "netlink":
             nft["isolate_nft_dependencies"](directory, env)
         ctl, mixed = controller["free_ports"](2)
@@ -219,7 +218,6 @@ def run(binary, parent, backend):
             assert response[0] == 204
             assert device() is None and not nft["table"]() and strict["policy"]() == baseline
             checks.append(snapshot("disabled"))
-        assert not fallback.exists() or not fallback.read_bytes(), fallback.read_text()
         assert device() is None and not nft["table"]() and strict["policy"]() == baseline
     print(json.dumps(checks), flush=True)
 
@@ -228,7 +226,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build")
-    parser.add_argument("--front-door")
     backends = parser.add_mutually_exclusive_group()
     backends.add_argument("--without-nft-command", action="store_true")
     backends.add_argument("--without-nft-dependencies", action="store_true")
@@ -240,7 +237,7 @@ def main():
     elif args.without_nft_command:
         backend = "library"
     expected = None
-    for binary in (args.original, args.build, args.front_door):
+    for binary in (args.original, args.build):
         if binary is None:
             continue
         command = ["unshare", "--user", "--map-root-user", "--net", sys.executable, __file__,

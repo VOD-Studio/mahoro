@@ -9,7 +9,6 @@ import runpy
 import socket
 import socketserver
 import ssl
-import tempfile
 import threading
 
 
@@ -46,8 +45,7 @@ def reload(ctl, config):
 def verify(binary, original, target):
     ctl, mixed, client_ctl, client_mixed, port = free_ports(5)
     rotated = OUTER | {"password": "rotated-local-jls-password"}
-    with tempfile.TemporaryDirectory(prefix="mahoro-jls-reload-") as home, ExitStack() as stack:
-        directory = Path(home)
+    with ExitStack() as stack:
         cert, key = stack.enter_context(certificate("localhost"))
         cover = handshake_server(stack, (cert, key), handler=TrackedCover)
         cover.peer_closed = threading.Event()
@@ -66,8 +64,7 @@ def verify(binary, original, target):
                               for name, user in (("Before", OUTER), ("After", rotated))],
                   "proxy-groups": [{"name": "Select", "type": "select", "proxies": ["Before", "After"]}],
                   "rules": ["MATCH,Select"]}
-        fallback = directory / "fallback.log"
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed, env=env))
         stack.enter_context(daemon(original, json.dumps(client), client_ctl, client_mixed, env=env))
         reload(ctl, config)
@@ -100,7 +97,6 @@ def verify(binary, original, target):
         with socket.create_connection((LOOPBACK, port), timeout=5) as raw:
             with cover_context.wrap_socket(raw, server_hostname="localhost") as stream:
                 exchange(stream, b"new trusted TLS stream after listener replacement")
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
 
     cover_state = "closed at both ends" if closed else "still echoed"
     print(f"{Path(binary).name}: old TLS cover {cover_state}, new TLS cover and both authenticated flows echoed",
@@ -112,10 +108,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    binaries = [str(Path(path).resolve()) for path in (args.original, args.build, args.front_door) if path]
+    binaries = [str(Path(path).resolve()) for path in (args.original, args.build) if path]
     with serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), RawEcho)) as target:
         results = [verify(binary, original, target) for binary in binaries]
     assert all(results), f"{sum(results)}/{len(results)} old cover streams closed on listener replacement"

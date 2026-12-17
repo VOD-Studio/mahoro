@@ -9,7 +9,6 @@ from pathlib import Path
 import runpy
 import socket
 import socketserver
-import tempfile
 from urllib.parse import quote, quote_from_bytes
 import uuid
 
@@ -96,60 +95,57 @@ def verify(binary, original, ports, tcp_port, udp_port, occupied):
         assert request(ctl, "PATCH", "/configs", {"vmess-config": value})[0] == 204
 
     closed = mux["trojan"]["tunnel"]["closed"]
-    with tempfile.TemporaryDirectory(prefix="mahoro-vmess-config-") as directory:
-        fallback = Path(directory, "fallback")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with (daemon(binary, server(startup), ctl, mixed, env=env),
-              daemon(original, client, client_ctl, client_mixed)):
-            active(primary, USER, PASSWORD)
-            traffic("AEAD", first, USER)
-            traffic("Legacy", first, USER)
-            traffic("IPv6", second, USER)
-            assert request(ctl, "PUT", "/configs", {"payload": server(change)})[0] == 204
-            active(primary, USER, PASSWORD)
-            closed(replacement)
+    env = {}
+    with (daemon(binary, server(startup), ctl, mixed, env=env),
+          daemon(original, client, client_ctl, client_mixed)):
+        active(primary, USER, PASSWORD)
+        traffic("AEAD", first, USER)
+        traffic("Legacy", first, USER)
+        traffic("IPv6", second, USER)
+        assert request(ctl, "PUT", "/configs", {"payload": server(change)})[0] == 204
+        active(primary, USER, PASSWORD)
+        closed(replacement)
 
-            select("Legacy")
-            with mux["grpc"]["tunnel"](client_mixed, tcp_port, b"before reload") as stream:
-                assert request(ctl, "PUT", "/configs?force=true", {"payload": server(change)})[0] == 204
-                active(remote, "new", REPLACEMENT_UUID)
-                closed(first)
-                stream.sendall(b"after reload")
-                assert mux["read"](stream, 12) == b"after reload"
-            traffic("Replacement", replacement, "new")
-
-            patch(binary_config)
-            active(remote, "bytes", "second\ufffd\ufffd\ufffd")
-            traffic("Binary", replacement, "bytes")
-            patch(binary_config)
-            active(remote, "bytes", "second\ufffd\ufffd\ufffd")
-            assert request(ctl, "PATCH", "/configs", {"mode": "rule"})[0] == 204
-            active()
-            closed(replacement)
-
-            patch(f"//{without_user}")
-            active(without_user)
-            traffic("Empty", empty, "")
-            patch(None)
-            active()
-            closed(empty)
-
-            patch("relative/path")
-            active("")
-            patch(f"vmess://user:invalid%ZZ@{without_user}")
-            active()
-            closed(empty)
-
-            patch(change)
+        select("Legacy")
+        with mux["grpc"]["tunnel"](client_mixed, tcp_port, b"before reload") as stream:
+            assert request(ctl, "PUT", "/configs?force=true", {"payload": server(change)})[0] == 204
             active(remote, "new", REPLACEMENT_UUID)
-            patch(profile(f"{LOOPBACK}:{occupied}", "busy", REPLACEMENT_UUID.encode()))
-            active()
-            closed(replacement)
+            closed(first)
+            stream.sendall(b"after reload")
+            assert mux["read"](stream, 12) == b"after reload"
+        traffic("Replacement", replacement, "new")
 
-            if binary != original:
-                patch(profile(f"{LOOPBACK}:{spare},{LOOPBACK}:{occupied}", "busy", REPLACEMENT_UUID.encode()))
-                closed(spare)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
+        patch(binary_config)
+        active(remote, "bytes", "second\ufffd\ufffd\ufffd")
+        traffic("Binary", replacement, "bytes")
+        patch(binary_config)
+        active(remote, "bytes", "second\ufffd\ufffd\ufffd")
+        assert request(ctl, "PATCH", "/configs", {"mode": "rule"})[0] == 204
+        active()
+        closed(replacement)
+
+        patch(f"//{without_user}")
+        active(without_user)
+        traffic("Empty", empty, "")
+        patch(None)
+        active()
+        closed(empty)
+
+        patch("relative/path")
+        active("")
+        patch(f"vmess://user:invalid%ZZ@{without_user}")
+        active()
+        closed(empty)
+
+        patch(change)
+        active(remote, "new", REPLACEMENT_UUID)
+        patch(profile(f"{LOOPBACK}:{occupied}", "busy", REPLACEMENT_UUID.encode()))
+        active()
+        closed(replacement)
+
+        if binary != original:
+            patch(profile(f"{LOOPBACK}:{spare},{LOOPBACK}:{occupied}", "busy", REPLACEMENT_UUID.encode()))
+            closed(spare)
     print(f"{binary}: vmess-config TCP/UDP, PATCH, reload and exact status passed", flush=True)
     return snapshots
 
@@ -158,7 +154,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -168,7 +163,7 @@ def main():
         occupied = stack.enter_context(socket.create_server((LOOPBACK, 0))).getsockname()[1]
         endpoints = ports, tcp, origin, occupied
         expected = verify(original, original, *endpoints)
-        for binary in (args.build, args.front_door):
+        for binary in (args.build,):
             if binary:
                 result = verify(str(Path(binary).resolve()), original, *endpoints)
                 assert result == expected, list(zip(result, expected))

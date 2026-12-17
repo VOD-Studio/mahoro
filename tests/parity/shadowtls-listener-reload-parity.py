@@ -10,7 +10,6 @@ import runpy
 import socket
 import socketserver
 import ssl
-import tempfile
 import threading
 
 
@@ -58,7 +57,7 @@ def cover_state(stream, cover):
 
 def verify(binary, original, target):
     ctl, mixed, client_ctl, client_mixed, *ports = free_ports(6)
-    with tempfile.TemporaryDirectory(prefix="mahoro-shadowtls-reload-") as home, ExitStack() as stack:
+    with ExitStack() as stack:
         cert, key = stack.enter_context(certificate("localhost"))
         pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
         covers, current, replacements, nodes = {}, [], [], []
@@ -85,8 +84,7 @@ def verify(binary, original, target):
         client = {"mixed-port": client_mixed, "mode": "rule", "log-level": "warning", "proxies": nodes,
                   "proxy-groups": [{"name": "Select", "type": "select", "proxies": [n["name"] for n in nodes]}],
                   "rules": ["MATCH,Select"]}
-        fallback = Path(home, "fallback.log")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
+        env = {}
         stack.enter_context(daemon(binary, json.dumps(config), ctl, mixed, env=env))
         stack.enter_context(daemon(original, json.dumps(client), client_ctl, client_mixed, env=env))
         reload(ctl, config)
@@ -120,7 +118,6 @@ def verify(binary, original, target):
                     exchange(stream, b"new ordinary TLS after replacement")
             print(f"{Path(binary).name}: v{version} old cover {states[version]}, "
                   "existing and new authenticated flows and new ordinary TLS echoed", flush=True)
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
         return states
 
 
@@ -128,10 +125,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
-    binaries = [str(Path(path).resolve()) for path in (args.original, args.build, args.front_door) if path]
+    binaries = [str(Path(path).resolve()) for path in (args.original, args.build) if path]
     with serving(socketserver.ThreadingTCPServer((LOOPBACK, 0), RawEcho)) as target:
         results = [verify(binary, original, target) for binary in binaries]
     expected = {2: "retained", 3: "closed"}

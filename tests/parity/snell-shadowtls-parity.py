@@ -92,57 +92,53 @@ proxies: {json.dumps(proxies)}
 proxy-groups: [{{name: Choose, type: select, proxies: {json.dumps(names)}}}]
 rules: ['MATCH,Choose']
 """
-    with tempfile.TemporaryDirectory(prefix="mahoro-snell-shadowtls-") as home:
-        fallback = Path(home, "fallback")
-        env = {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)}
-        with (daemon(server, relay_config, ctl, mixed, env=env),
-              daemon(client, client_config, client_ctl, client_mixed, credentials, env=env)):
-            for name, outer, _, _, tls13 in cases:
-                user = ("alice" if tls13 else "bob") if outer == 3 else ""
-                chain = [user.capitalize() if user else "Unauthenticated"]
-                assert request(client_ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
-                with ExitStack() as flows:
-                    stream = flows.enter_context(proxy_client(client_mixed, tcp_port, "socks5"))
-                    assert read(stream, len(GREETING)) == GREETING
-                    stream.sendall(PAYLOAD)
-                    assert read(stream, len(PAYLOAD)) == PAYLOAD
-                    sock = udp["start_client"](flows, seconds=5)
-                    udp["exchange"](sock, client_mixed, udp["target"](LOOPBACK, udp_port), b"datagram")
-                    ingress = {
-                        row["metadata"]["network"]: row for row in snapshot(ctl)["connections"]
-                        if row["metadata"]["inboundName"] == name
-                    }
-                    assert set(ingress) == {"tcp", "udp"}, ingress
-                    for network, row in ingress.items():
-                        metadata = row["metadata"]
-                        port = tcp_port if network == "tcp" else udp_port
-                        assert metadata["type"] == "Snell" and metadata["destinationPort"] == str(port), row
-                        assert metadata["inboundUser"] == user and row["chains"] == chain, row
-                    if name == "V2-Snell4":
-                        carrier_port = ingress["tcp"]["metadata"]["sourcePort"]
-                        client_port = str(stream.getsockname()[1])
-                        reuse["finish"](stream)
-                        reuse["wait_for_close"](client_ctl, client_port)
-                        with proxy_client(client_mixed, tcp_port, "socks5") as reused:
-                            reuse["exchange"](reused, b"reused through ShadowTLS")
-                            assert reuse["ingress"](ctl, name, tcp_port) == carrier_port
-                            reuse["finish"](reused)
-                print(f"{client} -> {server}: {name} TCP and UDP passed", flush=True)
+    env = {}
+    with (daemon(server, relay_config, ctl, mixed, env=env),
+          daemon(client, client_config, client_ctl, client_mixed, credentials, env=env)):
+        for name, outer, _, _, tls13 in cases:
+            user = ("alice" if tls13 else "bob") if outer == 3 else ""
+            chain = [user.capitalize() if user else "Unauthenticated"]
+            assert request(client_ctl, "PUT", "/proxies/Choose", {"name": name})[0] == 204
+            with ExitStack() as flows:
+                stream = flows.enter_context(proxy_client(client_mixed, tcp_port, "socks5"))
+                assert read(stream, len(GREETING)) == GREETING
+                stream.sendall(PAYLOAD)
+                assert read(stream, len(PAYLOAD)) == PAYLOAD
+                sock = udp["start_client"](flows, seconds=5)
+                udp["exchange"](sock, client_mixed, udp["target"](LOOPBACK, udp_port), b"datagram")
+                ingress = {
+                    row["metadata"]["network"]: row for row in snapshot(ctl)["connections"]
+                    if row["metadata"]["inboundName"] == name
+                }
+                assert set(ingress) == {"tcp", "udp"}, ingress
+                for network, row in ingress.items():
+                    metadata = row["metadata"]
+                    port = tcp_port if network == "tcp" else udp_port
+                    assert metadata["type"] == "Snell" and metadata["destinationPort"] == str(port), row
+                    assert metadata["inboundUser"] == user and row["chains"] == chain, row
+                if name == "V2-Snell4":
+                    carrier_port = ingress["tcp"]["metadata"]["sourcePort"]
+                    client_port = str(stream.getsockname()[1])
+                    reuse["finish"](stream)
+                    reuse["wait_for_close"](client_ctl, client_port)
+                    with proxy_client(client_mixed, tcp_port, "socks5") as reused:
+                        reuse["exchange"](reused, b"reused through ShadowTLS")
+                        assert reuse["ingress"](ctl, name, tcp_port) == carrier_port
+                        reuse["finish"](reused)
+            print(f"{client} -> {server}: {name} TCP and UDP passed", flush=True)
 
-            # A regular TLS connection to the v3 listener reaches the exact SNI upstream.
-            context = ssl._create_unverified_context()
-            with (socket.create_connection((LOOPBACK, ports[-1]), timeout=5) as stream,
-                  context.wrap_socket(stream, server_hostname="localhost") as tls):
-                tls.sendall(b"tls fallback")
-                assert read(tls, 12) == b"tls fallback"
-        assert not fallback.exists() or not fallback.read_bytes(), fallback
+        # A regular TLS connection to the v3 listener reaches the exact SNI upstream.
+        context = ssl._create_unverified_context()
+        with (socket.create_connection((LOOPBACK, ports[-1]), timeout=5) as stream,
+              context.wrap_socket(stream, server_hostname="localhost") as tls):
+            tls.sendall(b"tls fallback")
+            assert read(tls, 12) == b"tls fallback"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door", default="")
     args = parser.parse_args()
     original = str(Path(args.original).resolve())
     with ExitStack() as stack:
@@ -161,7 +157,7 @@ def main():
         echo_udp = stack.enter_context(serving(socketserver.UDPServer((LOOPBACK, 0), udp["Echo"])))
         case = ((legacy, modern, mutual), client_identity, echo_tcp, echo_udp)
         verify(original, original, *case)
-        for binary in (args.build, args.front_door):
+        for binary in (args.build,):
             if binary:
                 binary = str(Path(binary).resolve())
                 verify(original, binary, *case)

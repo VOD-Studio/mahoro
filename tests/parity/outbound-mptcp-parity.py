@@ -10,7 +10,6 @@ import runpy
 import socket
 import socketserver
 import struct
-import tempfile
 from threading import Event
 
 
@@ -160,7 +159,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", default="reference/mihomo/bin/mihomo")
     parser.add_argument("--build", default="target/debug/mahoro")
-    parser.add_argument("--front-door")
     parser.add_argument("--mptcp-fallback", action="store_true",
                         help="require a network namespace with MPTCP disabled")
     args = parser.parse_args()
@@ -184,11 +182,6 @@ def main():
         stack.callback(control.retire_control.set)
         verify(args.original, servers, available)
         verify(args.build, servers, available)
-        if args.front_door:
-            directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-mptcp-"))
-            fallback = Path(directory, "fallback.jsonl")
-            verify(args.front_door, servers, available, {"RUST_ANYTHING_FALLBACK_LOG": str(fallback)})
-            assert not fallback.exists() or not fallback.read_text(), fallback.read_text()
 
 
 if __name__ == "__main__":
