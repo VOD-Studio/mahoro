@@ -588,7 +588,7 @@ mod tests {
 
     const UDP_HOST_VECTORS: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../rust/app-cases/fixtures/hysteria-udp-host-vectors.txt"
+        "/../../tests/fixtures/hysteria-udp-host-vectors.txt"
     ));
 
     #[test]

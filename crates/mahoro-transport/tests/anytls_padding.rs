@@ -5,7 +5,7 @@ use std::task::{Context, Poll};
 use mahoro_transport::anytls::{DEFAULT_PADDING_SCHEME, PaddingScheme, read_authentication};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, duplex};
 
-const REFERENCE: &str = include_str!("../../../rust/app-cases/fixtures/anytls-padding-vectors.txt");
+const REFERENCE: &str = include_str!("../../../tests/fixtures/anytls-padding-vectors.txt");
 
 #[derive(Default)]
 struct Records {

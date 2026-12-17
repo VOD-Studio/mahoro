@@ -6,7 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
-const VECTORS: &str = include_str!("../../../../rust/app-cases/fixtures/mkcp-wire-vectors.txt");
+const VECTORS: &str = include_str!("../../../../tests/fixtures/mkcp-wire-vectors.txt");
 
 fn fixture_header(name: &str) -> Header {
     match name.to_ascii_lowercase().as_str() {

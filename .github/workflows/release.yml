@@ -285,7 +285,7 @@ jobs:
           "$bin" -v
           "$bin" --compat-version
           # shellcheck disable=SC2086
-          python -u rust/app-cases/version-contract.py ${VERSION_ARGS} "$bin"
+          python -u tests/version-contract.py ${VERSION_ARGS} "$bin"
       - name: Package release archive
         env:
           TAG: ${{ needs.validate-tag.outputs.tag }}

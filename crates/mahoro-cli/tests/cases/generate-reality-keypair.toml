@@ -1,0 +1,4 @@
+bin.name = "mahoro"
+args = ["generate", "reality-keypair"]
+status.code = 0
+fs.sandbox = true

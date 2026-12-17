@@ -64,7 +64,7 @@ mod tests {
     #[test]
     fn selects_the_same_methods_and_keys_as_the_go_core() {
         const VECTORS: &str =
-            include_str!("../../../../rust/app-cases/fixtures/shadowsocks-core-vectors.txt");
+            include_str!("../../../../tests/fixtures/shadowsocks-core-vectors.txt");
         let mut count = 0;
         for line in VECTORS.lines() {
             let fields: Vec<_> = line.split('\t').collect();

@@ -41,8 +41,6 @@ jobs:
           tool: cargo-audit
       - name: Audit root Cargo.lock
         run: cargo audit --file Cargo.lock
-      - name: Audit rust/app/Cargo.lock
-        run: cargo audit --file rust/app/Cargo.lock
 
   workflow-lint:
     name: Lint GitHub Actions Workflows

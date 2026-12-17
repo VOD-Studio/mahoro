@@ -23,7 +23,7 @@ env:
 
 jobs:
   fmt:
-    name: Format & Pure-Rust Invariants
+    name: Check formatting and test scripts
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -35,23 +35,8 @@ jobs:
           components: rustfmt
       - name: Check workspace formatting
         run: cargo fmt --all -- --check
-      - name: Check lifted rust/app formatting
-        run: cargo fmt --manifest-path rust/app/Cargo.toml -- --check
-      - name: Check bridged unit crates formatting
-        run: |
-          for unit in murmur3-rs wildcard-rs ss-core-rs ssr-tools-rs; do
-            cargo fmt --manifest-path "rust/units/$unit/Cargo.toml" -- --check
-          done
-      - name: Verify lifted rust/app has no Go fallback or unsafe code
-        run: |
-          if [ -e rust/app/src/original.rs ]; then
-            echo "::error::rust/app/src/original.rs must not exist in the lifted binary"
-            exit 1
-          fi
-          if grep -rnE 'original|reference/mihomo|RUST_ANYTHING_|unsafe' rust/app/src/; then
-            echo "::error::Forbidden Go fallback, kill-switch, or unsafe reference found in rust/app/src/"
-            exit 1
-          fi
+      - name: Check Python test syntax
+        run: python3 -m compileall -q tests
 
   test:
     name: Test (${{ matrix.label }})
@@ -83,9 +68,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: test-${{ matrix.label }}
-          workspaces: |
-            . -> target
-            rust/app -> rust/app/target
       # easytier-proto generates its protobuf types with protoc.
       - uses: arduino/setup-protoc@v3
         with:
@@ -97,10 +79,6 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test workspace
         run: cargo test --workspace --locked
-      - name: Clippy lifted rust/app
-        run: cargo clippy --manifest-path rust/app/Cargo.toml --all-targets --locked -- -D warnings
-      - name: Test lifted rust/app (trycmd & ADR-006/011 checks)
-        run: cargo test --manifest-path rust/app/Cargo.toml --locked
       - name: Build mahoro-cli & verify version contract
         run: |
           cargo build -p mahoro-cli --locked
@@ -108,9 +86,8 @@ jobs:
           if [ "${RUNNER_OS}" = "Windows" ]; then
             ext=".exe"
           fi
-          python -u rust/app-cases/version-contract.py \
-            "target/debug/mahoro${ext}" \
-            "rust/app/target/debug/mihomo${ext}"
+          python -u tests/version-contract.py \
+            "target/debug/mahoro${ext}"
 
   features:
     name: Feature Matrix (${{ matrix.name }})
@@ -123,31 +100,26 @@ jobs:
         include:
           - name: low-memory
             cli_args: --no-default-features --features low-memory
-            app_args: --no-default-features --features low-memory
             test_cmd: cargo test -p mahoro-transport --test anytls_session --features mahoro-common/low-memory --locked
             version_args: --no-default-features --low-memory
             needs_openssl4: false
           - name: proto-tailscale
             cli_args: --features proto-tailscale
-            app_args: --features proto-tailscale
             test_cmd: cargo test -p mahoro-outbound --features proto-tailscale --locked
             version_args: --proto-tailscale
             needs_openssl4: false
           - name: proto-zerotier
             cli_args: --features proto-zerotier
-            app_args: --features proto-zerotier
             test_cmd: cargo test -p mahoro-outbound --features proto-zerotier --locked
             version_args: --proto-zerotier
             needs_openssl4: false
           - name: proto-extras
             cli_args: --features proto-ssh,proto-mieru,proto-sudoku
-            app_args: --features proto-ssh
             test_cmd: cargo test -p mahoro-outbound --features proto-ssh,proto-mieru,proto-sudoku --locked
             version_args: ''
             needs_openssl4: false
           - name: controller-ech
             cli_args: --features controller-ech
-            app_args: --features controller-ech
             test_cmd: cargo test -p mahoro-tls --features openssl-ech --locked
             version_args: ''
             needs_openssl4: true
@@ -194,9 +166,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: features-${{ matrix.name }}
-          workspaces: |
-            . -> target
-            rust/app -> rust/app/target
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
@@ -205,44 +174,13 @@ jobs:
           python-version: '3.13'
       - name: Clippy mahoro-cli (${{ matrix.name }})
         run: cargo clippy -p mahoro-cli ${{ matrix.cli_args }} --all-targets --locked -- -D warnings
-      - name: Clippy rust/app (${{ matrix.name }})
-        run: cargo clippy --manifest-path rust/app/Cargo.toml ${{ matrix.app_args }} --all-targets --locked -- -D warnings
       - name: Run feature-specific tests (${{ matrix.name }})
         run: ${{ matrix.test_cmd }}
       - name: Verify version contract (${{ matrix.name }})
         if: ${{ matrix.version_args != '' }}
         run: |
           cargo build -p mahoro-cli ${{ matrix.cli_args }} --locked
-          python -u rust/app-cases/version-contract.py ${{ matrix.version_args }} target/debug/mahoro
-
-  units:
-    name: Bridged Unit Crates
-    needs: [fmt]
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: bridged-units
-          workspaces: |
-            rust/units/murmur3-rs -> target
-            rust/units/wildcard-rs -> target
-            rust/units/ss-core-rs -> target
-            rust/units/ssr-tools-rs -> target
-      - name: Clippy & test bridged unit crates
-        run: |
-          for unit in murmur3-rs wildcard-rs ss-core-rs ssr-tools-rs; do
-            echo "::group::Unit $unit"
-            cargo clippy --manifest-path "rust/units/$unit/Cargo.toml" --all-targets -- -D warnings
-            cargo test --manifest-path "rust/units/$unit/Cargo.toml"
-            echo "::endgroup::"
-          done
+          python -u tests/version-contract.py ${{ matrix.version_args }} target/debug/mahoro
 
   musl:
     name: Static Linux musl (x86_64)
@@ -278,11 +216,11 @@ jobs:
           file_info="$(file "$bin")"
           echo "$file_info"
           echo "$file_info" | grep -Eq 'statically linked|static-pie linked'
-          python -u rust/app-cases/version-contract.py "$bin"
+          python -u tests/version-contract.py "$bin"
 
   ci-pass:
     name: All checks passed
-    needs: [fmt, test, features, units, musl]
+    needs: [fmt, test, features, musl]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -290,7 +228,6 @@ jobs:
       RESULT_FMT: ${{ needs.fmt.result }}
       RESULT_TEST: ${{ needs.test.result }}
       RESULT_FEATURES: ${{ needs.features.result }}
-      RESULT_UNITS: ${{ needs.units.result }}
       RESULT_MUSL: ${{ needs.musl.result }}
     steps:
       - name: Verify all required jobs succeeded
@@ -299,7 +236,6 @@ jobs:
             "fmt:${RESULT_FMT}" \
             "test:${RESULT_TEST}" \
             "features:${RESULT_FEATURES}" \
-            "units:${RESULT_UNITS}" \
             "musl:${RESULT_MUSL}"
           do
             name="${pair%%:*}"

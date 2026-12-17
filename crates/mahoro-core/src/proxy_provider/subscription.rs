@@ -817,21 +817,21 @@ mod tests {
     #[test]
     fn share_links_preserve_go_hostnames_credentials_and_raw_ports() {
         check_vectors(include_str!(
-            "../../../../rust/app-cases/fixtures/subscription-authority-vectors.jsonl"
+            "../../../../tests/fixtures/subscription-authority-vectors.jsonl"
         ));
     }
 
     #[test]
     fn xhttp_share_links_match_the_pinned_extra_and_download_options() {
         check_vectors(include_str!(
-            "../../../../rust/app-cases/fixtures/subscription-xhttp-vectors.jsonl"
+            "../../../../tests/fixtures/subscription-xhttp-vectors.jsonl"
         ));
     }
 
     #[test]
     fn v2rayn_links_preserve_raw_fields_and_normalize_valid_websocket_queries() {
         check_vectors(include_str!(
-            "../../../../rust/app-cases/fixtures/subscription-v2rayn-vectors.jsonl"
+            "../../../../tests/fixtures/subscription-v2rayn-vectors.jsonl"
         ));
     }
 

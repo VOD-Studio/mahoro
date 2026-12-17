@@ -35,8 +35,8 @@ fn parse_kv_line(line: &str) -> (&str, HashMap<&str, &str>) {
 
 #[test]
 fn pinned_go_reality_wire_and_config_vectors_match_byte_for_byte() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../rust/app-cases/fixtures/reality-wire-vectors.txt");
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/reality-wire-vectors.txt");
     let content = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
 

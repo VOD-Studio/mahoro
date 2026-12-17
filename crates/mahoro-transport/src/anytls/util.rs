@@ -68,7 +68,7 @@ mod tests {
     fn settings_match_pinned_go_vectors() {
         let vectors = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../rust/app-cases/fixtures/anytls-util-settings.txt"
+            "/../../tests/fixtures/anytls-util-settings.txt"
         ));
         let decode = |value| {
             if value == "-" {

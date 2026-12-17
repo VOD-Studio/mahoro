@@ -42,7 +42,7 @@ impl XorShift128Plus {
 mod tests {
     use super::*;
 
-    const VECTORS: &str = include_str!("../../../../rust/app-cases/fixtures/ssr-tools-vectors.txt");
+    const VECTORS: &str = include_str!("../../../../tests/fixtures/ssr-tools-vectors.txt");
 
     #[test]
     fn xorshift_matches_the_go_seed_and_payload_vectors() {

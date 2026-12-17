@@ -13,7 +13,7 @@ use crate::hysteria::test_peer::GoPeer;
 
 const VECTORS: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../rust/app-cases/fixtures/faketcp-wire-vectors.txt"
+    "/../../tests/fixtures/faketcp-wire-vectors.txt"
 ));
 const KEY: &[u8] = b"\0fixture\xff";
 

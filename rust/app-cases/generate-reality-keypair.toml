@@ -1,4 +1,0 @@
-bin.name = "mihomo"
-args = ["generate", "reality-keypair"]
-status.code = 0
-fs.sandbox = true

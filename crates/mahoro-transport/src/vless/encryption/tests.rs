@@ -17,7 +17,7 @@ use crate::vless::vision::VisionStream;
 use crate::vless::{CMD_TCP, FLOW_VISION, VlessAddons, read_request_header};
 
 const WIRE_VECTORS: &str =
-    include_str!("../../../../../rust/app-cases/fixtures/vless-encryption-wire-vectors.txt");
+    include_str!("../../../../../tests/fixtures/vless-encryption-wire-vectors.txt");
 
 #[tokio::test]
 async fn matches_all_pinned_go_wire_and_parser_vectors() {

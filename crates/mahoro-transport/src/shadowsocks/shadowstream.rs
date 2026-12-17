@@ -413,8 +413,7 @@ mod tests {
 
     use super::*;
 
-    const VECTORS: &str =
-        include_str!("../../../../rust/app-cases/fixtures/shadowstream-vectors.txt");
+    const VECTORS: &str = include_str!("../../../../tests/fixtures/shadowstream-vectors.txt");
     const STREAM_WRITES: [usize; 11] = [0, 1, 15, 16, 17, 63, 64, 65, 2047, 2048, 16385];
 
     fn pattern(size: usize, seed: usize) -> Vec<u8> {

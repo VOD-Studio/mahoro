@@ -70,7 +70,7 @@ fn verify_case(case: &Case) -> Result<(), String> {
 #[test]
 fn matches_recorded_mihomo_overrides() {
     let mut failures = Vec::new();
-    let cases = include_str!("../../../../../rust/app-cases/override-expr.jsonl");
+    let cases = include_str!("../../../../../tests/fixtures/override-expr.jsonl");
     for (index, line) in cases.lines().enumerate() {
         let case: Case = serde_json::from_str(line).unwrap_or_else(|error| {
             panic!("invalid override fixture on line {}: {error}", index + 1)

@@ -489,7 +489,7 @@ async fn server_reports_user_handles_heartbeats_and_dissociates_udp() {
 }
 
 #[tokio::test]
-#[ignore = "needs MAHORO_TUIC_CLIENT built from rust/app-cases/fixtures/tuic-client-probe.go"]
+#[ignore = "needs MAHORO_TUIC_CLIENT built from tests/fixtures/tuic-client-probe.go"]
 async fn pinned_go_clients_interoperate_with_rust_server() {
     let probe = std::env::var_os("MAHORO_TUIC_CLIENT")
         .expect("set MAHORO_TUIC_CLIENT to built tuic-client-probe.go");

@@ -112,7 +112,7 @@ mod tests {
     #[test]
     fn mieru_links_match_the_pinned_converter() {
         let vectors =
-            include_str!("../../../../../rust/app-cases/fixtures/subscription-mieru-vectors.jsonl");
+            include_str!("../../../../../tests/fixtures/subscription-mieru-vectors.jsonl");
         for (index, line) in vectors.lines().enumerate() {
             let case: Vector = serde_json::from_str(line).unwrap();
             match convert(case.input.as_bytes()) {

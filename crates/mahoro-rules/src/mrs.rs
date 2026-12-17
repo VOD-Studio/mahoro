@@ -684,7 +684,6 @@ fn yaml_rule_lines(text: &str) -> Result<Vec<String>, MrsError> {
 #[cfg(test)]
 mod tests {
     use super::{MrsRuleset, RuleBehavior, RuleFormat, convert_to_mrs};
-    use std::path::PathBuf;
 
     #[test]
     fn roundtrip_domain_and_ipcidr_text_yaml_mrs() {
@@ -743,32 +742,27 @@ mod tests {
 
     #[test]
     fn decodes_reference_mihomo_mrs_fixtures() {
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .canonicalize()
-            .unwrap();
-
-        let domain_mrs =
-            repo_root.join("rust/app-cases/convert-ruleset-domain-text.out/domains.mrs");
-        if domain_mrs.exists() {
-            let raw = std::fs::read(&domain_mrs).unwrap();
+        for (input, behavior, expected) in [
+            (
+                include_bytes!(
+                    "../../mahoro-cli/tests/cases/convert-ruleset-domain-text.out/domains.mrs"
+                )
+                .as_slice(),
+                RuleBehavior::Domain,
+                "+.google.com\nexample.com\n",
+            ),
+            (
+                include_bytes!(
+                    "../../mahoro-cli/tests/cases/convert-ruleset-ipcidr-text.out/ipcidr.mrs"
+                )
+                .as_slice(),
+                RuleBehavior::IpCidr,
+                "10.0.0.0/8\n192.168.0.0/16\n2001:db8::/32\n",
+            ),
+        ] {
             let mut dumped = Vec::new();
-            convert_to_mrs(&raw, RuleBehavior::Domain, RuleFormat::Mrs, &mut dumped).unwrap();
-            assert_eq!(
-                String::from_utf8(dumped).unwrap(),
-                "+.google.com\nexample.com\n"
-            );
-        }
-
-        let ip_mrs = repo_root.join("rust/app-cases/convert-ruleset-ipcidr-text.out/ipcidr.mrs");
-        if ip_mrs.exists() {
-            let raw = std::fs::read(&ip_mrs).unwrap();
-            let mut dumped = Vec::new();
-            convert_to_mrs(&raw, RuleBehavior::IpCidr, RuleFormat::Mrs, &mut dumped).unwrap();
-            assert_eq!(
-                String::from_utf8(dumped).unwrap(),
-                "10.0.0.0/8\n192.168.0.0/16\n2001:db8::/32\n"
-            );
+            convert_to_mrs(input, behavior, RuleFormat::Mrs, &mut dumped).unwrap();
+            assert_eq!(String::from_utf8(dumped).unwrap(), expected);
         }
     }
 }

@@ -36,7 +36,7 @@ fn options(udp_relay_mode: UdpRelayMode, password: &str, max_open_streams: i64) 
 }
 
 #[tokio::test]
-#[ignore = "needs MAHORO_TUIC_PEER built from rust/app-cases/fixtures/tuic-peer.go"]
+#[ignore = "needs MAHORO_TUIC_PEER built from tests/fixtures/tuic-peer.go"]
 async fn rust_client_relays_through_the_pinned_server() {
     for (bind, relay) in [
         ("127.0.0.1:0", UdpRelayMode::Native),
@@ -111,7 +111,7 @@ async fn rust_client_relays_through_the_pinned_server() {
 }
 
 #[tokio::test]
-#[ignore = "needs MAHORO_TUIC_PEER built from rust/app-cases/fixtures/tuic-peer.go"]
+#[ignore = "needs MAHORO_TUIC_PEER built from tests/fixtures/tuic-peer.go"]
 async fn rejected_authentication_dials_again_on_the_next_request() {
     let peer = GoPeer::start("127.0.0.1:0");
     let dials = AtomicUsize::new(0);
@@ -147,7 +147,7 @@ async fn rejected_authentication_dials_again_on_the_next_request() {
 }
 
 #[tokio::test]
-#[ignore = "needs MAHORO_TUIC_PEER built from rust/app-cases/fixtures/tuic-peer.go"]
+#[ignore = "needs MAHORO_TUIC_PEER built from tests/fixtures/tuic-peer.go"]
 async fn a_full_client_hands_streams_to_a_new_one() {
     let peer = GoPeer::start("127.0.0.1:0");
     let dials = AtomicUsize::new(0);

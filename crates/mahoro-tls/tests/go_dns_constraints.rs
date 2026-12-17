@@ -12,7 +12,7 @@ use rustls_shaped::server::ParsedCertificate;
 
 const FIXTURE: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../rust/app-cases/fixtures/sudoku-go-dns-constraints.tsv"
+    "/../../tests/fixtures/sudoku-go-dns-constraints.tsv"
 ));
 
 #[test]

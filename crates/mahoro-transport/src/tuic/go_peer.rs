@@ -1,4 +1,4 @@
-//! The pinned TUIC server from `rust/app-cases/fixtures/tuic-peer.go`, for interop tests.
+//! The pinned TUIC server from `tests/fixtures/tuic-peer.go`, for interop tests.
 
 use std::io::{self, BufRead, BufReader};
 use std::net::SocketAddr;

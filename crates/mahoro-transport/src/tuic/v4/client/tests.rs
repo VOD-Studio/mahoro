@@ -46,7 +46,7 @@ fn closed_by_server(error: &io::Error) -> bool {
 }
 
 #[tokio::test]
-#[ignore = "needs MAHORO_TUIC_PEER built from rust/app-cases/fixtures/tuic-peer.go"]
+#[ignore = "needs MAHORO_TUIC_PEER built from tests/fixtures/tuic-peer.go"]
 async fn rust_client_relays_through_the_pinned_server() {
     for (bind, relay, fast_open) in [
         ("127.0.0.1:0", UdpRelayMode::Native, false),
@@ -133,7 +133,7 @@ async fn rust_client_relays_through_the_pinned_server() {
 }
 
 #[tokio::test]
-#[ignore = "needs MAHORO_TUIC_PEER built from rust/app-cases/fixtures/tuic-peer.go"]
+#[ignore = "needs MAHORO_TUIC_PEER built from tests/fixtures/tuic-peer.go"]
 async fn a_rejected_token_fails_the_response_and_then_the_next_open() {
     let peer = GoPeer::start("127.0.0.1:0");
     let dials = AtomicUsize::new(0);
@@ -160,7 +160,7 @@ async fn a_rejected_token_fails_the_response_and_then_the_next_open() {
 }
 
 #[tokio::test]
-#[ignore = "needs MAHORO_TUIC_PEER built from rust/app-cases/fixtures/tuic-peer.go"]
+#[ignore = "needs MAHORO_TUIC_PEER built from tests/fixtures/tuic-peer.go"]
 async fn a_failed_response_closes_the_stream() {
     let peer = GoPeer::start("127.0.0.1:0");
     let dials = AtomicUsize::new(0);
@@ -194,7 +194,7 @@ async fn a_failed_response_closes_the_stream() {
 }
 
 #[tokio::test]
-#[ignore = "needs MAHORO_TUIC_PEER built from rust/app-cases/fixtures/tuic-peer.go"]
+#[ignore = "needs MAHORO_TUIC_PEER built from tests/fixtures/tuic-peer.go"]
 async fn the_response_waits_for_the_request_timeout() {
     let peer = GoPeer::start("127.0.0.1:0");
     let dials = AtomicUsize::new(0);

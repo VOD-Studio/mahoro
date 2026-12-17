@@ -422,7 +422,7 @@ mod tests {
     #[test]
     fn seeded_client_hellos_match_pinned_mihomo_utls() {
         verify_seeded_hellos(
-            include_str!("../../../../rust/app-cases/fixtures/tlsmirror-randomized-hellos.txt"),
+            include_str!("../../../../tests/fixtures/tlsmirror-randomized-hellos.txt"),
             false,
         );
     }
@@ -430,18 +430,15 @@ mod tests {
     #[test]
     fn seeded_shadow_tls_v3_hellos_match_pinned_mihomo_utls() {
         verify_seeded_hellos(
-            include_str!(
-                "../../../../rust/app-cases/fixtures/anytls-shadowtls-v3-randomized-hellos.txt"
-            ),
+            include_str!("../../../../tests/fixtures/anytls-shadowtls-v3-randomized-hellos.txt"),
             true,
         );
     }
 
     #[test]
     fn seeded_shadow_tls_v3_retries_match_pinned_mihomo_utls() {
-        let vectors = include_str!(
-            "../../../../rust/app-cases/fixtures/anytls-shadowtls-v3-randomized-retries.txt"
-        );
+        let vectors =
+            include_str!("../../../../tests/fixtures/anytls-shadowtls-v3-randomized-retries.txt");
         let retry_random =
             hex::decode("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
                 .unwrap();

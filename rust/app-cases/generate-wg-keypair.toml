@@ -1,4 +1,0 @@
-bin.name = "mihomo"
-args = ["generate", "wg-keypair"]
-status.code = 0
-fs.sandbox = true

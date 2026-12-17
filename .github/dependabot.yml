@@ -30,18 +30,3 @@ updates:
           - patch
     commit-message:
       prefix: 'deps'
-
-  - package-ecosystem: cargo
-    directory: /rust/app
-    schedule:
-      interval: weekly
-      day: monday
-      time: '04:00'
-      timezone: UTC
-    open-pull-requests-limit: 3
-    groups:
-      app-deps:
-        patterns:
-          - '*'
-    commit-message:
-      prefix: 'deps'

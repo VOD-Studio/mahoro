@@ -4,7 +4,7 @@ use super::*;
 
 const VECTORS: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../rust/app-cases/fixtures/tuic-v4-wire-vectors.txt"
+    "/../../tests/fixtures/tuic-v4-wire-vectors.txt"
 ));
 
 fn vectors(kind: &str) -> impl Iterator<Item = Vec<&'static str>> + '_ {

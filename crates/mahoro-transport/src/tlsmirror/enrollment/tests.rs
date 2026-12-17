@@ -1,7 +1,6 @@
 use super::*;
 
-const WIRE: &str =
-    include_str!("../../../../../rust/app-cases/fixtures/tlsmirror-wire-vectors.txt");
+const WIRE: &str = include_str!("../../../../../tests/fixtures/tlsmirror-wire-vectors.txt");
 
 fn key() -> [u8; 32] {
     std::array::from_fn(|index| index as u8)

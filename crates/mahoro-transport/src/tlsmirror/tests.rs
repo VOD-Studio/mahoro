@@ -5,7 +5,7 @@ use tokio::io::AsyncWriteExt;
 
 use super::*;
 
-const WIRE: &str = include_str!("../../../../rust/app-cases/fixtures/tlsmirror-wire-vectors.txt");
+const WIRE: &str = include_str!("../../../../tests/fixtures/tlsmirror-wire-vectors.txt");
 
 fn fixture_keys() -> HandshakeKeys {
     HandshakeKeys::new(
