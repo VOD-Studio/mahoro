@@ -4,10 +4,14 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mahoro_core::config::RawMitm;
+use mahoro_core::config::{RawConfig, RawMitm, ValidatedMitm};
+use mahoro_core::mitm::MitmRuntime;
+use mahoro_core::tunnel::Tunnel;
 use mahoro_mitm::ca::{
     DEFAULT_CA_CERT_FILENAME, DEFAULT_CA_KEY_FILENAME, PemSource, RootCa, RootCaStore,
 };
+use mahoro_mitm::interceptor::NoopInterceptor;
+use mahoro_mitm::matcher::HostPortMatcher;
 
 use crate::log_line;
 use crate::tls_files::{CertificateReload, watched_path};
@@ -247,14 +251,38 @@ impl MitmSlot {
         Ok(())
     }
 
+    /// Updates the Root CA lifecycle and attaches (or clears) [`MitmRuntime`] on `tunnel`.
+    pub(crate) async fn configure_tunnel(
+        &mut self,
+        home: &Path,
+        raw: &RawConfig,
+        validated: Option<&ValidatedMitm>,
+        tunnel: &Arc<Tunnel>,
+    ) -> Result<Option<Arc<MitmRuntime>>, String> {
+        self.update(home, &raw.mitm).await?;
+        if !raw.mitm.enable {
+            tunnel.set_mitm_runtime(None);
+            return Ok(None);
+        }
+        let store = self
+            .store()
+            .ok_or_else(|| "mitm: Root CA store unavailable".to_owned())?;
+        let matcher = match validated {
+            Some(validated) => Arc::clone(&validated.matcher),
+            None => Arc::new(
+                HostPortMatcher::new(&raw.mitm.hostname, &raw.mitm.ports)
+                    .map_err(|error| format!("mitm: {error}"))?,
+            ),
+        };
+        let runtime = Arc::new(
+            MitmRuntime::from_config(raw, matcher, store, tunnel, Arc::new(NoopInterceptor))
+                .map_err(|error| format!("mitm: {error}"))?,
+        );
+        tunnel.set_mitm_runtime(Some(Arc::clone(&runtime)));
+        Ok(Some(runtime))
+    }
+
     /// Returns the active reload-safe Root CA store for downstream Leaf Certificate issuers.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by downstream Leaf Certificate issuer and controller endpoints (#10/#11)"
-        )
-    )]
     pub(crate) fn store(&self) -> Option<Arc<RootCaStore>> {
         self.active.as_ref().map(|active| active.store.clone())
     }

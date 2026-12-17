@@ -757,6 +757,13 @@ impl Executor {
         let tunnel = Tunnel::from_validated_config_at(&config, Some(cache.clone()), stats, &home)?;
         tunnel.set_outbound_logger(outbound_logs.clone());
         tunnel.initialize_providers().await;
+        #[cfg(feature = "mitm")]
+        let mitm = {
+            let mut slot = crate::mitm::MitmSlot::default();
+            slot.configure_tunnel(&home, &config.raw, config.mitm.as_ref(), &tunnel)
+                .await?;
+            Arc::new(Mutex::new(slot))
+        };
         let live = Live::new(config.raw, tunnel)?;
         let (sender, rx) = watch::channel(Arc::new(live));
         let sender = Arc::new(sender);
@@ -823,13 +830,6 @@ impl Executor {
         tun.update(&raw, rx.clone(), &udp_sessions).await;
         let mut tunnels = TunnelListeners::default();
         tunnels.update(config.tunnels, rx, &udp_sessions).await;
-        #[cfg(feature = "mitm")]
-        let mitm = {
-            let mut slot = crate::mitm::MitmSlot::default();
-            slot.update(&home, &sender.borrow().running.raw.mitm)
-                .await?;
-            Arc::new(Mutex::new(slot))
-        };
         cache.set_store_selected(sender.borrow().running.raw.profile.store_selected);
         let executor = Self {
             live: sender,
@@ -978,6 +978,12 @@ impl Executor {
         forwarding.allow_internal();
         tunnel.initialize_providers().await;
         Self::bind_dns_service(&tunnel, &self.live);
+        #[cfg(feature = "mitm")]
+        self.mitm
+            .lock()
+            .await
+            .configure_tunnel(&self.home, &config.raw, config.mitm.as_ref(), &tunnel)
+            .await?;
         let live = Live::new(config.raw, tunnel)?;
         // Wait for transactional firewall changes before mutating named
         // listeners. Ordinary reloads apply named listeners first, matching
@@ -1023,12 +1029,6 @@ impl Executor {
             .await
             .update(config.tunnels, self.live.subscribe(), &self.udp_sessions)
             .await;
-        #[cfg(feature = "mitm")]
-        self.mitm
-            .lock()
-            .await
-            .update(&self.home, &self.current().raw.mitm)
-            .await?;
         drop(forwarding);
         old.tunnel.stop_provider_updates();
         self.auto_update_ui().await;
@@ -1041,6 +1041,13 @@ impl Executor {
         tunnel.set_dns_service(move || {
             Some(live.upgrade()?.borrow().running.tunnel.resolver().clone())
         });
+    }
+
+    /// Returns the active MITM Interception runtime attached to the live tunnel, if enabled.
+    #[cfg(feature = "mitm")]
+    #[expect(dead_code, reason = "consumed by controller MITM endpoints (#15)")]
+    pub fn mitm_runtime(&self) -> Option<Arc<mahoro_core::mitm::MitmRuntime>> {
+        self.live.borrow().running.tunnel.mitm_runtime()
     }
 
     async fn update_named_proxies(&self, listeners: NamedInbounds, settings: &Arc<RawConfig>) {
