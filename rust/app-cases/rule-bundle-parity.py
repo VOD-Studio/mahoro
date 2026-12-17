@@ -12,8 +12,11 @@ import tempfile
 
 
 provider = runpy.run_path(str(Path(__file__).with_name("rule-provider-parity.py")))
-daemon, free_ports, request, serving, LOOPBACK = (
-    provider[name] for name in ("daemon", "free_ports", "request", "serving", "LOOPBACK")
+# The rule-provider helper reloads the config and reads the freshly written
+# cache. Check the archive timestamps on the initial load instead.
+daemon = provider["controller"]["daemon"]
+free_ports, request, serving, LOOPBACK = (
+    provider[name] for name in ("free_ports", "request", "serving", "LOOPBACK")
 )
 wait_for_provider = provider["wait_for_provider"]
 ARCHIVE = "bundlemrs.7Z"

@@ -615,15 +615,6 @@ dependencies = [
 
 [[package]]
 name = "block-padding"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8894febbff9f758034a5b8e12d87918f56dfc64a8e1fe757d65e29041538d93"
-dependencies = [
- "generic-array",
-]
-
-[[package]]
-name = "block-padding"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "710f1dd022ef4e93f8a438b4ba958de7f64308434fa6a87104481645cc30068b"
@@ -795,15 +786,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ed80521f830bbce4d3a4857d6f2b91a8339bf0b65711fe189ab6f8d7a2f629e"
 dependencies = [
  "cipher 0.5.2",
-]
-
-[[package]]
-name = "cbc"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "26b52a9543ae338f279b96b0b9fed9c8093744685043739079ce85cd58f289a6"
-dependencies = [
- "cipher 0.4.4",
 ]
 
 [[package]]
@@ -3611,7 +3593,6 @@ version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
- "block-padding 0.3.3",
  "generic-array",
 ]
 
@@ -3621,7 +3602,7 @@ version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
- "block-padding 0.4.2",
+ "block-padding",
  "hybrid-array",
 ]
 
@@ -4150,6 +4131,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "lzma-rust2"
 version = "0.16.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4157,6 +4147,12 @@ checksum = "ca93e534d1142d1d0dcca6d25fe302508a5dfb40b302802904577725ea0b695b"
 dependencies = [
  "sha2 0.11.3",
 ]
+
+[[package]]
+name = "lzma-rust2"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c1bf3331fb5cf60f2ef15b63361f6cc39492a5d94c096053c395515e17d147f"
 
 [[package]]
 name = "lzo"
@@ -4492,7 +4488,7 @@ dependencies = [
  "aes-gcm 0.11.1",
  "base64 0.22.1",
  "bytes",
- "cbc 0.2.1",
+ "cbc",
  "chacha20poly1305 0.11.0",
  "des",
  "foreign-types",
@@ -5108,7 +5104,7 @@ dependencies = [
  "aes-gcm 0.11.1",
  "base64 0.22.1",
  "bytes",
- "cbc 0.2.1",
+ "cbc",
  "chacha20poly1305 0.11.0",
  "ctr 0.10.1",
  "futures-util",
@@ -5442,7 +5438,7 @@ checksum = "63d440a804ec8d6fafbb6b84471e013286658d373248927692ab3366686220ca"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
- "cbc 0.2.1",
+ "cbc",
  "der 0.8.3",
  "pbkdf2",
  "rand_core 0.10.1",
@@ -6316,10 +6312,10 @@ checksum = "05a1adeb032888903134d04e957178e8a961aa1978d9d964133712097e339563"
 dependencies = [
  "aes 0.9.4",
  "bitflags 2.13.2",
- "block-padding 0.4.2",
+ "block-padding",
  "byteorder",
  "bytes",
- "cbc 0.2.1",
+ "cbc",
  "cipher 0.5.2",
  "crypto-bigint",
  "ctr 0.10.1",
@@ -6883,22 +6879,22 @@ dependencies = [
 
 [[package]]
 name = "sevenz-rust2"
-version = "0.20.2"
+version = "0.21.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29225600349ef74beda5a9fffb36ac660a24613c0bde9315d0c49be1d51e9c24"
+checksum = "b7e6633e9d494e3b8e69b6e806cd76fb19e5d60b7aedcf35ac051e78c4f0c27c"
 dependencies = [
- "aes 0.8.4",
+ "aes 0.9.4",
  "brotli",
  "bzip2",
- "cbc 0.1.2",
+ "cbc",
  "crc32fast",
  "flate2",
  "getrandom 0.4.4",
  "js-sys",
- "lz4_flex",
- "lzma-rust2",
+ "lz4_flex 0.14.2",
+ "lzma-rust2 0.19.0",
  "ppmd-rust",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "wasm-bindgen",
  "zstd 0.13.6",
 ]
@@ -8811,7 +8807,7 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "ipnet",
- "lz4_flex",
+ "lz4_flex 0.12.3",
  "poly1305 0.9.1",
  "salsa20 0.11.0",
  "sha2 0.11.3",
@@ -8885,7 +8881,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hmac 0.13.0",
  "indexmap 2.14.2",
- "lzma-rust2",
+ "lzma-rust2 0.16.5",
  "memchr",
  "pbkdf2",
  "ppmd-rust",

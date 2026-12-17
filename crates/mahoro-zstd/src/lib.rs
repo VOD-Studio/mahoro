@@ -1,6 +1,6 @@
 //! Rust Zstandard reader shared by rule files and archives.
 //!
-//! `Decoder::new` provides the read API used by sevenz-rust2 0.20.2.
+//! `Decoder::new` provides the read API used by sevenz-rust2.
 //! MRS files use the same frame reader with mihomo's validation timing.
 
 use std::error::Error;
