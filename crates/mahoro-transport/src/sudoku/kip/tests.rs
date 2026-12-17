@@ -174,7 +174,7 @@ async fn client_and_server_rekey_and_exchange_traffic_on_fragmented_streams() {
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned Go KIP peer built with the app-cases overlay fixture"]
+#[ignore = "requires the pinned Go KIP peer built with the overlay in tests/fixtures"]
 async fn connects_to_pinned_go_kip_peer_in_both_directions() {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};

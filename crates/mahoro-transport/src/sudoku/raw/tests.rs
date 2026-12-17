@@ -195,13 +195,13 @@ async fn accepts_fragmented_masked_and_unmasked_sudoku_on_the_same_listener() {
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned Go Sudoku peer built with the app-cases overlay fixture"]
+#[ignore = "requires the pinned Go Sudoku peer built with the overlay in tests/fixtures"]
 async fn interoperability_with_full_pinned_raw_sudoku_handshake() {
     pinned_sudoku_interoperability(false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned Go Sudoku peer built with the app-cases overlay fixture"]
+#[ignore = "requires the pinned Go Sudoku peer built with the overlay in tests/fixtures"]
 async fn interoperability_with_pinned_legacy_sudoku_handshake() {
     pinned_sudoku_interoperability(true).await;
 }
