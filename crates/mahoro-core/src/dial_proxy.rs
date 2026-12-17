@@ -160,7 +160,18 @@ impl RuntimeProxyDialer {
             })
     }
 
-    pub(crate) fn track(&self, dial: TrackedStream, mut metadata: Metadata) -> BoxedStream {
+    pub(crate) fn track(&self, dial: TrackedStream, metadata: Metadata) -> BoxedStream {
+        self.track_matched(dial, metadata, String::new(), String::new(), false)
+    }
+
+    pub(crate) fn track_matched(
+        &self,
+        dial: TrackedStream,
+        mut metadata: Metadata,
+        rule: String,
+        rule_payload: String,
+        push_to_manager: bool,
+    ) -> BoxedStream {
         let peer = dial.stream.as_ref().remote_ip();
         let pending_handshake = dial.stream.as_ref().needs_handshake();
         if let Some(ip) = peer {
@@ -170,11 +181,11 @@ impl RuntimeProxyDialer {
             metadata,
             chains: dial.chain,
             provider_chains: dial.provider_chain,
-            rule: String::new(),
-            rule_payload: String::new(),
+            rule,
+            rule_payload,
             initial_upload: 0,
             initial_download: 0,
-            push_to_manager: false,
+            push_to_manager,
         });
         let close = Arc::new(Notify::new());
         let read_close = Box::pin(close.clone().notified_owned());

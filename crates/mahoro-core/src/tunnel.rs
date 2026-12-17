@@ -201,6 +201,8 @@ pub struct Tunnel {
     udp_dispatcher: OnceLock<Arc<UdpDispatcher>>,
     forwarding: OnceLock<Arc<ForwardingStatus>>,
     enrollment_routes: HashMap<String, (String, [u8; 32])>,
+    #[cfg(feature = "mitm")]
+    mitm: RwLock<Option<Arc<crate::mitm::MitmRuntime>>>,
 }
 
 enum TunnelContinuity<'a> {
@@ -305,6 +307,8 @@ impl Tunnel {
             udp_dispatcher: OnceLock::new(),
             forwarding: OnceLock::new(),
             enrollment_routes: HashMap::new(),
+            #[cfg(feature = "mitm")]
+            mitm: RwLock::new(None),
         }
     }
 
@@ -1666,23 +1670,24 @@ impl Tunnel {
             return Err(io::Error::other("fake DNS record missing"));
         }
 
+        #[cfg(feature = "mitm")]
+        if !metadata.skip_mitm
+            && let Some(runtime) = self.mitm_runtime()
+            && runtime
+                .matcher
+                .matches_target(metadata.rule_host(), metadata.dst_ip, metadata.dst_port)
+        {
+            return handle_tcp_mitm(runtime, inbound, metadata, sniffed_prefix.unwrap_or_default())
+                .await;
+        }
+
         let (send_payload, mut prefetched) = oneshot::channel::<Vec<u8>>();
         let mut early_payload = None;
         let (dial, matched, initial_upload) = {
             let dial = async {
                 let matched = self.match_inbound(&mut metadata).await?;
                 let ctx = self.dial_context();
-                let hosts_target = if !metadata.host.is_empty()
-                    && let Some(destination) = self.resolver.host_override(&metadata.host)
-                    && let Some(ip) = destination.ip()
-                    && !self.resolver.is_fakeip(ip)
-                {
-                    metadata.dns_mode = DnsMode::Hosts;
-                    set_hosts_destination(&mut metadata, destination);
-                    Some(metadata.pure())
-                } else {
-                    None
-                };
+                let hosts_target = self.hosts_dial_target(&mut metadata);
                 let mut initial_upload = 0;
                 let mut retry = DialRetry::new();
                 let dial = loop {
@@ -1806,6 +1811,171 @@ impl Tunnel {
 
         relay_bidirectional(inbound, outbound, relay_prefix, &tracker, &cancel).await
     }
+
+    fn hosts_dial_target(&self, metadata: &mut Metadata) -> Option<Metadata> {
+        if !metadata.host.is_empty()
+            && let Some(destination) = self.resolver.host_override(&metadata.host)
+            && let Some(ip) = destination.ip()
+            && !self.resolver.is_fakeip(ip)
+        {
+            metadata.dns_mode = DnsMode::Hosts;
+            set_hosts_destination(metadata, destination);
+            Some(metadata.pure())
+        } else {
+            None
+        }
+    }
+
+    /// Attaches or clears the active pre-dial MITM Interception runtime on this tunnel.
+    #[cfg(feature = "mitm")]
+    pub fn set_mitm_runtime(&self, runtime: Option<Arc<crate::mitm::MitmRuntime>>) {
+        *self
+            .mitm
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = runtime;
+    }
+
+    /// Returns a cloned handle to the active MITM Interception runtime, if enabled.
+    #[cfg(feature = "mitm")]
+    #[must_use]
+    pub fn mitm_runtime(&self) -> Option<Arc<crate::mitm::MitmRuntime>> {
+        self.mitm
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Routes and dials an upstream TCP connection on behalf of the MITM HTTP Engine.
+    ///
+    /// Always tags `metadata.skip_mitm = true` so the upstream connection never recursively
+    /// triggers MITM Interception, and fails immediately on terminal adapters (`REJECT`).
+    #[cfg(feature = "mitm")]
+    pub(crate) async fn dial_mitm_upstream(
+        &self,
+        mut metadata: Metadata,
+    ) -> io::Result<mahoro_outbound::adapter::BoxedStream> {
+        metadata.skip_mitm = true;
+        if !self.allows_inbound(metadata.inbound_type) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "tunnel forwarding is paused",
+            ));
+        }
+        Self::apply_dns_mapping(&self.resolver, &mut metadata);
+        let missing_fakeip = metadata.host.is_empty()
+            && metadata
+                .dst_ip
+                .is_some_and(|ip| self.resolver.is_fakeip(ip));
+        if missing_fakeip {
+            return Err(io::Error::other("fake DNS record missing"));
+        }
+        let matched = self.match_inbound(&mut metadata).await?;
+        let ctx = self.dial_context();
+        let hosts_target = self.hosts_dial_target(&mut metadata);
+        let mut retry = DialRetry::new();
+        let dial = loop {
+            let target = hosts_target.as_ref().unwrap_or(&metadata);
+            let establish = matched.adapter.dial_tracked(target, &ctx);
+            if let Some(dial) = retry
+                .attempt(establish, |error| {
+                    self.log_dial_error(&matched, &metadata, error)
+                })
+                .await?
+            {
+                break dial;
+            }
+        };
+        if dial.stream.as_ref().is_terminal() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("connection rejected by {}", matched.adapter.name()),
+            ));
+        }
+        Ok(self.proxy_dialer.track_matched(
+            dial,
+            metadata,
+            matched.rule_name,
+            matched.rule_payload,
+            true,
+        ))
+    }
+}
+
+#[cfg(feature = "mitm")]
+async fn handle_tcp_mitm(
+    runtime: Arc<crate::mitm::MitmRuntime>,
+    inbound: InboundStream<'_>,
+    metadata: Metadata,
+    prefix: Vec<u8>,
+) -> io::Result<()> {
+    let target_host = if !metadata.host.is_empty() {
+        metadata.host.clone()
+    } else {
+        metadata.sniff_host.clone()
+    };
+    let sni = (!metadata.sniff_host.is_empty()).then(|| metadata.sniff_host.clone());
+    let ctx = mahoro_mitm::http_engine::ConnectionContext {
+        connection_id: runtime.engine.next_connection_id(),
+        client_addr: metadata
+            .src_ip
+            .map(|ip| SocketAddr::new(ip, metadata.src_port)),
+        target_host,
+        dst_ip: metadata.dst_ip,
+        target_port: metadata.dst_port,
+        is_tls: true,
+        sni,
+    };
+    let result = match inbound {
+        InboundStream::Tcp(tcp) => {
+            if prefix.is_empty() {
+                runtime.engine.handle_tls(tcp, ctx).await
+            } else {
+                runtime
+                    .engine
+                    .handle_tls(mahoro_mitm::engine::PrefixedStream::new(prefix, tcp), ctx)
+                    .await
+            }
+        }
+        InboundStream::Dyn(stream) => {
+            // `MitmEngine::handle_tls` requires a `'static` stream while `Tunnel::handle_tcp`
+            // accepts borrowed streams. Bridge via a duplex pipe and drain outbound bytes/alerts
+            // before cancelling the inbound pump.
+            let (mitm_io, bridge_io) = tokio::io::duplex(64 * 1024);
+            let (mut in_read, mut in_write) = tokio::io::split(stream);
+            let (mut br_read, mut br_write) = tokio::io::split(bridge_io);
+            let mitm_and_drain = async {
+                let (res, ()) = tokio::join!(
+                    async move {
+                        if prefix.is_empty() {
+                            runtime.engine.handle_tls(mitm_io, ctx).await
+                        } else {
+                            runtime
+                                .engine
+                                .handle_tls(
+                                    mahoro_mitm::engine::PrefixedStream::new(prefix, mitm_io),
+                                    ctx,
+                                )
+                                .await
+                        }
+                    },
+                    async {
+                        let _ = tokio::io::copy(&mut br_read, &mut in_write).await;
+                        let _ = in_write.shutdown().await;
+                    },
+                );
+                res
+            };
+            tokio::select! {
+                res = mitm_and_drain => res,
+                () = async {
+                    let _ = tokio::io::copy(&mut in_read, &mut br_write).await;
+                    let _ = br_write.shutdown().await;
+                    std::future::pending::<()>().await;
+                } => unreachable!(),
+            }
+        }
+    };
+    result.map_err(io::Error::other)
 }
 
 trait DynInboundStream: AsyncRead + AsyncWrite + Unpin + Send {}

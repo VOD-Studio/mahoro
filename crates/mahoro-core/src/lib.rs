@@ -11,6 +11,8 @@ mod geo_runtime;
 pub mod go_regexp;
 mod hosts_config;
 pub mod inner;
+#[cfg(feature = "mitm")]
+pub mod mitm;
 pub mod process;
 pub mod proxy_provider;
 mod resource;
