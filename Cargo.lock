@@ -4728,6 +4728,7 @@ dependencies = [
  "rand 0.10.5",
  "rc4",
  "rcgen",
+ "ring",
  "serde",
  "serde_json",
  "sha1 0.11.0",

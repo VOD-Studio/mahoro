@@ -2,7 +2,6 @@
 //!
 //! Ported from `reference/mihomo/transport/shadowsocks/{core,shadowaead}/`.
 
-use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::pin::Pin;
@@ -10,15 +9,16 @@ use std::task::{Context, Poll};
 use std::time::UNIX_EPOCH;
 
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, typenum::Unsigned};
-use aes_gcm::aead::{Aead, KeyInit, Nonce};
-use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm};
+use aes_gcm::AesGcm;
+use aes_gcm::aead::{AeadInOut, KeyInit, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use ccm::Ccm;
 use ccm::consts::{U12, U16};
 use chacha20::{R20, hchacha};
-use chacha20poly1305::{ChaCha8Poly1305, ChaCha20Poly1305, XChaCha20Poly1305};
+use chacha20poly1305::{ChaCha8Poly1305, XChaCha20Poly1305};
 use rand::RngExt;
+use ring::aead::{Aad, LessSafeKey, Nonce as RingNonce, UnboundKey};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::socks5::SocksAddr;
@@ -254,23 +254,39 @@ impl fmt::Display for SsError {
 impl std::error::Error for SsError {}
 
 /// Runtime AEAD cipher instance holding a derived session subkey.
-struct AeadInstance(Box<dyn Cipher>);
-
-trait Cipher: Send + Sync {
-    fn seal(&self, nonce: &[u8], plaintext: &[u8]) -> Vec<u8>;
-    fn open(&self, nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, SsError>;
+enum AeadInstance {
+    Ring(Box<LessSafeKey>),
+    Dyn(Box<dyn Cipher>),
 }
 
-impl<C: Aead + Send + Sync> Cipher for C {
-    fn seal(&self, nonce: &[u8], plaintext: &[u8]) -> Vec<u8> {
+trait Cipher: Send + Sync {
+    fn seal_into(&self, nonce: &[u8], plaintext: &[u8], out: &mut Vec<u8>);
+    fn open_in_place(&self, nonce: &[u8], ct_with_tag: &mut [u8]) -> Result<usize, SsError>;
+}
+
+impl<C: AeadInOut + Send + Sync> Cipher for C {
+    fn seal_into(&self, nonce: &[u8], plaintext: &[u8], out: &mut Vec<u8>) {
         let nonce = Nonce::<C>::try_from(&nonce[..C::NonceSize::USIZE]).expect("cipher nonce size");
-        self.encrypt(&nonce, plaintext).expect("AEAD encrypt")
+        let start = out.len();
+        out.extend_from_slice(plaintext);
+        let tag = self
+            .encrypt_inout_detached(&nonce, b"", (&mut out[start..]).into())
+            .expect("AEAD encrypt");
+        out.extend_from_slice(tag.as_slice());
     }
 
-    fn open(&self, nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, SsError> {
+    fn open_in_place(&self, nonce: &[u8], ct_with_tag: &mut [u8]) -> Result<usize, SsError> {
+        let tag_len = C::TagSize::USIZE;
+        if ct_with_tag.len() < tag_len {
+            return Err(SsError::DecryptFailed);
+        }
+        let plain_len = ct_with_tag.len() - tag_len;
+        let (body, tag_bytes) = ct_with_tag.split_at_mut(plain_len);
         let nonce = Nonce::<C>::try_from(&nonce[..C::NonceSize::USIZE]).expect("cipher nonce size");
-        self.decrypt(&nonce, ciphertext)
-            .map_err(|_| SsError::DecryptFailed)
+        let tag = aes_gcm::aead::Tag::<C>::try_from(&*tag_bytes).expect("cipher tag size");
+        self.decrypt_inout_detached(&nonce, b"", body.into(), &tag)
+            .map_err(|_| SsError::DecryptFailed)?;
+        Ok(plain_len)
     }
 }
 
@@ -293,28 +309,36 @@ impl Xchacha8 {
 }
 
 impl Cipher for Xchacha8 {
-    fn seal(&self, nonce: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    fn seal_into(&self, nonce: &[u8], plaintext: &[u8], out: &mut Vec<u8>) {
         let (cipher, iv) = self.for_nonce(nonce);
-        cipher.seal(&iv, plaintext)
+        cipher.seal_into(&iv, plaintext, out);
     }
 
-    fn open(&self, nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, SsError> {
+    fn open_in_place(&self, nonce: &[u8], ct_with_tag: &mut [u8]) -> Result<usize, SsError> {
         let (cipher, iv) = self.for_nonce(nonce);
-        cipher.open(&iv, ciphertext)
+        cipher.open_in_place(&iv, ct_with_tag)
     }
 }
 
 impl AeadInstance {
     fn new(kind: SsCipherKind, subkey: &[u8]) -> Self {
-        fn create<C: Aead + KeyInit + Send + Sync + 'static>(key: &[u8]) -> AeadInstance {
-            AeadInstance(Box::new(
+        fn create_ring(alg: &'static ring::aead::Algorithm, key: &[u8]) -> AeadInstance {
+            let unbound = UnboundKey::new(alg, key).expect("derived Shadowsocks subkey size");
+            AeadInstance::Ring(Box::new(LessSafeKey::new(unbound)))
+        }
+        fn create<C: AeadInOut + KeyInit + Send + Sync + 'static>(key: &[u8]) -> AeadInstance {
+            AeadInstance::Dyn(Box::new(
                 C::new_from_slice(key).expect("derived Shadowsocks subkey size"),
             ))
         }
         match kind {
-            SsCipherKind::Aes128Gcm | SsCipherKind::Blake3Aes128Gcm => create::<Aes128Gcm>(subkey),
+            SsCipherKind::Aes128Gcm | SsCipherKind::Blake3Aes128Gcm => {
+                create_ring(&ring::aead::AES_128_GCM, subkey)
+            }
             SsCipherKind::Aes192Gcm => create::<AesGcm<aes::Aes192, U12>>(subkey),
-            SsCipherKind::Aes256Gcm | SsCipherKind::Blake3Aes256Gcm => create::<Aes256Gcm>(subkey),
+            SsCipherKind::Aes256Gcm | SsCipherKind::Blake3Aes256Gcm => {
+                create_ring(&ring::aead::AES_256_GCM, subkey)
+            }
             SsCipherKind::Aes128Ccm | SsCipherKind::Blake3Aes128Ccm => {
                 create::<Ccm<aes::Aes128, U16, U12>>(subkey)
             }
@@ -325,22 +349,59 @@ impl AeadInstance {
             SsCipherKind::Chacha8IetfPoly1305 | SsCipherKind::Blake3Chacha8Poly1305 => {
                 create::<ChaCha8Poly1305>(subkey)
             }
-            SsCipherKind::Xchacha8IetfPoly1305 => Self(Box::new(Xchacha8(
+            SsCipherKind::Xchacha8IetfPoly1305 => Self::Dyn(Box::new(Xchacha8(
                 subkey.try_into().expect("derived XChaCha8 key size"),
             ))),
             SsCipherKind::Chacha20IetfPoly1305 | SsCipherKind::Blake3Chacha20Poly1305 => {
-                create::<ChaCha20Poly1305>(subkey)
+                create_ring(&ring::aead::CHACHA20_POLY1305, subkey)
             }
             SsCipherKind::Xchacha20IetfPoly1305 => create::<XChaCha20Poly1305>(subkey),
         }
     }
 
+    #[inline]
+    fn seal_into(&self, nonce: &[u8], plaintext: &[u8], out: &mut Vec<u8>) {
+        match self {
+            Self::Ring(key) => {
+                let start = out.len();
+                out.extend_from_slice(plaintext);
+                let ring_nonce =
+                    RingNonce::try_assume_unique_for_key(&nonce[..12]).expect("12-byte AEAD nonce");
+                let tag = key
+                    .seal_in_place_separate_tag(ring_nonce, Aad::empty(), &mut out[start..])
+                    .expect("ring AEAD encrypt");
+                out.extend_from_slice(tag.as_ref());
+            }
+            Self::Dyn(cipher) => cipher.seal_into(nonce, plaintext, out),
+        }
+    }
+
+    #[inline]
+    fn open_in_place(&self, nonce: &[u8], ct_with_tag: &mut [u8]) -> Result<usize, SsError> {
+        match self {
+            Self::Ring(key) => {
+                let ring_nonce =
+                    RingNonce::try_assume_unique_for_key(&nonce[..12]).expect("12-byte AEAD nonce");
+                let plain = key
+                    .open_in_place(ring_nonce, Aad::empty(), ct_with_tag)
+                    .map_err(|_| SsError::DecryptFailed)?;
+                Ok(plain.len())
+            }
+            Self::Dyn(cipher) => cipher.open_in_place(nonce, ct_with_tag),
+        }
+    }
+
     fn seal(&self, nonce: &[u8], plaintext: &[u8]) -> Vec<u8> {
-        self.0.seal(nonce, plaintext)
+        let mut out = Vec::with_capacity(plaintext.len() + TAG_SIZE);
+        self.seal_into(nonce, plaintext, &mut out);
+        out
     }
 
     fn open(&self, nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, SsError> {
-        self.0.open(nonce, ciphertext)
+        let mut buf = ciphertext.to_vec();
+        let plain_len = self.open_in_place(nonce, &mut buf)?;
+        buf.truncate(plain_len);
+        Ok(buf)
     }
 }
 
@@ -436,7 +497,10 @@ pub struct SsStream<IO> {
     format: StreamFormat,
     read_state: ReadState,
     read_raw: Vec<u8>,
-    read_plain: VecDeque<u8>,
+    read_raw_pos: usize,
+    read_raw_end: usize,
+    read_plain: Vec<u8>,
+    read_plain_pos: usize,
     read_error: Option<io::Error>,
     eof: bool,
     write_aead: Option<AeadInstance>,
@@ -472,8 +536,11 @@ impl<IO> SsStream<IO> {
             master_key,
             format: StreamFormat::Sing,
             read_state: ReadState::Salt,
-            read_raw: Vec::with_capacity(4096),
-            read_plain: VecDeque::new(),
+            read_raw: Vec::new(),
+            read_raw_pos: 0,
+            read_raw_end: 0,
+            read_plain: Vec::new(),
+            read_plain_pos: 0,
             read_error: None,
             eof: false,
             write_aead: None,
@@ -532,45 +599,55 @@ impl<IO> SsStream<IO> {
             .as_ref()
             .expect("initialized by init_writer");
         // An empty embedded record has an encrypted length but no payload tag.
-        let header = aead.seal(&self.write_nonce, &[0; 2]);
+        aead.seal_into(&self.write_nonce, &[0; 2], &mut self.write_buf);
         increment_nonce_le(&mut self.write_nonce);
-        self.write_buf.extend_from_slice(&header);
         Ok(())
     }
 
     fn process_read_buffer(&mut self) -> io::Result<()> {
         loop {
+            let avail = self.read_raw_end - self.read_raw_pos;
             match &mut self.read_state {
                 ReadState::Salt => {
                     let salt_len = self.salt_len();
-                    if self.read_raw.len() < salt_len {
+                    if avail < salt_len {
                         return Ok(());
                     }
-                    let salt: Vec<u8> = self.read_raw.drain(..salt_len).collect();
+                    let mut salt = [0u8; 32];
+                    salt[..salt_len].copy_from_slice(
+                        &self.read_raw[self.read_raw_pos..self.read_raw_pos + salt_len],
+                    );
+                    self.read_raw_pos += salt_len;
                     self.read_state = ReadState::ChunkLen {
-                        aead: self.session_cipher(&salt)?,
+                        aead: self.session_cipher(&salt[..salt_len])?,
                         nonce: [0u8; MAX_NONCE_SIZE],
                     };
                 }
                 ReadState::Response2022 { request_salt } => {
                     let salt_len = request_salt.len();
                     let header_len = salt_len + (1 + 8 + salt_len + 2) + TAG_SIZE;
-                    if self.read_raw.len() < header_len {
+                    if avail < header_len {
                         return Ok(());
                     }
-                    let encrypted: Vec<_> = self.read_raw.drain(..header_len).collect();
-                    let (salt, header) = encrypted.split_at(salt_len);
-                    let key = self.kind.derive_subkey(&self.master_key, salt);
+                    let mut salt = [0u8; 32];
+                    salt[..salt_len].copy_from_slice(
+                        &self.read_raw[self.read_raw_pos..self.read_raw_pos + salt_len],
+                    );
+                    let key = self.kind.derive_subkey(&self.master_key, &salt[..salt_len]);
                     let aead = AeadInstance::new(self.kind, &key);
                     let mut nonce = [0; MAX_NONCE_SIZE];
-                    let header = aead
-                        .open(&nonce, header)
+                    let hdr_start = self.read_raw_pos + salt_len;
+                    let hdr_end = self.read_raw_pos + header_len;
+                    let plain_len = aead
+                        .open_in_place(&nonce, &mut self.read_raw[hdr_start..hdr_end])
                         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                    let header = &self.read_raw[hdr_start..hdr_start + plain_len];
                     let epoch = u64::from_be_bytes(header[1..9].try_into().unwrap());
                     if header[0] != 1
                         || &header[9..9 + salt_len] != request_salt.as_slice()
                         || epoch.abs_diff(unix_timestamp()?) > SS2022_TIMESTAMP_TOLERANCE
                     {
+                        self.read_raw_pos = hdr_end;
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "invalid Shadowsocks 2022 response header",
@@ -578,6 +655,7 @@ impl<IO> SsStream<IO> {
                     }
                     let payload_len =
                         u16::from_be_bytes(header[9 + salt_len..].try_into().unwrap()) as usize;
+                    self.read_raw_pos = hdr_end;
                     increment_nonce_le(&mut nonce);
                     self.read_state = if payload_len == 0 {
                         ReadState::ChunkLen { aead, nonce }
@@ -590,15 +668,18 @@ impl<IO> SsStream<IO> {
                     };
                 }
                 ReadState::ChunkLen { aead, nonce } => {
-                    if self.read_raw.len() < 2 + TAG_SIZE {
+                    let needed = 2 + TAG_SIZE;
+                    if avail < needed {
                         return Ok(());
                     }
-                    let ct: Vec<u8> = self.read_raw.drain(..2 + TAG_SIZE).collect();
-                    let len_bytes = aead
-                        .open(nonce, &ct)
+                    let start = self.read_raw_pos;
+                    let end = start + needed;
+                    self.read_raw_pos = end;
+                    aead.open_in_place(nonce, &mut self.read_raw[start..end])
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                     increment_nonce_le(nonce);
-                    let size = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
+                    let size = u16::from_be_bytes([self.read_raw[start], self.read_raw[start + 1]])
+                        as usize;
                     let payload_len = if self.kind.is_ss2022() {
                         size
                     } else {
@@ -624,15 +705,18 @@ impl<IO> SsStream<IO> {
                     payload_len,
                 } => {
                     let needed = *payload_len + TAG_SIZE;
-                    if self.read_raw.len() < needed {
+                    if avail < needed {
                         return Ok(());
                     }
-                    let ct: Vec<u8> = self.read_raw.drain(..needed).collect();
-                    let plain = aead
-                        .open(nonce, &ct)
+                    let start = self.read_raw_pos;
+                    let end = start + needed;
+                    self.read_raw_pos = end;
+                    let plain_len = aead
+                        .open_in_place(nonce, &mut self.read_raw[start..end])
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                     increment_nonce_le(nonce);
-                    self.read_plain.extend(plain);
+                    self.read_plain
+                        .extend_from_slice(&self.read_raw[start..start + plain_len]);
                     let next_nonce = *nonce;
                     let prev = std::mem::replace(&mut self.read_state, ReadState::Salt);
                     if let ReadState::ChunkBody { aead, .. } = prev {
@@ -796,12 +880,14 @@ impl<IO: AsyncRead + Unpin> AsyncRead for SsStream<IO> {
             return Poll::Ready(Ok(()));
         }
         loop {
-            if !this.read_plain.is_empty() {
-                let to_copy = buf.remaining().min(this.read_plain.len());
-                for _ in 0..to_copy {
-                    if let Some(b) = this.read_plain.pop_front() {
-                        buf.put_slice(&[b]);
-                    }
+            if this.read_plain_pos < this.read_plain.len() {
+                let avail = this.read_plain.len() - this.read_plain_pos;
+                let to_copy = buf.remaining().min(avail);
+                buf.put_slice(&this.read_plain[this.read_plain_pos..this.read_plain_pos + to_copy]);
+                this.read_plain_pos += to_copy;
+                if this.read_plain_pos == this.read_plain.len() {
+                    this.read_plain.clear();
+                    this.read_plain_pos = 0;
                 }
                 return Poll::Ready(Ok(()));
             }
@@ -813,21 +899,37 @@ impl<IO: AsyncRead + Unpin> AsyncRead for SsStream<IO> {
                     || !error.get_ref().is_some_and(|cause| cause.is::<ZeroChunk>());
                 return Poll::Ready(Err(error));
             }
-            if !this.read_raw.is_empty() {
+            if this.read_raw_pos < this.read_raw_end {
                 this.read_error = this.process_read_buffer().err();
-                if !this.read_plain.is_empty() || this.read_error.is_some() {
+                if this.read_plain_pos < this.read_plain.len() || this.read_error.is_some() {
                     continue;
                 }
             }
-            let mut tmp = [0u8; 4096];
-            let mut rbuf = ReadBuf::new(&mut tmp);
+            if this.read_raw.is_empty() {
+                this.read_raw.resize(64 * 1024, 0);
+            }
+            if this.read_raw_pos == this.read_raw_end {
+                this.read_raw_pos = 0;
+                this.read_raw_end = 0;
+            } else if this.read_raw.len() - this.read_raw_end < 16 * 1024 {
+                if this.read_raw_pos > 0 {
+                    this.read_raw
+                        .copy_within(this.read_raw_pos..this.read_raw_end, 0);
+                    this.read_raw_end -= this.read_raw_pos;
+                    this.read_raw_pos = 0;
+                }
+                if this.read_raw.len() - this.read_raw_end < 16 * 1024 {
+                    this.read_raw.resize(this.read_raw_end + 32 * 1024, 0);
+                }
+            }
+            let mut rbuf = ReadBuf::new(&mut this.read_raw[this.read_raw_end..]);
             match Pin::new(&mut this.io).poll_read(cx, &mut rbuf) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(())) => {
-                    let filled = rbuf.filled();
-                    if filled.is_empty() {
-                        if !this.read_raw.is_empty()
+                    let n = rbuf.filled().len();
+                    if n == 0 {
+                        if this.read_raw_pos < this.read_raw_end
                             || matches!(this.read_state, ReadState::ChunkBody { .. })
                         {
                             return Poll::Ready(Err(io::Error::new(
@@ -838,7 +940,7 @@ impl<IO: AsyncRead + Unpin> AsyncRead for SsStream<IO> {
                         this.eof = true;
                         return Poll::Ready(Ok(()));
                     }
-                    this.read_raw.extend_from_slice(filled);
+                    this.read_raw_end += n;
                 }
             }
         }
@@ -885,29 +987,45 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SsStream<IO> {
         } else {
             MAX_CHUNK_SIZE
         };
-        let chunk_len = buf.len().min(max_chunk);
-        let aead = this.write_aead.as_ref().expect("initialized above");
-        let length = (chunk_len as u16).to_be_bytes();
-        let enc_len = if let Some(request_salt) = this.response_request_salt.take() {
-            let mut header = Vec::with_capacity(11 + request_salt.len());
-            header.push(1);
-            header.extend_from_slice(&unix_timestamp()?.to_be_bytes());
-            header.extend_from_slice(&request_salt);
-            header.extend_from_slice(&length);
-            aead.seal(&this.write_nonce, &header)
+        let max_batch = if matches!(this.format, StreamFormat::Snell) {
+            max_chunk
         } else {
-            aead.seal(&this.write_nonce, &length)
+            64 * 1024
         };
-        increment_nonce_le(&mut this.write_nonce);
-        let enc_payload = aead.seal(&this.write_nonce, &buf[..chunk_len]);
-        increment_nonce_le(&mut this.write_nonce);
+        let accepted = buf.len().min(max_batch);
+        let chunks_est = accepted.div_ceil(max_chunk);
+        this.write_buf
+            .reserve(accepted + chunks_est * (2 + 2 * TAG_SIZE) + 64);
 
-        this.write_buf.extend_from_slice(&enc_len);
-        this.write_buf.extend_from_slice(&enc_payload);
+        let aead = this.write_aead.as_ref().expect("initialized above");
+        let mut offset = 0usize;
+        while offset < accepted {
+            let chunk_len = (accepted - offset).min(max_chunk);
+            let length = (chunk_len as u16).to_be_bytes();
+            if let Some(request_salt) = this.response_request_salt.take() {
+                let mut header = [0u8; 11 + 32];
+                let hdr_len = 11 + request_salt.len();
+                header[0] = 1;
+                header[1..9].copy_from_slice(&unix_timestamp()?.to_be_bytes());
+                header[9..9 + request_salt.len()].copy_from_slice(&request_salt);
+                header[9 + request_salt.len()..hdr_len].copy_from_slice(&length);
+                aead.seal_into(&this.write_nonce, &header[..hdr_len], &mut this.write_buf);
+            } else {
+                aead.seal_into(&this.write_nonce, &length, &mut this.write_buf);
+            }
+            increment_nonce_le(&mut this.write_nonce);
+            aead.seal_into(
+                &this.write_nonce,
+                &buf[offset..offset + chunk_len],
+                &mut this.write_buf,
+            );
+            increment_nonce_le(&mut this.write_nonce);
+            offset += chunk_len;
+        }
 
         while this.write_pos < this.write_buf.len() {
             match Pin::new(&mut this.io).poll_write(cx, &this.write_buf[this.write_pos..]) {
-                Poll::Pending => return Poll::Ready(Ok(chunk_len)),
+                Poll::Pending => return Poll::Ready(Ok(accepted)),
                 Poll::Ready(Err(e)) => {
                     this.write_buf.clear();
                     this.write_pos = 0;
@@ -924,7 +1042,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SsStream<IO> {
         }
         this.write_buf.clear();
         this.write_pos = 0;
-        Poll::Ready(Ok(chunk_len))
+        Poll::Ready(Ok(accepted))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

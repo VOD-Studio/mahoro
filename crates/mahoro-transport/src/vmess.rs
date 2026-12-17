@@ -18,10 +18,10 @@ use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit, KeyIvInit};
 use aes_gcm::Aes128Gcm;
 use aes_gcm::aead::{Aead, Payload};
 use cfb_mode::{BufDecryptor, BufEncryptor, Encryptor};
-use chacha20poly1305::ChaCha20Poly1305;
 use hmac::{Hmac, Mac};
 use md5::Md5;
 use rand::RngExt;
+use ring::aead::{Aad, LessSafeKey, Nonce as RingNonce, UnboundKey};
 use sha2::{Digest, Sha256};
 use shake::{ExtendableOutput, Shake128, Shake128Reader, Update, XofReader};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
@@ -522,15 +522,18 @@ pub(crate) fn encode_address(target: &SocksAddr, header: &mut Vec<u8>) -> io::Re
 }
 
 enum ChunkCipher {
-    Aes128(Box<Aes128Gcm>),
-    Chacha20(Box<ChaCha20Poly1305>),
+    Ring(Box<LessSafeKey>),
     None,
 }
 
 impl ChunkCipher {
     fn new(security: VmessSecurity, key16: &[u8; 16]) -> Self {
         match security {
-            VmessSecurity::Aes128Gcm => Self::Aes128(Box::new(Aes128Gcm::new(&(*key16).into()))),
+            VmessSecurity::Aes128Gcm => {
+                let unbound =
+                    UnboundKey::new(&ring::aead::AES_128_GCM, key16).expect("16-byte AES key");
+                Self::Ring(Box::new(LessSafeKey::new(unbound)))
+            }
             VmessSecurity::Chacha20Poly1305 => {
                 // V2Ray ChaCha20 key expansion: MD5(key16) || MD5(MD5(key16))
                 let k1 = md5_rfc1321(key16);
@@ -538,7 +541,9 @@ impl ChunkCipher {
                 let mut key32 = [0u8; 32];
                 key32[..16].copy_from_slice(&k1);
                 key32[16..32].copy_from_slice(&k2);
-                Self::Chacha20(Box::new(ChaCha20Poly1305::new(&key32.into())))
+                let unbound = UnboundKey::new(&ring::aead::CHACHA20_POLY1305, &key32)
+                    .expect("32-byte ChaCha20 key");
+                Self::Ring(Box::new(LessSafeKey::new(unbound)))
             }
             VmessSecurity::Aes128Cfb | VmessSecurity::None => Self::None,
         }
@@ -546,35 +551,55 @@ impl ChunkCipher {
 
     fn overhead(&self) -> usize {
         match self {
-            Self::Aes128(_) | Self::Chacha20(_) => TAG_SIZE,
+            Self::Ring(_) => TAG_SIZE,
             Self::None => 0,
         }
     }
 
-    fn seal(&self, count: u16, iv: &[u8; 16], plain: &[u8]) -> Vec<u8> {
+    #[inline]
+    fn make_nonce(count: u16, iv: &[u8; 16]) -> RingNonce {
         let mut nonce = [0u8; 12];
         nonce[0..2].copy_from_slice(&count.to_be_bytes());
         nonce[2..12].copy_from_slice(&iv[2..12]);
+        RingNonce::assume_unique_for_key(nonce)
+    }
+
+    #[inline]
+    fn seal_into(&self, count: u16, iv: &[u8; 16], plain: &[u8], out: &mut Vec<u8>) {
+        let start = out.len();
+        out.extend_from_slice(plain);
+        if let Self::Ring(key) = self {
+            let tag = key
+                .seal_in_place_separate_tag(
+                    Self::make_nonce(count, iv),
+                    Aad::empty(),
+                    &mut out[start..],
+                )
+                .expect("VMess AEAD seal");
+            out.extend_from_slice(tag.as_ref());
+        }
+    }
+
+    #[inline]
+    fn open_in_place(&self, count: u16, iv: &[u8; 16], ct: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Aes128(c) => c.encrypt(&nonce.into(), plain).expect("VMess AEAD seal"),
-            Self::Chacha20(c) => c.encrypt(&nonce.into(), plain).expect("VMess AEAD seal"),
-            Self::None => plain.to_vec(),
+            Self::Ring(key) => {
+                let plain = key
+                    .open_in_place(Self::make_nonce(count, iv), Aad::empty(), ct)
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "VMess chunk decrypt failed")
+                    })?;
+                Ok(plain.len())
+            }
+            Self::None => Ok(ct.len()),
         }
     }
 
     fn open(&self, count: u16, iv: &[u8; 16], ct: &[u8]) -> io::Result<Vec<u8>> {
-        let mut nonce = [0u8; 12];
-        nonce[0..2].copy_from_slice(&count.to_be_bytes());
-        nonce[2..12].copy_from_slice(&iv[2..12]);
-        match self {
-            Self::Aes128(c) => c.decrypt(&nonce.into(), ct).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "VMess chunk decrypt failed")
-            }),
-            Self::Chacha20(c) => c.decrypt(&nonce.into(), ct).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "VMess chunk decrypt failed")
-            }),
-            Self::None => Ok(ct.to_vec()),
-        }
+        let mut buf = ct.to_vec();
+        let len = self.open_in_place(count, iv, &mut buf)?;
+        buf.truncate(len);
+        Ok(buf)
     }
 }
 
@@ -746,7 +771,7 @@ impl ChunkFraming {
         };
         if let Some(auth) = &self.length_auth {
             let length = total.wrapping_sub(TAG_SIZE as u16).to_be_bytes();
-            output.extend_from_slice(&auth.cipher.seal(count, &auth.iv, &length));
+            auth.cipher.seal_into(count, &auth.iv, &length, output);
         } else {
             output.extend_from_slice(&self.mask(total).to_be_bytes());
         }
@@ -1079,8 +1104,8 @@ impl VmessReader {
                     if self.raw.len() < chunk_len + padding {
                         return Ok(None);
                     }
-                    let data = &self.raw[..chunk_len];
                     let plain = if self.cfb.is_some() {
+                        let data = &self.raw[..chunk_len];
                         let Some((checksum, payload)) =
                             data.split_first_chunk::<LEGACY_CHECKSUM_SIZE>()
                         else {
@@ -1097,7 +1122,12 @@ impl VmessReader {
                         }
                         payload.to_vec()
                     } else {
-                        self.cipher.open(self.count, &self.iv, data)?
+                        let plain_len = self.cipher.open_in_place(
+                            self.count,
+                            &self.iv,
+                            &mut self.raw[..chunk_len],
+                        )?;
+                        self.raw[..plain_len].to_vec()
                     };
                     self.raw.drain(..chunk_len + padding);
                     self.count = self.count.wrapping_add(1);
@@ -1126,7 +1156,7 @@ impl VmessReader {
                 return Poll::Ready(Ok(None));
             }
 
-            let mut input = [0u8; 4096];
+            let mut input = [0u8; 32 * 1024];
             let mut read = ReadBuf::new(&mut input);
             std::task::ready!(Pin::new(&mut *io).poll_read(cx, &mut read))?;
             if read.filled().is_empty() {
@@ -1183,8 +1213,8 @@ impl VmessWriter {
                 .extend_from_slice(&fnv1a_32(payload).to_be_bytes());
             self.buffer.extend_from_slice(payload);
         } else {
-            let sealed = self.cipher.seal(self.count, &self.iv, payload);
-            self.buffer.extend_from_slice(&sealed);
+            self.cipher
+                .seal_into(self.count, &self.iv, payload, &mut self.buffer);
         }
         self.count = self.count.wrapping_add(1);
         if padding != 0 {
@@ -1265,11 +1295,21 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for VmessStream<IO> {
             return Poll::Ready(Ok(0));
         }
 
-        let chunk_len = buf.len().min(CHUNK_SIZE - this.writer.chunk_overhead());
-        this.writer.queue_chunk(&buf[..chunk_len])?;
-        // The plaintext was accepted once the encrypted chunk was queued.
+        let max_chunk = CHUNK_SIZE - this.writer.chunk_overhead();
+        let accepted = buf.len().min(64 * 1024);
+        let chunks_est = accepted.div_ceil(max_chunk);
+        this.writer
+            .buffer
+            .reserve(accepted + chunks_est * (2 + this.writer.chunk_overhead() + 64));
+        let mut offset = 0usize;
+        while offset < accepted {
+            let chunk_len = (accepted - offset).min(max_chunk);
+            this.writer.queue_chunk(&buf[offset..offset + chunk_len])?;
+            offset += chunk_len;
+        }
+        // The plaintext was accepted once the encrypted chunks were queued.
         let _ = this.writer.poll_drain(&mut this.io, cx)?;
-        Poll::Ready(Ok(chunk_len))
+        Poll::Ready(Ok(accepted))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
