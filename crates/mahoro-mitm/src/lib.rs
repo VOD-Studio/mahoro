@@ -6,6 +6,7 @@
 pub mod ca;
 pub mod cert;
 pub mod matcher;
+pub mod upstream;
 
 use std::fmt;
 use std::future::Future;
@@ -14,17 +15,28 @@ use std::pin::Pin;
 /// Heap-allocated, `Send` future alias used by dyn-compatible async MITM traits.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Errors returned by MITM configuration, certificate, or matching operations.
+/// Errors returned by MITM configuration, certificate, TLS, upstream, or HTTP operations.
 #[derive(Debug)]
 pub enum MitmError {
     /// Invalid MITM configuration option or hostname/port pattern.
     InvalidConfig(String),
     /// Invalid, missing, or mismatched Root CA certificate or private key.
     Certificate(String),
-    /// Filesystem I/O error while reading or persisting CA material.
+    /// Filesystem or transport I/O error.
     Io(String),
     /// Cryptographic RNG or signing error.
     Crypto(String),
+    /// Downstream client TLS handshake failure, carrying any received TLS alert.
+    ClientHandshake {
+        message: String,
+        alert: Option<rustls::AlertDescription>,
+    },
+    /// Upstream TLS configuration or handshake error.
+    Tls(String),
+    /// Upstream dialer failure.
+    Upstream(String),
+    /// HTTP parsing or forwarding error.
+    Http(String),
 }
 
 impl fmt::Display for MitmError {
@@ -33,7 +45,11 @@ impl fmt::Display for MitmError {
             Self::InvalidConfig(msg)
             | Self::Certificate(msg)
             | Self::Io(msg)
-            | Self::Crypto(msg) => f.write_str(msg),
+            | Self::Crypto(msg)
+            | Self::Tls(msg)
+            | Self::Upstream(msg)
+            | Self::Http(msg)
+            | Self::ClientHandshake { message: msg, .. } => f.write_str(msg),
         }
     }
 }

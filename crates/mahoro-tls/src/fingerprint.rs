@@ -29,7 +29,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::ca::CaError;
 use crate::client::{TlsClientError, TlsClientOptions};
-use crate::client_hello::shaped_client_config_with_ech;
+use crate::client_hello::shaped_client_config_with_roots;
 pub use crate::shaped_stream::ShapedStream;
 
 const PSK_PRESETS: &[&str] = &["chrome_psk", "chrome_padding_psk_shuffle", "chrome_pq_psk"];
@@ -97,6 +97,29 @@ where
     connect_with_encoding(carrier, &options, host, false, HelloEncoding::Websocket).await
 }
 
+/// Connects with the selected browser preset using caller-supplied trust roots.
+///
+/// When `explicit_alpn` is `true`, the ClientHello advertises `options.alpn`
+/// verbatim instead of the preset's fixed ALPN list (omitting ALPS when `h2`
+/// is not offered).
+pub async fn connect_with_roots<IO>(
+    carrier: IO,
+    options: &TlsClientOptions,
+    host: &str,
+    roots: rustls::RootCertStore,
+    explicit_alpn: bool,
+) -> Result<ShapedStream<IO>, (TlsClientError, IO)>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    let encoding = if explicit_alpn {
+        HelloEncoding::ExplicitAlpn
+    } else {
+        HelloEncoding::Preset
+    };
+    connect_with_encoding_and_roots(carrier, options, host, false, encoding, Some(roots)).await
+}
+
 /// Connects to a ShadowTLS v2 handshake peer with the selected browser preset.
 pub async fn connect_shadow_tls_v2<IO>(
     carrier: IO,
@@ -119,7 +142,21 @@ async fn connect_with_encoding<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
-    let connection = match connection(options, host, sequence_nonces, encoding) {
+    connect_with_encoding_and_roots(carrier, options, host, sequence_nonces, encoding, None).await
+}
+
+async fn connect_with_encoding_and_roots<IO>(
+    carrier: IO,
+    options: &TlsClientOptions,
+    host: &str,
+    sequence_nonces: bool,
+    encoding: HelloEncoding,
+    roots: Option<rustls::RootCertStore>,
+) -> Result<ShapedStream<IO>, (TlsClientError, IO)>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    let connection = match connection_with_roots(options, host, sequence_nonces, encoding, roots) {
         Ok(connection) => connection,
         Err(error) => return Err((error, carrier)),
     };
@@ -134,7 +171,17 @@ pub(crate) fn connection(
     sequence_nonces: bool,
     encoding: HelloEncoding,
 ) -> Result<ClientConnection, TlsClientError> {
-    let config = client_config(options, sequence_nonces, encoding)?;
+    connection_with_roots(options, host, sequence_nonces, encoding, None)
+}
+
+fn connection_with_roots(
+    options: &TlsClientOptions,
+    host: &str,
+    sequence_nonces: bool,
+    encoding: HelloEncoding,
+    roots: Option<rustls::RootCertStore>,
+) -> Result<ClientConnection, TlsClientError> {
+    let config = client_config_with_roots(options, sequence_nonces, encoding, roots)?;
     let name = options
         .server_name
         .as_deref()
@@ -151,12 +198,21 @@ pub(crate) fn client_config(
     sequence_nonces: bool,
     encoding: HelloEncoding,
 ) -> Result<ClientConfig, TlsClientError> {
+    client_config_with_roots(options, sequence_nonces, encoding, None)
+}
+
+fn client_config_with_roots(
+    options: &TlsClientOptions,
+    sequence_nonces: bool,
+    encoding: HelloEncoding,
+    roots: Option<rustls::RootCertStore>,
+) -> Result<ClientConfig, TlsClientError> {
     let provider = if sequence_nonces {
         crate::tls12_sequence::shaped_provider()
     } else {
         Arc::new(rustls_shaped::crypto::ring::default_provider())
     };
-    configure_client(options, provider, sequence_nonces, encoding)
+    configure_client(options, provider, sequence_nonces, encoding, roots)
 }
 
 /// Builds the browser profile selected by the pinned Restls client.
@@ -171,6 +227,7 @@ pub fn restls_client_config(
         Arc::new(provider),
         false,
         HelloEncoding::Restls { force_tls12 },
+        None,
     )?;
     let name = options.client_fingerprint.as_deref().unwrap_or_default();
     if tls12_hint
@@ -191,6 +248,7 @@ fn configure_client(
     mut provider: Arc<CryptoProvider>,
     sequence_nonces: bool,
     encoding: HelloEncoding,
+    roots: Option<rustls::RootCertStore>,
 ) -> Result<ClientConfig, TlsClientError> {
     let name = options.client_fingerprint.as_deref().unwrap_or_default();
     // Mihomo sets neither ClientSessionCache nor OmitEmptyPsk for TLSMirror.
@@ -235,10 +293,12 @@ fn configure_client(
         if encoding == HelloEncoding::Websocket {
             Arc::make_mut(&mut randomized).configure_websocket();
         }
-        if let HelloEncoding::Jls {
-            explicit_alpn: true,
-        } = encoding
-        {
+        if matches!(
+            encoding,
+            HelloEncoding::Jls {
+                explicit_alpn: true
+            } | HelloEncoding::ExplicitAlpn
+        ) {
             Arc::make_mut(&mut randomized).configure_jls_alpn(&options.alpn);
         }
         if let HelloEncoding::Reality {
@@ -291,12 +351,13 @@ fn configure_client(
     } else {
         &[&rustls_shaped::version::TLS12]
     };
-    let mut config = shaped_client_config_with_ech(
+    let mut config = shaped_client_config_with_roots(
         options,
         provider,
         versions,
         options.ech.as_ref(),
         legacy_tls,
+        roots,
     )?;
     if encoding != HelloEncoding::Standard {
         config.cert_decompressors = cert_decompressors.to_vec();
@@ -324,6 +385,8 @@ const SUPPORTED_VERSIONS: u16 = 43;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HelloEncoding {
     Preset,
+    /// The preset using the caller's explicit `options.alpn` list.
+    ExplicitAlpn,
     /// The preset with an HTTP/1.1-only ALPN extension for WebSocket carriers.
     Websocket,
     ShadowTlsV2,
@@ -673,12 +736,14 @@ impl ClientHelloCustomizer for Fingerprint {
         context: ClientHelloContext<'_>,
     ) -> Result<Option<ClientHelloPlan>, Error> {
         let wire = self.profile.wire();
-        let jls_explicit_alpn = self.encoding
-            == (HelloEncoding::Jls {
-                explicit_alpn: true,
-            });
-        let jls_without_h2 =
-            jls_explicit_alpn && !context.alpn_protocols.iter().any(|alpn| alpn == b"h2");
+        let explicit_alpn = matches!(
+            self.encoding,
+            HelloEncoding::Jls {
+                explicit_alpn: true
+            } | HelloEncoding::ExplicitAlpn
+        );
+        let explicit_without_h2 =
+            explicit_alpn && !context.alpn_protocols.iter().any(|alpn| alpn == b"h2");
         let restls_ticket =
             matches!(self.encoding, HelloEncoding::Restls { .. }) && context.offers_tls12_ticket;
         let standard = self.encoding == HelloEncoding::Standard || restls_ticket;
@@ -687,12 +752,12 @@ impl ClientHelloCustomizer for Fingerprint {
             HelloEncoding::ShadowTlsV2 | HelloEncoding::Standard | HelloEncoding::Websocket
         ) && context.alpn_protocols == [b"http/1.1"];
         let mut order = wire.extension_order.to_vec();
-        if jls_without_h2 {
+        if explicit_without_h2 {
             order.retain(|kind| ![ALPS, ALPS_NEW].contains(kind));
         }
-        if jls_explicit_alpn && context.alpn_protocols.is_empty() {
+        if explicit_alpn && context.alpn_protocols.is_empty() {
             order.retain(|kind| *kind != 16);
-        } else if jls_explicit_alpn && !order.contains(&16) {
+        } else if explicit_alpn && !order.contains(&16) {
             order.push(16);
         }
         let mut forced = ClientHelloForcedExtensions::new().with_renegotiation_info_empty();
@@ -936,7 +1001,7 @@ impl ClientHelloCustomizer for Fingerprint {
                 b"http/1.1".to_vec(),
             ])?);
         }
-        if jls_explicit_alpn {
+        if explicit_alpn {
             plan = plan.with_alpn_protocols(ClientHelloAlpnProtocols::try_from(
                 context.alpn_protocols.to_vec(),
             )?);

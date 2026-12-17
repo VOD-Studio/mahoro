@@ -23,7 +23,9 @@ use shaped_rustls::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::ca::{CaError, build_root_store, default_crypto_provider, parse_pem_keypair};
-use crate::client::{EchSource, TlsClientError, TlsClientOptions, custom_certificate_verifier};
+use crate::client::{
+    EchSource, TlsClientError, TlsClientOptions, custom_certificate_verifier_with_roots,
+};
 use crate::fingerprint;
 
 struct Finalize<F> {
@@ -139,7 +141,18 @@ pub(crate) fn shaped_client_config_with_ech(
     provider: Arc<CryptoProvider>,
     versions: &[&'static shaped_rustls::SupportedProtocolVersion],
     ech: Option<&EchSource>,
+    legacy_tls: Option<LegacyClientConfig>,
+) -> Result<ClientConfig, TlsClientError> {
+    shaped_client_config_with_roots(opts, provider, versions, ech, legacy_tls, None)
+}
+
+pub(crate) fn shaped_client_config_with_roots(
+    opts: &TlsClientOptions,
+    provider: Arc<CryptoProvider>,
+    versions: &[&'static shaped_rustls::SupportedProtocolVersion],
+    ech: Option<&EchSource>,
     mut legacy_tls: Option<LegacyClientConfig>,
+    custom_roots: Option<rustls::RootCertStore>,
 ) -> Result<ClientConfig, TlsClientError> {
     let builder =
         ClientConfig::builder_with_details(provider.clone(), Arc::new(crate::time::NtpTime));
@@ -158,16 +171,28 @@ pub(crate) fn shaped_client_config_with_ech(
         None => builder.with_protocol_versions(versions),
     }
     .map_err(tls_error)?;
-    let builder = if let Some(policy) = custom_certificate_verifier(
+    let mut custom_roots = custom_roots;
+    let builder = if let Some(policy) = custom_certificate_verifier_with_roots(
         opts,
         opts.certificate_name.as_deref(),
         default_crypto_provider(),
+        || {
+            custom_roots.take().map_or_else(
+                || build_root_store(!opts.disable_embed_ca, &opts.custom_ca_pems),
+                Ok,
+            )
+        },
     )? {
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(CertificatePolicy { policy, provider }))
     } else {
-        let roots = build_root_store(!opts.disable_embed_ca, &opts.custom_ca_pems)?.roots;
+        let roots = custom_roots
+            .map_or_else(
+                || build_root_store(!opts.disable_embed_ca, &opts.custom_ca_pems),
+                Ok,
+            )?
+            .roots;
         builder.with_root_certificates(shaped_rustls::RootCertStore { roots })
     };
     let mut config = match (&opts.client_cert_pem, &opts.client_key_pem) {
