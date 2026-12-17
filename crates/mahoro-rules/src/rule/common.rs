@@ -13,7 +13,7 @@ use mahoro_common::metadata::{InboundType, Metadata, Network};
 
 use crate::case::{equal_fold, go_to_lower};
 use crate::cidr::{IpPrefix, IpRange, is_lan};
-use crate::rule::{Rule, RuleError, RuleMatchHelper};
+use crate::rule::{Rule, RuleError, RuleIndexKind, RuleMatchHelper};
 use crate::wildcard;
 
 /// Parses `no-resolve` and `src` rule parameters (`rules/common/base.go:27`).
@@ -67,8 +67,11 @@ impl Rule for DomainRule {
         metadata: &mut Metadata,
         _helper: &mut RuleMatchHelper<'_>,
     ) -> (bool, String) {
-        let matched = metadata.rule_host().eq_ignore_ascii_case(&self.domain);
-        (matched, self.adapter.clone())
+        if metadata.rule_host().eq_ignore_ascii_case(&self.domain) {
+            (true, self.adapter.clone())
+        } else {
+            (false, String::new())
+        }
     }
 
     fn adapter(&self) -> &str {
@@ -77,6 +80,10 @@ impl Rule for DomainRule {
 
     fn payload(&self) -> &str {
         &self.domain
+    }
+
+    fn index_kind(&self) -> Option<RuleIndexKind<'_>> {
+        Some(RuleIndexKind::Domain(&self.domain))
     }
 }
 
@@ -107,11 +114,17 @@ impl Rule for DomainSuffixRule {
         metadata: &mut Metadata,
         _helper: &mut RuleMatchHelper<'_>,
     ) -> (bool, String) {
-        let host = metadata.rule_host().to_ascii_lowercase();
-        let matched = host.ends_with(&self.suffix)
-            && (host.len() == self.suffix.len()
-                || host.as_bytes()[host.len() - self.suffix.len() - 1] == b'.');
-        (matched, self.adapter.clone())
+        let host = metadata.rule_host();
+        let slen = self.suffix.len();
+        let matched = host.len() >= slen
+            && host.is_char_boundary(host.len() - slen)
+            && host[host.len() - slen..].eq_ignore_ascii_case(&self.suffix)
+            && (host.len() == slen || host.as_bytes()[host.len() - slen - 1] == b'.');
+        if matched {
+            (true, self.adapter.clone())
+        } else {
+            (false, String::new())
+        }
     }
 
     fn adapter(&self) -> &str {
@@ -120,6 +133,14 @@ impl Rule for DomainSuffixRule {
 
     fn payload(&self) -> &str {
         &self.suffix
+    }
+
+    fn index_kind(&self) -> Option<RuleIndexKind<'_>> {
+        if !self.suffix.is_empty() && !self.suffix.starts_with('.') {
+            Some(RuleIndexKind::DomainSuffix(&self.suffix))
+        } else {
+            None
+        }
     }
 }
 
@@ -264,6 +285,7 @@ impl Rule for DomainWildcardRule {
 #[derive(Debug)]
 pub struct IpCidrRule {
     raw: String,
+    prefix: IpPrefix,
     range: IpRange,
     adapter: String,
     is_source_ip: bool,
@@ -282,6 +304,7 @@ impl IpCidrRule {
             .map_err(|_| RuleError::InvalidPayload("payloadRule error".to_owned()))?;
         Ok(Self {
             raw: payload.to_owned(),
+            prefix,
             range: prefix.to_range(),
             adapter: adapter.to_owned(),
             is_source_ip,
@@ -311,8 +334,11 @@ impl Rule for IpCidrRule {
         } else {
             metadata.dst_ip
         };
-        let matched = ip.is_some_and(|addr| self.range.contains(addr));
-        (matched, self.adapter.clone())
+        if ip.is_some_and(|addr| self.range.contains(addr)) {
+            (true, self.adapter.clone())
+        } else {
+            (false, String::new())
+        }
     }
 
     fn adapter(&self) -> &str {
@@ -321,6 +347,17 @@ impl Rule for IpCidrRule {
 
     fn payload(&self) -> &str {
         &self.raw
+    }
+
+    fn index_kind(&self) -> Option<RuleIndexKind<'_>> {
+        if self.no_resolve {
+            Some(RuleIndexKind::IpCidrNoResolve {
+                prefix: self.prefix,
+                is_source_ip: self.is_source_ip,
+            })
+        } else {
+            None
+        }
     }
 }
 
@@ -638,8 +675,11 @@ impl Rule for PortRule {
             RuleType::SrcPort => metadata.src_port,
             _ => metadata.dst_port,
         };
-        let matched = self.ranges.iter().any(|range| range.contains(&port));
-        (matched, self.adapter.clone())
+        if self.ranges.iter().any(|range| range.contains(&port)) {
+            (true, self.adapter.clone())
+        } else {
+            (false, String::new())
+        }
     }
 
     fn adapter(&self) -> &str {

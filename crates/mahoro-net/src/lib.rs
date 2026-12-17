@@ -17,6 +17,8 @@ pub mod sniffer;
     target_os = "freebsd"
 ))]
 mod sockopt;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod splice;
 mod tcp;
 pub mod tcp_brutal;
 pub mod transparent;

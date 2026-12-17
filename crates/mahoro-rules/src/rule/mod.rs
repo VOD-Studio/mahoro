@@ -4,13 +4,17 @@
 //! Ported from `reference/mihomo/rules/` (`common/`, `logic/`, `wrapper/`, `parser.go`).
 
 pub mod common;
+pub mod index;
 pub mod logic;
 pub mod parser;
+
+pub use index::CompiledRuleTable;
 
 use std::fmt;
 use std::sync::Arc;
 
 use self::logic::SubRulesMap;
+use crate::cidr::IpPrefix;
 use mahoro_common::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -75,6 +79,20 @@ pub struct RuleMatchHelper<'a> {
     pub sub_rules: Option<&'a SubRulesMap>,
 }
 
+/// Side-effect-free rule pattern that can be indexed in [`CompiledRuleTable`].
+#[derive(Debug, Clone, Copy)]
+pub enum RuleIndexKind<'a> {
+    /// Exact lowercase ASCII domain match (`DOMAIN`).
+    Domain(&'a str),
+    /// Lowercase ASCII domain suffix match (`DOMAIN-SUFFIX`).
+    DomainSuffix(&'a str),
+    /// Side-effect-free CIDR match (`IP-CIDR`/`IP-CIDR6` with `no-resolve`, or `SRC-IP-CIDR`).
+    IpCidrNoResolve {
+        prefix: IpPrefix,
+        is_source_ip: bool,
+    },
+}
+
 /// Core routing rule interface mirroring `constant.Rule` (`constant/rule.go:126`).
 pub trait Rule: Send + Sync + fmt::Debug {
     /// Returns the rule kind enum.
@@ -88,6 +106,12 @@ pub trait Rule: Send + Sync + fmt::Debug {
 
     /// Returns the rule payload string (for `/rules` REST API reporting).
     fn payload(&self) -> &str;
+
+    /// Returns an indexable pattern when this rule can participate in O(1)/O(bits) lookup
+    /// without triggering DNS or process-lookup side effects.
+    fn index_kind(&self) -> Option<RuleIndexKind<'_>> {
+        None
+    }
 
     /// Returns rule-provider names referenced by this rule (used by `RULE-SET` and logic rules).
     fn provider_names(&self) -> Vec<String> {
@@ -162,17 +186,31 @@ impl RuleWrapper {
 
     /// Records one evaluation after all inputs needed by the rule are available.
     pub fn record_match(&self, matched: bool) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        self.record_match_at(matched, now_unix_secs());
+    }
+
+    /// Records one evaluation using a pre-fetched Unix timestamp in seconds.
+    pub fn record_match_at(&self, matched: bool, now: u64) {
         if matched {
-            self.hit_at.fetch_max(now, Ordering::Relaxed);
-            self.hit_count.fetch_add(1, Ordering::Relaxed);
+            self.record_hit_at(now);
         } else {
-            self.miss_at.fetch_max(now, Ordering::Relaxed);
-            self.miss_count.fetch_add(1, Ordering::Relaxed);
+            self.add_misses(1, now);
         }
+    }
+
+    /// Records a hit at Unix timestamp `now`.
+    pub fn record_hit_at(&self, now: u64) {
+        self.hit_at.fetch_max(now, Ordering::Relaxed);
+        self.hit_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Adds `count` misses observed up through Unix timestamp `at`.
+    pub fn add_misses(&self, count: u64, at: u64) {
+        if count == 0 {
+            return;
+        }
+        self.miss_at.fetch_max(at, Ordering::Relaxed);
+        self.miss_count.fetch_add(count, Ordering::Relaxed);
     }
 
     /// Returns the wrapped [`RuleRef`].
@@ -207,4 +245,13 @@ impl Rule for RuleWrapper {
     fn provider_names(&self) -> Vec<String> {
         self.inner.provider_names()
     }
+}
+
+/// Returns the current Unix timestamp in seconds for rule hit/miss stats.
+#[must_use]
+pub fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }

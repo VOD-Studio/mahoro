@@ -1,0 +1,648 @@
+//! Order-preserving rule index and O(1) lazy miss accounting for top-level rule lists.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use mahoro_common::atomic::AtomicU64;
+use mahoro_common::metadata::Metadata;
+
+use crate::cidr::IpPrefix;
+use crate::rule::{RuleIndexKind, RuleWrapper};
+
+/// Minimum number of indexable rules required before allocating hash/trie indexes.
+const INDEX_THRESHOLD: usize = 16;
+const NONE_IDX: u32 = u32::MAX;
+
+#[derive(Debug, Clone, Copy)]
+struct RuleSlot {
+    first: u32,
+    overflow: u32,
+}
+
+impl RuleSlot {
+    const fn single(idx: u32) -> Self {
+        Self {
+            first: idx,
+            overflow: NONE_IDX,
+        }
+    }
+
+    fn push(&mut self, idx: u32, overflow_lists: &mut Vec<Vec<u32>>) {
+        if self.overflow == NONE_IDX {
+            let slot = overflow_lists.len() as u32;
+            overflow_lists.push(vec![idx]);
+            self.overflow = slot;
+        } else {
+            overflow_lists[self.overflow as usize].push(idx);
+        }
+    }
+
+    fn first_enabled(
+        self,
+        rules: &[Arc<RuleWrapper>],
+        overflow_lists: &[Vec<u32>],
+        min_idx: usize,
+    ) -> Option<usize> {
+        let first = self.first as usize;
+        if first >= min_idx && !rules[first].is_disabled() {
+            return Some(first);
+        }
+        if self.overflow != NONE_IDX {
+            return overflow_lists[self.overflow as usize]
+                .iter()
+                .map(|&idx| idx as usize)
+                .find(|&idx| idx >= min_idx && !rules[idx].is_disabled());
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CidrNode {
+    children: [u32; 2],
+    first_rule: u32,
+    overflow: u32,
+}
+
+impl CidrNode {
+    const fn empty() -> Self {
+        Self {
+            children: [NONE_IDX, NONE_IDX],
+            first_rule: NONE_IDX,
+            overflow: NONE_IDX,
+        }
+    }
+}
+
+/// Compact flat binary prefix trie returning the smallest enabled matching rule index.
+#[derive(Debug, Default)]
+struct IpCidrTrie {
+    nodes: Vec<CidrNode>,
+    overflow: Vec<Vec<u32>>,
+}
+
+impl IpCidrTrie {
+    fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    fn insert_v4(&mut self, addr: u32, bits: u8, rule_idx: u32) {
+        if self.nodes.is_empty() {
+            self.nodes.push(CidrNode::empty());
+        }
+        let mut node = 0usize;
+        for shift in (32 - u32::from(bits)..32).rev() {
+            let bit = ((addr >> shift) & 1) as usize;
+            let next = self.nodes[node].children[bit];
+            if next == NONE_IDX {
+                let created = self.nodes.len() as u32;
+                self.nodes.push(CidrNode::empty());
+                self.nodes[node].children[bit] = created;
+                node = created as usize;
+            } else {
+                node = next as usize;
+            }
+        }
+        self.push_rule(node, rule_idx);
+    }
+
+    fn insert_v6(&mut self, addr: u128, bits: u8, rule_idx: u32) {
+        if self.nodes.is_empty() {
+            self.nodes.push(CidrNode::empty());
+        }
+        let mut node = 0usize;
+        for shift in (128 - u32::from(bits)..128).rev() {
+            let bit = ((addr >> shift) & 1) as usize;
+            let next = self.nodes[node].children[bit];
+            if next == NONE_IDX {
+                let created = self.nodes.len() as u32;
+                self.nodes.push(CidrNode::empty());
+                self.nodes[node].children[bit] = created;
+                node = created as usize;
+            } else {
+                node = next as usize;
+            }
+        }
+        self.push_rule(node, rule_idx);
+    }
+
+    fn push_rule(&mut self, node: usize, rule_idx: u32) {
+        if self.nodes[node].first_rule == NONE_IDX {
+            self.nodes[node].first_rule = rule_idx;
+        } else if self.nodes[node].overflow == NONE_IDX {
+            let slot = self.overflow.len() as u32;
+            self.overflow.push(vec![rule_idx]);
+            self.nodes[node].overflow = slot;
+        } else {
+            self.overflow[self.nodes[node].overflow as usize].push(rule_idx);
+        }
+    }
+
+    fn best_on_node(
+        &self,
+        node: usize,
+        rules: &[Arc<RuleWrapper>],
+        min_idx: usize,
+        best: &mut Option<usize>,
+    ) {
+        let first = self.nodes[node].first_rule;
+        if first == NONE_IDX {
+            return;
+        }
+        let first = first as usize;
+        if first >= min_idx && !rules[first].is_disabled() {
+            *best = Some(best.map_or(first, |prev| prev.min(first)));
+            return;
+        }
+        let ov = self.nodes[node].overflow;
+        if ov != NONE_IDX {
+            for &idx in &self.overflow[ov as usize] {
+                let idx = idx as usize;
+                if idx >= min_idx && !rules[idx].is_disabled() {
+                    *best = Some(best.map_or(idx, |prev| prev.min(idx)));
+                    break;
+                }
+            }
+        }
+    }
+
+    fn match_v4(&self, addr: u32, rules: &[Arc<RuleWrapper>], min_idx: usize) -> Option<usize> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let mut best = None;
+        let mut node = 0usize;
+        self.best_on_node(node, rules, min_idx, &mut best);
+        for shift in (0..32).rev() {
+            let bit = ((addr >> shift) & 1) as usize;
+            let next = self.nodes[node].children[bit];
+            if next == NONE_IDX {
+                break;
+            }
+            node = next as usize;
+            self.best_on_node(node, rules, min_idx, &mut best);
+        }
+        best
+    }
+
+    fn match_v6(&self, addr: u128, rules: &[Arc<RuleWrapper>], min_idx: usize) -> Option<usize> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let mut best = None;
+        let mut node = 0usize;
+        self.best_on_node(node, rules, min_idx, &mut best);
+        for shift in (0..128).rev() {
+            let bit = ((addr >> shift) & 1) as usize;
+            let next = self.nodes[node].children[bit];
+            if next == NONE_IDX {
+                break;
+            }
+            node = next as usize;
+            self.best_on_node(node, rules, min_idx, &mut best);
+        }
+        best
+    }
+}
+
+/// Compiled rule table preserving exact rule priority and `GET /rules` hit/miss counters.
+#[derive(Debug)]
+pub struct CompiledRuleTable {
+    rules: Vec<Arc<RuleWrapper>>,
+    indexed: bool,
+    domains: HashMap<Box<str>, RuleSlot>,
+    domain_suffixes: HashMap<Box<str>, RuleSlot>,
+    str_overflow: Vec<Vec<u32>>,
+    dst_cidr_v4: IpCidrTrie,
+    dst_cidr_v6: IpCidrTrie,
+    src_cidr_v4: IpCidrTrie,
+    src_cidr_v6: IpCidrTrie,
+    fallback: Vec<usize>,
+    /// Lazy suffix-sum miss counters (`len == rules.len() + 1`).
+    /// Incrementing index `k` records one miss for every enabled rule in `0..k`.
+    range_miss_count: Vec<AtomicU64>,
+    range_miss_at: Vec<AtomicU64>,
+}
+
+impl Default for CompiledRuleTable {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
+}
+
+impl CompiledRuleTable {
+    /// Compiles `rules` into an order-preserving lookup table.
+    #[must_use]
+    pub fn new(rules: Vec<Arc<RuleWrapper>>) -> Self {
+        let len = rules.len();
+        let range_miss_count: Vec<AtomicU64> = (0..=len).map(|_| AtomicU64::new(0)).collect();
+        let range_miss_at: Vec<AtomicU64> = (0..=len).map(|_| AtomicU64::new(0)).collect();
+
+        let mut domain_count = 0usize;
+        let mut suffix_count = 0usize;
+        let mut cidr_count = 0usize;
+        for rule in &rules {
+            match rule.unwrap_inner().index_kind() {
+                Some(RuleIndexKind::Domain(_)) => domain_count += 1,
+                Some(RuleIndexKind::DomainSuffix(_)) => suffix_count += 1,
+                Some(RuleIndexKind::IpCidrNoResolve { .. }) => cidr_count += 1,
+                None => {}
+            }
+        }
+        let indexable_count = domain_count + suffix_count + cidr_count;
+
+        if indexable_count < INDEX_THRESHOLD || len > u32::MAX as usize {
+            return Self {
+                rules,
+                indexed: false,
+                domains: HashMap::new(),
+                domain_suffixes: HashMap::new(),
+                str_overflow: Vec::new(),
+                dst_cidr_v4: IpCidrTrie::default(),
+                dst_cidr_v6: IpCidrTrie::default(),
+                src_cidr_v4: IpCidrTrie::default(),
+                src_cidr_v6: IpCidrTrie::default(),
+                fallback: (0..len).collect(),
+                range_miss_count,
+                range_miss_at,
+            };
+        }
+
+        let mut domains: HashMap<Box<str>, RuleSlot> = HashMap::with_capacity(domain_count);
+        let mut domain_suffixes: HashMap<Box<str>, RuleSlot> = HashMap::with_capacity(suffix_count);
+        let mut str_overflow: Vec<Vec<u32>> = Vec::new();
+        let mut dst_cidr_v4 = IpCidrTrie::default();
+        let mut dst_cidr_v6 = IpCidrTrie::default();
+        let mut src_cidr_v4 = IpCidrTrie::default();
+        let mut src_cidr_v6 = IpCidrTrie::default();
+        let mut fallback = Vec::new();
+
+        for (idx, rule) in rules.iter().enumerate() {
+            let idx32 = idx as u32;
+            match rule.unwrap_inner().index_kind() {
+                Some(RuleIndexKind::Domain(domain)) => {
+                    insert_str_idx(&mut domains, &mut str_overflow, domain, idx32);
+                }
+                Some(RuleIndexKind::DomainSuffix(suffix)) => {
+                    insert_str_idx(&mut domain_suffixes, &mut str_overflow, suffix, idx32);
+                }
+                Some(RuleIndexKind::IpCidrNoResolve {
+                    prefix,
+                    is_source_ip,
+                }) => insert_cidr(
+                    prefix,
+                    idx32,
+                    if is_source_ip {
+                        (&mut src_cidr_v4, &mut src_cidr_v6)
+                    } else {
+                        (&mut dst_cidr_v4, &mut dst_cidr_v6)
+                    },
+                ),
+                None => fallback.push(idx),
+            }
+        }
+
+        Self {
+            rules,
+            indexed: true,
+            domains,
+            domain_suffixes,
+            str_overflow,
+            dst_cidr_v4,
+            dst_cidr_v6,
+            src_cidr_v4,
+            src_cidr_v6,
+            fallback,
+            range_miss_count,
+            range_miss_at,
+        }
+    }
+
+    #[must_use]
+    pub fn rules(&self) -> &[Arc<RuleWrapper>] {
+        &self.rules
+    }
+
+    #[must_use]
+    pub const fn is_indexed(&self) -> bool {
+        self.indexed
+    }
+
+    #[must_use]
+    pub fn fallback(&self) -> &[usize] {
+        &self.fallback
+    }
+
+    /// Finds the earliest enabled indexed rule (`>= min_idx`) matching `metadata`.
+    #[must_use]
+    pub fn first_indexed_match(&self, metadata: &Metadata, min_idx: usize) -> Option<usize> {
+        if !self.indexed {
+            return None;
+        }
+        let mut best: Option<usize> = None;
+
+        if !self.domains.is_empty() || !self.domain_suffixes.is_empty() {
+            let host = metadata.rule_host();
+            let mut stack_buf = [0u8; 256];
+            let owned;
+            let lower: &str = if host.bytes().all(|b| !b.is_ascii_uppercase()) {
+                host
+            } else if host.len() <= stack_buf.len() {
+                for (dst, &src) in stack_buf[..host.len()].iter_mut().zip(host.as_bytes()) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                std::str::from_utf8(&stack_buf[..host.len()])
+                    .expect("ASCII lowercase preserves UTF-8")
+            } else {
+                owned = host.to_ascii_lowercase();
+                &owned
+            };
+
+            if let Some(&slot) = self.domains.get(lower)
+                && let Some(idx) = slot.first_enabled(&self.rules, &self.str_overflow, min_idx)
+            {
+                best = Some(idx);
+            }
+
+            if !self.domain_suffixes.is_empty() && !lower.is_empty() {
+                if let Some(&slot) = self.domain_suffixes.get(lower)
+                    && let Some(idx) = slot.first_enabled(&self.rules, &self.str_overflow, min_idx)
+                {
+                    best = Some(best.map_or(idx, |prev| prev.min(idx)));
+                }
+                let bytes = lower.as_bytes();
+                for (pos, &b) in bytes.iter().enumerate() {
+                    if b == b'.' && pos + 1 < bytes.len() {
+                        let suffix = &lower[pos + 1..];
+                        if let Some(&slot) = self.domain_suffixes.get(suffix)
+                            && let Some(idx) =
+                                slot.first_enabled(&self.rules, &self.str_overflow, min_idx)
+                        {
+                            best = Some(best.map_or(idx, |prev| prev.min(idx)));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(dst_ip) = metadata.dst_ip
+            && let Some(idx) = self.first_dst_ip_match(dst_ip, min_idx)
+        {
+            best = Some(best.map_or(idx, |prev| prev.min(idx)));
+        }
+
+        if let Some(src_ip) = metadata.src_ip
+            && let Some(idx) = match_ip_trie(
+                src_ip,
+                &self.src_cidr_v4,
+                &self.src_cidr_v6,
+                &self.rules,
+                min_idx,
+            )
+        {
+            best = Some(best.map_or(idx, |prev| prev.min(idx)));
+        }
+
+        best
+    }
+
+    /// Queries the `no-resolve` destination IP-CIDR index for `ip` at index `>= min_idx`.
+    #[must_use]
+    pub fn first_dst_ip_match(&self, ip: IpAddr, min_idx: usize) -> Option<usize> {
+        if !self.indexed {
+            return None;
+        }
+        match_ip_trie(
+            ip,
+            &self.dst_cidr_v4,
+            &self.dst_cidr_v6,
+            &self.rules,
+            min_idx,
+        )
+    }
+
+    /// Records one miss for every enabled rule in `0..end_exclusive` in O(1) time.
+    pub fn record_prefix_misses(&self, end_exclusive: usize, now: u64) {
+        if end_exclusive == 0 {
+            return;
+        }
+        let slot = end_exclusive.min(self.rules.len());
+        self.range_miss_at[slot].fetch_max(now, Ordering::Relaxed);
+        self.range_miss_count[slot].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Materializes all pending O(1) prefix misses into each `RuleWrapper`.
+    pub fn flush_pending_misses(&self) {
+        let len = self.rules.len();
+        let mut suffix_count = 0u64;
+        let mut suffix_at = 0u64;
+        for i in (0..=len).rev() {
+            if i < len && suffix_count > 0 && !self.rules[i].is_disabled() {
+                self.rules[i].add_misses(suffix_count, suffix_at);
+            }
+            let c = self.range_miss_count[i].swap(0, Ordering::Relaxed);
+            if c > 0 {
+                suffix_count = suffix_count.saturating_add(c);
+                let at = self.range_miss_at[i].swap(0, Ordering::Relaxed);
+                suffix_at = suffix_at.max(at);
+            }
+        }
+    }
+
+    /// Flushes pending misses before mutating rule disable flags so disabled rules
+    /// never lose prior misses or receive subsequent ones.
+    pub fn set_rules_disabled(&self, updates: &HashMap<usize, bool>) {
+        self.flush_pending_misses();
+        for (&idx, &disabled) in updates {
+            if let Some(rule) = self.rules.get(idx) {
+                rule.set_disabled(disabled);
+            }
+        }
+    }
+}
+
+fn insert_str_idx(
+    map: &mut HashMap<Box<str>, RuleSlot>,
+    overflow: &mut Vec<Vec<u32>>,
+    key: &str,
+    idx: u32,
+) {
+    if let Some(existing) = map.get_mut(key) {
+        existing.push(idx, overflow);
+    } else {
+        map.insert(Box::from(key), RuleSlot::single(idx));
+    }
+}
+
+fn insert_cidr(prefix: IpPrefix, idx: u32, (v4, v6): (&mut IpCidrTrie, &mut IpCidrTrie)) {
+    match prefix.addr() {
+        IpAddr::V4(ip) => v4.insert_v4(u32::from(ip), prefix.bits(), idx),
+        IpAddr::V6(ip) => v6.insert_v6(u128::from(ip), prefix.bits(), idx),
+    }
+}
+
+fn match_ip_trie(
+    ip: IpAddr,
+    v4: &IpCidrTrie,
+    v6: &IpCidrTrie,
+    rules: &[Arc<RuleWrapper>],
+    min_idx: usize,
+) -> Option<usize> {
+    match ip {
+        IpAddr::V4(addr) if !v4.is_empty() => v4.match_v4(u32::from(addr), rules, min_idx),
+        IpAddr::V6(addr) if !v6.is_empty() => v6.match_v6(u128::from(addr), rules, min_idx),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::sync::Arc;
+
+    use mahoro_common::metadata::Metadata;
+
+    use super::CompiledRuleTable;
+    use crate::rule::parser::parse_rule_line;
+    use crate::rule::{RuleMatchHelper, RuleWrapper};
+
+    fn build_table(lines: &[&str]) -> CompiledRuleTable {
+        let wrapped: Vec<Arc<RuleWrapper>> = lines
+            .iter()
+            .map(|line| Arc::new(RuleWrapper::new(parse_rule_line(line, None).unwrap())))
+            .collect();
+        CompiledRuleTable::new(wrapped)
+    }
+
+    #[test]
+    fn indexed_lookup_matches_linear_priority_and_respects_disabled_flags() {
+        let mut lines: Vec<String> = (0..20)
+            .map(|i| format!("DOMAIN-SUFFIX,s{i}.example.test,PROXY-{i}"))
+            .collect();
+        lines.push("DOMAIN,exact.example.test,EXACT-1".to_owned());
+        lines.push("DOMAIN-SUFFIX,example.test,BROAD-SUFFIX".to_owned());
+        lines.push("DOMAIN,exact.example.test,EXACT-2".to_owned());
+        lines.push("IP-CIDR,198.51.100.0/24,CIDR-V4,no-resolve".to_owned());
+        lines.push("IP-CIDR6,2001:db8::/32,CIDR-V6,no-resolve".to_owned());
+        lines.push("SRC-IP-CIDR,10.0.0.0/8,SRC-LAN".to_owned());
+        lines.push("MATCH,DIRECT".to_owned());
+
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let table = build_table(&refs);
+        assert!(table.is_indexed());
+
+        // Uppercase exact domain hits EXACT-1 (idx 20), before BROAD-SUFFIX (idx 21) and EXACT-2 (idx 22).
+        let meta = Metadata {
+            host: "EXACT.EXAMPLE.TEST".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(table.first_indexed_match(&meta, 0), Some(20));
+
+        // Disabling idx 20 shifts the winning match to BROAD-SUFFIX (idx 21).
+        table.set_rules_disabled(&HashMap::from([(20, true)]));
+        assert_eq!(table.first_indexed_match(&meta, 0), Some(21));
+
+        // Disabling idx 21 shifts the winning match to EXACT-2 (idx 22).
+        table.set_rules_disabled(&HashMap::from([(21, true)]));
+        assert_eq!(table.first_indexed_match(&meta, 0), Some(22));
+
+        // IPv4 and IPv6 no-resolve CIDRs match exact indices.
+        let ip4 = Metadata {
+            dst_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))),
+            ..Default::default()
+        };
+        assert_eq!(table.first_indexed_match(&ip4, 0), Some(23));
+
+        let ip6 = Metadata {
+            dst_ip: Some(IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap())),
+            ..Default::default()
+        };
+        assert_eq!(table.first_indexed_match(&ip6, 0), Some(24));
+
+        // SRC-IP-CIDR matches source IP.
+        let src = Metadata {
+            src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))),
+            ..Default::default()
+        };
+        assert_eq!(table.first_indexed_match(&src, 0), Some(25));
+
+        // Non-matching host returns None so fallback MATCH takes over.
+        let miss = Metadata {
+            host: "other.invalid".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(table.first_indexed_match(&miss, 0), None);
+        assert_eq!(table.fallback(), &[26]);
+    }
+
+    #[test]
+    fn lazy_prefix_misses_match_linear_counters_across_disable_changes() {
+        let mut lines: Vec<String> = (0..18)
+            .map(|i| format!("DOMAIN,d{i}.test,DIRECT"))
+            .collect();
+        lines.push("MATCH,DIRECT".to_owned());
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let table = build_table(&refs);
+
+        // First match hits rule 5 at t=100 -> rules 0..5 miss once at 100.
+        table.record_prefix_misses(5, 100);
+        table.rules()[5].record_hit_at(100);
+
+        // Disable rule 2 (must flush prior miss to rule 2 first!).
+        table.set_rules_disabled(&HashMap::from([(2, true)]));
+
+        // Second match hits rule 18 at t=200 -> enabled rules in 0..18 miss once at 200 (rule 2 skipped!).
+        table.record_prefix_misses(18, 200);
+        table.rules()[18].record_hit_at(200);
+
+        table.flush_pending_misses();
+
+        assert_eq!(table.rules()[0].miss_count(), 2);
+        assert_eq!(table.rules()[0].miss_at(), 200);
+        assert_eq!(table.rules()[2].miss_count(), 1);
+        assert_eq!(table.rules()[2].miss_at(), 100);
+        assert_eq!(table.rules()[5].hit_count(), 1);
+        assert_eq!(table.rules()[5].miss_count(), 1);
+        assert_eq!(table.rules()[5].miss_at(), 200);
+        assert_eq!(table.rules()[10].miss_count(), 1);
+        assert_eq!(table.rules()[10].miss_at(), 200);
+        assert_eq!(table.rules()[18].hit_count(), 1);
+        assert_eq!(table.rules()[18].miss_count(), 0);
+    }
+
+    #[test]
+    fn leading_dot_suffix_stays_in_fallback_and_matches_exact_semantics() {
+        let mut lines: Vec<String> = (0..18)
+            .map(|i| format!("DOMAIN,d{i}.test,DIRECT"))
+            .collect();
+        lines.push("DOMAIN-SUFFIX,.example.test,DOT".to_owned());
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let table = build_table(&refs);
+        assert_eq!(table.fallback(), &[18]);
+
+        let mut helper = RuleMatchHelper::default();
+        let mut m1 = Metadata {
+            host: "a.example.test".to_owned(),
+            ..Default::default()
+        };
+        assert!(
+            !table.rules()[18]
+                .unwrap_inner()
+                .matches(&mut m1, &mut helper)
+                .0
+        );
+        let mut m2 = Metadata {
+            host: ".example.test".to_owned(),
+            ..Default::default()
+        };
+        assert!(
+            table.rules()[18]
+                .unwrap_inner()
+                .matches(&mut m2, &mut helper)
+                .0
+        );
+    }
+}

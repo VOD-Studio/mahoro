@@ -883,9 +883,15 @@ impl mkcp::Datagram for DatagramRelay {
     }
 }
 
-struct DirectStream {
+pub(crate) struct DirectStream {
     _registration: LoopbackRegistration<SocketAddr>,
     stream: TcpConnection,
+}
+
+impl DirectStream {
+    pub(crate) fn as_tcp_stream(&self) -> Option<&tokio::net::TcpStream> {
+        self.stream.as_tcp_stream()
+    }
 }
 
 impl AsyncRead for DirectStream {

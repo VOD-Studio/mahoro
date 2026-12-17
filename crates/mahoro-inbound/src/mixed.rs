@@ -86,7 +86,17 @@ pub async fn handle_mixed_conn(
     auth: Option<&AuthStore>,
     tunnel: Arc<Tunnel>,
 ) -> io::Result<()> {
-    handle_mixed_route(stream, peer, local, name.into(), auth, tunnel).await
+    let _ = stream.set_nodelay(true);
+    let mut first = [0u8; 1];
+    if stream.peek(&mut first).await? == 0 {
+        return Ok(());
+    }
+    let route = ProxyRoute::from(name);
+    match first[0] {
+        socks4::VERSION => handle_socks4_conn(stream, peer, local, route, auth, tunnel).await,
+        socks5::VERSION => handle_socks5_conn(stream, peer, local, route, auth, tunnel).await,
+        _ => handle_http_route(stream, peer, local, route, auth, tunnel).await,
+    }
 }
 
 /// Detects the protocol on a plain or TLS stream and applies the named listener's routing overrides.

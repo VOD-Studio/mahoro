@@ -45,6 +45,9 @@ pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {
     fn is_terminal(&self) -> bool {
         false
     }
+    fn as_tcp_stream(&self) -> Option<&tokio::net::TcpStream> {
+        None
+    }
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncStream for T {
@@ -87,6 +90,23 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncStream for T {
             || stream
                 .downcast_ref::<StreamWithPeer>()
                 .is_some_and(|stream| stream.stream.as_ref().is_terminal())
+    }
+
+    fn as_tcp_stream(&self) -> Option<&tokio::net::TcpStream> {
+        let stream = self as &dyn Any;
+        if let Some(tcp) = stream.downcast_ref::<TcpConnection>() {
+            return tcp.as_tcp_stream();
+        }
+        if let Some(direct) = stream.downcast_ref::<crate::outbound::DirectStream>() {
+            return direct.as_tcp_stream();
+        }
+        if let Some(tcp) = stream.downcast_ref::<tokio::net::TcpStream>() {
+            return Some(tcp);
+        }
+        stream
+            .downcast_ref::<StreamWithPeer>()
+            .filter(|stream| !stream.pending_handshake)
+            .and_then(|stream| stream.stream.as_ref().as_tcp_stream())
     }
 }
 

@@ -5,7 +5,9 @@ pub(crate) mod forward;
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -20,8 +22,8 @@ use hyper_util::rt::TokioIo;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_net::auth::AuthStore;
-use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional};
+use tokio::net::{TcpListener, TcpStream};
 
 use forward::{Body, ForwardClient, set_destination};
 
@@ -229,7 +231,27 @@ impl Proxy<'_> {
         let upgrade = hyper::upgrade::on(&mut request);
         tokio::spawn(async move {
             if let Ok(stream) = upgrade.await {
-                let _ = tunnel.handle_tcp(TokioIo::new(stream), metadata).await;
+                match stream.downcast::<TokioIo<TcpStream>>() {
+                    Ok(parts) if parts.read_buf.is_empty() => {
+                        let _ = tunnel
+                            .handle_tcp_stream(parts.io.into_inner(), metadata)
+                            .await;
+                    }
+                    Ok(parts) => {
+                        let _ = tunnel
+                            .handle_tcp(
+                                PrefixedStream {
+                                    prefix: parts.read_buf,
+                                    inner: parts.io.into_inner(),
+                                },
+                                metadata,
+                            )
+                            .await;
+                    }
+                    Err(stream) => {
+                        let _ = tunnel.handle_tcp(TokioIo::new(stream), metadata).await;
+                    }
+                }
             }
         });
         let mut response = empty_response(request.version(), StatusCode::OK);
@@ -237,6 +259,45 @@ impl Proxy<'_> {
             .extensions_mut()
             .insert(ReasonPhrase::from_static(b"Connection established"));
         response
+    }
+}
+
+struct PrefixedStream<IO> {
+    prefix: hyper::body::Bytes,
+    inner: IO,
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for PrefixedStream<IO> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.prefix.is_empty() {
+            let n = buf.remaining().min(self.prefix.len());
+            let head = self.prefix.split_to(n);
+            buf.put_slice(&head);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<IO> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 

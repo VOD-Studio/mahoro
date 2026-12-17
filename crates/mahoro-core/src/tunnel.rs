@@ -36,10 +36,13 @@ use mahoro_outbound::adapter::{
 use mahoro_outbound::outbound::DirectAdapter;
 use mahoro_rules::rule::logic::SubRulesMap;
 use mahoro_rules::rule::parser::parse_rule_line;
-use mahoro_rules::rule::{Rule, RuleMatchHelper, RuleRef, RuleWrapper};
+use mahoro_rules::rule::{
+    CompiledRuleTable, Rule, RuleMatchHelper, RuleRef, RuleWrapper, now_unix_secs,
+};
 use mahoro_transport::tlsmirror::enrollment;
 use serde::Serialize;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::cache::CacheStore;
@@ -75,10 +78,11 @@ fn rule_time(timestamp: u64) -> chrono::DateTime<chrono::Local> {
         .with_timezone(&chrono::Local)
 }
 
+// Aligned to 4 × Shadowsocks AEAD max chunk (0x3fff = 16,383 bytes) to avoid tiny tail chunks.
 const RELAY_BUF_SIZE: usize = if cfg!(feature = "low-memory") {
-    16 * 1024
+    0x3fff
 } else {
-    32 * 1024
+    4 * 0x3fff
 };
 const FIRST_PAYLOAD_TIMEOUT: Duration = Duration::from_millis(200);
 const FIRST_PAYLOAD_LIMIT: usize = 4096;
@@ -180,7 +184,7 @@ pub struct Tunnel {
     find_process_mode: AtomicU8,
     sniffer_enabled: AtomicBool,
     sniffer: Sniffer,
-    rules: RwLock<Vec<Arc<RuleWrapper>>>,
+    rules: RwLock<Arc<CompiledRuleTable>>,
     sub_rules: SubRulesMap,
     geo: Option<Arc<GeoRuntime>>,
     rule_providers: RuleProviders,
@@ -276,7 +280,7 @@ impl Tunnel {
             find_process_mode: AtomicU8::new(FindProcessMode::Strict as u8),
             sniffer_enabled: AtomicBool::new(false),
             sniffer: Sniffer::default(),
-            rules: RwLock::new(Vec::new()),
+            rules: RwLock::new(Arc::new(CompiledRuleTable::default())),
             geo: None,
             rule_providers: RuleProviders::new(),
             rule_provider_updates: watch::Sender::new(()),
@@ -1005,8 +1009,9 @@ impl Tunnel {
 
     /// Replaces the active rule table atomically.
     pub fn update_rules(&self, rules: Vec<Arc<RuleWrapper>>) {
+        let compiled = Arc::new(CompiledRuleTable::new(rules));
         if let Ok(mut guard) = self.rules.write() {
-            *guard = rules;
+            *guard = compiled;
         }
     }
 
@@ -1089,7 +1094,9 @@ impl Tunnel {
         let Ok(guard) = self.rules.read() else {
             return Vec::new();
         };
+        guard.flush_pending_misses();
         guard
+            .rules()
             .iter()
             .enumerate()
             .map(|(index, rw)| RuleInfo {
@@ -1122,11 +1129,7 @@ impl Tunnel {
     /// Toggles disabled state on specific rule indices (`PATCH /rules/disable`).
     pub fn set_rules_disabled(&self, updates: &HashMap<usize, bool>) {
         if let Ok(guard) = self.rules.read() {
-            for (&idx, &disabled) in updates {
-                if let Some(rule) = guard.get(idx) {
-                    rule.set_disabled(disabled);
-                }
-            }
+            guard.set_rules_disabled(updates);
         }
     }
 
@@ -1292,20 +1295,13 @@ impl Tunnel {
                         )
                         .await
                     } else {
-                        let rules = self
+                        let table = self
                             .rules
                             .read()
-                            .map(|rules| rules.clone())
+                            .map(|rules| Arc::clone(&rules))
                             .unwrap_or_default();
-                        self.match_rule_list(
-                            metadata,
-                            rules
-                                .iter()
-                                .filter(|rule| !rule.is_disabled())
-                                .map(|rule| (rule.unwrap_inner(), Some(rule.as_ref()))),
-                            &mut process_pending,
-                        )
-                        .await
+                        self.match_compiled_rules(metadata, &table, &mut process_pending)
+                            .await
                     };
                     let Some(matched) = matched else {
                         return MatchOutcome {
@@ -1331,12 +1327,155 @@ impl Tunnel {
         }
     }
 
+    async fn match_compiled_rules(
+        &self,
+        metadata: &mut Metadata,
+        table: &CompiledRuleTable,
+        process_pending: &mut bool,
+    ) -> Option<MatchOutcome> {
+        let rules = table.rules();
+        if rules.is_empty() {
+            return None;
+        }
+        let now = now_unix_secs();
+        if !table.is_indexed() {
+            return self
+                .match_rule_list(
+                    metadata,
+                    rules
+                        .iter()
+                        .filter(|rule| !rule.is_disabled())
+                        .map(|rule| (rule.unwrap_inner(), Some(rule.as_ref()))),
+                    process_pending,
+                )
+                .await;
+        }
+
+        let fallback = table.fallback();
+        let mut resolution = None;
+        let mut start_idx = 0usize;
+        let mut fb_pos = 0usize;
+        let mut used_direct_misses = false;
+
+        let record_misses = |from: usize, to: usize, direct: bool| {
+            if !direct && from == 0 {
+                table.record_prefix_misses(to, now);
+            } else {
+                for rule in &rules[from..to] {
+                    if !rule.is_disabled() {
+                        rule.add_misses(1, now);
+                    }
+                }
+            }
+        };
+
+        while start_idx < rules.len() {
+            let mut best_indexed = table.first_indexed_match(metadata, start_idx);
+            while fb_pos < fallback.len() && fallback[fb_pos] < start_idx {
+                fb_pos += 1;
+            }
+
+            let mut winner: Option<(usize, String)> = None;
+            while let Some(&idx) = fallback.get(fb_pos) {
+                if best_indexed.is_some_and(|best| idx >= best) {
+                    break;
+                }
+                fb_pos += 1;
+                let wrapper = &rules[idx];
+                if wrapper.is_disabled() {
+                    continue;
+                }
+                let had_dst_ip = metadata.dst_ip.is_some();
+                let (matched, adapter_name) = loop {
+                    let (matched, adapter, lookup) = self.evaluate_rule(
+                        wrapper.unwrap_inner(),
+                        metadata,
+                        resolution,
+                        *process_pending,
+                    );
+                    match lookup {
+                        Some(RuleLookup::Destination) => {
+                            let ip = self
+                                .resolver
+                                .resolve_real_ip(&metadata.host)
+                                .await
+                                .ok()
+                                .and_then(|result| result.choose_ip(IpFamily::V4));
+                            resolution = Some(ip);
+                        }
+                        Some(RuleLookup::Process) => {
+                            *process_pending = false;
+                            find_process(metadata).await;
+                        }
+                        None => break (matched, adapter),
+                    }
+                };
+                if matched {
+                    winner = Some((idx, adapter_name));
+                    break;
+                }
+                if !had_dst_ip
+                    && let Some(ip) = metadata.dst_ip
+                    && let Some(ip_hit) = table.first_dst_ip_match(ip, idx + 1)
+                {
+                    best_indexed = Some(best_indexed.map_or(ip_hit, |prev| prev.min(ip_hit)));
+                }
+            }
+
+            if winner.is_none()
+                && let Some(idx) = best_indexed
+            {
+                winner = Some((idx, rules[idx].adapter().to_owned()));
+            }
+
+            let Some((win_idx, adapter_name)) = winner else {
+                record_misses(start_idx, rules.len(), used_direct_misses);
+                return None;
+            };
+
+            record_misses(start_idx, win_idx, used_direct_misses);
+            rules[win_idx].record_hit_at(now);
+
+            if let Some(adapter) = self.get_proxy(&adapter_name) {
+                let adapter = match find_proxy_in_chain(
+                    Arc::clone(&adapter),
+                    metadata,
+                    &[ProxyType::Pass, ProxyType::Rematch],
+                ) {
+                    Some(action) if action.proxy_type() == ProxyType::Pass => {
+                        used_direct_misses = true;
+                        start_idx = win_idx + 1;
+                        continue;
+                    }
+                    Some(action) => action,
+                    None if metadata.network == Network::Udp && !adapter.support_udp() => {
+                        used_direct_misses = true;
+                        start_idx = win_idx + 1;
+                        continue;
+                    }
+                    None => adapter,
+                };
+                let rule = rules[win_idx].unwrap_inner();
+                return Some(MatchOutcome {
+                    adapter,
+                    rule_name: rule.rule_type().as_str().to_string(),
+                    rule_payload: rule.payload().to_string(),
+                });
+            }
+
+            used_direct_misses = true;
+            start_idx = win_idx + 1;
+        }
+        None
+    }
+
     async fn match_rule_list<'a>(
         &self,
         metadata: &mut Metadata,
         rules: impl Iterator<Item = (&'a RuleRef, Option<&'a RuleWrapper>)>,
         process_pending: &mut bool,
     ) -> Option<MatchOutcome> {
+        let now = now_unix_secs();
         let mut resolution = None;
         for (rule, wrapper) in rules {
             let (matched, adapter_name) = loop {
@@ -1360,7 +1499,7 @@ impl Tunnel {
                 }
             };
             if let Some(wrapper) = wrapper {
-                wrapper.record_match(matched);
+                wrapper.record_match_at(matched, now);
             }
             if matched && let Some(adapter) = self.get_proxy(&adapter_name) {
                 let adapter = match find_proxy_in_chain(
@@ -1476,7 +1615,30 @@ impl Tunnel {
 
     /// Handles an accepted inbound TCP connection: optional SNI sniffing, rule matching,
     /// outbound dialing, live statistics registration, and cancellable bidirectional relay.
-    pub async fn handle_tcp<S>(&self, mut inbound: S, mut metadata: Metadata) -> io::Result<()>
+    pub async fn handle_tcp<S>(&self, inbound: S, metadata: Metadata) -> io::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        self.handle_tcp_inner(inbound, metadata, |_| None).await
+    }
+
+    /// Handles an accepted raw [`TcpStream`], enabling zero-copy kernel `splice(2)` when
+    /// relaying to a direct TCP outbound on Linux/Android.
+    pub async fn handle_tcp_stream(
+        &self,
+        inbound: TcpStream,
+        metadata: Metadata,
+    ) -> io::Result<()> {
+        self.handle_tcp_inner(inbound, metadata, |stream| Some(stream))
+            .await
+    }
+
+    async fn handle_tcp_inner<S>(
+        &self,
+        mut inbound: S,
+        mut metadata: Metadata,
+        as_tcp: fn(&S) -> Option<&TcpStream>,
+    ) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
@@ -1630,6 +1792,22 @@ impl Tunnel {
         tracker.set_on_close(move || {
             cancel_hook.notify_one();
         });
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let (Some(in_tcp), Some(out_tcp)) = (as_tcp(&inbound), outbound.as_ref().as_tcp_stream())
+        {
+            return mahoro_net::splice::splice_bidirectional(
+                in_tcp,
+                out_tcp,
+                &relay_prefix,
+                |n| tracker.record_upload(n as i64),
+                |n| tracker.record_download(n as i64),
+                &cancel,
+            )
+            .await;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = as_tcp;
 
         relay_bidirectional(inbound, outbound, relay_prefix, &tracker, &cancel).await
     }
@@ -1860,10 +2038,127 @@ impl DnsDatagram for DnsRouteDatagram {
     }
 }
 
+struct CopyDir {
+    buf: PooledBuffer,
+    prefix: Vec<u8>,
+    prefix_pos: usize,
+    pos: usize,
+    cap: usize,
+    read_done: bool,
+    need_flush: bool,
+    shutdown_done: bool,
+}
+
+impl CopyDir {
+    fn new(prefix: Vec<u8>) -> Self {
+        Self {
+            buf: PooledBuffer::new(RELAY_BUF_SIZE),
+            prefix,
+            prefix_pos: 0,
+            pos: 0,
+            cap: 0,
+            read_done: false,
+            need_flush: false,
+            shutdown_done: false,
+        }
+    }
+
+    fn poll_copy<R, W>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        rd: &mut R,
+        wr: &mut W,
+        mut on_bytes: impl FnMut(usize),
+    ) -> std::task::Poll<io::Result<()>>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        use std::pin::Pin;
+        use std::task::{Poll, ready};
+
+        const MAX_ITERS_PER_POLL: usize = 16;
+        let mut iters = 0usize;
+
+        while self.prefix_pos < self.prefix.len() {
+            let n = ready!(Pin::new(&mut *wr).poll_write(cx, &self.prefix[self.prefix_pos..]))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "write zero byte into writer",
+                )));
+            }
+            self.prefix_pos += n;
+            on_bytes(n);
+            self.need_flush = true;
+        }
+        if !self.prefix.is_empty() {
+            self.prefix = Vec::new();
+            self.prefix_pos = 0;
+        }
+
+        loop {
+            while self.pos < self.cap {
+                let n = ready!(Pin::new(&mut *wr).poll_write(cx, &self.buf[self.pos..self.cap]))?;
+                if n == 0 {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero byte into writer",
+                    )));
+                }
+                self.pos += n;
+                on_bytes(n);
+                self.need_flush = true;
+            }
+            self.pos = 0;
+            self.cap = 0;
+
+            if self.read_done {
+                if !self.shutdown_done {
+                    if self.need_flush {
+                        ready!(Pin::new(&mut *wr).poll_flush(cx))?;
+                        self.need_flush = false;
+                    }
+                    let _ = ready!(Pin::new(&mut *wr).poll_shutdown(cx));
+                    self.shutdown_done = true;
+                }
+                return Poll::Ready(Ok(()));
+            }
+
+            if iters >= MAX_ITERS_PER_POLL {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            iters += 1;
+
+            let mut read_buf = ReadBuf::new(&mut self.buf);
+            match Pin::new(&mut *rd).poll_read(cx, &mut read_buf) {
+                Poll::Ready(Ok(())) => {
+                    let n = read_buf.filled().len();
+                    if n == 0 {
+                        self.read_done = true;
+                    } else {
+                        self.pos = 0;
+                        self.cap = n;
+                    }
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => {
+                    if self.need_flush {
+                        ready!(Pin::new(&mut *wr).poll_flush(cx))?;
+                        self.need_flush = false;
+                    }
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
+}
+
 /// Bidirectional stream relay tracking upload/download bytes and supporting API force-close.
 async fn relay_bidirectional<A, B>(
-    a: A,
-    b: B,
+    mut a: A,
+    mut b: B,
     prefix: Vec<u8>,
     tracker: &ConnectionTracker,
     cancel: &Notify,
@@ -1872,46 +2167,37 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut a_rd, mut a_wr) = tokio::io::split(a);
-    let (mut b_rd, mut b_wr) = tokio::io::split(b);
+    let mut up = CopyDir::new(prefix);
+    let mut down = CopyDir::new(Vec::new());
+    let mut up_done = false;
+    let mut down_done = false;
 
-    let up_fut = async {
-        if !prefix.is_empty() {
-            b_wr.write_all(&prefix).await?;
-            tracker.record_upload(prefix.len() as i64);
-            b_wr.flush().await?;
+    let copy = std::future::poll_fn(|cx| {
+        use std::task::Poll;
+        if !up_done
+            && let Poll::Ready(res) =
+                up.poll_copy(cx, &mut a, &mut b, |n| tracker.record_upload(n as i64))
+        {
+            res?;
+            up_done = true;
         }
-        drop(prefix);
-        let mut buf = PooledBuffer::new(RELAY_BUF_SIZE);
-        loop {
-            let n = a_rd.read(&mut buf).await?;
-            if n == 0 {
-                let _ = b_wr.shutdown().await;
-                return Ok::<(), io::Error>(());
-            }
-            b_wr.write_all(&buf[..n]).await?;
-            tracker.record_upload(n as i64);
-            b_wr.flush().await?;
+        if !down_done
+            && let Poll::Ready(res) =
+                down.poll_copy(cx, &mut b, &mut a, |n| tracker.record_download(n as i64))
+        {
+            res?;
+            down_done = true;
         }
-    };
-
-    let down_fut = async {
-        let mut buf = PooledBuffer::new(RELAY_BUF_SIZE);
-        loop {
-            let n = b_rd.read(&mut buf).await?;
-            if n == 0 {
-                let _ = a_wr.shutdown().await;
-                return Ok::<(), io::Error>(());
-            }
-            a_wr.write_all(&buf[..n]).await?;
-            tracker.record_download(n as i64);
-            a_wr.flush().await?;
+        if up_done && down_done {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
         }
-    };
+    });
 
     tokio::select! {
         _ = cancel.notified() => Ok(()),
-        res = async { tokio::try_join!(up_fut, down_fut) } => res.map(|_| ()),
+        res = copy => res,
     }
 }
 

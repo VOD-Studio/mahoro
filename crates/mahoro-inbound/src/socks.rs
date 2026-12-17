@@ -47,7 +47,17 @@ where
     );
     meta.special_proxy = route.proxy.to_owned();
     meta.special_rules = route.rule.to_owned();
-    tunnel.handle_tcp(stream, meta).await
+    let mut slot = Some(stream);
+    if let Some(tcp) = (&mut slot as &mut dyn std::any::Any)
+        .downcast_mut::<Option<TcpStream>>()
+        .and_then(Option::take)
+    {
+        tunnel.handle_tcp_stream(tcp, meta).await
+    } else {
+        tunnel
+            .handle_tcp(slot.expect("stream still present"), meta)
+            .await
+    }
 }
 
 /// Handles a single accepted SOCKS4 / SOCKS4a connection.
@@ -74,7 +84,17 @@ where
     );
     meta.special_proxy = route.proxy.to_owned();
     meta.special_rules = route.rule.to_owned();
-    tunnel.handle_tcp(stream, meta).await
+    let mut slot = Some(stream);
+    if let Some(tcp) = (&mut slot as &mut dyn std::any::Any)
+        .downcast_mut::<Option<TcpStream>>()
+        .and_then(Option::take)
+    {
+        tunnel.handle_tcp_stream(tcp, meta).await
+    } else {
+        tunnel
+            .handle_tcp(slot.expect("stream still present"), meta)
+            .await
+    }
 }
 
 pub(crate) fn socks_addr_to_metadata(

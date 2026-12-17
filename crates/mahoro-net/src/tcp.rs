@@ -57,6 +57,16 @@ impl TcpConnection {
         false
     }
 
+    /// Returns the underlying Tokio [`TcpStream`] once any deferred Fast Open handshake is done.
+    #[must_use]
+    pub fn as_tcp_stream(&self) -> Option<&TcpStream> {
+        if self.needs_handshake() {
+            None
+        } else {
+            Some(&self.stream)
+        }
+    }
+
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn send_first(&mut self, data: &[u8]) -> io::Result<usize> {
         self.deferred = false;
