@@ -1315,9 +1315,16 @@ impl ConfigRuntime for Executor {
 }
 
 fn core_asset_base() -> String {
-    let os = crate::platform_os();
-    let target = env!("MAHORO_TARGET");
-    let arch = match crate::platform_arch() {
+    update_asset_base(
+        crate::platform_os(),
+        crate::platform_arch(),
+        env!("MAHORO_TARGET"),
+        cfg!(feature = "low-memory"),
+    )
+}
+
+fn update_asset_base(os: &str, arch: &str, target: &str, low_memory: bool) -> String {
+    let arch = match arch {
         "amd64" if os != "android" => "amd64-v1",
         "arm64" if os == "android" => "arm64-v8",
         "arm" if target.starts_with("armv7") => "armv7",
@@ -1327,7 +1334,15 @@ fn core_asset_base() -> String {
         "mips" => "mips-softfloat",
         arch => arch,
     };
-    format!("mahoro-{os}-{arch}")
+    // Keep musl and router builds on their installed variant after /upgrade.
+    let mut base = format!("mahoro-{os}-{arch}");
+    if os == "linux" && target.contains("-musl") {
+        base.push_str("-musl");
+        if low_memory {
+            base.push_str("-low-memory");
+        }
+    }
+    base
 }
 
 pub(crate) fn read_reload_path(home: &Path, path: &Path) -> Result<Vec<u8>, String> {
@@ -1391,6 +1406,87 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::sync::mpsc;
+
+    #[test]
+    fn update_selects_the_installed_release_variant() {
+        for (os, arch, target, low_memory, expected) in [
+            (
+                "linux",
+                "amd64",
+                "x86_64-unknown-linux-gnu",
+                false,
+                "linux-amd64-v1",
+            ),
+            (
+                "linux",
+                "amd64",
+                "x86_64-unknown-linux-musl",
+                false,
+                "linux-amd64-v1-musl",
+            ),
+            (
+                "linux",
+                "arm64",
+                "aarch64-unknown-linux-gnu",
+                false,
+                "linux-arm64",
+            ),
+            (
+                "linux",
+                "arm64",
+                "aarch64-unknown-linux-musl",
+                false,
+                "linux-arm64-musl",
+            ),
+            (
+                "linux",
+                "arm",
+                "armv7-unknown-linux-musleabihf",
+                true,
+                "linux-armv7-musl-low-memory",
+            ),
+            (
+                "linux",
+                "riscv64",
+                "riscv64gc-unknown-linux-musl",
+                true,
+                "linux-riscv64-musl-low-memory",
+            ),
+            (
+                "darwin",
+                "amd64",
+                "x86_64-apple-darwin",
+                false,
+                "darwin-amd64-v1",
+            ),
+            (
+                "darwin",
+                "arm64",
+                "aarch64-apple-darwin",
+                false,
+                "darwin-arm64",
+            ),
+            (
+                "windows",
+                "amd64",
+                "x86_64-pc-windows-msvc",
+                false,
+                "windows-amd64-v1",
+            ),
+            (
+                "windows",
+                "arm64",
+                "aarch64-pc-windows-msvc",
+                false,
+                "windows-arm64",
+            ),
+        ] {
+            assert_eq!(
+                update_asset_base(os, arch, target, low_memory),
+                format!("mahoro-{expected}")
+            );
+        }
+    }
 
     #[tokio::test]
     async fn fresh_geo_data_refreshes_on_each_scheduled_tick() {
