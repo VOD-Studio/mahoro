@@ -4,6 +4,8 @@ mod configs;
 mod dns;
 mod doh;
 mod logging;
+#[cfg(feature = "mitm")]
+mod mitm;
 mod observable;
 mod proxies;
 mod proxy_providers;
@@ -289,6 +291,12 @@ impl Controller {
                 .route("/upgrade/geo", post(update_geodata))
                 .route("/restart", post(restart))
                 .route("/restart/", post(restart));
+        }
+        #[cfg(feature = "mitm")]
+        {
+            router = router
+                .route("/mitm/status", get(mitm::status))
+                .route("/mitm/ca", get(mitm::ca));
         }
         let secret = Arc::<str>::from(if self.local_socket { "" } else { &raw.secret });
         router = router.route_layer(middleware::from_fn_with_state(
@@ -774,6 +782,57 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), status);
+        }
+    }
+
+    #[tokio::test]
+    async fn configs_omits_mitm_key_by_default() {
+        let raw = RawConfig::default();
+        let tunnel = Tunnel::from_raw_config(&raw, None).unwrap();
+        let router = Controller::new(Arc::new(TestRuntime(RunningConfig {
+            raw: Arc::new(raw),
+            tunnel,
+        })))
+        .router();
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/configs")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert!(parsed.as_object().unwrap().get("mitm").is_none());
+    }
+
+    #[cfg(not(feature = "mitm"))]
+    #[tokio::test]
+    async fn mitm_routes_are_unmounted_without_feature() {
+        let raw = RawConfig::default();
+        let tunnel = Tunnel::from_raw_config(&raw, None).unwrap();
+        let router = Controller::new(Arc::new(TestRuntime(RunningConfig {
+            raw: Arc::new(raw),
+            tunnel,
+        })))
+        .router();
+        for path in ["/mitm/status", "/mitm/ca"] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
         }
     }
 }
