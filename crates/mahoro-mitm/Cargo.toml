@@ -1,6 +1,6 @@
 [package]
 name = "mahoro-mitm"
-description = "Optional TLS MITM Interception primitives: Root CA management and hostname/port matching."
+description = "Optional TLS MITM Interception primitives: Root CA, leaf certificate issuer, and HTTP engine."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,9 +15,15 @@ workspace = true
 getrandom = "0.4"
 hex = "0.4"
 ipnet = "2"
+lru.workspace = true
 mahoro-tls.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring", "x509-parser"] }
+rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 tempfile = "3"
 time = "0.3"
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["io-util", "rt", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
 x509-parser = "0.18"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }

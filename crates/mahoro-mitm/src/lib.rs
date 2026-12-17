@@ -4,9 +4,15 @@
 //! and hostname/port matching policies.
 
 pub mod ca;
+pub mod cert;
 pub mod matcher;
 
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+
+/// Heap-allocated, `Send` future alias used by dyn-compatible async MITM traits.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Errors returned by MITM configuration, certificate, or matching operations.
 #[derive(Debug)]

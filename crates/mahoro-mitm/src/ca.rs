@@ -103,14 +103,7 @@ impl RootCa {
             .map_err(|error| MitmError::Crypto(format!("generate Root CA ID: {error}")))?;
         let common_name = format!("Mahoro MITM Root CA ({})", hex::encode(id_bytes));
 
-        let mut serial_bytes = [0u8; 16];
-        getrandom::fill(&mut serial_bytes)
-            .map_err(|error| MitmError::Crypto(format!("generate serial number: {error}")))?;
-        // Ensure a strictly positive, non-zero ASN.1 INTEGER serial number.
-        serial_bytes[0] &= 0x7f;
-        if serial_bytes.iter().all(|&byte| byte == 0) {
-            serial_bytes[15] = 1;
-        }
+        let serial_number = random_serial_number()?;
 
         let now = OffsetDateTime::now_utc();
         let mut params = CertificateParams::default();
@@ -121,7 +114,7 @@ impl RootCa {
         params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         params.key_identifier_method = KeyIdMethod::Sha256;
-        params.serial_number = Some(SerialNumber::from_slice(&serial_bytes));
+        params.serial_number = Some(serial_number);
         params.not_before = now - Duration::days(ROOT_CA_BACKDATE_DAYS);
         params.not_after = now + Duration::days(ROOT_CA_VALIDITY_DAYS);
 
@@ -304,6 +297,18 @@ impl RootCa {
     fn same_identity(&self, other: &Self) -> bool {
         self.cert_der == other.cert_der && self.key_pem == other.key_pem
     }
+}
+
+/// Generates a random, strictly positive, non-zero 128-bit X.509 serial number.
+pub(crate) fn random_serial_number() -> Result<SerialNumber, MitmError> {
+    let mut serial_bytes = [0u8; 16];
+    getrandom::fill(&mut serial_bytes)
+        .map_err(|error| MitmError::Crypto(format!("generate serial number: {error}")))?;
+    serial_bytes[0] &= 0x7f;
+    if serial_bytes.iter().all(|&byte| byte == 0) {
+        serial_bytes[15] = 1;
+    }
+    Ok(SerialNumber::from_slice(&serial_bytes))
 }
 
 fn write_atomic(path: &Path, data: &[u8], secret: bool, overwrite: bool) -> Result<(), MitmError> {

@@ -4482,11 +4482,14 @@ dependencies = [
  "getrandom 0.4.4",
  "hex",
  "ipnet",
+ "lru 0.18.5",
  "mahoro-tls",
  "rcgen",
+ "rustls",
  "tempfile",
  "time",
  "tokio",
+ "tokio-rustls",
  "x509-parser",
 ]
 
