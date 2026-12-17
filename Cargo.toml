@@ -88,7 +88,7 @@ mahoro-transport = { path = "crates/mahoro-transport", default-features = false 
 mahoro-outbound = { path = "crates/mahoro-outbound", default-features = false }
 mahoro-tun = { path = "crates/mahoro-tun", default-features = false }
 mahoro-core = { path = "crates/mahoro-core" }
-quinn-jls = { version = "=0.4.0", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn-jls = { version = "=0.4.1", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 # 0.6.7 is the first release with the Windows GNU IUCV fix.
 socket2 = { version = "0.6.7", features = ["all"] }
 
