@@ -1,4 +1,5 @@
-//! Decoupled, streaming-by-default HTTP Engine supporting HTTP/1.1 and HTTP/2 (ADR-017).
+//! Decoupled, streaming-by-default HTTP Engine supporting HTTP/1.1, HTTP/2, and
+//! HTTP/1.1 WebSocket (`wss://`) upgrades (ADR-017).
 //!
 //! Operates on any decrypted or plaintext async stream independently of TLS termination,
 //! bridging HTTP/1.1 and HTTP/2 transparently with independent client/upstream ALPN.
@@ -25,7 +26,7 @@ use tokio::sync::Mutex;
 
 use crate::MitmError;
 use crate::interceptor::{
-    BoxBody, Interceptor, RequestAction, RequestContext, ResponseAction, full_body,
+    BoxBody, Interceptor, RequestAction, RequestContext, ResponseAction, empty_body, full_body,
 };
 use crate::upstream::{UpstreamDialer, UpstreamTarget, UpstreamTlsConnector};
 
@@ -128,7 +129,8 @@ impl HttpEngine {
         }
     }
 
-    /// Serves a single decrypted or plaintext HTTP/1.1 client stream with keep-alive support.
+    /// Serves a single decrypted or plaintext HTTP/1.1 client stream with keep-alive
+    /// and WebSocket (`Upgrade: websocket`) support.
     ///
     /// Request and response bodies are streamed without buffering.
     pub async fn serve_http1<IO>(&self, io: IO, ctx: ConnectionContext) -> Result<(), MitmError>
@@ -167,6 +169,7 @@ impl HttpEngine {
             .preserve_header_case(true)
             .keep_alive(true)
             .serve_connection(TokioIo::new(io), service)
+            .with_upgrades()
             .await
             .map_err(|error| MitmError::Http(format!("HTTP/1.1 server error: {error}")))
     }
@@ -309,6 +312,9 @@ async fn handle_request(state: Arc<ConnState>, req: hyper::Request<Incoming>) ->
     };
 
     let mut head_req = http::Request::from_parts(parts, ());
+    let client_upgrade = (!state.downstream_h2 && is_websocket_upgrade(&head_req))
+        .then(|| hyper::upgrade::on(&mut head_req));
+
     match state.interceptor.on_request(&req_ctx, &mut head_req).await {
         RequestAction::ShortCircuit(mut response) => {
             normalize_response_for_downstream(&mut response, state.downstream_h2);
@@ -317,13 +323,20 @@ async fn handle_request(state: Arc<ConnState>, req: hyper::Request<Incoming>) ->
         RequestAction::Continue => {}
     }
 
+    if let Some(client_upgrade) = client_upgrade
+        && is_websocket_upgrade(&head_req)
+    {
+        return handle_websocket_upgrade(&state, &req_ctx, head_req, incoming_body, client_upgrade)
+            .await;
+    }
+
     let (mut parts, ()) = head_req.into_parts();
     let (target, key) = resolve_upstream_target(&state.ctx, &parts, &state.upstream_alpn);
     let host_pool = state.host_pool(&key).await;
 
     let sender = match acquire_upstream(&state, &target, &host_pool).await {
         Ok(conn) => conn,
-        Err(error) => return bad_gateway(&error),
+        Err(error) => return bad_gateway(&error, state.downstream_h2),
     };
 
     let body: BoxBody = incoming_body
@@ -337,9 +350,10 @@ async fn handle_request(state: Arc<ConnState>, req: hyper::Request<Incoming>) ->
             let resp = match tx.send_request(upstream_req).await {
                 Ok(resp) => resp,
                 Err(error) => {
-                    return bad_gateway(&MitmError::Http(format!(
-                        "send upstream HTTP/1.1 request: {error}"
-                    )));
+                    return bad_gateway(
+                        &MitmError::Http(format!("send upstream HTTP/1.1 request: {error}")),
+                        state.downstream_h2,
+                    );
                 }
             };
             // Return the sender so it is not held while streaming the body; concurrent H2
@@ -359,21 +373,26 @@ async fn handle_request(state: Arc<ConnState>, req: hyper::Request<Incoming>) ->
                     if sender.is_closed() {
                         evict_h2_sender(&host_pool, generation).await;
                     }
-                    return bad_gateway(&MitmError::Http(format!(
-                        "send upstream HTTP/2 request: {error}"
-                    )));
+                    return bad_gateway(
+                        &MitmError::Http(format!("send upstream HTTP/2 request: {error}")),
+                        state.downstream_h2,
+                    );
                 }
             }
         }
     };
 
+    finalize_response(&state, &req_ctx, upstream_resp).await
+}
+
+async fn finalize_response(
+    state: &ConnState,
+    req_ctx: &RequestContext,
+    upstream_resp: Response<Incoming>,
+) -> Response<BoxBody> {
     let (resp_parts, resp_incoming) = upstream_resp.into_parts();
     let mut head_resp = Response::from_parts(resp_parts, ());
-    let mut response = match state
-        .interceptor
-        .on_response(&req_ctx, &mut head_resp)
-        .await
-    {
+    let mut response = match state.interceptor.on_response(req_ctx, &mut head_resp).await {
         ResponseAction::Replace(replacement) => replacement,
         ResponseAction::Continue => {
             let (resp_parts, ()) = head_resp.into_parts();
@@ -385,6 +404,76 @@ async fn handle_request(state: Arc<ConnState>, req: hyper::Request<Incoming>) ->
     };
     normalize_response_for_downstream(&mut response, state.downstream_h2);
     response
+}
+
+async fn handle_websocket_upgrade(
+    state: &ConnState,
+    req_ctx: &RequestContext,
+    head_req: http::Request<()>,
+    incoming_body: Incoming,
+    client_upgrade: hyper::upgrade::OnUpgrade,
+) -> Response<BoxBody> {
+    let (mut parts, ()) = head_req.into_parts();
+    // RFC 6455 `101 Switching Protocols` requires HTTP/1.1; never negotiate `h2` upstream.
+    let h1_alpn = ["http/1.1".to_owned()];
+    let (target, _key) = resolve_upstream_target(&state.ctx, &parts, &h1_alpn);
+
+    let mut sender = match dial_upstream_h1_only(state, &target, true).await {
+        Ok(sender) => sender,
+        Err(error) => return bad_gateway(&error, false),
+    };
+    if let Err(error) = sender.ready().await {
+        return bad_gateway(
+            &MitmError::Http(format!("upstream WebSocket sender not ready: {error}")),
+            false,
+        );
+    }
+
+    normalize_request_for_h1(&mut parts, &target);
+    let body: BoxBody = incoming_body
+        .map_err(|error| MitmError::Http(format!("read WebSocket upgrade body: {error}")))
+        .boxed();
+    let upstream_req = http::Request::from_parts(parts, body);
+
+    let mut upstream_resp = match sender.send_request(upstream_req).await {
+        Ok(resp) => resp,
+        Err(error) => {
+            return bad_gateway(
+                &MitmError::Http(format!("send upstream WebSocket upgrade: {error}")),
+                false,
+            );
+        }
+    };
+
+    if upstream_resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+        drop(client_upgrade);
+        return finalize_response(state, req_ctx, upstream_resp).await;
+    }
+
+    let upstream_upgrade = hyper::upgrade::on(&mut upstream_resp);
+    let (resp_parts, _resp_incoming) = upstream_resp.into_parts();
+    let mut head_resp = Response::from_parts(resp_parts, ());
+    match state.interceptor.on_response(req_ctx, &mut head_resp).await {
+        ResponseAction::Replace(mut replacement) => {
+            normalize_response_for_downstream(&mut replacement, false);
+            replacement
+        }
+        ResponseAction::Continue => {
+            tokio::spawn(async move {
+                let Ok((client_upgraded, upstream_upgraded)) =
+                    tokio::try_join!(client_upgrade, upstream_upgrade)
+                else {
+                    return;
+                };
+                let mut client_io = TokioIo::new(client_upgraded);
+                let mut upstream_io = TokioIo::new(upstream_upgraded);
+                let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
+            });
+            let (mut resp_parts, ()) = head_resp.into_parts();
+            resp_parts.version = Version::HTTP_11;
+            Response::from_parts(resp_parts, empty_body())
+        }
+    }
 }
 
 async fn return_h1_sender(host_pool: &Mutex<HostPool>, sender: client_http1::SendRequest<BoxBody>) {
@@ -491,7 +580,7 @@ async fn acquire_upstream(
 
         pool.protocol = UpstreamProtocol::Http1;
         drop(pool);
-        let mut sender = dial_upstream_h1_only(state, target).await?;
+        let mut sender = dial_upstream_h1_only(state, target, false).await?;
         sender.ready().await.map_err(|error| {
             MitmError::Http(format!("upstream HTTP/1.1 sender not ready: {error}"))
         })?;
@@ -593,12 +682,13 @@ async fn dial_upstream(
 async fn dial_upstream_h1_only(
     state: &ConnState,
     target: &UpstreamTarget,
+    with_upgrades: bool,
 ) -> Result<client_http1::SendRequest<BoxBody>, MitmError> {
     let mut h1_target = target.clone();
     h1_target.alpn = vec!["http/1.1".to_owned()];
     let raw = state.dialer.dial(&h1_target).await?;
     if !h1_target.is_tls {
-        return handshake_h1(raw).await;
+        return handshake_h1_mode(raw, with_upgrades).await;
     }
 
     let sni = h1_target
@@ -615,10 +705,20 @@ async fn dial_upstream_h1_only(
             "upstream negotiated h2 when HTTP/1.1 was required".to_owned(),
         ));
     }
-    handshake_h1(tls).await
+    handshake_h1_mode(tls, with_upgrades).await
 }
 
 async fn handshake_h1<IO>(io: IO) -> Result<client_http1::SendRequest<BoxBody>, MitmError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    handshake_h1_mode(io, false).await
+}
+
+async fn handshake_h1_mode<IO>(
+    io: IO,
+    with_upgrades: bool,
+) -> Result<client_http1::SendRequest<BoxBody>, MitmError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -627,9 +727,15 @@ where
         .handshake(TokioIo::new(io))
         .await
         .map_err(|error| MitmError::Http(format!("upstream HTTP/1.1 handshake: {error}")))?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    if with_upgrades {
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+    } else {
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+    }
     Ok(sender)
 }
 
@@ -859,10 +965,29 @@ fn format_host_header(host: &str, port: u16, default_port: u16) -> String {
     }
 }
 
-fn bad_gateway(error: &MitmError) -> Response<BoxBody> {
-    Response::builder()
+fn is_websocket_upgrade<B>(req: &http::Request<B>) -> bool {
+    req.method() == Method::GET
+        && header_contains_token(req.headers(), &CONNECTION, "upgrade")
+        && header_contains_token(req.headers(), &UPGRADE, "websocket")
+}
+
+fn header_contains_token(headers: &HeaderMap, name: &HeaderName, expected: &str) -> bool {
+    headers.get_all(name).iter().any(|value| {
+        value.to_str().is_ok_and(|text| {
+            text.split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case(expected))
+        })
+    })
+}
+
+fn bad_gateway(error: &MitmError, downstream_h2: bool) -> Response<BoxBody> {
+    let mut response = Response::builder()
         .status(StatusCode::BAD_GATEWAY)
         .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(full_body(format!("Bad Gateway: {error}")))
-        .expect("static 502 response is valid")
+        .expect("static 502 response is valid");
+    if downstream_h2 {
+        *response.version_mut() = Version::HTTP_2;
+    }
+    response
 }
