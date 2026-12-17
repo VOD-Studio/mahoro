@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "rust-anything": {
+      "command": "./.codex/bin/rust-anything",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}
