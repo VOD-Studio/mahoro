@@ -9,10 +9,10 @@ use std::ops::RangeInclusive;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::{DnsResolver, IpFamily};
+use mahoro_mieru::tcp_session::{ConnectTarget, udp};
+use mahoro_mieru::traffic::TrafficPattern;
 use mahoro_net::datagram_queue::wildcard_addr;
 use mahoro_net::interfaces::{canonical_socket_address, scoped_ipv6_socket};
-use mieru_framing_rs::tcp_session::{ConnectTarget, udp};
-use mieru_framing_rs::traffic::TrafficPattern;
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
 

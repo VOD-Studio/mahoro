@@ -12,15 +12,15 @@ use mahoro_common::structure::fields::{
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::NameServer;
 use mahoro_tun::ip_stack::TcpCongestion;
-use sha2::{Digest, Sha256};
-use zerotier_rs::{
+use mahoro_zerotier::{
     Identity,
     iplink::{MAX_MTU, MIN_MTU},
     packet::{MAX_PHYSICAL_MTU, MIN_PHYSICAL_MTU},
     parse_address, parse_network_id, trace,
     world::{World, parse_orbit},
 };
-use zerotier_transport_rs::{Config as TransportConfig, NetDialer, TcpFallbackMode};
+use mahoro_zerotier_transport::{Config as TransportConfig, NetDialer, TcpFallbackMode};
+use sha2::{Digest, Sha256};
 
 use crate::adapter::DirectIpPreference;
 

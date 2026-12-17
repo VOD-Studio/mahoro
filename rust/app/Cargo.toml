@@ -45,7 +45,7 @@ all = { level = "warn", priority = -1 }
 [profile.dev.package."salsa20:0.11"]
 opt-level = 3
 
-[profile.dev.package.zerotier-rs]
+[profile.dev.package.mahoro-zerotier]
 opt-level = 3
 
 [profile.release]

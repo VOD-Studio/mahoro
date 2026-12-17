@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use indexmap::IndexMap;
 use mahoro_common::structure::{DynValue, StructureDecoder};
-use mieru_framing_rs::traffic::TrafficPattern;
+use mahoro_mieru::traffic::TrafficPattern;
 
 use super::named_tunnel::{
     NamedListenerConfig, collect_error, decode_flag, decode_int, decode_text, go_kind,

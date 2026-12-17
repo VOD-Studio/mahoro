@@ -8,7 +8,7 @@ pinned="$(go -C reference/mihomo list -mod=readonly -m -f '{{.Dir}}' "$module")"
 [[ "$pinned" == *-13fa6f45da5f ]]
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
-export ZT_SCOPE_INPUT="$PWD/rust/units/zerotier-transport-rs/tests/records.jsonl"
+export ZT_SCOPE_INPUT="$PWD/crates/mahoro-zerotier-transport/tests/records.jsonl"
 export ZT_SCOPE_OUTPUT="$scratch/scope.jsonl"
 cp -r "$pinned" "$scratch/pinned"
 chmod -R u+w "$scratch/pinned"

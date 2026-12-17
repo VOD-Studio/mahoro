@@ -4,13 +4,13 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kcptun_rs::carrier::PacketSession;
-use kcptun_rs::packet::PacketEnvelope;
-use kcptun_rs::udp::{KcpListener, UdpStreamOptions};
-use kcptun_snappy_rs::SnappyIo;
 use mahoro_core::config::{KcptunServerOptions, NamedProxyConfig};
 use mahoro_inbound::ProxyConnection;
 use mahoro_inbound::shadowsocks::ShadowsocksService;
+use mahoro_kcptun::carrier::PacketSession;
+use mahoro_kcptun::packet::PacketEnvelope;
+use mahoro_kcptun::udp::{KcpListener, UdpStreamOptions};
+use mahoro_kcptun_snappy::SnappyIo;
 use mahoro_transport::sing_mux::MuxStream;
 use mahoro_transport::smux::{self, KcptunOptions, SessionOptions};
 use socket2::SockRef;

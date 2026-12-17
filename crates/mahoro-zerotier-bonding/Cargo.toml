@@ -1,0 +1,20 @@
+[package]
+name = "mahoro-zerotier-bonding"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MPL-2.0"
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+getrandom = "0.4"
+unicode-general-category = "1"
+
+[dev-dependencies]
+hex = "0.4"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[lints]
+workspace = true

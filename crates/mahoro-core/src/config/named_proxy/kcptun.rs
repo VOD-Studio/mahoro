@@ -1,10 +1,10 @@
 use std::ffi::c_int;
 use std::fmt;
 
-use kcptun_rs::Config;
-use kcptun_rs::carrier::{configured_fec_shards, effective_udp_mtu};
-use kcptun_rs::session::SessionSettings;
 use mahoro_common::structure::DynValue;
+use mahoro_kcptun::Config;
+use mahoro_kcptun::carrier::{configured_fec_shards, effective_udp_mtu};
+use mahoro_kcptun::session::SessionSettings;
 use mahoro_transport::smux::KcptunOptions;
 
 #[derive(Clone, PartialEq, Eq)]

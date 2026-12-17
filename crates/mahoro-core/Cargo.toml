@@ -30,7 +30,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 md-5 = "0.11"
 chrono = { version = "0.4", features = ["serde"] }
 indexmap = { version = "2", features = ["serde"] }
-kcptun-rs = { path = "../../rust/units/kcptun-rs" }
+mahoro-kcptun.workspace = true
 lru.workspace = true
 mahoro-common.workspace = true
 mahoro-crypto.workspace = true
@@ -41,7 +41,7 @@ mahoro-rules.workspace = true
 mahoro-tls.workspace = true
 mahoro-transport.workspace = true
 mahoro-tun.workspace = true
-mieru-framing-rs = { path = "../../rust/units/mieru-framing-rs" }
+mahoro-mieru.workspace = true
 notify = "8.2"
 percent-encoding = "2"
 redb = "5.0"

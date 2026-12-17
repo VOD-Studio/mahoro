@@ -3,7 +3,7 @@
 # generated dispatchers, wrappers and recordings in a temporary checkout.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
-unit="$PWD/rust/units/zerotier-transport-rs"
+unit="$PWD/crates/mahoro-zerotier-transport"
 unset CARGO_TARGET_DIR
 export GOPROXY=off CARGO_NET_OFFLINE=true
 pinned="$(go -C reference/mihomo list -mod=readonly -m -f '{{.Dir}}' github.com/metacubex/zerotier-go)"
@@ -27,7 +27,7 @@ from pathlib import Path
 bridge = Path(sys.argv[1])
 manifest = bridge / "Cargo.toml"
 manifest.write_text(manifest.read_text().replace(
-    "[dependencies]", "[dependencies]\nzerotier-transport-rs = { path = " + json.dumps(sys.argv[2]) + " }"
+    "[dependencies]", "[dependencies]\nmahoro-zerotier-transport = { path = " + json.dumps(sys.argv[2]) + " }"
 ) + "\n[workspace]\n")
 driver = bridge / "go/tcpfallback.go"
 source = driver.read_text()
@@ -44,7 +44,7 @@ cat > "$bridge/src/port.rs" <<'RS'
 //! Adapter for the two values representable by rust-anything's generated dispatcher.
 #![forbid(unsafe_code)]
 
-use zerotier_transport_rs::tcpfallback::{self, Policy};
+use mahoro_zerotier_transport::tcpfallback::{self, Policy};
 
 pub fn hello_record() -> Result<Vec<i64>, String> {
     Ok(tcpfallback::hello_record().into_iter().map(i64::from).collect())

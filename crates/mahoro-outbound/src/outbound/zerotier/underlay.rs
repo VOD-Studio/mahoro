@@ -10,9 +10,9 @@ use getifs::Flags;
 use mahoro_dns::resolver::{DnsError, IpFamily};
 use mahoro_net::dialer::{DialOptions, apply_listener_socket_options};
 use mahoro_net::interfaces::{canonical_socket_address, scoped_socket_address};
+use mahoro_zerotier_transport::{Datagram, Dialer, Interface, Stream, relay_address};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
-use zerotier_transport_rs::{Datagram, Dialer, Interface, Stream, relay_address};
 
 use crate::adapter::{DatagramSocket, DialContext, DirectIpPreference, PooledDialContext};
 

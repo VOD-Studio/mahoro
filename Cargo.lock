@@ -3952,37 +3952,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kcptun-rs"
-version = "0.1.0"
-dependencies = [
- "aes 0.9.4",
- "aes-gcm 0.11.1",
- "blowfish",
- "cast5",
- "cfb-mode",
- "crc32fast",
- "des",
- "getrandom 0.4.4",
- "pbkdf2",
- "reed-solomon-erasure",
- "reed-solomon-simd",
- "salsa20 0.11.0",
- "serde",
- "sha1 0.11.0",
- "tokio",
- "twofish",
- "xtea",
- "zeroize",
-]
-
-[[package]]
-name = "kcptun-snappy-rs"
-version = "0.1.0"
-dependencies = [
- "tokio",
-]
-
-[[package]]
 name = "keccak"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4167,8 +4136,6 @@ dependencies = [
  "getrandom 0.4.4",
  "ipnet",
  "jni",
- "kcptun-rs",
- "kcptun-snappy-rs",
  "libc",
  "libloading",
  "mahoro-api",
@@ -4177,6 +4144,8 @@ dependencies = [
  "mahoro-crypto",
  "mahoro-dns",
  "mahoro-inbound",
+ "mahoro-kcptun",
+ "mahoro-kcptun-snappy",
  "mahoro-net",
  "mahoro-outbound",
  "mahoro-rules",
@@ -4233,11 +4202,12 @@ dependencies = [
  "hyper",
  "hyper-util",
  "indexmap 2.14.2",
- "kcptun-rs",
  "lru 0.18.5",
  "mahoro-common",
  "mahoro-crypto",
  "mahoro-dns",
+ "mahoro-kcptun",
+ "mahoro-mieru",
  "mahoro-net",
  "mahoro-outbound",
  "mahoro-rules",
@@ -4245,7 +4215,6 @@ dependencies = [
  "mahoro-transport",
  "mahoro-tun",
  "md-5",
- "mieru-framing-rs",
  "notify",
  "percent-encoding",
  "redb",
@@ -4334,12 +4303,12 @@ dependencies = [
  "mahoro-common",
  "mahoro-core",
  "mahoro-dns",
+ "mahoro-mieru",
  "mahoro-net",
  "mahoro-rules",
  "mahoro-tls",
  "mahoro-transport",
  "mahoro-tun",
- "mieru-framing-rs",
  "percent-encoding",
  "regex",
  "rustls-native-certs",
@@ -4351,6 +4320,58 @@ dependencies = [
  "tower-http",
  "tower-service",
  "url",
+]
+
+[[package]]
+name = "mahoro-kcptun"
+version = "1.19.34"
+dependencies = [
+ "aes 0.9.4",
+ "aes-gcm 0.11.1",
+ "blowfish",
+ "cast5",
+ "cfb-mode",
+ "crc32fast",
+ "des",
+ "getrandom 0.4.4",
+ "pbkdf2",
+ "reed-solomon-erasure",
+ "reed-solomon-simd",
+ "salsa20 0.11.0",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "tokio",
+ "twofish",
+ "xtea",
+ "zeroize",
+]
+
+[[package]]
+name = "mahoro-kcptun-snappy"
+version = "1.19.34"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "mahoro-mieru"
+version = "1.19.34"
+dependencies = [
+ "base64 0.22.1",
+ "chacha20poly1305 0.11.0",
+ "getrandom 0.4.4",
+ "nix",
+ "pbkdf2",
+ "prost",
+ "rand 0.10.5",
+ "sha2 0.11.3",
+ "tokio",
+ "tokio-util",
+ "zeroize",
 ]
 
 [[package]]
@@ -4376,6 +4397,36 @@ dependencies = [
  "tokio",
  "tracing",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mahoro-openvpn"
+version = "1.19.34"
+dependencies = [
+ "aes 0.9.4",
+ "aes-gcm 0.11.1",
+ "base64 0.22.1",
+ "bytes",
+ "cbc",
+ "chacha20poly1305 0.11.0",
+ "ctr 0.10.1",
+ "futures-util",
+ "getrandom 0.4.4",
+ "hex",
+ "hmac 0.13.0",
+ "ipnet",
+ "lzo",
+ "md-5",
+ "pem",
+ "rcgen",
+ "rustls",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2 0.11.3",
+ "subtle",
+ "tokio",
+ "tokio-util",
+ "zeroize",
 ]
 
 [[package]]
@@ -4409,18 +4460,20 @@ dependencies = [
  "hyper-util",
  "indexmap 2.14.2",
  "ipnet",
- "kcptun-rs",
- "kcptun-snappy-rs",
  "lru 0.18.5",
  "mahoro-common",
  "mahoro-dns",
+ "mahoro-kcptun",
+ "mahoro-kcptun-snappy",
+ "mahoro-mieru",
  "mahoro-net",
+ "mahoro-openvpn",
  "mahoro-tls",
  "mahoro-transport",
  "mahoro-tun",
- "mieru-framing-rs",
+ "mahoro-zerotier",
+ "mahoro-zerotier-transport",
  "nix",
- "openvpn-framing-rs",
  "publicsuffix",
  "quinn-jls",
  "rand 0.10.5",
@@ -4435,8 +4488,6 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
- "zerotier-rs",
- "zerotier-transport-rs",
 ]
 
 [[package]]
@@ -4550,6 +4601,8 @@ dependencies = [
  "lru 0.18.5",
  "mahoro-common",
  "mahoro-crypto",
+ "mahoro-kcptun",
+ "mahoro-kcptun-snappy",
  "mahoro-net",
  "mahoro-tls",
  "md-5",
@@ -4595,6 +4648,64 @@ dependencies = [
  "windows-registry",
  "windows-sys 0.61.2",
  "xtun",
+]
+
+[[package]]
+name = "mahoro-zerotier"
+version = "1.19.34"
+dependencies = [
+ "aes 0.9.4",
+ "ctr 0.10.1",
+ "ed25519-dalek 3.0.0",
+ "getrandom 0.4.4",
+ "ghash 0.6.0",
+ "hex",
+ "hmac 0.13.0",
+ "ipnet",
+ "lz4_flex 0.12.3",
+ "mahoro-zerotier-bonding",
+ "mahoro-zerotier-iplink",
+ "mahoro-zerotier-transport",
+ "poly1305 0.9.1",
+ "salsa20 0.11.0",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "url",
+ "x25519-dalek 3.0.0",
+ "zeroize",
+]
+
+[[package]]
+name = "mahoro-zerotier-bonding"
+version = "1.19.34"
+dependencies = [
+ "getrandom 0.4.4",
+ "hex",
+ "serde_json",
+ "unicode-general-category",
+]
+
+[[package]]
+name = "mahoro-zerotier-iplink"
+version = "1.19.34"
+dependencies = [
+ "ipnet",
+ "serde_json",
+]
+
+[[package]]
+name = "mahoro-zerotier-transport"
+version = "1.19.34"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "hex",
+ "serde_json",
+ "socket2",
+ "tokio",
+ "tokio-util",
+ "unicode-general-category",
 ]
 
 [[package]]
@@ -4656,23 +4767,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
-]
-
-[[package]]
-name = "mieru-framing-rs"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "chacha20poly1305 0.11.0",
- "getrandom 0.4.4",
- "nix",
- "pbkdf2",
- "prost",
- "rand 0.10.5",
- "sha2 0.11.3",
- "tokio",
- "tokio-util",
- "zeroize",
 ]
 
 [[package]]
@@ -5068,34 +5162,6 @@ dependencies = [
  "libc",
  "pkg-config",
  "vcpkg",
-]
-
-[[package]]
-name = "openvpn-framing-rs"
-version = "0.1.0"
-dependencies = [
- "aes 0.9.4",
- "aes-gcm 0.11.1",
- "base64 0.22.1",
- "bytes",
- "cbc",
- "chacha20poly1305 0.11.0",
- "ctr 0.10.1",
- "futures-util",
- "getrandom 0.4.4",
- "hex",
- "hmac 0.13.0",
- "ipnet",
- "lzo",
- "md-5",
- "pem",
- "rustls",
- "sha1 0.11.0",
- "sha2 0.11.3",
- "subtle",
- "tokio",
- "tokio-util",
- "zeroize",
 ]
 
 [[package]]
@@ -8751,58 +8817,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "zerotier-bonding-rs"
-version = "0.1.0"
-dependencies = [
- "getrandom 0.4.4",
- "unicode-general-category",
-]
-
-[[package]]
-name = "zerotier-iplink-rs"
-version = "0.1.0"
-dependencies = [
- "ipnet",
-]
-
-[[package]]
-name = "zerotier-rs"
-version = "0.1.0"
-dependencies = [
- "aes 0.9.4",
- "ctr 0.10.1",
- "ed25519-dalek 3.0.0",
- "getrandom 0.4.4",
- "ghash 0.6.0",
- "hex",
- "hmac 0.13.0",
- "ipnet",
- "lz4_flex 0.12.3",
- "poly1305 0.9.1",
- "salsa20 0.11.0",
- "sha2 0.11.3",
- "subtle",
- "url",
- "x25519-dalek 3.0.0",
- "zeroize",
- "zerotier-bonding-rs",
- "zerotier-iplink-rs",
- "zerotier-transport-rs",
-]
-
-[[package]]
-name = "zerotier-transport-rs"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "socket2",
- "tokio",
- "tokio-util",
- "unicode-general-category",
 ]
 
 [[package]]

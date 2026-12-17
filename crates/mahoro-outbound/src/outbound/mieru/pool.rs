@@ -8,8 +8,8 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use mieru_framing_rs::tcp_session::{MultiplexClient, PacketIo, SingleSessionClient};
-use mieru_framing_rs::traffic::TrafficPattern;
+use mahoro_mieru::tcp_session::{MultiplexClient, PacketIo, SingleSessionClient};
+use mahoro_mieru::traffic::TrafficPattern;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;

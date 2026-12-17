@@ -11,8 +11,8 @@ use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::config::{NamedListenerConfig, NamedMieru};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_core::udp::UDP_QUEUE_CAPACITY;
+use mahoro_mieru::tcp_session::{ConnectTarget, SessionRequest, SingleSessionListener, udp};
 use mahoro_transport::socks5::SocksAddr;
-use mieru_framing_rs::tcp_session::{ConnectTarget, SessionRequest, SingleSessionListener, udp};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
@@ -22,7 +22,7 @@ use crate::socks::socks_addr_to_metadata;
 use crate::udp::{FramedIngress, UdpSessions};
 use crate::{CurrentTunnel, ProxyConnection, canonical_socket_addr};
 
-pub use mieru_framing_rs::tcp_session::ServerReplay;
+pub use mahoro_mieru::tcp_session::ServerReplay;
 
 pub struct MieruService {
     listener: SingleSessionListener,

@@ -1,0 +1,18 @@
+[package]
+name = "mahoro-zerotier-iplink"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MPL-2.0"
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+ipnet = "2"
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

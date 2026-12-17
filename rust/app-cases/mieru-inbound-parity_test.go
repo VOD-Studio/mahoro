@@ -1,4 +1,4 @@
-// Set up the pinned scratch module as in rust/units/mieru-framing-rs/README.md.
+// Set up the pinned scratch module as in crates/mahoro-mieru/README.md.
 // Copy this file and the unit's reference_{mux_trace,mux_server,mux_client,udp_session}_test.go
 // into pkg/protocol of that module. Set MAHORO_MIERU_NAMED_DAEMON to each absolute
 // binary path and MAHORO_MIERU_NAMED_FLAVOR to go, native, or front, respectively.

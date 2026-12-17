@@ -1,6 +1,8 @@
 //! SMUX sessions shared by the Trojan listener, sing-mux, and Kcptun.
 
 mod client;
+#[cfg(test)]
+mod kcptun_tests;
 
 pub use client::{ClientSession, ClientStream};
 

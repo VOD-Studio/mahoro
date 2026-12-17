@@ -5,13 +5,13 @@ use std::time::Duration;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::{NameServer, NameServerProtocol};
 use mahoro_net::dialer::DialOptions;
+use mahoro_openvpn::cipher_policy::{CipherPolicy, DataCipher};
+use mahoro_openvpn::client_config::ClientConfig;
+use mahoro_openvpn::client_control::Protection;
+use mahoro_openvpn::client_options::{Transport, install_options, install_peer_info};
+use mahoro_openvpn::client_tls::ClientTls;
 use mahoro_tls::ca::default_crypto_provider;
 use mahoro_tun::ip_stack::TcpCongestion;
-use openvpn_framing_rs::cipher_policy::{CipherPolicy, DataCipher};
-use openvpn_framing_rs::client_config::ClientConfig;
-use openvpn_framing_rs::client_control::Protection;
-use openvpn_framing_rs::client_options::{Transport, install_options, install_peer_info};
-use openvpn_framing_rs::client_tls::ClientTls;
 
 use crate::adapter::{DialContext, DirectIpPreference};
 

@@ -12,16 +12,16 @@ use std::time::{Duration, Instant};
 
 use mahoro_common::constant::LogLevel;
 use mahoro_dns::resolver::{DnsResolver, NameServer};
-use tokio::sync::{Mutex, mpsc, watch};
-use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
-use zerotier_rs::{
+use mahoro_zerotier::{
     config::Config,
     iplink::{DEFAULT_MTU, Link, MAX_MTU, MIN_MTU},
     node::{COLLISION, Node, Options, PathKey},
     state::Store,
 };
-use zerotier_transport_rs::Transport;
+use mahoro_zerotier_transport::Transport;
+use tokio::sync::{Mutex, mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use super::{config::Profile, device::Device, underlay};
 use crate::adapter::{DialContext, PooledDialContext};
@@ -199,7 +199,7 @@ struct Input {
 }
 
 #[async_trait::async_trait]
-impl zerotier_transport_rs::Node for Input {
+impl mahoro_zerotier_transport::Node for Input {
     fn online(&self) -> bool {
         self.online.load(Ordering::Relaxed)
     }
@@ -272,7 +272,7 @@ impl Worker {
         let context = self.context.clone();
         let name = self.profile.name.clone();
         config.log = Some(Arc::new(move |level, message| {
-            let level = if level == zerotier_transport_rs::LogLevel::Info {
+            let level = if level == mahoro_zerotier_transport::LogLevel::Info {
                 LogLevel::Info
             } else {
                 LogLevel::Debug
@@ -412,7 +412,7 @@ impl Worker {
         state.wire.start(input.clone()).await?;
         let id = self.profile.network_id;
         let address = state.node.address();
-        if zerotier_rs::is_ad_hoc(id) {
+        if mahoro_zerotier::is_ad_hoc(id) {
             self.log(
                 LogLevel::Info,
                 format_args!("node {address:010x} initialized"),

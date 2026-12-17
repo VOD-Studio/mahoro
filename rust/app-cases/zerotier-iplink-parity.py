@@ -11,7 +11,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "rust/app-cases/fixtures"
 REFERENCE = ROOT / "reference/mihomo"
-TRACES = ROOT / "rust/units/zerotier-iplink-rs/tests"
+TRACES = ROOT / "crates/mahoro-zerotier-iplink/tests"
 MODULE = "github.com/metacubex/zerotier-go"
 VERSION = "v0.0.0-20260813124750-13fa6f45da5f"
 

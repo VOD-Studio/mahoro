@@ -1,0 +1,22 @@
+[package]
+name = "mahoro-kcptun-snappy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+license = "BSD-3-Clause"
+description = "Framed Snappy codec and async stream for Mihomo Kcptun"
+
+[dependencies]
+tokio = { version = "1", features = ["io-util"] }
+
+[dev-dependencies]
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+
+[lints]
+workspace = true

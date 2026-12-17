@@ -11,11 +11,11 @@ use mahoro_dns::resolver::{DnsResolver, NameServer, ResolverConfig};
 use mahoro_dns::upstream::{DnsDatagram, DnsIo, DnsStream, UpstreamRouter};
 use mahoro_net::interfaces::canonical_socket_address;
 use mahoro_tun::ip_stack::{IpDatagram, IpInput, IpStack, TcpCongestion, TcpStream};
+use mahoro_zerotier::config::Config;
+use mahoro_zerotier::iplink::RouteTable;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
-use zerotier_rs::config::Config;
-use zerotier_rs::iplink::RouteTable;
 
 use crate::adapter::{BoxFuture, BoxedStream, DatagramSocket, with_remote_ip};
 
@@ -341,10 +341,10 @@ impl DnsDatagram for DnsSocket {
 
 #[cfg(test)]
 mod tests {
+    use mahoro_zerotier::iplink::{LinkConfig, NetworkRoute};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::time::timeout;
-    use zerotier_rs::iplink::{LinkConfig, NetworkRoute};
 
     use super::*;
 

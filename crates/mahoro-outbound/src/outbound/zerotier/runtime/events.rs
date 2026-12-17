@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, RwLock, atomic::Ordering};
 
 use mahoro_common::constant::LogLevel::{Debug, Info, Warning};
-use zerotier_rs::{
+use mahoro_zerotier::{
     config::Config,
     is_ad_hoc,
     node::{Event, Failure},

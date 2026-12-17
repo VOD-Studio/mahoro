@@ -36,6 +36,14 @@ members = [
     "crates/mahoro-dns",
     "crates/mahoro-rules",
     "crates/mahoro-zstd",
+    "crates/mahoro-kcptun",
+    "crates/mahoro-kcptun-snappy",
+    "crates/mahoro-mieru",
+    "crates/mahoro-openvpn",
+    "crates/mahoro-zerotier",
+    "crates/mahoro-zerotier-bonding",
+    "crates/mahoro-zerotier-iplink",
+    "crates/mahoro-zerotier-transport",
     "crates/mahoro-transport",
     "crates/mahoro-outbound",
     "crates/mahoro-inbound",
@@ -50,7 +58,7 @@ version = "1.19.34"
 edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-only"
-repository = "https://github.com/mahoro-net/mahoro"
+repository = "https://github.com/VOD-Studio/mahoro"
 authors = ["Mahoro Contributors"]
 
 [workspace.lints.rust]
@@ -60,6 +68,14 @@ unsafe_code = "deny"
 all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
+mahoro-kcptun = { path = "crates/mahoro-kcptun" }
+mahoro-kcptun-snappy = { path = "crates/mahoro-kcptun-snappy" }
+mahoro-mieru = { path = "crates/mahoro-mieru" }
+mahoro-openvpn = { path = "crates/mahoro-openvpn" }
+mahoro-zerotier = { path = "crates/mahoro-zerotier" }
+mahoro-zerotier-bonding = { path = "crates/mahoro-zerotier-bonding" }
+mahoro-zerotier-iplink = { path = "crates/mahoro-zerotier-iplink" }
+mahoro-zerotier-transport = { path = "crates/mahoro-zerotier-transport" }
 dashmap = "6.2"
 hickory-proto = "=0.26.4"
 lru = { version = "0.18.5", default-features = false }
@@ -83,7 +99,7 @@ socket2 = { version = "0.6.7", features = ["all"] }
 [profile.dev.package."salsa20:0.11"]
 opt-level = 3
 
-[profile.dev.package.zerotier-rs]
+[profile.dev.package.mahoro-zerotier]
 opt-level = 3
 
 [profile.release]

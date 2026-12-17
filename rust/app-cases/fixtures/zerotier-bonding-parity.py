@@ -12,7 +12,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 REFERENCE = ROOT / "reference/mihomo"
-CRATE = ROOT / "rust/units/zerotier-bonding-rs"
+CRATE = ROOT / "crates/mahoro-zerotier-bonding"
 MODULE = "github.com/metacubex/zerotier-go"
 PIN = "v0.0.0-20260813124750-13fa6f45da5f"
 GO = ["go", "-C", REFERENCE]

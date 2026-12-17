@@ -19,7 +19,7 @@ import tempfile
 CASES = Path(__file__).resolve().parent
 ROOT = CASES.parents[1]
 REFERENCE = ROOT / "reference/mihomo"
-UNIT = ROOT / "rust/units/mieru-framing-rs"
+UNIT = ROOT / "crates/mahoro-mieru"
 Device = runpy.run_path(str(CASES / "process-routing-android-parity.py"))["Device"]
 DAEMON_SUITES = ("outbound", "traffic", "packet", "packet-lifetime")
 SUITES = ("unit", "named", *DAEMON_SUITES)

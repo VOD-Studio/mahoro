@@ -17,9 +17,9 @@ low-memory = ["mahoro-common/low-memory"]
 proto-wireguard = ["dep:blake2", "dep:boringtun-awg", "dep:chacha20", "dep:gotatun", "dep:hex", "dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
 proto-easytier = ["dep:anyhow", "dep:async-trait", "dep:easytier-core", "dep:easytier-proto", "dep:url"]
 proto-masque = ["dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
-proto-openvpn = ["dep:mahoro-tun", "dep:openvpn-framing-rs", "dep:tracing"]
+proto-openvpn = ["dep:mahoro-tun", "dep:mahoro-openvpn", "dep:tracing"]
 proto-tailscale = ["dep:flate2", "dep:geiserx_ts_control", "dep:geiserx_ts_netstack_smoltcp_core", "dep:hyper-rustls", "dep:rustls", "dep:tailscale", "dep:url", "tokio/fs"]
-proto-zerotier = ["dep:async-trait", "dep:getifs", "dep:hex", "dep:mahoro-tun", "dep:zerotier-rs", "dep:zerotier-transport-rs"]
+proto-zerotier = ["dep:async-trait", "dep:getifs", "dep:hex", "dep:mahoro-tun", "dep:mahoro-zerotier", "dep:mahoro-zerotier-transport"]
 proto-mieru = []
 proto-sudoku = ["mahoro-transport/proto-sudoku"]
 proto-ssh = ["dep:russh"]
@@ -48,8 +48,8 @@ hyper = { version = "=1.13.1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 indexmap = "2"
 ipnet = { version = "2", optional = true }
-kcptun-rs = { path = "../../rust/units/kcptun-rs" }
-kcptun-snappy-rs = { path = "../../rust/units/kcptun-snappy-rs" }
+mahoro-kcptun.workspace = true
+mahoro-kcptun-snappy.workspace = true
 lru.workspace = true
 mahoro-common.workspace = true
 mahoro-dns.workspace = true
@@ -57,8 +57,8 @@ mahoro-net.workspace = true
 mahoro-tls.workspace = true
 mahoro-transport.workspace = true
 mahoro-tun = { workspace = true, default-features = false, features = ["ip-stack"], optional = true }
-mieru-framing-rs = { path = "../../rust/units/mieru-framing-rs" }
-openvpn-framing-rs = { path = "../../rust/units/openvpn-framing-rs", optional = true }
+mahoro-mieru.workspace = true
+mahoro-openvpn = { workspace = true, optional = true }
 publicsuffix = { version = "2.3.0", default-features = false, features = ["std"] }
 quinn-jls.workspace = true
 rand = "0.10"
@@ -72,8 +72,8 @@ tower-service = "0.3"
 tracing = { version = "0.1", optional = true }
 url = { version = "2", optional = true }
 uuid = { version = "1.29", features = ["v4"] }
-zerotier-rs = { path = "../../rust/units/zerotier-rs", optional = true }
-zerotier-transport-rs = { path = "../../rust/units/zerotier-transport-rs", optional = true }
+mahoro-zerotier = { workspace = true, optional = true }
+mahoro-zerotier-transport = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "android"))'.dependencies]
 flate2 = { version = "1", optional = true }
