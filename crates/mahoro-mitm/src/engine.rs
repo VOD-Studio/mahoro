@@ -222,6 +222,9 @@ impl MitmEngine {
         }
         let accepted = self.accept_tls(stream, &ctx).await?;
         ctx.is_tls = true;
+        if ctx.target_host.is_empty() {
+            ctx.target_host = accepted.identity.as_display_string();
+        }
         if let CertIdentity::Dns(ref sni) = accepted.identity
             && ctx.sni.is_none()
         {

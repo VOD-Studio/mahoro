@@ -305,8 +305,13 @@ fn resolve_upstream_target(
             authority.host().to_owned(),
             authority.port_u16().unwrap_or(default_port),
         )
-    } else {
+    } else if !ctx.target_host.is_empty() {
         (ctx.target_host.clone(), ctx.target_port)
+    } else {
+        (
+            ctx.dst_ip.map(|ip| ip.to_string()).unwrap_or_default(),
+            ctx.target_port,
+        )
     };
 
     let host_changed = !host.eq_ignore_ascii_case(&ctx.target_host);
