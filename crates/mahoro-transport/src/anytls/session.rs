@@ -4,12 +4,13 @@ mod stream;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::Future;
-use std::io;
+use std::io::{self, Cursor};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
+use mahoro_common::buffer_pool::{PooledBuffer, UDP_RECEIVE_BUFFER_SIZE};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -91,8 +92,10 @@ impl ClientSession {
         let mut driver = JoinSet::new();
         let shared = session.clone();
         driver.spawn(async move {
+            let (reader, writer) = tokio::io::split(io);
             drive(
-                io,
+                reader,
+                writer,
                 shared,
                 outgoing,
                 Role::Client(padding),
@@ -170,10 +173,19 @@ where
     Handler: Fn(User, Stream) -> Task,
     Task: Future<Output = ()> + Send + 'static,
 {
-    let user = read_authentication(&mut io, authenticate).await?;
+    let (user, unread) = {
+        // Mihomo parses the complete authentication prefix from a single packet-buffer read.
+        let mut packet = PooledBuffer::new(UDP_RECEIVE_BUFFER_SIZE);
+        let received = io.read(&mut packet).await?;
+        let mut unread = &packet[..received];
+        let user = read_authentication(&mut unread, authenticate).await?;
+        (user, Bytes::copy_from_slice(unread))
+    };
+    let (reader, writer) = tokio::io::split(io);
     let (session, outgoing) = Session::new();
     drive(
-        io,
+        Cursor::new(unread).chain(reader),
+        writer,
         session,
         outgoing,
         Role::Server(padding),
@@ -279,7 +291,8 @@ impl Session {
 }
 
 async fn drive(
-    io: impl AsyncRead + AsyncWrite + Unpin,
+    reader: impl AsyncRead + Unpin,
+    writer: impl AsyncWrite + Unpin,
     session: Arc<Session>,
     outgoing: mpsc::Receiver<Outgoing>,
     role: Role,
@@ -287,7 +300,6 @@ async fn drive(
 ) -> io::Result<()> {
     let session = SessionGuard(session);
     let active = &session.0;
-    let (reader, writer) = tokio::io::split(io);
     tokio::select! {
         () = active.closed.cancelled() => Ok(()),
         result = receive(reader, active, &role, on_open) => result,

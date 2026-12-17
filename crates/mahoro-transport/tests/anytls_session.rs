@@ -3,6 +3,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use mahoro_common::buffer_pool::UDP_RECEIVE_BUFFER_SIZE;
 use mahoro_transport::anytls::{
     ClientPadding, ClientSession, DEFAULT_PADDING_SCHEME, PaddingScheme, Stream,
     read_authentication, serve,
@@ -171,6 +172,68 @@ async fn authenticates_before_opening_and_answers_heartbeats() {
             server.await.unwrap().unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn authentication_must_arrive_within_one_packet_buffer_read() {
+    fn auth_prefix(padding_len: usize) -> Vec<u8> {
+        let mut prefix = Vec::with_capacity(34 + padding_len);
+        prefix.extend_from_slice(&Sha256::digest(PASSWORD));
+        prefix.extend_from_slice(&(padding_len as u16).to_be_bytes());
+        prefix.resize(34 + padding_len, 0);
+        prefix
+    }
+
+    timeout(WAIT, async {
+        let padding = server_scheme();
+        let prelude = auth_prefix(5);
+        let max_padding = UDP_RECEIVE_BUFFER_SIZE - 34;
+        let oversized = auth_prefix(max_padding + 1);
+        for incomplete in [
+            &prelude[..31],
+            &prelude[..33],
+            &prelude[..prelude.len() - 1],
+            oversized.as_slice(),
+        ] {
+            let (mut client, server) = duplex(UDP_RECEIVE_BUFFER_SIZE + 64);
+            let server = tokio::spawn(serve(server, padding.clone(), check_user, echo_stream));
+            client.write_all(incomplete).await.unwrap();
+            assert_eq!(
+                server.await.unwrap().unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+
+        // Exact maximum packet-buffer authentication succeeds and handles following frames.
+        let (mut client, server) = duplex(UDP_RECEIVE_BUFFER_SIZE + 64);
+        let server = tokio::spawn(serve(server, padding.clone(), check_user, echo_stream));
+        client.write_all(&auth_prefix(max_padding)).await.unwrap();
+        let settings = format!("v=1\npadding-md5={}", padding.digest());
+        write_frame(&mut client, 4, 0, settings.as_bytes()).await;
+        write_frame(&mut client, 8, 7, &[]).await;
+        assert_eq!(read_frame(&mut client).await, (9, 7, Vec::new()));
+        client.shutdown().await.unwrap();
+        server.await.unwrap().unwrap();
+
+        // Trailing session frames coalesced into the first read are preserved.
+        let (mut client, server) = duplex(4096);
+        let server = tokio::spawn(serve(server, padding.clone(), check_user, echo_stream));
+        let mut combined = auth_prefix(5);
+        let settings_bytes = settings.as_bytes();
+        combined.push(4);
+        combined.extend_from_slice(&0u32.to_be_bytes());
+        combined.extend_from_slice(&(settings_bytes.len() as u16).to_be_bytes());
+        combined.extend_from_slice(settings_bytes);
+        combined.push(8);
+        combined.extend_from_slice(&9u32.to_be_bytes());
+        combined.extend_from_slice(&0u16.to_be_bytes());
+        client.write_all(&combined).await.unwrap();
+        assert_eq!(read_frame(&mut client).await, (9, 9, Vec::new()));
+        client.shutdown().await.unwrap();
+        server.await.unwrap().unwrap();
     })
     .await
     .unwrap();

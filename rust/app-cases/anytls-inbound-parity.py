@@ -44,11 +44,14 @@ def address(host, port):
     return b"\x03" + bytes([len(encoded)]) + encoded + struct.pack("!H", port)
 
 
+def authentication(password, padding=5):
+    return hashlib.sha256(password.encode()).digest() + struct.pack("!H", padding) + bytes(padding)
+
+
 def open_stream(wire, stream, destination, payload=b"", password=None):
     prelude = b""
     if password is not None:
-        pad = b"\0" * 5
-        prelude = hashlib.sha256(password.encode()).digest() + struct.pack("!H", len(pad)) + pad
+        prelude = authentication(password)
         prelude += record(SETTINGS, 0, b"v=2\npadding-md5=outdated")
     wire.sendall(prelude + record(SYN, stream) + record(DATA, stream, destination + payload))
 
@@ -75,13 +78,43 @@ def connect(port):
     return socket.create_connection((LOOPBACK, port), timeout=5)
 
 
+def expect_closed(wire):
+    try:
+        assert wire.recv(1) == b""
+    except ConnectionResetError:
+        pass
+
+
 def expect_rejected(port, password, destination):
     with connect(port) as wire:
         open_stream(wire, 1, destination, b"must not transit", password=password)
+        expect_closed(wire)
+
+
+def expect_authentication_boundaries(port, destination):
+    prelude = authentication("before")
+    oversized = authentication("before", 16 * 1024 - 34 + 1)
+    rejected = [prelude[:31], prelude[:33], prelude[:-1], oversized]
+    for incomplete in rejected:
+        with connect(port) as wire:
+            wire.sendall(incomplete)
+            # The first read must contain the digest, length and all declared padding.
+            expect_closed(wire)
+
+    with connect(port) as wire:
+        wire.sendall(prelude)
+        wire.settimeout(0.15)
         try:
-            assert wire.recv(1) == b""
-        except ConnectionResetError:
+            response = wire.recv(1)
+        except TimeoutError:
             pass
+        else:
+            raise AssertionError(("Unexpected AnyTLS response before the first session frame", response))
+        wire.settimeout(5)
+        wire.sendall(record(SETTINGS, 0, b"v=2\npadding-md5=outdated"))
+        payload = b"session after authentication"
+        open_stream(wire, 1, destination, payload)
+        expect_data(wire, 1, GREETING + payload, initial=True)
 
 
 def expect_metadata(controller, wire, inbound, user, network, port):
@@ -116,6 +149,7 @@ def exercise(binary, tcp_port, udp_port):
             status, _, result = request(controller, "PUT", "/configs", {"payload": json.dumps(config)})
             assert status == 204, result
             expect_rejected(inbound, "wrong", tcp_target)
+            expect_authentication_boundaries(inbound, tcp_target)
             with connect(inbound) as wire:
                 open_stream(wire, 1, tcp_target, b"TCP before reload", password="before")
                 assert expect_data(wire, 1, GREETING + b"TCP before reload", initial=True) == PADDING.encode()
