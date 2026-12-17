@@ -1148,6 +1148,11 @@ impl Tunnel {
         let _ = self.proxy_dialer.logs.set(logs);
     }
 
+    #[cfg(feature = "mitm")]
+    pub(crate) fn log_warning(&self, message: String) {
+        self.proxy_dialer.log(LogLevel::Warning, message);
+    }
+
     /// Supplies the current DNS service to outbound sessions that can outlive a reload.
     pub fn set_dns_service(
         &self,
@@ -1673,7 +1678,8 @@ impl Tunnel {
         #[cfg(feature = "mitm")]
         if !metadata.skip_mitm
             && let Some(runtime) = self.mitm_runtime()
-            && runtime.matcher.matches_target(
+            && runtime.should_intercept(
+                metadata.src_ip,
                 metadata.rule_host(),
                 metadata.dst_ip,
                 metadata.dst_port,

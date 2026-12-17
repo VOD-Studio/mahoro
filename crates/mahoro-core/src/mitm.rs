@@ -11,6 +11,7 @@ use mahoro_mitm::engine::{MitmEngine, MitmEngineConfig};
 use mahoro_mitm::http_engine::HttpEngine;
 use mahoro_mitm::interceptor::Interceptor;
 use mahoro_mitm::matcher::HostPortMatcher;
+use mahoro_mitm::pinning::{PinningConfig, PinningEvent, PinningInterceptor, PinningTracker};
 use mahoro_mitm::upstream::{
     BoxedStream, UpstreamDialer, UpstreamTarget, UpstreamTlsConfig, UpstreamTlsConnector,
 };
@@ -27,6 +28,8 @@ pub struct MitmRuntime {
     pub engine: Arc<MitmEngine>,
     /// Reload-safe Root CA store backing the Leaf Certificate issuer.
     pub ca_store: Arc<RootCaStore>,
+    /// Bounded SSL Pinning detection history and client-scoped Pinning Bypass tracker.
+    pub pinning: Arc<PinningTracker>,
     /// Whether matched UDP 443 QUIC connections should be downgraded to TCP.
     pub quic_downgrade: bool,
     /// Whether repeated client TLS certificate alerts trigger client-scoped Pinning Bypass.
@@ -39,6 +42,7 @@ impl fmt::Debug for MitmRuntime {
             .field("matcher", &self.matcher)
             .field("engine", &self.engine)
             .field("ca_generation", &self.ca_store.generation())
+            .field("pinning", &self.pinning)
             .field("quic_downgrade", &self.quic_downgrade)
             .field("auto_bypass_on_pinning", &self.auto_bypass_on_pinning)
             .finish_non_exhaustive()
@@ -54,6 +58,31 @@ impl MitmRuntime {
         ca_store: Arc<RootCaStore>,
         tunnel: &Arc<Tunnel>,
         interceptor: Arc<dyn Interceptor>,
+    ) -> Result<Self, MitmError> {
+        Self::from_config_with_pinning(
+            raw,
+            matcher,
+            ca_store,
+            tunnel,
+            interceptor,
+            PinningConfig {
+                auto_bypass: raw.mitm.auto_bypass_on_pinning,
+                ..PinningConfig::default()
+            },
+        )
+    }
+
+    /// Builds a [`MitmRuntime`] with an explicit [`PinningConfig`].
+    ///
+    /// Wraps `interceptor` in a [`PinningInterceptor`] for TLS handshake events and stores only a
+    /// [`Weak`] reference to `tunnel` for upstream dialing and warning logs (avoiding `Arc` cycles).
+    pub fn from_config_with_pinning(
+        raw: &RawConfig,
+        matcher: Arc<HostPortMatcher>,
+        ca_store: Arc<RootCaStore>,
+        tunnel: &Arc<Tunnel>,
+        interceptor: Arc<dyn Interceptor>,
+        pinning_config: PinningConfig,
     ) -> Result<Self, MitmError> {
         let client_fingerprint = (!raw.mitm.client_fingerprint.trim().is_empty())
             .then(|| raw.mitm.client_fingerprint.clone());
@@ -75,11 +104,23 @@ impl MitmRuntime {
             Arc::new(upstream_tls),
             Arc::clone(&interceptor),
         ));
+        let pinning = Arc::new(PinningTracker::new(pinning_config));
+        let auto_bypass_on_pinning = pinning.auto_bypass_enabled();
+        let log_tunnel = Arc::downgrade(tunnel);
+        let engine_interceptor: Arc<dyn Interceptor> = Arc::new(
+            PinningInterceptor::new(interceptor, Arc::clone(&pinning)).with_callback(
+                move |event| {
+                    if let Some(tunnel) = log_tunnel.upgrade() {
+                        tunnel.log_warning(format_pinning_warning(event));
+                    }
+                },
+            ),
+        );
         let cert_issuer = Arc::new(LazyCertIssuer::new(Arc::clone(&ca_store)));
         let engine = Arc::new(MitmEngine::new(
             cert_issuer,
             http_engine,
-            interceptor,
+            engine_interceptor,
             MitmEngineConfig {
                 h2_enabled: raw.mitm.h2,
             },
@@ -88,10 +129,65 @@ impl MitmRuntime {
             matcher,
             engine,
             ca_store,
+            pinning,
             quic_downgrade: raw.mitm.quic_downgrade,
-            auto_bypass_on_pinning: raw.mitm.auto_bypass_on_pinning,
+            auto_bypass_on_pinning,
         })
     }
+
+    /// Returns `true` when `(client_ip, host)` (falling back to `dst_ip` when `host` is empty)
+    /// currently has an active, unexpired Pinning Bypass entry.
+    #[must_use]
+    pub fn is_pinning_bypassed(
+        &self,
+        client_ip: Option<IpAddr>,
+        host: &str,
+        dst_ip: Option<IpAddr>,
+    ) -> bool {
+        let Some(client_ip) = client_ip else {
+            return false;
+        };
+        let trimmed = host.trim();
+        if !trimmed.is_empty() {
+            self.pinning.is_bypassed(client_ip, trimmed)
+        } else if let Some(dst_ip) = dst_ip {
+            self.pinning
+                .is_bypassed(client_ip, &dst_ip.to_canonical().to_string())
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` when `(host, dst_ip, port)` matches the MITM hostname/port policy and
+    /// `(client_ip, host)` is not currently in Pinning Bypass.
+    ///
+    /// Intended for both TCP MITM Interception dispatch and UDP QUIC Downgrade eligibility.
+    #[must_use]
+    pub fn should_intercept(
+        &self,
+        client_ip: Option<IpAddr>,
+        host: &str,
+        dst_ip: Option<IpAddr>,
+        port: u16,
+    ) -> bool {
+        self.matcher.matches_target(host, dst_ip, port)
+            && !self.is_pinning_bypassed(client_ip, host, dst_ip)
+    }
+}
+
+fn format_pinning_warning(event: &PinningEvent) -> String {
+    let client = event
+        .client_ip
+        .map_or_else(|| "unknown".to_owned(), |ip| ip.to_string());
+    let host = if event.host.is_empty() {
+        "unknown"
+    } else {
+        event.host.as_str()
+    };
+    format!(
+        "[MITM] ssl pinning detected client={client} host={host} alert={} bypass_activated={}",
+        event.alert, event.bypass_activated
+    )
 }
 
 /// [`UpstreamDialer`] that routes and dials MITM upstream TCP connections through a [`Tunnel`].
