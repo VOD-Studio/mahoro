@@ -1092,6 +1092,7 @@ impl CertDecompressor for ZstdDecompressor {
 mod tests {
     use super::*;
     use crate::client::EchSource;
+    use crate::client_hello::shaped_client_config_with_ech;
     use rustls_shaped::compress::{CertCompressor, CompressionFailed, CompressionLevel};
     use rustls_shaped::crypto::ring::kx_group::{SECP256R1, X25519};
     use rustls_shaped::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
