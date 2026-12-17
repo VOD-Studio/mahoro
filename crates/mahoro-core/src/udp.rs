@@ -327,7 +327,7 @@ fn should_downgrade_quic<R>(
     let host = sniffed_sni
         .as_deref()
         .unwrap_or_else(|| metadata.rule_host());
-    runtime.matcher.matches_target(host, metadata.dst_ip, 443)
+    runtime.should_intercept(metadata.src_ip, host, metadata.dst_ip, 443)
 }
 
 #[cfg(test)]
