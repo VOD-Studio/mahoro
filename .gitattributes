@@ -1,0 +1,2 @@
+# OpenVPN test vectors preserve the exact output of the Go reference.
+crates/mahoro-openvpn/tests/*.tsv text eol=lf
