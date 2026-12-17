@@ -11,7 +11,7 @@ use mahoro_common::structure::DynValue;
 use mahoro_core::cache::CacheStore;
 use mahoro_core::config::{
     NamedTransparentConfig, NamedTransparentKind, NamedTunnelConfig, RawConfig, RawTuicServer,
-    TunnelConfig, ValidatedConfig, parse_and_validate, split_tunnel_address,
+    TunnelConfig, ValidatedConfig, parse_and_validate_at, split_tunnel_address,
 };
 use mahoro_core::core_update::CoreUpdate;
 use mahoro_core::stats::ConnectionManager;
@@ -730,6 +730,8 @@ pub struct Executor {
     global_tuic: Arc<Mutex<named_proxy::GlobalTuic>>,
     tun: Arc<Mutex<tun::TunSlot>>,
     named_tun: Arc<Mutex<tun::NamedTunListeners>>,
+    #[cfg(feature = "mitm")]
+    mitm: Arc<Mutex<crate::mitm::MitmSlot>>,
     #[cfg(target_os = "linux")]
     firewall: Firewall,
     source: Arc<ConfigSource>,
@@ -821,6 +823,13 @@ impl Executor {
         tun.update(&raw, rx.clone(), &udp_sessions).await;
         let mut tunnels = TunnelListeners::default();
         tunnels.update(config.tunnels, rx, &udp_sessions).await;
+        #[cfg(feature = "mitm")]
+        let mitm = {
+            let mut slot = crate::mitm::MitmSlot::default();
+            slot.update(&home, &sender.borrow().running.raw.mitm)
+                .await?;
+            Arc::new(Mutex::new(slot))
+        };
         cache.set_store_selected(sender.borrow().running.raw.profile.store_selected);
         let executor = Self {
             live: sender,
@@ -834,6 +843,8 @@ impl Executor {
             global_tuic: Arc::new(Mutex::new(global_tuic)),
             tun: Arc::new(Mutex::new(tun)),
             named_tun: Arc::new(Mutex::new(named_tun)),
+            #[cfg(feature = "mitm")]
+            mitm,
             #[cfg(target_os = "linux")]
             firewall,
             source: Arc::new(source),
@@ -894,7 +905,8 @@ impl Executor {
                 } else {
                     read_reload_path(&self.home, Path::new(&path))?
                 };
-                let mut config = parse_and_validate(&bytes).map_err(|e| e.to_string())?;
+                let mut config =
+                    parse_and_validate_at(&bytes, &self.home).map_err(|e| e.to_string())?;
                 let raw = &mut config.raw;
                 raw.secret.clone_from(&old.raw.secret);
                 raw.external_controller
@@ -931,7 +943,8 @@ impl Executor {
     ) -> Result<Arc<RawConfig>, String> {
         let mut listeners = self.listeners.lock().await;
         let bytes = self.source.read().map_err(|error| error.to_string())?;
-        let mut config = parse_and_validate(&bytes).map_err(|error| error.to_string())?;
+        let mut config =
+            parse_and_validate_at(&bytes, &self.home).map_err(|error| error.to_string())?;
         flags.overrides(&mut config.raw);
         crate::check_controller(&config.raw)?;
         self.reload(&mut listeners, config, &self.current(), true)
@@ -1010,6 +1023,12 @@ impl Executor {
             .await
             .update(config.tunnels, self.live.subscribe(), &self.udp_sessions)
             .await;
+        #[cfg(feature = "mitm")]
+        self.mitm
+            .lock()
+            .await
+            .update(&self.home, &self.current().raw.mitm)
+            .await?;
         drop(forwarding);
         old.tunnel.stop_provider_updates();
         self.auto_update_ui().await;
@@ -1511,7 +1530,7 @@ mod tests {
         let cache = CacheStore::open(home.path().join("cache.redb")).unwrap();
         let executor = Arc::new(
             Executor::start(
-                parse_and_validate(config.as_bytes()).unwrap(),
+                parse_and_validate_at(config.as_bytes(), home.path()).unwrap(),
                 ConfigSource::Bytes(config.into_bytes()),
                 home.path().to_owned(),
                 Arc::new(cache),

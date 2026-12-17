@@ -16,7 +16,8 @@ path = "src/main.rs"
 workspace = true
 
 [features]
-default = ["tun-userspace", "proto-faketcp", "proto-wireguard", "proto-easytier", "proto-masque", "proto-openvpn"]
+default = ["tun-userspace", "mitm", "proto-faketcp", "proto-wireguard", "proto-easytier", "proto-masque", "proto-openvpn"]
+mitm = ["dep:mahoro-mitm", "mahoro-core/mitm", "mahoro-api/mitm"]
 tun-userspace = ["mahoro-core/tun-userspace"]
 low-memory = ["mahoro-core/low-memory"]
 android-cmfa = ["mahoro-api/android-cmfa", "mahoro-core/android-cmfa", "dep:jni"]
@@ -35,6 +36,7 @@ proto-ssh = ["mahoro-outbound/proto-ssh"]
 
 [dependencies]
 mahoro-tls.workspace = true
+mahoro-mitm = { workspace = true, optional = true }
 mahoro-transport.workspace = true
 mahoro-core.workspace = true
 mahoro-outbound.workspace = true
@@ -80,3 +82,4 @@ libloading = "0.8.9"
 [dev-dependencies]
 trycmd = "1"
 tempfile = "3"
+x509-parser = "0.18"

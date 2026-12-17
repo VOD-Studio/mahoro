@@ -4242,6 +4242,7 @@ dependencies = [
  "mahoro-inbound",
  "mahoro-kcptun",
  "mahoro-kcptun-snappy",
+ "mahoro-mitm",
  "mahoro-net",
  "mahoro-outbound",
  "mahoro-rules",
@@ -4259,6 +4260,7 @@ dependencies = [
  "tokio-rustls",
  "trycmd",
  "windows-sys 0.61.2",
+ "x509-parser",
 ]
 
 [[package]]

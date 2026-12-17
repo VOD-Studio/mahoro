@@ -12,6 +12,8 @@ mod executor;
 #[cfg(target_os = "linux")]
 mod firewall;
 mod flags;
+#[cfg(feature = "mitm")]
+mod mitm;
 mod ntp;
 mod tls_ech;
 mod tls_files;
@@ -114,6 +116,15 @@ fn run_command(args: &[impl AsRef<OsStr>]) -> Result<(), (u8, String)> {
             .collect();
         return if command == "age" {
             age::run_cli(&args).map_err(|error| (2, error.to_string()))
+        } else if args.first().map(String::as_str) == Some("mitm-ca") {
+            #[cfg(feature = "mitm")]
+            {
+                mitm::run_generate_cli(&args[1..])
+            }
+            #[cfg(not(feature = "mitm"))]
+            {
+                Err((2, mahoro_core::config::MITM_DISABLED_ERROR.to_owned()))
+            }
         } else {
             match generator::run_cli(&args) {
                 Ok(generator::GenerateDispatch::Handled) => Ok(()),
