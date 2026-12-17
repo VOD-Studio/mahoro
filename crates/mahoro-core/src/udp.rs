@@ -178,6 +178,12 @@ impl Tunnel {
         }
         let buffered = self.sniff_udp(&mut metadata, &first.payload, packets).await;
         Self::apply_dns_mapping(self.resolver(), &mut metadata);
+        #[cfg(feature = "mitm")]
+        if let Some(runtime) = self.mitm_runtime()
+            && should_downgrade_quic(&runtime, &metadata, &first.payload, &buffered)
+        {
+            return Ok(());
+        }
         let matched = self.match_inbound(&mut metadata).await?;
         let mut ctx = self.dial_context();
         ctx.resolver = first.resolver.clone();
@@ -292,6 +298,36 @@ impl Tunnel {
             result = upload => result,
         }
     }
+}
+
+#[cfg(feature = "mitm")]
+fn should_downgrade_quic<R>(
+    runtime: &crate::mitm::MitmRuntime,
+    metadata: &Metadata,
+    first: &[u8],
+    buffered: &[UdpPacket<R>],
+) -> bool {
+    if metadata.skip_mitm || metadata.dst_port != 443 || !runtime.quic_downgrade || first.is_empty()
+    {
+        return false;
+    }
+    let mut sniffer = mahoro_net::sniffer::QuicSniffer::default();
+    let mut result = sniffer.receive(first);
+    for packet in buffered {
+        if !matches!(result, Ok(None)) {
+            break;
+        }
+        result = sniffer.receive(&packet.payload);
+    }
+    let sniffed_sni = match result {
+        Ok(sni) => sni,
+        Err(mahoro_net::sniffer::SniffError::HostIsIp) => None,
+        Err(_) => return false,
+    };
+    let host = sniffed_sni
+        .as_deref()
+        .unwrap_or_else(|| metadata.rule_host());
+    runtime.matcher.matches_target(host, metadata.dst_ip, 443)
 }
 
 #[cfg(test)]
