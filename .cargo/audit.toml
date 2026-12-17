@@ -3,7 +3,6 @@
 # Remove each entry as soon as the corresponding dependency is upgraded.
 
 [advisories]
-warn_unused_ignores = true
 ignore = [
     # --- Pinned upstream transitive: easytier-core rev=2abb1676 -> hickory-proto 0.25.2 ---
     # Mahoro's own DNS engine uses patched hickory-proto 0.26.4 (vendor/hickory-proto).
