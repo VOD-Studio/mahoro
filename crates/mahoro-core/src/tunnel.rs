@@ -1673,12 +1673,19 @@ impl Tunnel {
         #[cfg(feature = "mitm")]
         if !metadata.skip_mitm
             && let Some(runtime) = self.mitm_runtime()
-            && runtime
-                .matcher
-                .matches_target(metadata.rule_host(), metadata.dst_ip, metadata.dst_port)
+            && runtime.matcher.matches_target(
+                metadata.rule_host(),
+                metadata.dst_ip,
+                metadata.dst_port,
+            )
         {
-            return handle_tcp_mitm(runtime, inbound, metadata, sniffed_prefix.unwrap_or_default())
-                .await;
+            return handle_tcp_mitm(
+                runtime,
+                inbound,
+                metadata,
+                sniffed_prefix.unwrap_or_default(),
+            )
+            .await;
         }
 
         let (send_payload, mut prefetched) = oneshot::channel::<Vec<u8>>();

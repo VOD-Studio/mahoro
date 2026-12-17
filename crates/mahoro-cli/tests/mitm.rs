@@ -550,7 +550,10 @@ async fn live_daemon_intercepts_http_connect_socks5_and_reloads_ca() {
     )
     .await
     .unwrap();
-    assert!(old_res.is_err(), "old CA must no longer verify after hot-reload");
+    assert!(
+        old_res.is_err(),
+        "old CA must no longer verify after hot-reload"
+    );
 
     let s = http_connect(proxy_port, "api.example.com", origin_port)
         .await

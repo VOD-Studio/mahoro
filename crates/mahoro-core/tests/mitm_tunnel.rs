@@ -111,11 +111,7 @@ fn tls_connector_trusting(ca_pem: &str) -> TlsConnector {
     TlsConnector::from(Arc::new(config))
 }
 
-async fn https_get<IO>(
-    stream: IO,
-    sni: &str,
-    trusted_ca_pem: &str,
-) -> io::Result<(String, String)>
+async fn https_get<IO>(stream: IO, sni: &str, trusted_ca_pem: &str) -> io::Result<(String, String)>
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -153,8 +149,9 @@ fn attach_mitm(
         },
         ..RawConfig::default()
     };
-    let runtime = MitmRuntime::from_config(&raw, matcher, ca_store, tunnel, Arc::new(NoopInterceptor))
-        .expect("build MitmRuntime");
+    let runtime =
+        MitmRuntime::from_config(&raw, matcher, ca_store, tunnel, Arc::new(NoopInterceptor))
+            .expect("build MitmRuntime");
     tunnel.set_mitm_runtime(Some(Arc::new(runtime)));
 }
 
@@ -195,14 +192,18 @@ async fn matched_tls_is_intercepted_via_duplex_and_tcp_stream() {
     .expect("TLS handshake trusted Root CA");
     let _ = timeout(Duration::from_secs(2), server).await;
 
-    assert_ne!(peer_fp, origin.fingerprint, "expected Leaf Certificate, not origin cert");
+    assert_ne!(
+        peer_fp, origin.fingerprint,
+        "expected Leaf Certificate, not origin cert"
+    );
     assert!(resp.contains("200 OK"), "unexpected response: {resp}");
     assert!(resp.ends_with("hello-origin"), "unexpected body: {resp}");
 
     // 2. Via Tunnel::handle_tcp_stream (real TcpStream)
     let pair_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let pair_addr = pair_listener.local_addr().unwrap();
-    let (client_tcp, accepted) = tokio::join!(TcpStream::connect(pair_addr), pair_listener.accept());
+    let (client_tcp, accepted) =
+        tokio::join!(TcpStream::connect(pair_addr), pair_listener.accept());
     let client_tcp = client_tcp.unwrap();
     let (inbound_tcp, _) = accepted.unwrap();
     let meta = Metadata {
@@ -274,7 +275,11 @@ async fn sniffed_pure_ip_tls_replays_prefix_and_is_intercepted() {
 #[tokio::test]
 async fn unmatched_excluded_and_non_matching_port_take_passthrough() {
     let origin = spawn_https_origin(
-        &["api.example.com", "excluded.example.com", "other.example.org"],
+        &[
+            "api.example.com",
+            "excluded.example.com",
+            "other.example.org",
+        ],
         "passthrough-ok",
     )
     .await;
@@ -321,8 +326,14 @@ async fn unmatched_excluded_and_non_matching_port_take_passthrough() {
         .expect("client trusted origin cert directly");
         let _ = timeout(Duration::from_secs(2), server).await;
 
-        assert_eq!(peer_fp, target.fingerprint, "host={host} must receive origin cert");
-        assert!(resp.ends_with(expected_body), "unexpected body for {host}: {resp}");
+        assert_eq!(
+            peer_fp, target.fingerprint,
+            "host={host} must receive origin cert"
+        );
+        assert!(
+            resp.ends_with(expected_body),
+            "unexpected body for {host}: {resp}"
+        );
     }
 
     // 2. MITM disabled via set_mitm_runtime(None)
@@ -527,9 +538,15 @@ async fn upstream_routes_through_rules_fakeip_and_hosts_without_recursion() {
     assert_eq!(adapter.dials.load(Ordering::SeqCst), 2);
     assert!(adapter.all_skip_mitm.load(Ordering::SeqCst));
     let seen = adapter.seen_hosts.lock().unwrap().clone();
-    assert_eq!(seen[0], ("api.example.com".to_owned(), Some(origin.addr.ip())));
+    assert_eq!(
+        seen[0],
+        ("api.example.com".to_owned(), Some(origin.addr.ip()))
+    );
     // hosts override resolves fake.example.com -> 127.0.0.1 and clears host via Metadata::pure()
-    assert_eq!(seen[1], (String::new(), Some(IpAddr::V4(Ipv4Addr::LOCALHOST))));
+    assert_eq!(
+        seen[1],
+        (String::new(), Some(IpAddr::V4(Ipv4Addr::LOCALHOST)))
+    );
 
     // 4. Direct handle_tcp with skip_mitm = true bypasses MITM (even for matched host)
     let (client, inbound) = tokio::io::duplex(64 * 1024);
@@ -551,13 +568,19 @@ async fn upstream_routes_through_rules_fakeip_and_hosts_without_recursion() {
     .unwrap()
     .unwrap();
     let _ = timeout(Duration::from_secs(2), server).await;
-    assert_eq!(peer_fp, origin.fingerprint, "skip_mitm=true must bypass MITM");
+    assert_eq!(
+        peer_fp, origin.fingerprint,
+        "skip_mitm=true must bypass MITM"
+    );
     assert!(resp.ends_with("routed-ok"));
 
     // 5. No Arc cycle between Tunnel and MitmRuntime
     let weak = Arc::downgrade(&tunnel);
     drop(tunnel);
-    assert!(weak.upgrade().is_none(), "Tunnel must not leak due to Arc cycle");
+    assert!(
+        weak.upgrade().is_none(),
+        "Tunnel must not leak due to Arc cycle"
+    );
 }
 
 #[tokio::test]
@@ -575,7 +598,12 @@ async fn replacing_root_ca_flushes_cached_leaf_certificates() {
         None,
     ));
     let port_str = origin.addr.port().to_string();
-    attach_mitm(&tunnel, &["rotate.example.com"], &[&port_str], Arc::clone(&ca_store));
+    attach_mitm(
+        &tunnel,
+        &["rotate.example.com"],
+        &[&port_str],
+        Arc::clone(&ca_store),
+    );
 
     // Handshake under CA 1
     let (client, inbound) = tokio::io::duplex(64 * 1024);
@@ -618,7 +646,10 @@ async fn replacing_root_ca_flushes_cached_leaf_certificates() {
     .await
     .unwrap();
     let _ = timeout(Duration::from_secs(2), server).await;
-    assert!(old_ca_result.is_err(), "old Root CA must no longer verify rotated leaf cert");
+    assert!(
+        old_ca_result.is_err(),
+        "old Root CA must no longer verify rotated leaf cert"
+    );
 
     // Handshake trusting CA 2 succeeds with a freshly minted Leaf Certificate
     let (client, inbound) = tokio::io::duplex(64 * 1024);
