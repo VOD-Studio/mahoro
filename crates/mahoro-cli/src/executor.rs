@@ -1043,13 +1043,6 @@ impl Executor {
         });
     }
 
-    /// Returns the active MITM Interception runtime attached to the live tunnel, if enabled.
-    #[cfg(feature = "mitm")]
-    #[expect(dead_code, reason = "consumed by controller MITM endpoints (#15)")]
-    pub fn mitm_runtime(&self) -> Option<Arc<mahoro_core::mitm::MitmRuntime>> {
-        self.live.borrow().running.tunnel.mitm_runtime()
-    }
-
     async fn update_named_proxies(&self, listeners: NamedInbounds, settings: &Arc<RawConfig>) {
         self.named_proxy
             .lock()
