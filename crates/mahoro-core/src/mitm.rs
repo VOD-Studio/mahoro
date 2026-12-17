@@ -59,13 +59,16 @@ impl MitmRuntime {
             .then(|| raw.mitm.client_fingerprint.clone());
         let global_client_fingerprint = (!raw.global_client_fingerprint.trim().is_empty())
             .then(|| raw.global_client_fingerprint.clone());
-        let upstream_tls = UpstreamTlsConnector::new(UpstreamTlsConfig {
-            skip_cert_verify: raw.mitm.skip_cert_verify,
-            client_fingerprint,
-            global_client_fingerprint,
-            custom_ca_pems: raw.tls.custom_certificates.clone(),
-            ..UpstreamTlsConfig::default()
-        })?;
+        let upstream_tls = UpstreamTlsConnector::new(
+            UpstreamTlsConfig {
+                skip_cert_verify: raw.mitm.skip_cert_verify,
+                client_fingerprint,
+                global_client_fingerprint,
+                custom_ca_pems: raw.tls.custom_certificates.clone(),
+                ..UpstreamTlsConfig::default()
+            }
+            .with_h2(raw.mitm.h2),
+        )?;
         let dialer = Arc::new(TunnelUpstreamDialer::new(Arc::downgrade(tunnel)));
         let http_engine = Arc::new(HttpEngine::new(
             dialer,
