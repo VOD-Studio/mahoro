@@ -61,7 +61,7 @@ all = { level = "warn", priority = -1 }
 [workspace.dependencies]
 dashmap = "6.2"
 hickory-proto = "=0.26.4"
-lru = { version = "0.18.5", default-features = false }
+lru = { version = "0.19.2", default-features = false }
 mahoro-common = { path = "crates/mahoro-common" }
 mahoro-crypto = { path = "crates/mahoro-crypto" }
 mahoro-dns = { path = "crates/mahoro-dns" }
@@ -73,7 +73,7 @@ mahoro-transport = { path = "crates/mahoro-transport", default-features = false 
 mahoro-outbound = { path = "crates/mahoro-outbound", default-features = false }
 mahoro-tun = { path = "crates/mahoro-tun", default-features = false }
 mahoro-core = { path = "crates/mahoro-core" }
-quinn-jls = { version = "=0.4.0", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn-jls = { version = "=0.4.1", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 # 0.6.7 is the first release with the Windows GNU IUCV fix.
 socket2 = { version = "0.6.7", features = ["all"] }
 

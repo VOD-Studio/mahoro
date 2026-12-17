@@ -44,7 +44,7 @@ name = "ts_magicsock"
 path = "src/lib.rs"
 
 [dependencies.if-addrs]
-version = "0.15"
+version = "0.16"
 
 [dependencies.rand]
 version = "0.10"
