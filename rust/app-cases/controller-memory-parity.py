@@ -78,7 +78,7 @@ def main():
                 home.mkdir()
                 (native_sample if options.native else exercise)(binary, home, fallback)
         if options.front_door:
-            assert fallback.exists() and fallback.stat().st_size == 0
+            assert not fallback.exists() or fallback.stat().st_size == 0
 
 
 if __name__ == "__main__":

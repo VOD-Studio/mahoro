@@ -76,8 +76,8 @@ def compare(reference, builds, work):
             if actual != expected:
                 differences.append((i, tuple(fields), build.name, expected, actual))
             if is_front_door:
-                assert fallback.exists() and fallback.stat().st_size == 0, (
-                    "unexpected fallback", i, build, fallback.read_text()
+                assert not fallback.exists() or fallback.stat().st_size == 0, (
+                    "unexpected fallback", i, build, fallback.read_text() if fallback.exists() else None
                 )
             else:
                 assert not fallback.exists() or fallback.stat().st_size == 0, (

@@ -341,7 +341,7 @@ def run(label, binary, executable, profile):
                     assert (state / "identity.secret").read_text() == generated, "identity changed across restart"
             fallback = work / "fallback.log"
             if label == "front-door":
-                assert fallback.exists() and fallback.stat().st_size == 0, (
+                assert not fallback.exists() or fallback.stat().st_size == 0, (
                     "unexpected Front Door fallback", fallback.read_text() if fallback.exists() else None
                 )
             else:

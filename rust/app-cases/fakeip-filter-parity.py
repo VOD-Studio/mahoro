@@ -286,7 +286,7 @@ def main():
                 if binary:
                     exercise(str(Path(binary).resolve()), upstream, assets, env=env)
         if args.front_door:
-            assert fallback_log.exists() and fallback_log.stat().st_size == 0
+            assert not fallback_log.exists() or fallback_log.stat().st_size == 0
 
 
 if __name__ == "__main__":

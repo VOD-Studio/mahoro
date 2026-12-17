@@ -6,5 +6,19 @@
     "convert-ruleset",
     "generate"
   ],
-  "units": []
+  "units": [
+    {
+      "name": "wildcard",
+      "crate": "wildcard-rs",
+      "path": "../units/wildcard-rs",
+      "commands": [
+        "mihomo",
+        "age",
+        "generate",
+        "convert-ruleset"
+      ],
+      "switch": "RUST_ANYTHING_UNIT_WILDCARD"
+    }
+  ],
+  "lifted": true
 }

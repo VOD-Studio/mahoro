@@ -264,7 +264,7 @@ def run_daemon_case(label, binary, work, net, profile_name, proxy_extra, check_f
         with controller["daemon"](str(binary), json.dumps(config), ctl, mixed, home=home, env=env):
             check_fn(hostname, ctl, mixed, dns_port)
     if label == "front":
-        assert fallback.exists() and fallback.stat().st_size == 0, (
+        assert not fallback.exists() or fallback.stat().st_size == 0, (
             label, profile_name, fallback.exists(), fallback.read_bytes() if fallback.exists() else None
         )
     print(f"{label}/{profile_name}: passed", flush=True)

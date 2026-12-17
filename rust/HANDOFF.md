@@ -1,6 +1,20 @@
 # Mahoro 迁移与验收记录
 
-整单元进度 **187 / 187（100%）**，全部 187 个迁移单元均已结项并完成实机验收；Phase 5 工程门禁、性能基准与义务审阅包均已就绪，待用户审阅确认后再决定是否执行 `obligations attest`/`waive` 与 `rust-anything app lift`。
+整单元进度 **187 / 187（100%）**，全部 187 个迁移单元均已结项并完成实机验收；Phase 5 Obligations（`ADR-015` / `ADR-016`，**0 blockers**）、性能基准与 `rust/app/` 纯 Rust Lift 均已完成（已移除全部 Go 回退路径与开关，双入口 `mahoro` / `rust/app` `mihomo` 均 100% 纯 Rust 运行）。
+
+## 2026-12-17 Phase 5 纯 Rust Lift、工作区收敛与 AnyTLS 单包认证修复
+
+- **Obligations 清零（0 blockers）**：用户审阅 [OBLIGATIONS-REVIEW.md](OBLIGATIONS-REVIEW.md) 并批准后，已在 [DECISIONS.md](DECISIONS.md) 与 [obligations-decisions.toml](obligations-decisions.toml) 落盘 `ADR-015`（签认 6 类扫描受限类别：`export`、`command`、`flag`、`route`、`env`、`error-path`）与 `ADR-016`（豁免 2,463 项 Go 内部义务 = 1,163 导出 + 1,300 错误路径，手工绑定 `0` 项）；`.codex/bin/rust-anything obligations . --check` 返回 **0 blockers**。
+- **`rust/app/` 纯 Rust Lift**：在仓库原地完成纯 Rust 切换（移除 `rust/app/src/original.rs` 与全部 Go 回退路径、`RUST_ANYTHING_*` 开关；[rust/app/src/main.rs](app/src/main.rs) 与 [rust/app/src/units/mod.rs](app/src/units/mod.rs) 经 [wildcard.rs](app/src/units/wildcard.rs) 统一路由至 `mahoro-cli`；[rust/app/Cargo.toml](app/Cargo.toml) 清理冗余直连依赖、补齐 `unsafe_code = "deny"` 与 Release profile；[rust/app/rust-anything.json](app/rust-anything.json) 标记 `"lifted": true`；保留 [rust/app/tests/app_cases.rs](app/tests/app_cases.rs) 的 19 条 `trycmd` 用例与 `version_banner_follows_adr_006_and_011` 断言，并在 [cli.rs](app/src/cli.rs) 补充路由单测；同步兼容 9 个实机对照脚本中对旧 Front Door 0 字节回退日志文件的存在性断言）。
+  - **记录 `rust-anything 5.2.0 app lift` 的两处工具限制**（本次在用户确认后采用原地等价 Lift，未修改任何录制用例，保持 `crates/` 与 `vendor/` 目录布局）：
+    1. `app lift` 仅复制 `rust/{app, app-cases, units}` 至 `/tmp/rust-anything-lift-*`，不复制根目录 `crates/` 与 `vendor/`，导致 `rust/app/Cargo.toml` 的 `../../crates/mahoro-cli` 等相对路径在临时副本内无法解析；
+    2. `app lift` 会无条件覆盖 `rust/app/tests/app_cases.rs` 且不跳过依赖自定义 `normalizers` 的 `version.toml`，而 `trycmd` 不执行 `rust-anything.json` 中的正则归一化器（[version.stdout](app-cases/version.stdout) 保留 Go 基线输出以配合 ADR-006/ADR-011 品牌串归一化）。
+- **全量验收与门禁**：
+  - 4 个桥接单元 `gate` 全部通过（**683/683 精确匹配**：`murmur3-rs` 109/109、`wildcard-rs` 272/272、`ss-core-rs` 61/61、`ssr-tools-rs` 241/241），`rust-anything map . --check` 确认 0 处原始代码漂移，已刷新 [PORT_MAP.md](PORT_MAP.md)（`rust/app/src/units/wildcard.rs` 标记为 `Rust only`）。
+  - `rust-anything app replay`：独立 `target/debug/mahoro` **20/20**，纯 Rust `rust/app/target/debug/mihomo` **20/20**（[replay-report.md](app-cases/replay-report.md)）；`rust-anything app drift`：**No drift（20/20）**（[drift-report.md](app-cases/drift-report.md)）。
+  - `cargo fmt --all -- --check`、`cargo fmt --manifest-path rust/app/Cargo.toml -- --check`、全工作区与 `rust/app` 严格 `cargo clippy --all-targets -- -D warnings` 全绿；`cargo test --workspace` **662 passed, 0 failed, 43 ignored**；`cargo test --manifest-path rust/app/Cargo.toml` **4 passed, 0 failed**（含 19 条 `trycmd` 用例）。
+  - [version-contract.py](app-cases/version-contract.py) 与 [cli-flags-parity.py](app-cases/cli-flags-parity.py) 全绿；`rust/app/src/` 零 `original` / `RUST_ANYTHING_` / `unsafe` 引用。
+- **遗留分支与 AnyTLS 收尾**：合入 `mahoro-anytls-auth-read` 改动并改用 `UDP_RECEIVE_BUFFER_SIZE` 兼容标准 16 KiB / `low-memory` 8 KiB 单包认证读取语义（`0a5537c`，`anytls-inbound-parity.py` 三入口与 `anytls-session-parity.py` 全绿），清理全部 6 个本地 worktree 与本地/远端临时分支 `codex/mahoro-native-20261214`。后续按需再补 `rust/cutover.sh` 与全平台 Release CI。
 
 REALITY（`listener/reality/` 及出/入站 `reality-opts` / `reality-config`）已以零 `unsafe` 纯 Rust 实现完成迁移，覆盖客户端 `X25519`/`X25519MLKEM768` 浏览器指纹、主动探测回落、服务端记录长度镜像与合并填充、限速透传回落、VLESS Vision 零拷贝直通以及 VLESS/VMess/Trojan 出入站与命名 HTTP/SOCKS/Mixed 入站。VLESS Encryption（`transport/vless/encryption/`）与 VLESS Vision（`transport/vless/vision/`）已以零 `unsafe` 实现完成迁移，并接入 VLESS 出站、命名入站、`vless://` 订阅与 Linux `controller-ech` ECH。TUIC v4 和 v5 客户端、服务端传输层、出站、URI 订阅、命名入站和顶层 `tuic-server:` 已全部迁移并通过实机对照（含 `controller-ech` QUIC ECH），TUIC 拥塞控制两个单元随 ShadowQUIC 的轨迹验证一并结项。Hysteria 1 单端口、UDP 端口跳跃和 FakeTCP 已接入守护进程出站并通过实机对照。Shadowsocks 内嵌核心和传统流加密已完成，覆盖加密方法注册表、密钥派生和 TCP/UDP 线格式。ShadowsocksR 协议、混淆和公共工具单元已完成，六种协议均验证 TCP 和 UDP。AnyTLS 出站客户端单元已完成。Shadowsocks simple-obfs HTTP 和 TLS 已完成。`transport/v2ray-plugin/` 已完成，支持客户端证书文件与出站 ECH。协议嗅探已迁移，覆盖 HTTP/1.1、明文 HTTP/2、TLS 和 QUIC。代理组、固定目标隧道、规则 provider 和 `convert-ruleset` 已迁移，DoT 支持上游证书选项和连接复用。VLESS XHTTP（`transport/xhttp/`）已完成迁移，HTTP/1.1、HTTP/2 和 HTTP/3 均接入 VLESS 出站，命名入站支持 HTTP/1.1 与 HTTP/2。单元状态和剩余依赖见 [迁移地图](MAP.md)。
 

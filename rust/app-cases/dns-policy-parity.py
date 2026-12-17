@@ -297,7 +297,7 @@ def main():
                 exercise_json(binary, env)
                 exercise_null(binary, env, pinned=index == 0)
         if args.front_door:
-            assert fallback.exists() and fallback.stat().st_size == 0
+            assert not fallback.exists() or fallback.stat().st_size == 0
 
 
 if __name__ == "__main__":

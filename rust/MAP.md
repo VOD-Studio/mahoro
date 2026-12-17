@@ -2,12 +2,12 @@
 
 - **Goal**: 将 `metacubex/mihomo`（`Meta` 分支 @ `0455d0d28c4526937380505153e65a843d8612e8`）全量重写为纯 Rust 代理内核 **Mahoro**（GPL-3.0），100% 兼容 mihomo 配置、CLI、环境变量与 External Controller REST/WS API。
 - **Detailed Plan**: [docs/phased-plan.md](../docs/phased-plan.md)
-- **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-014）
+- **Decisions (ADRs)**: [rust/DECISIONS.md](DECISIONS.md)（ADR-001 ~ ADR-016）
 - **Glossary**: [rust/GLOSSARY.md](GLOSSARY.md)
-- 整单元进度 **187 / 187（100%）**，全部 187 个迁移单元均已完成并实机验收。独立版和 Front Door 历史回放均为 **20/20**，Front Door 回退 **0/20**。跨架构、订阅、平台运行、Phase 5 基准评测及回放之外的配置诊断见 [HANDOFF.md](HANDOFF.md) 与 [docs/phase5-benchmark.md](../docs/phase5-benchmark.md)。
+- 整单元进度 **187 / 187（100%）**，全部 187 个迁移单元均已完成并实机验收。Phase 5 Obligations（0 blockers，ADR-015/ADR-016）与 `rust/app/` 纯 Rust Lift 均已完成，独立 `mahoro` 与纯 Rust `rust/app` `mihomo` 回放均为 **20/20**、`app drift` **No drift（20/20）**，无任何 Go 回退路径。跨架构、订阅、平台运行、Phase 5 基准评测及回放之外的配置诊断见 [HANDOFF.md](HANDOFF.md) 与 [docs/phase5-benchmark.md](../docs/phase5-benchmark.md)。
 - [桥接自动报告](PORT_MAP.md)仅包含四个桥接单元。其余单元以工作区原生测试、应用回放和互通记录验收。
 - **Handoff**: [rust/HANDOFF.md](HANDOFF.md)
-- **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, fallback 0.0%）
+- **Last Replay Report**: [rust/app-cases/replay-report.md](app-cases/replay-report.md)（20/20 passed, pure Rust lifted build） · **Drift Report**: [rust/app-cases/drift-report.md](app-cases/drift-report.md)（No drift）
 
 ## ADR Index
 
@@ -27,6 +27,8 @@
 | ADR-012 | 保留四项已经确认的故障处理差异 | accepted (2026-12-14) |
 | ADR-013 | 配置校验和连接故障的处理范围 | accepted (2026-12-14) |
 | ADR-014 | Windows TUN 使用旁置的 Wintun 库 | accepted (2026-12-14) |
+| ADR-015 | 签认 6 类扫描受限义务家族（`export`/`command`/`flag`/`route`/`env`/`error-path`） | accepted (2026-12-14) |
+| ADR-016 | 豁免 2,463 项 Go 内部义务（按 ADR-003 原生重写并端到端实机验证） | accepted (2026-12-14) |
 
 ## Research Backlog (`rust/research/`)
 
@@ -39,15 +41,16 @@
 - [x] [rust/research/sing-yamux.md](research/sing-yamux.md)
 - [x] [rust/research/shadowtls.md](research/shadowtls.md)
 
-## Active work (2026-12-14)
+## Active work (2026-12-17)
 
-- **All 187 / 187 units (`100%`) are complete (`done`)**:
+- **All 187 / 187 units (`100%`) are complete (`done`) and Phase 5 pure-Rust Lift is complete**:
   - `adapter/outbound/` is complete (`done`): optional `proto-tailscale` supports full Mahoro underlay hooks (`dialer-proxy`, `routing-mark`, `interface-name`, `tfo`, `mptcp`, `tun.enable`, `tls.custom-certifactes`, `proxy-server-nameserver`), arbitrary `https://` and plain `http://` control URLs (defaulting to `https://controlplane.tailscale.com`), default `state-dir` (`tailscale`) and optional `hostname`/`auth-key`, non-overlay split/DoH DNS over the Mahoro underlay, and WireGuard-only (`IsWireGuardOnly`, non-DISCO/DERP) direct UDP peer transport via vendored `geiserx-*` crates.
   - `dns/` is complete (`done`): native macOS ARM64 and Windows x64 GitHub Actions runners ([run 49278235957](https://github.com/VOD-Studio/mahoro/actions/runs/49278235957)) verified live `system`/`system://`/`dhcp://system` DNS, live `dhcp://<iface>` (`en0` on macOS, `Ethernet3` alias on Windows plus space-in-URL rejection parity), and all four offline `proto-tailscale` DNS/routing/WireGuard-only/plain-HTTP suites across pinned Go Mihomo, standalone Mahoro, and Front Door with 0 fallbacks.
-- **Phase 5 engineering prep complete — awaiting user sign-off before `app lift`**:
-  - 4/4 bridged unit `gate` checks pass (683/683 exact), `rust-anything map . --check` reports 0 changed originals, 0 `...` wildcards in `rust/app-cases/`, and 20/20 Front Door replay passes with a 0-byte `RUST_ANYTHING_FALLBACK_JOURNAL`.
-  - Release vs pinned Go Mihomo benchmarks recorded in [docs/phase5-benchmark.md](../docs/phase5-benchmark.md).
-  - Itemized obligations review package prepared in [rust/OBLIGATIONS-REVIEW.md](OBLIGATIONS-REVIEW.md) (2,463 uncovered Go-internal obligations across 175 packages + 6 unattested scanner families; 0 waived, 0 attested — awaiting explicit user approval before running `obligations attest`/`waive` and `rust-anything app lift`).
+  - **Phase 5 Obligations & Pure-Rust Lift complete**:
+    - `rust-anything obligations . --check` reports **0 blockers** (`ADR-015` attested 6 scanner-limited families, `ADR-016` waived 2,463 Go-internal export/error-path obligations, 0 manual bindings).
+    - `rust/app/` lifted in-place to pure Rust (`original.rs` and all `RUST_ANYTHING_*` fallback/kill-switch paths removed, `"lifted": true` in `rust/app/rust-anything.json`, `unsafe_code = "deny"` enabled); `rust-anything 5.2.0 app lift`'s staging copy (`../../crates/` outside `rust/`) and `trycmd` normalizer limitations are documented in [HANDOFF.md](HANDOFF.md).
+    - 4/4 bridged unit `gate` checks pass (683/683 exact), `rust-anything map . --check` reports 0 changed originals, 0 `...` wildcards in `rust/app-cases/`, `app replay` passes **20/20** on both `mahoro` and lifted `rust/app` `mihomo`, `app drift` reports **No drift (20/20)**, `cargo test --workspace` passes **662/662** (43 ignored), and `cargo test --manifest-path rust/app/Cargo.toml` passes **4/4** (including 19 `trycmd` cases and ADR-006/ADR-011 version banner checks).
+    - Release vs pinned Go Mihomo benchmarks recorded in [docs/phase5-benchmark.md](../docs/phase5-benchmark.md). Optional follow-ups: `rust/cutover.sh` and multi-platform Release CI workflow.
 
 ## Units by Phase (187 units total, 112,595 LOC)
 

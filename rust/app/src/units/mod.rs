@@ -1,51 +1,14 @@
-//! Front door command dispatcher (`rust/app/src/units/mod.rs`).
+//! Pure Rust command dispatcher (`rust/app/src/units/mod.rs`), lifted from the front door.
 
-mod age;
-mod generate;
-mod test_config;
-
-use std::ffi::OsString;
-use std::io::{self, Read};
 use std::process::ExitCode;
 
 use clap::ArgMatches;
 
-use crate::cli;
+mod wildcard;
 
 pub fn dispatch(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
     match command {
-        cli::ROOT => run_root(matches),
-        "age" => age::run(matches),
-        "generate" => generate::run(matches),
+        "mihomo" | "age" | "generate" | "convert-ruleset" => Some(wildcard::run(command, matches)),
         _ => None,
     }
-}
-
-fn run_root(matches: &ArgMatches) -> Option<ExitCode> {
-    let args: Vec<_> = matches
-        .get_many::<OsString>("args")
-        .into_iter()
-        .flatten()
-        .cloned()
-        .collect();
-    let flags = match mahoro_cli::Flags::parse(&args) {
-        Ok(flags) => flags,
-        Err(error) => return Some(ExitCode::from(error.report())),
-    };
-    if let Some(code) = mahoro_cli::try_run_version(&args) {
-        return Some(code);
-    }
-    if flags.enabled("t") {
-        return test_config::run(&args, flags);
-    }
-    if std::env::var_os("RUST_ANYTHING_UNIT_DAEMON").is_some_and(|mode| mode == "original") {
-        return None;
-    }
-    if flags.value_os("f") == "-" && flags.value_os("config").is_empty() {
-        let mut bytes = Vec::new();
-        io::stdin().read_to_end(&mut bytes).ok()?;
-        return mahoro_cli::try_run_daemon_from_stdin(&args, &bytes)
-            .or_else(|| Some(crate::original::run_with_stdin(&args, &bytes)));
-    }
-    mahoro_cli::try_run_daemon(&args)
 }

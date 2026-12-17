@@ -229,7 +229,7 @@ def main():
                 original = str(Path(args.original or "reference/mihomo/bin/mihomo").resolve())
                 exercise_shadowsocks(binary, original, upstreams, env)
         if args.front_door:
-            assert fallback.exists() and fallback.stat().st_size == 0
+            assert not fallback.exists() or fallback.stat().st_size == 0
 
 
 if __name__ == "__main__":

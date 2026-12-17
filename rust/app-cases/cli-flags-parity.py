@@ -236,7 +236,7 @@ def main():
                 non_utf8_paths(binary.resolve(), home, env)
             print(f"{binary}: root flags, stdin, and native path checks passed")
         if options.front_door:
-            assert fallback.exists() and fallback.stat().st_size == 0
+            assert not fallback.exists() or fallback.stat().st_size == 0
 
 
 if __name__ == "__main__":

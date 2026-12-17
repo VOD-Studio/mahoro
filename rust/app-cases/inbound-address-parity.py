@@ -100,7 +100,7 @@ def main():
             if arg:
                 exercise(Path(arg).resolve(), relay, echo, fallback)
         if options.front_door:
-            assert fallback.exists() and fallback.stat().st_size == 0
+            assert not fallback.exists() or fallback.stat().st_size == 0
 
 
 if __name__ == "__main__":

@@ -6,18 +6,16 @@
 
 | Unit | Crate | In Rust | Kept in the original | Cases | Last diff | Original | Last change |
 | --- | --- | --- | --- | ---: | ---: | --- | --- |
-| `reference/mihomo/common/murmur3/` | `rust/units/murmur3-rs` | `Sum32`, `Sum32WithSeed` | `New32`, `New32WithSeed` | 109 | 109/109 | unchanged | none |
-| `reference/mihomo/component/wildcard/` | `rust/units/wildcard-rs` | `Match` | - | 272 | 272/272 | unchanged | none |
-| `reference/mihomo/transport/shadowsocks/core/` | `rust/units/ss-core-rs` | `ListCipher`, `Kdf` | `PickCipher` | 61 | 61/61 | unchanged | none |
-| `reference/mihomo/transport/ssr/tools/` | `rust/units/ssr-tools-rs` | `HmacMD5`, `HmacSHA1`, `MD5Sum`, `SHA1Sum` | `AppendRandBytes` | 241 | 241/241 | unchanged | none |
+| `reference/mihomo/common/murmur3/` | `rust/units/murmur3-rs` | `Sum32`, `Sum32WithSeed` | `New32`, `New32WithSeed` | 109 | 109/109 | unchanged | 2026-12-14: wired to convert-ruleset, gate SKIPPED |
+| `reference/mihomo/component/wildcard/` | `rust/units/wildcard-rs` | `Match` | - | 272 | 272/272 | unchanged | 2026-12-14: wired to mihomo, age, generate, convert-ruleset, gate SKIPPED |
+| `reference/mihomo/transport/shadowsocks/core/` | `rust/units/ss-core-rs` | `ListCipher`, `Kdf` | `PickCipher` | 61 | 61/61 | unchanged | 2026-12-14: wired to generate, gate SKIPPED |
+| `reference/mihomo/transport/ssr/tools/` | `rust/units/ssr-tools-rs` | `HmacMD5`, `HmacSHA1`, `MD5Sum`, `SHA1Sum` | `AppendRandBytes` | 241 | 241/241 | unchanged | 2026-12-14: wired to age, gate SKIPPED |
 
 ## Whole app
 
 | Glue | Runs |
 | --- | --- |
-| `rust/app/src/units/age.rs` | Rust only |
-| `rust/app/src/units/generate.rs` | Rust only |
-| `rust/app/src/units/test_config.rs` | Rust, handing some cases to the original |
+| `rust/app/src/units/wildcard.rs` | Rust only |
 
 ## Not ported yet
 
