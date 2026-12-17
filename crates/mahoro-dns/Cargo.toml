@@ -18,7 +18,6 @@ android-cmfa = []
 base64 = "0.22"
 getrandom = "0.4"
 h3 = "0.0.8"
-h3-quinn = "0.0.10"
 hickory-proto.workspace = true
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2"] }
@@ -30,8 +29,9 @@ mahoro-common.workspace = true
 mahoro-net.workspace = true
 mahoro-rules.workspace = true
 mahoro-tls.workspace = true
+mahoro-transport.workspace = true
 percent-encoding = "2"
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn-jls.workspace = true
 rand = "0.10"
 socket2.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }

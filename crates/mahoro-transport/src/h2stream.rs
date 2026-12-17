@@ -74,7 +74,12 @@ pub async fn connect_http2(
 }
 
 /// Opens and closes an HTTP/2 connection without sending an HTTP request.
-pub async fn close_empty_http2(io: impl AsyncRead + AsyncWrite + Unpin) -> io::Result<()> {
+pub async fn close_empty_http2(io: impl AsyncRead + AsyncWrite + Unpin + Send) -> io::Result<()> {
+    let mut io = io;
+    close_empty_http2_inner(&mut io).await
+}
+
+async fn close_empty_http2_inner(io: &mut dyn crate::sing_mux::MuxStream) -> io::Result<()> {
     let (client, connection) = h2::client::handshake(io).await.map_err(io::Error::other)?;
     drop(client);
     connection.await.map_err(io::Error::other)
@@ -82,6 +87,13 @@ pub async fn close_empty_http2(io: impl AsyncRead + AsyncWrite + Unpin) -> io::R
 
 pub(crate) async fn connect_request(
     io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    request: Request<()>,
+) -> io::Result<(StatusCode, Http2Stream)> {
+    connect_request_inner(Box::new(io), request).await
+}
+
+async fn connect_request_inner(
+    io: Box<dyn crate::sing_mux::MuxStream>,
     request: Request<()>,
 ) -> io::Result<(StatusCode, Http2Stream)> {
     let (client, connection) = h2::client::handshake(io).await.map_err(io::Error::other)?;

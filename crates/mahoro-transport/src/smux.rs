@@ -379,8 +379,8 @@ type Peers = Arc<Mutex<HashMap<u32, Peer>>>;
 /// Accepts child streams and applies session-wide backpressure to the byte queues.
 pub async fn serve<IO, Handle, Task>(io: IO, handle: Handle) -> io::Result<()>
 where
-    IO: AsyncRead + AsyncWrite + Unpin,
-    Handle: Fn(SmuxStream) -> Task,
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+    Handle: FnMut(SmuxStream) -> Task + Send,
     Task: Future<Output = ()> + Send + 'static,
 {
     serve_with_options(io, SessionOptions::default(), handle).await
@@ -393,8 +393,8 @@ pub async fn serve_with_max_frame_size<IO, Handle, Task>(
     handle: Handle,
 ) -> io::Result<()>
 where
-    IO: AsyncRead + AsyncWrite + Unpin,
-    Handle: Fn(SmuxStream) -> Task,
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+    Handle: FnMut(SmuxStream) -> Task + Send,
     Task: Future<Output = ()> + Send + 'static,
 {
     serve_with_options(
@@ -410,15 +410,26 @@ where
 
 /// Accepts SMUX child streams with the supplied session settings.
 pub async fn serve_with_options<IO, Handle, Task>(
-    io: IO,
+    mut io: IO,
     options: SessionOptions,
-    handle: Handle,
+    mut handle: Handle,
 ) -> io::Result<()>
 where
-    IO: AsyncRead + AsyncWrite + Unpin,
-    Handle: Fn(SmuxStream) -> Task,
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+    Handle: FnMut(SmuxStream) -> Task + Send,
     Task: Future<Output = ()> + Send + 'static,
 {
+    let mut handle = |stream: SmuxStream| -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(handle(stream))
+    };
+    serve_with_options_inner(&mut io, options, &mut handle).await
+}
+
+async fn serve_with_options_inner(
+    io: &mut dyn crate::sing_mux::MuxStream,
+    options: SessionOptions,
+    handle: &mut (dyn FnMut(SmuxStream) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send),
+) -> io::Result<()> {
     let (outgoing, frames) = mpsc::channel(FRAME_QUEUE_SIZE);
     let (updates, update_frames) = update_channel(options.version);
     let peers = Peers::default();
@@ -452,12 +463,12 @@ fn update_channel(
 }
 
 async fn drive_session(
-    io: impl AsyncRead + AsyncWrite + Unpin,
+    io: &mut dyn crate::sing_mux::MuxStream,
     frames: mpsc::Receiver<Outgoing>,
     updates: Option<mpsc::Receiver<WindowUpdate>>,
     peers: &Peers,
     options: SessionOptions,
-    handle_open: impl Fn(u32),
+    handle_open: impl FnMut(u32),
 ) -> io::Result<()> {
     let (read, write) = tokio::io::split(io);
     let keep_alive = options.keep_alive;
@@ -510,7 +521,7 @@ async fn read_frames(
     peers: &Peers,
     buffer_space: &Arc<ReceiveBuffer>,
     activity: Option<&ReceiveActivity>,
-    handle_open: impl Fn(u32),
+    mut handle_open: impl FnMut(u32),
 ) -> io::Result<()> {
     loop {
         // With an explicit limit the pinned receiver reads a whole frame as

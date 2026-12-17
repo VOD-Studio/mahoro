@@ -87,11 +87,22 @@ pub async fn handle_mixed_conn(
     tunnel: Arc<Tunnel>,
 ) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
+    handle_mixed_tcp_route(stream, peer, local, ProxyRoute::from(name), auth, tunnel).await
+}
+
+/// Detects the protocol on a plain TCP stream and applies the named listener's routing overrides.
+pub async fn handle_mixed_tcp_route(
+    stream: TcpStream,
+    peer: SocketAddr,
+    local: SocketAddr,
+    route: ProxyRoute<'_>,
+    auth: Option<&AuthStore>,
+    tunnel: Arc<Tunnel>,
+) -> io::Result<()> {
     let mut first = [0u8; 1];
     if stream.peek(&mut first).await? == 0 {
         return Ok(());
     }
-    let route = ProxyRoute::from(name);
     match first[0] {
         socks4::VERSION => handle_socks4_conn(stream, peer, local, route, auth, tunnel).await,
         socks5::VERSION => handle_socks5_conn(stream, peer, local, route, auth, tunnel).await,
@@ -113,9 +124,18 @@ where
 {
     let mut stream = BufReader::with_capacity(1, stream);
     match stream.fill_buf().await?.first().copied() {
-        Some(socks4::VERSION) => handle_socks4_conn(stream, peer, local, route, auth, tunnel).await,
-        Some(socks5::VERSION) => handle_socks5_conn(stream, peer, local, route, auth, tunnel).await,
-        Some(_) => handle_http_route(stream, peer, local, route, auth, tunnel).await,
+        Some(socks4::VERSION) => {
+            let stream: Box<dyn mahoro_transport::sing_mux::MuxStream> = Box::new(stream);
+            handle_socks4_conn(stream, peer, local, route, auth, tunnel).await
+        }
+        Some(socks5::VERSION) => {
+            let stream: Box<dyn mahoro_transport::sing_mux::MuxStream> = Box::new(stream);
+            handle_socks5_conn(stream, peer, local, route, auth, tunnel).await
+        }
+        Some(_) => {
+            let stream: Box<dyn mahoro_transport::sing_mux::MuxStream> = Box::new(stream);
+            handle_http_route(stream, peer, local, route, auth, tunnel).await
+        }
         None => Ok(()),
     }
 }

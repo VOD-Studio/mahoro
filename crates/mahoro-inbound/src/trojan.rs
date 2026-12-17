@@ -135,7 +135,7 @@ where
 }
 
 pub async fn handle_trojan_route_current<IO>(
-    stream: IO,
+    mut stream: IO,
     connection: TrojanConnection,
     route: ProxyRoute<'_>,
     auth: &TrojanUsers,
@@ -144,6 +144,16 @@ pub async fn handle_trojan_route_current<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    handle_trojan_route_inner(&mut stream, connection, route, auth, current_tunnel).await
+}
+
+async fn handle_trojan_route_inner(
+    stream: &mut dyn MuxStream,
+    connection: TrojanConnection,
+    route: ProxyRoute<'_>,
+    auth: &TrojanUsers,
+    current_tunnel: CurrentTunnel,
+) -> io::Result<()> {
     let mut stream = match &auth.cipher {
         Some(cipher) => cipher.wrap(stream),
         None => TrojanStream::plain(stream),
@@ -191,12 +201,12 @@ where
                 };
                 set_target(&mut metadata, target);
                 let tunnel = mux.child_tunnel(tunnel);
-                let _ = relay_request(child, metadata, command, mux, tunnel).await;
+                let _ = relay_request(&mut child, metadata, command, mux, tunnel).await;
             }
         })
         .await;
     }
-    relay_request(stream, metadata, command, mux, tunnel).await
+    relay_request(&mut stream, metadata, command, mux, tunnel).await
 }
 
 pub(crate) fn set_target(metadata: &mut Metadata, target: SocksAddr) {
@@ -230,22 +240,19 @@ async fn read_request(
     Ok((command, address))
 }
 
-async fn relay_request<IO>(
-    mut stream: IO,
+async fn relay_request(
+    stream: &mut dyn MuxStream,
     mut metadata: Metadata,
     command: u8,
     mux: MuxContext,
     tunnel: Arc<Tunnel>,
-) -> io::Result<()>
-where
-    IO: AsyncRead + AsyncWrite + Unpin + Send,
-{
+) -> io::Result<()> {
     if command == CMD_TCP {
-        relay_tcp(&mut stream, metadata, mux, tunnel).await
+        relay_tcp(stream, metadata, mux, tunnel).await
     } else {
         metadata.network = Network::Udp;
         metadata.host.clear();
-        relay_datagrams_current(stream, metadata, DatagramFormat::Trojan, || {
+        relay_datagrams_current(stream, metadata, DatagramFormat::Trojan, &|| {
             mux.datagram_tunnel(&tunnel)
         })
         .await
@@ -288,16 +295,13 @@ fn relay_tcp<'a>(
     })
 }
 
-pub(crate) async fn relay_vmess_mux_with_routes<IO>(
-    stream: IO,
+pub(crate) async fn relay_vmess_mux_with_routes(
+    stream: &mut dyn MuxStream,
     metadata: Metadata,
     options: MuxOptions,
     tunnel: Arc<Tunnel>,
     current_tunnel: Option<CurrentTunnel>,
-) -> io::Result<()>
-where
-    IO: AsyncRead + AsyncWrite + Unpin + Send,
-{
+) -> io::Result<()> {
     let mux = MuxContext {
         options,
         carrier: Carrier::nested("*vmess.serverMuxConn", "*vmess.serverMuxConn"),
@@ -309,15 +313,12 @@ where
     .await
 }
 
-pub(crate) async fn relay_fixed_udp<IO>(
-    stream: IO,
+pub(crate) async fn relay_fixed_udp(
+    stream: &mut dyn MuxStream,
     mut metadata: Metadata,
     target: SocksAddr,
     tunnel: Arc<Tunnel>,
-) -> io::Result<()>
-where
-    IO: AsyncRead + AsyncWrite + Unpin + Send,
-{
+) -> io::Result<()> {
     metadata.network = Network::Udp;
     let mode = DatagramFormat::Framed(PacketMode::fixed(target));
     relay_datagrams(stream, metadata, tunnel, mode).await
@@ -386,7 +387,7 @@ async fn relay_mux_child<IO>(
         }
         StreamRequest::Udp(mode) => {
             metadata.network = Network::Udp;
-            relay_datagrams_current(&mut stream, metadata, DatagramFormat::Framed(mode), || {
+            relay_datagrams_current(&mut stream, metadata, DatagramFormat::Framed(mode), &|| {
                 mux.datagram_tunnel(&tunnel)
             })
             .await
@@ -430,19 +431,16 @@ async fn relay_vmess_child(
     };
 }
 
-async fn relay_uot<IO>(
-    mut stream: IO,
+async fn relay_uot(
+    stream: &mut dyn MuxStream,
     mut metadata: Metadata,
     version: UotVersion,
     tunnel: Arc<Tunnel>,
     mux: MuxContext,
-) -> io::Result<()>
-where
-    IO: AsyncRead + AsyncWrite + Unpin + Send,
-{
-    let mode = version.accept(&mut stream).await?;
+) -> io::Result<()> {
+    let mode = version.accept(stream).await?;
     metadata.network = Network::Udp;
-    relay_datagrams_current(stream, metadata, DatagramFormat::Framed(mode), || {
+    relay_datagrams_current(stream, metadata, DatagramFormat::Framed(mode), &|| {
         mux.datagram_tunnel(&tunnel)
     })
     .await
@@ -504,27 +502,21 @@ impl DatagramInput for vmess_mux::UdpReceiver {
     }
 }
 
-async fn relay_datagrams<IO>(
-    stream: IO,
+async fn relay_datagrams(
+    stream: &mut dyn MuxStream,
     metadata: Metadata,
     tunnel: Arc<Tunnel>,
     format: DatagramFormat,
-) -> io::Result<()>
-where
-    IO: AsyncRead + AsyncWrite + Unpin + Send,
-{
-    relay_datagrams_current(stream, metadata, format, || Cow::Borrowed(&tunnel)).await
+) -> io::Result<()> {
+    relay_datagrams_current(stream, metadata, format, &|| Cow::Borrowed(&tunnel)).await
 }
 
-async fn relay_datagrams_current<'a, IO>(
-    stream: IO,
+async fn relay_datagrams_current<'a>(
+    stream: &mut dyn MuxStream,
     metadata: Metadata,
     format: DatagramFormat,
-    current_tunnel: impl Fn() -> Cow<'a, Arc<Tunnel>> + Send + Sync,
-) -> io::Result<()>
-where
-    IO: AsyncRead + AsyncWrite + Unpin + Send,
-{
+    current_tunnel: &(dyn Fn() -> Cow<'a, Arc<Tunnel>> + Send + Sync),
+) -> io::Result<()> {
     let (reader, mut writer) = tokio::io::split(stream);
     let (reader, max_payload) = match &format {
         DatagramFormat::Trojan => (

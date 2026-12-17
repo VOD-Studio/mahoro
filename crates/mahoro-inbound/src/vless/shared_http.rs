@@ -32,21 +32,25 @@ struct SharedHttp {
 }
 
 impl SharedHttp {
-    async fn handle(mut self, stream: impl MuxStream, carrier: Option<Carrier>) -> io::Result<()> {
+    async fn handle(
+        mut self,
+        mut stream: impl MuxStream,
+        carrier: Option<Carrier>,
+    ) -> io::Result<()> {
         if let Some(carrier) = carrier {
             self.connection.brutal = carrier;
         }
         self.listener
             .handle_tcp_current(
-                stream,
+                &mut stream,
                 self.connection,
                 ProxyRoute {
                     name: &self.name,
                     rule: &self.rule,
                     proxy: &self.proxy,
                 },
-                self.current_tunnel.as_ref(),
-                self.current_tunnel.clone(),
+                None,
+                self.current_tunnel,
             )
             .await
     }
@@ -120,7 +124,7 @@ impl SharedHttp {
 pub(super) async fn serve(
     listener: Arc<VlessService>,
     server: &xhttp::Server,
-    mut stream: impl MuxStream + 'static,
+    mut stream: Box<dyn MuxStream>,
     connection: ProxyConnection,
     route: ProxyRoute<'_>,
     current_tunnel: CurrentTunnel,

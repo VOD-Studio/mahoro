@@ -44,6 +44,8 @@ pub mod ws;
 pub mod xhttp;
 pub mod xudp;
 
+pub use hysteria2::http3::{Http3Connection, Open as Http3OpenStreams};
+
 fn fnv1a_32(data: &[u8]) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;
     for &byte in data {

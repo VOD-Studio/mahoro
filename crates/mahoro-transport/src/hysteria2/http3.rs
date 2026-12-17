@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 type Bi = (SendStream, RecvStream);
 type Pending<T> = Option<Pin<Box<dyn Future<Output = Result<T, ConnectionError>> + Send>>>;
 
-pub(crate) struct Http3Connection {
+pub struct Http3Connection {
     accept_uni: Pending<RecvStream>,
     accept_bi: Pending<Bi>,
     routed_bi: Option<mpsc::Receiver<Bidi>>,
@@ -24,7 +24,7 @@ pub(crate) struct Http3Connection {
 }
 
 impl Http3Connection {
-    pub(crate) fn new(connection: Connection) -> Self {
+    pub fn new(connection: Connection) -> Self {
         Self {
             accept_uni: None,
             accept_bi: None,
@@ -41,7 +41,7 @@ impl Http3Connection {
     }
 }
 
-pub(crate) struct Open {
+pub struct Open {
     connection: Connection,
     uni: Pending<SendStream>,
     bi: Pending<Bi>,
@@ -168,7 +168,7 @@ impl quic::OpenStreams<Bytes> for Open {
     }
 }
 
-pub(crate) struct Transmit {
+pub struct Transmit {
     stream: SendStream,
     data: Option<WriteBuf<Bytes>>,
 }
@@ -224,7 +224,7 @@ impl quic::SendStream<Bytes> for Transmit {
     }
 }
 
-pub(crate) struct Receive {
+pub struct Receive {
     stream: RecvStream,
     prefix: Option<Bytes>,
 }
@@ -266,7 +266,7 @@ impl quic::RecvStream for Receive {
     }
 }
 
-pub(crate) struct Bidi(Transmit, Receive);
+pub struct Bidi(Transmit, Receive);
 
 impl From<Bi> for Bidi {
     fn from((send, receive): Bi) -> Self {

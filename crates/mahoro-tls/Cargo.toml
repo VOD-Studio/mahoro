@@ -52,7 +52,7 @@ rustls = { version = "0.23", default-features = false, features = ["logging", "r
 rustls-jls = { version = "=1.3.8", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 rustls-pemfile = "2"
-rustls-shaped = { package = "shaped-rustls", version = "=0.23.4600", path = "../../vendor/shaped-rustls", default-features = false, features = ["brotli", "ring", "std", "tls12", "zlib"] }
+rustls-shaped = { package = "shaped-rustls", version = "=0.23.4600", path = "../../vendor/shaped-rustls", default-features = false, features = ["brotli-decompress", "ring", "std", "tls12", "zlib"] }
 sha1 = { version = "0.11", features = ["zeroize"] }
 sha2 = "0.11"
 sha3 = "0.12"
@@ -71,5 +71,6 @@ zeroize = "1"
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["pem"] }
+rustls-shaped = { package = "shaped-rustls", version = "=0.23.4600", path = "../../vendor/shaped-rustls", default-features = false, features = ["brotli"] }
 ruzstd = "0.9.1"
 

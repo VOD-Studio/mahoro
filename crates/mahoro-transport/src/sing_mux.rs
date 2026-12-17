@@ -57,6 +57,8 @@ pub trait MuxStream: AsyncRead + AsyncWrite + Unpin + Send {}
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> MuxStream for T {}
 
+type BoxFuture = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
 /// Negotiates the session before accepting individual proxy streams.
 pub async fn serve<IO, Handle, Task>(
     mut io: IO,
@@ -64,10 +66,21 @@ pub async fn serve<IO, Handle, Task>(
     handle: Handle,
 ) -> io::Result<()>
 where
-    IO: AsyncRead + AsyncWrite + Unpin,
-    Handle: Fn(Box<dyn MuxStream>, Session) -> Task,
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+    Handle: Fn(Box<dyn MuxStream>, Session) -> Task + Send,
     Task: Future<Output = ()> + Send + 'static,
 {
+    let mut handle = move |stream: Box<dyn MuxStream>, session: Session| -> BoxFuture {
+        Box::pin(handle(stream, session))
+    };
+    serve_inner(&mut io, require_padding, &mut handle).await
+}
+
+async fn serve_inner(
+    io: &mut dyn MuxStream,
+    require_padding: bool,
+    handle: &mut (dyn FnMut(Box<dyn MuxStream>, Session) -> BoxFuture + Send),
+) -> io::Result<()> {
     let version = io.read_u8().await?;
     if version > 1 {
         return Err(io::Error::new(
@@ -80,7 +93,7 @@ where
     if padded {
         let length = u64::from(io.read_u16().await?);
         let discarded =
-            tokio::io::copy(&mut (&mut io).take(length), &mut tokio::io::sink()).await?;
+            tokio::io::copy(&mut (&mut *io).take(length), &mut tokio::io::sink()).await?;
         if discarded != length {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -90,24 +103,22 @@ where
             "non-padded connection rejected",
         ));
     }
-    if padded {
-        serve_protocol(PaddingStream::new(io), protocol, padded, handle).await
+    let mut padded_stream;
+    let io: &mut dyn MuxStream = if padded {
+        padded_stream = PaddingStream::new(io);
+        &mut padded_stream
     } else {
-        serve_protocol(io, protocol, padded, handle).await
-    }
+        io
+    };
+    serve_protocol(io, protocol, padded, handle).await
 }
 
-async fn serve_protocol<IO, Handle, Task>(
-    io: IO,
+async fn serve_protocol(
+    io: &mut dyn MuxStream,
     protocol: u8,
     padded: bool,
-    handle: Handle,
-) -> io::Result<()>
-where
-    IO: AsyncRead + AsyncWrite + Unpin,
-    Handle: Fn(Box<dyn MuxStream>, Session) -> Task,
-    Task: Future<Output = ()> + Send + 'static,
-{
+    handle: &mut (dyn FnMut(Box<dyn MuxStream>, Session) -> BoxFuture + Send),
+) -> io::Result<()> {
     match protocol {
         SMUX_ID => {
             crate::smux::serve(io, |stream| {
@@ -122,7 +133,7 @@ where
             .await
         }
         YAMUX_ID => {
-            serve_yamux(io, |stream| {
+            serve_yamux(io, &mut |stream| {
                 handle(
                     stream,
                     Session {
@@ -134,7 +145,7 @@ where
             .await
         }
         H2MUX_ID => {
-            serve_h2mux(io, |stream| {
+            serve_h2mux(io, &mut |stream| {
                 handle(
                     Box::new(stream),
                     Session {
@@ -152,12 +163,10 @@ where
     }
 }
 
-async fn serve_yamux<IO, Handle, Task>(io: IO, handle: Handle) -> io::Result<()>
-where
-    IO: AsyncRead + AsyncWrite + Unpin,
-    Handle: Fn(Box<dyn MuxStream>) -> Task,
-    Task: Future<Output = ()> + Send + 'static,
-{
+async fn serve_yamux(
+    io: &mut dyn MuxStream,
+    handle: &mut (dyn FnMut(Box<dyn MuxStream>) -> BoxFuture + Send),
+) -> io::Result<()> {
     const MAX_STREAMS: usize = 1000;
     let mut config = yamux::Config::default();
     // One spare slot lets us reset a single overflow stream without closing the session.
@@ -185,12 +194,10 @@ where
     result
 }
 
-async fn serve_h2mux<IO, Handle, Task>(io: IO, handle: Handle) -> io::Result<()>
-where
-    IO: AsyncRead + AsyncWrite + Unpin,
-    Handle: Fn(Http2Stream) -> Task,
-    Task: Future<Output = ()> + Send + 'static,
-{
+async fn serve_h2mux(
+    io: &mut dyn MuxStream,
+    handle: &mut (dyn FnMut(Http2Stream) -> BoxFuture + Send),
+) -> io::Result<()> {
     let idle = Duration::from_secs(30);
     let mut connection: server::Connection<_, Bytes> = timeout(
         idle,

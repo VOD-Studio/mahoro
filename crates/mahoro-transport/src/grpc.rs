@@ -273,8 +273,8 @@ async fn read_protocol_prefix<'a>(
 /// Serves independent Gun streams on one accepted HTTP/2 connection.
 pub async fn serve_grpc<IO, Handle, Task>(io: IO, service: &str, handle: Handle) -> io::Result<()>
 where
-    IO: AsyncRead + AsyncWrite + Unpin,
-    Handle: Fn(GrpcStream) -> Task,
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+    Handle: Fn(GrpcStream) -> Task + Send,
     Task: Future<Output = ()> + Send + 'static,
 {
     serve_grpc_with_fallback(io, service, false, handle, |_| None).await
@@ -286,13 +286,26 @@ pub async fn serve_grpc_with_fallback<IO, Handle, Task>(
     service: &str,
     http2_alpn: bool,
     handle: Handle,
-    fallback: impl Fn(&Request<RecvStream>) -> Option<HttpResponse<Bytes>>,
+    fallback: impl Fn(&Request<RecvStream>) -> Option<HttpResponse<Bytes>> + Send,
 ) -> io::Result<()>
 where
-    IO: AsyncRead + AsyncWrite + Unpin,
-    Handle: Fn(GrpcStream) -> Task,
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+    Handle: Fn(GrpcStream) -> Task + Send,
     Task: Future<Output = ()> + Send + 'static,
 {
+    let mut handle =
+        move |stream| -> Pin<Box<dyn Future<Output = ()> + Send>> { Box::pin(handle(stream)) };
+    let mut fallback = move |request: &Request<RecvStream>| fallback(request);
+    serve_grpc_inner(&mut io, service, http2_alpn, &mut handle, &mut fallback).await
+}
+
+async fn serve_grpc_inner(
+    mut io: &mut dyn crate::sing_mux::MuxStream,
+    service: &str,
+    http2_alpn: bool,
+    handle: &mut (dyn FnMut(GrpcStream) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send),
+    fallback: &mut (dyn FnMut(&Request<RecvStream>) -> Option<HttpResponse<Bytes>> + Send),
+) -> io::Result<()> {
     let preface: &[u8] = if http2_alpn {
         &[]
     } else {

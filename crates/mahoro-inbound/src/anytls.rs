@@ -45,7 +45,18 @@ impl AnyTlsService {
 
     pub async fn handle(
         &self,
-        io: impl AsyncRead + AsyncWrite + Unpin + Send,
+        mut io: impl AsyncRead + AsyncWrite + Unpin + Send,
+        connection: ProxyConnection,
+        route: ProxyRoute<'_>,
+        current_tunnel: CurrentTunnel,
+    ) -> io::Result<()> {
+        self.handle_inner(&mut io, connection, route, current_tunnel)
+            .await
+    }
+
+    async fn handle_inner(
+        &self,
+        io: &mut dyn mahoro_transport::sing_mux::MuxStream,
         connection: ProxyConnection,
         route: ProxyRoute<'_>,
         current_tunnel: CurrentTunnel,

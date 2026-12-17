@@ -33,19 +33,13 @@ pub struct VmessService {
 impl web_upgrade::HttpListener for VmessService {
     async fn handle_stream(
         &self,
-        stream: impl MuxStream,
+        mut stream: impl MuxStream,
         connection: ProxyConnection,
         route: ProxyRoute<'_>,
         current_tunnel: CurrentTunnel,
     ) -> io::Result<()> {
-        self.handle_tcp_current(
-            stream,
-            connection,
-            route,
-            current_tunnel.as_ref(),
-            Some(current_tunnel.clone()),
-        )
-        .await
+        self.handle_tcp_current(&mut stream, connection, route, None, Some(current_tunnel))
+            .await
     }
 }
 
@@ -112,33 +106,39 @@ impl VmessService {
 
     pub async fn handle_tcp(
         &self,
-        stream: impl MuxStream,
+        mut stream: impl MuxStream,
         connection: ProxyConnection,
         route: ProxyRoute<'_>,
         tunnel: Arc<Tunnel>,
     ) -> io::Result<()> {
-        self.handle_tcp_current(stream, connection, route, move || tunnel, None)
+        self.handle_tcp_current(&mut stream, connection, route, Some(tunnel), None)
             .await
     }
 
     pub async fn handle_tcp_with_routes(
         &self,
-        stream: impl MuxStream,
+        mut stream: impl MuxStream,
         connection: ProxyConnection,
         route: ProxyRoute<'_>,
         tunnel: Arc<Tunnel>,
         mux_tunnel: CurrentTunnel,
     ) -> io::Result<()> {
-        self.handle_tcp_current(stream, connection, route, move || tunnel, Some(mux_tunnel))
-            .await
+        self.handle_tcp_current(
+            &mut stream,
+            connection,
+            route,
+            Some(tunnel),
+            Some(mux_tunnel),
+        )
+        .await
     }
 
     async fn handle_tcp_current(
         &self,
-        stream: impl MuxStream,
+        stream: &mut dyn MuxStream,
         connection: ProxyConnection,
         route: ProxyRoute<'_>,
-        current_tunnel: impl FnOnce() -> Arc<Tunnel> + Send,
+        tunnel: Option<Arc<Tunnel>>,
         mux_tunnel: Option<CurrentTunnel>,
     ) -> io::Result<()> {
         let (user, request, mut stream) = self.auth.accept(stream).await?;
@@ -153,7 +153,11 @@ impl VmessService {
         metadata.special_rules = route.rule.to_owned();
         metadata.special_proxy = route.proxy.to_owned();
 
-        let tunnel = current_tunnel();
+        let tunnel = tunnel.unwrap_or_else(|| {
+            mux_tunnel
+                .as_ref()
+                .expect("VMess listener requires a tunnel")()
+        });
         match request.command {
             CMD_TCP => {
                 relay_sing_tcp_with_routes(
@@ -168,7 +172,8 @@ impl VmessService {
             }
             CMD_UDP => relay_udp(stream, metadata, request.target, tunnel).await,
             CMD_MUX => {
-                relay_vmess_mux_with_routes(stream, metadata, self.mux, tunnel, mux_tunnel).await
+                relay_vmess_mux_with_routes(&mut stream, metadata, self.mux, tunnel, mux_tunnel)
+                    .await
             }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,

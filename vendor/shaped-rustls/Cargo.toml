@@ -69,7 +69,10 @@ aws_lc_rs = [
     "aws-lc-rs/prebuilt-nasm",
 ]
 brotli = [
+    "brotli-decompress",
     "dep:brotli",
+]
+brotli-decompress = [
     "dep:brotli-decompressor",
     "std",
 ]

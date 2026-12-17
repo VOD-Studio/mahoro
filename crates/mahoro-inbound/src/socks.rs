@@ -267,7 +267,27 @@ pub async fn handle_socks_conn(
     auth: Option<&AuthStore>,
     tunnel: Arc<Tunnel>,
 ) -> io::Result<()> {
-    handle_socks_route(stream, peer, local, name.into(), auth, tunnel).await
+    handle_socks_tcp_route(stream, peer, local, name.into(), auth, tunnel).await
+}
+
+/// Handles SOCKS on a plain TCP stream with the named listener's routing overrides.
+pub async fn handle_socks_tcp_route(
+    stream: TcpStream,
+    peer: SocketAddr,
+    local: SocketAddr,
+    route: ProxyRoute<'_>,
+    auth: Option<&AuthStore>,
+    tunnel: Arc<Tunnel>,
+) -> io::Result<()> {
+    let mut first = [0u8; 1];
+    if stream.peek(&mut first).await? == 0 {
+        return Ok(());
+    }
+    match first[0] {
+        socks4::VERSION => handle_socks4_conn(stream, peer, local, route, auth, tunnel).await,
+        socks5::VERSION => handle_socks5_conn(stream, peer, local, route, auth, tunnel).await,
+        _ => Ok(()),
+    }
 }
 
 /// Handles SOCKS on a stream with the named listener's routing overrides.
@@ -284,8 +304,14 @@ where
 {
     let mut stream = BufReader::new(stream);
     match stream.fill_buf().await?.first().copied() {
-        Some(socks4::VERSION) => handle_socks4_conn(stream, peer, local, route, auth, tunnel).await,
-        Some(socks5::VERSION) => handle_socks5_conn(stream, peer, local, route, auth, tunnel).await,
+        Some(socks4::VERSION) => {
+            let stream: Box<dyn mahoro_transport::sing_mux::MuxStream> = Box::new(stream);
+            handle_socks4_conn(stream, peer, local, route, auth, tunnel).await
+        }
+        Some(socks5::VERSION) => {
+            let stream: Box<dyn mahoro_transport::sing_mux::MuxStream> = Box::new(stream);
+            handle_socks5_conn(stream, peer, local, route, auth, tunnel).await
+        }
         _ => Ok(()),
     }
 }

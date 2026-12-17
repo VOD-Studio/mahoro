@@ -25,7 +25,7 @@ use rustls_shaped::{
     CertificateError, ClientConnection, DigitallySignedStruct, Error, NamedGroup, PeerMisbehaved,
     ProtocolVersion, RootCertStore, SignatureScheme,
 };
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::Zeroizing;
 
@@ -545,48 +545,12 @@ impl ServerCertVerifier for RealityVerifier {
 }
 
 /// Active-probe client fallback matching `component/tls/reality.go:realityClientFallback`.
-async fn reality_client_fallback<IO: AsyncRead + AsyncWrite + Unpin>(
+async fn reality_client_fallback<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     mut stream: IO,
     host: &str,
     user_agent: &str,
     alpn_h2: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let authority = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.to_owned()
-    };
-    let padding_len = rand::rng().random_range(30..62);
-    let delay_secs = rand::rng().random_range(5..15);
-    let padding = "0".repeat(padding_len);
-    if alpn_h2 {
-        let (mut client, connection) = h2::client::handshake(stream).await?;
-        let request = http::Request::builder()
-            .uri(format!("https://{authority}/"))
-            .header(http::header::USER_AGENT, user_agent)
-            .header(http::header::COOKIE, format!("padding={padding}"))
-            .body(())?;
-        let (response, _) = client.send_request(request, true)?;
-        tokio::select! {
-            _ = connection => {},
-            _ = async {
-                let _ = response.await;
-                tokio::time::sleep(Duration::from_secs(delay_secs)).await;
-            } => {},
-        }
-    } else {
-        let request = format!(
-            "GET / HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {user_agent}\r\nCookie: padding={padding}\r\n\r\n"
-        );
-        stream.write_all(request.as_bytes()).await?;
-        stream.flush().await?;
-        let mut response = BufReader::new(&mut stream).take(16 * 1024);
-        let mut line = Vec::new();
-        while response.read_until(b'\n', &mut line).await? != 0 && line != b"\r\n" {
-            line.clear();
-        }
-        tokio::time::sleep(Duration::from_secs(delay_secs)).await;
-        let _ = stream.shutdown().await;
-    }
-    Ok(())
+    let delay = Duration::from_secs(rand::rng().random_range(5..15));
+    crate::http_fallback(&mut stream, host, user_agent, alpn_h2, Some(delay)).await
 }

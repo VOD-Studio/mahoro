@@ -101,10 +101,132 @@ opt-level = 3
 opt-level = 3
 
 [profile.release]
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+# Keep hot data-plane, rule-matching, DNS, TLS, QUIC, and crypto crates at opt-level = 3
+# while cold control-plane, config, CLI, firewall, and archive crates optimize for size.
+[profile.release.package.mahoro-core]
+opt-level = 3
+[profile.release.package.mahoro-crypto]
+opt-level = 3
+[profile.release.package.mahoro-dns]
+opt-level = 3
+[profile.release.package.mahoro-inbound]
+opt-level = 3
+[profile.release.package.mahoro-net]
+opt-level = 3
+[profile.release.package.mahoro-outbound]
+opt-level = 3
+[profile.release.package.mahoro-rules]
+opt-level = 3
+[profile.release.package.mahoro-tls]
+opt-level = 3
+[profile.release.package.mahoro-transport]
+opt-level = 3
+[profile.release.package.mahoro-tun]
+opt-level = 3
+[profile.release.package.ring]
+opt-level = 3
+[profile.release.package."aes:0.9"]
+opt-level = 3
+[profile.release.package."aes-gcm:0.11"]
+opt-level = 3
+[profile.release.package."chacha20:0.10"]
+opt-level = 3
+[profile.release.package."chacha20poly1305:0.11"]
+opt-level = 3
+[profile.release.package."sha2:0.11"]
+opt-level = 3
+[profile.release.package."blake2:0.11"]
+opt-level = 3
+[profile.release.package.blake3]
+opt-level = 3
+[profile.release.package.crc32fast]
+opt-level = 3
+[profile.release.package.twox-hash]
+opt-level = 3
+[profile.release.package.zlib-rs]
+opt-level = 3
+[profile.release.package.tokio]
+opt-level = 3
+[profile.release.package.mio]
+opt-level = 3
+[profile.release.package.bytes]
+opt-level = 3
+[profile.release.package.hyper]
+opt-level = 3
+[profile.release.package.h2]
+opt-level = 3
+[profile.release.package.h3]
+opt-level = 3
+[profile.release.package.quinn-jls]
+opt-level = 3
+[profile.release.package.quinn-proto-jls]
+opt-level = 3
+[profile.release.package.rustls]
+opt-level = 3
+[profile.release.package.rustls-jls]
+opt-level = 3
+[profile.release.package.shaped-rustls]
+opt-level = 3
+[profile.release.package."hashbrown:0.17"]
+opt-level = 3
+[profile.release.package.dashmap]
+opt-level = 3
+[profile.release.package."hickory-proto:0.26"]
+opt-level = 3
+[profile.release.package.regex-automata]
+opt-level = 3
+[profile.release.package.aho-corasick]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3
+
+# Keep the final binary crate at opt-level = 3 so fat LTO runs the O3 pipeline
+# for hot crates while preserving optsize/minsize attributes on cold crates.
+[profile.release.package.mahoro-cli]
+opt-level = 3
+strip = "symbols"
+
+# Cold controller API, config parser, cache DB, certificate, and archive crates.
+[profile.release.package.mahoro-api]
+opt-level = "z"
+[profile.release.package.redb]
+opt-level = "z"
+[profile.release.package.serde-saphyr]
+opt-level = "z"
+[profile.release.package.granit-parser]
+opt-level = "z"
+[profile.release.package.annotate-snippets]
+opt-level = "z"
+[profile.release.package.age]
+opt-level = "z"
+[profile.release.package.sevenz-rust2]
+opt-level = "z"
+[profile.release.package.zip]
+opt-level = "z"
+[profile.release.package.tar]
+opt-level = "z"
+[profile.release.package.x509-parser]
+opt-level = "z"
+[profile.release.package.rcgen]
+opt-level = "z"
+[profile.release.package.rsa]
+opt-level = "z"
+[profile.release.package.crypto-bigint]
+opt-level = "z"
+[profile.release.package.hpke]
+opt-level = "z"
+[profile.release.package.axum]
+opt-level = "z"
+[profile.release.package.axum-server]
+opt-level = "z"
+[profile.release.package.tower-http]
+opt-level = "z"
 
 [patch."https://github.com/easytier/easytier"]
 # Use zip 9 for the pinned Windows protoc bootstrap.

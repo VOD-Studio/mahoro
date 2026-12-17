@@ -10,7 +10,7 @@ use std::time::Duration;
 use hickory_proto::op::Message;
 use hickory_proto::serialize::binary::BinDecodable;
 use mahoro_tls::client::TlsClientOptions;
-use quinn::{ClientConfig, Connection, Endpoint};
+use quinn_jls::{ClientConfig, Connection, Endpoint};
 use tokio::io::AsyncReadExt;
 
 use crate::quic_socket::{TlsUpstream, retry_connection};
@@ -86,7 +86,7 @@ impl Drop for CancelExchange<'_> {
 
 impl DoqClient {
     fn new(target: &TlsUpstream, tls: &TlsClientOptions) -> Result<Self, DnsError> {
-        let mut transport = quinn::TransportConfig::default();
+        let mut transport = quinn_jls::TransportConfig::default();
         transport
             .max_concurrent_bidi_streams(0u8.into())
             .max_concurrent_uni_streams(0u8.into());

@@ -1615,11 +1615,12 @@ impl Tunnel {
 
     /// Handles an accepted inbound TCP connection: optional SNI sniffing, rule matching,
     /// outbound dialing, live statistics registration, and cancellable bidirectional relay.
-    pub async fn handle_tcp<S>(&self, inbound: S, metadata: Metadata) -> io::Result<()>
+    pub async fn handle_tcp<S>(&self, mut inbound: S, metadata: Metadata) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        self.handle_tcp_inner(inbound, metadata, |_| None).await
+        self.handle_tcp_inner(InboundStream::Dyn(&mut inbound), metadata)
+            .await
     }
 
     /// Handles an accepted raw [`TcpStream`], enabling zero-copy kernel `splice(2)` when
@@ -1629,19 +1630,15 @@ impl Tunnel {
         inbound: TcpStream,
         metadata: Metadata,
     ) -> io::Result<()> {
-        self.handle_tcp_inner(inbound, metadata, |stream| Some(stream))
+        self.handle_tcp_inner(InboundStream::Tcp(inbound), metadata)
             .await
     }
 
-    async fn handle_tcp_inner<S>(
+    async fn handle_tcp_inner(
         &self,
-        mut inbound: S,
+        mut inbound: InboundStream<'_>,
         mut metadata: Metadata,
-        as_tcp: fn(&S) -> Option<&TcpStream>,
-    ) -> io::Result<()>
-    where
-        S: AsyncRead + AsyncWrite + Unpin + Send,
-    {
+    ) -> io::Result<()> {
         if metadata.inbound_type == InboundType::Vmess
             && metadata.network == Network::Tcp
             && metadata.dst_port == 80
@@ -1794,7 +1791,7 @@ impl Tunnel {
         });
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if let (Some(in_tcp), Some(out_tcp)) = (as_tcp(&inbound), outbound.as_ref().as_tcp_stream())
+        if let (Some(in_tcp), Some(out_tcp)) = (inbound.as_tcp(), outbound.as_ref().as_tcp_stream())
         {
             return mahoro_net::splice::splice_bidirectional(
                 in_tcp,
@@ -1806,10 +1803,73 @@ impl Tunnel {
             )
             .await;
         }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let _ = as_tcp;
 
         relay_bidirectional(inbound, outbound, relay_prefix, &tracker, &cancel).await
+    }
+}
+
+trait DynInboundStream: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> DynInboundStream for T {}
+
+enum InboundStream<'a> {
+    Tcp(TcpStream),
+    Dyn(&'a mut dyn DynInboundStream),
+}
+
+impl InboundStream<'_> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn as_tcp(&self) -> Option<&TcpStream> {
+        match self {
+            Self::Tcp(stream) => Some(stream),
+            Self::Dyn(_) => None,
+        }
+    }
+}
+
+impl AsyncRead for InboundStream<'_> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+            Self::Dyn(stream) => std::pin::Pin::new(&mut **stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for InboundStream<'_> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+            Self::Dyn(stream) => std::pin::Pin::new(&mut **stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+            Self::Dyn(stream) => std::pin::Pin::new(&mut **stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+            Self::Dyn(stream) => std::pin::Pin::new(&mut **stream).poll_shutdown(cx),
+        }
     }
 }
 

@@ -9,13 +9,13 @@ use std::time::Duration;
 
 use h3::client::SendRequest;
 use h3::error::StreamError;
-use h3_quinn::OpenStreams;
 use hickory_proto::op::Message;
 use hyper::body::{Buf, Bytes};
 use hyper::http::uri::Authority;
 use hyper::{StatusCode, Version, header};
 use mahoro_tls::client::TlsClientOptions;
-use quinn::{ClientConfig, Connection, Endpoint};
+use mahoro_transport::{Http3Connection, Http3OpenStreams};
+use quinn_jls::{ClientConfig, Connection, Endpoint};
 use tokio::task::JoinSet;
 
 use crate::doh::{DohRequest, DohResponse, decode_doh_response, redirect_location};
@@ -63,7 +63,7 @@ pub(crate) struct Doh3Client {
 
 struct Doh3Session {
     connection: Connection,
-    sender: SendRequest<OpenStreams, Bytes>,
+    sender: SendRequest<Http3OpenStreams, Bytes>,
     _endpoint: Endpoint,
     _driver: JoinSet<()>,
 }
@@ -77,7 +77,7 @@ impl Drop for Doh3Session {
 impl Doh3Client {
     fn new(target: &TlsUpstream, tls: &TlsClientOptions) -> Result<Self, DnsError> {
         Ok(Self {
-            config: target.client_config("h3", tls, quinn::TransportConfig::default())?,
+            config: target.client_config("h3", tls, quinn_jls::TransportConfig::default())?,
             server_name: target.server_name(tls).to_owned(),
             sessions: tokio::sync::Mutex::default(),
             prefer_h3: tokio::sync::Mutex::new(None),
@@ -172,7 +172,7 @@ impl Doh3Client {
         &self,
         authority: &Authority,
         open: &impl Fn() -> F,
-    ) -> Result<(SendRequest<OpenStreams, Bytes>, Connection, bool), DnsError>
+    ) -> Result<(SendRequest<Http3OpenStreams, Bytes>, Connection, bool), DnsError>
     where
         F: Future<Output = Result<(Endpoint, SocketAddr), DnsError>>,
     {
@@ -191,7 +191,7 @@ impl Doh3Client {
             .map_err(doh3_error)?
             .await
             .map_err(doh3_error)?;
-        let (mut driver, sender) = h3::client::new(h3_quinn::Connection::new(connection.clone()))
+        let (mut driver, sender) = h3::client::new(Http3Connection::new(connection.clone()))
             .await
             .map_err(doh3_error)?;
         let mut tasks = JoinSet::new();
@@ -236,7 +236,7 @@ impl From<DnsError> for ExchangeError {
 }
 
 async fn send_request(
-    sender: &mut SendRequest<OpenStreams, Bytes>,
+    sender: &mut SendRequest<Http3OpenStreams, Bytes>,
     request: &DohRequest,
 ) -> Result<DohResponse, ExchangeError> {
     let mut request = request.to_http();

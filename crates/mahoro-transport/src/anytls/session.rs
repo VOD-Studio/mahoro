@@ -69,7 +69,16 @@ struct ClientInner {
 impl ClientSession {
     /// Authenticates on an established carrier. The first open sends client settings.
     pub async fn start(
-        mut io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        password: &[u8],
+        padding: ClientPadding,
+        metadata: &str,
+    ) -> io::Result<Self> {
+        Self::start_inner(Box::new(io), password, padding, metadata).await
+    }
+
+    async fn start_inner(
+        mut io: Box<dyn crate::sing_mux::MuxStream>,
         password: &[u8],
         padding: ClientPadding,
         metadata: &str,
@@ -92,14 +101,14 @@ impl ClientSession {
         let mut driver = JoinSet::new();
         let shared = session.clone();
         driver.spawn(async move {
-            let (reader, writer) = tokio::io::split(io);
+            let (mut reader, mut writer) = tokio::io::split(io);
             drive(
-                reader,
-                writer,
+                &mut reader,
+                &mut writer,
                 shared,
                 outgoing,
                 Role::Client(padding),
-                None::<fn(Stream)>,
+                None,
             )
             .await
         });
@@ -168,9 +177,9 @@ pub async fn serve<IO, User, Handler, Task>(
     handle: Handler,
 ) -> io::Result<()>
 where
-    IO: AsyncRead + AsyncWrite + Unpin,
-    User: Clone,
-    Handler: Fn(User, Stream) -> Task,
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+    User: Clone + Send,
+    Handler: Fn(User, Stream) -> Task + Send,
     Task: Future<Output = ()> + Send + 'static,
 {
     let (user, unread) = {
@@ -181,17 +190,28 @@ where
         let user = read_authentication(&mut unread, authenticate).await?;
         (user, Bytes::copy_from_slice(unread))
     };
-    let (reader, writer) = tokio::io::split(io);
+    let mut on_open = move |stream| {
+        tokio::spawn(handle(user.clone(), stream));
+    };
+    serve_inner(&mut io, unread, padding, &mut on_open).await
+}
+
+async fn serve_inner(
+    io: &mut dyn crate::sing_mux::MuxStream,
+    unread: Bytes,
+    padding: Arc<PaddingScheme>,
+    on_open: &mut (dyn FnMut(Stream) + Send),
+) -> io::Result<()> {
+    let (reader, mut writer) = tokio::io::split(io);
+    let mut reader = Cursor::new(unread).chain(reader);
     let (session, outgoing) = Session::new();
     drive(
-        Cursor::new(unread).chain(reader),
-        writer,
+        &mut reader,
+        &mut writer,
         session,
         outgoing,
         Role::Server(padding),
-        Some(|stream| {
-            tokio::spawn(handle(user.clone(), stream));
-        }),
+        Some(on_open),
     )
     .await
 }
@@ -291,12 +311,12 @@ impl Session {
 }
 
 async fn drive(
-    reader: impl AsyncRead + Unpin,
-    writer: impl AsyncWrite + Unpin,
+    reader: &mut (dyn AsyncRead + Unpin + Send),
+    writer: &mut (dyn AsyncWrite + Unpin + Send),
     session: Arc<Session>,
     outgoing: mpsc::Receiver<Outgoing>,
     role: Role,
-    on_open: Option<impl Fn(Stream)>,
+    on_open: Option<&mut (dyn FnMut(Stream) + Send)>,
 ) -> io::Result<()> {
     let session = SessionGuard(session);
     let active = &session.0;
@@ -308,7 +328,7 @@ async fn drive(
 }
 
 async fn transmit(
-    mut writer: impl AsyncWrite + Unpin,
+    writer: &mut (dyn AsyncWrite + Unpin + Send),
     mut outgoing: mpsc::Receiver<Outgoing>,
     role: &Role,
 ) -> io::Result<()> {
@@ -329,7 +349,7 @@ async fn transmit(
             packet += 1;
             let scheme = active.current();
             if packet < scheme.stop() {
-                scheme.write_record(&mut writer, packet, &data).await?;
+                scheme.write_record(&mut *writer, packet, &data).await?;
                 continue;
             }
             padding = None;
@@ -341,10 +361,10 @@ async fn transmit(
 }
 
 async fn receive(
-    mut reader: impl AsyncRead + Unpin,
+    reader: &mut (dyn AsyncRead + Unpin + Send),
     session: &Arc<Session>,
     role: &Role,
-    on_open: Option<impl Fn(Stream)>,
+    mut on_open: Option<&mut (dyn FnMut(Stream) + Send)>,
 ) -> io::Result<()> {
     let mut received_settings = false;
     loop {
@@ -371,7 +391,7 @@ async fn receive(
                         "missing AnyTLS settings",
                     ));
                 }
-                if let Some(open) = &on_open
+                if let Some(open) = &mut on_open
                     && let Some(stream) = session.register(id, None)
                 {
                     open(stream);

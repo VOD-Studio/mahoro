@@ -121,6 +121,14 @@ pub async fn verify(
     identifier: &[u8; 16],
     randoms: HandshakeRandoms,
 ) -> io::Result<()> {
+    verify_inner(Box::new(io), identifier, randoms).await
+}
+
+async fn verify_inner(
+    io: Box<dyn crate::sing_mux::MuxStream>,
+    identifier: &[u8; 16],
+    randoms: HandshakeRandoms,
+) -> io::Result<()> {
     let body = wire::request(identifier, randoms);
     let request = Request::builder()
         .method(Method::POST)
@@ -162,7 +170,15 @@ pub async fn verify(
 
 /// Serves HTTP/2 confirmations for live carrier handshakes.
 pub async fn serve(
-    io: impl AsyncRead + AsyncWrite + Unpin + Send,
+    mut io: impl AsyncRead + AsyncWrite + Unpin + Send,
+    registry: Arc<Registry>,
+    key: [u8; 32],
+) -> io::Result<()> {
+    serve_inner(&mut io, registry, key).await
+}
+
+async fn serve_inner(
+    io: &mut dyn crate::sing_mux::MuxStream,
     registry: Arc<Registry>,
     key: [u8; 32],
 ) -> io::Result<()> {

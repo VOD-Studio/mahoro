@@ -116,7 +116,7 @@ impl PaddingScheme {
     /// `packet` starts at one after authentication. `payload` contains serialized session frames.
     pub async fn write_record(
         &self,
-        stream: &mut (impl AsyncWrite + Unpin),
+        stream: &mut (impl AsyncWrite + Unpin + ?Sized),
         packet: u32,
         mut payload: &[u8],
     ) -> io::Result<()> {

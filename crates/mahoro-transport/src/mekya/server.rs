@@ -175,7 +175,17 @@ impl Sessions {
     /// If the TLS handshake selected h2, send SETTINGS without waiting for the client preface.
     pub async fn serve_with_alpn(
         self,
-        mut stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        peer: SocketAddr,
+        http2_alpn: bool,
+    ) {
+        self.serve_with_alpn_inner(Box::new(stream), peer, http2_alpn)
+            .await;
+    }
+
+    async fn serve_with_alpn_inner(
+        self,
+        mut stream: Box<dyn crate::sing_mux::MuxStream>,
         peer: SocketAddr,
         http2_alpn: bool,
     ) {

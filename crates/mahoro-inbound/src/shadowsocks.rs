@@ -158,6 +158,18 @@ impl ShadowsocksService {
         tunnel: Arc<Tunnel>,
         transport_user: &str,
     ) -> io::Result<()> {
+        self.handle_tcp_inner(&mut stream, connection, route, tunnel, transport_user)
+            .await
+    }
+
+    async fn handle_tcp_inner(
+        &self,
+        stream: &mut dyn MuxStream,
+        connection: ProxyConnection,
+        route: ProxyRoute<'_>,
+        tunnel: Arc<Tunnel>,
+        transport_user: &str,
+    ) -> io::Result<()> {
         let mut http;
         let mut tls;
         let mut stream: &mut dyn MuxStream = match self.obfs {
@@ -169,7 +181,7 @@ impl ShadowsocksService {
                 tls = simple_obfs::tls::TlsObfs::server(stream);
                 &mut tls
             }
-            None => &mut stream,
+            None => stream,
         };
         let mut encrypted;
         let mut legacy;

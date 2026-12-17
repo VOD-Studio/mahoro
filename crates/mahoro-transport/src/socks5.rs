@@ -180,7 +180,7 @@ impl SocksAddr {
     }
 
     /// Reads an RFC 1928 address directly from an async stream.
-    pub async fn read_async<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Self> {
+    pub async fn read_async<R: AsyncRead + Unpin + ?Sized>(r: &mut R) -> io::Result<Self> {
         let mut atyp = [0u8; 1];
         r.read_exact(&mut atyp).await?;
         match atyp[0] {

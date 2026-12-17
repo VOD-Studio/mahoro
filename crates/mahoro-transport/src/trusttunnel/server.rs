@@ -79,7 +79,7 @@ impl Dispatch<'_> {
         }
     }
 
-    async fn relay(self, handler: &impl Handler, stream: &mut dyn MuxStream) {
+    async fn relay(self, handler: &dyn Handler, stream: &mut dyn MuxStream) {
         let result = match self {
             Self::Reply { .. } => return,
             Self::Relay { target, user } => handler.relay(target, user, stream),
@@ -90,7 +90,7 @@ impl Dispatch<'_> {
 }
 
 fn dispatch<'a>(
-    handler: &'a impl Handler,
+    handler: &'a dyn Handler,
     method: &Method,
     authority: &str,
     authorization: Option<&HeaderValue>,
@@ -150,9 +150,19 @@ pub async fn serve(
 
 /// Stop accepting requests on shutdown and allow active CONNECT streams to finish.
 pub async fn serve_until(
-    mut io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     handler: Arc<impl Handler>,
     shutdown: impl Future<Output = ()> + Send,
+) -> io::Result<()> {
+    let handler: Arc<dyn Handler> = handler;
+    let mut shutdown = std::pin::pin!(shutdown);
+    serve_until_inner(Box::new(io), handler, shutdown.as_mut()).await
+}
+
+async fn serve_until_inner(
+    mut io: Box<dyn MuxStream>,
+    handler: Arc<dyn Handler>,
+    shutdown: Pin<&mut (dyn Future<Output = ()> + Send)>,
 ) -> io::Result<()> {
     let mut prefix = Vec::with_capacity(HTTP2_PREFACE.len());
     for &expected in HTTP2_PREFACE {
@@ -169,11 +179,10 @@ pub async fn serve_until(
 }
 
 async fn serve_h1(
-    io: impl AsyncRead + AsyncWrite + Unpin + Send,
-    handler: &impl Handler,
-    shutdown: impl Future<Output = ()> + Send,
+    io: PrefixedIo<Box<dyn MuxStream>>,
+    handler: &dyn Handler,
+    mut shutdown: Pin<&mut (dyn Future<Output = ()> + Send)>,
 ) -> io::Result<()> {
-    tokio::pin!(shutdown);
     let (reader, mut writer) = tokio::io::split(io);
     let mut reader = BufReader::new(reader);
     let mut head = http1::read_head(&mut reader).await?;
@@ -250,9 +259,9 @@ async fn serve_h1(
 }
 
 async fn serve_h2(
-    io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    handler: Arc<impl Handler>,
-    shutdown: impl Future<Output = ()> + Send,
+    io: PrefixedIo<Box<dyn MuxStream>>,
+    handler: Arc<dyn Handler>,
+    mut shutdown: Pin<&mut (dyn Future<Output = ()> + Send)>,
 ) -> io::Result<()> {
     const WINDOW_SIZE: u32 = 1 << 20;
     const MAX_HEADER_LIST_SIZE: u32 = (1 << 20) + 320;
@@ -269,7 +278,7 @@ async fn serve_h2(
     let mut streams = JoinSet::new();
     let idle = sleep(IDLE_TIMEOUT);
     let mut draining = false;
-    tokio::pin!(idle, shutdown);
+    tokio::pin!(idle);
     loop {
         tokio::select! {
             () = &mut shutdown, if !draining => {
@@ -302,7 +311,7 @@ async fn serve_h2(
 async fn serve_h2_request(
     request: Request<h2::RecvStream>,
     mut sender: h2::server::SendResponse<bytes::Bytes>,
-    handler: &impl Handler,
+    handler: &dyn Handler,
 ) -> io::Result<()> {
     let authority = request
         .uri()

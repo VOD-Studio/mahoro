@@ -25,11 +25,11 @@ use mahoro_core::config::{
 use mahoro_inbound::anytls::AnyTlsService;
 use mahoro_inbound::http::handle_http_route;
 use mahoro_inbound::mieru::{MieruService, ServerReplay};
-use mahoro_inbound::mixed::handle_mixed_route;
+use mahoro_inbound::mixed::{handle_mixed_route, handle_mixed_tcp_route};
 use mahoro_inbound::shadow_tls::{relay_shadow_tls_v1, relay_shadow_tls_v2, relay_shadow_tls_v3};
 use mahoro_inbound::shadowsocks::ShadowsocksService;
 use mahoro_inbound::snell::SnellService;
-use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_route};
+use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_route, handle_socks_tcp_route};
 use mahoro_inbound::sudoku::SudokuService;
 use mahoro_inbound::trojan::{
     TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route_current,
@@ -44,8 +44,9 @@ use mahoro_net::auth::AuthStore;
 use mahoro_net::tcp_brutal::{self, BrutalSocket};
 use mahoro_tls::ca::ClientAuthMode;
 use mahoro_transport::shadowquic::ServerOptions as ShadowQuicOptions;
+use mahoro_transport::sing_mux::MuxStream;
 use mahoro_transport::{mekya, mkcp};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -1122,9 +1123,31 @@ async fn serve(
                             let closing = listener_shutdown.expect("TrustTunnel shutdown");
                             serve_trusttunnel(stream, connection, &config, users, live, tls, closing).await;
                         }
+                        _ if tls.is_none()
+                            && config.shadow_tls.is_none()
+                            && matches!(
+                                config.protocol,
+                                NamedProxyProtocol::Http
+                                    | NamedProxyProtocol::Socks { .. }
+                                    | NamedProxyProtocol::Mixed { .. }
+                            ) =>
+                        {
+                            let _ = handle_plain_tcp_proxy(
+                                stream, connection, &config, &auth, &current,
+                            )
+                            .await;
+                        }
                         _ => serve_connection(
-                            stream, connection, &config, &auth, &current, tls, None, listener_shutdown,
-                        ).await,
+                            Box::new(stream),
+                            connection,
+                            &config,
+                            &auth,
+                            &current,
+                            tls,
+                            None,
+                            listener_shutdown,
+                        )
+                        .await,
                     }
                 };
                 if managed {
@@ -1201,7 +1224,17 @@ async fn serve_mkcp(
                 let connection = ProxyConnection::new(stream.peer_addr(), stream.local_addr(), None);
                 let (config, auth, tls) = (config.clone(), auth.clone(), tls.clone());
                 connections.spawn(async move {
-                    serve_connection(stream, connection, &config, &auth, &current, tls, None, None).await;
+                    serve_connection(
+                        Box::new(stream),
+                        connection,
+                        &config,
+                        &auth,
+                        &current,
+                        tls,
+                        None,
+                        None,
+                    )
+                    .await;
                 });
             }
             _ = connections.join_next(), if !connections.is_empty() => {}
@@ -1230,7 +1263,17 @@ async fn serve_mekya(
                 let (config, auth, tls) = (config.clone(), auth.clone(), tls.clone());
                 let sessions = server.sessions();
                 connections.spawn(async move {
-                    serve_connection(stream, connection, &config, &auth, &current, tls, Some(&sessions), None).await;
+                    serve_connection(
+                        Box::new(stream),
+                        connection,
+                        &config,
+                        &auth,
+                        &current,
+                        tls,
+                        Some(&sessions),
+                        None,
+                    )
+                    .await;
                 });
             }
             incoming = server.accept() => {
@@ -1239,7 +1282,7 @@ async fn serve_mekya(
                 let connection = ProxyConnection::new(stream.peer_addr(), stream.local_addr(), None);
                 let (config, auth) = (config.clone(), auth.clone());
                 connections.spawn(async move {
-                    let _ = handle_proxy(stream, connection, &config, &auth, &current, "").await;
+                    let _ = handle_proxy(Box::new(stream), connection, &config, &auth, &current, "").await;
                 });
             }
             _ = connections.join_next(), if !connections.is_empty() => {}
@@ -1252,10 +1295,10 @@ async fn serve_mekya(
 
 // Go's HTTP server can answer a plaintext request after the TLS handshake
 // rejects its first record. Read just that record header and replay it to TLS.
-async fn tls_transport<IO: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: IO,
+async fn tls_transport(
+    mut stream: Box<dyn MuxStream>,
     https: bool,
-) -> io::Result<Option<PrefixedStream<IO>>> {
+) -> io::Result<Option<PrefixedStream<Box<dyn MuxStream>>>> {
     if !https {
         return Ok(Some(PrefixedStream::new(Vec::new(), stream)));
     }
@@ -1280,8 +1323,8 @@ async fn tls_transport<IO: AsyncRead + AsyncWrite + Unpin>(
     clippy::too_many_arguments,
     reason = "accepted connection and listener state"
 )]
-async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    mut stream: IO,
+async fn serve_connection(
+    mut stream: Box<dyn MuxStream>,
     connection: ProxyConnection,
     config: &NamedProxyConfig,
     auth: &Authentication,
@@ -1303,8 +1346,16 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             )
             .await
             {
-                let _ =
-                    handle_carrier(stream, connection, config, auth, current, "", sessions).await;
+                let _ = handle_carrier(
+                    Box::new(stream),
+                    connection,
+                    config,
+                    auth,
+                    current,
+                    "",
+                    sessions,
+                )
+                .await;
             }
         }
         Some(tls::Acceptor::Restls(acceptor)) => {
@@ -1312,8 +1363,16 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 .accept(stream, current.running.tunnel.clone(), listener_shutdown)
                 .await
             {
-                let _ =
-                    handle_carrier(stream, connection, config, auth, current, "", sessions).await;
+                let _ = handle_carrier(
+                    Box::new(stream),
+                    connection,
+                    config,
+                    auth,
+                    current,
+                    "",
+                    sessions,
+                )
+                .await;
             }
         }
         Some(tls::Acceptor::Jls(service)) => {
@@ -1321,8 +1380,16 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 .accept(stream, current.running.tunnel.clone(), listener_shutdown)
                 .await
             {
-                let _ = handle_carrier(stream, connection, config, auth, current, &user, sessions)
-                    .await;
+                let _ = handle_carrier(
+                    Box::new(stream),
+                    connection,
+                    config,
+                    auth,
+                    current,
+                    &user,
+                    sessions,
+                )
+                .await;
             }
         }
         Some(tls::Acceptor::Reality(acceptor)) => {
@@ -1356,8 +1423,16 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                         .await;
                     return;
                 }
-                let _ =
-                    handle_carrier(stream, connection, config, auth, current, "", sessions).await;
+                let _ = handle_carrier(
+                    Box::new(stream),
+                    connection,
+                    config,
+                    auth,
+                    current,
+                    "",
+                    sessions,
+                )
+                .await;
             }
         }
         Some(tls::Acceptor::Rustls(tls_config)) => {
@@ -1391,8 +1466,16 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             let acceptor = tokio_rustls::TlsAcceptor::from(tls_config.get_inner());
             if let Ok(stream) = acceptor.accept(stream).await {
                 let connection = connection.with_alpn(stream.get_ref().1.alpn_protocol());
-                let _ =
-                    handle_carrier(stream, connection, config, auth, current, "", sessions).await;
+                let _ = handle_carrier(
+                    Box::new(stream),
+                    connection,
+                    config,
+                    auth,
+                    current,
+                    "",
+                    sessions,
+                )
+                .await;
             }
         }
         Some(tls::Acceptor::Ech(acceptor)) => {
@@ -1420,8 +1503,16 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             };
             if let Ok((stream, ())) = acceptor.accept(stream, ()).await {
                 let connection = connection.with_alpn(crate::tls_ech::selected_alpn(&stream));
-                let _ =
-                    handle_carrier(stream, connection, config, auth, current, "", sessions).await;
+                let _ = handle_carrier(
+                    Box::new(stream),
+                    connection,
+                    config,
+                    auth,
+                    current,
+                    "",
+                    sessions,
+                )
+                .await;
             }
         }
         None => match &config.shadow_tls {
@@ -1440,8 +1531,16 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 if let Ok(Some(stream)) =
                     relay_shadow_tls_v2(stream, options, current.running.tunnel.clone()).await
                 {
-                    let _ = handle_carrier(stream, connection, config, auth, current, "", sessions)
-                        .await;
+                    let _ = handle_carrier(
+                        Box::new(stream),
+                        connection,
+                        config,
+                        auth,
+                        current,
+                        "",
+                        sessions,
+                    )
+                    .await;
                 }
             }
             Some(ShadowTls::V3(options)) => {
@@ -1453,9 +1552,16 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 )
                 .await
                 {
-                    let _ =
-                        handle_carrier(stream, connection, config, auth, current, user, sessions)
-                            .await;
+                    let _ = handle_carrier(
+                        Box::new(stream),
+                        connection,
+                        config,
+                        auth,
+                        current,
+                        user,
+                        sessions,
+                    )
+                    .await;
                 }
             }
             None => {
@@ -1466,8 +1572,43 @@ async fn serve_connection<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
 }
 
-async fn handle_carrier<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    stream: IO,
+async fn handle_plain_tcp_proxy(
+    stream: TcpStream,
+    connection: ProxyConnection,
+    config: &NamedProxyConfig,
+    auth: &Authentication,
+    current: &Live,
+) -> io::Result<()> {
+    let (peer, local) = (connection.peer, connection.local);
+    let route = route(config);
+    let tunnel = current.running.tunnel.clone();
+    let auth = match auth {
+        Authentication::Local(users) => Some(users.as_ref()),
+        Authentication::Global => {
+            let ip = peer.ip().to_canonical();
+            current
+                .auth
+                .as_ref()
+                .filter(|_| !current.skip_auth.iter().any(|range| range.contains(ip)))
+        }
+        _ => unreachable!(),
+    };
+    match config.protocol {
+        NamedProxyProtocol::Http => {
+            handle_http_route(stream, peer, local, route, auth, tunnel).await
+        }
+        NamedProxyProtocol::Socks { .. } => {
+            handle_socks_tcp_route(stream, peer, local, route, auth, tunnel).await
+        }
+        NamedProxyProtocol::Mixed { .. } => {
+            handle_mixed_tcp_route(stream, peer, local, route, auth, tunnel).await
+        }
+        _ => unreachable!(),
+    }
+}
+
+async fn handle_carrier(
+    stream: Box<dyn MuxStream>,
     connection: ProxyConnection,
     config: &NamedProxyConfig,
     auth: &Authentication,
@@ -1494,17 +1635,14 @@ fn route(config: &NamedProxyConfig) -> ProxyRoute<'_> {
     }
 }
 
-async fn handle_proxy<IO>(
-    stream: IO,
+async fn handle_proxy(
+    stream: Box<dyn MuxStream>,
     connection: ProxyConnection,
     config: &NamedProxyConfig,
     auth: &Authentication,
     current: &Live,
     transport_user: &str,
-) -> io::Result<()>
-where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
+) -> io::Result<()> {
     let (peer, local) = (connection.peer, connection.local);
     let route = route(config);
     let tunnel = current.running.tunnel.clone();
@@ -1676,7 +1814,7 @@ mod tests {
             let (mut client, server) = tokio::io::duplex(128);
             client.write_all(&input[..3]).await.unwrap();
             let (accepted, _) = tokio::join!(biased;
-                tls_transport(server, https),
+                tls_transport(Box::new(server), https),
                 async { client.write_all(&input[3..]).await.unwrap() },
             );
             let mut output = Vec::new();

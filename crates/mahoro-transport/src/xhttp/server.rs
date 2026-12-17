@@ -43,6 +43,9 @@ use super::{
 const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const ORPHAN_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_QUEUE: usize = 4;
+
+type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+type DynHandler = Arc<dyn Fn(ServerStream) -> BoxFuture + Send + Sync>;
 const WRITE_CHUNK: usize = 32 * 1024;
 const ERR_CLOSED_PIPE: &str = "io: read/write on closed pipe";
 const ERR_READER_EXISTS: &str = "uploadQueue.reader already exists";
@@ -234,7 +237,7 @@ impl Server {
         handler: &F,
     ) -> Response<ResponseBody>
     where
-        F: Fn(ServerStream) -> Fut,
+        F: Fn(ServerStream) -> Fut + ?Sized,
         Fut: Future<Output = ()> + Send + 'static,
     {
         self.inner
@@ -266,7 +269,7 @@ impl Server {
     /// Serves the connection with the protocol selected by its TLS handshake.
     pub async fn serve_with_alpn<IO, F, Fut>(
         &self,
-        mut io: IO,
+        io: IO,
         http2_alpn: bool,
         handler: F,
     ) -> io::Result<()>
@@ -275,11 +278,22 @@ impl Server {
         F: Fn(ServerStream) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        let handler: DynHandler = Arc::new(move |stream| Box::pin(handler(stream)));
+        self.serve_with_alpn_inner(Box::new(io), http2_alpn, handler)
+            .await
+    }
+
+    async fn serve_with_alpn_inner(
+        &self,
+        mut io: Box<dyn crate::sing_mux::MuxStream>,
+        http2_alpn: bool,
+        handler: DynHandler,
+    ) -> io::Result<()> {
         let inner = self.inner.clone();
         let service = service_fn(move |request| {
             let inner = inner.clone();
             let handler = handler.clone();
-            async move { Ok::<_, Infallible>(inner.handle(request, &handler).await) }
+            async move { Ok::<_, Infallible>(inner.handle(request, &*handler).await) }
         });
         let (h2, prefix) = if http2_alpn {
             (true, Vec::new())
@@ -584,7 +598,7 @@ impl Inner {
         handler: &F,
     ) -> Response<RequestBody>
     where
-        F: Fn(ServerStream) -> Fut,
+        F: Fn(ServerStream) -> Fut + ?Sized,
         Fut: Future<Output = ()> + Send + 'static,
     {
         if let Some(response) = grpc::http1::preflight(&mut request, || RequestBody::Empty).await {
@@ -606,7 +620,7 @@ impl Inner {
         handler: &F,
     ) -> Response<RequestBody>
     where
-        F: Fn(ServerStream) -> Fut,
+        F: Fn(ServerStream) -> Fut + ?Sized,
         Fut: Future<Output = ()> + Send + 'static,
     {
         let path = percent_decode_str(request.uri().path())

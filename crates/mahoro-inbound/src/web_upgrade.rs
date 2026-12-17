@@ -53,10 +53,38 @@ pub(crate) trait HttpListener: Send + Sync + 'static {
     ) -> impl Future<Output = io::Result<()>> + Send;
 }
 
+trait DynHttpListener: Send + Sync + 'static {
+    fn grpc_carrier(&self) -> Carrier;
+
+    fn handle_stream_boxed<'a>(
+        &'a self,
+        stream: &'a mut dyn MuxStream,
+        connection: ProxyConnection,
+        route: ProxyRoute<'a>,
+        current_tunnel: CurrentTunnel,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+}
+
+impl<L: HttpListener> DynHttpListener for L {
+    fn grpc_carrier(&self) -> Carrier {
+        L::grpc_carrier()
+    }
+
+    fn handle_stream_boxed<'a>(
+        &'a self,
+        stream: &'a mut dyn MuxStream,
+        connection: ProxyConnection,
+        route: ProxyRoute<'a>,
+        current_tunnel: CurrentTunnel,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(self.handle_stream(stream, connection, route, current_tunnel))
+    }
+}
+
 // A single HTTP connection can carry several Gun requests. Resolve the current
 // tunnel for each logical stream, including requests after a routing reload.
-struct GunService<L> {
-    listener: Arc<L>,
+struct GunService {
+    listener: Arc<dyn DynHttpListener>,
     connection: ProxyConnection,
     current_tunnel: CurrentTunnel,
     name: Box<str>,
@@ -64,14 +92,14 @@ struct GunService<L> {
     proxy: Box<str>,
 }
 
-impl<L: HttpListener> GunService<L> {
+impl GunService {
     fn new(
-        listener: &Arc<L>,
+        listener: &Arc<dyn DynHttpListener>,
         mut connection: ProxyConnection,
         route: ProxyRoute<'_>,
         current_tunnel: CurrentTunnel,
     ) -> Arc<Self> {
-        connection.brutal = L::grpc_carrier();
+        connection.brutal = listener.grpc_carrier();
         Arc::new(Self {
             listener: listener.clone(),
             connection,
@@ -82,7 +110,7 @@ impl<L: HttpListener> GunService<L> {
         })
     }
 
-    async fn handle(self: Arc<Self>, stream: impl MuxStream) {
+    async fn handle(self: Arc<Self>, mut stream: impl MuxStream) {
         let route = ProxyRoute {
             name: &self.name,
             rule: &self.rule,
@@ -90,8 +118,8 @@ impl<L: HttpListener> GunService<L> {
         };
         let _ = self
             .listener
-            .handle_stream(
-                stream,
+            .handle_stream_boxed(
+                &mut stream,
                 self.connection.clone(),
                 route,
                 self.current_tunnel.clone(),
@@ -102,7 +130,27 @@ impl<L: HttpListener> GunService<L> {
 
 pub(crate) async fn serve_grpc<L: HttpListener>(
     listener: &Arc<L>,
-    io: impl MuxStream,
+    mut io: impl MuxStream,
+    connection: ProxyConnection,
+    route: ProxyRoute<'_>,
+    current_tunnel: CurrentTunnel,
+    options: ProxyHttpOptions<'_>,
+) -> io::Result<()> {
+    let listener: Arc<dyn DynHttpListener> = listener.clone();
+    serve_grpc_inner(
+        &listener,
+        &mut io,
+        connection,
+        route,
+        current_tunnel,
+        options,
+    )
+    .await
+}
+
+async fn serve_grpc_inner(
+    listener: &Arc<dyn DynHttpListener>,
+    io: &mut dyn MuxStream,
     connection: ProxyConnection,
     route: ProxyRoute<'_>,
     current_tunnel: CurrentTunnel,
@@ -180,7 +228,27 @@ impl AsyncWrite for ProxyUpgrade {
 
 pub(crate) async fn serve<L: HttpListener>(
     listener: &Arc<L>,
-    mut io: impl MuxStream + 'static,
+    io: impl MuxStream + 'static,
+    connection: ProxyConnection,
+    route: ProxyRoute<'_>,
+    current_tunnel: CurrentTunnel,
+    options: ProxyHttpOptions<'_>,
+) -> io::Result<()> {
+    let listener: Arc<dyn DynHttpListener> = listener.clone();
+    serve_inner(
+        &listener,
+        Box::new(io),
+        connection,
+        route,
+        current_tunnel,
+        options,
+    )
+    .await
+}
+
+async fn serve_inner(
+    listener: &Arc<dyn DynHttpListener>,
+    mut io: Box<dyn MuxStream>,
     connection: ProxyConnection,
     route: ProxyRoute<'_>,
     current_tunnel: CurrentTunnel,
@@ -195,9 +263,17 @@ pub(crate) async fn serve<L: HttpListener>(
     } else {
         grpc::peek_http2(&mut io).await?
     };
-    let stream = PrefixedStream::new(prefix, io);
+    let mut stream = PrefixedStream::new(prefix, io);
     if h2 {
-        return serve_grpc(listener, stream, connection, route, current_tunnel, options).await;
+        return serve_grpc_inner(
+            listener,
+            &mut stream,
+            connection,
+            route,
+            current_tunnel,
+            options,
+        )
+        .await;
     }
     let websocket = Pattern::parse(options.websocket_path)?;
     let gun = (!options.grpc_service.is_empty()).then(|| {
@@ -242,7 +318,7 @@ pub(crate) async fn serve<L: HttpListener>(
     };
     let mut stream = upgraded(io, read_buf, pending);
     let result = listener
-        .handle_stream(&mut stream, connection, route, current_tunnel)
+        .handle_stream_boxed(&mut stream, connection, route, current_tunnel)
         .await;
     stream.finish().await;
     result

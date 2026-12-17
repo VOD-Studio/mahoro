@@ -181,7 +181,7 @@ impl H2Pool {
         let (io, peer, state) = dial().await?;
         let connection = Arc::new(
             Connection::new(
-                io,
+                Box::new(io),
                 peer,
                 self.ping_interval,
                 self.idle_timeout,
@@ -233,7 +233,7 @@ impl Connection {
     }
 
     async fn new(
-        io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        io: Box<dyn crate::sing_mux::MuxStream>,
         peer: Option<IpAddr>,
         ping_interval: Duration,
         idle_timeout: Option<Duration>,

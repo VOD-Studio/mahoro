@@ -49,7 +49,7 @@ use crate::sync::Arc;
 /// by crate features.
 pub fn default_cert_decompressors() -> &'static [&'static dyn CertDecompressor] {
     &[
-        #[cfg(feature = "brotli")]
+        #[cfg(feature = "brotli-decompress")]
         BROTLI_DECOMPRESSOR,
         #[cfg(feature = "zlib")]
         ZLIB_DECOMPRESSOR,
@@ -198,8 +198,9 @@ mod feat_zlib_rs {
 pub use feat_zlib_rs::{ZLIB_COMPRESSOR, ZLIB_DECOMPRESSOR};
 
 #[allow(clippy::std_instead_of_core)] // awaits core::io::Cursor (1.97) in crate MSRV
-#[cfg(feature = "brotli")]
+#[cfg(feature = "brotli-decompress")]
 mod feat_brotli {
+    #[cfg(feature = "brotli")]
     use std::io::{Cursor, Write};
 
     use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc};
@@ -243,11 +244,14 @@ mod feat_brotli {
     }
 
     /// A certificate compressor for the brotli algorithm using the `brotli` crate.
+    #[cfg(feature = "brotli")]
     pub const BROTLI_COMPRESSOR: &dyn CertCompressor = &BrotliCompressor;
 
+    #[cfg(feature = "brotli")]
     #[derive(Debug)]
     struct BrotliCompressor;
 
+    #[cfg(feature = "brotli")]
     impl CertCompressor for BrotliCompressor {
         fn compress(
             &self,
@@ -274,21 +278,27 @@ mod feat_brotli {
     /// Brotli buffer size.
     ///
     /// Chosen based on brotli `examples/compress.rs`.
+    #[cfg(feature = "brotli")]
     const BUFFER_SIZE: usize = 4096;
 
     /// This is the default lgwin parameter, see `BrotliEncoderInitParams()`
+    #[cfg(feature = "brotli")]
     const LGWIN: u32 = 22;
 
     /// Compression quality we use for interactive compressions.
     /// See <https://blog.cloudflare.com/results-experimenting-brotli> for data.
+    #[cfg(feature = "brotli")]
     const QUALITY_FAST: u32 = 4;
 
     /// Compression quality we use for offline compressions (the maximum).
+    #[cfg(feature = "brotli")]
     const QUALITY_SLOW: u32 = 11;
 }
 
 #[cfg(feature = "brotli")]
-pub use feat_brotli::{BROTLI_COMPRESSOR, BROTLI_DECOMPRESSOR};
+pub use feat_brotli::BROTLI_COMPRESSOR;
+#[cfg(feature = "brotli-decompress")]
+pub use feat_brotli::BROTLI_DECOMPRESSOR;
 
 /// An LRU cache for compressions.
 ///

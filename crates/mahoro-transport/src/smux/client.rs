@@ -53,6 +53,13 @@ impl ClientSession {
         io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         options: SessionOptions,
     ) -> Arc<Self> {
+        Self::start_with_options_inner(Box::new(io), options)
+    }
+
+    fn start_with_options_inner(
+        mut io: Box<dyn crate::sing_mux::MuxStream>,
+        options: SessionOptions,
+    ) -> Arc<Self> {
         let peers = Peers::default();
         let (outgoing, frames) = mpsc::channel(FRAME_QUEUE_SIZE);
         let (updates, update_frames) = update_channel(options.version);
@@ -64,7 +71,7 @@ impl ClientSession {
             // sing-mux opens all application streams from the client.
             tokio::select! {
                 () = driver_closed.cancelled() => active_peers.lock().unwrap().clear(),
-                _ = drive_session(io, frames, update_frames, &active_peers, options, |_| {}) => (),
+                _ = drive_session(&mut io, frames, update_frames, &active_peers, options, |_| {}) => (),
             }
         });
         Arc::new(Self {

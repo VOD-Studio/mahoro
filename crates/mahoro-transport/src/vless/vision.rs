@@ -51,6 +51,50 @@ pub trait VisionCarrier: AsyncRead + AsyncWrite + Unpin + Send {
     fn enable_bulk_tls(&mut self) {}
 }
 
+impl<T: VisionCarrier + ?Sized> VisionCarrier for Box<T> {
+    fn check_vision_supported(&self) -> io::Result<()> {
+        (**self).check_vision_supported()
+    }
+
+    fn drain_tls_plaintext(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        (**self).drain_tls_plaintext(dst)
+    }
+
+    fn enable_direct_read(&mut self) {
+        (**self).enable_direct_read()
+    }
+
+    fn poll_enable_direct_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        (**self).poll_enable_direct_write(cx)
+    }
+
+    fn enable_bulk_tls(&mut self) {
+        (**self).enable_bulk_tls()
+    }
+}
+
+impl<T: VisionCarrier + ?Sized> VisionCarrier for &mut T {
+    fn check_vision_supported(&self) -> io::Result<()> {
+        (**self).check_vision_supported()
+    }
+
+    fn drain_tls_plaintext(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        (**self).drain_tls_plaintext(dst)
+    }
+
+    fn enable_direct_read(&mut self) {
+        (**self).enable_direct_read()
+    }
+
+    fn poll_enable_direct_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        (**self).poll_enable_direct_write(cx)
+    }
+
+    fn enable_bulk_tls(&mut self) {
+        (**self).enable_bulk_tls()
+    }
+}
+
 impl<IO: AsyncRead + AsyncWrite + Unpin + Send> VisionCarrier for RecordTlsStream<IO> {
     fn check_vision_supported(&self) -> io::Result<()> {
         if !self.is_tls13() {

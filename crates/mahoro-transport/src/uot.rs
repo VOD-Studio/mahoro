@@ -38,7 +38,10 @@ impl UotVersion {
         }
     }
 
-    pub async fn accept(self, io: &mut (impl AsyncRead + Unpin)) -> io::Result<PacketMode> {
+    pub async fn accept(
+        self,
+        io: &mut (impl AsyncRead + Unpin + ?Sized),
+    ) -> io::Result<PacketMode> {
         if matches!(self, Self::Legacy) {
             return Ok(PacketMode::UOT);
         }

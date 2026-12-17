@@ -3,7 +3,6 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rand::RngExt;
 use rustls_jls::jls::JlsUser;
 use rustls_shaped::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
@@ -18,7 +17,7 @@ use rustls_shaped::{
     CertificateError, ClientConnection, DigitallySignedStruct, Error, ProtocolVersion,
     RootCertStore, SignatureScheme,
 };
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::client::TlsClientOptions;
 use crate::fingerprint::{self, HelloEncoding};
@@ -58,7 +57,7 @@ impl FingerprintedJlsClient {
         })
     }
 
-    pub async fn connect<IO: AsyncRead + AsyncWrite + Unpin>(
+    pub async fn connect<IO: AsyncRead + AsyncWrite + Unpin + Send>(
         &self,
         carrier: IO,
         custom_trust_certificates: &[String],
@@ -283,41 +282,11 @@ impl ServerCertVerifier for Verifier {
     }
 }
 
-async fn http_fallback<IO: AsyncRead + AsyncWrite + Unpin>(
+async fn http_fallback<IO: AsyncRead + AsyncWrite + Unpin + Send>(
     mut stream: ShapedStream<IO>,
     host: &str,
     user_agent: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let authority = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.to_owned()
-    };
-    let padding = "0".repeat(rand::rng().random_range(30..62));
-    if stream.alpn_protocol() == Some(b"h2") {
-        let (mut client, connection) = h2::client::handshake(stream).await?;
-        let request = http::Request::builder()
-            .uri(format!("https://{authority}/"))
-            .header(http::header::USER_AGENT, user_agent)
-            .header(http::header::COOKIE, format!("padding={padding}"))
-            .body(())?;
-        let (response, _) = client.send_request(request, true)?;
-        tokio::select! {
-            _ = connection => {},
-            _ = response => {},
-        }
-    } else {
-        let request = format!(
-            "GET / HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {user_agent}\r\nCookie: padding={padding}\r\nAccept-Encoding: gzip\r\n\r\n"
-        );
-        stream.write_all(request.as_bytes()).await?;
-        stream.flush().await?;
-        let mut response = BufReader::new(&mut stream).take(16 * 1024);
-        let mut line = Vec::new();
-        while response.read_until(b'\n', &mut line).await? != 0 && line != b"\r\n" {
-            line.clear();
-        }
-        stream.shutdown().await?;
-    }
-    Ok(())
+    let alpn_h2 = stream.alpn_protocol() == Some(b"h2");
+    crate::http_fallback(&mut stream, host, user_agent, alpn_h2, None).await
 }

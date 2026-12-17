@@ -1497,7 +1497,16 @@ async fn resolve_bootstrap_addrs(
         .collect())
 }
 
-async fn bootstrap_lookup(
+#[inline(never)]
+fn bootstrap_lookup<'a>(
+    host: &'a str,
+    record_type: RecordType,
+    options: &'a UpstreamOptions,
+) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, DnsError>> + Send + 'a>> {
+    Box::pin(async move { bootstrap_lookup_inner(host, record_type, options).await })
+}
+
+async fn bootstrap_lookup_inner(
     host: &str,
     record_type: RecordType,
     options: &UpstreamOptions,
@@ -1630,41 +1639,79 @@ async fn exchange_upstream(
     }
     if matches!(
         server.protocol,
-        NameServerProtocol::System
-            | NameServerProtocol::Dhcp
-            | NameServerProtocol::EasyTier
-            | NameServerProtocol::Tailscale
-    ) {
-        return exchange_upstream_at(server, query, options, &[]).await;
+        NameServerProtocol::Udp | NameServerProtocol::Tcp
+    ) && let Some(addr) = server.socket_addr()
+    {
+        if server.tag.is_none() && !options.bootstrap.ipv6.load(Ordering::Relaxed) && addr.is_ipv6()
+        {
+            return Err(DnsError::IpVersionMismatch);
+        }
+        let addrs = [addr];
+        let upstream = UpstreamDial {
+            addrs: &addrs,
+            host: &server.host,
+            port: server.port,
+            dialer: &options.dialer,
+            route: options.router.as_deref().zip(server.tag.as_deref()),
+        };
+        return match server.protocol {
+            NameServerProtocol::Udp => exchange_udp(&upstream, query, options.timeout).await,
+            NameServerProtocol::Tcp => exchange_tcp(&upstream, query, options.timeout).await,
+            _ => unreachable!(),
+        };
     }
-    if matches!(
-        server.protocol,
-        NameServerProtocol::Quic | NameServerProtocol::Http3
-    ) {
-        return exchange_quic_dns(server, query, options, || async {
-            resolve_bootstrap_addrs(&server.host, server.port, options)
-                .await?
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    DnsError::ResolveFailed(format!("no bootstrap addresses for {}", server.host))
-                })
-        })
-        .await;
-    }
+    exchange_upstream_boxed(server, query, options).await
+}
 
-    let route = options.router.as_deref().zip(server.tag.as_deref());
-    let defer_hostname = route.is_some_and(|(_, route)| route != RESPECT_RULES_TAG)
-        && matches!(
+#[inline(never)]
+fn exchange_upstream_boxed<'a>(
+    server: &'a NameServer,
+    query: &'a [u8],
+    options: &'a UpstreamOptions,
+) -> Pin<Box<dyn Future<Output = Result<Message, DnsError>> + Send + 'a>> {
+    Box::pin(async move {
+        if matches!(
             server.protocol,
-            NameServerProtocol::Tcp | NameServerProtocol::Http | NameServerProtocol::Https
-        )
-        && !(server.protocol == NameServerProtocol::Https && options.bootstrap.prefer_h3);
-    if defer_hostname || server.protocol == NameServerProtocol::Tls {
-        return exchange_upstream_at(server, query, options, server.socket_addr().as_slice()).await;
-    }
-    let addrs = resolve_bootstrap_addrs(&server.host, server.port, options).await?;
-    exchange_upstream_at(server, query, options, &addrs).await
+            NameServerProtocol::System
+                | NameServerProtocol::Dhcp
+                | NameServerProtocol::EasyTier
+                | NameServerProtocol::Tailscale
+        ) {
+            return exchange_upstream_at(server, query, options, &[]).await;
+        }
+        if matches!(
+            server.protocol,
+            NameServerProtocol::Quic | NameServerProtocol::Http3
+        ) {
+            return exchange_quic_dns(server, query, options, || async {
+                resolve_bootstrap_addrs(&server.host, server.port, options)
+                    .await?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| {
+                        DnsError::ResolveFailed(format!(
+                            "no bootstrap addresses for {}",
+                            server.host
+                        ))
+                    })
+            })
+            .await;
+        }
+
+        let route = options.router.as_deref().zip(server.tag.as_deref());
+        let defer_hostname = route.is_some_and(|(_, route)| route != RESPECT_RULES_TAG)
+            && matches!(
+                server.protocol,
+                NameServerProtocol::Tcp | NameServerProtocol::Http | NameServerProtocol::Https
+            )
+            && !(server.protocol == NameServerProtocol::Https && options.bootstrap.prefer_h3);
+        if defer_hostname || server.protocol == NameServerProtocol::Tls {
+            return exchange_upstream_at(server, query, options, server.socket_addr().as_slice())
+                .await;
+        }
+        let addrs = resolve_bootstrap_addrs(&server.host, server.port, options).await?;
+        exchange_upstream_at(server, query, options, &addrs).await
+    })
 }
 
 async fn exchange_upstream_at(
@@ -1845,7 +1892,7 @@ async fn open_quic_dns(
     server: &NameServer,
     options: &UpstreamOptions,
     addr: SocketAddr,
-) -> Result<(quinn::Endpoint, SocketAddr), DnsError> {
+) -> Result<(quinn_jls::Endpoint, SocketAddr), DnsError> {
     if addr.ip().to_canonical().is_ipv6() && !options.bootstrap.ipv6.load(Ordering::Relaxed) {
         return Err(DnsError::ResolveFailed(
             "QUIC DNS upstream requires IPv6".into(),

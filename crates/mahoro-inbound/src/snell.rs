@@ -46,6 +46,19 @@ impl SnellService {
         tunnel: Arc<Tunnel>,
         transport_user: &str,
     ) -> io::Result<()> {
+        self.handle_tcp_inner(&mut stream, peer, local, route, tunnel, transport_user)
+            .await
+    }
+
+    async fn handle_tcp_inner(
+        &self,
+        stream: &mut dyn MuxStream,
+        peer: SocketAddr,
+        local: SocketAddr,
+        route: ProxyRoute<'_>,
+        tunnel: Arc<Tunnel>,
+        transport_user: &str,
+    ) -> io::Result<()> {
         let mut http;
         let mut tls;
         let stream: &mut dyn MuxStream = match self.obfs {
@@ -57,7 +70,7 @@ impl SnellService {
                 tls = simple_obfs::tls::TlsObfs::server(stream);
                 &mut tls
             }
-            None => &mut stream,
+            None => stream,
         };
         let metadata = |target: &SocksAddr, client_id: String| {
             let user = if client_id.is_empty() {

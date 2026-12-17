@@ -194,13 +194,23 @@ struct Server {
     generation: u64,
 }
 
+type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 /// Routes each VMess Mux child independently while the parent drives wire framing.
-pub async fn serve<IO, Handle, Task>(io: IO, handle: Handle) -> io::Result<()>
+pub async fn serve<IO, Handle, Task>(mut io: IO, handle: Handle) -> io::Result<()>
 where
-    IO: AsyncRead + AsyncWrite + Unpin,
-    Handle: Fn(Child) -> Task,
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+    Handle: Fn(Child) -> Task + Send,
     Task: Future<Output = ()> + Send + 'static,
 {
+    let mut handle = move |child: Child| -> BoxFuture { Box::pin(handle(child)) };
+    serve_inner(&mut io, &mut handle).await
+}
+
+async fn serve_inner(
+    io: &mut dyn crate::sing_mux::MuxStream,
+    handle: &mut (dyn FnMut(Child) -> BoxFuture + Send),
+) -> io::Result<()> {
     let (reader, writer) = tokio::io::split(io);
     let (wire, replies) = mpsc::channel(128);
     let mut server = Server {
@@ -219,15 +229,11 @@ where
 }
 
 impl Server {
-    async fn run<Handle, Task>(
+    async fn run(
         &mut self,
-        reader: impl AsyncRead + Unpin,
-        handle: Handle,
-    ) -> io::Result<()>
-    where
-        Handle: Fn(Child) -> Task,
-        Task: Future<Output = ()> + Send + 'static,
-    {
+        reader: tokio::io::ReadHalf<&mut dyn crate::sing_mux::MuxStream>,
+        handle: &mut (dyn FnMut(Child) -> BoxFuture + Send),
+    ) -> io::Result<()> {
         let mut frames = Frames {
             reader,
             buffer: BytesMut::with_capacity(4096),
@@ -244,16 +250,16 @@ impl Server {
                         send_reply(&self.wire, Reply::End(id, false)).await?;
                     }
                 }
-                frame = frames.next() => self.receive(frame?, &handle).await?,
+                frame = frames.next() => self.receive(frame?, handle).await?,
             }
         }
     }
 
-    async fn receive<Handle, Task>(&mut self, frame: Frame, handle: &Handle) -> io::Result<()>
-    where
-        Handle: Fn(Child) -> Task,
-        Task: Future<Output = ()> + Send + 'static,
-    {
+    async fn receive(
+        &mut self,
+        frame: Frame,
+        handle: &mut (dyn FnMut(Child) -> BoxFuture + Send),
+    ) -> io::Result<()> {
         let id = frame.id;
         match frame.status {
             NEW => {
@@ -298,17 +304,13 @@ impl Server {
         Ok(())
     }
 
-    fn open<Handle, Task>(
+    fn open(
         &mut self,
         id: u16,
         network: u8,
         destination: SocksAddr,
-        handle: &Handle,
-    ) -> io::Result<()>
-    where
-        Handle: Fn(Child) -> Task,
-        Task: Future<Output = ()> + Send + 'static,
-    {
+        handle: &mut (dyn FnMut(Child) -> BoxFuture + Send),
+    ) -> io::Result<()> {
         self.generation += 1;
         let generation = self.generation;
         let wire = self.wire.clone();
