@@ -30,6 +30,7 @@ members = [
     "crates/mahoro-common",
     "crates/mahoro-crypto",
     "crates/mahoro-tls",
+    "crates/mahoro-mitm",
     "crates/mahoro-net",
     "crates/mahoro-dns",
     "crates/mahoro-rules",
@@ -82,6 +83,7 @@ mahoro-crypto = { path = "crates/mahoro-crypto" }
 mahoro-dns = { path = "crates/mahoro-dns" }
 mahoro-net = { path = "crates/mahoro-net" }
 mahoro-tls = { path = "crates/mahoro-tls" }
+mahoro-mitm = { path = "crates/mahoro-mitm" }
 mahoro-rules = { path = "crates/mahoro-rules" }
 mahoro-zstd = { package = "zstd", version = "=0.13.6", path = "crates/mahoro-zstd" }
 mahoro-transport = { path = "crates/mahoro-transport", default-features = false }

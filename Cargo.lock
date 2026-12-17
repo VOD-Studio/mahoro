@@ -4473,6 +4473,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mahoro-mitm"
+version = "1.19.34"
+dependencies = [
+ "getrandom 0.4.4",
+ "hex",
+ "ipnet",
+ "mahoro-tls",
+ "rcgen",
+ "tempfile",
+ "time",
+ "tokio",
+ "x509-parser",
+]
+
+[[package]]
 name = "mahoro-net"
 version = "1.19.34"
 dependencies = [
