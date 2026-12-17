@@ -1,20 +1,25 @@
-//! Decoupled, streaming-by-default HTTP/1.1 Engine (ADR-017).
+//! Decoupled, streaming-by-default HTTP Engine supporting HTTP/1.1 and HTTP/2 (ADR-017).
 //!
-//! Operates on any decrypted or plaintext async stream independently of TLS termination.
+//! Operates on any decrypted or plaintext async stream independently of TLS termination,
+//! bridging HTTP/1.1 and HTTP/2 transparently with independent client/upstream ALPN.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll, Waker};
 
-use http::header::{HOST, HeaderValue};
-use http::{Response, StatusCode, Uri};
+use http::header::{
+    CONNECTION, COOKIE, HOST, HeaderMap, HeaderName, HeaderValue, TE, TRANSFER_ENCODING, UPGRADE,
+};
+use http::{Method, Response, StatusCode, Uri, Version};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use hyper::client::conn::http1::{self as client_http1, SendRequest};
-use hyper::server::conn::http1 as server_http1;
+use hyper::client::conn::{http1 as client_http1, http2 as client_http2};
+use hyper::server::conn::{http1 as server_http1, http2 as server_http2};
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
 
@@ -23,6 +28,8 @@ use crate::interceptor::{
     BoxBody, Interceptor, RequestAction, RequestContext, ResponseAction, full_body,
 };
 use crate::upstream::{UpstreamDialer, UpstreamTarget, UpstreamTlsConnector};
+
+const MAX_IDLE_H1_PER_HOST: usize = 32;
 
 /// Connection-level context passed into [`HttpEngine`] and [`crate::engine::MitmEngine`].
 #[derive(Clone, Debug)]
@@ -43,8 +50,8 @@ pub struct ConnectionContext {
     pub sni: Option<String>,
 }
 
-/// Decoupled HTTP Engine that forwards HTTP/1.1 streams through [`UpstreamDialer`]
-/// and [`UpstreamTlsConnector`] while invoking [`Interceptor`] hooks.
+/// Decoupled HTTP Engine that forwards HTTP/1.1 and HTTP/2 streams through
+/// [`UpstreamDialer`] and [`UpstreamTlsConnector`] while invoking [`Interceptor`] hooks.
 pub struct HttpEngine {
     dialer: Arc<dyn UpstreamDialer>,
     upstream_tls: Arc<UpstreamTlsConnector>,
@@ -86,6 +93,41 @@ impl HttpEngine {
         &self.upstream_tls
     }
 
+    /// Dispatches a decrypted or plaintext client stream to [`Self::serve_http2`] when
+    /// `alpn` is `Some(b"h2")`, or [`Self::serve_http1`] otherwise.
+    pub async fn serve_connection<IO>(
+        &self,
+        io: IO,
+        alpn: Option<&[u8]>,
+        ctx: ConnectionContext,
+    ) -> Result<(), MitmError>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        if alpn == Some(b"h2") {
+            self.serve_http2(io, ctx).await
+        } else {
+            self.serve_http1(io, ctx).await
+        }
+    }
+
+    pub(crate) async fn serve_connection_internal<IO>(
+        &self,
+        io: IO,
+        alpn: Option<&[u8]>,
+        ctx: ConnectionContext,
+        prefer_upstream_h2: bool,
+    ) -> Result<(), MitmError>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        if alpn == Some(b"h2") {
+            self.serve_http2_inner(io, ctx, true).await
+        } else {
+            self.serve_http1_inner(io, ctx, prefer_upstream_h2).await
+        }
+    }
+
     /// Serves a single decrypted or plaintext HTTP/1.1 client stream with keep-alive support.
     ///
     /// Request and response bodies are streamed without buffering.
@@ -93,15 +135,29 @@ impl HttpEngine {
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let state = Arc::new(ConnState {
-            ctx,
-            dialer: Arc::clone(&self.dialer),
-            upstream_tls: Arc::clone(&self.upstream_tls),
-            interceptor: Arc::clone(&self.interceptor),
-            next_request_id: AtomicU64::new(1),
-            upstream: Mutex::new(None),
-        });
+        self.serve_http1_inner(io, ctx, false).await
+    }
 
+    /// Serves a single decrypted HTTP/2 client stream with concurrent stream multiplexing.
+    ///
+    /// Request/response bodies and trailers are streamed without buffering.
+    pub async fn serve_http2<IO>(&self, io: IO, ctx: ConnectionContext) -> Result<(), MitmError>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.serve_http2_inner(io, ctx, true).await
+    }
+
+    async fn serve_http1_inner<IO>(
+        &self,
+        io: IO,
+        ctx: ConnectionContext,
+        prefer_upstream_h2: bool,
+    ) -> Result<(), MitmError>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let state = self.new_conn_state(ctx, false, prefer_upstream_h2);
         let service = service_fn(move |req: hyper::Request<Incoming>| {
             let state = Arc::clone(&state);
             async move { Ok::<_, std::convert::Infallible>(handle_request(state, req).await) }
@@ -114,9 +170,63 @@ impl HttpEngine {
             .await
             .map_err(|error| MitmError::Http(format!("HTTP/1.1 server error: {error}")))
     }
+
+    async fn serve_http2_inner<IO>(
+        &self,
+        io: IO,
+        ctx: ConnectionContext,
+        prefer_upstream_h2: bool,
+    ) -> Result<(), MitmError>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let state = self.new_conn_state(ctx, true, prefer_upstream_h2);
+        let service = service_fn(move |req: hyper::Request<Incoming>| {
+            let state = Arc::clone(&state);
+            async move { Ok::<_, std::convert::Infallible>(handle_request(state, req).await) }
+        });
+
+        server_http2::Builder::new(TokioExecutor::new())
+            .serve_connection(TokioIo::new(io), service)
+            .await
+            .map_err(|error| MitmError::Http(format!("HTTP/2 server error: {error}")))
+    }
+
+    fn new_conn_state(
+        &self,
+        ctx: ConnectionContext,
+        downstream_h2: bool,
+        prefer_upstream_h2: bool,
+    ) -> Arc<ConnState> {
+        Arc::new(ConnState {
+            ctx,
+            downstream_h2,
+            upstream_alpn: self.effective_upstream_alpn(prefer_upstream_h2),
+            dialer: Arc::clone(&self.dialer),
+            upstream_tls: Arc::clone(&self.upstream_tls),
+            interceptor: Arc::clone(&self.interceptor),
+            next_request_id: AtomicU64::new(1),
+            pools: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn effective_upstream_alpn(&self, prefer_h2: bool) -> Vec<String> {
+        let configured = self.upstream_tls.alpn();
+        if configured.iter().any(|proto| proto == "h2") {
+            return configured.to_vec();
+        }
+        if prefer_h2 && (configured.is_empty() || configured == ["http/1.1"]) {
+            return vec!["h2".to_owned(), "http/1.1".to_owned()];
+        }
+        if configured.is_empty() {
+            vec!["http/1.1".to_owned()]
+        } else {
+            configured.to_vec()
+        }
+    }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct UpstreamKey {
     host: String,
     port: u16,
@@ -124,18 +234,64 @@ struct UpstreamKey {
     sni: Option<String>,
 }
 
-struct PooledUpstream {
-    key: UpstreamKey,
-    sender: SendRequest<BoxBody>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpstreamProtocol {
+    Unknown,
+    Http1,
+    Http2,
+}
+
+struct HostPool {
+    protocol: UpstreamProtocol,
+    h2: Option<(u64, client_http2::SendRequest<BoxBody>)>,
+    h2_generation: u64,
+    h1_idle: Vec<client_http1::SendRequest<BoxBody>>,
+}
+
+impl Default for HostPool {
+    fn default() -> Self {
+        Self {
+            protocol: UpstreamProtocol::Unknown,
+            h2: None,
+            h2_generation: 0,
+            h1_idle: Vec::new(),
+        }
+    }
+}
+
+enum UpstreamSender {
+    Http1(client_http1::SendRequest<BoxBody>),
+    Http2 {
+        generation: u64,
+        sender: client_http2::SendRequest<BoxBody>,
+    },
+}
+
+enum DialedUpstream {
+    Http1(client_http1::SendRequest<BoxBody>),
+    Http2(client_http2::SendRequest<BoxBody>),
 }
 
 struct ConnState {
     ctx: ConnectionContext,
+    downstream_h2: bool,
+    upstream_alpn: Vec<String>,
     dialer: Arc<dyn UpstreamDialer>,
     upstream_tls: Arc<UpstreamTlsConnector>,
     interceptor: Arc<dyn Interceptor>,
     next_request_id: AtomicU64,
-    upstream: Mutex<Option<PooledUpstream>>,
+    pools: Mutex<HashMap<UpstreamKey, Arc<Mutex<HostPool>>>>,
+}
+
+impl ConnState {
+    async fn host_pool(&self, key: &UpstreamKey) -> Arc<Mutex<HostPool>> {
+        let mut pools = self.pools.lock().await;
+        Arc::clone(
+            pools
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(HostPool::default()))),
+        )
+    }
 }
 
 async fn handle_request(state: Arc<ConnState>, req: hyper::Request<Incoming>) -> Response<BoxBody> {
@@ -154,21 +310,336 @@ async fn handle_request(state: Arc<ConnState>, req: hyper::Request<Incoming>) ->
 
     let mut head_req = http::Request::from_parts(parts, ());
     match state.interceptor.on_request(&req_ctx, &mut head_req).await {
-        RequestAction::ShortCircuit(response) => return response,
+        RequestAction::ShortCircuit(mut response) => {
+            normalize_response_for_downstream(&mut response, state.downstream_h2);
+            return response;
+        }
         RequestAction::Continue => {}
     }
 
     let (mut parts, ()) = head_req.into_parts();
-    let (target, key) = resolve_upstream_target(&state.ctx, &parts, state.upstream_tls.alpn());
+    let (target, key) = resolve_upstream_target(&state.ctx, &parts, &state.upstream_alpn);
+    let host_pool = state.host_pool(&key).await;
+
+    let sender = match acquire_upstream(&state, &target, &host_pool).await {
+        Ok(conn) => conn,
+        Err(error) => return bad_gateway(&error),
+    };
+
+    let body: BoxBody = incoming_body
+        .map_err(|error| MitmError::Http(format!("read request body: {error}")))
+        .boxed();
+
+    let upstream_resp = match sender {
+        UpstreamSender::Http1(mut tx) => {
+            normalize_request_for_h1(&mut parts, &target);
+            let upstream_req = http::Request::from_parts(parts, body);
+            let resp = match tx.send_request(upstream_req).await {
+                Ok(resp) => resp,
+                Err(error) => {
+                    return bad_gateway(&MitmError::Http(format!(
+                        "send upstream HTTP/1.1 request: {error}"
+                    )));
+                }
+            };
+            // Return the sender so it is not held while streaming the body; concurrent H2
+            // streams skip senders whose `poll_ready` is still pending.
+            return_h1_sender(&host_pool, tx).await;
+            resp
+        }
+        UpstreamSender::Http2 {
+            generation,
+            mut sender,
+        } => {
+            normalize_request_for_h2(&mut parts, &target);
+            let upstream_req = http::Request::from_parts(parts, body);
+            match sender.send_request(upstream_req).await {
+                Ok(resp) => resp,
+                Err(error) => {
+                    if sender.is_closed() {
+                        evict_h2_sender(&host_pool, generation).await;
+                    }
+                    return bad_gateway(&MitmError::Http(format!(
+                        "send upstream HTTP/2 request: {error}"
+                    )));
+                }
+            }
+        }
+    };
+
+    let (resp_parts, resp_incoming) = upstream_resp.into_parts();
+    let mut head_resp = Response::from_parts(resp_parts, ());
+    let mut response = match state
+        .interceptor
+        .on_response(&req_ctx, &mut head_resp)
+        .await
+    {
+        ResponseAction::Replace(replacement) => replacement,
+        ResponseAction::Continue => {
+            let (resp_parts, ()) = head_resp.into_parts();
+            let resp_body: BoxBody = resp_incoming
+                .map_err(|error| MitmError::Http(format!("read response body: {error}")))
+                .boxed();
+            Response::from_parts(resp_parts, resp_body)
+        }
+    };
+    normalize_response_for_downstream(&mut response, state.downstream_h2);
+    response
+}
+
+async fn return_h1_sender(host_pool: &Mutex<HostPool>, sender: client_http1::SendRequest<BoxBody>) {
+    if sender.is_closed() {
+        return;
+    }
+    let mut pool = host_pool.lock().await;
+    pool.h1_idle.retain(|existing| !existing.is_closed());
+    if pool.h1_idle.len() < MAX_IDLE_H1_PER_HOST {
+        pool.h1_idle.push(sender);
+    }
+}
+
+async fn evict_h2_sender(host_pool: &Mutex<HostPool>, generation: u64) {
+    let mut pool = host_pool.lock().await;
+    if pool
+        .h2
+        .as_ref()
+        .is_some_and(|(current, _)| *current == generation)
+    {
+        pool.h2 = None;
+    }
+}
+
+async fn acquire_upstream(
+    state: &ConnState,
+    target: &UpstreamTarget,
+    host_pool: &Mutex<HostPool>,
+) -> Result<UpstreamSender, MitmError> {
+    let may_be_h2 = target.is_tls
+        && target
+            .alpn
+            .iter()
+            .any(|proto| proto.eq_ignore_ascii_case("h2"));
+
+    for _attempt in 0..2 {
+        let mut pool = host_pool.lock().await;
+
+        // 1. Reuse an active HTTP/2 multiplexed sender if available.
+        if let Some((generation, ref tx)) = pool.h2 {
+            if !tx.is_closed() {
+                let mut cloned = tx.clone();
+                drop(pool);
+                if cloned.ready().await.is_ok() {
+                    return Ok(UpstreamSender::Http2 {
+                        generation,
+                        sender: cloned,
+                    });
+                }
+                evict_h2_sender(host_pool, generation).await;
+                continue;
+            }
+            pool.h2 = None;
+        }
+
+        // 2. Reuse an idle HTTP/1.1 sender.
+        if !pool.h1_idle.is_empty() {
+            if state.downstream_h2 {
+                if let Some(sender) = take_ready_h1_nonblocking(&mut pool.h1_idle) {
+                    return Ok(UpstreamSender::Http1(sender));
+                }
+            } else {
+                let candidate = pop_open_h1(&mut pool.h1_idle);
+                drop(pool);
+                if let Some(mut sender) = candidate {
+                    if sender.ready().await.is_ok() {
+                        return Ok(UpstreamSender::Http1(sender));
+                    }
+                    continue;
+                }
+                pool = host_pool.lock().await;
+            }
+        }
+
+        // 3. Dial a fresh connection. Hold the per-host lock only when the upstream
+        //    may negotiate HTTP/2 so concurrent H2 streams coalesce onto one handshake.
+        if may_be_h2 && pool.protocol != UpstreamProtocol::Http1 {
+            let dialed = dial_upstream(state, target).await?;
+            match dialed {
+                DialedUpstream::Http2(mut sender) => {
+                    let generation = pool.h2_generation.wrapping_add(1);
+                    pool.h2_generation = generation;
+                    pool.protocol = UpstreamProtocol::Http2;
+                    pool.h2 = Some((generation, sender.clone()));
+                    drop(pool);
+                    if let Err(error) = sender.ready().await {
+                        evict_h2_sender(host_pool, generation).await;
+                        return Err(MitmError::Http(format!(
+                            "upstream HTTP/2 sender not ready: {error}"
+                        )));
+                    }
+                    return Ok(UpstreamSender::Http2 { generation, sender });
+                }
+                DialedUpstream::Http1(mut sender) => {
+                    pool.protocol = UpstreamProtocol::Http1;
+                    drop(pool);
+                    sender.ready().await.map_err(|error| {
+                        MitmError::Http(format!("upstream HTTP/1.1 sender not ready: {error}"))
+                    })?;
+                    return Ok(UpstreamSender::Http1(sender));
+                }
+            }
+        }
+
+        pool.protocol = UpstreamProtocol::Http1;
+        drop(pool);
+        let mut sender = dial_upstream_h1_only(state, target).await?;
+        sender.ready().await.map_err(|error| {
+            MitmError::Http(format!("upstream HTTP/1.1 sender not ready: {error}"))
+        })?;
+        return Ok(UpstreamSender::Http1(sender));
+    }
+
+    // Fallback after two stale-pool evictions: dial directly.
+    match dial_upstream(state, target).await? {
+        DialedUpstream::Http2(mut sender) => {
+            let generation = {
+                let mut pool = host_pool.lock().await;
+                let generation = pool.h2_generation.wrapping_add(1);
+                pool.h2_generation = generation;
+                pool.protocol = UpstreamProtocol::Http2;
+                pool.h2 = Some((generation, sender.clone()));
+                generation
+            };
+            sender.ready().await.map_err(|error| {
+                MitmError::Http(format!("upstream HTTP/2 sender not ready: {error}"))
+            })?;
+            Ok(UpstreamSender::Http2 { generation, sender })
+        }
+        DialedUpstream::Http1(mut sender) => {
+            sender.ready().await.map_err(|error| {
+                MitmError::Http(format!("upstream HTTP/1.1 sender not ready: {error}"))
+            })?;
+            Ok(UpstreamSender::Http1(sender))
+        }
+    }
+}
+
+fn pop_open_h1(
+    idle: &mut Vec<client_http1::SendRequest<BoxBody>>,
+) -> Option<client_http1::SendRequest<BoxBody>> {
+    while let Some(sender) = idle.pop() {
+        if !sender.is_closed() {
+            return Some(sender);
+        }
+    }
+    None
+}
+
+fn take_ready_h1_nonblocking(
+    idle: &mut Vec<client_http1::SendRequest<BoxBody>>,
+) -> Option<client_http1::SendRequest<BoxBody>> {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut idx = idle.len();
+    while idx > 0 {
+        idx -= 1;
+        if idle[idx].is_closed() {
+            idle.swap_remove(idx);
+            continue;
+        }
+        match idle[idx].poll_ready(&mut cx) {
+            Poll::Ready(Ok(())) => return Some(idle.swap_remove(idx)),
+            Poll::Ready(Err(_)) => {
+                idle.swap_remove(idx);
+            }
+            Poll::Pending => {}
+        }
+    }
+    None
+}
+
+async fn dial_upstream(
+    state: &ConnState,
+    target: &UpstreamTarget,
+) -> Result<DialedUpstream, MitmError> {
+    let raw = state.dialer.dial(target).await?;
+    if !target.is_tls {
+        let sender = handshake_h1(raw).await?;
+        return Ok(DialedUpstream::Http1(sender));
+    }
+
+    let sni = target
+        .sni
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&target.host);
+    let tls = state
+        .upstream_tls
+        .connect_with_alpn(raw, sni, &target.alpn)
+        .await?;
+    if tls.alpn_protocol() == Some(b"h2") {
+        let (sender, conn) = client_http2::Builder::new(TokioExecutor::new())
+            .handshake(TokioIo::new(tls))
+            .await
+            .map_err(|error| MitmError::Http(format!("upstream HTTP/2 handshake: {error}")))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(DialedUpstream::Http2(sender))
+    } else {
+        let sender = handshake_h1(tls).await?;
+        Ok(DialedUpstream::Http1(sender))
+    }
+}
+
+async fn dial_upstream_h1_only(
+    state: &ConnState,
+    target: &UpstreamTarget,
+) -> Result<client_http1::SendRequest<BoxBody>, MitmError> {
+    let mut h1_target = target.clone();
+    h1_target.alpn = vec!["http/1.1".to_owned()];
+    let raw = state.dialer.dial(&h1_target).await?;
+    if !h1_target.is_tls {
+        return handshake_h1(raw).await;
+    }
+
+    let sni = h1_target
+        .sni
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&h1_target.host);
+    let tls = state
+        .upstream_tls
+        .connect_with_alpn(raw, sni, &h1_target.alpn)
+        .await?;
+    if tls.alpn_protocol() == Some(b"h2") {
+        return Err(MitmError::Tls(
+            "upstream negotiated h2 when HTTP/1.1 was required".to_owned(),
+        ));
+    }
+    handshake_h1(tls).await
+}
+
+async fn handshake_h1<IO>(io: IO) -> Result<client_http1::SendRequest<BoxBody>, MitmError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (sender, conn) = client_http1::Builder::new()
+        .preserve_header_case(true)
+        .handshake(TokioIo::new(io))
+        .await
+        .map_err(|error| MitmError::Http(format!("upstream HTTP/1.1 handshake: {error}")))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(sender)
+}
+
+fn normalize_request_for_h1(parts: &mut http::request::Parts, target: &UpstreamTarget) {
+    let was_h2 = parts.version == Version::HTTP_2;
+    parts.version = Version::HTTP_11;
 
     // Normalize absolute-form URI to origin-form when forwarding directly to an origin server.
-    if parts.uri.authority().is_some() {
-        let host_authority = parts
-            .uri
-            .authority()
-            .expect("checked is_some")
-            .as_str()
-            .to_owned();
+    if let Some(authority) = parts.uri.authority() {
+        let host_authority = authority.as_str().to_owned();
         if !parts.headers.contains_key(HOST)
             && let Ok(val) = HeaderValue::from_str(&host_authority)
         {
@@ -189,103 +660,123 @@ async fn handle_request(state: Arc<ConnState>, req: hyper::Request<Incoming>) ->
         }
     }
 
-    let body: BoxBody = incoming_body
-        .map_err(|error| MitmError::Http(format!("read request body: {error}")))
-        .boxed();
-    let upstream_req = http::Request::from_parts(parts, body);
-
-    let mut pooled = match acquire_upstream(&state, &target, &key).await {
-        Ok(conn) => conn,
-        Err(error) => return bad_gateway(&error),
-    };
-
-    let upstream_resp = match pooled.sender.send_request(upstream_req).await {
-        Ok(resp) => resp,
-        Err(error) => {
-            return bad_gateway(&MitmError::Http(format!(
-                "send upstream HTTP/1.1 request: {error}"
-            )));
+    // RFC 9113 §8.2.3: join split HTTP/2 `cookie` header fields with `"; "` for HTTP/1.1.
+    if was_h2 && parts.headers.get_all(COOKIE).iter().nth(1).is_some() {
+        let mut combined = Vec::new();
+        for (idx, value) in parts.headers.get_all(COOKIE).iter().enumerate() {
+            if idx > 0 {
+                combined.extend_from_slice(b"; ");
+            }
+            combined.extend_from_slice(value.as_bytes());
         }
-    };
-
-    // Return the sender to the pool immediately so it is not locked while streaming the body.
-    if !pooled.sender.is_closed() {
-        *state.upstream.lock().await = Some(pooled);
-    }
-
-    let (resp_parts, resp_incoming) = upstream_resp.into_parts();
-    let mut head_resp = Response::from_parts(resp_parts, ());
-    match state
-        .interceptor
-        .on_response(&req_ctx, &mut head_resp)
-        .await
-    {
-        ResponseAction::Replace(replacement) => replacement,
-        ResponseAction::Continue => {
-            let (resp_parts, ()) = head_resp.into_parts();
-            let resp_body: BoxBody = resp_incoming
-                .map_err(|error| MitmError::Http(format!("read response body: {error}")))
-                .boxed();
-            Response::from_parts(resp_parts, resp_body)
+        if let Ok(joined) = HeaderValue::from_bytes(&combined) {
+            parts.headers.insert(COOKIE, joined);
         }
     }
 }
 
-async fn acquire_upstream(
-    state: &ConnState,
-    target: &UpstreamTarget,
-    key: &UpstreamKey,
-) -> Result<PooledUpstream, MitmError> {
-    let existing = state.upstream.lock().await.take();
-    if let Some(mut pooled) = existing
-        && pooled.key == *key
-        && !pooled.sender.is_closed()
-        && pooled.sender.ready().await.is_ok()
-    {
-        return Ok(pooled);
-    }
+fn normalize_request_for_h2(parts: &mut http::request::Parts, target: &UpstreamTarget) {
+    parts.version = Version::HTTP_2;
 
-    let raw = state.dialer.dial(target).await?;
-    let mut sender = if target.is_tls {
-        let sni = target
-            .sni
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&target.host);
-        let tls = state
-            .upstream_tls
-            .connect_with_alpn(raw, sni, &target.alpn)
-            .await?;
-        let (sender, conn) = client_http1::Builder::new()
-            .preserve_header_case(true)
-            .handshake(TokioIo::new(tls))
-            .await
-            .map_err(|error| MitmError::Http(format!("upstream HTTP/1.1 handshake: {error}")))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        sender
+    let scheme = parts
+        .uri
+        .scheme_str()
+        .filter(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+        .unwrap_or(if target.is_tls { "https" } else { "http" });
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        443
     } else {
-        let (sender, conn) = client_http1::Builder::new()
-            .preserve_header_case(true)
-            .handshake(TokioIo::new(raw))
-            .await
-            .map_err(|error| MitmError::Http(format!("upstream HTTP/1.1 handshake: {error}")))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        sender
+        80
+    };
+    let authority = parts
+        .uri
+        .authority()
+        .map(|auth| auth.as_str().to_owned())
+        .or_else(|| {
+            parts
+                .headers
+                .get(HOST)
+                .and_then(|val| val.to_str().ok())
+                .map(str::trim)
+                .filter(|val| !val.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| format_host_header(&target.host, target.port, default_port));
+    let path_and_query = if parts.method == Method::OPTIONS && parts.uri == "*" {
+        "*"
+    } else {
+        parts
+            .uri
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str)
     };
 
-    sender
-        .ready()
-        .await
-        .map_err(|error| MitmError::Http(format!("upstream HTTP/1.1 sender not ready: {error}")))?;
+    if let (Ok(parsed_scheme), Ok(parsed_auth), Ok(parsed_pq)) = (
+        scheme.parse::<http::uri::Scheme>(),
+        authority.parse::<http::uri::Authority>(),
+        path_and_query.parse::<http::uri::PathAndQuery>(),
+    ) && let Ok(full_uri) = Uri::builder()
+        .scheme(parsed_scheme)
+        .authority(parsed_auth)
+        .path_and_query(parsed_pq)
+        .build()
+    {
+        parts.uri = full_uri;
+        // RFC 9113 §8.3.1: `:authority` carries the target host; omit redundant `Host`.
+        parts.headers.remove(HOST);
+    }
 
-    Ok(PooledUpstream {
-        key: key.clone(),
-        sender,
-    })
+    strip_hop_by_hop_for_h2(&mut parts.headers);
+}
+
+fn normalize_response_for_downstream(response: &mut Response<BoxBody>, downstream_h2: bool) {
+    if downstream_h2 {
+        *response.version_mut() = Version::HTTP_2;
+        strip_hop_by_hop_for_h2(response.headers_mut());
+    } else {
+        *response.version_mut() = Version::HTTP_11;
+    }
+}
+
+fn strip_hop_by_hop_for_h2(headers: &mut HeaderMap) {
+    let mut nominated: Vec<HeaderName> = Vec::new();
+    for value in headers.get_all(CONNECTION) {
+        if let Ok(text) = value.to_str() {
+            for token in text.split(',') {
+                let trimmed = token.trim();
+                if !trimmed.is_empty()
+                    && let Ok(name) = HeaderName::from_bytes(trimmed.as_bytes())
+                {
+                    nominated.push(name);
+                }
+            }
+        }
+    }
+
+    for name in [
+        CONNECTION,
+        HeaderName::from_static("keep-alive"),
+        HeaderName::from_static("proxy-connection"),
+        TRANSFER_ENCODING,
+        UPGRADE,
+    ] {
+        headers.remove(name);
+    }
+    for name in nominated {
+        headers.remove(name);
+    }
+
+    // RFC 9113 §8.2.2: `TE` is forbidden in HTTP/2 except with the value `"trailers"`.
+    let has_trailers = headers.get_all(TE).iter().any(|val| {
+        val.to_str().is_ok_and(|text| {
+            text.split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("trailers"))
+        })
+    });
+    headers.remove(TE);
+    if has_trailers {
+        headers.insert(TE, HeaderValue::from_static("trailers"));
+    }
 }
 
 fn resolve_upstream_target(
@@ -300,11 +791,16 @@ fn resolve_upstream_target(
     };
 
     let (host, port) = if let Some(authority) = parts.uri.authority() {
+        let host = authority.host().to_owned();
         let default_port = if is_tls { 443 } else { 80 };
-        (
-            authority.host().to_owned(),
-            authority.port_u16().unwrap_or(default_port),
-        )
+        let port = authority.port_u16().unwrap_or_else(|| {
+            if host.eq_ignore_ascii_case(&ctx.target_host) {
+                ctx.target_port
+            } else {
+                default_port
+            }
+        });
+        (host, port)
     } else if !ctx.target_host.is_empty() {
         (ctx.target_host.clone(), ctx.target_port)
     } else {

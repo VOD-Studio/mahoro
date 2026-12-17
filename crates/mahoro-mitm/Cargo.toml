@@ -17,7 +17,7 @@ getrandom = "0.4"
 hex = "0.4"
 http = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 ipnet = "2"
 lru.workspace = true

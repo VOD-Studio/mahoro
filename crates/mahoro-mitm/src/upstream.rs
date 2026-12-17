@@ -104,6 +104,20 @@ impl Default for UpstreamTlsConfig {
     }
 }
 
+impl UpstreamTlsConfig {
+    /// Configures the default ALPN protocol list for HTTP/2 (`["h2", "http/1.1"]`)
+    /// when `enabled` is `true`, or HTTP/1.1-only (`["http/1.1"]`) when `false`.
+    #[must_use]
+    pub fn with_h2(mut self, enabled: bool) -> Self {
+        self.alpn = if enabled {
+            vec!["h2".to_owned(), "http/1.1".to_owned()]
+        } else {
+            vec!["http/1.1".to_owned()]
+        };
+        self
+    }
+}
+
 /// Connected upstream TLS stream backed by either standard `rustls` or `shaped-rustls`.
 pub enum UpstreamTlsStream<IO = BoxedStream> {
     /// Standard `tokio-rustls` client stream (`client-fingerprint: none`).

@@ -23,8 +23,8 @@ use crate::interceptor::{Interceptor, MitmEvent};
 /// Configuration for [`MitmEngine`].
 #[derive(Clone, Debug, Default)]
 pub struct MitmEngineConfig {
-    /// Whether to advertise `h2` ahead of `http/1.1` in downstream ALPN.
-    /// Reserved for HTTP/2 dispatch (#12); defaults to `false`.
+    /// Whether to advertise `h2` ahead of `http/1.1` in downstream ALPN
+    /// (and enable HTTP/2 negotiation upstream). Defaults to `false`.
     pub h2_enabled: bool,
 }
 
@@ -105,6 +105,12 @@ impl MitmEngine {
     #[must_use]
     pub fn http_engine(&self) -> &Arc<HttpEngine> {
         &self.http_engine
+    }
+
+    /// Returns the active [`MitmEngineConfig`].
+    #[must_use]
+    pub fn config(&self) -> &MitmEngineConfig {
+        &self.config
     }
 
     /// Performs the downstream TLS handshake using [`LazyConfigAcceptor`] and returns
@@ -208,7 +214,8 @@ impl MitmEngine {
         })
     }
 
-    /// Terminates downstream TLS and dispatches the decrypted stream to [`HttpEngine::serve_http1`].
+    /// Terminates downstream TLS and dispatches the decrypted stream to [`HttpEngine`]
+    /// based on the negotiated ALPN protocol (`h2` vs HTTP/1.1).
     pub async fn handle_tls<IO>(
         &self,
         stream: IO,
@@ -230,7 +237,14 @@ impl MitmEngine {
         {
             ctx.sni = Some(sni.clone());
         }
-        self.http_engine.serve_http1(accepted.stream, ctx).await
+        self.http_engine
+            .serve_connection_internal(
+                accepted.stream,
+                accepted.alpn.as_deref(),
+                ctx,
+                self.config.h2_enabled,
+            )
+            .await
     }
 }
 
