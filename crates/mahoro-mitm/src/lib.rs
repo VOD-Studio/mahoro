@@ -4,6 +4,7 @@
 //! and hostname/port matching policies.
 
 pub mod ca;
+pub mod matcher;
 
 use std::fmt;
 
