@@ -4305,6 +4305,7 @@ dependencies = [
  "mahoro-dns",
  "mahoro-kcptun",
  "mahoro-mieru",
+ "mahoro-mitm",
  "mahoro-net",
  "mahoro-outbound",
  "mahoro-rules",

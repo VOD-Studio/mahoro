@@ -12,6 +12,7 @@ authors.workspace = true
 workspace = true
 
 [features]
+mitm = ["mahoro-core/mitm"]
 android-cmfa = []
 
 [dependencies]

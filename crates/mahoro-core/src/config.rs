@@ -33,6 +33,7 @@ use serde::{Deserialize, Deserializer};
 mod global_listener;
 mod global_shadowsocks;
 mod global_vmess;
+mod mitm;
 mod named_hysteria2;
 mod named_mieru;
 mod named_proxy;
@@ -51,6 +52,9 @@ mod yaml_input;
 pub use diagnostic::{format_without_arguments as format_diagnostic, quote as quote_diagnostic};
 pub use global_shadowsocks::GlobalShadowsocksConfig;
 pub use global_vmess::GlobalVmessConfig;
+#[cfg(feature = "mitm")]
+pub use mitm::ValidatedMitm;
+pub use mitm::{MITM_DISABLED_ERROR, MITM_ENABLED, RawMitm};
 pub use named_hysteria2::{Hysteria2Masquerade, Hysteria2RealmOptions, NamedHysteria2};
 pub use named_mieru::NamedMieru;
 pub use named_proxy::{
@@ -244,6 +248,8 @@ pub struct RawConfig {
     pub geox_url: RawGeoXUrl,
     pub sniffer: RawSniffer,
     pub tls: RawTls,
+    #[serde(deserialize_with = "null_default")]
+    pub mitm: RawMitm,
     pub clash_for_android: RawClashForAndroid,
 }
 
@@ -315,6 +321,7 @@ impl Default for RawConfig {
             geox_url: RawGeoXUrl::default(),
             sniffer: RawSniffer::default(),
             tls: RawTls::default(),
+            mitm: RawMitm::default(),
             clash_for_android: RawClashForAndroid::default(),
         }
     }
@@ -977,6 +984,9 @@ pub struct ValidatedConfig {
     pub named_transparent: Vec<NamedTransparentConfig>,
     /// Named HTTP, SOCKS and Mixed proxy listeners.
     pub named_proxy: Vec<NamedProxyConfig>,
+    /// Validated MITM policy when `mitm.enable` is true.
+    #[cfg(feature = "mitm")]
+    pub mitm: Option<ValidatedMitm>,
 }
 
 impl ValidatedConfig {
@@ -1285,6 +1295,11 @@ pub(crate) fn parse_with_home(
         }
     }
 
+    #[cfg(feature = "mitm")]
+    let mitm = mitm::validate_mitm(&raw.mitm, home)?;
+    #[cfg(not(feature = "mitm"))]
+    mitm::validate_mitm(&raw.mitm, home)?;
+
     Ok(ValidatedConfig {
         raw,
         proxy_groups,
@@ -1295,6 +1310,8 @@ pub(crate) fn parse_with_home(
         named_tun,
         named_transparent,
         named_proxy,
+        #[cfg(feature = "mitm")]
+        mitm,
     })
 }
 
