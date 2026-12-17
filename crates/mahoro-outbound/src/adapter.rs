@@ -626,7 +626,11 @@ impl DialContext {
         context
     }
 
-    #[cfg(any(feature = "proto-wireguard", native_tailscale))]
+    #[cfg(any(
+        feature = "proto-wireguard",
+        feature = "proto-easytier",
+        native_tailscale
+    ))]
     pub(crate) fn has_upstream_proxy(&self) -> bool {
         self.upstream_proxy.is_some()
     }
