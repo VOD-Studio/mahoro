@@ -27,3 +27,17 @@ Use source-local `#[test]` or `#[tokio::test]` tests and crate-level `tests/` fo
 ## Commits and Pull Requests
 
 Make one commit per feature as soon as it is complete and verified. Use short imperative subjects, such as `Preserve binary ALPN in DNS service binding records`. In the PR, describe behavior changes, link related issues when available, and list the checks run, including relevant platforms and parity results.
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues (`VOD-Studio/mahoro`, via `gh` CLI); external PRs are not a triage surface. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default five canonical labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout (`CONTEXT.md` + `docs/adr/`), plus existing `docs/architecture/GLOSSARY.md` and `docs/architecture/DECISIONS.md`. See `docs/agents/domain.md`.
