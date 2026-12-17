@@ -9,6 +9,7 @@ pub mod engine;
 pub mod http_engine;
 pub mod interceptor;
 pub mod matcher;
+pub mod pinning;
 pub mod upstream;
 
 use std::fmt;
