@@ -7,6 +7,11 @@ use std::sync::{Arc, Weak};
 
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_mitm::ca::RootCaStore;
+pub use mahoro_mitm::capture::{
+    CaptureConfig, CaptureEntry, CaptureEvent, CaptureFilter, CaptureInterceptor,
+    CaptureStateSnapshot, CaptureStatus, CaptureStore, CaptureSummary, CapturedBody,
+    CapturedWsFrame, UrlFilter, WsDirection,
+};
 use mahoro_mitm::cert::LazyCertIssuer;
 use mahoro_mitm::engine::{MitmEngine, MitmEngineConfig};
 use mahoro_mitm::http_engine::HttpEngine;
@@ -15,7 +20,7 @@ use mahoro_mitm::map_local::MapLocalInterceptor;
 use mahoro_mitm::matcher::HostPortMatcher;
 use mahoro_mitm::pinning::{PinningConfig, PinningEvent, PinningInterceptor, PinningTracker};
 use mahoro_mitm::rewrite::RewriteInterceptor;
-pub use mahoro_mitm::rewrite::RuleSummary;
+pub use mahoro_mitm::rewrite::{RuleSummary, StatusFilter};
 use mahoro_mitm::upstream::{
     BoxedStream, UpstreamDialer, UpstreamTarget, UpstreamTlsConfig, UpstreamTlsConnector,
 };
@@ -267,7 +272,17 @@ impl MitmRules {
     /// or [`NoopInterceptor`] when both lists are empty.
     #[must_use]
     pub fn build_interceptor(&self) -> Arc<dyn Interceptor> {
-        if self.is_empty() {
+        self.build_interceptor_with_capture(None)
+    }
+
+    /// Builds an ordered [`Interceptor`] placing Map Local ahead of Rewrite rules and
+    /// optionally attaching a passive [`CaptureInterceptor`] observer when `capture` is `Some`.
+    #[must_use]
+    pub fn build_interceptor_with_capture(
+        &self,
+        capture: Option<Arc<CaptureStore>>,
+    ) -> Arc<dyn Interceptor> {
+        if self.is_empty() && capture.is_none() {
             return Arc::new(NoopInterceptor);
         }
         let mut chain = InterceptorChain::new();
@@ -276,6 +291,9 @@ impl MitmRules {
         }
         if !self.rewrite.is_empty() {
             chain.push(Arc::clone(&self.rewrite) as Arc<dyn Interceptor>);
+        }
+        if let Some(store) = capture {
+            chain.push_observer(Arc::new(CaptureInterceptor::new(store)));
         }
         Arc::new(chain)
     }

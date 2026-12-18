@@ -300,6 +300,27 @@ impl Controller {
                 .route(
                     "/mitm/rewrites",
                     get(mitm::rewrites).patch(mitm::patch_rewrites),
+                )
+                .route(
+                    "/mitm/capture/state",
+                    get(mitm::capture_state).patch(mitm::patch_capture_state),
+                )
+                .route(
+                    "/mitm/captures",
+                    get(mitm::captures).delete(mitm::clear_captures),
+                )
+                .route("/mitm/captures/stream", get(mitm::captures_stream))
+                .route(
+                    "/mitm/captures/{id}",
+                    get(mitm::capture_detail).delete(mitm::delete_capture),
+                )
+                .route(
+                    "/mitm/captures/{id}/request-body",
+                    get(mitm::capture_request_body),
+                )
+                .route(
+                    "/mitm/captures/{id}/response-body",
+                    get(mitm::capture_response_body),
                 );
         }
         let secret = Arc::<str>::from(if self.local_socket { "" } else { &raw.secret });
@@ -828,7 +849,17 @@ mod tests {
             tunnel,
         })))
         .router();
-        for path in ["/mitm/status", "/mitm/ca", "/mitm/rewrites"] {
+        for path in [
+            "/mitm/status",
+            "/mitm/ca",
+            "/mitm/rewrites",
+            "/mitm/capture/state",
+            "/mitm/captures",
+            "/mitm/captures/stream",
+            "/mitm/captures/1",
+            "/mitm/captures/1/request-body",
+            "/mitm/captures/1/response-body",
+        ] {
             let response = router
                 .clone()
                 .oneshot(

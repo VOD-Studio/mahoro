@@ -1,13 +1,23 @@
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Query, State};
-use axum::http::{StatusCode, header};
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use mahoro_core::mitm::RuleSummary;
+use base64::Engine as _;
+use mahoro_core::mitm::{
+    CaptureEntry, CaptureFilter, CaptureStore, CapturedBody, RuleSummary, StatusFilter, UrlFilter,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::broadcast::error::RecvError;
 
-use crate::{ApiError, Controller};
+use crate::{ApiError, Controller, is_websocket};
+
+const DEFAULT_CAPTURES_LIMIT: usize = 100;
+const MAX_CAPTURES_LIMIT: usize = 500;
+const MAX_API_DECODE_BYTES: usize = 16 * 1024 * 1024;
 
 enum CaFormat {
     Pem,
@@ -228,6 +238,429 @@ pub async fn patch_rewrites(
 
     let updated_json: Vec<Value> = updated.into_iter().map(rule_summary_json).collect();
     Ok(Json(json!({ "updated": updated_json })))
+}
+
+fn capture_state_json(store: Option<&CaptureStore>) -> Value {
+    let Some(store) = store else {
+        return json!({
+            "enabled": false,
+            "recording": false,
+            "entry_count": 0,
+            "memory_bytes": 0,
+            "evicted_count": 0,
+            "max_entries": 0,
+            "max_memory": 0,
+            "max_body_size": 0,
+            "max_ws_frames": 0,
+        });
+    };
+    let st = store.state();
+    json!({
+        "enabled": true,
+        "recording": st.recording,
+        "entry_count": st.entry_count,
+        "memory_bytes": st.memory_bytes,
+        "evicted_count": st.evicted_count,
+        "max_entries": st.max_entries,
+        "max_memory": st.max_memory,
+        "max_body_size": st.max_body_size,
+        "max_ws_frames": st.max_ws_frames,
+    })
+}
+
+/// Returns live traffic capture state, memory accounting, and configured limits.
+pub async fn capture_state(State(state): State<Controller>) -> Json<Value> {
+    let store = state.tunnel().capture_store();
+    Json(capture_state_json(store.as_deref()))
+}
+
+#[derive(Debug, Deserialize)]
+struct PatchCaptureStateRequest {
+    recording: bool,
+}
+
+/// Toggles live traffic capture recording (`recording: true|false`) at runtime.
+pub async fn patch_capture_state(
+    State(state): State<Controller>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let payload: PatchCaptureStateRequest = serde_json::from_slice(&body).map_err(|error| {
+        ApiError::new(StatusCode::BAD_REQUEST, format!("invalid JSON: {error}"))
+    })?;
+    let store = state
+        .tunnel()
+        .capture_store()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "traffic capture is disabled"))?;
+    store.set_recording(payload.recording);
+    Ok(Json(capture_state_json(Some(&store))))
+}
+
+fn query_param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+        .filter(|v| !v.is_empty())
+}
+
+fn parse_bool_param(params: &[(String, String)], key: &str) -> Result<Option<bool>, ApiError> {
+    match query_param(params, key) {
+        None => Ok(None),
+        Some(v) if v.eq_ignore_ascii_case("true") || v == "1" => Ok(Some(true)),
+        Some(v) if v.eq_ignore_ascii_case("false") || v == "0" => Ok(Some(false)),
+        Some(other) => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("invalid boolean `{key}`: {other}"),
+        )),
+    }
+}
+
+fn parse_capture_filter(
+    params: &[(String, String)],
+    apply_default_limit: bool,
+) -> Result<CaptureFilter, ApiError> {
+    let status = match query_param(params, "status") {
+        None => None,
+        Some(raw) => Some(StatusFilter::parse(raw).map_err(|error| {
+            ApiError::new(StatusCode::BAD_REQUEST, format!("invalid status: {error}"))
+        })?),
+    };
+    let since_id = match query_param(params, "since_id") {
+        None => None,
+        Some(raw) => Some(raw.parse::<u64>().map_err(|_| {
+            ApiError::new(StatusCode::BAD_REQUEST, format!("invalid since_id: {raw}"))
+        })?),
+    };
+    let before_id = match query_param(params, "before_id") {
+        None => None,
+        Some(raw) => Some(raw.parse::<u64>().map_err(|_| {
+            ApiError::new(StatusCode::BAD_REQUEST, format!("invalid before_id: {raw}"))
+        })?),
+    };
+    let limit = match query_param(params, "limit") {
+        None if apply_default_limit => Some(DEFAULT_CAPTURES_LIMIT),
+        None => None,
+        Some(raw) => {
+            let parsed = raw.parse::<usize>().map_err(|_| {
+                ApiError::new(StatusCode::BAD_REQUEST, format!("invalid limit: {raw}"))
+            })?;
+            if parsed == 0 {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "limit must be greater than 0",
+                ));
+            }
+            Some(parsed.min(MAX_CAPTURES_LIMIT))
+        }
+    };
+    let short_circuited = parse_bool_param(params, "short_circuited")?;
+    let url = query_param(params, "url").map(UrlFilter::parse);
+
+    Ok(CaptureFilter {
+        host: query_param(params, "host").map(str::to_owned),
+        method: query_param(params, "method").map(str::to_owned),
+        status,
+        content_type: query_param(params, "content_type").map(str::to_owned),
+        url,
+        short_circuited,
+        since_id,
+        before_id,
+        limit,
+        q: query_param(params, "q").map(str::to_owned),
+    })
+}
+
+/// Paginated list of capture summaries (or live WebSocket stream when upgraded).
+pub async fn captures(
+    State(state): State<Controller>,
+    Query(params): Query<Vec<(String, String)>>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    if is_websocket(request.headers()) {
+        let filter = parse_capture_filter(&params, false)?;
+        let store = state
+            .tunnel()
+            .capture_store()
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "traffic capture is disabled"))?;
+        let upgrade = ws.map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
+        return Ok(upgrade.on_upgrade(move |socket| serve_capture_ws(socket, store, filter)));
+    }
+
+    let filter = parse_capture_filter(&params, true)?;
+    let entries = state
+        .tunnel()
+        .capture_store()
+        .map(|store| store.query(&filter))
+        .unwrap_or_default();
+    let total = entries.len();
+    Ok(Json(json!({ "entries": entries, "total": total })).into_response())
+}
+
+/// Dedicated live WebSocket endpoint streaming filtered `CaptureEvent` JSON messages.
+pub async fn captures_stream(
+    State(state): State<Controller>,
+    Query(params): Query<Vec<(String, String)>>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Result<Response, ApiError> {
+    let filter = parse_capture_filter(&params, false)?;
+    let store = state
+        .tunnel()
+        .capture_store()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "traffic capture is disabled"))?;
+    let upgrade = ws.map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
+    Ok(upgrade.on_upgrade(move |socket| serve_capture_ws(socket, store, filter)))
+}
+
+async fn serve_capture_ws(
+    mut socket: WebSocket,
+    store: std::sync::Arc<CaptureStore>,
+    filter: CaptureFilter,
+) {
+    let mut rx = store.subscribe();
+    loop {
+        tokio::select! {
+            event = rx.recv() => {
+                match event {
+                    Ok(ev) => {
+                        if !filter.matches_summary(ev.summary()) {
+                            continue;
+                        }
+                        let Ok(text) = serde_json::to_string(&ev) else {
+                            continue;
+                        };
+                        if socket.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Lagged(skipped)) => {
+                        let notice = json!({ "type": "lagged", "skipped": skipped }).to_string();
+                        if socket.send(Message::Text(notice.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Closed) => break,
+                }
+            }
+            inbound = socket.recv() => {
+                match inbound {
+                    Some(Ok(Message::Ping(payload))) => {
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
+}
+
+fn capture_detail_json(entry: &CaptureEntry) -> Value {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let ws_frames: Vec<Value> = entry
+        .ws_frames
+        .iter()
+        .map(|frame| {
+            let payload_text = (frame.opcode == 1)
+                .then(|| std::str::from_utf8(frame.payload.as_ref()).ok())
+                .flatten();
+            json!({
+                "direction": frame.direction,
+                "opcode": frame.opcode,
+                "fin": frame.fin,
+                "timestamp_unix_ms": frame.timestamp_unix_ms,
+                "total_bytes": frame.total_bytes,
+                "truncated": frame.truncated,
+                "payload_base64": b64.encode(frame.payload.as_ref()),
+                "payload_text": payload_text,
+            })
+        })
+        .collect();
+
+    json!({
+        "id": entry.id,
+        "connection_id": entry.connection_id,
+        "started_at": entry.started_at_iso8601(),
+        "started_at_unix_ms": entry.started_at_unix_ms,
+        "timings": entry.timings,
+        "client_addr": entry.client_addr.map(|a| a.to_string()),
+        "server_ip": entry.server_ip.map(|ip| ip.to_string()),
+        "host": entry.host,
+        "port": entry.port,
+        "is_tls": entry.is_tls,
+        "sni": entry.sni,
+        "http_version": entry.http_version,
+        "method": entry.method,
+        "original_url": entry.original_url,
+        "effective_url": entry.effective_url,
+        "rule_tags": entry.rule_tags,
+        "short_circuited": entry.short_circuited,
+        "replayed_from": entry.replayed_from,
+        "status": entry.status,
+        "response_status": entry.response_status,
+        "response_reason": entry.response_reason,
+        "request_headers": entry.request_headers,
+        "request_body": entry.request_body.descriptor(),
+        "response_headers": entry.response_headers,
+        "response_body": entry.response_body.descriptor(),
+        "ws_frames": ws_frames,
+        "ws_frames_dropped": entry.ws_frames_dropped,
+    })
+}
+
+/// Returns full transaction detail for captured entry `{id}`.
+pub async fn capture_detail(
+    State(state): State<Controller>,
+    Path(id): Path<u64>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state
+        .tunnel()
+        .capture_store()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "traffic capture is disabled"))?;
+    let entry = store.get(id).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("capture entry {id} not found"),
+        )
+    })?;
+    Ok(Json(capture_detail_json(&entry)))
+}
+
+/// Clears all entries from the active capture ring buffer.
+pub async fn clear_captures(State(state): State<Controller>) -> StatusCode {
+    if let Some(store) = state.tunnel().capture_store() {
+        store.clear();
+    }
+    StatusCode::NO_CONTENT
+}
+
+/// Deletes a single captured entry `{id}` from the ring buffer.
+pub async fn delete_capture(
+    State(state): State<Controller>,
+    Path(id): Path<u64>,
+) -> Result<StatusCode, ApiError> {
+    let store = state
+        .tunnel()
+        .capture_store()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "traffic capture is disabled"))?;
+    if store.remove(id) {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("capture entry {id} not found"),
+        ))
+    }
+}
+
+/// Downloads stored request body bytes for captured entry `{id}`.
+pub async fn capture_request_body(
+    State(state): State<Controller>,
+    Path(id): Path<u64>,
+    Query(params): Query<Vec<(String, String)>>,
+) -> Result<Response, ApiError> {
+    serve_captured_body(&state, id, &params, |entry| &entry.request_body)
+}
+
+/// Downloads stored response body bytes for captured entry `{id}`.
+pub async fn capture_response_body(
+    State(state): State<Controller>,
+    Path(id): Path<u64>,
+    Query(params): Query<Vec<(String, String)>>,
+) -> Result<Response, ApiError> {
+    serve_captured_body(&state, id, &params, |entry| &entry.response_body)
+}
+
+fn serve_captured_body(
+    state: &Controller,
+    id: u64,
+    params: &[(String, String)],
+    pick: impl FnOnce(&CaptureEntry) -> &CapturedBody,
+) -> Result<Response, ApiError> {
+    let decode = parse_bool_param(params, "decode")?.unwrap_or(false);
+    let as_base64 = match query_param(params, "format") {
+        None => false,
+        Some(v) if v.eq_ignore_ascii_case("raw") => false,
+        Some(v) if v.eq_ignore_ascii_case("base64") => true,
+        Some(other) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("unsupported body format: {other}"),
+            ));
+        }
+    };
+
+    let store = state
+        .tunnel()
+        .capture_store()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "traffic capture is disabled"))?;
+    let entry = store.get(id).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("capture entry {id} not found"),
+        )
+    })?;
+    let body = pick(&entry);
+
+    let payload: Vec<u8> = if decode {
+        let decode_limit = store.config().max_body_size.max(MAX_API_DECODE_BYTES);
+        body.decode(decode_limit).map_err(|error| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("failed to decode body: {error}"),
+            )
+        })?
+    } else {
+        body.data.to_vec()
+    };
+
+    if as_base64 {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&payload);
+        return Ok(Json(json!({
+            "data": encoded,
+            "encoding": "base64",
+            "decoded": decode,
+            "content_type": body.content_type,
+            "content_encoding": if decode { None } else { body.content_encoding.clone() },
+            "stored_bytes": body.data.len(),
+            "total_bytes": body.total_bytes,
+            "truncated": body.truncated,
+        }))
+        .into_response());
+    }
+
+    let mut headers = HeaderMap::new();
+    let ct = body
+        .content_type
+        .as_deref()
+        .and_then(|v| HeaderValue::from_str(v).ok())
+        .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
+    headers.insert(header::CONTENT_TYPE, ct);
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-body-truncated"),
+        HeaderValue::from_static(if body.truncated { "true" } else { "false" }),
+    );
+    if let Ok(total_val) = HeaderValue::from_str(&body.total_bytes.to_string()) {
+        headers.insert(
+            header::HeaderName::from_static("x-body-total-bytes"),
+            total_val,
+        );
+    }
+    if !decode
+        && let Some(enc) = body
+            .content_encoding
+            .as_deref()
+            .and_then(|v| HeaderValue::from_str(v).ok())
+    {
+        headers.insert(header::CONTENT_ENCODING, enc);
+    }
+    Ok((headers, payload).into_response())
 }
 
 #[cfg(test)]
@@ -663,5 +1096,307 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn capture_endpoints_enforce_auth_filter_decode_toggle_and_delete() {
+        use axum::body::Bytes;
+        use base64::Engine as _;
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use mahoro_core::mitm::{
+            CaptureConfig, CaptureEntry, CaptureStatus, CaptureStore, CapturedBody,
+        };
+        use std::io::Write;
+
+        let (runtime, router) = build_runtime("secret");
+        let auth = Some("Bearer secret");
+
+        // 1. Auth enforcement across all capture routes.
+        for path in [
+            "/mitm/capture/state",
+            "/mitm/captures",
+            "/mitm/captures/1",
+            "/mitm/captures/1/request-body",
+            "/mitm/captures/1/response-body",
+        ] {
+            let (status, _, _) = get_response(&router, path, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "missing auth on {path}");
+        }
+        let (status, _) = patch_response(
+            &router,
+            "/mitm/capture/state",
+            None,
+            json!({ "recording": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // 2. Disabled state returns enabled:false and 404 on PATCH / detail.
+        let (status, _, body) = get_response(&router, "/mitm/capture/state", auth).await;
+        assert_eq!(status, StatusCode::OK);
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["enabled"], false);
+        let (status, _) = patch_response(
+            &router,
+            "/mitm/capture/state",
+            auth,
+            json!({ "recording": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // 3. Attach CaptureStore with gzipped JSON entry and binary entry.
+        let store = Arc::new(CaptureStore::new(CaptureConfig::default()));
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(br#"{"msg":"hello-capture"}"#).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+
+        let id1 = store
+            .insert(CaptureEntry {
+                host: "api.example.com".to_owned(),
+                port: 443,
+                is_tls: true,
+                method: "POST".to_owned(),
+                original_url: "https://api.example.com/v1/chat".to_owned(),
+                effective_url: "https://api.example.com/v1/chat".to_owned(),
+                request_body: CapturedBody {
+                    data: Bytes::from_static(b"req-hello"),
+                    total_bytes: 9,
+                    truncated: false,
+                    content_type: Some("text/plain".to_owned()),
+                    content_encoding: None,
+                },
+                response_status: Some(200),
+                response_body: CapturedBody {
+                    data: Bytes::from(gz_bytes.clone()),
+                    total_bytes: gz_bytes.len() as u64,
+                    truncated: false,
+                    content_type: Some("application/json".to_owned()),
+                    content_encoding: Some("gzip".to_owned()),
+                },
+                status: CaptureStatus::Completed,
+                ..CaptureEntry::default()
+            })
+            .unwrap();
+
+        let id2 = store
+            .insert(CaptureEntry {
+                host: "cdn.example.com".to_owned(),
+                port: 443,
+                is_tls: true,
+                method: "GET".to_owned(),
+                original_url: "https://cdn.example.com/img.bin".to_owned(),
+                effective_url: "https://cdn.example.com/img.bin".to_owned(),
+                response_status: Some(200),
+                response_body: CapturedBody {
+                    data: Bytes::from_static(&[0x00, 0xFF, 0x42]),
+                    total_bytes: 3,
+                    truncated: false,
+                    content_type: Some("application/octet-stream".to_owned()),
+                    content_encoding: None,
+                },
+                short_circuited: true,
+                status: CaptureStatus::ShortCircuited,
+                ..CaptureEntry::default()
+            })
+            .unwrap();
+
+        runtime
+            .current()
+            .tunnel
+            .set_capture_store(Some(Arc::clone(&store)));
+
+        // 4. Filter + full-text `q` search across gzipped response body omits raw body blobs.
+        let (status, _, body) =
+            get_response(&router, "/mitm/captures?q=hello-capture&status=2xx", auth).await;
+        assert_eq!(status, StatusCode::OK);
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["total"], 1);
+        assert_eq!(parsed["entries"][0]["id"], id1);
+        assert!(parsed["entries"][0].get("response_body").is_none());
+
+        // 5. Detail endpoint returns full metadata & body descriptors.
+        let (status, _, body) = get_response(&router, &format!("/mitm/captures/{id1}"), auth).await;
+        assert_eq!(status, StatusCode::OK);
+        let detail: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(detail["id"], id1);
+        assert_eq!(detail["response_body"]["content_encoding"], "gzip");
+
+        // 6. Response body raw vs `?decode=true` vs `?format=base64`.
+        let (status, headers, raw_body) = get_response(
+            &router,
+            &format!("/mitm/captures/{id1}/response-body"),
+            auth,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(raw_body, gz_bytes);
+
+        let (status, headers, decoded_body) = get_response(
+            &router,
+            &format!("/mitm/captures/{id1}/response-body?decode=true"),
+            auth,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(decoded_body, br#"{"msg":"hello-capture"}"#);
+
+        let (status, _, b64_json) = get_response(
+            &router,
+            &format!("/mitm/captures/{id2}/response-body?format=base64"),
+            auth,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let parsed: Value = serde_json::from_slice(&b64_json).unwrap();
+        assert_eq!(parsed["encoding"], "base64");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(parsed["data"].as_str().unwrap())
+                .unwrap(),
+            vec![0x00, 0xFF, 0x42]
+        );
+
+        let (status, _, req_body) =
+            get_response(&router, &format!("/mitm/captures/{id1}/request-body"), auth).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(req_body, b"req-hello");
+
+        // 7. PATCH /mitm/capture/state toggles recording live.
+        let (status, body) = patch_response(
+            &router,
+            "/mitm/capture/state",
+            auth,
+            json!({ "recording": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["recording"], false);
+        assert!(!store.is_recording());
+
+        // 8. DELETE single entry and DELETE all entries.
+        let del_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/mitm/captures/{id1}"))
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+        assert!(store.get(id1).is_none());
+
+        let clear_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/mitm/captures")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(store.state().entry_count, 0);
+    }
+
+    #[tokio::test]
+    async fn capture_stream_websocket_delivers_filtered_live_events() {
+        use mahoro_core::mitm::{CaptureConfig, CaptureEntry, CaptureStatus, CaptureStore};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let (runtime, router) = build_runtime("ws-secret");
+        let store = Arc::new(CaptureStore::new(CaptureConfig::default()));
+        runtime
+            .current()
+            .tunnel
+            .set_capture_store(Some(Arc::clone(&store)));
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /mitm/captures/stream?host=api.live.test&token=ws-secret HTTP/1.1\r\n\
+             Host: 127.0.0.1:{}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n",
+            addr.port()
+        );
+        tcp.write_all(req.as_bytes()).await.unwrap();
+        tcp.flush().await.unwrap();
+
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            tokio::time::timeout(Duration::from_secs(2), tcp.read_exact(&mut b))
+                .await
+                .unwrap()
+                .unwrap();
+            head.push(b[0]);
+        }
+        let head_str = std::str::from_utf8(&head).unwrap();
+        assert!(head_str.starts_with("HTTP/1.1 101"), "{head_str}");
+
+        // Give the upgraded WS handler a brief moment to subscribe.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Unmatched host should be filtered out; matched host should arrive as a WS text frame.
+        store.insert(CaptureEntry {
+            host: "other.test".to_owned(),
+            original_url: "https://other.test/skip".to_owned(),
+            status: CaptureStatus::Completed,
+            ..CaptureEntry::default()
+        });
+        let matched_id = store
+            .insert(CaptureEntry {
+                host: "api.live.test".to_owned(),
+                original_url: "https://api.live.test/live".to_owned(),
+                status: CaptureStatus::Completed,
+                ..CaptureEntry::default()
+            })
+            .unwrap();
+
+        // Read single unmasked server->client WS text frame.
+        let mut hdr = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(2), tcp.read_exact(&mut hdr))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hdr[0] & 0x0F, 1, "expected text frame");
+        let len_code = hdr[1] & 0x7F;
+        let payload_len = match len_code {
+            126 => {
+                let mut ext = [0u8; 2];
+                tcp.read_exact(&mut ext).await.unwrap();
+                usize::from(u16::from_be_bytes(ext))
+            }
+            n => usize::from(n),
+        };
+        let mut payload = vec![0u8; payload_len];
+        tcp.read_exact(&mut payload).await.unwrap();
+        let msg: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(msg["type"], "completed");
+        assert_eq!(msg["entry"]["id"], matched_id);
+        assert_eq!(msg["entry"]["host"], "api.live.test");
+
+        server.abort();
     }
 }

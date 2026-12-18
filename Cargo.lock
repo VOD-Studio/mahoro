@@ -4206,6 +4206,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "flate2",
  "futures-util",
  "hickory-proto 0.26.4",
  "mahoro-common",

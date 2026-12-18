@@ -207,6 +207,8 @@ pub struct Tunnel {
     http_engine: RwLock<Option<Arc<crate::mitm::HttpEngineRuntime>>>,
     #[cfg(feature = "mitm")]
     mitm_rules: RwLock<Option<Arc<crate::mitm::MitmRules>>>,
+    #[cfg(feature = "mitm")]
+    capture: RwLock<Option<Arc<crate::mitm::CaptureStore>>>,
 }
 
 enum TunnelContinuity<'a> {
@@ -317,6 +319,8 @@ impl Tunnel {
             http_engine: RwLock::new(None),
             #[cfg(feature = "mitm")]
             mitm_rules: RwLock::new(None),
+            #[cfg(feature = "mitm")]
+            capture: RwLock::new(None),
         }
     }
 
@@ -1944,6 +1948,25 @@ impl Tunnel {
     #[must_use]
     pub fn mitm_rules(&self) -> Option<Arc<crate::mitm::MitmRules>> {
         self.mitm_rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Attaches or clears the active bounded traffic [`CaptureStore`] on this tunnel.
+    #[cfg(feature = "mitm")]
+    pub fn set_capture_store(&self, store: Option<Arc<crate::mitm::CaptureStore>>) {
+        *self
+            .capture
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = store;
+    }
+
+    /// Returns a cloned handle to the active bounded traffic [`CaptureStore`], if enabled.
+    #[cfg(feature = "mitm")]
+    #[must_use]
+    pub fn capture_store(&self) -> Option<Arc<crate::mitm::CaptureStore>> {
+        self.capture
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
