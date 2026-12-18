@@ -171,7 +171,12 @@ async fn fallback_children_and_bootstrap_keep_independent_cache_origins() {
         .with_direct(vec![server(child)], false)
         .with_proxy_server(vec![server(child)], Default::default());
     let mut events = observe(&resolver);
-    for cached in [false, true] {
+    for (flush, cached) in [(false, false), (false, true), (true, false)] {
+        if flush {
+            resolver.flush_cache();
+        } else if cached {
+            resolver.reset_connections();
+        }
         let host = "shared.example";
         resolver.resolve_real_ip(host).await.unwrap();
         resolver

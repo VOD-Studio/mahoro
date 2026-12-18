@@ -1365,6 +1365,7 @@ impl DnsResolver {
     /// Clears all cached DNS responses (`POST /cache/dns/flush`).
     pub fn flush_cache(&self) {
         self.cache.clear();
+        self.bootstrap.cache.clear();
         for resolver in self.outbound_resolvers() {
             resolver.cache.clear();
         }
