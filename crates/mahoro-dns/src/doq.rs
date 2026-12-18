@@ -7,10 +7,11 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::quic_socket::Endpoint;
 use hickory_proto::op::Message;
 use hickory_proto::serialize::binary::BinDecodable;
 use mahoro_tls::client::TlsClientOptions;
-use quinn_jls::{ClientConfig, Connection, Endpoint};
+use quinn_jls::{ClientConfig, Connection};
 use tokio::io::AsyncReadExt;
 
 use crate::quic_socket::{TlsUpstream, retry_connection};
@@ -37,19 +38,28 @@ impl DoqPool {
     where
         F: Future<Output = Result<(Endpoint, SocketAddr), DnsError>> + Send,
     {
-        let client = {
-            let mut clients = self.0.lock().expect("DoQ client pool lock");
-            if let Some(client) = clients.get(&target) {
-                client.clone()
-            } else {
-                let client = Arc::new(DoqClient::new(&target, tls)?);
-                clients.insert(target, client.clone());
-                client
-            }
-        };
+        let client = self.client(target, tls)?;
         tokio::time::timeout(timeout, client.exchange(query, &open))
             .await
             .map_err(|_| dns_failure("query timed out"))?
+    }
+
+    fn client(
+        &self,
+        target: TlsUpstream,
+        tls: &TlsClientOptions,
+    ) -> Result<Arc<DoqClient>, DnsError> {
+        #[cfg(feature = "embed")]
+        if crate::resolver::request::isolated() {
+            return DoqClient::new(&target, tls).map(Arc::new);
+        }
+        let mut clients = self.0.lock().expect("DoQ client pool lock");
+        if let Some(client) = clients.get(&target) {
+            return Ok(client.clone());
+        }
+        let client = Arc::new(DoqClient::new(&target, tls)?);
+        clients.insert(target, client.clone());
+        Ok(client)
     }
 }
 
@@ -115,7 +125,9 @@ impl DoqClient {
         let mut retries = if reused { 2 } else { 0 };
         loop {
             let result = {
-                let mut cancel = CancelExchange(Some(&connection));
+                // 业务查询可与其他调用者共用载体。取消只释放本次流。
+                let mut cancel =
+                    CancelExchange((!crate::resolver::scoped_request()).then_some(&connection));
                 let result = exchange_stream(&connection, &frame).await;
                 cancel.0 = None;
                 result
@@ -150,6 +162,7 @@ impl DoqClient {
         }
         let (endpoint, addr) = open().await?;
         let connection = endpoint
+            .inner
             .connect_with(self.config.clone(), addr, &self.server_name)
             .map_err(dns_failure)?
             .await

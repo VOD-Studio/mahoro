@@ -73,40 +73,56 @@ impl SystemDnsProvider {
         {
             return snapshot.result();
         }
-        // 锁交给实际执行系统调用的任务。即使首个查询被取消，后续查询也不会重复发起 IPC。
         let provider = self.clone();
+        if crate::resolver::scoped_request() {
+            // 同步 IPC 无法撤销；只有仍在等待的请求才能写入发现结果。
+            let result = tokio::task::spawn_blocking(move || (provider.read)())
+                .await
+                .map_err(io::Error::other)?;
+            return self.publish(&mut cache, generation, result);
+        }
+        // 锁交给实际执行系统调用的任务。即使首个查询被取消，后续查询也不会重复发起 IPC。
         tokio::task::spawn_blocking(move || {
-            let result = (provider.read)().and_then(|addresses| {
-                if addresses.is_empty() {
-                    Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "no system DNS servers",
-                    ))
-                } else {
-                    Ok(Arc::from(addresses))
-                }
-            });
-            if generation != provider.generation.load(Ordering::Acquire) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "network changed during DNS discovery",
-                ));
-            }
-            let ttl = if result.is_ok() {
-                REFRESH_INTERVAL
-            } else {
-                Duration::from_secs(1)
-            };
-            cache
-                .insert(Snapshot {
-                    generation,
-                    expires: Instant::now() + ttl,
-                    servers: result.map_err(Arc::new),
-                })
-                .result()
+            provider.publish(&mut cache, generation, (provider.read)())
         })
         .await
         .map_err(io::Error::other)?
+    }
+
+    fn publish(
+        &self,
+        cache: &mut Option<Snapshot>,
+        generation: usize,
+        result: io::Result<Vec<SocketAddr>>,
+    ) -> io::Result<Arc<[SocketAddr]>> {
+        let result = result.and_then(|addresses| {
+            if addresses.is_empty() {
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no system DNS servers",
+                ))
+            } else {
+                Ok(Arc::from(addresses))
+            }
+        });
+        if generation != self.generation.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "network changed during DNS discovery",
+            ));
+        }
+        let ttl = if result.is_ok() {
+            REFRESH_INTERVAL
+        } else {
+            Duration::from_secs(1)
+        };
+        cache
+            .insert(Snapshot {
+                generation,
+                expires: Instant::now() + ttl,
+                servers: result.map_err(Arc::new),
+            })
+            .result()
     }
 }
 

@@ -7,6 +7,11 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "embed")]
+use futures_util::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
 use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::{Record, RecordType};
 use lru::LruCache;
@@ -170,6 +175,40 @@ impl Entries {
 struct State {
     entries: Entries,
     pending: HashMap<Query, InFlight>,
+    #[cfg(feature = "embed")]
+    forwarding: HashMap<Query, std::sync::Weak<ForwardingFlight>>,
+}
+
+#[cfg(feature = "embed")]
+enum ScopedQuery<F> {
+    Isolated(std::pin::Pin<Box<F>>),
+    Forwarding(Arc<ForwardingFlight>),
+}
+
+// 只由业务等待者持有。最后一个等待者退出时同步释放未完成的上游请求；
+// 普通 singleflight 的后台重试、过期刷新与该生命周期无关。
+#[cfg(feature = "embed")]
+#[derive(Debug)]
+struct ForwardingFlight {
+    cache: Arc<WireCache>,
+    key: Query,
+    result: Shared<BoxFuture<'static, PendingResult>>,
+}
+
+#[cfg(feature = "embed")]
+impl Drop for ForwardingFlight {
+    fn drop(&mut self) {
+        let mut state = self.cache.0.lock().expect("DNS cache lock");
+        if state
+            .forwarding
+            .get(&self.key)
+            .is_some_and(|current| std::ptr::eq(current.as_ptr(), self))
+            && let Some((key, _)) = state.forwarding.remove_entry(&self.key)
+            && let Some(Ok(answer)) = self.result.peek()
+        {
+            state.entries.put(key, answer);
+        }
+    }
 }
 
 /// DNS responses and in-flight requests for one resolver instance.
@@ -191,6 +230,8 @@ impl WireCache {
                 CacheAlgorithm::Arc => Entries::Arc(Box::new(ArcCache::new(capacity))),
             },
             pending: HashMap::new(),
+            #[cfg(feature = "embed")]
+            forwarding: HashMap::new(),
         }))
     }
 
@@ -198,10 +239,15 @@ impl WireCache {
         let mut state = self.0.lock().expect("DNS cache lock");
         state.entries.clear();
         state.pending.clear();
+        #[cfg(feature = "embed")]
+        state.forwarding.clear();
     }
 
     pub(crate) fn reset_pending(&self) {
-        self.0.lock().expect("DNS cache lock").pending.clear();
+        let mut state = self.0.lock().expect("DNS cache lock");
+        state.pending.clear();
+        #[cfg(feature = "embed")]
+        state.forwarding.clear();
     }
 
     /// Return the response and whether it came from cache. Expired responses
@@ -263,6 +309,57 @@ impl WireCache {
         R: FnOnce() -> F + Send + 'static,
         T: Into<WireAnswer>,
     {
+        #[cfg(feature = "embed")]
+        if crate::resolver::scoped_request() {
+            let request = {
+                let mut state = self.0.lock().expect("DNS cache lock");
+                let now = Instant::now();
+                if let Some(entry) = state.entries.get(query)
+                    && now < entry.expires
+                {
+                    return Ok((entry.answer(now).0, true));
+                }
+                if crate::resolver::request::isolated() {
+                    ScopedQuery::Isolated(Box::pin(prepare().0))
+                } else if let Some(active) = state
+                    .forwarding
+                    .get(query)
+                    .and_then(std::sync::Weak::upgrade)
+                {
+                    ScopedQuery::Forwarding(active)
+                } else {
+                    let (upstream, _) = prepare();
+                    let result = async move {
+                        upstream
+                            .await
+                            .map(|value| Arc::new(value.into()))
+                            .map_err(Arc::new)
+                    }
+                    .boxed()
+                    .shared();
+                    let flight = Arc::new(ForwardingFlight {
+                        cache: self.clone(),
+                        key: query.clone(),
+                        result,
+                    });
+                    state
+                        .forwarding
+                        .insert(query.clone(), Arc::downgrade(&flight));
+                    ScopedQuery::Forwarding(flight)
+                }
+            };
+            return match request {
+                ScopedQuery::Isolated(upstream) => {
+                    upstream.await.map(|answer| (answer.into(), false))
+                }
+                ScopedQuery::Forwarding(flight) => flight
+                    .result
+                    .clone()
+                    .await
+                    .map(|answer| ((*answer).clone(), false))
+                    .map_err(DnsError::Shared),
+            };
+        }
         let (answer, mut pending) = {
             let mut state = self.0.lock().expect("DNS cache lock");
             let answer = match state

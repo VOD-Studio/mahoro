@@ -11,6 +11,10 @@ mod observation;
 use observation::QueryTrace;
 #[cfg(feature = "embed")]
 pub use observation::{QueryObserver, QueryRecord};
+#[cfg(feature = "embed")]
+pub(crate) mod request;
+#[cfg(feature = "embed")]
+pub use request::{forwarding_request, isolated_request};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -1723,6 +1727,7 @@ fn literal_endpoint(host: &str, port: u16) -> Option<SocketAddr> {
 pub async fn lookup_system_host(host: &str, port: u16, ipv6: bool) -> io::Result<Vec<SocketAddr>> {
     #[cfg(feature = "embed")]
     if cfg!(target_env = "ohos")
+        || request::scoped()
         || crate::system_dns_provider().is_some()
         || mahoro_net::dialer::underlay_hooks_active()
     {
@@ -1745,6 +1750,13 @@ pub async fn lookup_system_host(host: &str, port: u16, ipv6: bool) -> io::Result
         .await?
         .filter(|address| ipv6 || address.is_ipv4())
         .collect())
+}
+
+pub(crate) fn scoped_request() -> bool {
+    #[cfg(feature = "embed")]
+    return request::scoped();
+    #[cfg(not(feature = "embed"))]
+    false
 }
 
 async fn resolve_bootstrap_addrs(
@@ -1778,15 +1790,29 @@ async fn resolve_bootstrap_addrs(
     }
 
     // Start the AAAA lookup alongside A and give it a bounded window to finish after A.
-    let ipv6_lookup = ipv6.then(|| {
+    let mut ipv4 = bootstrap_lookup(host, RecordType::A, options);
+    let (ipv4, ipv6) = if !ipv6 {
+        (ipv4.await, None)
+    } else if scoped_request() {
+        // 引导查询也由当前请求轮询，不能在取消或等待超时后继续解析。
+        let mut ipv6 = bootstrap_lookup(host, RecordType::AAAA, options);
+        tokio::select! {
+            v6 = &mut ipv6 => (ipv4.await, v6.ok()),
+            v4 = &mut ipv4 => {
+                let v6 = tokio::time::timeout(BOOTSTRAP_IPV6_WAIT, ipv6).await;
+                (v4, v6.ok().and_then(Result::ok))
+            }
+        }
+    } else {
         let host = host.to_owned();
         let options = options.clone();
-        tokio::spawn(async move { bootstrap_lookup(&host, RecordType::AAAA, &options).await })
-    });
-    let ipv4 = bootstrap_lookup(host, RecordType::A, options).await;
-    let ips = if let Some(lookup) = ipv6_lookup
-        && let Ok(Ok(Ok(ipv6))) = tokio::time::timeout(BOOTSTRAP_IPV6_WAIT, lookup).await
-    {
+        let lookup =
+            tokio::spawn(async move { bootstrap_lookup(&host, RecordType::AAAA, &options).await });
+        let v4 = ipv4.await;
+        let v6 = tokio::time::timeout(BOOTSTRAP_IPV6_WAIT, lookup).await;
+        (v4, v6.ok().and_then(Result::ok).and_then(Result::ok))
+    };
+    let ips = if let Some(ipv6) = ipv6 {
         let mut ips = ipv4.unwrap_or_default();
         ips.extend(ipv6);
         ips
@@ -2192,7 +2218,7 @@ async fn open_quic_dns(
     server: &NameServer,
     options: &UpstreamOptions,
     addr: SocketAddr,
-) -> Result<(quinn_jls::Endpoint, SocketAddr), DnsError> {
+) -> Result<(crate::quic_socket::Endpoint, SocketAddr), DnsError> {
     if addr.ip().to_canonical().is_ipv6() && !options.bootstrap.ipv6.load(Ordering::Relaxed) {
         return Err(DnsError::ResolveFailed(
             "QUIC DNS upstream requires IPv6".into(),

@@ -12,11 +12,12 @@ authors.workspace = true
 workspace = true
 
 [features]
-embed = ["mahoro-common/embed", "mahoro-net/embed"]
+embed = ["mahoro-common/embed", "mahoro-net/embed", "dep:futures-util"]
 android-cmfa = []
 
 [dependencies]
 base64 = "0.22"
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 getrandom = "0.4"
 h3 = "0.0.8"
 hickory-proto.workspace = true

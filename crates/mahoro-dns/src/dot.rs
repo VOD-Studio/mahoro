@@ -46,22 +46,32 @@ impl DotPool {
             return Err(DnsError::Proto("missing DoT transaction ID".into()));
         };
         let query = FramedDnsQuery::new(wire)?;
-        let client = {
-            let mut clients = self.0.lock().expect("DoT client pool mutex poisoned");
-            match clients.entry(target) {
-                Entry::Occupied(entry) => entry.get().clone(),
-                Entry::Vacant(entry) => {
-                    let client = Arc::new(DotClient::new(entry.key(), tls)?);
-                    entry.insert(client.clone());
-                    client
-                }
-            }
-        };
+        let client = self.client(target, tls)?;
         tokio::time::timeout(timeout, client.exchange(query, id, reuse, open))
             .await
             .map_err(|_| {
                 DnsError::ResolveFailed(format!("DoT DNS query to {} timed out", client.host))
             })?
+    }
+
+    fn client(
+        &self,
+        target: TlsUpstream,
+        tls: &TlsClientOptions,
+    ) -> Result<Arc<DotClient>, DnsError> {
+        #[cfg(feature = "embed")]
+        if crate::resolver::request::isolated() {
+            return DotClient::new(&target, tls).map(Arc::new);
+        }
+        let mut clients = self.0.lock().expect("DoT client pool mutex poisoned");
+        Ok(match clients.entry(target) {
+            Entry::Occupied(entry) => entry.get().clone(),
+            Entry::Vacant(entry) => {
+                let client = Arc::new(DotClient::new(entry.key(), tls)?);
+                entry.insert(client.clone());
+                client
+            }
+        })
     }
 }
 

@@ -55,6 +55,23 @@ struct DhcpState {
 impl DhcpClient {
     async fn servers(self: &Arc<Self>, name: &str) -> Result<Servers, DnsError> {
         let mut state = self.0.lock().await;
+        #[cfg(feature = "embed")]
+        if crate::resolver::scoped_request() {
+            if state
+                .checked_at
+                .is_some_and(|time| time.elapsed() < INTERFACE_TTL)
+                && let Some(result) = &state.result
+            {
+                return result.clone().map_err(DnsError::Shared);
+            }
+            // 不加入或启动共享的后台发现。取消时 discover 持有的套接字随之释放。
+            drop(state);
+            let name = name.to_owned();
+            let interface = tokio::task::spawn_blocking(move || find_interface(&name))
+                .await
+                .map_err(io::Error::other)??;
+            return discover(interface).await;
+        }
         if state
             .checked_at
             .is_none_or(|checked| checked.elapsed() >= INTERFACE_TTL)

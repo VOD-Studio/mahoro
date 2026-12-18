@@ -5,6 +5,8 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(feature = "embed")]
+use crate::resolver::request::{DriverExecutor, Drivers, isolated};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -213,6 +215,10 @@ impl DohPlainPool {
     where
         F: Future<Output = Result<Box<dyn DnsStream>, DnsError>>,
     {
+        #[cfg(feature = "embed")]
+        if isolated() {
+            return PlainDohClient::default().exchange(request, open).await;
+        }
         let client = self
             .0
             .lock()
@@ -339,6 +345,12 @@ impl DohTcpPool {
     where
         F: Future<Output = Result<Box<dyn DnsStream>, DnsError>>,
     {
+        #[cfg(feature = "embed")]
+        if isolated() {
+            return DohTcpClient::new(&target, tls, allow_http2)?
+                .exchange(request, &open)
+                .await;
+        }
         let client = {
             let mut clients = self.0.lock().expect("DoH TCP client pool lock");
             let key = (target, allow_http2);
@@ -366,6 +378,22 @@ struct DohTcpClient {
 struct Http2Session {
     sender: http2::SendRequest<Empty<Bytes>>,
     _driver: JoinSet<()>,
+    #[cfg(feature = "embed")]
+    _private: Option<Drivers>,
+}
+
+#[cfg(feature = "embed")]
+#[derive(Clone)]
+struct Http2Executor(Option<DriverExecutor>);
+
+#[cfg(feature = "embed")]
+impl<F: Future<Output = ()> + Send + 'static> hyper::rt::Executor<F> for Http2Executor {
+    fn execute(&self, work: F) {
+        match &self.0 {
+            Some(executor) => executor.run(work),
+            None => hyper::rt::Executor::execute(&TokioExecutor::new(), work),
+        }
+    }
 }
 
 impl DohTcpClient {
@@ -417,10 +445,15 @@ impl DohTcpClient {
             if let Some(session) = state.as_ref().filter(|session| !session.sender.is_closed()) {
                 session.clone()
             } else {
-                let (sender, connection) =
-                    http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
-                        .await
-                        .map_err(hyper_error)?;
+                #[cfg(feature = "embed")]
+                let private = isolated().then(Drivers::default);
+                #[cfg(feature = "embed")]
+                let executor = Http2Executor(private.as_ref().map(DriverExecutor::new));
+                #[cfg(not(feature = "embed"))]
+                let executor = TokioExecutor::new();
+                let (sender, connection) = http2::handshake(executor, TokioIo::new(tls))
+                    .await
+                    .map_err(hyper_error)?;
                 let mut tasks = JoinSet::new();
                 tasks.spawn(async move {
                     let _ = connection.await;
@@ -428,6 +461,8 @@ impl DohTcpClient {
                 let session = Arc::new(Http2Session {
                     sender,
                     _driver: tasks,
+                    #[cfg(feature = "embed")]
+                    _private: private,
                 });
                 *state = Some(session.clone());
                 session

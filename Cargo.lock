@@ -4356,6 +4356,7 @@ name = "mahoro-dns"
 version = "1.19.35"
 dependencies = [
  "base64 0.22.1",
+ "futures-util",
  "getrandom 0.4.4",
  "h3",
  "hickory-proto 0.26.4",
