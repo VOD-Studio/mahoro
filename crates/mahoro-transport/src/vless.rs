@@ -329,6 +329,72 @@ impl<IO> VlessStream<IO> {
             },
         })
     }
+
+    /// Returns a shared reference to the underlying stream.
+    pub fn get_ref(&self) -> &IO {
+        &self.io
+    }
+
+    /// Reports whether the VLESS request header (and any piggybacked initial write) has been flushed.
+    pub fn is_request_flushed(&self) -> bool {
+        self.header_sent && self.pending_write.is_empty()
+    }
+
+    /// Reports whether the VLESS server response header has already been consumed.
+    pub fn is_response_ready(&self) -> bool {
+        matches!(self.resp_state, RespState::Ready)
+    }
+
+    /// Reports whether no bytes of the VLESS server response header have been read yet.
+    pub fn response_header_unstarted(&self) -> bool {
+        matches!(self.resp_state, RespState::NeedHeader { read: 0, .. })
+    }
+}
+
+async fn read_exact_tcp(
+    stream: &tokio::net::TcpStream,
+    buf: &mut [u8],
+    eof_msg: &'static str,
+) -> io::Result<()> {
+    let mut read = 0;
+    while read < buf.len() {
+        match stream.try_read(&mut buf[read..]) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, eof_msg)),
+            Ok(n) => read += n,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                stream.readable().await?;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Consumes and validates the VLESS v0 server response header directly from a raw [`TcpStream`]
+/// so the remaining download stream can be relayed via zero-copy `splice(2)`.
+pub async fn consume_tcp_response_header(stream: &tokio::net::TcpStream) -> io::Result<()> {
+    let mut hdr = [0u8; 2];
+    read_exact_tcp(stream, &mut hdr, "EOF reading VLESS response header").await?;
+    if hdr[0] != VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected VLESS response version",
+        ));
+    }
+    let mut remaining = usize::from(hdr[1]);
+    let mut discard = [0u8; 256];
+    while remaining > 0 {
+        let to_read = remaining.min(discard.len());
+        read_exact_tcp(
+            stream,
+            &mut discard[..to_read],
+            "EOF skipping VLESS response addons",
+        )
+        .await?;
+        remaining -= to_read;
+    }
+    Ok(())
 }
 
 impl<IO: AsyncRead + Unpin> AsyncRead for VlessStream<IO> {
@@ -542,5 +608,46 @@ mod tests {
         let (mut u1, mut u2) = tokio::io::duplex(512);
         write_udp_packet(&mut u1, b"vless-udp").await.unwrap();
         assert_eq!(read_udp_packet(&mut u2).await.unwrap(), b"vless-udp");
+    }
+
+    #[tokio::test]
+    async fn consume_tcp_response_header_handles_coalesced_addons_and_errors() {
+        use tokio::net::{TcpListener, TcpStream};
+
+        use super::consume_tcp_response_header;
+
+        // Valid response header with 3 addon bytes coalesced with payload
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (c, s) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut client = c.unwrap();
+        let (mut server, _) = s.unwrap();
+        server
+            .write_all(&[0, 3, 1, 2, 3, b'O', b'K'])
+            .await
+            .unwrap();
+        server.shutdown().await.unwrap();
+
+        consume_tcp_response_header(&client).await.unwrap();
+        let mut tail = Vec::new();
+        client.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, b"OK");
+
+        // Invalid response version
+        let (c, s) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let client = c.unwrap();
+        let (mut server, _) = s.unwrap();
+        server.write_all(&[9, 0]).await.unwrap();
+        let err = consume_tcp_response_header(&client).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // Premature EOF
+        let (c, s) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let client = c.unwrap();
+        let (mut server, _) = s.unwrap();
+        server.write_all(&[0]).await.unwrap();
+        server.shutdown().await.unwrap();
+        let err = consume_tcp_response_header(&client).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }
