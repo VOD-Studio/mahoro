@@ -15,7 +15,40 @@ use tokio::sync::watch;
 
 use crate::resolver::{CacheAlgorithm, DnsError};
 
-type PendingResult = Result<Arc<Message>, Arc<DnsError>>;
+// 胜出的上游随答案一起参与合并、过期刷新和淘汰。缓存不持有解析器、凭证或观察者。
+#[derive(Debug, Clone)]
+pub(crate) struct WireAnswer {
+    pub message: Message,
+    #[cfg(feature = "embed")]
+    pub source: AnswerSource,
+}
+
+#[cfg(feature = "embed")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AnswerSource {
+    Primary(usize),
+    Fallback(usize),
+    System(std::net::SocketAddr),
+    Dhcp(std::net::SocketAddr),
+}
+
+impl WireAnswer {
+    pub(crate) fn new(message: Message, _index: usize) -> Self {
+        Self {
+            message,
+            #[cfg(feature = "embed")]
+            source: AnswerSource::Primary(_index),
+        }
+    }
+}
+
+impl From<Message> for WireAnswer {
+    fn from(message: Message) -> Self {
+        Self::new(message, 0)
+    }
+}
+
+type PendingResult = Result<Arc<WireAnswer>, Arc<DnsError>>;
 type PendingQuery = watch::Receiver<Option<PendingResult>>;
 type PendingSender = watch::Sender<Option<PendingResult>>;
 
@@ -27,12 +60,13 @@ struct InFlight {
 
 #[derive(Debug)]
 struct Entry {
-    response: Message,
+    response: WireAnswer,
     expires: Instant,
 }
 
 impl Entry {
-    fn new(query: &Query, response: &Message, round_expiration: bool) -> Option<Self> {
+    fn new(query: &Query, answer: &WireAnswer, round_expiration: bool) -> Option<Self> {
+        let response = &answer.message;
         if response.metadata.truncation
             || response.signature.is_some()
             || (query.query_type() == RecordType::TXT
@@ -54,9 +88,9 @@ impl Entry {
         if ttl == 0 {
             return None;
         }
-        let mut response = response.clone();
+        let mut response = answer.clone();
         // The DNS service adds an OPT record for the current client when needed.
-        response.edns = None;
+        response.message.edns = None;
         let mut expires = Instant::now() + Duration::from_secs(u64::from(ttl));
         if round_expiration {
             // The reference ARC stores Unix-second deadlines.
@@ -68,8 +102,9 @@ impl Entry {
         Some(Self { response, expires })
     }
 
-    fn answer(&self, now: Instant) -> (Message, bool) {
-        let mut response = self.response.clone();
+    fn answer(&self, now: Instant) -> (WireAnswer, bool) {
+        let mut answer = self.response.clone();
+        let response = &mut answer.message;
         let stale = now >= self.expires;
         let remaining = self.expires.saturating_duration_since(now).as_secs() as u32;
         for records in [
@@ -85,7 +120,7 @@ impl Entry {
                 age_section(records, remaining);
             }
         }
-        (response, stale)
+        (answer, stale)
     }
 }
 
@@ -112,7 +147,7 @@ impl Entries {
         }
     }
 
-    fn put(&mut self, query: Query, response: &Message) {
+    fn put(&mut self, query: Query, response: &WireAnswer) {
         if let Some(entry) = Entry::new(&query, response, matches!(self, Self::Arc(_))) {
             match self {
                 Self::Lru(cache) => {
@@ -181,6 +216,7 @@ impl WireCache {
     {
         self.exchange_inner(query, || (fetch(), None::<fn() -> F>))
             .await
+            .map(|(answer, cached)| (answer.message, cached))
     }
 
     /// A single failed request gets one background retry in the reference
@@ -195,6 +231,21 @@ impl WireCache {
         F: Future<Output = Result<Message, DnsError>> + Send + 'static,
         R: Fn() -> F + Send + 'static,
     {
+        self.exchange_answer(query, prepare)
+            .await
+            .map(|(answer, cached)| (answer.message, cached))
+    }
+
+    pub(crate) async fn exchange_answer<F, R, T>(
+        self: &Arc<Self>,
+        query: &Query,
+        prepare: impl FnOnce() -> R,
+    ) -> Result<(WireAnswer, bool), DnsError>
+    where
+        F: Future<Output = Result<T, DnsError>> + Send + 'static,
+        R: Fn() -> F + Send + 'static,
+        T: Into<WireAnswer>,
+    {
         self.exchange_inner(query, || {
             let fetch = prepare();
             (fetch(), Some(fetch))
@@ -202,14 +253,15 @@ impl WireCache {
         .await
     }
 
-    async fn exchange_inner<F, R>(
+    async fn exchange_inner<F, R, T>(
         self: &Arc<Self>,
         query: &Query,
         prepare: impl FnOnce() -> (F, Option<R>),
-    ) -> Result<(Message, bool), DnsError>
+    ) -> Result<(WireAnswer, bool), DnsError>
     where
-        F: Future<Output = Result<Message, DnsError>> + Send + 'static,
+        F: Future<Output = Result<T, DnsError>> + Send + 'static,
         R: FnOnce() -> F + Send + 'static,
+        T: Into<WireAnswer>,
     {
         let (answer, mut pending) = {
             let mut state = self.0.lock().expect("DNS cache lock");
@@ -241,11 +293,17 @@ impl WireCache {
                     let (upstream, retry) = prepare();
                     let request = pending.clone();
                     tokio::spawn(async move {
-                        let answer = upstream.await.map(Arc::new).map_err(Arc::new);
+                        let answer = upstream
+                            .await
+                            .map(|value| Arc::new(value.into()))
+                            .map_err(Arc::new);
                         let next = cache.finish(&key, &request, &answer, retry.is_some());
                         result.send_replace(Some(answer));
                         if let (Some(fetch), Some((result, request))) = (retry, next) {
-                            let answer = fetch().await.map(Arc::new).map_err(Arc::new);
+                            let answer = fetch()
+                                .await
+                                .map(|value| Arc::new(value.into()))
+                                .map_err(Arc::new);
                             cache.finish(&key, &request, &answer, false);
                             result.send_replace(Some(answer));
                         }

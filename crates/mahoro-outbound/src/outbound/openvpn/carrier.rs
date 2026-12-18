@@ -56,13 +56,13 @@ async fn dial_tcp(config: &Config, context: &DialContext) -> io::Result<BoxedStr
     if let Some(stream) = context.dial_via_proxy(&config.server, config.port).await? {
         return Ok(stream);
     }
-    let addresses = addresses(
+    let addresses = crate::outbound::proxy_query(addresses(
         context.resolver.proxy_server(),
         &config.server,
         None,
         config.port,
         config.preference,
-    )
+    ))
     .await?;
     let options = config.dial_options(context);
     let stream = if let Some(family) = config.preference.preferred() {
@@ -80,18 +80,13 @@ async fn dial_tcp(config: &Config, context: &DialContext) -> io::Result<BoxedStr
 }
 
 async fn dial_udp(config: &Config, context: &DialContext) -> io::Result<PacketSocket> {
-    let resolver = context.resolver.proxy_server();
     let peer = if let Ok(ip) = config.server.parse::<IpAddr>() {
         SocketAddr::new(ip, config.port)
     } else {
-        let addresses = match config.preference.only() {
-            Some(family) => {
-                resolver
-                    .resolve_real_ip_family(&config.server, family)
-                    .await
-            }
-            None => resolver.resolve_real_ip(&config.server).await,
-        };
+        let addresses = context
+            .resolver
+            .resolve_proxy_host(&config.server, config.preference.only())
+            .await;
         let preferred = config.preference.preferred().unwrap_or(IpFamily::V4);
         addresses
             .map_err(io::Error::other)?

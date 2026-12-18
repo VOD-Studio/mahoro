@@ -105,15 +105,14 @@ impl TailscaleUnderlay {
             return Ok((Box::new(proxy), peer));
         }
 
-        let resolver = context.resolver.proxy_server();
         let scoped = scoped_socket_address(host, port);
         let plain = scoped.map(|s| s.ip().to_string());
         let lookup_host = plain.as_deref().unwrap_or(host);
-        let resolved = match self.preference.only() {
-            Some(family) => resolver.resolve_real_ip_family(lookup_host, family).await,
-            None => resolver.resolve_real_ip(lookup_host).await,
-        }
-        .map_err(lookup_error)?;
+        let resolved = context
+            .resolver
+            .resolve_proxy_host(lookup_host, self.preference.only())
+            .await
+            .map_err(lookup_error)?;
         let addresses: Vec<_> = match scoped {
             Some(socket) => vec![socket],
             None => resolved

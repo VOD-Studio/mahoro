@@ -8,7 +8,7 @@ use mahoro_transport::hysteria2::realm::ControlClient;
 
 use super::{ClientKeyFiles, PunchMetadata, RealmConfig};
 use crate::adapter::{BoxedStream, DialContext, DirectIpPreference};
-use crate::outbound::resolve_target_addrs;
+use crate::outbound::resolve_proxy_addrs;
 
 pub(super) async fn connect(
     config: &RealmConfig,
@@ -38,8 +38,7 @@ pub(super) async fn connect(
                     Some(stream) => stream,
                     None => {
                         let mut addresses =
-                            resolve_target_addrs(&host, None, port, dial.resolver.proxy_server())
-                                .await?;
+                            resolve_proxy_addrs(&host, port, None, &dial.resolver).await?;
                         if let Some(family) = preference.only()
                             && host.parse::<std::net::IpAddr>().is_err()
                         {

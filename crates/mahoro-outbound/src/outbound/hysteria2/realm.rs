@@ -113,17 +113,18 @@ impl RealmConfig {
                 "listen UDP for realm: v4: {v4}; v6: {v6}"
             )));
         }
-        let resolver = context.resolver.proxy_server();
+        let resolver = &context.resolver;
         let servers = resolve_stun_servers(
             &self.stun_servers,
             v4.is_ok(),
             v6.is_ok(),
             |host, ipv4, ipv6| async move {
-                let result = match (ipv4, ipv6) {
-                    (true, false) => resolver.resolve_real_ip_family(&host, IpFamily::V4).await,
-                    (false, true) => resolver.resolve_real_ip_family(&host, IpFamily::V6).await,
-                    _ => resolver.resolve_real_ip(&host).await,
+                let family = match (ipv4, ipv6) {
+                    (true, false) => Some(IpFamily::V4),
+                    (false, true) => Some(IpFamily::V6),
+                    _ => None,
                 };
+                let result = resolver.resolve_proxy_host(&host, family).await;
                 result.map(|records| records.ips).map_err(io::Error::other)
             },
         )

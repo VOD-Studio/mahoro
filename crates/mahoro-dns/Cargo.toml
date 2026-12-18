@@ -12,7 +12,7 @@ authors.workspace = true
 workspace = true
 
 [features]
-embed = ["mahoro-net/embed"]
+embed = ["mahoro-common/embed", "mahoro-net/embed"]
 android-cmfa = []
 
 [dependencies]

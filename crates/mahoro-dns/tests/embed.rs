@@ -78,6 +78,11 @@ async fn switching_network_replaces_system_upstreams_but_not_valid_answers() {
         }
     })));
     let system = resolver("system://");
+    let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+    system.set_query_observer(Some(Arc::new(move |event| {
+        send.send((event.upstream.map(str::to_owned), event.cached))
+            .unwrap();
+    })));
     let original = system.resolve_ip("cached.test").await.unwrap();
     assert_eq!(original.ips, [Ipv4Addr::new(192, 0, 2, 1)]);
     provider.invalidate();
@@ -88,6 +93,13 @@ async fn switching_network_replaces_system_upstreams_but_not_valid_answers() {
         system.resolve_ip("new.test").await.unwrap().ips,
         [Ipv4Addr::new(192, 0, 2, 2)]
     );
+    for (addr, cached) in [(first, false), (first, true), (second, false)] {
+        assert_eq!(
+            events.try_recv().unwrap(),
+            (Some(format!("system://{addr}")), cached)
+        );
+    }
+    system.set_query_observer(None);
     assert_eq!(
         lookup_system_host("resource.test", 80, false)
             .await

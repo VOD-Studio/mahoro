@@ -4265,6 +4265,7 @@ dependencies = [
 name = "mahoro-common"
 version = "1.19.35"
 dependencies = [
+ "arc-swap",
  "base64 0.23.1",
  "chrono",
  "fancy-regex",

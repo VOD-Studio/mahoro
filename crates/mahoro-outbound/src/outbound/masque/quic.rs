@@ -51,13 +51,13 @@ impl MasqueQuic {
         discover_routed_mtu: bool,
     ) -> io::Result<(Endpoint, Connection)> {
         let options = route.dial_options(context);
-        let addresses = addresses(
+        let addresses = crate::outbound::proxy_query(addresses(
             context.resolver.proxy_server(),
             &route.server,
             None,
             route.port,
             route.preference,
-        )
+        ))
         .await?;
         let prefer_v6 = route
             .preference

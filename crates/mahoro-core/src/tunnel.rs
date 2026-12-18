@@ -27,7 +27,9 @@ use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_common::structure::DynValue;
 use mahoro_dns::fakeip::FakeIpPool;
 use mahoro_dns::hosts::HostValue;
-use mahoro_dns::resolver::{CacheAlgorithm, DnsResolver, IpFamily, ResolverConfig};
+use mahoro_dns::resolver::{
+    CacheAlgorithm, DnsResolver, IpFamily, QueryInitiator, ResolverConfig, with_query_initiator,
+};
 use mahoro_dns::upstream::{DnsDatagram, DnsIo, DnsStream, RESPECT_RULES_TAG, UpstreamRouter};
 use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_outbound::adapter::{
@@ -1328,6 +1330,13 @@ impl Tunnel {
         }
     }
 
+    async fn resolve_rule_host(&self, host: &str) -> Option<IpAddr> {
+        with_query_initiator(QueryInitiator::Rule, self.resolver.resolve_real_ip(host))
+            .await
+            .ok()
+            .and_then(|result| result.choose_ip(IpFamily::V4))
+    }
+
     async fn match_compiled_rules(
         &self,
         metadata: &mut Metadata,
@@ -1396,13 +1405,7 @@ impl Tunnel {
                     );
                     match lookup {
                         Some(RuleLookup::Destination) => {
-                            let ip = self
-                                .resolver
-                                .resolve_real_ip(&metadata.host)
-                                .await
-                                .ok()
-                                .and_then(|result| result.choose_ip(IpFamily::V4));
-                            resolution = Some(ip);
+                            resolution = Some(self.resolve_rule_host(&metadata.host).await);
                         }
                         Some(RuleLookup::Process) => {
                             *process_pending = false;
@@ -1484,13 +1487,7 @@ impl Tunnel {
                     self.evaluate_rule(rule, metadata, resolution, *process_pending);
                 match lookup {
                     Some(RuleLookup::Destination) => {
-                        let ip = self
-                            .resolver
-                            .resolve_real_ip(&metadata.host)
-                            .await
-                            .ok()
-                            .and_then(|result| result.choose_ip(IpFamily::V4));
-                        resolution = Some(ip);
+                        resolution = Some(self.resolve_rule_host(&metadata.host).await);
                     }
                     Some(RuleLookup::Process) => {
                         *process_pending = false;

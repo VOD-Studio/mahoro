@@ -1,7 +1,6 @@
 use std::io;
 use std::sync::Arc;
 
-use mahoro_common::metadata::Metadata;
 use mahoro_transport::hysteria::PATH_MTU_DISCOVERY_AVAILABLE;
 use mahoro_transport::shadowquic::CongestionOptions;
 use mahoro_transport::trusttunnel::HealthConnector;
@@ -14,7 +13,7 @@ use quinn_jls::rustls::client::Resumption;
 use tokio::time::timeout;
 
 use super::ServerEndpoint;
-use crate::adapter::{DialContext, PooledDialContext, resolve_direct_udp_target};
+use crate::adapter::{DialContext, PooledDialContext};
 use crate::outbound::{ClientKeyFiles, ech, quic_socket};
 
 impl ServerEndpoint {
@@ -48,15 +47,11 @@ impl ServerEndpoint {
                 (congestion, switch)
             });
             config.transport_config(Arc::new(transport));
-            let peer = resolve_direct_udp_target(
-                context.resolver.proxy_server(),
-                &Metadata {
-                    host: self.server.clone(),
-                    dst_ip: self.server.parse().ok(),
-                    dst_port: self.port,
-                    ..Default::default()
-                },
+            let peer = crate::outbound::resolve_proxy_peer(
+                &self.server,
+                self.port,
                 self.preference,
+                &context.resolver,
             )
             .await?;
             let endpoint = quic_socket::open_endpoint_config(

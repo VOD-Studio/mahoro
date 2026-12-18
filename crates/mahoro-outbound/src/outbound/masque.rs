@@ -92,13 +92,13 @@ impl Route {
         if let Some(stream) = context.dial_via_proxy(&self.server, self.port).await? {
             return Ok(stream);
         }
-        let addresses = addresses(
+        let addresses = super::proxy_query(addresses(
             context.resolver.proxy_server(),
             &self.server,
             None,
             self.port,
             self.preference,
-        )
+        ))
         .await?;
         let stream = if let Some(preferred) = self.preference.preferred() {
             context

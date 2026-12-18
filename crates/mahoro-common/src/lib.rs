@@ -17,6 +17,8 @@ pub mod lru;
 pub mod metadata;
 pub mod murmur3;
 pub mod ntp;
+#[cfg(feature = "embed")]
+pub mod observer;
 pub mod power;
 pub mod regexp;
 pub mod safe_path;

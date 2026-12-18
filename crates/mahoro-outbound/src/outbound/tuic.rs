@@ -28,7 +28,7 @@ use super::{ClientKeyFiles, ech, quic_socket};
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
     DirectIpPreference, PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram,
-    resolve_direct_udp_target, resolve_udp_target, with_remote_ip,
+    resolve_udp_target, with_remote_ip,
 };
 
 pub(super) struct Tuic {
@@ -367,15 +367,11 @@ impl DialConfig {
             });
             let mut config = ClientConfig::new(Arc::new(crypto));
             config.transport_config(Arc::new(transport));
-            let peer = resolve_direct_udp_target(
-                context.resolver.proxy_server(),
-                &Metadata {
-                    host: self.host.clone(),
-                    dst_ip: self.host.parse().ok(),
-                    dst_port: self.port,
-                    ..Default::default()
-                },
+            let peer = super::resolve_proxy_peer(
+                &self.host,
+                self.port,
                 self.preference,
+                &context.resolver,
             )
             .await?;
             let endpoint = quic_socket::open_endpoint(context, peer, &options, None).await?;

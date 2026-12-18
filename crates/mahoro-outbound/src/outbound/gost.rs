@@ -21,7 +21,7 @@ use crate::adapter::{
 };
 
 use super::{
-    ClientKeyFiles, StreamTls, TlsLayer, metadata_to_socks_addr, resolve_target_addrs,
+    ClientKeyFiles, StreamTls, TlsLayer, metadata_to_socks_addr, resolve_proxy_addrs,
     wrap_server_tls,
 };
 
@@ -172,19 +172,13 @@ impl GostRelay {
         if let Some(upstream) = ctx.dial_via_proxy(&self.server, self.port).await? {
             return Ok(upstream);
         }
-        let resolver = ctx.resolver.proxy_server();
-        let targets = if let Some(family) = self.preference.only() {
-            resolver
-                .resolve_real_ip_family(&self.server, family)
-                .await
-                .map_err(io::Error::other)?
-                .ips
-                .into_iter()
-                .map(|address| SocketAddr::new(address.to_canonical(), self.port))
-                .collect()
-        } else {
-            resolve_target_addrs(&self.server, None, self.port, resolver).await?
-        };
+        let targets = resolve_proxy_addrs(
+            &self.server,
+            self.port,
+            self.preference.only(),
+            &ctx.resolver,
+        )
+        .await?;
         let mut options = ctx.dialer.default_options().clone();
         options.interface_name = self.interface.clone().or(options.interface_name);
         options.routing_mark = self.routing_mark.or(options.routing_mark);

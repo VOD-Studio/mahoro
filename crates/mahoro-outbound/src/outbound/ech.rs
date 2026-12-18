@@ -51,10 +51,7 @@ pub(super) async fn resolve<'a>(
         .or(options.server_name.as_deref())
         .filter(|name| !name.is_empty())
         .unwrap_or(server);
-    let configuration = ctx
-        .resolver
-        .proxy_server()
-        .resolve_ech(name)
+    let configuration = super::proxy_query(ctx.resolver.proxy_server().resolve_ech(name))
         .await
         .map_err(|error| io::Error::other(format!("resolve ECH config error: {error}")))?;
     let mut options = options.clone();
