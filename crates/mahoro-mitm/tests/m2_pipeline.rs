@@ -1155,6 +1155,32 @@ async fn absolute_rewrite_to_same_host_without_port_uses_scheme_default_port() {
     assert_eq!(targets.len(), 1);
     assert_eq!(targets[0].host, "same-host.test");
     assert_eq!(targets[0].port, 80);
+
+    // ReplayEngine with rewrites enabled must also resolve the rewritten default port (80, not 8080)
+    // via `current_request_url`.
+    let replay_dialer = Arc::new(RoutingDialer::with_routes(origin_443, {
+        let mut r = HashMap::new();
+        r.insert(("same-host.test".to_owned(), 80), origin_443);
+        r
+    }));
+    let replay_tls = Arc::new(UpstreamTlsConnector::new(UpstreamTlsConfig::default()).unwrap());
+    let replay = mahoro_mitm::replay::ReplayEngine::new(
+        Arc::clone(&replay_dialer) as Arc<dyn UpstreamDialer>,
+        replay_tls,
+        None,
+        Some(Arc::new(RewriteToDefaultPort)),
+    );
+    let mut replay_req = mahoro_mitm::replay::ReplayRequest::standalone(
+        Method::GET,
+        "http://same-host.test:8080/original".to_owned(),
+    );
+    replay_req.skip_rewrites = false;
+    let replay_resp = replay.execute(replay_req).await.unwrap();
+    assert_eq!(replay_resp.status, 200);
+    assert_eq!(replay_resp.effective_url, "http://same-host.test/rewritten");
+    let replay_targets = replay_dialer.recorded_targets();
+    assert_eq!(replay_targets.len(), 1);
+    assert_eq!(replay_targets[0].port, 80);
 }
 
 #[tokio::test]

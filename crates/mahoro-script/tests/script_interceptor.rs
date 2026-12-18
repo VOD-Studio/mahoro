@@ -487,3 +487,113 @@ async fn non_buffering_http_request_script_applies_body_replacement_with_normali
     assert_eq!(body, "cl=26|ce=false|body=replaced-without-buffering");
     origin_task.abort();
 }
+
+#[tokio::test]
+async fn chain_with_body_rewrite_and_script_replacement_runs_body_script_only_once() {
+    use mahoro_mitm::interceptor::InterceptorChain;
+    use mahoro_mitm::rewrite::{RewriteActionSpec, RewriteInterceptor, RewriteRuleSpec};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = listener.local_addr().unwrap();
+    let origin_task = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let service = service_fn(move |req: Request<Incoming>| async move {
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(full_body(body))
+                    .unwrap(),
+            )
+        });
+        let _ = server_http1::Builder::new()
+            .serve_connection(TokioIo::new(stream), service)
+            .await;
+    });
+
+    // Rewrite rule requests `BufferBody` on the same URL.
+    let rw_rule = RewriteRuleSpec::new(
+        r"^http://chain\.js\.test/combo$",
+        RewriteActionSpec::RequestBody {
+            pattern: "seed".to_owned(),
+            replacement: "rewritten".to_owned(),
+            max_body_size: None,
+        },
+    );
+    let rewriter = Arc::new(RewriteInterceptor::new(vec![rw_rule]).unwrap());
+
+    let runtime = Arc::new(QuickJsRuntime::new(
+        ScriptRuntimeConfig::default(),
+        ScriptHostServices::default(),
+    ));
+    let mut non_buf = HttpScriptSpec::http_request(
+        "replace-seed",
+        r"^http://chain\.js\.test/combo$",
+        r#"$done({ body: "seed" });"#,
+    );
+    non_buf.requires_body = false;
+
+    let mut append_once = HttpScriptSpec::http_request(
+        "append-once",
+        r"^http://chain\.js\.test/combo$",
+        r#"$done({ body: $request.body + "+once" });"#,
+    );
+    append_once.requires_body = true;
+
+    let script_ic = Arc::new(ScriptInterceptor::new(runtime, vec![non_buf, append_once]).unwrap());
+    let chain = Arc::new(
+        InterceptorChain::new()
+            .with_interceptor(rewriter)
+            .with_interceptor(
+                Arc::clone(&script_ic) as Arc<dyn mahoro_mitm::interceptor::Interceptor>
+            ),
+    );
+
+    let dialer = Arc::new(CountingDialer {
+        origin: origin_addr,
+        calls: AtomicUsize::new(0),
+    });
+    let tls = Arc::new(UpstreamTlsConnector::new(UpstreamTlsConfig::default()).unwrap());
+    let engine = Arc::new(HttpEngine::new(dialer, tls, chain));
+
+    let ctx = ConnectionContext {
+        connection_id: 3,
+        client_addr: None,
+        target_host: "chain.js.test".to_owned(),
+        dst_ip: None,
+        target_port: 80,
+        is_tls: false,
+        sni: None,
+        routing_context: None,
+    };
+
+    let resp = send_h1(
+        engine,
+        ctx,
+        Request::builder()
+            .method("POST")
+            .uri("/combo")
+            .header(HOST, "chain.js.test")
+            .header("content-type", "text/plain")
+            .body(full_body("original-ignored"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body, "rewritten+once");
+
+    let summaries = script_ic.summaries();
+    assert_eq!(
+        summaries
+            .iter()
+            .find(|s| s.name == "append-once")
+            .unwrap()
+            .run_count,
+        1,
+        "requires-body script must run exactly once even when combined with a body rewrite rule"
+    );
+    origin_task.abort();
+}

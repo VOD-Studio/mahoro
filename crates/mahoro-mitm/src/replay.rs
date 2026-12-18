@@ -380,6 +380,7 @@ impl ReplayEngine {
             started_at,
             annotations: RequestAnnotations::new(),
         };
+        req_ctx.annotations.set_original_uri(head_req.uri().clone());
 
         // Optional M2 rewrite / Map Local execution when `skip_rewrites == false`.
         let active_interceptor = (!skip_rewrites).then_some(self.rewrites.as_ref()).flatten();

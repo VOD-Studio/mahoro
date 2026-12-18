@@ -38,6 +38,7 @@ struct RequestAnnotationState {
     short_circuited: bool,
     short_circuit_source: Option<String>,
     host_header_overridden: bool,
+    original_uri: Option<http::Uri>,
     capture_id: Option<u64>,
     connect_ms: Option<f64>,
     tls_ms: Option<f64>,
@@ -110,6 +111,28 @@ impl RequestAnnotations {
         let source = source.into();
         if !source.is_empty() {
             guard.short_circuit_source = Some(source);
+        }
+    }
+
+    /// Records the incoming request's original [`http::Uri`] prior to any interceptor mutations.
+    pub fn set_original_uri(&self, uri: http::Uri) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.original_uri = Some(uri);
+    }
+
+    /// Returns `true` when `current_uri` differs from the recorded original incoming URI.
+    #[must_use]
+    pub fn is_uri_rewritten(&self, current_uri: &http::Uri) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &guard.original_uri {
+            Some(orig) => orig != current_uri,
+            None => current_uri.scheme().is_some() && current_uri.authority().is_some(),
         }
     }
 
@@ -269,6 +292,17 @@ pub fn canonical_request_url<B>(
     is_tls: bool,
     req: &http::Request<B>,
 ) -> String {
+    canonical_request_url_with_rewrite(host, dst_ip, port, is_tls, req, false)
+}
+
+fn canonical_request_url_with_rewrite<B>(
+    host: &str,
+    dst_ip: Option<IpAddr>,
+    port: u16,
+    is_tls: bool,
+    req: &http::Request<B>,
+    uri_rewritten: bool,
+) -> String {
     let scheme = match req.uri().scheme_str() {
         Some(s) if s.eq_ignore_ascii_case("http") => "http",
         Some(s) if s.eq_ignore_ascii_case("https") => "https",
@@ -281,7 +315,8 @@ pub fn canonical_request_url<B>(
         format_canonical_authority(
             auth.host(),
             auth.port_u16().unwrap_or_else(|| {
-                if unbracket_host(auth.host()).eq_ignore_ascii_case(unbracket_host(host))
+                if !uri_rewritten
+                    && unbracket_host(auth.host()).eq_ignore_ascii_case(unbracket_host(host))
                     && (scheme == "https") == is_tls
                 {
                     port
@@ -328,9 +363,21 @@ pub fn canonical_request_url<B>(
 }
 
 /// Builds the canonical full URL for the current state of `req` given `ctx`.
+///
+/// When an interceptor has rewritten `req.uri()` to an absolute URL omitting an explicit port,
+/// resolves the omitted port to the rewritten scheme's default (`80`/`443`) rather than
+/// inheriting a nonstandard connection port.
 #[must_use]
 pub fn current_request_url<B>(ctx: &RequestContext, req: &http::Request<B>) -> String {
-    canonical_request_url(&ctx.host, ctx.dst_ip, ctx.port, ctx.is_tls, req)
+    let uri_rewritten = ctx.annotations.is_uri_rewritten(req.uri());
+    canonical_request_url_with_rewrite(
+        &ctx.host,
+        ctx.dst_ip,
+        ctx.port,
+        ctx.is_tls,
+        req,
+        uri_rewritten,
+    )
 }
 
 fn unbracket_host(host: &str) -> &str {
@@ -679,12 +726,14 @@ impl Interceptor for InterceptorChain {
     ) -> BoxFuture<'a, RequestAction> {
         Box::pin(async move {
             let mut max_buffer: Option<usize> = None;
+            let mut wants_body: Vec<usize> = Vec::new();
             let mut replaced_body: Option<Bytes> = None;
-            for interceptor in &self.interceptors {
+            for (idx, interceptor) in self.interceptors.iter().enumerate() {
                 match interceptor.on_request(ctx, req).await {
                     RequestAction::Continue => {}
                     RequestAction::BufferBody { max_bytes } => {
                         max_buffer = Some(max_buffer.map_or(max_bytes, |prev| prev.max(max_bytes)));
+                        wants_body.push(idx);
                     }
                     RequestAction::ReplaceBody(body) => {
                         replaced_body = Some(body);
@@ -703,19 +752,35 @@ impl Interceptor for InterceptorChain {
             }
 
             if let Some(mut body) = replaced_body {
-                if max_buffer.is_some() {
-                    match self.on_request_body(ctx, req, &mut body).await {
-                        RequestBodyAction::ShortCircuit(resp) => {
+                // Only invoke `on_request_body` on interceptors that requested `BufferBody`
+                // (never re-invoking the interceptor that already processed its own body hooks
+                // and returned `ReplaceBody`).
+                for idx in wants_body {
+                    match self.interceptors[idx]
+                        .on_request_body(ctx, req, &mut body)
+                        .await
+                    {
+                        RequestBodyAction::ShortCircuit(mut resp) => {
+                            ctx.annotations.mark_short_circuited("");
+                            self.notify_short_circuit(ctx, req, &mut resp);
                             return RequestAction::ShortCircuit(resp);
                         }
-                        RequestBodyAction::Drop => return RequestAction::Drop,
+                        RequestBodyAction::Drop => {
+                            ctx.annotations.mark_short_circuited("drop");
+                            self.notify_dropped(ctx, req);
+                            return RequestAction::Drop;
+                        }
                         RequestBodyAction::Mutated | RequestBodyAction::Continue => {}
                     }
                 }
                 if !self.observers.is_empty() {
-                    let mut snapshot = req.clone();
+                    let mut req_snapshot = req.clone();
+                    let mut body_snapshot = body.clone();
                     for observer in &self.observers {
-                        let _ = observer.on_request(ctx, &mut snapshot).await;
+                        let _ = observer.on_request(ctx, &mut req_snapshot).await;
+                        let _ = observer
+                            .on_request_body(ctx, &mut req_snapshot, &mut body_snapshot)
+                            .await;
                     }
                 }
                 return RequestAction::ReplaceBody(body);

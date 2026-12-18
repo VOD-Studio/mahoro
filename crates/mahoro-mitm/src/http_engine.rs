@@ -596,6 +596,7 @@ async fn handle_request(
         started_at,
         annotations: RequestAnnotations::new(),
     };
+    req_ctx.annotations.set_original_uri(original_uri.clone());
 
     let client_upgrade = (!state.downstream_h2 && is_websocket_upgrade(&head_req))
         .then(|| hyper::upgrade::on(&mut head_req));
