@@ -60,6 +60,8 @@ impl From<&RawConfig> for HttpSettings {
 pub(crate) struct HttpResource {
     request: HttpRequest,
     source_url: String,
+    #[cfg(feature = "embed")]
+    provider_name: String,
     pub(crate) file: ResourceFile,
     interval: Duration,
     refresh_attempts: AtomicU32,
@@ -84,6 +86,65 @@ enum RequestKind {
 enum Fetch {
     Unchanged,
     Content { bytes: Vec<u8>, etag: String },
+}
+
+pub(crate) struct Prepared<T> {
+    pub(crate) content: T,
+    pub(crate) hash: [u8; 32],
+    pub(crate) file: super::StagedFile,
+}
+
+impl<T> Prepared<T> {
+    fn stage(
+        file: &ResourceFile,
+        bytes: &[u8],
+        hash: [u8; 32],
+        parse: impl FnOnce(&[u8]) -> Result<T, String>,
+    ) -> Result<Self, RefreshError> {
+        let content = parse(bytes).map_err(RefreshError::Invalid)?;
+        let file = file.stage(bytes).map_err(RefreshError::Save)?;
+        Ok(Self {
+            content,
+            hash,
+            file,
+        })
+    }
+}
+
+#[cfg(feature = "embed")]
+pub(crate) async fn prepare_replacement<T: Send + 'static>(
+    file: &ResourceFile,
+    bytes: Vec<u8>,
+    previous: Option<[u8; 32]>,
+    parse: impl FnOnce(&[u8]) -> Result<T, String> + Send + 'static,
+) -> Result<Option<Prepared<T>>, String> {
+    let file = file.clone();
+    // 即使运行中的内容没变，也要能用手动导入修复已丢失或损坏的缓存。
+    let update = tokio::task::spawn_blocking(move || {
+        let hash = Sha256::digest(&bytes).into();
+        Prepared::stage(&file, &bytes, hash, |bytes| {
+            (previous != Some(hash)).then(|| parse(bytes)).transpose()
+        })
+        .map_err(RefreshError::message)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let Prepared {
+        content,
+        hash,
+        file,
+    } = update;
+    match content {
+        Some(content) => Ok(Some(Prepared {
+            content,
+            hash,
+            file,
+        })),
+        None => {
+            file.commit()?;
+            Ok(None)
+        }
+    }
 }
 
 enum RefreshError {
@@ -115,6 +176,8 @@ impl HttpResource {
                 kind: RequestKind::Resource,
             },
             source_url: source_url.to_owned(),
+            #[cfg(feature = "embed")]
+            provider_name: String::new(),
             file,
             interval: Duration::ZERO,
             refresh_attempts: AtomicU32::new(0),
@@ -131,6 +194,7 @@ impl HttpResource {
         decoder: &StructureDecoder<'_>,
         home: &Path,
         category: &str,
+        _name: &str,
     ) -> Result<Self, String> {
         let get = |key| {
             decoder
@@ -190,10 +254,54 @@ impl HttpResource {
                 kind: RequestKind::Resource,
             },
             source_url,
+            #[cfg(feature = "embed")]
+            provider_name: _name.to_owned(),
             file: ResourceFile::new(home, &path)?,
             interval: Duration::from_secs(u64::try_from(interval).unwrap_or(0)),
             refresh_attempts: AtomicU32::new(0),
         })
+    }
+
+    #[cfg(feature = "embed")]
+    pub(crate) fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    #[cfg(feature = "embed")]
+    pub(crate) fn check_limit(&self, bytes: &[u8]) -> Result<(), String> {
+        ensure_download_limit(bytes, self.request.limit)
+    }
+
+    #[cfg(feature = "embed")]
+    pub(crate) fn source_key(&self, settings: &HttpSettings) -> String {
+        // 请求头按名称排序，保留同名值的先后顺序。每个字段带长度，凭据只进入摘要。
+        let mut digest = Sha256::new();
+        let mut add = |field: &[u8]| {
+            digest.update((field.len() as u64).to_be_bytes());
+            digest.update(field);
+        };
+        add(self.provider_name.as_bytes());
+        add(self.source_url.as_bytes());
+        add(self.file.path().as_os_str().as_encoded_bytes());
+        add(self.request.proxy.as_bytes());
+        let headers = &self.request.headers;
+        add(headers
+            .get(header::USER_AGENT)
+            .filter(|v| !v.is_empty())
+            .map_or(settings.agent.as_bytes(), HeaderValue::as_bytes));
+        let mut names: Vec<_> = headers.keys().collect();
+        names.sort_unstable_by_key(|name| name.as_str());
+        for name in names {
+            for value in headers.get_all(name) {
+                add(name.as_str().as_bytes());
+                add(value.as_bytes());
+            }
+        }
+        format!("embed:{}", hex::encode(digest.finalize()))
+    }
+
+    pub(crate) fn reset_backoff(&self) {
+        self.refresh_attempts.store(0, Ordering::Relaxed);
     }
 
     pub(crate) fn initial_refresh_delay(
@@ -201,15 +309,24 @@ impl HttpResource {
         updated_at: Option<DateTime<FixedOffset>>,
     ) -> Option<(Duration, bool)> {
         let delay = self.next_refresh_delay()?;
+        // 后台初始化已尝试过一次的缺失或过期缓存，直接进入退避，不能立即再拉。
+        if cfg!(feature = "embed") && self.refresh_attempts.load(Ordering::Relaxed) != 0 {
+            return Some((delay, false));
+        }
         let elapsed = updated_at.map(|updated_at| {
             Local::now()
                 .signed_duration_since(updated_at)
                 .to_std()
                 .unwrap_or_default()
         });
-        let remaining = elapsed.map_or(Duration::ZERO, |elapsed| {
-            self.interval.saturating_sub(elapsed)
-        });
+        let remaining = elapsed.map_or(
+            if cfg!(feature = "embed") {
+                delay
+            } else {
+                Duration::ZERO
+            },
+            |elapsed| self.interval.saturating_sub(elapsed),
+        );
         Some((
             remaining.min(delay),
             elapsed.is_some_and(|elapsed| elapsed > self.interval),
@@ -235,7 +352,7 @@ impl HttpResource {
         hash: Option<[u8; 32]>,
         parse: impl FnOnce(&[u8]) -> Result<T, String> + Send + 'static,
         on_response: impl Fn(&HeaderMap) + Send + Sync,
-    ) -> Result<Option<(T, [u8; 32])>, String> {
+    ) -> Result<Option<Prepared<T>>, String> {
         let result = self
             .refresh_file(tunnel, settings, hash, parse, on_response)
             .await;
@@ -245,7 +362,7 @@ impl HttpResource {
                 self.refresh_attempts.fetch_add(1, Ordering::Relaxed);
             }
             Ok(_) | Err(RefreshError::Save(_)) => {
-                self.refresh_attempts.store(0, Ordering::Relaxed);
+                self.reset_backoff();
             }
         }
         result.map_err(RefreshError::message)
@@ -268,7 +385,13 @@ impl HttpResource {
         .map_err(|error| error.to_string())?;
         self.refresh_file(Some(tunnel), settings, hash, validate, |_| {})
             .await
-            .map(|updated| updated.is_some())
+            .and_then(|updated| {
+                let Some(update) = updated else {
+                    return Ok(false);
+                };
+                update.file.commit().map_err(RefreshError::Save)?;
+                Ok(true)
+            })
             .map_err(|error| match error {
                 RefreshError::Download(error) => {
                     format!("can't download {label} database file: {error}")
@@ -285,12 +408,17 @@ impl HttpResource {
         hash: Option<[u8; 32]>,
         parse: impl FnOnce(&[u8]) -> Result<T, String> + Send + 'static,
         on_response: impl Fn(&HeaderMap) + Send + Sync,
-    ) -> Result<Option<(T, [u8; 32])>, RefreshError> {
+    ) -> Result<Option<Prepared<T>>, RefreshError> {
         let cache = tunnel
             .and_then(|tunnel| tunnel.cache())
             .filter(|_| settings.use_etag);
-        let stored =
-            cache.and_then(|cache| cache.get_etag_with_hash(&self.source_url).ok().flatten());
+        #[cfg(feature = "embed")]
+        let key = cache.map(|_| self.source_key(settings));
+        #[cfg(not(feature = "embed"))]
+        let key = cache.map(|_| self.source_url.clone());
+        let stored = cache
+            .zip(key.as_deref())
+            .and_then(|(cache, key)| cache.get_etag_with_hash(key).ok().flatten());
         let etag = stored
             .as_ref()
             .filter(|stored| Some(stored.hash) == hash && !stored.etag.is_empty())
@@ -323,11 +451,21 @@ impl HttpResource {
             }
             return Ok(None);
         };
-        let cache = cache.cloned();
-        let source_url = self.source_url.clone();
+        let cache = cache.cloned().zip(key);
         tokio::task::spawn_blocking(move || {
             let new_hash = Sha256::digest(&bytes).into();
-            if let Some(cache) = cache {
+            if geo_update && bytes.is_empty() {
+                return Err(RefreshError::Download("no data".to_owned()));
+            }
+            let update = if Some(new_hash) == hash {
+                if !geo_update {
+                    file.touch();
+                }
+                None
+            } else {
+                Some(Prepared::stage(&file, &bytes, new_hash, parse)?)
+            };
+            if let Some((cache, source_url)) = cache {
                 let value = EtagWithHash {
                     hash: new_hash,
                     etag,
@@ -340,18 +478,7 @@ impl HttpResource {
                     );
                 }
             }
-            if Some(new_hash) == hash {
-                if !geo_update {
-                    file.touch();
-                }
-                return Ok(None);
-            }
-            if geo_update && bytes.is_empty() {
-                return Err(RefreshError::Download("no data".to_owned()));
-            }
-            let content = parse(&bytes).map_err(RefreshError::Invalid)?;
-            file.write(&bytes).map_err(RefreshError::Save)?;
-            Ok(Some((content, new_hash)))
+            Ok(update)
         })
         .await
         .map_err(|error| RefreshError::Save(error.to_string()))?

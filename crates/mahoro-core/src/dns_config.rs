@@ -198,7 +198,7 @@ impl Geodata {
             HttpResource::for_geodata(url, file)?
         };
         let matcher = settings.matcher;
-        resource
+        let Some(update) = resource
             .refresh(
                 tunnel,
                 &settings.http,
@@ -207,7 +207,11 @@ impl Geodata {
                 |_| {},
             )
             .await
-            .map_err(|error| format!("can't download {}: {error}", path.display()))?;
+            .map_err(|error| format!("can't download {}: {error}", path.display()))?
+        else {
+            return Ok(false);
+        };
+        update.file.commit()?;
         Ok(true)
     }
 }
@@ -228,6 +232,39 @@ fn policy_selector(key: &str) -> (PolicySelector, &str) {
         }
         _ => (PolicySelector::Domain, key),
     }
+}
+
+#[cfg(feature = "embed")]
+pub(crate) fn dns_rule_providers(dns: &RawDns) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    if !dns.enable {
+        return names;
+    }
+    let filter = dns.uses_fake_ip();
+    for key in dns
+        .nameserver_policy
+        .keys()
+        .chain(dns.proxy_server_nameserver_policy.keys())
+        .chain(
+            dns.fake_ip_filter
+                .iter()
+                .filter(|_| filter && !dns.fake_ip_uses_rules()),
+        )
+    {
+        if let (PolicySelector::RuleSet, list) = policy_selector(key) {
+            let list = list.split_once(':').map_or(list, |(list, _)| list);
+            names.extend(list.split(',').map(str::to_owned));
+        }
+    }
+    if filter && dns.fake_ip_uses_rules() {
+        for line in &dns.fake_ip_filter {
+            let (kind, payload, _, _) = parse_rule_payload(line, true);
+            if kind == "RULE-SET" {
+                names.insert(payload);
+            }
+        }
+    }
+    names
 }
 
 pub(crate) fn required_geodata(

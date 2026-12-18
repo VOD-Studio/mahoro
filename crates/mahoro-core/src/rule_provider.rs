@@ -21,7 +21,7 @@ use tokio::sync::watch;
 use crate::geo_rules::GeoRuleLists;
 use crate::geo_runtime::GeoRuntime;
 use crate::resource::bundle::BundleEntry;
-use crate::resource::http::{HttpResource, HttpSettings};
+use crate::resource::http::{HttpResource, Prepared};
 use crate::resource::{ResourceFile, WatchedProvider};
 use crate::tunnel::Tunnel;
 use mahoro_outbound::adapter::BoxFuture;
@@ -36,9 +36,9 @@ pub struct RuleProvider {
     bundle: Option<BundleEntry>,
     update_lock: tokio::sync::Mutex<()>,
     payload: Vec<String>,
-    geo: Arc<GeoRuntime>,
+    geo: Option<Arc<GeoRuntime>>,
     state: RwLock<ProviderState>,
-    updates: watch::Sender<()>,
+    updates: RwLock<watch::Sender<()>>,
 }
 
 enum Source {
@@ -97,7 +97,7 @@ impl RuleProvider {
             "inline" => Source::Inline,
             "file" => Source::File(ResourceFile::new(home, Path::new(&get("path")?))?),
             "http" => Source::Http(Box::new(HttpResource::from_config(
-                &decoder, home, "rules",
+                &decoder, home, "rules", name,
             )?)),
             vehicle => return Err(format!("unsupported vehicle type: {vehicle}")),
         };
@@ -126,8 +126,8 @@ impl RuleProvider {
             source,
             bundle,
             payload,
-            geo,
-            updates,
+            geo: (behavior == RuleBehavior::Classical).then_some(geo),
+            updates: RwLock::new(updates),
             update_lock: tokio::sync::Mutex::new(()),
             state: RwLock::new(ProviderState {
                 rules: Arc::new(rules),
@@ -172,6 +172,8 @@ impl RuleProvider {
         };
         let prepared = self
             .geo
+            .as_ref()
+            .expect("classical rule provider")
             .prepare_provider(&self.name, ProviderRules::Classical(rules.clone()), false)
             .await?;
         self.state
@@ -215,17 +217,74 @@ impl RuleProvider {
         }
     }
 
-    pub(crate) async fn update(
-        &self,
-        tunnel: &Arc<Tunnel>,
-        settings: &HttpSettings,
-    ) -> Result<bool, String> {
+    pub async fn update_with_changed(&self, tunnel: &Arc<Tunnel>) -> Result<bool, String> {
         match &self.source {
             Source::Http(http) => {
                 let _update = self.update_lock.lock().await;
-                self.fetch(http, tunnel, settings).await
+                self.fetch(http, tunnel).await
             }
             _ => self.update_local().await,
+        }
+    }
+
+    #[cfg(feature = "embed")]
+    pub fn interval(&self) -> Duration {
+        self.http_resource()
+            .map_or(Duration::ZERO, HttpResource::interval)
+    }
+
+    #[cfg(feature = "embed")]
+    pub async fn replace_from_bytes(&self, bytes: Vec<u8>) -> Result<bool, String> {
+        let file = match &self.source {
+            Source::File(file) => file,
+            Source::Http(http) => {
+                http.check_limit(&bytes)?;
+                &http.file
+            }
+            Source::Inline => return Err("provider has no replaceable file".to_owned()),
+        };
+        let _update = self.update_lock.lock().await;
+        let (behavior, format) = (self.behavior, self.format);
+        let candidate =
+            crate::resource::http::prepare_replacement(file, bytes, self.hash(), move |bytes| {
+                parse_rules(bytes, behavior, format)
+            })
+            .await?;
+        let changed = self.install(candidate).await?;
+        if let Some(http) = self.http_resource() {
+            http.reset_backoff();
+        }
+        Ok(changed)
+    }
+
+    fn hash(&self) -> Option<[u8; 32]> {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hash
+    }
+
+    #[cfg(feature = "embed")]
+    pub(crate) fn reusable(&self) -> bool {
+        // 回退 payload 不代表文件已经成功加载；Classical 可能持有旧配置的 Geo 数据。
+        if self.behavior == RuleBehavior::Classical || matches!(self.source, Source::Inline) {
+            return false;
+        }
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.hash.is_some() && state.rules.count() > 0
+    }
+
+    #[cfg(feature = "embed")]
+    pub(crate) fn bind_updates(&self, updates: &watch::Sender<()>) {
+        let mut current = self
+            .updates
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !current.same_channel(updates) {
+            *current = updates.clone();
         }
     }
 
@@ -239,22 +298,36 @@ impl RuleProvider {
         Ok(false)
     }
 
-    pub(crate) async fn initialize(
-        &self,
-        tunnel: &Arc<Tunnel>,
-        settings: &HttpSettings,
-    ) -> Result<(), String> {
+    pub(crate) async fn initialize_local(&self) -> Result<(), String> {
         let _update = self.update_lock.lock().await;
+        if self.hash().is_some() {
+            return Ok(());
+        }
         match &self.source {
             Source::Inline => Ok(()),
             Source::File(file) => self.read_file(file, true).await.map(|_| ()),
             Source::Http(http) => {
-                if self.read_file(&http.file, true).await.is_ok() {
-                    return Ok(());
-                }
-                self.fetch(http, tunnel, settings).await.map(|_| ())
+                let _ = self.read_file(&http.file, true).await;
+                Ok(())
             }
         }
+    }
+
+    pub(crate) fn pending_http(&self) -> bool {
+        matches!(self.source, Source::Http(_))
+            && (self.hash().is_none()
+                || cfg!(feature = "embed")
+                    && self.initial_refresh_delay().is_some_and(|(_, stale)| stale))
+    }
+
+    pub(crate) async fn initialize_http(&self, tunnel: &Arc<Tunnel>) -> Result<(), String> {
+        let _update = self.update_lock.lock().await;
+        if let Source::Http(http) = &self.source
+            && self.pending_http()
+        {
+            self.fetch(http, tunnel).await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn initial_refresh_delay(&self) -> Option<(Duration, bool)> {
@@ -284,47 +357,62 @@ impl RuleProvider {
             .updated_at = Local::now().fixed_offset();
     }
 
-    async fn fetch(
-        &self,
-        http: &HttpResource,
-        tunnel: &Arc<Tunnel>,
-        settings: &HttpSettings,
-    ) -> Result<bool, String> {
-        let hash = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .hash;
-        let behavior = self.behavior;
-        let format = self.format;
-        let content = http
+    async fn fetch(&self, http: &HttpResource, tunnel: &Arc<Tunnel>) -> Result<bool, String> {
+        let (behavior, format) = (self.behavior, self.format);
+        let update = http
             .refresh(
                 Some(tunnel),
-                settings,
-                hash,
-                move |bytes| {
-                    ProviderRules::parse(bytes, behavior, format).map_err(|error| error.to_string())
-                },
+                &tunnel.provider_http,
+                self.hash(),
+                move |bytes| parse_rules(bytes, behavior, format),
                 |_| {},
             )
             .await?;
+        self.install(update).await
+    }
 
-        if let Some((rules, new_hash)) = content {
-            let rules = self.geo.prepare_provider(&self.name, rules, true).await?;
-            *self
-                .state
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = ProviderState {
-                rules: Arc::new(rules),
-                hash: Some(new_hash),
-                updated_at: Local::now().fixed_offset(),
-            };
-            self.updates.send_replace(());
-            Ok(true)
-        } else {
+    async fn install(&self, update: Option<Prepared<ProviderRules>>) -> Result<bool, String> {
+        let Some(update) = update else {
             self.mark_updated();
-            Ok(false)
+            return Ok(false);
+        };
+        self.publish(update.content, update.hash, Some(update.file), None)
+            .await?;
+        Ok(true)
+    }
+
+    async fn publish(
+        &self,
+        rules: ProviderRules,
+        hash: [u8; 32],
+        staged: Option<crate::resource::StagedFile>,
+        modified: Option<DateTime<FixedOffset>>,
+    ) -> Result<(), String> {
+        let rules = if let Some(geo) = &self.geo {
+            let rules = geo.prepare_provider(&self.name, rules, true).await?;
+            if cfg!(feature = "embed") && rules.count() == 0 {
+                return Err("rule provider contains no usable rules".to_owned());
+            }
+            rules
+        } else {
+            rules
+        };
+        if let Some(file) = staged {
+            file.commit()?;
         }
+        *self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ProviderState {
+            rules: Arc::new(rules),
+            hash: Some(hash),
+            updated_at: modified.unwrap_or_else(|| Local::now().fixed_offset()),
+        };
+        self.updates
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .send_replace(());
+        Ok(())
     }
 
     fn file_path(&self) -> Option<&Path> {
@@ -339,19 +427,14 @@ impl RuleProvider {
         let bundle = self.bundle.as_ref().filter(|_| initial).cloned();
         let behavior = self.behavior;
         let format = self.format;
-        let previous = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .hash;
-        let (rules, hash, modified) = tokio::task::spawn_blocking(move || {
+        let previous = self.hash();
+        let (rules, hash, modified, staged) = tokio::task::spawn_blocking(move || {
             let parse = |bytes: &[u8], modified| {
                 let hash = Sha256::digest(bytes).into();
                 let rules = (Some(hash) != previous)
-                    .then(|| ProviderRules::parse(bytes, behavior, format))
-                    .transpose()
-                    .map_err(|error| error.to_string())?;
-                Ok::<_, String>((rules, hash, modified))
+                    .then(|| parse_rules(bytes, behavior, format))
+                    .transpose()?;
+                Ok::<_, String>((rules, hash, modified, None))
             };
             let local = file
                 .read()
@@ -361,9 +444,8 @@ impl RuleProvider {
             };
             let extract = || {
                 let (bytes, modified) = bundle.read()?;
-                let parsed = parse(&bytes, modified)?;
-                file.write(&bytes)?;
-                Ok::<_, String>(parsed)
+                let (rules, hash, modified, _) = parse(&bytes, modified)?;
+                Ok::<_, String>((rules, hash, modified, Some(file.stage(&bytes)?)))
             };
             match extract() {
                 Ok(parsed) => Ok(parsed),
@@ -384,16 +466,7 @@ impl RuleProvider {
         }
         .fixed_offset();
         if let Some(rules) = rules {
-            let rules = self.geo.prepare_provider(&self.name, rules, true).await?;
-            *self
-                .state
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = ProviderState {
-                rules: Arc::new(rules),
-                hash: Some(hash),
-                updated_at,
-            };
-            self.updates.send_replace(());
+            self.publish(rules, hash, staged, Some(updated_at)).await?;
             Ok(true)
         } else {
             self.state
@@ -433,6 +506,18 @@ impl RuleProvider {
     }
 }
 
+fn parse_rules(
+    bytes: &[u8],
+    behavior: RuleBehavior,
+    format: RuleFormat,
+) -> Result<ProviderRules, String> {
+    let rules = ProviderRules::parse(bytes, behavior, format).map_err(|error| error.to_string())?;
+    if cfg!(feature = "embed") && rules.count() == 0 {
+        return Err("rule provider contains no usable rules".to_owned());
+    }
+    Ok(rules)
+}
+
 impl DomainMatcher for RuleProvider {
     fn apply_domain(&self, domain: &str) -> bool {
         let mut metadata = Metadata {
@@ -442,7 +527,11 @@ impl DomainMatcher for RuleProvider {
         self.matches(
             &mut metadata,
             &mut RuleMatchHelper {
-                match_geosite: Some(&|list, domain| self.geo.sites.matches(list, domain)),
+                match_geosite: Some(&|list, domain| {
+                    self.geo
+                        .as_ref()
+                        .is_some_and(|geo| geo.sites.matches(list, domain))
+                }),
                 ..Default::default()
             },
         )

@@ -1,0 +1,206 @@
+use std::sync::Arc;
+
+use super::Tunnel;
+use crate::proxy_provider::ProxyProvider;
+use crate::resource::{PROVIDER_LOAD_CONCURRENCY, load_providers};
+use crate::rule_provider::RuleProvider;
+
+const REMOTE_LIMIT: usize = if cfg!(feature = "embed") && PROVIDER_LOAD_CONCURRENCY > 8 {
+    8
+} else {
+    PROVIDER_LOAD_CONCURRENCY
+};
+
+#[cfg(feature = "embed")]
+pub(super) fn rule_load_order(
+    raw: &crate::config::RawConfig,
+    providers: &crate::rule_provider::RuleProviders,
+    rules: &[mahoro_rules::rule::RuleRef],
+) -> Vec<usize> {
+    let mut pending: Vec<_> = providers
+        .values()
+        .enumerate()
+        .filter_map(|(index, provider)| {
+            (provider.vehicle() == mahoro_outbound::provider::VehicleType::Http).then_some(index)
+        })
+        .collect();
+    if pending.len() < 2 {
+        return pending;
+    }
+    let dns = crate::dns_config::dns_rule_providers(&raw.dns);
+    let mut order = vec![usize::MAX; providers.len()];
+    for name in dns {
+        if let Some(index) = providers.get_index_of(&name) {
+            order[index] = 0;
+        }
+    }
+    // DNS 依赖优先，再按分流规则首次引用排序；未引用的集合按名称稳定排序。
+    for (rank, name) in rules
+        .iter()
+        .flat_map(|rule| rule.provider_names())
+        .enumerate()
+    {
+        if let Some(index) = providers.get_index_of(&name)
+            && order[index] == usize::MAX
+        {
+            order[index] = rank + 1;
+        }
+    }
+    pending.sort_unstable_by_key(|&index| (order[index], providers.get_index(index).unwrap().0));
+    pending
+}
+
+impl Tunnel {
+    /// 嵌入模式下，此调用是代次交接点。返回时本地数据已可用，远端缺失项由本代后台任务补齐。
+    pub async fn initialize_providers(self: &Arc<Self>) {
+        self.provider_tasks
+            .initialize(|| Box::pin(self.start_providers()))
+            .await;
+    }
+
+    async fn start_providers(self: &Arc<Self>) {
+        #[cfg(feature = "embed")]
+        if let Some(previous) = self.previous_providers.upgrade() {
+            previous.shutdown().await;
+        }
+        self.prepare_rule_provider_payloads().await;
+        let local = (0..self.proxy_providers.len()).map(|index| {
+            let tunnel = self.clone();
+            async move {
+                let provider = &tunnel.proxy_providers[index];
+                if let Err(error) = provider.initialize_local(&tunnel).await {
+                    eprintln!("initialize proxy provider {}: {error}", provider.name());
+                }
+            }
+        });
+        load_providers("proxy", PROVIDER_LOAD_CONCURRENCY, local).await;
+        if let Err(error) = self
+            .provider_tasks
+            .watch(self.proxy_providers.values(), self.proxy_dialer.clone())
+        {
+            eprintln!("watch proxy providers: {error}");
+        }
+        let mut pending = Vec::new();
+        for provider in self.proxy_providers.values() {
+            if provider.pending_http() {
+                pending.push(provider.clone());
+            } else {
+                self.schedule_proxy(provider);
+            }
+        }
+        #[cfg(not(feature = "embed"))]
+        self.load_remote_proxies(pending).await;
+
+        let local = (0..self.rule_providers.len()).map(|index| {
+            let tunnel = self.clone();
+            async move {
+                let (name, provider) = tunnel.rule_providers.get_index(index).unwrap();
+                #[cfg(feature = "embed")]
+                provider.bind_updates(&tunnel.rule_provider_updates);
+                if let Err(error) = provider.initialize_local().await {
+                    eprintln!("initialize rule provider {name}: {error}");
+                }
+            }
+        });
+        load_providers("rule", PROVIDER_LOAD_CONCURRENCY, local).await;
+        if let Err(error) = self
+            .provider_tasks
+            .watch(self.rule_providers.values(), self.proxy_dialer.clone())
+        {
+            eprintln!("watch rule providers: {error}");
+        }
+        #[cfg(feature = "embed")]
+        let indices = self.rule_load_order.iter().copied();
+        #[cfg(not(feature = "embed"))]
+        let indices = 0..self.rule_providers.len();
+        let rules: Vec<_> = indices
+            .filter(|&index| {
+                let (name, provider) = self.rule_providers.get_index(index).unwrap();
+                if provider.pending_http() {
+                    true
+                } else {
+                    self.schedule_rule(name, provider);
+                    false
+                }
+            })
+            .collect();
+        #[cfg(feature = "embed")]
+        {
+            if !pending.is_empty() || !rules.is_empty() {
+                let tunnel = self.clone();
+                self.provider_tasks.spawn(async move {
+                    // 规则集的下载出口可能引用刚拉取的代理集合。
+                    tunnel.load_remote_proxies(pending).await;
+                    tunnel.load_remote_rules(rules).await;
+                });
+            }
+        }
+        #[cfg(not(feature = "embed"))]
+        self.load_remote_rules(rules).await;
+    }
+
+    async fn load_remote_proxies(self: &Arc<Self>, pending: Vec<Arc<ProxyProvider>>) {
+        let jobs = pending.into_iter().map(|provider| {
+            let tunnel = self.clone();
+            async move {
+                if let Err(error) = provider
+                    .initialize_http(&tunnel, &tunnel.provider_http)
+                    .await
+                {
+                    log_remote_error("proxy", provider.name(), &error);
+                }
+                tunnel.schedule_proxy(&provider);
+            }
+        });
+        load_providers("HTTP proxy", REMOTE_LIMIT, jobs).await;
+    }
+
+    async fn load_remote_rules(self: &Arc<Self>, indices: Vec<usize>) {
+        let jobs = indices.into_iter().map(|index| {
+            let tunnel = self.clone();
+            async move {
+                let (name, provider) = tunnel.rule_providers.get_index(index).unwrap();
+                if let Err(error) = provider.initialize_http(&tunnel).await {
+                    log_remote_error("rule", name, &error);
+                }
+                tunnel.schedule_rule(name, provider);
+            }
+        });
+        load_providers("HTTP rule", REMOTE_LIMIT, jobs).await;
+    }
+
+    fn schedule_proxy(self: &Arc<Self>, provider: &Arc<ProxyProvider>) {
+        if let Some(interval) = provider.health_interval() {
+            self.schedule_proxy_health_check(provider, interval);
+        }
+        if let Some(delay) = provider.initial_refresh_delay() {
+            self.schedule_provider_refresh(
+                provider,
+                delay,
+                provider.name().to_owned(),
+                ProxyProvider::next_refresh_delay,
+                |tunnel, provider| Box::pin(provider.update_with_changed(tunnel)),
+            );
+        }
+    }
+
+    fn schedule_rule(self: &Arc<Self>, name: &str, provider: &Arc<RuleProvider>) {
+        if let Some(delay) = provider.initial_refresh_delay() {
+            self.schedule_provider_refresh(
+                provider,
+                delay,
+                name.to_owned(),
+                RuleProvider::next_refresh_delay,
+                |tunnel, provider| Box::pin(provider.update_with_changed(tunnel)),
+            );
+        }
+    }
+}
+
+fn log_remote_error(kind: &str, name: &str, error: &str) {
+    if cfg!(feature = "embed") {
+        eprintln!("initialize HTTP {kind} provider failed");
+    } else {
+        eprintln!("initialize {kind} provider {name}: {error}");
+    }
+}

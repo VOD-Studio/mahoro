@@ -3,6 +3,7 @@
 pub(crate) mod bundle;
 pub(crate) mod http;
 
+use futures_util::{FutureExt, StreamExt, stream};
 use mahoro_common::constant::LogLevel;
 use mahoro_common::safe_path::SafePath;
 use mahoro_outbound::adapter::BoxFuture;
@@ -17,7 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::dial_proxy::{RuntimeProxyDialer, runtime_log};
 
@@ -39,19 +41,106 @@ pub(crate) async fn load_providers(
     limit: usize,
     jobs: impl IntoIterator<Item = impl Future<Output = ()> + Send + 'static>,
 ) {
-    let mut loading = JoinSet::new();
-    for job in jobs {
-        if loading.len() == limit
-            && let Some(Err(error)) = loading.join_next().await
-        {
-            eprintln!("initialize {phase} provider task: {error}");
-        }
-        loading.spawn(job);
+    // 取消整个加载阶段时同步释放在途 HTTP，不能让脱离父任务的下载稍后覆盖新配置。
+    stream::iter(jobs)
+        .for_each_concurrent(limit, |job| async move {
+            if std::panic::AssertUnwindSafe(job)
+                .catch_unwind()
+                .await
+                .is_err()
+            {
+                eprintln!("initialize {phase} provider task panicked");
+            }
+        })
+        .await;
+}
+
+/// 每个运行代次独占的下载、定时刷新、健康检查与文件监听任务。
+#[derive(Default)]
+pub(crate) struct ProviderRuntime {
+    gate: Mutex<()>,
+    tasks: TaskTracker,
+    stop: CancellationToken,
+    initialized: tokio::sync::OnceCell<()>,
+}
+
+impl ProviderRuntime {
+    fn register(&self) -> Option<tokio_util::task::task_tracker::TaskTrackerToken> {
+        let _gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (!self.tasks.is_closed()).then(|| self.tasks.token())
     }
-    while let Some(result) = loading.join_next().await {
-        if let Err(error) = result {
-            eprintln!("initialize {phase} provider task: {error}");
+
+    pub(crate) async fn initialize<'a>(&self, work: impl FnOnce() -> BoxFuture<'a, ()> + Send) {
+        let Some(_ticket) = self.register() else {
+            return;
+        };
+        self.initialized
+            .get_or_init(|| async {
+                // 初始化包含 Geo 与 HTTP 状态机；只在取得初始化权后构造一次，避免并发等待者栈溢出。
+                self.stop.run_until_cancelled(work()).await;
+            })
+            .await;
+    }
+
+    pub(crate) fn spawn(&self, job: impl Future<Output = ()> + Send + 'static) {
+        let Some(ticket) = self.register() else {
+            return;
+        };
+        let stop = self.stop.clone();
+        tokio::spawn(async move {
+            let _ticket = ticket;
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => {}
+                () = job => {}
+            }
+        });
+    }
+
+    pub(crate) fn stop(&self) {
+        {
+            let _gate = self
+                .gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.tasks.close();
         }
+        self.stop.cancel();
+    }
+
+    #[cfg(feature = "embed")]
+    pub(crate) async fn shutdown(&self) {
+        self.stop();
+        self.tasks.wait().await;
+    }
+
+    #[cfg(feature = "embed")]
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.tasks.is_closed()
+    }
+}
+
+impl Drop for ProviderRuntime {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+pub(crate) struct StagedFile {
+    temporary: tempfile::NamedTempFile,
+    target: PathBuf,
+}
+
+impl StagedFile {
+    // 校验、写入和 fsync 都在后台完成；最终重命名与内存发布之间没有 await。
+    pub(crate) fn commit(self) -> Result<(), String> {
+        self.temporary
+            .persist(self.target)
+            .map_err(|error| error.error.to_string())?;
+        Ok(())
     }
 }
 
@@ -96,7 +185,7 @@ impl ResourceFile {
         Ok((bytes, modified))
     }
 
-    pub(crate) fn write(&self, bytes: &[u8]) -> Result<(), String> {
+    pub(crate) fn stage(&self, bytes: &[u8]) -> Result<StagedFile, String> {
         let path = self.checked_path()?;
         let parent = path
             .parent()
@@ -137,10 +226,10 @@ impl ResourceFile {
             .as_file()
             .sync_all()
             .map_err(|error| error.to_string())?;
-        temporary
-            .persist(&path)
-            .map_err(|error| error.error.to_string())?;
-        Ok(())
+        Ok(StagedFile {
+            temporary,
+            target: path,
+        })
     }
 
     pub(crate) fn touch(&self) {
@@ -187,22 +276,12 @@ pub(crate) fn report_update(logger: &RuntimeProxyDialer, name: &str, result: Res
     }
 }
 
-pub(crate) struct ProviderFileWatcher {
-    _watcher: RecommendedWatcher,
-    task: JoinHandle<()>,
-}
-
-impl Drop for ProviderFileWatcher {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl ProviderFileWatcher {
-    pub(crate) fn start<'a, P: WatchedProvider>(
+impl ProviderRuntime {
+    pub(crate) fn watch<'a, P: WatchedProvider>(
+        &self,
         providers: impl IntoIterator<Item = &'a Arc<P>>,
         logger: Arc<RuntimeProxyDialer>,
-    ) -> Result<Option<Self>, notify::Error> {
+    ) -> Result<(), notify::Error> {
         let mut files: HashMap<PathBuf, Vec<_>> = HashMap::new();
         for provider in providers {
             if let Some(path) = provider.file_path() {
@@ -213,7 +292,7 @@ impl ProviderFileWatcher {
             }
         }
         if files.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
         let parents: HashSet<_> = files
             .keys()
@@ -224,7 +303,7 @@ impl ProviderFileWatcher {
         let (wake, mut events) = mpsc::channel(1);
         let queue = pending.clone();
         let watched_files = files.clone();
-        let mut watcher =
+        let mut watcher: RecommendedWatcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
                 let Ok(event) = event else { return };
                 if event.kind.is_access() {
@@ -248,7 +327,8 @@ impl ProviderFileWatcher {
                 eprintln!("watch provider directory {}: {error}", parent.display());
             }
         }
-        let task = tokio::spawn(async move {
+        self.spawn(async move {
+            let _watcher = watcher;
             while events.recv().await.is_some() {
                 // Coalesce the create/write/rename events emitted by a single file save.
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -270,10 +350,7 @@ impl ProviderFileWatcher {
                 }
             }
         });
-        Ok(Some(Self {
-            _watcher: watcher,
-            task,
-        }))
+        Ok(())
     }
 }
 

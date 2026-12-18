@@ -49,10 +49,14 @@ pub struct ProxyProvider {
     source: Source,
     state: RwLock<ProxyProviderSnapshot>,
     resource_lock: tokio::sync::Mutex<()>,
+    #[cfg(feature = "embed")]
+    subscription_updates: watch::Sender<()>,
     health: HealthSettings,
     extra_health: RwLock<ExtraHealth>,
     activity: Arc<ProviderActivity>,
     health_check: Single<()>,
+    #[cfg(feature = "embed")]
+    embedded_health: EmbeddedHealth,
     health_updates: watch::Sender<()>,
 }
 
@@ -75,6 +79,36 @@ pub struct ProxyProviderSnapshot {
     pub updated_at: DateTime<FixedOffset>,
     pub subscription_info: Option<SubscriptionInfo>,
     hash: Option<[u8; 32]>,
+}
+
+const HEALTH_CONCURRENCY: usize = 10;
+
+/// 仅自动检查完成时发布。订阅方按节点实例和开始时间排除旧配置与旧选择的结果。
+#[cfg(feature = "embed")]
+#[derive(Clone, Debug)]
+pub struct HealthCheckEvent {
+    pub proxy_id: uuid::Uuid,
+    pub url: Arc<str>,
+    pub started: std::time::Instant,
+    pub alive: bool,
+}
+
+#[cfg(feature = "embed")]
+struct EmbeddedHealth {
+    manual: Single<()>,
+    slots: tokio::sync::Semaphore,
+    events: std::sync::LazyLock<tokio::sync::broadcast::Sender<HealthCheckEvent>>,
+}
+
+#[cfg(feature = "embed")]
+impl EmbeddedHealth {
+    fn new() -> Self {
+        Self {
+            manual: Single::new(Duration::from_secs(1)),
+            slots: tokio::sync::Semaphore::new(HEALTH_CONCURRENCY),
+            events: std::sync::LazyLock::new(|| tokio::sync::broadcast::Sender::new(256)),
+        }
+    }
 }
 
 struct HealthSettings {
@@ -180,7 +214,9 @@ impl ProxyProvider {
                     }
                 } else {
                     Source::Http {
-                        resource: Box::new(HttpResource::from_config(&decoder, home, "proxies")?),
+                        resource: Box::new(HttpResource::from_config(
+                            &decoder, home, "proxies", name,
+                        )?),
                         parser,
                     }
                 };
@@ -198,10 +234,14 @@ impl ProxyProvider {
                 subscription_info: None,
             }),
             resource_lock: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "embed")]
+            subscription_updates: watch::Sender::new(()),
             health: HealthSettings::parse(decoder.get("health-check"))?,
             extra_health: RwLock::default(),
             activity: Arc::default(),
             health_check: Single::new(Duration::from_secs(1)),
+            #[cfg(feature = "embed")]
+            embedded_health: EmbeddedHealth::new(),
             health_updates: watch::Sender::new(()),
         })
     }
@@ -217,6 +257,8 @@ impl ProxyProvider {
                 subscription_info: None,
             }),
             resource_lock: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "embed")]
+            subscription_updates: watch::Sender::new(()),
             health: HealthSettings {
                 url: group.test_url,
                 timeout: group.timeout,
@@ -227,6 +269,8 @@ impl ProxyProvider {
             extra_health: RwLock::default(),
             activity: group.activity,
             health_check: Single::new(Duration::from_secs(1)),
+            #[cfg(feature = "embed")]
+            embedded_health: EmbeddedHealth::new(),
             health_updates: watch::Sender::new(()),
         }
     }
@@ -288,16 +332,61 @@ impl ProxyProvider {
         &self.health.url
     }
 
-    pub(crate) async fn refresh(
-        &self,
-        tunnel: &Arc<Tunnel>,
-        settings: &HttpSettings,
-    ) -> Result<bool, String> {
+    /// 返回节点内容是否改变。用量和更新时间变化不替换节点实例。
+    pub async fn update_with_changed(&self, tunnel: &Arc<Tunnel>) -> Result<bool, String> {
         if let Source::Http { resource, parser } = &self.source {
             let _update = self.resource_lock.lock().await;
-            return self.fetch(resource, parser, tunnel, settings).await;
+            return self
+                .fetch(resource, parser, tunnel, &tunnel.provider_http)
+                .await;
         }
         self.refresh_local().await
+    }
+
+    #[cfg(feature = "embed")]
+    pub fn interval(&self) -> Duration {
+        self.http_resource()
+            .map_or(Duration::ZERO, HttpResource::interval)
+    }
+
+    /// 仅在订阅用量变化时唤醒，订阅后通过 snapshot 读取最新值。
+    #[cfg(feature = "embed")]
+    pub fn subscription_updates(&self) -> watch::Receiver<()> {
+        self.subscription_updates.subscribe()
+    }
+
+    #[cfg(feature = "embed")]
+    pub async fn replace_from_bytes(&self, bytes: Vec<u8>) -> Result<bool, String> {
+        let (file, parser) = match &self.source {
+            Source::File { file, parser } => (file, parser),
+            Source::Http { resource, parser } => {
+                resource.check_limit(&bytes)?;
+                (&resource.file, parser)
+            }
+            _ => return Err("provider has no replaceable file".to_owned()),
+        };
+        let _update = self.resource_lock.lock().await;
+        let name = self.name.clone();
+        let parser = parser.clone();
+        let candidate = crate::resource::http::prepare_replacement(
+            file,
+            bytes,
+            self.snapshot().hash,
+            move |bytes| parser.decode(&name, bytes),
+        )
+        .await?;
+        let changed = self.install(candidate)?;
+        if let Some(resource) = self.http_resource() {
+            resource.reset_backoff();
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn pending_http(&self) -> bool {
+        matches!(self.source, Source::Http { .. })
+            && (self.snapshot().hash.is_none()
+                || cfg!(feature = "embed")
+                    && self.initial_refresh_delay().is_some_and(|(_, stale)| stale))
     }
 
     async fn refresh_local(&self) -> Result<bool, String> {
@@ -317,7 +406,23 @@ impl ProxyProvider {
                 Ok(())
             }
             Source::Http { resource, parser } => {
-                let _ = self.load_file(&resource.file, parser, true).await;
+                #[cfg(feature = "embed")]
+                if let Some(cache) = tunnel.cache() {
+                    let key = resource.source_key(&tunnel.provider_http);
+                    if let Ok(Some(header)) = cache.get_subscription_info(&key) {
+                        let info = SubscriptionInfo::parse(&header);
+                        if info != SubscriptionInfo::default() {
+                            let mut state = self
+                                .state
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            state.subscription_info.get_or_insert(info);
+                        }
+                    }
+                }
+                if self.load_file(&resource.file, parser, true).await.is_ok() {
+                    self.finish_initialization(tunnel);
+                }
                 Ok(())
             }
             Source::Inline | Source::Compatible => Ok(()),
@@ -333,22 +438,26 @@ impl ProxyProvider {
             return Ok(());
         };
         let _update = self.resource_lock.lock().await;
-        if self.snapshot().hash.is_none() {
+        if self.pending_http() {
+            let missing = self.snapshot().hash.is_none();
             self.fetch(resource, parser, tunnel, settings).await?;
+            if missing {
+                self.finish_initialization(tunnel);
+            }
         }
-        self.finish_initialization(tunnel);
         Ok(())
     }
 
     // Only a successful File/HTTP Initial() restores the provider's cached metadata
     // and closes existing routes. Manual, watched and scheduled updates keep them open.
     fn finish_initialization(&self, tunnel: &Tunnel) {
+        #[cfg(not(feature = "embed"))]
         if let Some(header) = tunnel
             .cache()
             .and_then(|cache| cache.get_subscription_info(&self.name).ok().flatten())
             .filter(|header| !header.is_empty())
         {
-            self.set_subscription_info(&header);
+            self.set_subscription_info(SubscriptionInfo::parse(&header));
         }
         tunnel.stats().close_for_provider(&self.name);
     }
@@ -379,6 +488,8 @@ impl ProxyProvider {
     ) -> Result<bool, String> {
         let name = self.name.clone();
         let parser = parser.clone();
+        #[cfg(feature = "embed")]
+        let subscription = std::sync::OnceLock::new();
         let content = resource
             .refresh(
                 Some(tunnel),
@@ -386,36 +497,71 @@ impl ProxyProvider {
                 self.snapshot().hash,
                 move |bytes| parser.decode(&name, bytes),
                 |headers| {
-                    let header = headers
+                    if let Some(value) = headers
                         .get("subscription-userinfo")
                         .and_then(|value| value.to_str().ok())
-                        .filter(|value| !value.is_empty());
-                    if let Some(header) = header {
-                        if let Some(cache) = tunnel.cache()
-                            && let Err(error) = cache.set_subscription_info(&self.name, header)
+                        .filter(|value| !value.is_empty())
+                    {
+                        #[cfg(feature = "embed")]
+                        let _ = subscription.set(SubscriptionInfo::parse(value));
+                        #[cfg(not(feature = "embed"))]
                         {
-                            eprintln!("cache subscription info for {}: {error}", self.name);
+                            self.set_subscription_info(SubscriptionInfo::parse(value));
+                            if let Some(cache) = tunnel.cache() {
+                                let _ = cache.set_subscription_info(&self.name, value);
+                            }
                         }
-                        self.set_subscription_info(header);
                     }
                 },
             )
             .await?;
-        let updated_at = Local::now().fixed_offset();
-        if let Some((proxies, hash)) = content {
-            self.replace(proxies, hash, updated_at);
-            Ok(true)
-        } else {
-            self.set_updated_at(updated_at);
-            Ok(false)
+        let changed = self.install(content)?;
+        #[cfg(feature = "embed")]
+        if let Some(info) = subscription.into_inner()
+            && self.set_subscription_info(info)
+            && let Some(cache) = tunnel.cache()
+        {
+            let key = resource.source_key(settings);
+            let header = format!(
+                "upload={}; download={}; total={}; expire={}",
+                info.upload, info.download, info.total, info.expire
+            );
+            if cache.set_subscription_info(key.as_str(), &header).is_err() {
+                eprintln!("cannot save subscription usage");
+            }
         }
+        Ok(changed)
     }
 
-    fn set_subscription_info(&self, header: &str) {
-        self.state
+    fn install(
+        &self,
+        update: Option<crate::resource::http::Prepared<ProxySnapshot>>,
+    ) -> Result<bool, String> {
+        let Some(update) = update else {
+            self.set_updated_at(Local::now().fixed_offset());
+            return Ok(false);
+        };
+        update.file.commit()?;
+        self.replace(update.content, update.hash, Local::now().fixed_offset());
+        Ok(true)
+    }
+
+    fn set_subscription_info(&self, info: SubscriptionInfo) -> bool {
+        if cfg!(feature = "embed") && info == SubscriptionInfo::default() {
+            return false;
+        }
+        let mut state = self
+            .state
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .subscription_info = Some(SubscriptionInfo::parse(header));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.subscription_info == Some(info) {
+            return false;
+        }
+        state.subscription_info = Some(info);
+        drop(state);
+        #[cfg(feature = "embed")]
+        self.subscription_updates.send_replace(());
+        true
     }
 
     fn set_updated_at(&self, stamp: DateTime<FixedOffset>) {
@@ -474,7 +620,8 @@ impl ProxyProvider {
         state.proxies = proxies;
         state.hash = Some(hash);
         state.updated_at = updated_at;
-        self.health_updates.send_replace(());
+        drop(state);
+        self.notify_health_update();
     }
 
     pub(crate) fn health_interval(&self) -> Option<Duration> {
@@ -490,20 +637,53 @@ impl ProxyProvider {
         self.health_updates.subscribe()
     }
 
+    fn notify_health_update(&self) {
+        #[cfg(feature = "embed")]
+        {
+            // 新快照不能复用旧节点的在途检查或一秒内的缓存结果。
+            self.health_check.reset();
+            self.embedded_health.manual.reset();
+        }
+        self.health_updates.send_replace(());
+    }
+
+    /// 慢订阅者通过 Lagged 得知丢失的结果，不阻塞检查和选路。
+    #[cfg(feature = "embed")]
+    pub fn subscribe_health_checks(&self) -> tokio::sync::broadcast::Receiver<HealthCheckEvent> {
+        self.embedded_health.events.subscribe()
+    }
+
     pub(crate) fn recently_used(&self, interval: Duration) -> bool {
         !self.health.lazy || self.activity.used_within(interval)
     }
 
     pub async fn health_check(&self, context: &DialContext) {
+        #[cfg(feature = "embed")]
+        let single = &self.embedded_health.manual;
+        #[cfg(not(feature = "embed"))]
+        let single = &self.health_check;
+        single.run(|| self.probe_health(context, false)).await;
+    }
+
+    pub(crate) async fn automatic_health_check(&self, context: &DialContext) {
+        self.health_check
+            .run(|| self.probe_health(context, true))
+            .await;
+    }
+
+    async fn probe_health(&self, context: &DialContext, _automatic: bool) {
         let members = self.proxies();
         if members.is_empty() {
+            // 未加载完成的空快照不占用下一次检查的缓存窗口。
+            #[cfg(not(feature = "embed"))]
+            self.health_check.reset();
             return;
         }
         let mut probes = Vec::new();
         let url = self.health.url.trim();
         if !url.is_empty() {
             probes.push((
-                url.to_owned(),
+                Arc::<str>::from(url),
                 HealthProbe {
                     expected: self.health.expected.clone(),
                     filters: Vec::new(),
@@ -516,40 +696,59 @@ impl ProxyProvider {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .probes
                 .iter()
-                .map(|(url, probe)| (url.clone(), probe.clone())),
+                .map(|(url, probe)| (Arc::<str>::from(url.as_str()), probe.clone())),
         );
-        if probes.is_empty() {
-            return;
-        }
-        self.health_check
-            .run(|| self.probe_health(context, members, probes))
-            .await;
-    }
-
-    async fn probe_health(
-        &self,
-        context: &DialContext,
-        members: ProxySnapshot,
-        probes: Vec<(String, HealthProbe)>,
-    ) {
-        let mut pending = tokio::task::JoinSet::new();
-        for (url, probe) in probes {
+        // 子请求直接借用本轮快照，调用方丢弃检查时一起停止，不留后台写历史的任务。
+        let mut pending = futures_util::stream::FuturesUnordered::new();
+        for (url, probe) in &probes {
             for proxy in members.iter().filter(|proxy| probe.includes(proxy.name())) {
-                if pending.len() >= 10 {
-                    let _ = pending.join_next().await;
+                if pending.len() >= HEALTH_CONCURRENCY {
+                    let _ = futures_util::StreamExt::next(&mut pending).await;
                 }
-                let context = context.clone();
-                let proxy = proxy.clone();
-                let url = url.clone();
-                let expected = probe.expected.clone();
                 let timeout = self.health.timeout;
-                pending.spawn(async move {
-                    let _ =
-                        url_test_delay_expected(&*proxy, &context, &url, timeout, &expected).await;
+                pending.push(async move {
+                    // 手动和自动检查不共享结果，但共用同一提供方的并发额度。
+                    #[cfg(feature = "embed")]
+                    let _slot = self
+                        .embedded_health
+                        .slots
+                        .acquire()
+                        .await
+                        .expect("health semaphore");
+                    #[cfg(feature = "embed")]
+                    if _automatic {
+                        let started = std::time::Instant::now();
+                        let alive = mahoro_outbound::adapter::url_test_health(
+                            proxy.as_ref(),
+                            context,
+                            url,
+                            timeout,
+                            &probe.expected,
+                        )
+                        .await;
+                        if let Some(events) = std::sync::LazyLock::get(&self.embedded_health.events)
+                        {
+                            let _ = events.send(HealthCheckEvent {
+                                proxy_id: proxy.id(),
+                                url: Arc::clone(url),
+                                started,
+                                alive,
+                            });
+                        }
+                        return;
+                    }
+                    let _ = url_test_delay_expected(
+                        proxy.as_ref(),
+                        context,
+                        url,
+                        timeout,
+                        &probe.expected,
+                    )
+                    .await;
                 });
             }
         }
-        while pending.join_next().await.is_some() {}
+        while futures_util::StreamExt::next(&mut pending).await.is_some() {}
     }
 }
 

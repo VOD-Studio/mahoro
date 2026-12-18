@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 
-#[derive(Clone, Copy, Default, Serialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct SubscriptionInfo {
     pub upload: i64,
@@ -14,11 +14,19 @@ pub struct SubscriptionInfo {
 impl SubscriptionInfo {
     pub(super) fn parse(header: &str) -> Self {
         let mut info = Self::default();
-        let header = header.to_ascii_lowercase().replace(' ', "");
+        let header = header.to_ascii_lowercase();
+        #[cfg(not(feature = "embed"))]
+        let header = header.replace(' ', "");
         for (field, value) in header.split(';').filter_map(|field| field.split_once('=')) {
+            #[cfg(feature = "embed")]
+            let (field, value) = (field.trim(), value.trim());
             let Some(number) = parse_value(value) else {
                 continue;
             };
+            #[cfg(feature = "embed")]
+            if number < 0 || value.starts_with('-') {
+                continue;
+            }
             match field {
                 "upload" => info.upload = number,
                 "download" => info.download = number,
@@ -139,7 +147,7 @@ mod tests {
         );
         assert_eq!(
             (info.upload, info.download, info.total, info.expire),
-            (20, 31, 56, -42)
+            (20, 31, 56, if cfg!(feature = "embed") { 0 } else { -42 })
         );
         for invalid in ["0x1", "0x.p3", "0x1_.2p3", "1_e2", "1e_2", "_1", "1_"] {
             assert_eq!(parse_value(invalid), None, "{invalid}");

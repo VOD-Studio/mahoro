@@ -8,6 +8,7 @@ mod config_test;
 #[cfg(feature = "embed")]
 mod dry_run;
 mod forwarding;
+mod providers;
 mod registry;
 
 pub use config_test::{ConfigTest, TestProgress};
@@ -23,7 +24,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use hickory_proto::op::Message;
@@ -64,9 +65,7 @@ use crate::geo_runtime::GeoRuntime;
 use crate::process::find_process;
 use crate::proxy_provider::{ProxyProvider, ProxyProviders};
 use crate::resource::http::HttpSettings;
-use crate::resource::{
-    PROVIDER_LOAD_CONCURRENCY, ProviderFileWatcher, load_providers, report_update,
-};
+use crate::resource::{ProviderRuntime, report_update};
 use crate::rule_provider::{RuleProvider, RuleProviders};
 use crate::sniffer::Sniffer;
 use crate::stats::{ConnectionManager, ConnectionTracker, NewTrackerParams};
@@ -166,10 +165,12 @@ pub struct Tunnel {
     geo: Option<Arc<GeoRuntime>>,
     rule_providers: RuleProviders,
     rule_provider_updates: watch::Sender<()>,
-    rule_file_watcher: Mutex<Option<ProviderFileWatcher>>,
-    proxy_file_watcher: Mutex<Option<ProviderFileWatcher>>,
-    provider_tasks: Mutex<tokio::task::JoinSet<()>>,
-    provider_http: HttpSettings,
+    provider_tasks: Arc<ProviderRuntime>,
+    #[cfg(feature = "embed")]
+    previous_providers: Weak<ProviderRuntime>,
+    #[cfg(feature = "embed")]
+    rule_load_order: Vec<usize>,
+    pub(crate) provider_http: HttpSettings,
     proxy_providers: Arc<ProxyProviders>,
     proxy_dialer: Arc<RuntimeProxyDialer>,
     resolver: Arc<DnsResolver>,
@@ -262,9 +263,11 @@ impl Tunnel {
             rule_providers: RuleProviders::new(),
             rule_provider_updates: watch::Sender::new(()),
             sub_rules: SubRulesMap::default(),
-            rule_file_watcher: Mutex::new(None),
-            proxy_file_watcher: Mutex::new(None),
-            provider_tasks: Mutex::new(tokio::task::JoinSet::new()),
+            provider_tasks: Arc::default(),
+            #[cfg(feature = "embed")]
+            previous_providers: Weak::new(),
+            #[cfg(feature = "embed")]
+            rule_load_order: Vec::new(),
             provider_http: HttpSettings::default(),
             proxy_providers: providers.clone(),
             proxy_dialer: Arc::new(RuntimeProxyDialer {
@@ -407,6 +410,11 @@ impl Tunnel {
             TunnelContinuity::New(stats) => stats.clone(),
             TunnelContinuity::Reload { tunnel, .. } => tunnel.stats().clone(),
         };
+        #[cfg(feature = "embed")]
+        let previous = match &continuity {
+            TunnelContinuity::Reload { tunnel, raw } => Some((*tunnel, *raw)),
+            _ => None,
+        };
         let mut stderr = |message: String| eprintln!("{message}");
         let (registry, warn): (_, &mut dyn FnMut(String)) = match continuity {
             TunnelContinuity::ConfigTest { proxies, warn } => (*proxies, warn),
@@ -431,6 +439,17 @@ impl Tunnel {
         let mut rule_providers = RuleProviders::new();
         let rule_provider_updates = watch::Sender::new(());
         for (name, definition) in &raw.rule_providers {
+            #[cfg(feature = "embed")]
+            if let Some((tunnel, old)) = previous
+                && !tunnel.provider_tasks.is_stopped()
+                && tunnel.geo.as_ref().is_some_and(|geo| geo.home == home)
+                && old.rule_providers.get(name) == Some(definition)
+                && let Some(provider) = tunnel.rule_providers.get(name)
+                && provider.reusable()
+            {
+                rule_providers.insert(name.clone(), provider.clone());
+                continue;
+            }
             let provider = RuleProvider::from_config(
                 name,
                 definition,
@@ -575,6 +594,14 @@ impl Tunnel {
         tunnel.sniffer = Sniffer::new(&raw.sniffer, &geo, &rule_providers)?;
         tunnel.rule_providers = rule_providers;
         tunnel.rule_provider_updates = rule_provider_updates;
+        #[cfg(feature = "embed")]
+        {
+            if let Some((previous, _)) = previous {
+                tunnel.previous_providers = Arc::downgrade(&previous.provider_tasks);
+            }
+            tunnel.rule_load_order =
+                providers::rule_load_order(raw, &tunnel.rule_providers, &rules);
+        }
         tunnel.sub_rules = sub_rules.cloned().unwrap_or_default();
         tunnel.enrollment_routes = validated
             .into_iter()
@@ -694,69 +721,7 @@ impl Tunnel {
         self: &Arc<Self>,
         provider: &ProxyProvider,
     ) -> Result<(), String> {
-        provider
-            .refresh(self, &self.provider_http)
-            .await
-            .map(|_| ())
-    }
-
-    pub async fn initialize_providers(self: &Arc<Self>) {
-        self.prepare_rule_provider_payloads().await;
-        match ProviderFileWatcher::start(self.proxy_providers.values(), self.proxy_dialer.clone()) {
-            Ok(watcher) => {
-                *self
-                    .proxy_file_watcher
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = watcher;
-            }
-            Err(error) => eprintln!("watch proxy providers: {error}"),
-        }
-        let local: Vec<_> = self
-            .proxy_providers
-            .values()
-            .map(|provider| {
-                let provider = provider.clone();
-                let tunnel = self.clone();
-                async move {
-                    if let Err(error) = provider.initialize_local(&tunnel).await {
-                        eprintln!("initialize proxy provider {}: {error}", provider.name());
-                    }
-                }
-            })
-            .collect();
-        load_providers("proxy", PROVIDER_LOAD_CONCURRENCY, local).await;
-        let remote: Vec<_> = self
-            .proxy_providers
-            .values()
-            .map(|provider| {
-                let provider = provider.clone();
-                let tunnel = self.clone();
-                async move {
-                    if let Err(error) = provider
-                        .initialize_http(&tunnel, &tunnel.provider_http)
-                        .await
-                    {
-                        eprintln!("initialize proxy provider {}: {error}", provider.name());
-                    }
-                }
-            })
-            .collect();
-        load_providers("HTTP proxy", PROVIDER_LOAD_CONCURRENCY, remote).await;
-        for (name, provider) in self.proxy_providers.iter() {
-            if let Some(interval) = provider.health_interval() {
-                self.schedule_proxy_health_check(provider, interval);
-            }
-            if let Some(delay) = provider.initial_refresh_delay() {
-                self.schedule_provider_refresh(
-                    provider,
-                    delay,
-                    name.clone(),
-                    ProxyProvider::next_refresh_delay,
-                    |tunnel, provider| Box::pin(provider.refresh(tunnel, &tunnel.provider_http)),
-                );
-            }
-        }
-        self.initialize_rule_providers().await;
+        provider.update_with_changed(self).await.map(|_| ())
     }
 
     /// Prepares inline and fallback rules evaluated during configuration testing and startup.
@@ -783,47 +748,7 @@ impl Tunnel {
         self: &Arc<Self>,
         provider: &RuleProvider,
     ) -> Result<(), String> {
-        provider.update(self, &self.provider_http).await.map(|_| ())
-    }
-
-    async fn initialize_rule_providers(self: &Arc<Self>) {
-        let providers: Vec<_> = self
-            .rule_providers
-            .iter()
-            .map(|(name, provider)| {
-                let provider = provider.clone();
-                let name = name.clone();
-                let tunnel = self.clone();
-                async move {
-                    if let Err(error) = provider.initialize(&tunnel, &tunnel.provider_http).await {
-                        eprintln!("initialize rule provider {name}: {error}");
-                    }
-                }
-            })
-            .collect();
-        load_providers("rule", PROVIDER_LOAD_CONCURRENCY, providers).await;
-        // Bundle extraction can create provider files and their parent directories.
-        match ProviderFileWatcher::start(self.rule_providers.values(), self.proxy_dialer.clone()) {
-            Ok(watcher) => {
-                *self
-                    .rule_file_watcher
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = watcher;
-            }
-            Err(error) => eprintln!("watch rule providers: {error}"),
-        }
-
-        for (name, provider) in &self.rule_providers {
-            if let Some(delay) = provider.initial_refresh_delay() {
-                self.schedule_provider_refresh(
-                    provider,
-                    delay,
-                    name.clone(),
-                    RuleProvider::next_refresh_delay,
-                    |tunnel, provider| Box::pin(provider.update(tunnel, &tunnel.provider_http)),
-                );
-            }
-        }
+        provider.update_with_changed(self).await.map(|_| ())
     }
 
     fn schedule_proxy_health_check(
@@ -834,35 +759,34 @@ impl Tunnel {
         let tunnel = Arc::downgrade(self);
         let mut updates = provider.health_updates();
         let provider = Arc::downgrade(provider);
-        self.provider_tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .spawn(async move {
-                let start = tokio::time::Instant::now() + interval;
-                let mut ticker = tokio::time::interval_at(start, interval);
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let mut changed = true;
-                loop {
-                    {
-                        let (Some(tunnel), Some(provider)) = (tunnel.upgrade(), provider.upgrade())
-                        else {
-                            break;
-                        };
-                        if changed || provider.recently_used(interval) {
-                            provider.health_check(&tunnel.dial_context()).await;
-                        }
-                    }
-                    tokio::select! {
-                        _ = ticker.tick() => changed = false,
-                        result = updates.changed() => {
-                            if result.is_err() {
-                                break;
-                            }
-                            changed = true;
-                        },
+        self.provider_tasks.spawn(async move {
+            let start = tokio::time::Instant::now() + interval;
+            let mut ticker = tokio::time::interval_at(start, interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut changed = true;
+            loop {
+                {
+                    let (Some(tunnel), Some(provider)) = (tunnel.upgrade(), provider.upgrade())
+                    else {
+                        break;
+                    };
+                    if changed || provider.recently_used(interval) {
+                        provider
+                            .automatic_health_check(&tunnel.dial_context())
+                            .await;
                     }
                 }
-            });
+                tokio::select! {
+                    _ = ticker.tick() => changed = false,
+                    result = updates.changed() => {
+                        if result.is_err() {
+                            break;
+                        }
+                        changed = true;
+                    },
+                }
+            }
+        });
     }
 
     fn schedule_provider_refresh<P: Send + Sync + 'static>(
@@ -877,53 +801,44 @@ impl Tunnel {
     ) {
         let tunnel = Arc::downgrade(self);
         let provider = Arc::downgrade(provider);
-        self.provider_tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .spawn(async move {
-                let (mut delay, mut stale_cache) = initial;
-                loop {
-                    tokio::time::sleep(delay).await;
-                    let (Some(tunnel), Some(provider)) = (tunnel.upgrade(), provider.upgrade())
-                    else {
-                        break;
-                    };
-                    let force = std::mem::take(&mut stale_cache);
-                    if force {
-                        runtime_log!(
-                            tunnel.proxy_dialer,
-                            LogLevel::Warning,
-                            "[Provider] {name} not updated for a long time, force refresh",
-                        );
-                    }
-                    let result = update(&tunnel, &provider).await;
-                    report_update(&tunnel.proxy_dialer, &name, result);
-                    if force {
-                        // The initial timer was already due when the stale cache forced a refresh.
-                        delay = Duration::ZERO;
-                        continue;
-                    }
-                    let Some(next) = next_refresh_delay(&provider) else {
-                        break;
-                    };
-                    delay = next;
+        self.provider_tasks.spawn(async move {
+            let (mut delay, mut stale_cache) = initial;
+            loop {
+                tokio::time::sleep(delay).await;
+                let (Some(tunnel), Some(provider)) = (tunnel.upgrade(), provider.upgrade()) else {
+                    break;
+                };
+                let force = std::mem::take(&mut stale_cache);
+                if force {
+                    runtime_log!(
+                        tunnel.proxy_dialer,
+                        LogLevel::Warning,
+                        "[Provider] {name} not updated for a long time, force refresh",
+                    );
                 }
-            });
+                let result = update(&tunnel, &provider).await;
+                report_update(&tunnel.proxy_dialer, &name, result);
+                if force && !cfg!(feature = "embed") {
+                    // The initial timer was already due when the stale cache forced a refresh.
+                    delay = Duration::ZERO;
+                    continue;
+                }
+                let Some(next) = next_refresh_delay(&provider) else {
+                    break;
+                };
+                delay = next;
+            }
+        });
     }
 
     pub fn stop_provider_updates(&self) {
-        self.proxy_file_watcher
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        self.rule_file_watcher
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        self.provider_tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .abort_all();
+        self.provider_tasks.stop();
+    }
+
+    /// 等待这一代的监听、下载与定时任务全部退出。停止后不可重新启动。
+    #[cfg(feature = "embed")]
+    pub async fn shutdown_providers(&self) {
+        self.provider_tasks.shutdown().await;
     }
 
     /// Returns the active [`TunnelMode`].

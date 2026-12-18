@@ -15,7 +15,7 @@ pub(crate) struct GeoRuntime {
     pub(crate) ips: Arc<GeoIpRules>,
     pub(crate) asns: AsnRules,
     ip_database: Geodata,
-    home: PathBuf,
+    pub(crate) home: PathBuf,
     settings: GeodataSettings,
     used: AtomicU8,
     tunnel: OnceLock<Weak<Tunnel>>,

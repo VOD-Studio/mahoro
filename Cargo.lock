@@ -4294,6 +4294,7 @@ dependencies = [
  "dashmap",
  "fancy-regex",
  "flate2",
+ "futures-util",
  "hex",
  "hickory-proto 0.26.4",
  "http-body-util",
