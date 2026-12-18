@@ -7,12 +7,12 @@ tests do not require Go.
 
 ## Compare against Mihomo
 
-Use an isolated checkout of the reference at tag `v1.19.34`. The following commands
+Use an isolated checkout of the reference at tag `v1.19.35`. The following commands
 prepare a new checkout on Linux and run the CLI and controller suites.
 
 ```sh
-git clone --branch v1.19.34 --depth 1 https://github.com/MetaCubeX/mihomo.git reference/mihomo
-test "$(git -C reference/mihomo rev-parse HEAD)" = 0455d0d28c4526937380505153e65a843d8612e8
+git clone --branch v1.19.35 --depth 1 https://github.com/MetaCubeX/mihomo.git reference/mihomo
+test "$(git -C reference/mihomo rev-parse HEAD)" = af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0
 CGO_ENABLED=0 go -C reference/mihomo build -tags with_gvisor -o bin/mihomo .
 cargo build --locked -p mahoro-cli
 python3 tests/version-contract.py target/debug/mahoro

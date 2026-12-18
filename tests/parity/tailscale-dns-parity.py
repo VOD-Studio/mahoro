@@ -199,7 +199,7 @@ def exercise(label, binary, work, context, env, log, magic):
         assert item["accept"] == "application/dns-message", item
         assert item["encoding"] == "gzip", item
         assert item["tls"] == 0x304 and item["rd"], item
-        assert item["agent"] == "tailscaled/1.102.3-dev20261111-t0455d0d28", item
+        assert item["agent"] == "tailscaled/1.102.3-dev20261211-taf0c8cd6f", item
         if item["name"].split(".")[0] in ("first", "second"):
             remotes.setdefault(host, set()).add(item["remote"])
     assert len(remotes) == 2 and all(len(clients) == 1 for clients in remotes.values()), remotes

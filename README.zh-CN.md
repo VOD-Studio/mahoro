@@ -2,11 +2,11 @@
 
 [English](README.md) · [下载](https://github.com/VOD-Studio/mahoro/releases/latest) · [性能基准](docs/benchmarks/mihomo.md) · [更新记录](CHANGELOG.md)
 
-Mahoro 是用 Rust 编写的代理内核，面向使用 Mihomo 配置文件和控制器 API 的客户端。单个可执行文件提供 HTTP 和 SOCKS 监听、DNS、规则分流及 TUN。版本号与 [Mihomo 兼容基线](https://github.com/MetaCubeX/mihomo/tree/v1.19.34) 对齐。
+Mahoro 是用 Rust 编写的代理内核，面向使用 Mihomo 配置文件和控制器 API 的客户端。单个可执行文件提供 HTTP 和 SOCKS 监听、DNS、规则分流及 TUN。版本号与 [Mihomo 兼容基线](https://github.com/MetaCubeX/mihomo/tree/v1.19.35) 对齐。
 
 ## 安装
 
-在 [v1.19.34 发布页](https://github.com/VOD-Studio/mahoro/releases/tag/v1.19.34) 下载对应压缩包和 `SHA256SUMS.txt`，先核对 SHA-256 再解压。
+在 [v1.19.35 发布页](https://github.com/VOD-Studio/mahoro/releases/tag/v1.19.35) 下载对应压缩包和 `SHA256SUMS.txt`，先核对 SHA-256 再解压。
 
 | 系统 | 文件名中的平台标记 | 架构 |
 | --- | --- | --- |
@@ -21,8 +21,8 @@ Linux 和 macOS 手动安装请选择 `.tar.gz`。单独的 `.gz` 供控制器�
 以 x86-64 Linux glibc 为例，将压缩包和校验文件放在同一目录，执行以下命令。
 
 ```sh
-grep '  mahoro-linux-amd64-v1.19.34.tar.gz$' SHA256SUMS.txt | sha256sum -c -
-tar -xzf mahoro-linux-amd64-v1.19.34.tar.gz
+grep '  mahoro-linux-amd64-v1.19.35.tar.gz$' SHA256SUMS.txt | sha256sum -c -
+tar -xzf mahoro-linux-amd64-v1.19.35.tar.gz
 ./mahoro -v
 ./mahoro --compat-version
 ```

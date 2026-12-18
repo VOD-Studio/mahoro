@@ -5,11 +5,11 @@
 Mahoro is a Rust proxy kernel for clients that use Mihomo configuration files
 and the Mihomo controller API. It combines HTTP and SOCKS listeners, DNS,
 rule-based routing and TUN in one executable. The version tracks the
-[Mihomo compatibility baseline](https://github.com/MetaCubeX/mihomo/tree/v1.19.34).
+[Mihomo compatibility baseline](https://github.com/MetaCubeX/mihomo/tree/v1.19.35).
 
 ## Install
 
-Choose a package from the [v1.19.34 release](https://github.com/VOD-Studio/mahoro/releases/tag/v1.19.34).
+Choose a package from the [v1.19.35 release](https://github.com/VOD-Studio/mahoro/releases/tag/v1.19.35).
 Check its SHA-256 against `SHA256SUMS.txt` before extracting it.
 
 | Platform | Archive | Architectures |
@@ -29,8 +29,8 @@ For example, on x86-64 Linux with glibc, download the archive and checksum file
 into the same directory and run the following commands.
 
 ```sh
-grep '  mahoro-linux-amd64-v1.19.34.tar.gz$' SHA256SUMS.txt | sha256sum -c -
-tar -xzf mahoro-linux-amd64-v1.19.34.tar.gz
+grep '  mahoro-linux-amd64-v1.19.35.tar.gz$' SHA256SUMS.txt | sha256sum -c -
+tar -xzf mahoro-linux-amd64-v1.19.35.tar.gz
 ./mahoro -v
 ./mahoro --compat-version
 ```
