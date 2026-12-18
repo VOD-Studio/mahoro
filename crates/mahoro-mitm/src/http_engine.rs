@@ -4,19 +4,23 @@
 //! Operates on any decrypted or plaintext async stream independently of TLS termination,
 //! bridging HTTP/1.1 and HTTP/2 transparently with independent client/upstream ALPN.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::error::Error as StdError;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 
+use bytes::{Bytes, BytesMut};
 use http::header::{
-    CONNECTION, COOKIE, HOST, HeaderMap, HeaderName, HeaderValue, TE, TRANSFER_ENCODING, UPGRADE,
+    CONNECTION, CONTENT_LENGTH, COOKIE, HOST, HeaderMap, HeaderName, HeaderValue, TE,
+    TRANSFER_ENCODING, UPGRADE,
 };
 use http::{Method, Response, StatusCode, Uri, Version};
 use http_body_util::BodyExt;
-use hyper::body::Incoming;
+use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::client::conn::{http1 as client_http1, http2 as client_http2};
 use hyper::server::conn::{http1 as server_http1, http2 as server_http2};
 use hyper::service::service_fn;
@@ -25,12 +29,39 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
 
 use crate::MitmError;
+use crate::codec;
 use crate::interceptor::{
-    BoxBody, Interceptor, RequestAction, RequestContext, ResponseAction, empty_body, full_body,
+    BoxBody, Interceptor, RequestAction, RequestAnnotations, RequestBodyAction, RequestContext,
+    ResponseAction, ResponseBodyAction, canonical_request_url, empty_body, full_body,
 };
 use crate::upstream::{UpstreamDialer, UpstreamTarget, UpstreamTlsConnector};
 
 const MAX_IDLE_H1_PER_HOST: usize = 32;
+
+/// Sentinel service error used when an interceptor returns [`RequestAction::Drop`] or
+/// [`RequestBodyAction::Drop`] to reset the HTTP/2 stream or close the HTTP/1.1 connection
+/// cleanly without emitting an HTTP response.
+#[derive(Clone, Copy, Debug)]
+struct StreamDropped;
+
+impl fmt::Display for StreamDropped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("stream dropped by interceptor")
+    }
+}
+
+impl StdError for StreamDropped {}
+
+fn is_stream_dropped(error: &hyper::Error) -> bool {
+    let mut current: Option<&(dyn StdError + 'static)> = error.source();
+    while let Some(source) = current {
+        if source.is::<StreamDropped>() {
+            return true;
+        }
+        current = source.source();
+    }
+    false
+}
 
 /// Connection-level context passed into [`HttpEngine`] and [`crate::engine::MitmEngine`].
 #[derive(Clone, Debug)]
@@ -132,7 +163,8 @@ impl HttpEngine {
     /// Serves a single decrypted or plaintext HTTP/1.1 client stream with keep-alive
     /// and WebSocket (`Upgrade: websocket`) support.
     ///
-    /// Request and response bodies are streamed without buffering.
+    /// Request and response bodies are streamed without buffering unless an interceptor
+    /// explicitly requests bounded buffering via `BufferBody`.
     pub async fn serve_http1<IO>(&self, io: IO, ctx: ConnectionContext) -> Result<(), MitmError>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -142,7 +174,8 @@ impl HttpEngine {
 
     /// Serves a single decrypted HTTP/2 client stream with concurrent stream multiplexing.
     ///
-    /// Request/response bodies and trailers are streamed without buffering.
+    /// Request/response bodies and trailers are streamed without buffering unless an
+    /// interceptor explicitly requests bounded buffering via `BufferBody`.
     pub async fn serve_http2<IO>(&self, io: IO, ctx: ConnectionContext) -> Result<(), MitmError>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -162,16 +195,20 @@ impl HttpEngine {
         let state = self.new_conn_state(ctx, false, prefer_upstream_h2);
         let service = service_fn(move |req: hyper::Request<Incoming>| {
             let state = Arc::clone(&state);
-            async move { Ok::<_, std::convert::Infallible>(handle_request(state, req).await) }
+            async move { handle_request(state, req).await }
         });
 
-        server_http1::Builder::new()
+        match server_http1::Builder::new()
             .preserve_header_case(true)
             .keep_alive(true)
             .serve_connection(TokioIo::new(io), service)
             .with_upgrades()
             .await
-            .map_err(|error| MitmError::Http(format!("HTTP/1.1 server error: {error}")))
+        {
+            Ok(()) => Ok(()),
+            Err(error) if is_stream_dropped(&error) => Ok(()),
+            Err(error) => Err(MitmError::Http(format!("HTTP/1.1 server error: {error}"))),
+        }
     }
 
     async fn serve_http2_inner<IO>(
@@ -186,13 +223,17 @@ impl HttpEngine {
         let state = self.new_conn_state(ctx, true, prefer_upstream_h2);
         let service = service_fn(move |req: hyper::Request<Incoming>| {
             let state = Arc::clone(&state);
-            async move { Ok::<_, std::convert::Infallible>(handle_request(state, req).await) }
+            async move { handle_request(state, req).await }
         });
 
-        server_http2::Builder::new(TokioExecutor::new())
+        match server_http2::Builder::new(TokioExecutor::new())
             .serve_connection(TokioIo::new(io), service)
             .await
-            .map_err(|error| MitmError::Http(format!("HTTP/2 server error: {error}")))
+        {
+            Ok(()) => Ok(()),
+            Err(error) if is_stream_dropped(&error) => Ok(()),
+            Err(error) => Err(MitmError::Http(format!("HTTP/2 server error: {error}"))),
+        }
     }
 
     fn new_conn_state(
@@ -297,9 +338,235 @@ impl ConnState {
     }
 }
 
-async fn handle_request(state: Arc<ConnState>, req: hyper::Request<Incoming>) -> Response<BoxBody> {
+/// Pass-through replay body emitting already-buffered frames first, then streaming any
+/// remaining [`Incoming`] frames with zero extra buffering.
+struct PrefixBody {
+    buffered: VecDeque<Result<Frame<Bytes>, MitmError>>,
+    remaining: Option<Incoming>,
+    error_context: &'static str,
+}
+
+impl PrefixBody {
+    fn new(
+        buffered: VecDeque<Result<Frame<Bytes>, MitmError>>,
+        remaining: Option<Incoming>,
+        error_context: &'static str,
+    ) -> Self {
+        Self {
+            buffered,
+            remaining,
+            error_context,
+        }
+    }
+}
+
+impl Body for PrefixBody {
+    type Data = Bytes;
+    type Error = MitmError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if let Some(frame) = this.buffered.pop_front() {
+            return Poll::Ready(Some(frame));
+        }
+        if let Some(incoming) = &mut this.remaining {
+            match Pin::new(incoming).poll_frame(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+                Poll::Ready(Some(Err(error))) => {
+                    this.remaining = None;
+                    Poll::Ready(Some(Err(MitmError::Http(format!(
+                        "{}: {error}",
+                        this.error_context
+                    )))))
+                }
+                Poll::Ready(None) => {
+                    this.remaining = None;
+                    Poll::Ready(None)
+                }
+            }
+        } else {
+            Poll::Ready(None)
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.buffered.is_empty() && self.remaining.as_ref().is_none_or(Body::is_end_stream)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let mut buffered_len: u64 = 0;
+        let mut has_error = false;
+        for item in &self.buffered {
+            match item {
+                Ok(frame) => {
+                    if let Some(data) = frame.data_ref() {
+                        buffered_len = buffered_len.saturating_add(data.len() as u64);
+                    }
+                }
+                Err(_) => {
+                    has_error = true;
+                }
+            }
+        }
+        if has_error {
+            let mut hint = SizeHint::new();
+            hint.set_lower(buffered_len);
+            return hint;
+        }
+        if let Some(incoming) = &self.remaining {
+            let rem = incoming.size_hint();
+            let mut hint = SizeHint::new();
+            hint.set_lower(buffered_len.saturating_add(rem.lower()));
+            if let Some(upper) = rem.upper() {
+                hint.set_upper(buffered_len.saturating_add(upper));
+            }
+            hint
+        } else {
+            SizeHint::with_exact(buffered_len)
+        }
+    }
+}
+
+enum BoundedBody {
+    Complete {
+        body: Bytes,
+        trailers: Option<HeaderMap>,
+    },
+    Overflow {
+        replay: BoxBody,
+    },
+}
+
+fn parsed_content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn map_incoming(incoming: Incoming, error_context: &'static str) -> BoxBody {
+    incoming
+        .map_err(move |error| MitmError::Http(format!("{error_context}: {error}")))
+        .boxed()
+}
+
+fn bytes_with_trailers(body: Bytes, trailers: Option<HeaderMap>) -> BoxBody {
+    match trailers {
+        None => {
+            if body.is_empty() {
+                empty_body()
+            } else {
+                full_body(body)
+            }
+        }
+        Some(trailers) => {
+            let mut frames = VecDeque::with_capacity(2);
+            if !body.is_empty() {
+                frames.push_back(Ok(Frame::data(body)));
+            }
+            frames.push_back(Ok(Frame::trailers(trailers)));
+            PrefixBody::new(frames, None, "body").boxed()
+        }
+    }
+}
+
+async fn read_bounded_body(
+    mut incoming: Incoming,
+    headers: &HeaderMap,
+    max_bytes: usize,
+    error_context: &'static str,
+) -> BoundedBody {
+    let limit_u64 = max_bytes as u64;
+    if parsed_content_length(headers).is_some_and(|len| len > limit_u64)
+        || incoming.size_hint().lower() > limit_u64
+    {
+        return BoundedBody::Overflow {
+            replay: map_incoming(incoming, error_context),
+        };
+    }
+
+    let mut buffered_frames: VecDeque<Result<Frame<Bytes>, MitmError>> = VecDeque::new();
+    let mut total_len: usize = 0;
+
+    while let Some(frame_res) = incoming.frame().await {
+        match frame_res {
+            Ok(frame) => {
+                if let Some(data) = frame.data_ref() {
+                    let next_len = total_len.saturating_add(data.len());
+                    buffered_frames.push_back(Ok(frame));
+                    if next_len > max_bytes {
+                        return BoundedBody::Overflow {
+                            replay: PrefixBody::new(buffered_frames, Some(incoming), error_context)
+                                .boxed(),
+                        };
+                    }
+                    total_len = next_len;
+                } else {
+                    buffered_frames.push_back(Ok(frame));
+                }
+            }
+            Err(error) => {
+                buffered_frames
+                    .push_back(Err(MitmError::Http(format!("{error_context}: {error}"))));
+                return BoundedBody::Overflow {
+                    replay: PrefixBody::new(buffered_frames, None, error_context).boxed(),
+                };
+            }
+        }
+    }
+
+    let mut data_chunks: Vec<Bytes> = Vec::new();
+    let mut trailers: Option<HeaderMap> = None;
+    for frame in buffered_frames.into_iter().flatten() {
+        if frame.is_data() {
+            if let Ok(chunk) = frame.into_data()
+                && !chunk.is_empty()
+            {
+                data_chunks.push(chunk);
+            }
+        } else if let Ok(tr) = frame.into_trailers() {
+            match &mut trailers {
+                Some(existing) => existing.extend(tr),
+                None => trailers = Some(tr),
+            }
+        }
+    }
+
+    let body = match data_chunks.len() {
+        0 => Bytes::new(),
+        1 => data_chunks.pop().unwrap_or_default(),
+        _ => {
+            let mut merged = BytesMut::with_capacity(total_len);
+            for chunk in data_chunks {
+                merged.extend_from_slice(&chunk);
+            }
+            merged.freeze()
+        }
+    };
+
+    BoundedBody::Complete { body, trailers }
+}
+
+async fn handle_request(
+    state: Arc<ConnState>,
+    req: hyper::Request<Incoming>,
+) -> Result<Response<BoxBody>, StreamDropped> {
     let request_id = state.next_request_id.fetch_add(1, Ordering::Relaxed);
     let (parts, incoming_body) = req.into_parts();
+    let original_host_header = parts.headers.get(HOST).cloned();
+
+    let mut head_req = http::Request::from_parts(parts, ());
+    let original_url = canonical_request_url(
+        &state.ctx.target_host,
+        state.ctx.dst_ip,
+        state.ctx.target_port,
+        state.ctx.is_tls,
+        &head_req,
+    );
     let req_ctx = RequestContext {
         connection_id: state.ctx.connection_id,
         request_id,
@@ -309,25 +576,83 @@ async fn handle_request(state: Arc<ConnState>, req: hyper::Request<Incoming>) ->
         port: state.ctx.target_port,
         is_tls: state.ctx.is_tls,
         sni: state.ctx.sni.clone(),
+        original_url,
+        annotations: RequestAnnotations::new(),
     };
 
-    let mut head_req = http::Request::from_parts(parts, ());
     let client_upgrade = (!state.downstream_h2 && is_websocket_upgrade(&head_req))
         .then(|| hyper::upgrade::on(&mut head_req));
 
-    match state.interceptor.on_request(&req_ctx, &mut head_req).await {
+    let body: BoxBody = match state.interceptor.on_request(&req_ctx, &mut head_req).await {
         RequestAction::ShortCircuit(mut response) => {
             normalize_response_for_downstream(&mut response, state.downstream_h2);
-            return response;
+            return Ok(response);
         }
-        RequestAction::Continue => {}
-    }
+        RequestAction::Drop => return Err(StreamDropped),
+        RequestAction::Continue => map_incoming(incoming_body, "read request body"),
+        RequestAction::BufferBody { max_bytes } => {
+            match read_bounded_body(
+                incoming_body,
+                head_req.headers(),
+                max_bytes,
+                "read request body",
+            )
+            .await
+            {
+                BoundedBody::Overflow { replay } => replay,
+                BoundedBody::Complete {
+                    body: wire_bytes,
+                    trailers,
+                } => match codec::decode_body(&wire_bytes, head_req.headers(), max_bytes) {
+                    Err(_) => bytes_with_trailers(wire_bytes, trailers),
+                    Ok(decoded) => {
+                        let mut body_buf = decoded.bytes;
+                        match state
+                            .interceptor
+                            .on_request_body(&req_ctx, &mut head_req, &mut body_buf)
+                            .await
+                        {
+                            RequestBodyAction::ShortCircuit(mut response) => {
+                                normalize_response_for_downstream(
+                                    &mut response,
+                                    state.downstream_h2,
+                                );
+                                return Ok(response);
+                            }
+                            RequestBodyAction::Drop => return Err(StreamDropped),
+                            RequestBodyAction::Mutated => {
+                                codec::normalize_headers_after_body_mutation(
+                                    head_req.headers_mut(),
+                                    body_buf.len(),
+                                    decoded.was_encoded,
+                                );
+                                full_body(body_buf)
+                            }
+                            RequestBodyAction::Continue => {
+                                bytes_with_trailers(wire_bytes, trailers)
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    };
+
+    let host_explicitly_overridden = req_ctx.annotations.host_header_overridden()
+        || head_req.headers().get(HOST) != original_host_header.as_ref();
 
     if let Some(client_upgrade) = client_upgrade
         && is_websocket_upgrade(&head_req)
     {
-        return handle_websocket_upgrade(&state, &req_ctx, head_req, incoming_body, client_upgrade)
-            .await;
+        return Ok(handle_websocket_upgrade(
+            &state,
+            &req_ctx,
+            head_req,
+            body,
+            client_upgrade,
+            host_explicitly_overridden,
+        )
+        .await);
     }
 
     let (mut parts, ()) = head_req.into_parts();
@@ -336,24 +661,20 @@ async fn handle_request(state: Arc<ConnState>, req: hyper::Request<Incoming>) ->
 
     let sender = match acquire_upstream(&state, &target, &host_pool).await {
         Ok(conn) => conn,
-        Err(error) => return bad_gateway(&error, state.downstream_h2),
+        Err(error) => return Ok(bad_gateway(&error, state.downstream_h2)),
     };
-
-    let body: BoxBody = incoming_body
-        .map_err(|error| MitmError::Http(format!("read request body: {error}")))
-        .boxed();
 
     let upstream_resp = match sender {
         UpstreamSender::Http1(mut tx) => {
-            normalize_request_for_h1(&mut parts, &target);
+            normalize_request_for_h1(&mut parts, &target, host_explicitly_overridden);
             let upstream_req = http::Request::from_parts(parts, body);
             let resp = match tx.send_request(upstream_req).await {
                 Ok(resp) => resp,
                 Err(error) => {
-                    return bad_gateway(
+                    return Ok(bad_gateway(
                         &MitmError::Http(format!("send upstream HTTP/1.1 request: {error}")),
                         state.downstream_h2,
-                    );
+                    ));
                 }
             };
             // Return the sender so it is not held while streaming the body; concurrent H2
@@ -365,7 +686,7 @@ async fn handle_request(state: Arc<ConnState>, req: hyper::Request<Incoming>) ->
             generation,
             mut sender,
         } => {
-            normalize_request_for_h2(&mut parts, &target);
+            normalize_request_for_h2(&mut parts, &target, host_explicitly_overridden);
             let upstream_req = http::Request::from_parts(parts, body);
             match sender.send_request(upstream_req).await {
                 Ok(resp) => resp,
@@ -373,16 +694,16 @@ async fn handle_request(state: Arc<ConnState>, req: hyper::Request<Incoming>) ->
                     if sender.is_closed() {
                         evict_h2_sender(&host_pool, generation).await;
                     }
-                    return bad_gateway(
+                    return Ok(bad_gateway(
                         &MitmError::Http(format!("send upstream HTTP/2 request: {error}")),
                         state.downstream_h2,
-                    );
+                    ));
                 }
             }
         }
     };
 
-    finalize_response(&state, &req_ctx, upstream_resp).await
+    Ok(finalize_response(&state, &req_ctx, upstream_resp).await)
 }
 
 async fn finalize_response(
@@ -396,10 +717,58 @@ async fn finalize_response(
         ResponseAction::Replace(replacement) => replacement,
         ResponseAction::Continue => {
             let (resp_parts, ()) = head_resp.into_parts();
-            let resp_body: BoxBody = resp_incoming
-                .map_err(|error| MitmError::Http(format!("read response body: {error}")))
-                .boxed();
+            let resp_body = map_incoming(resp_incoming, "read response body");
             Response::from_parts(resp_parts, resp_body)
+        }
+        ResponseAction::BufferBody { max_bytes } => {
+            match read_bounded_body(
+                resp_incoming,
+                head_resp.headers(),
+                max_bytes,
+                "read response body",
+            )
+            .await
+            {
+                BoundedBody::Overflow { replay } => {
+                    let (resp_parts, ()) = head_resp.into_parts();
+                    Response::from_parts(resp_parts, replay)
+                }
+                BoundedBody::Complete {
+                    body: wire_bytes,
+                    trailers,
+                } => match codec::decode_body(&wire_bytes, head_resp.headers(), max_bytes) {
+                    Err(_) => {
+                        let (resp_parts, ()) = head_resp.into_parts();
+                        Response::from_parts(resp_parts, bytes_with_trailers(wire_bytes, trailers))
+                    }
+                    Ok(decoded) => {
+                        let mut body_buf = decoded.bytes;
+                        match state
+                            .interceptor
+                            .on_response_body(req_ctx, &mut head_resp, &mut body_buf)
+                            .await
+                        {
+                            ResponseBodyAction::Replace(replacement) => replacement,
+                            ResponseBodyAction::Mutated => {
+                                codec::normalize_headers_after_body_mutation(
+                                    head_resp.headers_mut(),
+                                    body_buf.len(),
+                                    decoded.was_encoded,
+                                );
+                                let (resp_parts, ()) = head_resp.into_parts();
+                                Response::from_parts(resp_parts, full_body(body_buf))
+                            }
+                            ResponseBodyAction::Continue => {
+                                let (resp_parts, ()) = head_resp.into_parts();
+                                Response::from_parts(
+                                    resp_parts,
+                                    bytes_with_trailers(wire_bytes, trailers),
+                                )
+                            }
+                        }
+                    }
+                },
+            }
         }
     };
     normalize_response_for_downstream(&mut response, state.downstream_h2);
@@ -410,8 +779,9 @@ async fn handle_websocket_upgrade(
     state: &ConnState,
     req_ctx: &RequestContext,
     head_req: http::Request<()>,
-    incoming_body: Incoming,
+    body: BoxBody,
     client_upgrade: hyper::upgrade::OnUpgrade,
+    host_explicitly_overridden: bool,
 ) -> Response<BoxBody> {
     let (mut parts, ()) = head_req.into_parts();
     // RFC 6455 `101 Switching Protocols` requires HTTP/1.1; never negotiate `h2` upstream.
@@ -429,10 +799,7 @@ async fn handle_websocket_upgrade(
         );
     }
 
-    normalize_request_for_h1(&mut parts, &target);
-    let body: BoxBody = incoming_body
-        .map_err(|error| MitmError::Http(format!("read WebSocket upgrade body: {error}")))
-        .boxed();
+    normalize_request_for_h1(&mut parts, &target, host_explicitly_overridden);
     let upstream_req = http::Request::from_parts(parts, body);
 
     let mut upstream_resp = match sender.send_request(upstream_req).await {
@@ -458,7 +825,7 @@ async fn handle_websocket_upgrade(
             normalize_response_for_downstream(&mut replacement, false);
             replacement
         }
-        ResponseAction::Continue => {
+        ResponseAction::Continue | ResponseAction::BufferBody { .. } => {
             tokio::spawn(async move {
                 let Ok((client_upgraded, upstream_upgraded)) =
                     tokio::try_join!(client_upgrade, upstream_upgrade)
@@ -739,14 +1106,23 @@ where
     Ok(sender)
 }
 
-fn normalize_request_for_h1(parts: &mut http::request::Parts, target: &UpstreamTarget) {
+fn normalize_request_for_h1(
+    parts: &mut http::request::Parts,
+    target: &UpstreamTarget,
+    host_explicitly_overridden: bool,
+) {
     let was_h2 = parts.version == Version::HTTP_2;
     parts.version = Version::HTTP_11;
 
+    let default_port = if target.is_tls { 443 } else { 80 };
+
     // Normalize absolute-form URI to origin-form when forwarding directly to an origin server.
     if let Some(authority) = parts.uri.authority() {
-        let host_authority = authority.as_str().to_owned();
-        if !parts.headers.contains_key(HOST)
+        let host_authority = authority.port_u16().map_or_else(
+            || format_host_header(authority.host(), default_port, default_port),
+            |port| format_host_header(authority.host(), port, default_port),
+        );
+        if (!host_explicitly_overridden || !parts.headers.contains_key(HOST))
             && let Ok(val) = HeaderValue::from_str(&host_authority)
         {
             parts.headers.insert(HOST, val);
@@ -759,7 +1135,6 @@ fn normalize_request_for_h1(parts: &mut http::request::Parts, target: &UpstreamT
             parts.uri = origin_uri;
         }
     } else if !parts.headers.contains_key(HOST) {
-        let default_port = if target.is_tls { 443 } else { 80 };
         let host_value = format_host_header(&target.host, target.port, default_port);
         if let Ok(val) = HeaderValue::from_str(&host_value) {
             parts.headers.insert(HOST, val);
@@ -781,33 +1156,44 @@ fn normalize_request_for_h1(parts: &mut http::request::Parts, target: &UpstreamT
     }
 }
 
-fn normalize_request_for_h2(parts: &mut http::request::Parts, target: &UpstreamTarget) {
+fn normalize_request_for_h2(
+    parts: &mut http::request::Parts,
+    target: &UpstreamTarget,
+    host_explicitly_overridden: bool,
+) {
     parts.version = Version::HTTP_2;
 
-    let scheme = parts
-        .uri
-        .scheme_str()
-        .filter(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
-        .unwrap_or(if target.is_tls { "https" } else { "http" });
-    let default_port = if scheme.eq_ignore_ascii_case("https") {
-        443
-    } else {
-        80
+    let scheme = if target.is_tls { "https" } else { "http" };
+    let default_port = if target.is_tls { 443 } else { 80 };
+
+    let header_host = || {
+        parts
+            .headers
+            .get(HOST)
+            .and_then(|val| val.to_str().ok())
+            .map(str::trim)
+            .filter(|val| !val.is_empty())
+            .map(str::to_owned)
     };
-    let authority = parts
-        .uri
-        .authority()
-        .map(|auth| auth.as_str().to_owned())
-        .or_else(|| {
-            parts
-                .headers
-                .get(HOST)
-                .and_then(|val| val.to_str().ok())
-                .map(str::trim)
-                .filter(|val| !val.is_empty())
-                .map(str::to_owned)
+    let uri_authority = || {
+        parts.uri.authority().map(|auth| {
+            auth.port_u16().map_or_else(
+                || format_host_header(auth.host(), default_port, default_port),
+                |port| format_host_header(auth.host(), port, default_port),
+            )
         })
-        .unwrap_or_else(|| format_host_header(&target.host, target.port, default_port));
+    };
+
+    let authority = if host_explicitly_overridden {
+        header_host()
+            .or_else(uri_authority)
+            .unwrap_or_else(|| format_host_header(&target.host, target.port, default_port))
+    } else {
+        uri_authority()
+            .or_else(header_host)
+            .unwrap_or_else(|| format_host_header(&target.host, target.port, default_port))
+    };
+
     let path_and_query = if parts.method == Method::OPTIONS && parts.uri == "*" {
         "*"
     } else {
@@ -885,6 +1271,12 @@ fn strip_hop_by_hop_for_h2(headers: &mut HeaderMap) {
     }
 }
 
+fn unbracket_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 fn resolve_upstream_target(
     ctx: &ConnectionContext,
     parts: &http::request::Parts,
@@ -896,19 +1288,20 @@ fn resolve_upstream_target(
         _ => ctx.is_tls,
     };
 
+    let ctx_bare_host = unbracket_host(&ctx.target_host);
     let (host, port) = if let Some(authority) = parts.uri.authority() {
-        let host = authority.host().to_owned();
+        let host = unbracket_host(authority.host()).to_owned();
         let default_port = if is_tls { 443 } else { 80 };
         let port = authority.port_u16().unwrap_or_else(|| {
-            if host.eq_ignore_ascii_case(&ctx.target_host) {
+            if host.eq_ignore_ascii_case(ctx_bare_host) && is_tls == ctx.is_tls {
                 ctx.target_port
             } else {
                 default_port
             }
         });
         (host, port)
-    } else if !ctx.target_host.is_empty() {
-        (ctx.target_host.clone(), ctx.target_port)
+    } else if !ctx_bare_host.is_empty() {
+        (ctx_bare_host.to_owned(), ctx.target_port)
     } else {
         (
             ctx.dst_ip.map(|ip| ip.to_string()).unwrap_or_default(),
@@ -916,9 +1309,15 @@ fn resolve_upstream_target(
         )
     };
 
-    let host_changed = !host.eq_ignore_ascii_case(&ctx.target_host);
+    let host_changed = !host.eq_ignore_ascii_case(ctx_bare_host);
+    let dst_ip = if host_changed {
+        host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
+    } else {
+        ctx.dst_ip
+    };
+
     let sni = if is_tls {
-        if host_changed {
+        if host_changed || !ctx.is_tls {
             Some(host.clone())
         } else {
             ctx.sni.clone().or_else(|| Some(host.clone()))
@@ -927,7 +1326,7 @@ fn resolve_upstream_target(
         None
     };
 
-    let target_alpn = if alpn.is_empty() {
+    let target_alpn = if !is_tls || alpn.is_empty() {
         vec!["http/1.1".to_owned()]
     } else {
         alpn.to_vec()
@@ -935,7 +1334,7 @@ fn resolve_upstream_target(
 
     let target = UpstreamTarget {
         host: host.clone(),
-        dst_ip: if host_changed { None } else { ctx.dst_ip },
+        dst_ip,
         port,
         is_tls,
         sni: sni.clone(),
@@ -951,17 +1350,18 @@ fn resolve_upstream_target(
 }
 
 fn format_host_header(host: &str, port: u16, default_port: u16) -> String {
-    let needs_brackets = host.contains(':') && !host.starts_with('[');
+    let bare = unbracket_host(host);
+    let needs_brackets = bare.contains(':');
     if port == default_port {
         if needs_brackets {
-            format!("[{host}]")
+            format!("[{bare}]")
         } else {
-            host.to_owned()
+            bare.to_owned()
         }
     } else if needs_brackets {
-        format!("[{host}]:{port}")
+        format!("[{bare}]:{port}")
     } else {
-        format!("{host}:{port}")
+        format!("{bare}:{port}")
     }
 }
 

@@ -19,7 +19,11 @@ use rustls::AlertDescription;
 
 use crate::BoxFuture;
 use crate::cert::CertIdentity;
-use crate::interceptor::{Interceptor, MitmEvent, RequestAction, RequestContext, ResponseAction};
+use crate::interceptor::{
+    BoxBody, Interceptor, MitmEvent, RequestAction, RequestBodyAction, RequestContext,
+    ResponseAction, ResponseBodyAction,
+};
+use bytes::Bytes;
 
 /// Default number of consecutive certificate-rejection alerts required to activate a bypass.
 pub const DEFAULT_PINNING_THRESHOLD: u32 = 2;
@@ -452,12 +456,43 @@ impl Interceptor for PinningInterceptor {
         self.inner.on_request(ctx, req)
     }
 
+    fn on_request_body<'a>(
+        &'a self,
+        ctx: &'a RequestContext,
+        req: &'a mut http::Request<()>,
+        body: &'a mut Bytes,
+    ) -> BoxFuture<'a, RequestBodyAction> {
+        self.inner.on_request_body(ctx, req, body)
+    }
+
     fn on_response<'a>(
         &'a self,
         ctx: &'a RequestContext,
         resp: &'a mut http::Response<()>,
     ) -> BoxFuture<'a, ResponseAction> {
         self.inner.on_response(ctx, resp)
+    }
+
+    fn on_response_body<'a>(
+        &'a self,
+        ctx: &'a RequestContext,
+        resp: &'a mut http::Response<()>,
+        body: &'a mut Bytes,
+    ) -> BoxFuture<'a, ResponseBodyAction> {
+        self.inner.on_response_body(ctx, resp, body)
+    }
+
+    fn on_short_circuit(
+        &self,
+        ctx: &RequestContext,
+        req: &http::Request<()>,
+        resp: &mut http::Response<BoxBody>,
+    ) {
+        self.inner.on_short_circuit(ctx, req, resp);
+    }
+
+    fn on_request_dropped(&self, ctx: &RequestContext, req: &http::Request<()>) {
+        self.inner.on_request_dropped(ctx, req);
     }
 
     fn on_event(&self, event: MitmEvent) {

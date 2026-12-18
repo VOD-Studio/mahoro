@@ -5,6 +5,7 @@
 
 pub mod ca;
 pub mod cert;
+pub mod codec;
 pub mod engine;
 pub mod http_engine;
 pub mod interceptor;

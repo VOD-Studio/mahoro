@@ -4486,7 +4486,10 @@ dependencies = [
 name = "mahoro-mitm"
 version = "1.19.35"
 dependencies = [
+ "brotli",
+ "brotli-decompressor",
  "bytes",
+ "flate2",
  "futures-util",
  "getrandom 0.4.4",
  "hex",
@@ -4504,6 +4507,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "x509-parser",
+ "zstd",
 ]
 
 [[package]]
