@@ -404,3 +404,86 @@ async fn script_interceptor_short_circuits_rewrites_gzip_binary_fails_open_and_s
     let chunk2 = s_body.collect().await.unwrap().to_bytes();
     assert_eq!(chunk2, Bytes::from_static(b"part2"));
 }
+
+#[tokio::test]
+async fn non_buffering_http_request_script_applies_body_replacement_with_normalized_framing() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = listener.local_addr().unwrap();
+    let origin_task = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let service = service_fn(move |req: Request<Incoming>| async move {
+            let cl = req
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let ce = req.headers().contains_key(CONTENT_ENCODING);
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            let reply = format!("cl={cl}|ce={ce}|body={}", String::from_utf8_lossy(&body));
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(full_body(reply))
+                    .unwrap(),
+            )
+        });
+        let _ = server_http1::Builder::new()
+            .serve_connection(TokioIo::new(stream), service)
+            .await;
+    });
+
+    let runtime = Arc::new(QuickJsRuntime::new(
+        ScriptRuntimeConfig::default(),
+        ScriptHostServices::default(),
+    ));
+    let mut replace_spec = HttpScriptSpec::http_request(
+        "replace-req-body",
+        r"^http://app\.js\.test/replace$",
+        r#"
+        $done({
+            headers: { "Content-Type": "text/plain" },
+            body: "replaced-without-buffering"
+        });
+        "#,
+    );
+    replace_spec.requires_body = false;
+
+    let interceptor = Arc::new(ScriptInterceptor::new(runtime, vec![replace_spec]).unwrap());
+    let dialer = Arc::new(CountingDialer {
+        origin: origin_addr,
+        calls: AtomicUsize::new(0),
+    });
+    let tls = Arc::new(UpstreamTlsConnector::new(UpstreamTlsConfig::default()).unwrap());
+    let engine = Arc::new(HttpEngine::new(dialer, tls, interceptor));
+
+    let ctx = ConnectionContext {
+        connection_id: 2,
+        client_addr: None,
+        target_host: "app.js.test".to_owned(),
+        dst_ip: None,
+        target_port: 80,
+        is_tls: false,
+        sni: None,
+        routing_context: None,
+    };
+
+    let resp = send_h1(
+        engine,
+        ctx,
+        Request::builder()
+            .method("POST")
+            .uri("/replace")
+            .header(HOST, "app.js.test")
+            .header(CONTENT_ENCODING, "gzip")
+            .body(full_body("ignored-original-body"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body, "cl=26|ce=false|body=replaced-without-buffering");
+    origin_task.abort();
+}

@@ -571,6 +571,7 @@ async fn handle_request(
     let started_at = Instant::now();
     let request_id = state.next_request_id.fetch_add(1, Ordering::Relaxed);
     let (parts, incoming_body) = req.into_parts();
+    let original_uri = parts.uri.clone();
     let original_host_header = parts.headers.get(HOST).cloned();
 
     let mut head_req = http::Request::from_parts(parts, ());
@@ -606,6 +607,14 @@ async fn handle_request(
         }
         RequestAction::Drop => return Err(StreamDropped),
         RequestAction::Continue => map_incoming(incoming_body, "read request body"),
+        RequestAction::ReplaceBody(body_buf) => {
+            codec::normalize_headers_after_body_mutation(
+                head_req.headers_mut(),
+                body_buf.len(),
+                true,
+            );
+            full_body(body_buf)
+        }
         RequestAction::BufferBody { max_bytes } => {
             match read_bounded_body(
                 incoming_body,
@@ -656,6 +665,7 @@ async fn handle_request(
 
     let host_explicitly_overridden = req_ctx.annotations.host_header_overridden()
         || head_req.headers().get(HOST) != original_host_header.as_ref();
+    let uri_rewritten = head_req.uri() != &original_uri;
 
     if let Some(client_upgrade) = client_upgrade
         && is_websocket_upgrade(&head_req)
@@ -667,6 +677,7 @@ async fn handle_request(
             body,
             client_upgrade,
             host_explicitly_overridden,
+            uri_rewritten,
         )
         .await);
     }
@@ -676,7 +687,8 @@ async fn handle_request(
         .tap_request_body(&req_ctx, &head_req, body);
 
     let (mut parts, ()) = head_req.into_parts();
-    let (target, key) = resolve_upstream_target(&state.ctx, &parts, &state.upstream_alpn);
+    let (target, key) =
+        resolve_upstream_target(&state.ctx, &parts, &state.upstream_alpn, uri_rewritten);
     let host_pool = state.host_pool(&key).await;
 
     let sender = match acquire_upstream(&state, &req_ctx, &target, &host_pool).await {
@@ -815,12 +827,13 @@ async fn handle_websocket_upgrade(
     body: BoxBody,
     client_upgrade: hyper::upgrade::OnUpgrade,
     host_explicitly_overridden: bool,
+    uri_rewritten: bool,
 ) -> Response<BoxBody> {
     let ws_req_snapshot = head_req.clone();
     let (mut parts, ()) = head_req.into_parts();
     // RFC 6455 `101 Switching Protocols` requires HTTP/1.1; never negotiate `h2` upstream.
     let h1_alpn = ["http/1.1".to_owned()];
-    let (target, _key) = resolve_upstream_target(&state.ctx, &parts, &h1_alpn);
+    let (target, _key) = resolve_upstream_target(&state.ctx, &parts, &h1_alpn, uri_rewritten);
 
     let mut sender = match dial_upstream_h1_only(state, req_ctx, &target, true).await {
         Ok(sender) => sender,
@@ -1398,6 +1411,7 @@ fn resolve_upstream_target(
     ctx: &ConnectionContext,
     parts: &http::request::Parts,
     alpn: &[String],
+    uri_rewritten: bool,
 ) -> (UpstreamTarget, UpstreamKey) {
     let is_tls = match parts.uri.scheme_str() {
         Some(scheme) if scheme.eq_ignore_ascii_case("http") => false,
@@ -1410,7 +1424,10 @@ fn resolve_upstream_target(
         let host = unbracket_host(authority.host()).to_owned();
         let default_port = if is_tls { 443 } else { 80 };
         let port = authority.port_u16().unwrap_or_else(|| {
-            if host.eq_ignore_ascii_case(ctx_bare_host) && is_tls == ctx.is_tls {
+            // Inherit the connection's nonstandard port only when no interceptor rewrote
+            // the request into a new absolute destination (e.g. `https://example.test/new`
+            // from `:8443` explicitly targets default port `443`).
+            if !uri_rewritten && host.eq_ignore_ascii_case(ctx_bare_host) && is_tls == ctx.is_tls {
                 ctx.target_port
             } else {
                 default_port

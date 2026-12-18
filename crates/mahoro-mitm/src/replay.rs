@@ -402,6 +402,14 @@ impl ReplayEngine {
                         "request dropped by rewrite rule (reject-drop)".to_owned(),
                     ));
                 }
+                RequestAction::ReplaceBody(buf) => {
+                    codec::normalize_headers_after_body_mutation(
+                        head_req.headers_mut(),
+                        buf.len(),
+                        true,
+                    );
+                    req_body = buf;
+                }
                 RequestAction::BufferBody { max_bytes } => {
                     if req_body.len() <= max_bytes
                         && let Ok(decoded) =

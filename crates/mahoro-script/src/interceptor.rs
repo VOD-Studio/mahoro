@@ -429,6 +429,7 @@ impl Interceptor for ScriptInterceptor {
 
             let mut current_url = current_request_url(ctx, req);
             let mut max_buffer: Option<usize> = None;
+            let mut replaced_body: Option<Bytes> = None;
 
             for script in &self.scripts {
                 if script.spec.kind != ScriptKind::HttpRequest
@@ -465,6 +466,9 @@ impl Interceptor for ScriptInterceptor {
                     }
                     ScriptDone::Mutate(mutation) => {
                         apply_request_mutation(ctx, req, &mutation);
+                        if let Some(new_body) = mutation.body {
+                            replaced_body = Some(new_body.into_bytes());
+                        }
                         current_url = current_request_url(ctx, req);
                         if current_url != ctx.original_url {
                             ctx.annotations
@@ -473,6 +477,24 @@ impl Interceptor for ScriptInterceptor {
                         ctx.annotations.record_rule_tag(&script.spec.name);
                     }
                 }
+            }
+
+            if let Some(mut body) = replaced_body {
+                if max_buffer.is_some() {
+                    match self.on_request_body(ctx, req, &mut body).await {
+                        RequestBodyAction::ShortCircuit(resp) => {
+                            return RequestAction::ShortCircuit(resp);
+                        }
+                        RequestBodyAction::Drop => return RequestAction::Drop,
+                        RequestBodyAction::Mutated | RequestBodyAction::Continue | _ => {}
+                    }
+                    current_url = current_request_url(ctx, req);
+                }
+                self.cache_request(
+                    ctx,
+                    request_to_input(&current_url, req, Some(ScriptBody::Bytes(body.clone()))),
+                );
+                return RequestAction::ReplaceBody(body);
             }
 
             self.cache_request(ctx, request_to_input(&current_url, req, None));

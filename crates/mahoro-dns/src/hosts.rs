@@ -167,6 +167,9 @@ impl HostsTable {
     }
 
     /// Returns the immediate alias from the dynamic overlay or static hosts table.
+    ///
+    /// When the dynamic overlay matches `host`, it is authoritative: a non-alias
+    /// overlay entry (such as an IP address) shadows any static alias and returns `None`.
     #[must_use]
     pub fn configured_alias_owned(&self, host: &str) -> Option<String> {
         if let Some(overlay) = self
@@ -174,9 +177,12 @@ impl HostsTable {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            && let Some([HostValue::Domain(alias)]) = overlay.search(host).map(Vec::as_slice)
+            && let Some(values) = overlay.search(host)
         {
-            return Some(alias.clone());
+            return match values.as_slice() {
+                [HostValue::Domain(alias)] => Some(alias.clone()),
+                _ => None,
+            };
         }
         self.configured_alias(host).map(str::to_owned)
     }
@@ -367,5 +373,37 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn overlay_ip_shadows_static_domain_alias() {
+        let mut table = HostsTable::new(false);
+        table
+            .insert_str("service.test", "legacy.alias.example")
+            .unwrap();
+        assert_eq!(
+            table.configured_alias_owned("service.test").as_deref(),
+            Some("legacy.alias.example")
+        );
+
+        // Module overlay mapping the same host to a literal IP must shadow the static alias.
+        table.set_overlay([(
+            "service.test".to_owned(),
+            vec![HostValue::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)))],
+        )]);
+        assert_eq!(table.configured_alias_owned("service.test"), None);
+        assert_eq!(
+            table.lookup("service.test"),
+            Some(vec![HostValue::Ip(IpAddr::V4(Ipv4Addr::new(
+                198, 51, 100, 9
+            )))])
+        );
+
+        // Clearing the overlay restores the static alias.
+        table.set_overlay(std::iter::empty());
+        assert_eq!(
+            table.configured_alias_owned("service.test").as_deref(),
+            Some("legacy.alias.example")
+        );
     }
 }

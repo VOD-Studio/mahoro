@@ -1089,6 +1089,75 @@ async fn uri_rewrite_reresolves_host_port_scheme_sni_and_preserves_explicit_host
 }
 
 #[tokio::test]
+async fn absolute_rewrite_to_same_host_without_port_uses_scheme_default_port() {
+    let origin_443 = spawn_plain_http1_origin(|req| async move {
+        let host = req
+            .headers()
+            .get(HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(full_body(format!(
+                "default-port|host={host}|path={}",
+                req.uri()
+            )))
+            .unwrap()
+    })
+    .await;
+
+    struct RewriteToDefaultPort;
+    impl Interceptor for RewriteToDefaultPort {
+        fn on_request<'a>(
+            &'a self,
+            _ctx: &'a RequestContext,
+            req: &'a mut Request<()>,
+        ) -> BoxFuture<'a, RequestAction> {
+            *req.uri_mut() = "http://same-host.test/rewritten".parse().unwrap();
+            Box::pin(std::future::ready(RequestAction::Continue))
+        }
+    }
+
+    let mut routes = HashMap::new();
+    routes.insert(("same-host.test".to_owned(), 80), origin_443);
+    let dialer = Arc::new(RoutingDialer::with_routes(origin_443, routes));
+    let upstream_tls = Arc::new(UpstreamTlsConnector::new(UpstreamTlsConfig::default()).unwrap());
+    let engine = Arc::new(HttpEngine::new(
+        Arc::clone(&dialer) as Arc<dyn UpstreamDialer>,
+        upstream_tls,
+        Arc::new(RewriteToDefaultPort),
+    ));
+
+    // Original connection targeted nonstandard port 8080; rewriting to `http://same-host.test/rewritten`
+    // omits the port and must resolve to scheme default port 80 (not inherit 8080).
+    let ctx = ConnectionContext {
+        connection_id: 99,
+        client_addr: None,
+        target_host: "same-host.test".to_owned(),
+        dst_ip: None,
+        target_port: 8080,
+        is_tls: false,
+        sni: None,
+        routing_context: None,
+    };
+    let req = Request::builder()
+        .uri("/original")
+        .header(HOST, "same-host.test:8080")
+        .body(full_body(""))
+        .unwrap();
+    let resp = send_h1_through_engine(engine, ctx, req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body, "default-port|host=same-host.test|path=/rewritten");
+
+    let targets = dialer.recorded_targets();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].host, "same-host.test");
+    assert_eq!(targets[0].port, 80);
+}
+
+#[tokio::test]
 async fn request_action_drop_aborts_h1_and_resets_h2_stream_with_zero_dials() {
     let origin = spawn_plain_http1_origin(|_req| async move {
         Response::builder()

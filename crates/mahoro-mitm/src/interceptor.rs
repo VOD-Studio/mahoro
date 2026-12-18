@@ -366,6 +366,11 @@ pub enum RequestAction {
     /// If the request body exceeds `max_bytes`, the HTTP Engine fails open and streams the
     /// original body untouched without invoking `on_request_body`.
     BufferBody { max_bytes: usize },
+    /// Replace the outgoing request body immediately without buffering the incoming wire body.
+    ///
+    /// Framing headers (`Content-Length`, `Transfer-Encoding`, `Content-Encoding`, `Content-MD5`)
+    /// are normalized automatically before dialing upstream.
+    ReplaceBody(Bytes),
     /// Return a local HTTP response immediately without calling [`crate::upstream::UpstreamDialer`].
     ShortCircuit(http::Response<BoxBody>),
     /// Abort the downstream stream/connection cleanly without sending an HTTP response
@@ -674,11 +679,15 @@ impl Interceptor for InterceptorChain {
     ) -> BoxFuture<'a, RequestAction> {
         Box::pin(async move {
             let mut max_buffer: Option<usize> = None;
+            let mut replaced_body: Option<Bytes> = None;
             for interceptor in &self.interceptors {
                 match interceptor.on_request(ctx, req).await {
                     RequestAction::Continue => {}
                     RequestAction::BufferBody { max_bytes } => {
                         max_buffer = Some(max_buffer.map_or(max_bytes, |prev| prev.max(max_bytes)));
+                    }
+                    RequestAction::ReplaceBody(body) => {
+                        replaced_body = Some(body);
                     }
                     RequestAction::ShortCircuit(mut resp) => {
                         ctx.annotations.mark_short_circuited("");
@@ -691,6 +700,25 @@ impl Interceptor for InterceptorChain {
                         return RequestAction::Drop;
                     }
                 }
+            }
+
+            if let Some(mut body) = replaced_body {
+                if max_buffer.is_some() {
+                    match self.on_request_body(ctx, req, &mut body).await {
+                        RequestBodyAction::ShortCircuit(resp) => {
+                            return RequestAction::ShortCircuit(resp);
+                        }
+                        RequestBodyAction::Drop => return RequestAction::Drop,
+                        RequestBodyAction::Mutated | RequestBodyAction::Continue => {}
+                    }
+                }
+                if !self.observers.is_empty() {
+                    let mut snapshot = req.clone();
+                    for observer in &self.observers {
+                        let _ = observer.on_request(ctx, &mut snapshot).await;
+                    }
+                }
+                return RequestAction::ReplaceBody(body);
             }
 
             if !self.observers.is_empty() {
