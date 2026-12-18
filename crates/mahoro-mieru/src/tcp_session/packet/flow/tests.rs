@@ -173,3 +173,41 @@ fn receiver_binds_sequence_gaps_to_the_advertised_window_and_reopens_it_on_read(
         io::ErrorKind::TimedOut
     );
 }
+
+#[test]
+fn client_packet_session_opens_when_server_data_arrives_before_open_response() {
+    let start = Instant::now();
+    let profile = Arc::new(TrafficPattern {
+        mode: 1,
+        ..TrafficPattern::default()
+    });
+    let mut client = Flow::new(9, profile.clone(), Some(vec![7; 32]), start);
+    let mut server = Flow::new(9, profile, None, start);
+
+    // Client sends OpenRequest; deferred data waits while opening.
+    let mut open_frames = output(&mut client, start);
+    assert_eq!(open_frames.len(), 1);
+    assert!(open_frames[0].opens());
+    assert!(output(&mut client, start).is_empty());
+
+    // Server receives OpenRequest and emits OpenResponse (seq 0) + Data (seq 1).
+    server.input(open_frames.remove(0), start).unwrap();
+    server.queue_data(b"ok");
+    let mut server_frames = output(&mut server, start);
+    assert_eq!(server_frames.len(), 2);
+    let open_response = server_frames.remove(0);
+    let server_data = server_frames.remove(0);
+
+    // Deliver server Data (seq 1) before OpenResponse (seq 0).
+    client.input(server_data, start).unwrap();
+    assert!(!client.opening());
+
+    // Deferred client data is now released immediately instead of stalling.
+    let client_data = output(&mut client, start);
+    assert_eq!(client_data.len(), 1);
+    assert_eq!(client_data[0].payload, vec![7; 32]);
+
+    // When the delayed OpenResponse arrives, buffered server data becomes readable.
+    client.input(open_response, start).unwrap();
+    assert_eq!(client.readable(), b"ok");
+}
