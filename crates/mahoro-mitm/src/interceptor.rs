@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use bytes::Bytes;
 use http::header::HOST;
@@ -37,6 +38,9 @@ struct RequestAnnotationState {
     short_circuited: bool,
     short_circuit_source: Option<String>,
     host_header_overridden: bool,
+    capture_id: Option<u64>,
+    connect_ms: Option<f64>,
+    tls_ms: Option<f64>,
     attributes: BTreeMap<String, String>,
 }
 
@@ -167,6 +171,59 @@ impl RequestAnnotations {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.attributes.get(key).cloned()
     }
+
+    /// Associates a capture entry ID with this request.
+    pub fn set_capture_id(&self, id: u64) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.capture_id = Some(id);
+    }
+
+    /// Returns the capture entry ID associated with this request, if any.
+    #[must_use]
+    pub fn capture_id(&self) -> Option<u64> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.capture_id
+    }
+
+    /// Records upstream TCP connect and TLS handshake timings in milliseconds.
+    pub fn record_upstream_timings(&self, connect_ms: Option<f64>, tls_ms: Option<f64>) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if connect_ms.is_some() {
+            guard.connect_ms = connect_ms;
+        }
+        if tls_ms.is_some() {
+            guard.tls_ms = tls_ms;
+        }
+    }
+
+    /// Returns recorded `(connect_ms, tls_ms)` upstream timings, if measured.
+    #[must_use]
+    pub fn upstream_timings(&self) -> (Option<f64>, Option<f64>) {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (guard.connect_ms, guard.tls_ms)
+    }
+}
+
+/// Non-blocking observer receiving raw WebSocket frame slices on upgraded HTTP/1.1 tunnels.
+pub trait WsStreamObserver: Send + Sync {
+    /// Called immediately after client -> server bytes are relayed untouched.
+    fn on_client_bytes(&self, data: &[u8]);
+    /// Called immediately after server -> client bytes are relayed untouched.
+    fn on_server_bytes(&self, data: &[u8]);
+    /// Called once when the upgraded bidirectional WebSocket tunnel finishes.
+    fn on_close(&self);
 }
 
 /// Per-request metadata passed to [`Interceptor`] hooks.
@@ -193,6 +250,8 @@ pub struct RequestContext {
     /// Canonical full request URL (`scheme://host[:port]/path[?query]`) captured prior to
     /// any interceptor mutations.
     pub original_url: String,
+    /// Monotonic timestamp recorded when the HTTP Engine began handling this request.
+    pub started_at: Instant,
     /// Shared per-request annotation bag populated by interceptors.
     pub annotations: RequestAnnotations,
 }
@@ -442,6 +501,45 @@ pub trait Interceptor: Send + Sync {
     /// Passive observer hook invoked synchronously when an earlier interceptor drops a request
     /// locally (via [`RequestAction::Drop`] or [`RequestBodyAction::Drop`]).
     fn on_request_dropped(&self, _ctx: &RequestContext, _req: &http::Request<()>) {}
+
+    /// Non-blocking streaming hook wrapping the outbound request [`BoxBody`] before upstream send.
+    ///
+    /// Default implementation returns `body` untouched with zero allocation.
+    fn tap_request_body(
+        &self,
+        _ctx: &RequestContext,
+        _req: &http::Request<()>,
+        body: BoxBody,
+    ) -> BoxBody {
+        body
+    }
+
+    /// Non-blocking streaming hook wrapping the finalized downstream response [`BoxBody`].
+    ///
+    /// Default implementation leaves `resp` untouched with zero allocation.
+    fn tap_response_body(&self, _ctx: &RequestContext, _resp: &mut http::Response<BoxBody>) {}
+
+    /// Passive observer hook invoked when upstream dialing, TLS, or HTTP forwarding fails.
+    fn on_upstream_error(
+        &self,
+        _ctx: &RequestContext,
+        _req: &http::Request<()>,
+        _error: &MitmError,
+    ) {
+    }
+
+    /// Optional non-blocking observer attached when an HTTP/1.1 connection upgrades via
+    /// `101 Switching Protocols` to a bidirectional WebSocket tunnel.
+    ///
+    /// Returning `None` keeps the zero-overhead `copy_bidirectional` path untouched.
+    fn on_websocket_upgrade(
+        &self,
+        _ctx: &RequestContext,
+        _req: &http::Request<()>,
+        _resp: &http::Response<()>,
+    ) -> Option<Arc<dyn WsStreamObserver>> {
+        None
+    }
 
     /// Observes connection-level lifecycle events synchronously.
     fn on_event(&self, _event: MitmEvent) {}
@@ -750,12 +848,91 @@ impl Interceptor for InterceptorChain {
         self.notify_dropped(ctx, req);
     }
 
+    fn tap_request_body(
+        &self,
+        ctx: &RequestContext,
+        req: &http::Request<()>,
+        mut body: BoxBody,
+    ) -> BoxBody {
+        for interceptor in &self.interceptors {
+            body = interceptor.tap_request_body(ctx, req, body);
+        }
+        for observer in &self.observers {
+            body = observer.tap_request_body(ctx, req, body);
+        }
+        body
+    }
+
+    fn tap_response_body(&self, ctx: &RequestContext, resp: &mut http::Response<BoxBody>) {
+        for interceptor in &self.interceptors {
+            interceptor.tap_response_body(ctx, resp);
+        }
+        for observer in &self.observers {
+            observer.tap_response_body(ctx, resp);
+        }
+    }
+
+    fn on_upstream_error(&self, ctx: &RequestContext, req: &http::Request<()>, error: &MitmError) {
+        for interceptor in &self.interceptors {
+            interceptor.on_upstream_error(ctx, req, error);
+        }
+        for observer in &self.observers {
+            observer.on_upstream_error(ctx, req, error);
+        }
+    }
+
+    fn on_websocket_upgrade(
+        &self,
+        ctx: &RequestContext,
+        req: &http::Request<()>,
+        resp: &http::Response<()>,
+    ) -> Option<Arc<dyn WsStreamObserver>> {
+        let mut observers: Vec<Arc<dyn WsStreamObserver>> = Vec::new();
+        for interceptor in &self.interceptors {
+            if let Some(obs) = interceptor.on_websocket_upgrade(ctx, req, resp) {
+                observers.push(obs);
+            }
+        }
+        for observer in &self.observers {
+            if let Some(obs) = observer.on_websocket_upgrade(ctx, req, resp) {
+                observers.push(obs);
+            }
+        }
+        match observers.len() {
+            0 => None,
+            1 => observers.pop(),
+            _ => Some(Arc::new(MultiWsObserver(observers))),
+        }
+    }
+
     fn on_event(&self, event: MitmEvent) {
         for interceptor in &self.interceptors {
             interceptor.on_event(event.clone());
         }
         for observer in &self.observers {
             observer.on_event(event.clone());
+        }
+    }
+}
+
+struct MultiWsObserver(Vec<Arc<dyn WsStreamObserver>>);
+
+impl WsStreamObserver for MultiWsObserver {
+    fn on_client_bytes(&self, data: &[u8]) {
+        for obs in &self.0 {
+            obs.on_client_bytes(data);
+        }
+    }
+
+    fn on_server_bytes(&self, data: &[u8]) {
+        for obs in &self.0 {
+            obs.on_server_bytes(data);
+        }
+    }
+
+    fn on_close(&self) {
+        for obs in &self.0 {
+            obs.on_close();
         }
     }
 }

@@ -12,6 +12,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
+use std::time::Instant;
 
 use bytes::{Bytes, BytesMut};
 use http::header::{
@@ -25,14 +26,15 @@ use hyper::client::conn::{http1 as client_http1, http2 as client_http2};
 use hyper::server::conn::{http1 as server_http1, http2 as server_http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 use crate::MitmError;
 use crate::codec;
 use crate::interceptor::{
     BoxBody, Interceptor, RequestAction, RequestAnnotations, RequestBodyAction, RequestContext,
-    ResponseAction, ResponseBodyAction, canonical_request_url, empty_body, full_body,
+    ResponseAction, ResponseBodyAction, WsStreamObserver, canonical_request_url, empty_body,
+    full_body,
 };
 use crate::upstream::{UpstreamDialer, UpstreamTarget, UpstreamTlsConnector};
 
@@ -555,6 +557,7 @@ async fn handle_request(
     state: Arc<ConnState>,
     req: hyper::Request<Incoming>,
 ) -> Result<Response<BoxBody>, StreamDropped> {
+    let started_at = Instant::now();
     let request_id = state.next_request_id.fetch_add(1, Ordering::Relaxed);
     let (parts, incoming_body) = req.into_parts();
     let original_host_header = parts.headers.get(HOST).cloned();
@@ -578,6 +581,7 @@ async fn handle_request(
         sni: state.ctx.sni.clone(),
         method: head_req.method().clone(),
         original_url,
+        started_at,
         annotations: RequestAnnotations::new(),
     };
 
@@ -656,26 +660,39 @@ async fn handle_request(
         .await);
     }
 
+    let body = state
+        .interceptor
+        .tap_request_body(&req_ctx, &head_req, body);
+
     let (mut parts, ()) = head_req.into_parts();
     let (target, key) = resolve_upstream_target(&state.ctx, &parts, &state.upstream_alpn);
     let host_pool = state.host_pool(&key).await;
 
-    let sender = match acquire_upstream(&state, &target, &host_pool).await {
+    let sender = match acquire_upstream(&state, &req_ctx, &target, &host_pool).await {
         Ok(conn) => conn,
-        Err(error) => return Ok(bad_gateway(&error, state.downstream_h2)),
+        Err(error) => {
+            let err_req = http::Request::from_parts(parts, ());
+            state
+                .interceptor
+                .on_upstream_error(&req_ctx, &err_req, &error);
+            return Ok(bad_gateway(&error, state.downstream_h2));
+        }
     };
 
     let upstream_resp = match sender {
         UpstreamSender::Http1(mut tx) => {
             normalize_request_for_h1(&mut parts, &target, host_explicitly_overridden);
+            let err_snapshot = parts.clone();
             let upstream_req = http::Request::from_parts(parts, body);
             let resp = match tx.send_request(upstream_req).await {
                 Ok(resp) => resp,
                 Err(error) => {
-                    return Ok(bad_gateway(
-                        &MitmError::Http(format!("send upstream HTTP/1.1 request: {error}")),
-                        state.downstream_h2,
-                    ));
+                    let err = MitmError::Http(format!("send upstream HTTP/1.1 request: {error}"));
+                    let err_req = http::Request::from_parts(err_snapshot, ());
+                    state
+                        .interceptor
+                        .on_upstream_error(&req_ctx, &err_req, &err);
+                    return Ok(bad_gateway(&err, state.downstream_h2));
                 }
             };
             // Return the sender so it is not held while streaming the body; concurrent H2
@@ -688,6 +705,7 @@ async fn handle_request(
             mut sender,
         } => {
             normalize_request_for_h2(&mut parts, &target, host_explicitly_overridden);
+            let err_snapshot = parts.clone();
             let upstream_req = http::Request::from_parts(parts, body);
             match sender.send_request(upstream_req).await {
                 Ok(resp) => resp,
@@ -695,10 +713,12 @@ async fn handle_request(
                     if sender.is_closed() {
                         evict_h2_sender(&host_pool, generation).await;
                     }
-                    return Ok(bad_gateway(
-                        &MitmError::Http(format!("send upstream HTTP/2 request: {error}")),
-                        state.downstream_h2,
-                    ));
+                    let err = MitmError::Http(format!("send upstream HTTP/2 request: {error}"));
+                    let err_req = http::Request::from_parts(err_snapshot, ());
+                    state
+                        .interceptor
+                        .on_upstream_error(&req_ctx, &err_req, &err);
+                    return Ok(bad_gateway(&err, state.downstream_h2));
                 }
             }
         }
@@ -773,6 +793,7 @@ async fn finalize_response(
         }
     };
     normalize_response_for_downstream(&mut response, state.downstream_h2);
+    state.interceptor.tap_response_body(req_ctx, &mut response);
     response
 }
 
@@ -784,20 +805,27 @@ async fn handle_websocket_upgrade(
     client_upgrade: hyper::upgrade::OnUpgrade,
     host_explicitly_overridden: bool,
 ) -> Response<BoxBody> {
+    let ws_req_snapshot = head_req.clone();
     let (mut parts, ()) = head_req.into_parts();
     // RFC 6455 `101 Switching Protocols` requires HTTP/1.1; never negotiate `h2` upstream.
     let h1_alpn = ["http/1.1".to_owned()];
     let (target, _key) = resolve_upstream_target(&state.ctx, &parts, &h1_alpn);
 
-    let mut sender = match dial_upstream_h1_only(state, &target, true).await {
+    let mut sender = match dial_upstream_h1_only(state, req_ctx, &target, true).await {
         Ok(sender) => sender,
-        Err(error) => return bad_gateway(&error, false),
+        Err(error) => {
+            state
+                .interceptor
+                .on_upstream_error(req_ctx, &ws_req_snapshot, &error);
+            return bad_gateway(&error, false);
+        }
     };
     if let Err(error) = sender.ready().await {
-        return bad_gateway(
-            &MitmError::Http(format!("upstream WebSocket sender not ready: {error}")),
-            false,
-        );
+        let err = MitmError::Http(format!("upstream WebSocket sender not ready: {error}"));
+        state
+            .interceptor
+            .on_upstream_error(req_ctx, &ws_req_snapshot, &err);
+        return bad_gateway(&err, false);
     }
 
     normalize_request_for_h1(&mut parts, &target, host_explicitly_overridden);
@@ -806,10 +834,11 @@ async fn handle_websocket_upgrade(
     let mut upstream_resp = match sender.send_request(upstream_req).await {
         Ok(resp) => resp,
         Err(error) => {
-            return bad_gateway(
-                &MitmError::Http(format!("send upstream WebSocket upgrade: {error}")),
-                false,
-            );
+            let err = MitmError::Http(format!("send upstream WebSocket upgrade: {error}"));
+            state
+                .interceptor
+                .on_upstream_error(req_ctx, &ws_req_snapshot, &err);
+            return bad_gateway(&err, false);
         }
     };
 
@@ -824,24 +853,77 @@ async fn handle_websocket_upgrade(
     match state.interceptor.on_response(req_ctx, &mut head_resp).await {
         ResponseAction::Replace(mut replacement) => {
             normalize_response_for_downstream(&mut replacement, false);
+            state
+                .interceptor
+                .tap_response_body(req_ctx, &mut replacement);
             replacement
         }
         ResponseAction::Continue | ResponseAction::BufferBody { .. } => {
+            let ws_observer =
+                state
+                    .interceptor
+                    .on_websocket_upgrade(req_ctx, &ws_req_snapshot, &head_resp);
             tokio::spawn(async move {
                 let Ok((client_upgraded, upstream_upgraded)) =
                     tokio::try_join!(client_upgrade, upstream_upgrade)
                 else {
+                    if let Some(observer) = ws_observer {
+                        observer.on_close();
+                    }
                     return;
                 };
                 let mut client_io = TokioIo::new(client_upgraded);
                 let mut upstream_io = TokioIo::new(upstream_upgraded);
-                let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
+                if let Some(observer) = ws_observer {
+                    relay_websocket_observed(client_io, upstream_io, observer).await;
+                } else {
+                    let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
+                }
             });
             let (mut resp_parts, ()) = head_resp.into_parts();
             resp_parts.version = Version::HTTP_11;
             Response::from_parts(resp_parts, empty_body())
         }
     }
+}
+
+async fn relay_websocket_observed<C, U>(
+    client_io: C,
+    upstream_io: U,
+    observer: Arc<dyn WsStreamObserver>,
+) where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut c_read, mut c_write) = tokio::io::split(client_io);
+    let (mut u_read, mut u_write) = tokio::io::split(upstream_io);
+
+    let obs_c = Arc::clone(&observer);
+    let c_to_u = async move {
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = c_read.read(&mut buf).await {
+            if n == 0 || u_write.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+            obs_c.on_client_bytes(&buf[..n]);
+        }
+        let _ = u_write.shutdown().await;
+    };
+
+    let obs_u = Arc::clone(&observer);
+    let u_to_c = async move {
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = u_read.read(&mut buf).await {
+            if n == 0 || c_write.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+            obs_u.on_server_bytes(&buf[..n]);
+        }
+        let _ = c_write.shutdown().await;
+    };
+
+    let _ = tokio::join!(c_to_u, u_to_c);
+    observer.on_close();
 }
 
 async fn return_h1_sender(host_pool: &Mutex<HostPool>, sender: client_http1::SendRequest<BoxBody>) {
@@ -868,6 +950,7 @@ async fn evict_h2_sender(host_pool: &Mutex<HostPool>, generation: u64) {
 
 async fn acquire_upstream(
     state: &ConnState,
+    req_ctx: &RequestContext,
     target: &UpstreamTarget,
     host_pool: &Mutex<HostPool>,
 ) -> Result<UpstreamSender, MitmError> {
@@ -919,7 +1002,7 @@ async fn acquire_upstream(
         // 3. Dial a fresh connection. Hold the per-host lock only when the upstream
         //    may negotiate HTTP/2 so concurrent H2 streams coalesce onto one handshake.
         if may_be_h2 && pool.protocol != UpstreamProtocol::Http1 {
-            let dialed = dial_upstream(state, target).await?;
+            let dialed = dial_upstream(state, req_ctx, target).await?;
             match dialed {
                 DialedUpstream::Http2(mut sender) => {
                     let generation = pool.h2_generation.wrapping_add(1);
@@ -948,7 +1031,7 @@ async fn acquire_upstream(
 
         pool.protocol = UpstreamProtocol::Http1;
         drop(pool);
-        let mut sender = dial_upstream_h1_only(state, target, false).await?;
+        let mut sender = dial_upstream_h1_only(state, req_ctx, target, false).await?;
         sender.ready().await.map_err(|error| {
             MitmError::Http(format!("upstream HTTP/1.1 sender not ready: {error}"))
         })?;
@@ -956,7 +1039,7 @@ async fn acquire_upstream(
     }
 
     // Fallback after two stale-pool evictions: dial directly.
-    match dial_upstream(state, target).await? {
+    match dial_upstream(state, req_ctx, target).await? {
         DialedUpstream::Http2(mut sender) => {
             let generation = {
                 let mut pool = host_pool.lock().await;
@@ -1015,10 +1098,16 @@ fn take_ready_h1_nonblocking(
 
 async fn dial_upstream(
     state: &ConnState,
+    req_ctx: &RequestContext,
     target: &UpstreamTarget,
 ) -> Result<DialedUpstream, MitmError> {
+    let dial_start = Instant::now();
     let raw = state.dialer.dial(target).await?;
+    let connect_ms = dial_start.elapsed().as_secs_f64() * 1000.0;
     if !target.is_tls {
+        req_ctx
+            .annotations
+            .record_upstream_timings(Some(connect_ms), None);
         let sender = handshake_h1(raw).await?;
         return Ok(DialedUpstream::Http1(sender));
     }
@@ -1028,10 +1117,15 @@ async fn dial_upstream(
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or(&target.host);
+    let tls_start = Instant::now();
     let tls = state
         .upstream_tls
         .connect_with_alpn(raw, sni, &target.alpn)
         .await?;
+    let tls_ms = tls_start.elapsed().as_secs_f64() * 1000.0;
+    req_ctx
+        .annotations
+        .record_upstream_timings(Some(connect_ms), Some(tls_ms));
     if tls.alpn_protocol() == Some(b"h2") {
         let (sender, conn) = client_http2::Builder::new(TokioExecutor::new())
             .handshake(TokioIo::new(tls))
@@ -1049,13 +1143,19 @@ async fn dial_upstream(
 
 async fn dial_upstream_h1_only(
     state: &ConnState,
+    req_ctx: &RequestContext,
     target: &UpstreamTarget,
     with_upgrades: bool,
 ) -> Result<client_http1::SendRequest<BoxBody>, MitmError> {
     let mut h1_target = target.clone();
     h1_target.alpn = vec!["http/1.1".to_owned()];
+    let dial_start = Instant::now();
     let raw = state.dialer.dial(&h1_target).await?;
+    let connect_ms = dial_start.elapsed().as_secs_f64() * 1000.0;
     if !h1_target.is_tls {
+        req_ctx
+            .annotations
+            .record_upstream_timings(Some(connect_ms), None);
         return handshake_h1_mode(raw, with_upgrades).await;
     }
 
@@ -1064,10 +1164,15 @@ async fn dial_upstream_h1_only(
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or(&h1_target.host);
+    let tls_start = Instant::now();
     let tls = state
         .upstream_tls
         .connect_with_alpn(raw, sni, &h1_target.alpn)
         .await?;
+    let tls_ms = tls_start.elapsed().as_secs_f64() * 1000.0;
+    req_ctx
+        .annotations
+        .record_upstream_timings(Some(connect_ms), Some(tls_ms));
     if tls.alpn_protocol() == Some(b"h2") {
         return Err(MitmError::Tls(
             "upstream negotiated h2 when HTTP/1.1 was required".to_owned(),

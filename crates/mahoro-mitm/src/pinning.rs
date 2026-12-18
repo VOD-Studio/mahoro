@@ -21,7 +21,7 @@ use crate::BoxFuture;
 use crate::cert::CertIdentity;
 use crate::interceptor::{
     BoxBody, Interceptor, MitmEvent, RequestAction, RequestBodyAction, RequestContext,
-    ResponseAction, ResponseBodyAction,
+    ResponseAction, ResponseBodyAction, WsStreamObserver,
 };
 use bytes::Bytes;
 
@@ -493,6 +493,37 @@ impl Interceptor for PinningInterceptor {
 
     fn on_request_dropped(&self, ctx: &RequestContext, req: &http::Request<()>) {
         self.inner.on_request_dropped(ctx, req);
+    }
+
+    fn tap_request_body(
+        &self,
+        ctx: &RequestContext,
+        req: &http::Request<()>,
+        body: BoxBody,
+    ) -> BoxBody {
+        self.inner.tap_request_body(ctx, req, body)
+    }
+
+    fn tap_response_body(&self, ctx: &RequestContext, resp: &mut http::Response<BoxBody>) {
+        self.inner.tap_response_body(ctx, resp);
+    }
+
+    fn on_upstream_error(
+        &self,
+        ctx: &RequestContext,
+        req: &http::Request<()>,
+        error: &crate::MitmError,
+    ) {
+        self.inner.on_upstream_error(ctx, req, error);
+    }
+
+    fn on_websocket_upgrade(
+        &self,
+        ctx: &RequestContext,
+        req: &http::Request<()>,
+        resp: &http::Response<()>,
+    ) -> Option<Arc<dyn WsStreamObserver>> {
+        self.inner.on_websocket_upgrade(ctx, req, resp)
     }
 
     fn on_event(&self, event: MitmEvent) {

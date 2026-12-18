@@ -4,6 +4,9 @@
 //! (`max_memory`), per-message body bytes (`max_body_size`), and WebSocket frame capture
 //! (`max_ws_frames`) with deterministic FIFO eviction and non-blocking broadcast events.
 
+pub mod tap;
+pub use tap::{CaptureInterceptor, TapBody, TappedBodyResult};
+
 use std::collections::VecDeque;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
