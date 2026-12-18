@@ -11,7 +11,7 @@ use xtun::checksum::{pseudo_v4, pseudo_v6};
 use xtun::{Checksum, OwnedFrame, Reader, Writer};
 
 // One device batch contains up to 64 frames. The driver can poll eight batches per round.
-const MAX_PENDING: usize = 512;
+pub(super) const MAX_PENDING: usize = 512;
 
 pub(super) async fn drive(
     port: Port,
@@ -97,7 +97,7 @@ impl Write for LoopbackWriter {
 
 /// Swaps the IP addresses of matching TCP traffic. Address order contributes the same sum
 /// to the IPv4 header and TCP pseudo-header checksums, including with partial checksums.
-fn reflect_tcp(packet: &mut [u8], addresses: &[IpAddr], checksum: Checksum) -> bool {
+pub(super) fn reflect_tcp(packet: &mut [u8], addresses: &[IpAddr], checksum: Checksum) -> bool {
     match packet.first().map(|byte| byte >> 4) {
         Some(4) => {
             let Ok(ip) = ipv4::Header::parse(packet, true) else {

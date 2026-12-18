@@ -4741,6 +4741,8 @@ dependencies = [
  "ipnet",
  "md-5",
  "portable-atomic",
+ "rustix",
+ "smallvec",
  "tcpip",
  "tokio",
  "tokio-smoltcp",

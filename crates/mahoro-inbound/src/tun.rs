@@ -31,6 +31,8 @@ pub use mahoro_tun::device::WindowsNetwork;
 use mahoro_tun::device::{
     Datagram, DeviceConfig, Ping, Pings, TcpListener, TcpStream, TunDevice, UdpSocket,
 };
+#[cfg(target_os = "linux")]
+pub use mahoro_tun::device::{TunFdOptions, TunHealthCounters};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -136,6 +138,28 @@ impl TunListener {
             options,
             tunnel,
             TunDevice::from_fd(fd, options.mtu, &options.loopback_addresses),
+            sessions,
+        )
+    }
+
+    /// 接管宿主交付的独立描述符。关闭监听器不会关闭宿主保留的原件。
+    #[cfg(target_os = "linux")]
+    pub fn start_from_fd_with_options(
+        options: &TunOptions,
+        tunnel: CurrentTunnel,
+        fd: OwnedFd,
+        fd_options: TunFdOptions,
+        sessions: UdpSessions,
+    ) -> Result<Self, String> {
+        Self::serve(
+            options,
+            tunnel,
+            TunDevice::from_fd_with_options(
+                fd,
+                options.mtu,
+                &options.loopback_addresses,
+                fd_options,
+            ),
             sessions,
         )
     }

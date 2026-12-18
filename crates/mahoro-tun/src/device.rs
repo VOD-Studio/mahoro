@@ -22,6 +22,10 @@ use tokio::task::JoinSet;
 pub use bytes::Bytes;
 pub use tcpip::{Datagram, Ping, Pings, TcpListener, TcpStream, UdpSocket};
 
+#[cfg(target_os = "linux")]
+mod fd;
+#[cfg(target_os = "linux")]
+pub use fd::{TunFdOptions, TunHealthCounters};
 mod loopback;
 #[cfg(any(windows, test))]
 mod windows;
@@ -56,7 +60,8 @@ pub enum Congestion {
 
 /// An open TUN interface and the stack that answers for every address behind it.
 pub struct TunDevice {
-    device: xtun::Device,
+    // 系统管理的原始 IP 队列只有驱动持有 fd，不能通过接口名配置路由。
+    device: Option<xtun::Device>,
     stack: tcpip::Stack,
     drivers: JoinSet<io::Result<()>>,
 }
@@ -86,6 +91,10 @@ impl TunDevice {
     /// Creates the interface, brings it up with its addresses and starts the stack on it.
     pub fn open(config: &DeviceConfig) -> io::Result<Self> {
         let mut builder = xtun::Tun::builder().mtu(config.mtu);
+        #[cfg(target_env = "ohos")]
+        {
+            builder = builder.uring(xtun::Uring::Off);
+        }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             // The utun driver chooses a free unit for an unsupported alias.
@@ -136,16 +145,22 @@ impl TunDevice {
         target_os = "ios"
     ))]
     pub fn from_fd(fd: OwnedFd, mtu: u32, loopback_addresses: &[IpAddr]) -> io::Result<Self> {
-        let (device, queue) = xtun::Device::from_fd(fd)?;
-        Self::start_stack(device, vec![queue], mtu, loopback_addresses)
+        #[cfg(target_os = "linux")]
+        {
+            Self::from_fd_with_options(fd, mtu, loopback_addresses, TunFdOptions::default())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (device, queue) = xtun::Device::from_fd(fd)?;
+            Self::start_stack(device, vec![queue], mtu, loopback_addresses)
+        }
     }
 
-    fn start_stack(
-        device: xtun::Device,
-        queues: Vec<xtun::Queue>,
+    fn build_stack(
         mtu: u32,
-        loopback_addresses: &[IpAddr],
-    ) -> io::Result<Self> {
+        ports: usize,
+        offload: tcpip::Offload,
+    ) -> io::Result<(tcpip::Stack, Interface)> {
         let mut seed = [0; 32];
         getrandom::fill(&mut seed).map_err(|error| io::Error::other(error.to_string()))?;
         let clock = Clock::real();
@@ -156,14 +171,25 @@ impl TunDevice {
         let interface = stack.add_interface(
             Interface::ip()
                 .mtu(mtu)
-                .ports(queues.len())
-                .offload(tcpip::xtun::offload(&device))
+                .ports(ports)
+                .offload(offload)
                 .any_address(true),
         )?;
         for default in [Ipv4Addr::UNSPECIFIED.into(), Ipv6Addr::UNSPECIFIED.into()] {
             let prefix = Prefix::new(default, 0).map_err(io::Error::other)?;
             stack.add_route(prefix, Route::through(&interface))?;
         }
+        Ok((stack, interface))
+    }
+
+    fn start_stack(
+        device: xtun::Device,
+        queues: Vec<xtun::Queue>,
+        mtu: u32,
+        loopback_addresses: &[IpAddr],
+    ) -> io::Result<Self> {
+        let (stack, interface) =
+            Self::build_stack(mtu, queues.len(), tcpip::xtun::offload(&device))?;
         let mut drivers = JoinSet::new();
         let loopback =
             (!loopback_addresses.is_empty()).then(|| Arc::<[IpAddr]>::from(loopback_addresses));
@@ -177,7 +203,7 @@ impl TunDevice {
             }
         }
         Ok(Self {
-            device,
+            device: Some(device),
             stack,
             drivers,
         })
@@ -185,20 +211,24 @@ impl TunDevice {
 
     /// The interface name the system gave the device.
     pub fn name(&self) -> io::Result<String> {
-        self.device.name()
+        self.device
+            .as_ref()
+            .ok_or(io::ErrorKind::Unsupported)?
+            .name()
     }
 
     /// The kernel index of the open interface.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn index(&self) -> u32 {
-        self.device.index()
+        self.device.as_ref().map_or(0, xtun::Device::index)
     }
 
     /// Install the host routes associated with this device.
     #[cfg(any(target_os = "macos", target_os = "ios", windows))]
     pub fn install_routes(&self, routes: Vec<(IpNet, IpAddr)>) -> io::Result<InstalledRoutes> {
+        let device = self.device.as_ref().ok_or(io::ErrorKind::Unsupported)?;
         let mut installed = InstalledRoutes {
-            device: self.device.clone(),
+            device: device.clone(),
             routes: Vec::with_capacity(routes.len()),
             #[cfg(windows)]
             strict: None,
@@ -206,11 +236,9 @@ impl TunDevice {
             dns_cache: None,
         };
         for (prefix, gateway) in routes {
-            self.device
-                .add_route(prefix, Some(gateway))
-                .map_err(|error| {
-                    io::Error::new(error.kind(), format!("add route: {prefix}: {error}"))
-                })?;
+            device.add_route(prefix, Some(gateway)).map_err(|error| {
+                io::Error::new(error.kind(), format!("add route: {prefix}: {error}"))
+            })?;
             installed.routes.push((prefix, gateway));
         }
         Ok(installed)
