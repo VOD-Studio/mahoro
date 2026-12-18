@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use mahoro_core::mitm::{
     CaptureEntry, CaptureFilter, CaptureStore, CapturedBody, DEFAULT_REPLAY_MAX_BODY_SIZE,
-    DEFAULT_REPLAY_TIMEOUT_MS, ReplayError, ReplayRequest, ReplayResponse, RuleSummary,
-    StatusFilter, UrlFilter, execute_replay,
+    DEFAULT_REPLAY_TIMEOUT_MS, HarExportOptions, ReplayError, ReplayRequest, ReplayResponse,
+    RuleSummary, StatusFilter, UrlFilter, execute_replay, export_har_string,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -879,6 +879,142 @@ pub async fn replay_standalone(
         .await
         .map_err(map_replay_error)?;
     Ok(Json(replay_response_json(response)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct HarFilterPayload {
+    host: Option<String>,
+    method: Option<String>,
+    status: Option<String>,
+    content_type: Option<String>,
+    url: Option<String>,
+    q: Option<String>,
+    short_circuited: Option<bool>,
+    since_id: Option<u64>,
+    before_id: Option<u64>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct HarPostPayload {
+    ids: Option<Vec<u64>>,
+    filter: Option<HarFilterPayload>,
+    redact: Option<bool>,
+}
+
+fn build_har_response(
+    store: Option<&CaptureStore>,
+    entries: &[CaptureEntry],
+    redact: bool,
+) -> Result<Response, ApiError> {
+    let extra_redact_headers = store
+        .map(|s| s.config().redact_headers.clone())
+        .unwrap_or_default();
+    let opts = HarExportOptions {
+        redact,
+        extra_redact_headers,
+        creator_version: mahoro_common::constant::VERSION.to_owned(),
+        ..HarExportOptions::default()
+    };
+    let payload = export_har_string(entries, &opts)
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"mahoro-capture.har\"",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        payload,
+    )
+        .into_response())
+}
+
+/// Exports filtered captured traffic as a standards-compliant HAR 1.2 archive (`?redact=true`).
+pub async fn export_har_get(
+    State(state): State<Controller>,
+    Query(params): Query<Vec<(String, String)>>,
+) -> Result<Response, ApiError> {
+    let redact = parse_bool_param(&params, "redact")?.unwrap_or(false);
+    let filter = parse_capture_filter(&params, false)?;
+    let store = state.tunnel().capture_store();
+    let entries = store
+        .as_deref()
+        .map(|s| s.query_entries(&filter))
+        .unwrap_or_default();
+    build_har_response(store.as_deref(), &entries, redact)
+}
+
+/// Exports selected `ids[]` and/or filtered captured traffic as a HAR 1.2 archive.
+pub async fn export_har_post(
+    State(state): State<Controller>,
+    Query(params): Query<Vec<(String, String)>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let query_redact = parse_bool_param(&params, "redact")?;
+    let payload: HarPostPayload = if body.iter().all(u8::is_ascii_whitespace) {
+        HarPostPayload::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|error| {
+            ApiError::new(StatusCode::BAD_REQUEST, format!("invalid JSON: {error}"))
+        })?
+    };
+    let redact = payload.redact.or(query_redact).unwrap_or(false);
+    let filter = match payload.filter {
+        None => CaptureFilter::default(),
+        Some(f) => {
+            let status = match f.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None => None,
+                Some(raw) => Some(StatusFilter::parse(raw).map_err(|error| {
+                    ApiError::new(StatusCode::BAD_REQUEST, format!("invalid status: {error}"))
+                })?),
+            };
+            let limit = match f.limit {
+                Some(0) => {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "limit must be greater than 0",
+                    ));
+                }
+                Some(n) => Some(n.min(MAX_CAPTURES_LIMIT)),
+                None => None,
+            };
+            CaptureFilter {
+                host: f.host,
+                method: f.method,
+                status,
+                content_type: f.content_type,
+                url: f
+                    .url
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(UrlFilter::parse),
+                short_circuited: f.short_circuited,
+                since_id: f.since_id,
+                before_id: f.before_id,
+                limit,
+                q: f.q,
+            }
+        }
+    };
+
+    let store = state.tunnel().capture_store();
+    let entries = match (store.as_deref(), payload.ids) {
+        (None, _) => Vec::new(),
+        (Some(s), Some(ids)) if !ids.is_empty() => {
+            let decode_cap = s.config().max_body_size.max(256 * 1024);
+            s.get_many(&ids)
+                .into_iter()
+                .filter(|entry| filter.matches_entry(entry, decode_cap))
+                .collect()
+        }
+        (Some(s), _) => s.query_entries(&filter),
+    };
+    build_har_response(store.as_deref(), &entries, redact)
 }
 
 #[cfg(test)]
@@ -1905,5 +2041,109 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
         origin_task.abort();
+    }
+
+    #[tokio::test]
+    async fn har_export_endpoints_enforce_auth_headers_selection_and_redaction() {
+        use axum::body::Bytes;
+        use mahoro_core::mitm::{
+            CaptureConfig, CaptureEntry, CaptureStatus, CaptureStore, CapturedBody,
+        };
+
+        let (runtime, router) = build_runtime("har-secret");
+        let auth = Some("Bearer har-secret");
+
+        // Auth enforcement.
+        let (status, _, _) = get_response(&router, "/mitm/captures/har", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let store = Arc::new(CaptureStore::new(CaptureConfig::default()));
+        let id1 = store
+            .insert(CaptureEntry {
+                host: "har.test".to_owned(),
+                method: "GET".to_owned(),
+                original_url: "https://har.test/one".to_owned(),
+                effective_url: "https://har.test/one".to_owned(),
+                request_headers: vec![
+                    ("authorization".to_owned(), "Bearer raw-jwt".to_owned()),
+                    ("cookie".to_owned(), "sid=cookie-secret".to_owned()),
+                    ("x-safe".to_owned(), "keep-me".to_owned()),
+                ],
+                response_status: Some(200),
+                response_headers: vec![(
+                    "set-cookie".to_owned(),
+                    "tok=resp-secret; HttpOnly".to_owned(),
+                )],
+                response_body: CapturedBody {
+                    data: Bytes::from_static(b"entry-one"),
+                    total_bytes: 9,
+                    truncated: false,
+                    content_type: Some("text/plain".to_owned()),
+                    content_encoding: None,
+                },
+                status: CaptureStatus::Completed,
+                ..CaptureEntry::default()
+            })
+            .unwrap();
+        let id2 = store
+            .insert(CaptureEntry {
+                host: "har.test".to_owned(),
+                method: "GET".to_owned(),
+                original_url: "https://har.test/two".to_owned(),
+                effective_url: "https://har.test/two".to_owned(),
+                response_status: Some(200),
+                response_body: CapturedBody {
+                    data: Bytes::from_static(b"entry-two"),
+                    total_bytes: 9,
+                    truncated: false,
+                    content_type: Some("text/plain".to_owned()),
+                    content_encoding: None,
+                },
+                status: CaptureStatus::Completed,
+                ..CaptureEntry::default()
+            })
+            .unwrap();
+        runtime.current().tunnel.set_capture_store(Some(store));
+
+        // GET /mitm/captures/har?redact=true
+        let (status, headers, body) =
+            get_response(&router, "/mitm/captures/har?redact=true", auth).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers[header::CONTENT_DISPOSITION],
+            "attachment; filename=\"mahoro-capture.har\""
+        );
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(!text.contains("raw-jwt"));
+        assert!(!text.contains("cookie-secret"));
+        assert!(!text.contains("resp-secret"));
+        assert!(text.contains("keep-me"));
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["log"]["version"], "1.2");
+        assert_eq!(parsed["log"]["entries"].as_array().unwrap().len(), 2);
+
+        // POST /mitm/captures/har with explicit ids[] selects only id2.
+        let post_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mitm/captures/har")
+                    .header(header::AUTHORIZATION, "Bearer har-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "ids": [id2], "redact": true }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_resp.status(), StatusCode::OK);
+        let post_body = to_bytes(post_resp.into_body(), usize::MAX).await.unwrap();
+        let post_har: Value = serde_json::from_slice(&post_body).unwrap();
+        let entries = post_har["log"]["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["request"]["url"], "https://har.test/two");
+        let _ = id1;
     }
 }

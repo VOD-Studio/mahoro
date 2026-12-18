@@ -311,6 +311,10 @@ impl Controller {
                 )
                 .route("/mitm/captures/stream", get(mitm::captures_stream))
                 .route(
+                    "/mitm/captures/har",
+                    get(mitm::export_har_get).post(mitm::export_har_post),
+                )
+                .route(
                     "/mitm/captures/{id}",
                     get(mitm::capture_detail).delete(mitm::delete_capture),
                 )
@@ -858,6 +862,7 @@ mod tests {
             "/mitm/capture/state",
             "/mitm/captures",
             "/mitm/captures/stream",
+            "/mitm/captures/har",
             "/mitm/captures/1",
             "/mitm/captures/1/request-body",
             "/mitm/captures/1/response-body",

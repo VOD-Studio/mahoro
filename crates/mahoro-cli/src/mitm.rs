@@ -5,15 +5,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mahoro_core::config::{
-    DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE, RawConfig, RawMitm, ValidatedHttpEngine, ValidatedMitm,
-    compile_mitm_rules,
+    DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE, RawConfig, RawMitm, ValidatedCapture, ValidatedHttpEngine,
+    ValidatedMitm, compile_mitm_rules, validate_capture,
 };
-use mahoro_core::mitm::{HttpEngineRuntime, MitmRules, MitmRuntime};
+use mahoro_core::mitm::{
+    CaptureInterceptor, CaptureStore, HttpEngineRuntime, MitmRules, MitmRuntime,
+};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_mitm::ca::{
     DEFAULT_CA_CERT_FILENAME, DEFAULT_CA_KEY_FILENAME, PemSource, RootCa, RootCaStore,
 };
-use mahoro_mitm::interceptor::{Interceptor, NoopInterceptor};
+use mahoro_mitm::interceptor::{Interceptor, InterceptorChain, NoopInterceptor};
 use mahoro_mitm::matcher::HostPortMatcher;
 
 use crate::log_line;
@@ -255,7 +257,8 @@ impl MitmSlot {
     }
 
     /// Updates the Root CA lifecycle and attaches (or clears) [`MitmRuntime`],
-    /// [`HttpEngineRuntime`], and [`MitmRules`] on `tunnel`.
+    /// [`HttpEngineRuntime`], [`MitmRules`], and [`CaptureStore`] on `tunnel`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn configure_tunnel(
         &mut self,
         home: &Path,
@@ -263,6 +266,7 @@ impl MitmSlot {
         validated_mitm: Option<&ValidatedMitm>,
         validated_http_engine: Option<&ValidatedHttpEngine>,
         validated_rules: Option<&Arc<MitmRules>>,
+        validated_capture: Option<&ValidatedCapture>,
         tunnel: &Arc<Tunnel>,
     ) -> Result<Option<Arc<MitmRuntime>>, String> {
         let default_max_body = validated_http_engine
@@ -282,9 +286,25 @@ impl MitmSlot {
             )
             .map_err(|error| error.to_string())?,
         };
-        let interceptor: Arc<dyn Interceptor> = match &rules {
-            Some(bundle) => bundle.build_interceptor(),
-            None => Arc::new(NoopInterceptor),
+        let capture_store: Option<Arc<CaptureStore>> = if raw.capture.enable {
+            let cap_cfg = match validated_capture {
+                Some(validated) => validated.config.clone(),
+                None => validate_capture(&raw.capture)
+                    .map_err(|error| error.to_string())?
+                    .map(|v| v.config)
+                    .ok_or_else(|| "capture: configuration unavailable".to_owned())?,
+            };
+            Some(Arc::new(CaptureStore::new(cap_cfg)))
+        } else {
+            None
+        };
+        let interceptor: Arc<dyn Interceptor> = match (&rules, &capture_store) {
+            (Some(bundle), cap) => bundle.build_interceptor_with_capture(cap.clone()),
+            (None, Some(store)) => Arc::new(
+                InterceptorChain::new()
+                    .with_observer(Arc::new(CaptureInterceptor::new(Arc::clone(store)))),
+            ),
+            (None, None) => Arc::new(NoopInterceptor),
         };
 
         self.update(home, &raw.mitm).await?;
@@ -338,6 +358,7 @@ impl MitmSlot {
         }
 
         tunnel.set_mitm_rules(rules);
+        tunnel.set_capture_store(capture_store);
         Ok(mitm_runtime)
     }
 

@@ -4,7 +4,9 @@
 //! (`max_memory`), per-message body bytes (`max_body_size`), and WebSocket frame capture
 //! (`max_ws_frames`) with deterministic FIFO eviction and non-blocking broadcast events.
 
+pub mod har;
 pub mod tap;
+pub use har::{HarExportOptions, export_har, export_har_string};
 pub use tap::{CaptureInterceptor, TapBody, TappedBodyResult};
 
 use std::collections::VecDeque;

@@ -766,6 +766,7 @@ impl Executor {
                 config.mitm.as_ref(),
                 config.http_engine.as_ref(),
                 config.mitm_rules.as_ref(),
+                config.capture.as_ref(),
                 &tunnel,
             )
             .await?;
@@ -1004,6 +1005,7 @@ impl Executor {
                 config.mitm.as_ref(),
                 config.http_engine.as_ref(),
                 config.mitm_rules.as_ref(),
+                config.capture.as_ref(),
                 &tunnel,
             )
             .await?;

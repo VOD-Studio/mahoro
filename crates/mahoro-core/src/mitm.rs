@@ -10,7 +10,7 @@ use mahoro_mitm::ca::RootCaStore;
 pub use mahoro_mitm::capture::{
     CaptureConfig, CaptureEntry, CaptureEvent, CaptureFilter, CaptureInterceptor,
     CaptureStateSnapshot, CaptureStatus, CaptureStore, CaptureSummary, CapturedBody,
-    CapturedWsFrame, UrlFilter, WsDirection,
+    CapturedWsFrame, HarExportOptions, UrlFilter, WsDirection, export_har, export_har_string,
 };
 use mahoro_mitm::cert::LazyCertIssuer;
 use mahoro_mitm::engine::{MitmEngine, MitmEngineConfig};
