@@ -5,9 +5,13 @@
 //! Ported from `reference/mihomo/tunnel/tunnel.go`.
 
 mod config_test;
+#[cfg(feature = "embed")]
+mod dry_run;
 mod registry;
 
 pub use config_test::{ConfigTest, TestProgress};
+#[cfg(feature = "embed")]
+pub use dry_run::DryRunMatch;
 use registry::ProxyRegistry;
 
 use std::cell::RefCell;
@@ -120,6 +124,13 @@ pub struct MatchOutcome {
     pub adapter: Arc<dyn ProxyAdapter>,
     pub rule_name: String,
     pub rule_payload: String,
+}
+
+// 试匹配在实际胜出的分支记录位置，不能按规则正文反查：禁用项和相同规则仍占序号。
+struct RuleProbe {
+    mode: TunnelMode,
+    index: usize,
+    total: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -1245,10 +1256,18 @@ impl Tunnel {
     /// Evaluates routing mode & rules against `metadata` and resolves the target [`ProxyAdapter`].
     pub async fn match_proxy(&self, metadata: &mut Metadata) -> MatchOutcome {
         Self::apply_dns_mapping(&self.resolver, metadata);
-        self.match_proxy_for_destination(metadata).await
+        self.match_proxy_for_destination(metadata, None).await
     }
 
     pub(crate) async fn match_inbound(&self, metadata: &mut Metadata) -> io::Result<MatchOutcome> {
+        self.route_inbound(metadata, None).await
+    }
+
+    async fn route_inbound(
+        &self,
+        metadata: &mut Metadata,
+        probe: Option<&mut RuleProbe>,
+    ) -> io::Result<MatchOutcome> {
         if !metadata.special_proxy.is_empty() {
             let adapter = self.get_proxy(&metadata.special_proxy).ok_or_else(|| {
                 io::Error::other(format!("proxy {} not found", metadata.special_proxy))
@@ -1259,15 +1278,22 @@ impl Tunnel {
                 rule_payload: String::new(),
             });
         }
-        Ok(self.match_proxy_for_destination(metadata).await)
+        Ok(self.match_proxy_for_destination(metadata, probe).await)
     }
 
-    async fn match_proxy_for_destination(&self, metadata: &mut Metadata) -> MatchOutcome {
+    async fn match_proxy_for_destination(
+        &self,
+        metadata: &mut Metadata,
+        mut probe: Option<&mut RuleProbe>,
+    ) -> MatchOutcome {
         if !metadata.host.is_empty()
             && let Some(destination) = self.resolver.host_override(&metadata.host)
             && destination.ip().is_some()
         {
             set_hosts_destination(metadata, destination);
+            if probe.is_some() {
+                metadata.dns_mode = DnsMode::Hosts;
+            }
         }
         let process_mode = self.find_process_mode.load(Ordering::Acquire);
         let mut process_pending = (mahoro_net::process::SUPPORTED
@@ -1282,7 +1308,10 @@ impl Tunnel {
             .get_proxy("DIRECT")
             .unwrap_or_else(|| Arc::new(DirectAdapter::new()));
 
-        match self.mode() {
+        match probe
+            .as_ref()
+            .map_or_else(|| self.mode(), |probe| probe.mode)
+        {
             TunnelMode::Direct => MatchOutcome {
                 adapter: direct,
                 rule_name: String::new(),
@@ -1299,11 +1328,20 @@ impl Tunnel {
             TunnelMode::Rule => {
                 let mut rematched = HashSet::new();
                 loop {
-                    let matched = if let Some(rules) = self.sub_rules.get(&metadata.special_rules) {
+                    let sub_rules = self.sub_rules.get(&metadata.special_rules);
+                    if let Some(probe) = probe.as_deref_mut() {
+                        probe.index = 0;
+                        probe.total = sub_rules.map(Vec::len);
+                    }
+                    let matched = if let Some(rules) = sub_rules {
                         self.match_rule_list(
                             metadata,
-                            rules.iter().map(|rule| (rule, None)),
+                            rules
+                                .iter()
+                                .enumerate()
+                                .map(|(index, rule)| (index, rule, None)),
                             &mut process_pending,
+                            probe.as_deref_mut(),
                         )
                         .await
                     } else {
@@ -1312,8 +1350,13 @@ impl Tunnel {
                             .read()
                             .map(|rules| Arc::clone(&rules))
                             .unwrap_or_default();
-                        self.match_compiled_rules(metadata, &table, &mut process_pending)
-                            .await
+                        self.match_compiled_rules(
+                            metadata,
+                            &table,
+                            &mut process_pending,
+                            probe.as_deref_mut(),
+                        )
+                        .await
                     };
                     let Some(matched) = matched else {
                         return MatchOutcome {
@@ -1351,25 +1394,31 @@ impl Tunnel {
         metadata: &mut Metadata,
         table: &CompiledRuleTable,
         process_pending: &mut bool,
+        mut probe: Option<&mut RuleProbe>,
     ) -> Option<MatchOutcome> {
         let rules = table.rules();
+        if let Some(probe) = probe.as_deref_mut() {
+            probe.total = Some(rules.len());
+        }
         if rules.is_empty() {
             return None;
         }
-        let now = now_unix_secs();
         if !table.is_indexed() {
             return self
                 .match_rule_list(
                     metadata,
                     rules
                         .iter()
-                        .filter(|rule| !rule.is_disabled())
-                        .map(|rule| (rule.unwrap_inner(), Some(rule.as_ref()))),
+                        .enumerate()
+                        .filter(|(_, rule)| !rule.is_disabled())
+                        .map(|(index, rule)| (index, rule.unwrap_inner(), Some(rule.as_ref()))),
                     process_pending,
+                    probe,
                 )
                 .await;
         }
 
+        let now = probe.is_none().then(now_unix_secs);
         let fallback = table.fallback();
         let mut resolution = None;
         let mut start_idx = 0usize;
@@ -1377,6 +1426,7 @@ impl Tunnel {
         let mut used_direct_misses = false;
 
         let record_misses = |from: usize, to: usize, direct: bool| {
+            let Some(now) = now else { return };
             if !direct && from == 0 {
                 table.record_prefix_misses(to, now);
             } else {
@@ -1447,7 +1497,9 @@ impl Tunnel {
             };
 
             record_misses(start_idx, win_idx, used_direct_misses);
-            rules[win_idx].record_hit_at(now);
+            if let Some(now) = now {
+                rules[win_idx].record_hit_at(now);
+            }
 
             if let Some(adapter) = self.get_proxy(&adapter_name) {
                 let adapter = match find_proxy_in_chain(
@@ -1468,6 +1520,9 @@ impl Tunnel {
                     }
                     None => adapter,
                 };
+                if let Some(probe) = probe {
+                    probe.index = win_idx + 1;
+                }
                 let rule = rules[win_idx].unwrap_inner();
                 return Some(MatchOutcome {
                     adapter,
@@ -1485,12 +1540,13 @@ impl Tunnel {
     async fn match_rule_list<'a>(
         &self,
         metadata: &mut Metadata,
-        rules: impl Iterator<Item = (&'a RuleRef, Option<&'a RuleWrapper>)>,
+        rules: impl Iterator<Item = (usize, &'a RuleRef, Option<&'a RuleWrapper>)>,
         process_pending: &mut bool,
+        probe: Option<&mut RuleProbe>,
     ) -> Option<MatchOutcome> {
-        let now = now_unix_secs();
+        let now = probe.is_none().then(now_unix_secs);
         let mut resolution = None;
-        for (rule, wrapper) in rules {
+        for (index, rule, wrapper) in rules {
             let (matched, adapter_name) = loop {
                 let (matched, adapter, lookup) =
                     self.evaluate_rule(rule, metadata, resolution, *process_pending);
@@ -1505,7 +1561,7 @@ impl Tunnel {
                     None => break (matched, adapter),
                 }
             };
-            if let Some(wrapper) = wrapper {
+            if let (Some(wrapper), Some(now)) = (wrapper, now) {
                 wrapper.record_match_at(matched, now);
             }
             if matched && let Some(adapter) = self.get_proxy(&adapter_name) {
@@ -1519,6 +1575,9 @@ impl Tunnel {
                     None if metadata.network == Network::Udp && !adapter.support_udp() => continue,
                     None => adapter,
                 };
+                if let Some(probe) = probe {
+                    probe.index = index + 1;
+                }
                 return Some(MatchOutcome {
                     adapter,
                     rule_name: rule.rule_type().as_str().to_string(),
@@ -1921,7 +1980,7 @@ impl DnsRoute {
     ) -> (Option<Arc<dyn ProxyAdapter>>, DialContext) {
         let mut context = tunnel.dial_context();
         if route == RESPECT_RULES_TAG {
-            let matched = tunnel.match_proxy_for_destination(metadata).await;
+            let matched = tunnel.match_proxy_for_destination(metadata, None).await;
             return (Some(matched.adapter), context);
         }
         if let Some(proxy) = tunnel.get_proxy(route) {
