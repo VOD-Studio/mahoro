@@ -642,7 +642,17 @@ impl HttpRequest {
             .port_or_known_default()
             .ok_or("provider URL has no port")?;
         let outbound: BoxedStream = if let Some(tunnel) = tunnel {
-            Box::new(inner::connect_tcp(tunnel, host, port, &self.proxy))
+            #[cfg(feature = "embed")]
+            {
+                // 让请求自身持有拨号 Future；超时会直接释放预拨号，不留下独立的管道中继。
+                inner::dial_tcp(tunnel, host, port, &self.proxy)
+                    .await
+                    .map_err(|error| error.to_string())?
+            }
+            #[cfg(not(feature = "embed"))]
+            {
+                Box::new(inner::connect_tcp(tunnel, host, port, &self.proxy))
+            }
         } else {
             // 首次加载 Geo 时还没有 Tunnel，每个候选地址和重定向仍须经过宿主保护。
             let dialer = Dialer::default().with_tcp_concurrent(false);

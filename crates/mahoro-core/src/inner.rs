@@ -9,12 +9,20 @@ use std::task::{Context, Poll};
 
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_dns::resolver::DnsResolver;
+#[cfg(feature = "embed")]
+use mahoro_dns::resolver::isolated_request;
+#[cfg(feature = "embed")]
+use mahoro_outbound::adapter::{BoxedStream, DatagramSocket};
 use mahoro_transport::socks5::SocksAddr;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
+#[cfg(feature = "embed")]
+use tokio_util::sync::CancellationToken;
 
 use crate::config::split_tunnel_address;
+#[cfg(feature = "embed")]
+use crate::dial_retry::DialRetry;
 use crate::tunnel::{ForwardingStatus, Tunnel};
 use crate::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
 use crate::udp_dispatch::{UdpAssociationId, UdpDispatchKey, UdpDispatcher};
@@ -31,6 +39,126 @@ fn metadata(network: Network, host: &str, port: u16, proxy: &str) -> Metadata {
         special_proxy: proxy.to_owned(),
         ..Default::default()
     }
+}
+
+#[cfg(feature = "embed")]
+async fn cancellable<T>(
+    cancel: &CancellationToken,
+    dial: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),
+        result = dial => {
+            if cancel.is_cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            result
+        }
+    }
+}
+
+#[cfg(feature = "embed")]
+async fn retry<T, F: Future<Output = io::Result<T>> + Send>(
+    mut dial: impl FnMut() -> F,
+) -> io::Result<T> {
+    let mut retry = DialRetry::new();
+    loop {
+        if let Some(socket) = retry.attempt(dial(), |_| {}).await? {
+            return Ok(socket);
+        }
+    }
+}
+
+#[cfg(feature = "embed")]
+async fn route(
+    tunnel: &Tunnel,
+    mut target: Metadata,
+) -> io::Result<(Metadata, crate::tunnel::MatchOutcome)> {
+    if !target.valid() || target.dst_port == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid inner destination",
+        ));
+    }
+    if target
+        .dst_ip
+        .is_some_and(|ip| tunnel.resolver().is_unleased_fakeip(ip))
+    {
+        return Err(io::Error::other("fake DNS record missing"));
+    }
+    Tunnel::apply_dns_mapping(tunnel.resolver(), &mut target);
+    let matched = tunnel.match_inbound(&mut target).await?;
+    Ok((target, matched))
+}
+
+/// 按规则或指定代理直接拨号，不经业务暂停门禁。令牌只管连接阶段；成功后由调用方持有流。
+#[cfg(feature = "embed")]
+pub async fn dial_inner_tcp(
+    tunnel: &Tunnel,
+    host: &str,
+    port: u16,
+    proxy: &str,
+    cancel: &CancellationToken,
+) -> io::Result<BoxedStream> {
+    cancellable(cancel, dial_tcp(tunnel, host, port, proxy)).await
+}
+
+#[cfg(feature = "embed")]
+pub(crate) async fn dial_tcp(
+    tunnel: &Tunnel,
+    host: &str,
+    port: u16,
+    proxy: &str,
+) -> io::Result<BoxedStream> {
+    isolated_request(async {
+        let (mut target, matched) =
+            route(tunnel, metadata(Network::Tcp, host, port, proxy)).await?;
+        let context = tunnel.dial_context();
+        let hosts = tunnel.hosts_dial_target(&mut target);
+        let dial = retry(|| {
+            matched
+                .adapter
+                .dial_tracked(hosts.as_ref().unwrap_or(&target), &context)
+        })
+        .await?;
+        Ok(tunnel.stats().track_stream(dial, target, Some(matched)))
+    })
+    .await
+}
+
+/// 取消覆盖规则解析和 UDP 建链。返回的地址已经过当前出站适配器解析，用于首次 send_to。
+#[cfg(feature = "embed")]
+pub async fn dial_inner_udp(
+    tunnel: &Tunnel,
+    host: &str,
+    port: u16,
+    proxy: &str,
+    cancel: &CancellationToken,
+) -> io::Result<(Box<dyn DatagramSocket>, SocketAddr)> {
+    cancellable(
+        cancel,
+        isolated_request(async {
+            let (mut target, matched) =
+                route(tunnel, metadata(Network::Udp, host, port, proxy)).await?;
+            if !matched.adapter.support_udp() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "proxy does not support UDP",
+                ));
+            }
+            let context = tunnel.dial_context();
+            let hosts = tunnel.hosts_dial_target(&mut target);
+            let dial_target = hosts.as_ref().unwrap_or(&target);
+            let dial = retry(|| matched.adapter.dial_datagram(dial_target, &context)).await?;
+            let peer = dial.destination;
+            Ok((
+                tunnel.stats().track_datagram(dial, target, Some(matched)),
+                peer,
+            ))
+        }),
+    )
+    .await
 }
 
 /// Opens an in-memory stream backed by an ordinary routed TCP connection.

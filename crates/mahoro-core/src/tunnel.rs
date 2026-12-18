@@ -1185,7 +1185,7 @@ impl Tunnel {
         }
         let dial = proxy.dial_datagram(&metadata, &context).await?;
         let target = dial.destination;
-        Ok((self.proxy_dialer.track_datagram(dial, metadata), target))
+        Ok((self.stats().track_datagram(dial, metadata, None), target))
     }
 
     /// Evaluates routing mode & rules against `metadata` and resolves the target [`ProxyAdapter`].
@@ -1614,6 +1614,19 @@ impl Tunnel {
         (matched, adapter, lookup)
     }
 
+    pub(crate) fn hosts_dial_target(&self, metadata: &mut Metadata) -> Option<Metadata> {
+        if !metadata.host.is_empty()
+            && let Some(destination) = self.resolver.host_override(&metadata.host)
+            && let Some(ip) = destination.ip()
+            && !self.resolver.is_fakeip(ip)
+        {
+            metadata.dns_mode = DnsMode::Hosts;
+            set_hosts_destination(metadata, destination);
+            return Some(metadata.pure());
+        }
+        None
+    }
+
     /// Handles an accepted inbound TCP connection: optional SNI sniffing, rule matching,
     /// outbound dialing, live statistics registration, and cancellable bidirectional relay.
     pub async fn handle_tcp<S>(&self, mut inbound: S, metadata: Metadata) -> io::Result<()>
@@ -1680,17 +1693,7 @@ impl Tunnel {
             let dial = async {
                 let matched = self.match_inbound(&mut metadata).await?;
                 let ctx = self.dial_context();
-                let hosts_target = if !metadata.host.is_empty()
-                    && let Some(destination) = self.resolver.host_override(&metadata.host)
-                    && let Some(ip) = destination.ip()
-                    && !self.resolver.is_fakeip(ip)
-                {
-                    metadata.dns_mode = DnsMode::Hosts;
-                    set_hosts_destination(&mut metadata, destination);
-                    Some(metadata.pure())
-                } else {
-                    None
-                };
+                let hosts_target = self.hosts_dial_target(&mut metadata);
                 let mut initial_upload = 0;
                 let mut retry = DialRetry::new();
                 let dial = loop {
@@ -1979,7 +1982,7 @@ impl DnsRoute {
         }
         let datagram = proxy.dial_datagram(&metadata, context).await?;
         let peer = datagram.destination;
-        let socket = tunnel.proxy_dialer.track_datagram(datagram, metadata);
+        let socket = tunnel.stats().track_datagram(datagram, metadata, None);
         Ok(DnsRouteDatagram { socket, peer })
     }
     fn exchange_overlay<'a>(
@@ -2051,7 +2054,7 @@ impl UpstreamRouter for DnsRoute {
                 metadata.host.clear();
             }
             let stream = proxy.dial_tracked(&metadata, &context).await?;
-            Ok(Box::new(tunnel.proxy_dialer.track(stream, metadata)) as Box<dyn DnsStream>)
+            Ok(Box::new(tunnel.stats().track_stream(stream, metadata, None)) as Box<dyn DnsStream>)
         })
     }
 
