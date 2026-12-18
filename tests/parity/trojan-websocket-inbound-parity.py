@@ -95,7 +95,7 @@ def upgrade(stream, path, *, framed, prior=b"", early=b"", status=101, method="G
         assert parsed["Upgrade"].lower() == "websocket"
         assert parsed["Connection"].lower() == "upgrade"
         nonce = (key if framed else "").encode()
-        if nonce or protocol != "websocket":
+        if nonce:
             nonce = nonce[:24].ljust(24, b"\0")
             digest = hashlib.sha1(nonce + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()
             assert parsed.get("Sec-WebSocket-Accept") == base64.b64encode(digest).decode(), parsed
@@ -116,10 +116,9 @@ def payload(stream, expected):
 
 def check_http2_routes(executable, port):
     text = {"content": "text/plain; charset=utf-8"}
-    matched = {"status": 200, "content": "", "accept": "X7sdFi1aZDLMcFz+yURsFmFjwvU="}
     cases = [
-        ("GET", "/bridge/", matched | {"body": "invalid connection, maybe HTTP/2\n"}),
-        ("HEAD", "/bridge/", matched | {"body": ""}),
+        ("GET", "/bridge/", text | {"status": 400, "body": "Bad Request\n"}),
+        ("HEAD", "/bridge/", text | {"status": 400, "body": ""}),
         ("POST", "/bridge/", text | {"status": 405, "body": "Method Not Allowed\n", "allow": "GET, HEAD"}),
         ("GET", "/bridge", {"status": 307, "content": "text/html; charset=utf-8", "location": "/bridge/",
                             "body": '<a href="/bridge/">Temporary Redirect</a>.\n\n'}),
@@ -238,12 +237,14 @@ listeners: {json.dumps(listeners)}
         with trojan["connect"](lone) as stream:
             upgrade(stream, "/single/a%20b/", framed=True, prior=frame(tcp_header), protocol="WebSocket")
             trojan["tcp_echo"](reply(WebSocket(stream)), b"T", b"host and method pattern")
-        for protocol_header in (None, "example", "WebSocket"):
+        for protocol_header in (None, "example"):
             with trojan["connect"](clear) as stream:
-                split = len(tcp_header) // 2
-                upgrade(stream, "/bridge/", framed=False, protocol=protocol_header,
-                        early=tcp_header[:split], prior=frame(tcp_header[split:]))
-                trojan["tcp_echo"](reply(WebSocket(stream)), b"T", b"matched route takes framed data")
+                upgrade(stream, "/bridge/", framed=False, protocol=protocol_header, status=400)
+        with trojan["connect"](clear) as stream:
+            split = len(tcp_header) // 2
+            upgrade(stream, "/bridge/", framed=False, protocol="WebSocket",
+                    early=tcp_header[:split], prior=tcp_header[split:])
+            trojan["tcp_echo"](reply(stream), b"T", b"case-insensitive httpupgrade")
         for key_header in ("short", KEY + "extra"):
             with trojan["connect"](secure, context) as stream:
                 upgrade(stream, "/secure", framed=True, key=key_header, prior=frame(tcp_header))
