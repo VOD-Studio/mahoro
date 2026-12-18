@@ -2,8 +2,10 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
 
 use crate::packet_stream::{PacketFrame, PacketMode, PacketReader};
@@ -16,14 +18,17 @@ const AUTH_FEATURE: u8 = 1;
 const ADDRESS_FEATURE: u8 = 2;
 const NETWORK_FEATURE: u8 = 4;
 
-/// Establishes a relay stream. Leaving the destination empty requests forward mode.
-pub async fn connect(
-    carrier: &mut (impl AsyncRead + AsyncWrite + Unpin),
+/// Sends a GOST relay v1 CONNECT request and returns a stream that strips the
+/// CONNECT response lazily on its first read. With GOST's default `nodelay=false`,
+/// the server holds the CONNECT reply until the target sends its first bytes, so
+/// awaiting the reply during dial would stall.
+pub async fn open<IO: AsyncRead + AsyncWrite + Unpin>(
+    mut carrier: IO,
     destination: Option<&SocksAddr>,
     udp: bool,
     username: &str,
     password: &str,
-) -> io::Result<()> {
+) -> io::Result<RelayStream<IO>> {
     let mut request = vec![VERSION, CONNECT | if udp { UDP_FLAG } else { 0 }, 0, 0];
     if !username.is_empty() || !password.is_empty() {
         let length_error = |_| io::Error::other("gost relay username or password too long");
@@ -57,38 +62,157 @@ pub async fn connect(
     request[2..4].copy_from_slice(&feature_size.to_be_bytes());
     carrier.write_all(&request).await?;
     carrier.flush().await?;
+    Ok(RelayStream {
+        carrier,
+        response: ResponseState::Header {
+            buf: [0; 4],
+            filled: 0,
+        },
+    })
+}
 
-    let mut reply = [0; 4];
-    carrier.read_exact(&mut reply).await?;
-    if reply[0] != VERSION {
-        return Err(io::Error::other(format!(
-            "gost relay bad version: {}",
-            reply[0]
-        )));
+enum ResponseState {
+    Header { buf: [u8; 4], filled: usize },
+    Skipping(usize),
+    Ready,
+    Failed(io::ErrorKind, String),
+}
+
+/// A GOST relay stream that validates and strips the server's CONNECT response
+/// on the first non-empty read while forwarding writes and half-closes directly.
+pub struct RelayStream<IO> {
+    carrier: IO,
+    response: ResponseState,
+}
+
+impl<IO: AsyncRead + Unpin> RelayStream<IO> {
+    fn poll_response(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            match &mut self.response {
+                ResponseState::Ready => return Poll::Ready(Ok(())),
+                ResponseState::Failed(kind, message) => {
+                    return Poll::Ready(Err(io::Error::new(*kind, message.clone())));
+                }
+                ResponseState::Header { buf, filled } => {
+                    while *filled < 4 {
+                        let mut slice = ReadBuf::new(&mut buf[*filled..]);
+                        match Pin::new(&mut self.carrier).poll_read(cx, &mut slice) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(error)) => {
+                                let kind = error.kind();
+                                let message = error.to_string();
+                                self.response = ResponseState::Failed(kind, message);
+                                return Poll::Ready(Err(error));
+                            }
+                            Poll::Ready(Ok(())) => {
+                                let n = slice.filled().len();
+                                if n == 0 {
+                                    let kind = io::ErrorKind::UnexpectedEof;
+                                    let error = io::Error::from(kind);
+                                    self.response = ResponseState::Failed(kind, error.to_string());
+                                    return Poll::Ready(Err(error));
+                                }
+                                *filled += n;
+                            }
+                        }
+                    }
+                    let reply = *buf;
+                    if reply[0] != VERSION {
+                        let message = format!("gost relay bad version: {}", reply[0]);
+                        self.response =
+                            ResponseState::Failed(io::ErrorKind::Other, message.clone());
+                        return Poll::Ready(Err(io::Error::other(message)));
+                    }
+                    if reply[1] != 0 {
+                        let status = reply[1];
+                        let text = match status {
+                            1 => "bad request",
+                            2 => "unauthorized",
+                            3 => "forbidden",
+                            4 => "timeout",
+                            5 => "service unavailable",
+                            6 => "host unreachable",
+                            7 => "network unreachable",
+                            8 => "internal server error",
+                            _ => "unknown",
+                        };
+                        let message = format!(
+                            "gost relay connect failed with status 0x{status:02x} ({text})"
+                        );
+                        self.response =
+                            ResponseState::Failed(io::ErrorKind::Other, message.clone());
+                        return Poll::Ready(Err(io::Error::other(message)));
+                    }
+                    let feature_size = usize::from(u16::from_be_bytes([reply[2], reply[3]]));
+                    self.response = if feature_size == 0 {
+                        ResponseState::Ready
+                    } else {
+                        ResponseState::Skipping(feature_size)
+                    };
+                }
+                ResponseState::Skipping(remaining) => {
+                    let mut scratch = [0u8; 1024];
+                    while *remaining > 0 {
+                        let want = (*remaining).min(scratch.len());
+                        let mut slice = ReadBuf::new(&mut scratch[..want]);
+                        match Pin::new(&mut self.carrier).poll_read(cx, &mut slice) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(error)) => {
+                                let kind = error.kind();
+                                let message = error.to_string();
+                                self.response = ResponseState::Failed(kind, message);
+                                return Poll::Ready(Err(error));
+                            }
+                            Poll::Ready(Ok(())) => {
+                                let n = slice.filled().len();
+                                if n == 0 {
+                                    let kind = io::ErrorKind::UnexpectedEof;
+                                    let error = io::Error::from(kind);
+                                    self.response = ResponseState::Failed(kind, error.to_string());
+                                    return Poll::Ready(Err(error));
+                                }
+                                *remaining -= n;
+                            }
+                        }
+                    }
+                    self.response = ResponseState::Ready;
+                }
+            }
+        }
     }
-    if reply[1] != 0 {
-        let status = reply[1];
-        let text = match status {
-            1 => "bad request",
-            2 => "unauthorized",
-            3 => "forbidden",
-            4 => "timeout",
-            5 => "service unavailable",
-            6 => "host unreachable",
-            7 => "network unreachable",
-            8 => "internal server error",
-            _ => "unknown",
-        };
-        return Err(io::Error::other(format!(
-            "gost relay connect failed with status 0x{status:02x} ({text})"
-        )));
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for RelayStream<IO> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if output.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = self.get_mut();
+        ready!(this.poll_response(cx))?;
+        Pin::new(&mut this.carrier).poll_read(cx, output)
     }
-    let size = u64::from(u16::from_be_bytes([reply[2], reply[3]]));
-    let skipped = tokio::io::copy(&mut carrier.take(size), &mut tokio::io::sink()).await?;
-    if skipped != size {
-        return Err(io::ErrorKind::UnexpectedEof.into());
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for RelayStream<IO> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        payload: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().carrier).poll_write(cx, payload)
     }
-    Ok(())
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().carrier).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().carrier).poll_shutdown(cx)
+    }
 }
 
 fn feature_header(request: &mut Vec<u8>, tag: u8, size: u16) {
@@ -158,10 +282,13 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> Datagrams<IO> {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncReadExt;
+
     use super::*;
 
     #[tokio::test]
-    async fn rejected_connects_report_the_relay_status_without_waiting_for_features() {
+    async fn rejected_connects_report_the_relay_status_on_first_read_without_waiting_for_features()
+    {
         for (header, expected) in [
             ([2, 0, 0, 3], "gost relay bad version: 2"),
             (
@@ -173,10 +300,43 @@ mod tests {
                 "gost relay connect failed with status 0x21 (unknown)",
             ),
         ] {
-            let (mut client, mut peer) = tokio::io::duplex(16);
+            let (client, mut peer) = tokio::io::duplex(64);
+            let mut stream = open(client, None, false, "", "").await.unwrap();
             peer.write_all(&header).await.unwrap();
-            let error = connect(&mut client, None, false, "", "").await.unwrap_err();
+            let mut buf = [0u8; 4];
+            let error = stream.read(&mut buf).await.unwrap_err();
             assert_eq!(error.to_string(), expected);
+            // Subsequent reads return the cached error.
+            let again = stream.read(&mut buf).await.unwrap_err();
+            assert_eq!(again.to_string(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn deferred_connect_response_allows_client_writes_and_half_close_before_reply() {
+        let (client, mut peer) = tokio::io::duplex(128);
+        let mut stream = open(client, None, false, "", "").await.unwrap();
+        stream.write_all(b"hello").await.unwrap();
+        stream.shutdown().await.unwrap();
+
+        let mut req_hdr = [0u8; 4];
+        peer.read_exact(&mut req_hdr).await.unwrap();
+        let feat_len = usize::from(u16::from_be_bytes([req_hdr[2], req_hdr[3]]));
+        let mut feats = vec![0u8; feat_len];
+        peer.read_exact(&mut feats).await.unwrap();
+        let mut payload = Vec::new();
+        peer.read_to_end(&mut payload).await.unwrap();
+        assert_eq!(payload, b"hello");
+
+        // Now send the CONNECT reply with 3 feature bytes followed by target response.
+        peer.write_all(&[1, 0, 0, 3, b'e', b'x', b't'])
+            .await
+            .unwrap();
+        peer.write_all(b"world").await.unwrap();
+        peer.shutdown().await.unwrap();
+
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, b"world");
     }
 }

@@ -2,7 +2,9 @@
 """Verify GOST relay outbounds with an independent loopback wire peer."""
 
 import argparse
+import base64
 from contextlib import ExitStack
+import hashlib
 import json
 from pathlib import Path
 import runpy
@@ -23,6 +25,97 @@ daemon, free_ports, request, serving = (
 LOOPBACK, connect_socks, read, target = (
     dns[name] for name in ("LOOPBACK", "connect_socks", "read", "target")
 )
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class WebSocket:
+    """Minimal RFC 6455 server stream for GOST ws/wss/mws/mwss parity checks."""
+
+    def __init__(self, stream, expected_path, expected_host=None):
+        self.stream = stream
+        raw = bytearray()
+        while b"\r\n\r\n" not in raw:
+            chunk = stream.recv(4096)
+            assert chunk, "EOF during WebSocket handshake"
+            raw.extend(chunk)
+        head, rest = bytes(raw).split(b"\r\n\r\n", 1)
+        lines = head.decode().split("\r\n")
+        method, path, _ = lines[0].split(" ", 2)
+        assert method == "GET" and path == expected_path, (method, path, expected_path)
+        headers = {}
+        for line in lines[1:]:
+            name, value = line.split(":", 1)
+            headers[name.lower()] = value.strip()
+        assert headers.get("upgrade", "").lower() == "websocket", headers
+        if expected_host is not None:
+            assert headers.get("host") == expected_host, (headers.get("host"), expected_host)
+        accept = base64.b64encode(
+            hashlib.sha1((headers["sec-websocket-key"] + WS_GUID).encode()).digest()
+        ).decode()
+        stream.sendall(
+            (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            ).encode()
+        )
+        self.raw = bytearray(rest)
+        self.pending = bytearray()
+
+    def _read_exact(self, size):
+        while len(self.raw) < size:
+            chunk = self.stream.recv(4096)
+            if not chunk:
+                return b""
+            self.raw.extend(chunk)
+        out = bytes(self.raw[:size])
+        del self.raw[:size]
+        return out
+
+    def recv(self, size):
+        while not self.pending:
+            hdr = self._read_exact(2)
+            if not hdr:
+                return b""
+            opcode = hdr[0] & 0x0F
+            masked = (hdr[1] & 0x80) != 0
+            length = hdr[1] & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8))[0]
+            mask = self._read_exact(4) if masked else b""
+            payload = bytearray(self._read_exact(length))
+            if masked:
+                for i in range(len(payload)):
+                    payload[i] ^= mask[i & 3]
+            if opcode == 8:
+                return b""
+            if opcode == 9:
+                self._send_frame(10, bytes(payload))
+                continue
+            if opcode in (0, 1, 2):
+                self.pending.extend(payload)
+        out = bytes(self.pending[:size])
+        del self.pending[:size]
+        return out
+
+    def _send_frame(self, opcode, data):
+        header = bytearray([0x80 | opcode])
+        n = len(data)
+        if n < 126:
+            header.append(n)
+        elif n < 65536:
+            header.append(126)
+            header.extend(struct.pack("!H", n))
+        else:
+            header.append(127)
+            header.extend(struct.pack("!Q", n))
+        self.stream.sendall(bytes(header) + data)
+
+    def sendall(self, data):
+        self._send_frame(2, data)
 
 
 class Smux:
@@ -40,6 +133,10 @@ class Smux:
             if not first:
                 return b""
             version, command, length, stream_id = struct.unpack("<BBHI", first + read(self.stream, 7))
+            if command == 3:
+                if length:
+                    read(self.stream, length)
+                continue
             assert version == 1 and stream_id == self.stream_id, (version, command, stream_id)
             if command == 1:
                 assert length == 0
@@ -61,6 +158,8 @@ class Relay(socketserver.BaseRequestHandler):
             wire.settimeout(5)
             if self.server.tls:
                 wire = cleanup.enter_context(self.server.tls.wrap_socket(wire, server_side=True))
+            if self.server.ws_path is not None:
+                wire = WebSocket(wire, self.server.ws_path, self.server.ws_host)
             if self.server.mux:
                 wire = Smux(wire)
             self.exchange(wire)
@@ -76,20 +175,25 @@ class Relay(socketserver.BaseRequestHandler):
             features.append((tag, payload[3:3 + length]))
             payload = payload[3 + length:]
         self.server.requests.append((cmd, features))
-        wire.sendall(bytes((1, self.server.status, 0, 3)))
         if self.server.status:
+            wire.sendall(bytes((1, self.server.status, 0, 3)))
             return
-        wire.sendall(b"ext")
         if cmd == 129:
             first_size = read(wire, 2)
             first = read(wire, int.from_bytes(first_size, "big"))
-            wire.sendall(first_size[:1])
+            wire.sendall(bytes((1, 0, 0, 3)) + b"ext" + first_size[:1])
             self.server.partial_ready.set()
             second_size = read(wire, 2)
             second = read(wire, int.from_bytes(second_size, "big"))
             wire.sendall(first_size[1:] + first + second_size + second)
         else:
-            wire.sendall(read(wire, 5))
+            if self.server.defer_reply:
+                # Simulate GOST's default nodelay=false: hold CONNECT reply until client data arrives.
+                echo = read(wire, 5)
+                wire.sendall(bytes((1, 0, 0, 3)) + b"ext" + echo)
+            else:
+                wire.sendall(bytes((1, 0, 0, 3)) + b"ext")
+                wire.sendall(read(wire, 5))
             # Let the client receive the echo before closing the relay carrier.
             assert not wire.recv(1)
 
@@ -156,40 +260,31 @@ def verify_rejection(binary, upstream):
     node = {"name": "denied", "type": "gost-relay", "server": LOOPBACK,
             "port": upstream.server_address[1], "password": "bad", "udp": True}
     env = None
-    with daemon(binary, config(node, mixed), ctl, mixed, env=env) as home:
-        with socket.create_connection((LOOPBACK, mixed), timeout=4) as client:
-            tcp_port = client.getsockname()[1]
-            client.sendall(b"\x05\x01\x00")
-            assert read(client, 2) == b"\x05\x00"
-            client.sendall(b"\x05\x01\x00" + target("192.0.2.23", 53))
-            reply = bytearray()
+    with daemon(binary, config(node, mixed), ctl, mixed, env=env):
+        # With lazy CONNECT response reading, SOCKS5 CONNECT succeeds and the
+        # rejection closes the tunnel on the first relay read.
+        stream, _ = connect_socks(mixed, 1, target("192.0.2.23", 53))
+        with stream:
             try:
-                while chunk := client.recv(4096):
-                    reply.extend(chunk)
+                stream.sendall(b"probe")
+                assert stream.recv(4096) == b""
             except ConnectionResetError:
                 pass
-            if reply:
-                assert len(reply) == 10 and reply[0] == 5, reply.hex()
 
         control, relay = connect_socks(mixed, 3, target("0.0.0.0", 0))
         with control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagrams:
+            datagrams.settimeout(0.5)
             datagrams.connect((LOOPBACK, relay[1]))
-            udp_port = datagrams.getsockname()[1]
             dns["udp_send"](datagrams, target("192.0.2.23", 53), b"rejected")
-            prefix = "dial denied (match Match/) "
-            failure = "gost relay connect failed with status 0x02 (unauthorized)"
-            expected = [
-                f"[TCP] {prefix}{LOOPBACK}:{tcp_port} --> 192.0.2.23:53 error: {LOOPBACK}:{node['port']} connect error: {failure}",
-                f"[UDP] {prefix}{LOOPBACK}:{udp_port} --> 192.0.2.23:53 error: {LOOPBACK}:{node['port']} udp connect error: {failure}",
-            ]
             deadline = time.monotonic() + 4
-            while True:
-                logs = (home / "process.log").read_text()
-                if all(line in logs for line in expected):
-                    break
-                assert time.monotonic() < deadline, (expected, logs)
+            while {command for command, _ in upstream.requests} != {1, 129}:
+                assert time.monotonic() < deadline, upstream.requests
                 time.sleep(0.02)
-        assert {command for command, _ in upstream.requests} == {1, 129}
+            try:
+                unexpected = datagrams.recv(4096)
+                raise AssertionError(f"unexpected UDP reply after rejection: {unexpected!r}")
+            except TimeoutError:
+                pass
 
 
 def main():
@@ -198,13 +293,20 @@ def main():
     parser.add_argument("--build", default="target/debug/mahoro")
     args = parser.parse_args()
     matrix = [
-        ("plain", {}),
-        ("auth", {"username": "user", "password": "pass"}),
-        ("forward", {"forward": True, "password": "secret"}),
-        ("tls", {"tls": True, "sni": "relay.test"}),
-        ("mux", {"mux": True}),
+        ("plain", {}, False),
+        ("deferred-reply", {}, True),
+        ("auth", {"username": "user", "password": "pass"}, False),
+        ("forward", {"forward": True, "password": "secret"}, False),
+        ("tls", {"tls": True, "sni": "relay.test"}, False),
+        ("mux", {"mux": True}, False),
         ("tls-mux", {"tls": True, "mux": True, "sni": "relay.test",
-                     "client-fingerprint": "chrome"}),
+                     "client-fingerprint": "chrome"}, False),
+        ("ws", {"ws": True}, False),
+        ("ws-custom", {"ws": True, "ws-opts": {"path": "/relay", "headers": {"Host": "relay.test"}}}, True),
+        ("wss", {"ws": True, "tls": True, "ws-opts": {"headers": {"Host": "relay.test"}}}, False),
+        ("ws-mux", {"ws": True, "mux": True}, True),
+        ("wss-mux", {"ws": True, "tls": True, "mux": True, "sni": "relay.test",
+                     "client-fingerprint": "chrome"}, True),
     ]
     with TemporaryDirectory(prefix="mahoro-gost-") as directory:
         path = Path(directory)
@@ -223,17 +325,25 @@ def main():
             if not binary:
                 continue
             binary = str(Path(binary).resolve())
-            for name, options in matrix:
+            for name, options, defer_reply in matrix:
                 with socketserver.ThreadingTCPServer((LOOPBACK, 0), Relay) as relay:
                     relay.tls = tls if options.get("tls") else None
                     relay.mux = options.get("mux", False)
+                    relay.ws_path = (
+                        options.get("ws-opts", {}).get("path", "/ws")
+                        if options.get("ws")
+                        else None
+                    )
+                    relay.ws_host = options.get("ws-opts", {}).get("headers", {}).get("Host")
+                    relay.defer_reply = defer_reply
                     relay.status = 0
                     if relay.tls:
                         options = options | {"fingerprint": fingerprint}
                     with serving(relay):
                         verify(binary, relay, name, options)
             with socketserver.ThreadingTCPServer((LOOPBACK, 0), Relay) as relay:
-                relay.tls = relay.mux = None
+                relay.tls = relay.mux = relay.ws_path = relay.ws_host = None
+                relay.defer_reply = False
                 with serving(relay):
                     verify_rejection(binary, relay)
             print(f"{binary}: GOST relay TCP/UDP wire parity {len(matrix)}/{len(matrix)}")
