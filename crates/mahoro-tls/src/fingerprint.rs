@@ -341,10 +341,9 @@ pub(crate) enum HelloEncoding {
 
 impl HelloEncoding {
     fn allows_group(self, group: NamedGroup) -> bool {
-        // uTLS strips X25519MLKEM768 for ShadowTLS v2 and for REALITY when disabled.
+        // uTLS strips X25519MLKEM768 for REALITY when disabled.
         match self {
-            Self::ShadowTlsV2
-            | Self::Reality {
+            Self::Reality {
                 support_x25519mlkem768: false,
             } => group != NamedGroup::X25519MLKEM768,
             _ => true,

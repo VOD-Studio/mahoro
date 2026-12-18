@@ -72,7 +72,6 @@ pub(super) struct Randomized {
 
 impl Randomized {
     pub(super) fn configure_shadow_tls_v2(&mut self, http1_only: bool) {
-        self.remove_x25519mlkem768();
         if http1_only && !self.extensions.contains(&ALPN) {
             self.extensions.push(ALPN);
         }
