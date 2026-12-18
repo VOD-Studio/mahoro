@@ -928,10 +928,8 @@ pub fn services_hash(services: &[ts_control_serde::VipServiceOwned]) -> String {
 impl Debug for Config {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Config")
-            .field("hostname", &self.hostname)
-            .field("server_url", &self.server_url.as_str())
-            .field("client_name", &self.client_name)
-            .finish()
+            .field("ephemeral", &self.ephemeral)
+            .finish_non_exhaustive()
     }
 }
 

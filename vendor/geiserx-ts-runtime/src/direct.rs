@@ -1399,11 +1399,11 @@ async fn discover_on_traffic(
 
     let sent = match sock.send_discovery_pings(&disco, now).await {
         Ok(sent) => {
-            tracing::trace!(%disco, sent, "traffic resumed; starting path discovery");
+            tracing::trace!(sent, "traffic resumed; starting path discovery");
             sent
         }
         Err(e) => {
-            tracing::debug!(error = %e, %disco, "starting path discovery on traffic");
+            tracing::debug!(error = %e, "starting path discovery on traffic");
             0
         }
     };
@@ -1657,7 +1657,6 @@ impl kameo::Actor for DirectManager {
 /// A peer whose *active* disco key changed between two consecutive peer-db snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DiscoKeyRotation {
-    node_key: NodePublicKey,
     previous: DiscoPublicKey,
     current: DiscoPublicKey,
 }
@@ -1705,7 +1704,6 @@ fn disco_key_rotations(previous: Option<&PeerDb>, current: &PeerDb) -> Vec<Disco
                 return None;
             }
             (previous_key != current_key).then_some(DiscoKeyRotation {
-                node_key: node.node_key,
                 previous: previous_key,
                 current: current_key,
             })
@@ -1948,9 +1946,6 @@ impl Message<Arc<PeerState>> for DirectManager {
             let mut needs_probe = Vec::new();
             for rotation in rotations {
                 tracing::info!(
-                    node_key = %rotation.node_key,
-                    previous = %rotation.previous,
-                    current = %rotation.current,
                     "peer disco key changed; dropping the direct path built under the old key",
                 );
                 if sock.changed_active_disco(&rotation.previous, &rotation.current) {
@@ -3429,7 +3424,6 @@ mod tests {
             assert_eq!(
                 disco_key_rotations(Some(&db), &rotated),
                 vec![DiscoKeyRotation {
-                    node_key,
                     previous: low,
                     current: new,
                 }],
@@ -3531,7 +3525,6 @@ mod tests {
         assert_eq!(
             disco_key_rotations(Some(&before), &after),
             vec![DiscoKeyRotation {
-                node_key,
                 previous: old,
                 current: new,
             }],
@@ -3611,7 +3604,6 @@ mod tests {
         assert_eq!(
             disco_key_rotations(Some(&before), &after),
             vec![DiscoKeyRotation {
-                node_key: rotator,
                 previous: old,
                 current: new,
             }],

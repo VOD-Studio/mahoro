@@ -175,10 +175,7 @@ async fn build_c2n_response(request: &Request<String>, config: &crate::Config) -
     if let Some(local_api) = &config.local_api
         && c2n_request_path.starts_with(C2N_PREFIX_REMOTE_API)
     {
-        tracing::trace!(
-            c2n_request_path,
-            "handling c2n remote-config localapi proxy"
-        );
+        tracing::trace!("handling c2n remote-config localapi proxy");
         return handle_c2n_remote_api(request, local_api.as_ref(), config.remote_config).await;
     }
     // Last, Go's split refusal: a path this node serves, reached with a method it does not serve, is
@@ -186,14 +183,10 @@ async fn build_c2n_response(request: &Request<String>, config: &crate::Config) -
     // methods dropped (Go's `c2nHandlerPaths`), which here is `/echo` and `/vip-services` — and
     // `/echo` serves every method, so only `/vip-services` can land on this branch.
     if c2n_request_path == C2N_PATH_VIP_SERVICES {
-        tracing::debug!(
-            c2n_request_path,
-            %c2n_request_method,
-            "c2n path does not serve this method"
-        );
+        tracing::debug!("c2n path does not serve this method");
         return C2N_BAD_METHOD.to_string();
     }
-    tracing::debug!(c2n_request_path, "no handler for c2n path");
+    tracing::debug!("no handler for c2n path");
     C2N_PATH_UNKNOWN.to_string()
 }
 
@@ -230,20 +223,14 @@ async fn handle_c2n_remote_api(
     }
     let path = request.uri().path();
     if !path.starts_with(C2N_PREFIX_REMOTE_API) {
-        tracing::debug!(
-            c2n_request_path = path,
-            "remote-config path outside the c2n prefix"
-        );
+        tracing::debug!("remote-config path outside the c2n prefix");
         return C2N_REMOTE_API_BAD_PATH.to_string();
     }
     let Some(local_api_path) = path
         .strip_prefix(C2N_REMOTE_API_STRIP)
         .filter(|stripped| stripped.starts_with(C2N_LOCAL_API_PREFIX))
     else {
-        tracing::debug!(
-            c2n_request_path = path,
-            "remote-config path is not a LocalAPI path"
-        );
+        tracing::debug!("remote-config path is not a LocalAPI path");
         return C2N_REMOTE_API_BAD_PATH.to_string();
     };
     let target = match request.uri().query() {
@@ -292,7 +279,6 @@ fn parse_c2n_ping(payload: &str) -> Result<Request<String>, PingError> {
     let req = ts_http_util::http1::parse_request(payload.as_bytes())?;
     tracing::trace!(
         payload_len = req.body().len(),
-        payload = req.body(),
         "extracted payload from ping request body"
     );
     Ok(req)
@@ -329,7 +315,7 @@ pub async fn handle_ping(
     http2_client: &Http2<BytesBody>,
     config: &crate::Config,
 ) -> Result<(), PingError> {
-    tracing::trace!(request = ?ping_request, "handling ping request");
+    tracing::trace!("handling ping request");
     for typ in &ping_request.types {
         if typ != &PingType::C2N {
             tracing::warn!(ping_type = ?typ, "ignoring unsupported ping type");
@@ -341,12 +327,9 @@ pub async fn handle_ping(
             PingError::MessageFormat
         })?;
         let c2n_request = match parse_c2n_ping(ping_request_body) {
-            Ok(c2n_request) => {
-                tracing::trace!(?c2n_request, "parsed c2n ping");
-                c2n_request
-            }
+            Ok(c2n_request) => c2n_request,
             Err(_) => {
-                tracing::warn!(?ping_request_body, "ignoring malformed c2n ping");
+                tracing::warn!("ignoring malformed c2n ping");
                 continue;
             }
         };
@@ -357,7 +340,7 @@ pub async fn handle_ping(
         // over the Noise connection to control, so only the path and query are taken from it.
         let mut ping_response_url = control_url.join(ping_request.url.path())?;
         ping_response_url.set_query(ping_request.url.query());
-        tracing::trace!(%ping_response_url, ?c2n_response, "posting c2n response");
+        tracing::trace!("posting c2n response");
         let response = http2_client
             .post(&ping_response_url, None, c2n_response.into())
             .await?;

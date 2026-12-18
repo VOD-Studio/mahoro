@@ -151,13 +151,19 @@ pub enum MapChange {
 }
 
 /// The node identity that travels with a map (Go `persist.PersistView`), public halves only.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Persist {
     /// The node key the client is registered with.
     pub node_key: ts_keys::NodePublicKey,
     /// The node key a rotation replaced, until control accepts the new one.
     pub old_node_key: Option<ts_keys::NodePublicKey>,
+}
+
+impl core::fmt::Debug for Persist {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Persist").finish_non_exhaustive()
+    }
 }
 
 impl Persist {
@@ -173,7 +179,7 @@ impl Persist {
 }
 
 /// A login result (Go's `authRoutine` reports), tagged with the goal it belongs to.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AuthOutcome {
     /// The login goal the register ran under.
     pub login_gen: LoginGen,
@@ -181,8 +187,14 @@ pub struct AuthOutcome {
     pub kind: AuthKind,
 }
 
+impl core::fmt::Debug for AuthOutcome {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("AuthOutcome").field(&self.kind).finish()
+    }
+}
+
 /// What a register reported.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub enum AuthKind {
     /// Visit this URL to finish logging in (Go `authRoutine-url`). The goal stays.
@@ -197,6 +209,18 @@ pub enum AuthKind {
     Rejected(String),
     /// A transient failure, rate limits included. The goal stays and the client backs off.
     Failed(AuthFailure),
+}
+
+impl core::fmt::Debug for AuthKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Url(_) => "Url",
+            Self::Succeeded => "Succeeded",
+            Self::NeedsMachineApproval => "NeedsMachineApproval",
+            Self::Rejected(_) => "Rejected",
+            Self::Failed(_) => "Failed",
+        })
+    }
 }
 
 /// A transient login failure.
@@ -220,7 +244,7 @@ pub enum StatusError {
 
 /// One update from the control client (Go `controlclient.Status`), tagged with where and when it
 /// was produced.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Status {
     /// Where the status came from.
     pub source: StatusSource,
@@ -240,6 +264,17 @@ pub struct Status {
     pub map: Option<MapUpdate>,
     /// Only with `map`, as in Go.
     pub persist: Option<Persist>,
+}
+
+impl core::fmt::Debug for Status {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Status")
+            .field("auth", &self.auth)
+            .field("err", &self.err)
+            .field("logged_in", &self.logged_in)
+            .field("in_map_poll", &self.in_map_poll)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Status {
@@ -375,17 +410,18 @@ impl StatusReceiver {
 
 /// Values the client publishes from inside the map poll, keep-alives included, outside the status
 /// stream, as Go does (`direct.go:1307-1332`). There is no order between these and statuses.
-#[derive(Debug)]
 pub struct Sideband {
     /// The latest control time.
     pub control_time: watch::Receiver<Option<ControlTimeSample>>,
-    /// Each consent URL (`MapResponse.PopBrowserURL`) that differs from the one before it, in
-    /// arrival order, with the epoch it arrived in. A full queue drops the new URL.
-    pub consent_urls: mpsc::Receiver<(Epoch, Url)>,
+    /// 当前会话的授权链接。保留最新值，避免旧链接占满队列后丢失撤销通知。
+    pub consent_urls: watch::Receiver<(Epoch, Option<Url>)>,
 }
 
-/// How many consent URLs the sideband queue holds.
-pub(super) const CONSENT_URL_QUEUE: usize = 4;
+impl core::fmt::Debug for Sideband {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Sideband").finish_non_exhaustive()
+    }
+}
 
 /// The status stream's channel capacity.
 pub(super) const STATUS_CHANNEL: usize = 32;

@@ -47,14 +47,14 @@ const GCP_METADATA_URL: &str =
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity";
 
 /// Errors resolving an auth key via OAuth-client credentials or workload-identity federation.
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum WifError {
     /// A WIF input combination that is structurally invalid (mirrors Go's verbatim messages).
-    #[error("{0}")]
+    #[error("invalid workload-identity configuration")]
     Validation(String),
 
     /// An HTTP request failed to send, returned a non-2xx status, or its body could not be read.
-    #[error("http error in workload-identity request: {0}")]
+    #[error("http error in workload-identity request")]
     Http(String),
 
     /// No ambient workload identity (GitHub Actions / GCP / AWS) could be detected to mint a token.
@@ -62,8 +62,14 @@ pub enum WifError {
     NoAmbientIdentity,
 
     /// A response body could not be parsed (bad JSON, missing field, or invalid UTF-8).
-    #[error("failed to parse response: {0}")]
+    #[error("failed to parse workload-identity response")]
     Parse(String),
+}
+
+impl core::fmt::Debug for WifError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(self, f)
+    }
 }
 
 impl From<ts_http_util::Error> for WifError {
@@ -79,7 +85,7 @@ impl From<url::ParseError> for WifError {
 }
 
 /// Inputs for resolving an auth key (Go `tsnet.Server` WIF fields).
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct WifConfig {
     /// An explicit auth key. If it begins with `tskey-client-` it is treated as an OAuth client
     /// secret; otherwise it is returned unchanged as a plain pre-auth key.
@@ -94,6 +100,12 @@ pub struct WifConfig {
     pub audience: Option<String>,
     /// Tags applied to the minted auth key. Required non-empty for the OAuth/WIF CreateKey call.
     pub tags: Vec<String>,
+}
+
+impl core::fmt::Debug for WifConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WifConfig").finish_non_exhaustive()
+    }
 }
 
 /// A parsed OAuth client secret / client ID: the bare `tskey-client-...` value plus the
@@ -120,7 +132,6 @@ impl core::fmt::Debug for OAuthSecret {
             .field("stripped", &"<redacted>")
             .field("ephemeral", &self.ephemeral)
             .field("preauthorized", &self.preauthorized)
-            .field("base_url", &self.base_url)
             .finish()
     }
 }
@@ -305,17 +316,13 @@ async fn post_form_tls(
     check_status(status, body)
 }
 
-/// Map a non-2xx `status` to [`WifError::Http`] (with a truncated body preview), else return the
-/// body bytes unchanged.
+/// 非成功状态只保留状态码，响应可能包含身份令牌。
 ///
 /// Pure (no I/O): the body is already collected by the caller, keeping this off the generic
 /// `Incoming` response type that `ts_http_util` does not re-export.
 fn check_status(status: StatusCode, body: Bytes) -> Result<Bytes, WifError> {
     if !status.is_success() {
-        let mut preview = body.to_vec();
-        preview.truncate(512);
-        let preview = String::from_utf8_lossy(&preview);
-        return Err(WifError::Http(format!("status {status}: {preview}")));
+        return Err(WifError::Http(format!("status {status}")));
     }
     Ok(body)
 }

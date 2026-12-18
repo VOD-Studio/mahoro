@@ -75,7 +75,7 @@ impl From<url::ParseError> for IdTokenError {
 
 impl From<serde_json::Error> for IdTokenError {
     fn from(error: serde_json::Error) -> Self {
-        tracing::error!(%error, "serde error in id-token request");
+        tracing::error!(category = ?error.classify(), "serde error in id-token request");
         IdTokenError::Internal(IdTokenInternalErrorKind::SerDe)
     }
 }
@@ -167,7 +167,7 @@ pub(crate) async fn fetch_id_token_with(
     let body = serde_json::to_string(&req)?;
     let url = control_url.join("machine/id-token")?;
 
-    tracing::debug!(url = %url.as_str(), "requesting id token from control");
+    tracing::debug!("requesting id token from control");
 
     let response = http2_conn
         .post(
@@ -189,15 +189,10 @@ pub(crate) async fn fetch_id_token_with(
 
 /// Turn a `/machine/id-token` HTTP response into the signed JWT string.
 ///
-/// Pure (no I/O): factored out of [`fetch_id_token_with`] so the status/body branch logic is
-/// unit-testable without a live stream. A non-2xx status is [`IdTokenInternalErrorKind::Http`]
-/// (logging a truncated body); a 2xx body must be UTF-8 JSON deserializing to a [`TokenResponse`].
+/// 非成功状态归为 [`IdTokenInternalErrorKind::Http`]，成功时再解析 [`TokenResponse`]。
 fn parse_token_response(status: StatusCode, body: &[u8]) -> Result<String, IdTokenError> {
     if !status.is_success() {
-        let mut truncated = body.to_vec();
-        truncated.truncate(512);
-        let preview = core::str::from_utf8(&truncated).unwrap_or("<invalid utf8>");
-        tracing::error!(body = %preview, %status, "id-token request failed");
+        tracing::error!(%status, "id-token request failed");
         return Err(IdTokenError::Internal(IdTokenInternalErrorKind::Http));
     }
 

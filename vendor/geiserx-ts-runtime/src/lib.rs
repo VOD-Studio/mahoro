@@ -186,6 +186,7 @@ pub struct Runtime {
     /// Receiver for the device connection-state cell, fed by the control runner. Read by
     /// [`Runtime::watch_state`] and [`Runtime::wait_until_running`].
     state_rx: watch::Receiver<DeviceState>,
+    browser_rx: watch::Receiver<Option<url::Url>>,
     /// Receiver for the retained peer-capability grants, fed by the packet-filter updater. Read by
     /// [`Runtime::whois`] to resolve the flow-scoped cap map (Go `apitype.WhoIsResponse.CapMap`).
     cap_grants_rx: watch::Receiver<packetfilter::CapGrants>,
@@ -609,6 +610,7 @@ impl Runtime {
             }
         };
 
+        let (browser_tx, browser_rx) = watch::channel(None);
 
         // Seed the live advertised-route preference from the startup config before `config` moves
         // into the control runner, so the runtime setters compose against the configured baseline.
@@ -635,6 +637,7 @@ impl Runtime {
                 auth_key,
                 env: env.clone(),
                 state_tx,
+                browser_tx,
                 tka_authority: tka_authority_tx,
                 home_region: home_region_tx,
                 control_time: control_time_tx,
@@ -673,6 +676,7 @@ impl Runtime {
             accept_dns_tx: pref_cells.accept_dns,
             active_exit_rx,
             state_rx,
+            browser_rx,
             cap_grants_rx,
             invalid_filter_rx,
             advertise,
@@ -1565,6 +1569,13 @@ impl Runtime {
     /// outcome and node-key expiry.
     pub fn watch_state(&self) -> watch::Receiver<DeviceState> {
         self.state_rx.clone()
+    }
+
+    /// 注册期间控制任务还不能处理消息，直接订阅同一份会话授权通知。
+    pub fn watch_browser_url(&self) -> watch::Receiver<Option<url::Url>> {
+        let mut rx = self.browser_rx.clone();
+        rx.mark_unchanged();
+        rx
     }
 
     /// Wait until the device finishes registering, returning a typed outcome.

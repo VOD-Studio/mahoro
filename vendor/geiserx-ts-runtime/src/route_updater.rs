@@ -381,8 +381,6 @@ impl RouteUpdater {
             //     unset; setting it asks for full-tunnel egress the peer isn't offering.
             if exit_node_id.is_some() {
                 tracing::warn!(
-                    exit_node = ?exit_node_selector,
-                    resolved = ?exit_node_id,
                     "configured exit node resolved to a peer that advertises no default route \
                      (0.0.0.0/0); internet-bound traffic will be dropped (fail-closed). If you only \
                      need to reach this peer's ports over the tailnet (not full-tunnel egress), \
@@ -390,7 +388,6 @@ impl RouteUpdater {
                 );
             } else {
                 tracing::warn!(
-                    exit_node = ?exit_node_selector,
                     "configured exit node not found among peers (stale or typo'd selector); \
                      internet-bound traffic will be dropped (fail-closed)"
                 );

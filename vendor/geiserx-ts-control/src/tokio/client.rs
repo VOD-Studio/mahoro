@@ -23,18 +23,16 @@ use crate::{
     map_request_builder::MapRequestBuilder,
     tokio::{
         fold::MapSessionFold,
-        map_stream::{
-            MapStreamError, StateUpdate, for_trace, map_stream_with_watchdog, send_map_request,
-        },
+        map_stream::{MapStreamError, StateUpdate, map_stream_with_watchdog, send_map_request},
         map_watchdog::{MapPollWatchdog, PollPhase},
         netmap_cache::NetmapCache,
         netmap_cache_writer::NetmapCacheWriter,
         ping::handle_ping,
-        register::RegistrationError,
+        register::{InternalErrorKind as RegisterErrorKind, RegistrationError},
         status::{
-            AuthFailure, AuthKind, AuthOutcome, CONSENT_URL_QUEUE, ControlTimeSample, Epoch,
-            FoldCursor, LoginGen, MapChange, MapUpdate, Outbox, Persist, STATUS_CHANNEL, SessionId,
-            SessionOpen, Sideband, Status, StatusError, StatusReceiver, StatusSource,
+            AuthFailure, AuthKind, AuthOutcome, ControlTimeSample, Epoch, FoldCursor, LoginGen,
+            MapChange, MapUpdate, Outbox, Persist, STATUS_CHANNEL, SessionId, SessionOpen,
+            Sideband, Status, StatusError, StatusReceiver, StatusSource,
         },
     },
 };
@@ -208,12 +206,19 @@ impl CarriedNodeState {
 }
 
 /// A client to communicate with control.
-#[derive(Debug)]
 pub struct AsyncControlClient {
     base_url: Url,
     handle: ControlHandle,
     netmap_cache: Option<NetmapCacheWriter>,
     _tasks: JoinSet<()>,
+}
+
+impl core::fmt::Debug for AsyncControlClient {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AsyncControlClient")
+            .field("connected", &self.is_connected())
+            .finish_non_exhaustive()
+    }
 }
 
 impl AsyncControlClient {
@@ -254,7 +259,7 @@ impl AsyncControlClient {
     ///
     /// The run loop ends when every [`ControlHandle`] is gone, when the [`StatusReceiver`] is
     /// dropped, or when this client is dropped.
-    #[tracing::instrument(skip_all, fields(control_url = %config.server_url))]
+    #[tracing::instrument(skip_all)]
     pub async fn start_registered(
         config: &crate::Config,
         node_keys: &ts_keys::NodeState,
@@ -331,7 +336,7 @@ impl AsyncControlClient {
     /// no login pending, or by the first status of a new epoch (a logout). It is updated as the
     /// statuses are read for the stream, at most one response ahead of its reader, and also after
     /// the stream is dropped.
-    #[tracing::instrument(skip_all, fields(control_url = %config.server_url))]
+    #[tracing::instrument(skip_all)]
     pub async fn connect(
         config: &crate::Config,
         node_keys: &ts_keys::NodeState,
@@ -831,7 +836,7 @@ impl Connector {
             Self::Dial { dialer, .. } => match dialer.try_lock() {
                 Ok(mut dialer) => {
                     if dialer.update_dial_plan(plan) {
-                        tracing::trace!(new_dial_plan = ?plan);
+                        tracing::trace!("updated control dial plan");
                     }
                 }
                 Err(_) => tracing::debug!("dialer busy; keeping the previous dial plan"),
@@ -860,15 +865,23 @@ fn map_frames(
             if epoch.replace(st.epoch).is_some_and(|e| e != st.epoch) {
                 auth_url_tx.send_if_modified(|current| current.take().is_some());
             }
-            if let Some(AuthKind::Url(url)) = st.auth.map(|auth| auth.kind) {
-                auth_url_tx.send_if_modified(|current| {
-                    let changed = current.as_ref() != Some(&url);
-                    *current = Some(url);
-                    changed
-                });
-            } else if st.logged_in {
-                // Logged in with no login pending: a URL shown before is stale.
-                auth_url_tx.send_if_modified(|current| current.take().is_some());
+            match st.auth.map(|auth| auth.kind) {
+                Some(AuthKind::Url(url)) => {
+                    auth_url_tx.send_if_modified(|current| {
+                        let changed = current.as_ref() != Some(&url);
+                        *current = Some(url);
+                        changed
+                    });
+                }
+                Some(AuthKind::Failed(failure))
+                    if !matches!(
+                        *failure.error,
+                        Error::Internal(_, crate::Operation::Registration)
+                    ) => {}
+                None if !st.logged_in => {}
+                _ => {
+                    auth_url_tx.send_if_modified(|current| current.take().is_some());
+                }
             }
             if let Some(map) = st.map {
                 let MapChange::Rebuild { map: folded, .. } = map.change;
@@ -903,7 +916,6 @@ struct Shared {
 }
 
 /// Go `Auto.loginGoal`.
-#[derive(Debug)]
 struct Goal {
     /// The URL control returned for this goal, once it has (Go `goal.url`).
     url: Option<Url>,
@@ -940,12 +952,25 @@ impl AuthMachine {
                 AuthKind::Url(url)
             }
             Err(RegistrationError::MachineNotAuthorized(None)) => {
-                self.goal.get_or_insert(Goal { url: None });
+                self.goal = Some(Goal { url: None });
                 AuthKind::NeedsMachineApproval
             }
             Err(RegistrationError::Rejected(reason)) => {
                 self.goal = None;
                 AuthKind::Rejected(reason)
+            }
+            Err(err @ RegistrationError::Internal(RegisterErrorKind::Http)) => {
+                // 控制端在链接过期或已经消费后结束长轮询。下次注册不能再带旧链接。
+                if let Some(goal) = &mut self.goal {
+                    goal.url = None;
+                }
+                AuthKind::Failed(AuthFailure {
+                    error: Arc::new(err.into()),
+                })
+            }
+            Err(RegistrationError::Internal(_)) => {
+                self.goal = None;
+                AuthKind::Rejected("invalid registration response".into())
             }
             Err(e) => AuthKind::Failed(AuthFailure {
                 error: Arc::new(e.into()),
@@ -1144,8 +1169,7 @@ pub(super) struct ClientLoop {
     pauses: Arc<PauseState>,
     paused_at: Option<tokio::time::Instant>,
     control_time: watch::Sender<Option<ControlTimeSample>>,
-    consent_urls: mpsc::Sender<(Epoch, Url)>,
-    last_consent_url: Option<Url>,
+    consent_urls: watch::Sender<(Epoch, Option<Url>)>,
     connected: watch::Sender<bool>,
     /// Everyone waiting for the logout request in flight.
     logout_done: Vec<oneshot::Sender<Result<(), crate::tokio::LogoutError>>>,
@@ -1176,7 +1200,7 @@ impl ClientLoop {
         let (connected, connected_rx) = watch::channel(false);
         let (status_tx, status_rx) = mpsc::channel(STATUS_CHANNEL);
         let (control_time, control_time_rx) = watch::channel(None);
-        let (consent_urls, consent_urls_rx) = mpsc::channel(CONSENT_URL_QUEUE);
+        let (consent_urls, consent_urls_rx) = watch::channel((p.epoch, None));
         let map_url = p
             .config
             .server_url
@@ -1219,7 +1243,6 @@ impl ClientLoop {
             paused_at: None,
             control_time,
             consent_urls,
-            last_consent_url: None,
             connected,
             logout_done: Vec::new(),
         };
@@ -1395,7 +1418,6 @@ impl ClientLoop {
                 self.m.map.session = MapSession::default();
                 self.fold.reset();
                 self.m.lite = LiteMachine::default();
-                self.last_consent_url = None;
                 self.outbox.push(self.status());
                 // One expiry request at a time: a second logout waits for the one in flight,
                 // which expires the same key. The waiters are bounded like the command queue.
@@ -1486,14 +1508,13 @@ impl ClientLoop {
         } else {
             String::new()
         };
-        // Go dedups consent URLs per map session (`sess.lastPopBrowserURL`).
-        self.last_consent_url = None;
         let watchdog = MapPollWatchdog::new(self.connected.clone());
         let deadline = Box::pin(tokio::time::sleep_until(watchdog.deadline()));
         let events = attempt_events(
             self.shared.clone(),
             self.keys.clone(),
             self.carried.clone(),
+            self.auth.goal.as_ref().and_then(|goal| goal.url.clone()),
             MapSession {
                 handle: requested.clone(),
                 seq: if requested.is_empty() {
@@ -1523,6 +1544,8 @@ impl ClientLoop {
     /// the client was in the map poll.
     fn end_attempt(&mut self) -> Option<(Attempt, bool)> {
         let attempt = self.m.map.attempt.take()?;
+        self.consent_urls
+            .send_if_modified(|(_, url)| url.take().is_some());
         self.connected.send_replace(false);
         self.m.lite.inflight = None;
         Some((attempt, core::mem::take(&mut self.m.map.in_map_poll)))
@@ -1643,9 +1666,7 @@ impl ClientLoop {
                 return self.reject_frame();
             }
         };
-        if tracing::enabled!(tracing::Level::TRACE) {
-            tracing::trace!(map_response = ?for_trace(&resp));
-        }
+        tracing::trace!(frame_bytes = frame.len(), "received map frame");
         let map = &mut self.m.map;
         let Some(attempt) = map.attempt.as_mut() else {
             return;
@@ -1696,20 +1717,20 @@ impl ClientLoop {
                 local_at_receive: now,
             }));
         }
-        let consent_url = resp.pop_browser_url.as_deref().and_then(|u| {
-            u.parse::<Url>()
-                .inspect_err(|e| tracing::error!(error = %e, "invalid pop browser url"))
-                .ok()
-        });
-        if let Some(url) = consent_url
-            && self.last_consent_url.as_ref() != Some(&url)
+        if let Some(raw) = resp
+            .pop_browser_url
+            .as_deref()
+            .filter(|raw| !raw.is_empty())
         {
-            self.last_consent_url = Some(url.clone());
-            if let Err(mpsc::error::TrySendError::Full(_)) =
-                self.consent_urls.try_send((self.epoch, url))
-            {
-                tracing::warn!("consent URL queue full; dropping the new URL");
-            }
+            let url = crate::browser_url::parse_browser_url(&self.shared.config.server_url, raw);
+            let epoch = self.epoch;
+            self.consent_urls.send_if_modified(|current| {
+                if current.0 == epoch && current.1 == url {
+                    return false;
+                }
+                *current = (epoch, url);
+                true
+            });
         }
         if let (Some(ping), Some(conn)) = (&resp.ping_request, &attempt.conn) {
             if self.m.pinging.contains(&ping.url) {
@@ -1868,6 +1889,7 @@ fn attempt_events(
     shared: Arc<Shared>,
     keys: ts_keys::NodeState,
     carried: watch::Receiver<CarriedNodeState>,
+    mut followup: Option<Url>,
     session: MapSession,
     watchdog: MapPollWatchdog,
 ) -> BoxStream<'static, AttemptEvent> {
@@ -1879,6 +1901,7 @@ fn attempt_events(
         Done,
     }
     futures_util::stream::unfold(Step::Connect, move |step| {
+        let followup = followup.take();
         let (shared, keys, carried, session, watchdog) = (
             shared.clone(),
             keys.clone(),
@@ -1903,7 +1926,7 @@ fn attempt_events(
                         &state,
                         &shared.config.server_url,
                         shared.auth_key.as_deref(),
-                        None,
+                        followup.as_ref(),
                         &keys,
                         &[],
                         &conn,

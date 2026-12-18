@@ -196,7 +196,7 @@ async fn dial_tcp(url: &url::Url) -> Result<TcpStream, Error> {
     let conn = TcpStream::connect((host.as_str(), port))
         .await
         .map_err(|e| {
-            tracing::error!(error = %e, %url, "dialing tcp");
+            tracing::error!(kind = ?e.kind(), "dialing tcp");
             Error::Io
         })?;
 
@@ -212,7 +212,7 @@ async fn dial_tcp_with(url: &url::Url, underlay: &NetUnderlay) -> Result<BoxAsyn
 
     if let Some(dialer) = &underlay.tcp_dialer {
         let (stream, _remote) = dialer.dial_tcp(host, port).await.map_err(|e| {
-            tracing::error!(error = %e, %url, "dialing tcp via underlay");
+            tracing::error!(kind = ?e.kind(), "dialing tcp via underlay");
             Error::Io
         })?;
         return Ok(stream);
@@ -221,7 +221,7 @@ async fn dial_tcp_with(url: &url::Url, underlay: &NetUnderlay) -> Result<BoxAsyn
     let conn = TcpStream::connect((host.as_str(), port))
         .await
         .map_err(|e| {
-            tracing::error!(error = %e, %url, "dialing tcp");
+            tracing::error!(kind = ?e.kind(), "dialing tcp");
             Error::Io
         })?;
     Ok(Box::new(conn))
@@ -233,7 +233,7 @@ async fn dial_tls(
 ) -> Result<ts_tls_util::TlsStream<TcpStream>, Error> {
     let server_name = ts_tls_util::server_name(url)
         .ok_or_else(|| {
-            tracing::error!(%url, "parsing server name");
+            tracing::error!("parsing server name");
             Error::InvalidInput
         })?
         .to_owned();
@@ -243,7 +243,7 @@ async fn dial_tls(
     ts_tls_util::connect_alpn(server_name, conn, alpn)
         .await
         .map_err(|e| {
-            tracing::error!(error = %e, "dialing tls connection");
+            tracing::error!(kind = ?e.kind(), "dialing tls connection");
 
             Error::Io
         })
@@ -256,7 +256,7 @@ async fn dial_tls_with(
 ) -> Result<ts_tls_util::TlsStream<BoxAsyncStream>, Error> {
     let server_name = ts_tls_util::server_name(url)
         .ok_or_else(|| {
-            tracing::error!(%url, "parsing server name");
+            tracing::error!("parsing server name");
             Error::InvalidInput
         })?
         .to_owned();
@@ -266,7 +266,7 @@ async fn dial_tls_with(
     ts_tls_util::connect_alpn_with_roots(server_name, conn, alpn, underlay.root_cert_store.clone())
         .await
         .map_err(|e| {
-            tracing::error!(error = %e, "dialing tls connection");
+            tracing::error!(kind = ?e.kind(), "dialing tls connection");
 
             Error::Io
         })

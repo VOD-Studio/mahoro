@@ -483,7 +483,7 @@ async fn dropping_connects_stream_keeps_the_client_running() {
 /// the node logged in with no login pending clears it.
 #[tokio::test(start_paused = true)]
 async fn connects_url_cell_follows_the_login() {
-    const URL_RESPONSE: &str = r#"{"User":{"ID":1},"Login":{"ID":2,"Provider":"","LoginName":""},"NodeKeyExpired":false,"MachineAuthorized":false,"AuthURL":"https://login.example/again","Error":""}"#;
+    const URL_RESPONSE: &str = r#"{"User":{"ID":1},"Login":{"ID":2,"Provider":"","LoginName":""},"NodeKeyExpired":false,"MachineAuthorized":false,"AuthURL":"https://login.tailscale.com/again","Error":""}"#;
     // The second attempt waits for the test, so the URL can be seen before the login succeeds.
     let authorized = Arc::new(tokio::sync::Notify::new());
     let mut client = start_waiting(Setup::default(), {
@@ -521,7 +521,7 @@ async fn connects_url_cell_follows_the_login() {
         .unwrap();
     assert_eq!(
         auth_url_rx.borrow().as_ref().map(Url::as_str),
-        Some("https://login.example/again")
+        Some("https://login.tailscale.com/again")
     );
     authorized.notify_one();
     tokio::time::timeout(WAIT, stream.next())
@@ -538,7 +538,7 @@ async fn connects_url_cell_follows_the_login() {
 /// result and the node logged out, and the stopped poll sends nothing after it.
 #[tokio::test(start_paused = true)]
 async fn connects_url_cell_clears_on_logout() {
-    const URL_RESPONSE: &str = r#"{"User":{"ID":1},"Login":{"ID":2,"Provider":"","LoginName":""},"NodeKeyExpired":false,"MachineAuthorized":false,"AuthURL":"https://login.example/again","Error":""}"#;
+    const URL_RESPONSE: &str = r#"{"User":{"ID":1},"Login":{"ID":2,"Provider":"","LoginName":""},"NodeKeyExpired":false,"MachineAuthorized":false,"AuthURL":"https://login.tailscale.com/again","Error":""}"#;
     let mut client = start(|_| {
         rejecting(|path, json| {
             let login = json.get("Expiry").is_none_or(serde_json::Value::is_null);
@@ -1570,7 +1570,7 @@ async fn a_fresh_opening_drops_the_old_session() {
 /// consumer, and the newer goal's success is reported under its own generation.
 #[tokio::test(start_paused = true)]
 async fn a_superseded_goals_result_is_purged() {
-    const URL_RESPONSE: &str = r#"{"User":{"ID":1},"Login":{"ID":2,"Provider":"","LoginName":""},"NodeKeyExpired":false,"MachineAuthorized":false,"AuthURL":"https://login.example/a","Error":""}"#;
+    const URL_RESPONSE: &str = r#"{"User":{"ID":1},"Login":{"ID":2,"Provider":"","LoginName":""},"NodeKeyExpired":false,"MachineAuthorized":false,"AuthURL":"https://login.tailscale.com/a","Error":""}"#;
     // More maps than the channel holds: the rest wait in the client as one owed rebuild.
     let mut bodies = vec![r#"{"Node": {"ID": 1}}"#];
     bodies.extend(core::iter::repeat_n(
@@ -1618,7 +1618,7 @@ async fn a_superseded_goals_result_is_purged() {
 /// reconnect, then the success that clears it.
 #[tokio::test(start_paused = true)]
 async fn reconnect_registration_reports_under_the_seed_goal() {
-    const URL_RESPONSE: &str = r#"{"User":{"ID":1},"Login":{"ID":2,"Provider":"","LoginName":""},"NodeKeyExpired":false,"MachineAuthorized":false,"AuthURL":"https://login.example/again","Error":""}"#;
+    const URL_RESPONSE: &str = r#"{"User":{"ID":1},"Login":{"ID":2,"Provider":"","LoginName":""},"NodeKeyExpired":false,"MachineAuthorized":false,"AuthURL":"https://login.tailscale.com/again","Error":""}"#;
     let mut client = start(|attempt| match attempt {
         0 => rejecting(|path, _| {
             (path == "/machine/register").then_some(Rejection {
@@ -1633,13 +1633,42 @@ async fn reconnect_registration_reports_under_the_seed_goal() {
     let st = client.next_status().await;
     let auth = st.auth.expect("a login result");
     assert_eq!(auth.login_gen, seed);
-    assert!(matches!(&auth.kind, AuthKind::Url(u) if u.as_str() == "https://login.example/again"));
+    assert!(
+        matches!(&auth.kind, AuthKind::Url(u) if u.as_str() == "https://login.tailscale.com/again")
+    );
+    assert!(!format!("{auth:?}").contains("login.tailscale.com"));
     assert!(!st.logged_in, "a URL is a pending login");
     let st = client.next_status().await;
     let auth = st.auth.expect("a login result");
     assert_eq!(auth.login_gen, seed);
     assert!(matches!(auth.kind, AuthKind::Succeeded));
     assert!(st.logged_in);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_follows_the_offered_url_only_until_it_expires() {
+    let mut client = start(|attempt| match attempt {
+        0 => rejecting(|_, _| {
+            Some(Rejection {
+                status: 200,
+                retry_after: None,
+                body: r#"{"User":{"ID":1},"Login":{"ID":2,"Provider":"","LoginName":""},"NodeKeyExpired":false,"MachineAuthorized":false,"AuthURL":"https://login.tailscale.com/one-use","Error":""}"#,
+            })
+        }),
+        1 => rejecting(|_, _| {
+            Some(Rejection {
+                status: 410,
+                retry_after: None,
+                body: "expired",
+            })
+        }),
+        _ => FakeControl::with_keep_alives(),
+    });
+    client.next_request("/machine/register", |_| true).await;
+    let (followup, _) = client.next_request("/machine/register", |_| true).await;
+    assert_eq!(followup["Followup"], "https://login.tailscale.com/one-use");
+    let (retry, _) = client.next_request("/machine/register", |_| true).await;
+    assert!(retry["Followup"].as_str().is_none_or(str::is_empty));
 }
 
 /// A reserved login slot that is dropped submits nothing, and a full queue answers `Busy`
@@ -1706,19 +1735,23 @@ async fn keep_alive_sideband_reaches_its_consumers_with_an_unread_stream() {
         stream_prefix: frames(&[
             SELF_AND_PEER,
             r#"{"KeepAlive": true}"#,
-            r#"{"KeepAlive": true, "PopBrowserURL": "https://login.example/pop"}"#,
-            r#"{"KeepAlive": true, "PopBrowserURL": "https://login.example/pop"}"#,
+            r#"{"KeepAlive": true, "PopBrowserURL": "https://login.tailscale.com/pop"}"#,
+            r#"{"KeepAlive": true, "PopBrowserURL": "https://login.tailscale.com/pop"}"#,
+            r#"{"KeepAlive": true, "PopBrowserURL": ""}"#,
             r#"{"KeepAlive": true, "ControlTime": "2026-01-02T03:04:05Z"}"#,
         ]),
         ..FakeControl::with_keep_alives()
     });
-    let (epoch, url) = tokio::time::timeout(WAIT, client.sideband.consent_urls.recv())
+    tokio::time::timeout(WAIT, client.sideband.consent_urls.changed())
         .await
         .expect("a consent URL within the wait")
         .unwrap();
     assert_eq!(
-        (epoch, url.as_str()),
-        (Epoch::initial(), "https://login.example/pop")
+        *client.sideband.consent_urls.borrow_and_update(),
+        (
+            Epoch::initial(),
+            Some("https://login.tailscale.com/pop".parse().unwrap())
+        )
     );
     tokio::time::timeout(WAIT, client.sideband.control_time.changed())
         .await
@@ -1729,7 +1762,7 @@ async fn keep_alive_sideband_reaches_its_consumers_with_an_unread_stream() {
     assert_eq!(sample.epoch, Epoch::initial());
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(
-        client.sideband.consent_urls.try_recv().is_err(),
+        !client.sideband.consent_urls.has_changed().unwrap(),
         "a repeat is not sent again"
     );
 
@@ -1738,6 +1771,53 @@ async fn keep_alive_sideband_reaches_its_consumers_with_an_unread_stream() {
         maps += usize::from(st.map.is_some());
     }
     assert_eq!(maps, 1, "keep-alives are not statuses");
+}
+
+#[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
+async fn invalid_consent_supersedes_prior_links_without_logging_them() {
+    for raw in [
+        "https://login.tailscale.com.evil.example/secret",
+        "https://login.tailscale.com/ secret",
+        "https://@login.tailscale.com/secret",
+    ] {
+        let mut client = start(move |_| FakeControl {
+            stream_prefix: frames(&[
+                SELF_AND_PEER,
+                r#"{"KeepAlive":true,"PopBrowserURL":"https://login.tailscale.com/first-secret"}"#,
+                &format!(r#"{{"KeepAlive":true,"PopBrowserURL":"{raw}"}}"#),
+                r#"{"KeepAlive":true,"ControlTime":"2026-01-02T03:04:05Z"}"#,
+            ]),
+            ..FakeControl::with_keep_alives()
+        });
+        tokio::time::timeout(WAIT, client.sideband.control_time.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(client.sideband.consent_urls.has_changed().unwrap());
+        assert!(client.sideband.consent_urls.borrow().1.is_none());
+    }
+    assert!(!logs_contain("first-secret"));
+    assert!(!logs_contain("login.tailscale.com"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_does_not_publish_a_foreign_auth_url() {
+    let mut client = start(|_| {
+        rejecting(|path, _| {
+            (path == "/machine/register").then_some(Rejection {
+            status: 200,
+            retry_after: None,
+            body: r#"{"User":{"ID":1},"Login":{"ID":2,"Provider":"","LoginName":""},"NodeKeyExpired":false,"MachineAuthorized":false,"AuthURL":"https://evil.example/secret","Error":""}"#,
+        })
+        })
+    });
+    let status = client.next_status().await;
+    assert!(matches!(
+        status.auth.as_ref().map(|a| &a.kind),
+        Some(AuthKind::Rejected(_))
+    ));
+    assert!(!format!("{status:?}").contains("secret"));
 }
 
 /// A logout expires the key control accepted, not one a login only proposed: queued right after

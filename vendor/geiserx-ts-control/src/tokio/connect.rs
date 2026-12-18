@@ -57,7 +57,7 @@ impl fmt::Display for InternalErrorKind {
 
 impl ConnectionError {
     fn io_error(field: &'static str, stage: &'static str, err: std::io::Error) -> Self {
-        tracing::error!("could not read {field} from {stage} message: {err}");
+        tracing::error!(kind = ?err.kind(), "could not read {field} from {stage} message");
 
         if crate::is_network_error(&err) {
             ConnectionError::NetworkError
@@ -69,7 +69,7 @@ impl ConnectionError {
 
 impl From<serde_json::Error> for ConnectionError {
     fn from(error: serde_json::Error) -> Self {
-        tracing::error!(%error, "deserialization error");
+        tracing::error!(category = ?error.classify(), "deserialization error");
         ConnectionError::Internal(InternalErrorKind::SerDe)
     }
 }
@@ -102,8 +102,8 @@ impl From<ts_control_noise::Error> for ConnectionError {
             ts_control_noise::Error::HandshakeFailed => {
                 ConnectionError::Internal(InternalErrorKind::NoiseHandshake)
             }
-            ts_control_noise::Error::Io(error) => {
-                tracing::error!(%error, "IO error in Noise communication");
+            ts_control_noise::Error::Io(_) => {
+                tracing::error!("IO error in Noise communication");
                 ConnectionError::Internal(InternalErrorKind::Io)
             }
         }
@@ -144,14 +144,8 @@ struct ControlPublicKeys {
     public_key: MachinePublicKey,
 }
 
-impl fmt::Display for ControlPublicKeys {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.public_key)
-    }
-}
-
 // 每个独立的 Noise 通道都必须沿用设备的拨号策略，包括后台 Tailnet Lock 同步。
-#[tracing::instrument(skip_all, fields(control_url = %config.server_url), err)]
+#[tracing::instrument(skip_all, err)]
 pub async fn connect(
     config: &crate::Config,
     machine_keys: &MachineKeyPair,
@@ -220,7 +214,7 @@ fn key_fetch_url(control_url: &Url, allow_http_key_fetch: bool) -> Result<Url, u
 /// Headscale on a `http://host:port` LAN endpoint), and only safe over a trusted network path. The
 /// compile-time `insecure-keyfetch` feature forces http unconditionally (build-time escape hatch);
 /// the runtime flag is the per-deployment knob and supersedes the need for that feature.
-#[tracing::instrument(skip_all, fields(%control_url, allow_http_key_fetch), ret, err, level = "trace")]
+#[tracing::instrument(skip_all, err, level = "trace")]
 pub async fn fetch_control_key_with(
     control_url: &Url,
     allow_http_key_fetch: bool,
@@ -258,7 +252,7 @@ pub async fn fetch_control_key_with(
     Ok(control_public_key)
 }
 
-#[tracing::instrument(skip_all, fields(%control_url, %init_msg), err)]
+#[tracing::instrument(skip_all, err)]
 pub async fn upgrade_ts2021(
     control_url: &Url,
     init_msg: &str,
@@ -267,10 +261,7 @@ pub async fn upgrade_ts2021(
 ) -> Result<impl AsyncRead + AsyncWrite + Unpin + 'static, ConnectionError> {
     let ts2021_url = control_url.join("/ts2021")?;
 
-    tracing::trace!(
-        %ts2021_url,
-        "started NoiseIK handshake, upgrading to TS2021"
-    );
+    tracing::trace!("started NoiseIK handshake, upgrading to TS2021");
 
     let resp = h1_client
         .send(ts_http_util::make_upgrade_req(

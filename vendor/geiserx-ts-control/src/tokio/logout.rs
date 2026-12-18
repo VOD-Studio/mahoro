@@ -27,7 +27,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use ts_capabilityversion::CapabilityVersion;
 use ts_control_serde::{HostInfo, RegisterRequest};
-use ts_http_util::{BytesBody, ClientExt, Http2, ResponseExt, StatusCode};
+use ts_http_util::{BytesBody, ClientExt, Http2, StatusCode};
 use url::Url;
 
 use crate::tokio::connect::ConnectionError;
@@ -218,7 +218,7 @@ pub(crate) async fn logout_with(
     let body = serde_json::to_string(&logout_req)?;
     let url = control_url.join("machine/register")?;
 
-    tracing::debug!(url = %url.as_str(), "logging out (expiring node key) via control");
+    tracing::debug!("logging out (expiring node key) via control");
 
     let response = http2_conn
         .post(
@@ -231,32 +231,20 @@ pub(crate) async fn logout_with(
         )
         .await?;
 
-    let status = response.status();
-    let body = response
-        .collect_bytes_limited(crate::MAX_CONTROL_RESPONSE)
-        .await
-        .unwrap_or_default();
-    classify_logout_response(status, &body)
+    classify_logout_response(response.status())
 }
 
 /// Turn a logout `/machine/register` HTTP response into a result.
 ///
 /// Pure (no I/O): factored out of [`logout_with`] so the status branch is unit-testable without a
 /// live stream. Any 2xx is success (control accepted the expiry); a non-2xx is
-/// [`LogoutInternalErrorKind::Http`], logging a truncated body for diagnosis.
+/// [`LogoutInternalErrorKind::Http`].
 ///
 /// Note: unlike registration we do NOT inspect the `RegisterResponse` body for `MachineAuthorized` —
 /// expiring a node needs no authorization decision, and an already-gone node still answers 2xx.
-fn classify_logout_response(status: StatusCode, body: &[u8]) -> Result<(), LogoutError> {
+fn classify_logout_response(status: StatusCode) -> Result<(), LogoutError> {
     if !status.is_success() {
         tracing::error!(%status, "logout request failed");
-        // The response body is logged only at debug to keep any control-side diagnostic text out of
-        // default-level logs (defense-in-depth; control's /machine/register error bodies are
-        // status text, not credentials, but we don't surface them by default).
-        let mut truncated = body.to_vec();
-        truncated.truncate(512);
-        let preview = core::str::from_utf8(&truncated).unwrap_or("<invalid utf8>");
-        tracing::debug!(body = %preview, %status, "logout failure response body");
         return Err(LogoutError::Internal(LogoutInternalErrorKind::Http));
     }
     Ok(())
@@ -318,21 +306,13 @@ mod tests {
 
     #[test]
     fn classify_logout_response_2xx_is_ok() {
-        assert!(classify_logout_response(StatusCode::OK, b"{}").is_ok());
-        // An empty body on success is fine — we don't parse the body on logout.
-        assert!(classify_logout_response(StatusCode::NO_CONTENT, b"").is_ok());
+        assert!(classify_logout_response(StatusCode::OK).is_ok());
+        assert!(classify_logout_response(StatusCode::NO_CONTENT).is_ok());
     }
 
     #[test]
     fn classify_logout_response_non_success_is_http() {
-        let err = classify_logout_response(StatusCode::INTERNAL_SERVER_ERROR, b"boom").unwrap_err();
-        assert_eq!(err, LogoutError::Internal(LogoutInternalErrorKind::Http));
-    }
-
-    #[test]
-    fn classify_logout_response_invalid_utf8_body_still_classifies() {
-        // A non-2xx with a non-UTF8 body must not panic; it logs a placeholder and returns Http.
-        let err = classify_logout_response(StatusCode::BAD_GATEWAY, &[0xff, 0xfe]).unwrap_err();
+        let err = classify_logout_response(StatusCode::INTERNAL_SERVER_ERROR).unwrap_err();
         assert_eq!(err, LogoutError::Internal(LogoutInternalErrorKind::Http));
     }
 

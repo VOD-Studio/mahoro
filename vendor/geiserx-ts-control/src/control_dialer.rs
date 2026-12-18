@@ -205,7 +205,7 @@ impl ControlDialer {
 
     /// Convenience wrapper for [`next_dialer`][ControlDialer::next_dialer] followed by
     /// [`complete_connection_with`].
-    #[tracing::instrument(skip_all, fields(control_url = %url))]
+    #[tracing::instrument(skip_all)]
     pub async fn full_connect_next(
         &mut self,
         url: &Url,
@@ -214,25 +214,21 @@ impl ControlDialer {
     ) -> Result<Http2<BytesBody>, Error> {
         let underlay = self.underlay.clone();
         let next = self.next_dialer_raw();
-        tracing::trace!(selected_control_dialer = ?next);
 
         let host = url.host_str().ok_or(Error::InvalidUrl(url.clone()))?;
         let port = url
             .port_or_known_default()
             .ok_or_else(|| Error::InvalidUrl(url.clone()))?;
 
-        let (conn, remote_endpoint) = next
+        let (conn, _) = next
             .dial_with_underlay(host, port, &underlay)
             .await
             .map_err(|e| {
-                tracing::error!(error = %e, %url, %host, port, "dialing tcp");
+                tracing::error!(kind = ?e.kind(), "dialing control tcp");
                 Error::Internal(InternalErrorKind::Io, Operation::ConnectToControlServer)
             })?;
 
-        tracing::debug!(
-            ?remote_endpoint,
-            "tcp connection to control"
-        );
+        tracing::debug!("tcp connection to control");
 
         let client =
             complete_connection_with(url, machine_keys, conn, allow_http_key_fetch, &underlay)
@@ -387,7 +383,7 @@ where
             )
             .await
             .map_err(|e| {
-                tracing::error!(error = %e, "establishing tls connection");
+                tracing::error!(kind = ?e.kind(), "establishing tls connection");
                 Error::io_error(e, Operation::ConnectToControlServer)
             })?;
             ts_http_util::http1::connect(conn).await?

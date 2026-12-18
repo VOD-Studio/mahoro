@@ -1741,6 +1741,11 @@ impl Device {
         self.runtime.watch_state()
     }
 
+    /// 订阅运行中的授权请求。首次注册的链接随 `watch_state` 的 `NeedsLogin` 到达。
+    pub fn watch_browser_url(&self) -> tokio::sync::watch::Receiver<Option<Url>> {
+        self.runtime.watch_browser_url()
+    }
+
     /// Subscribe to the unified IPN notification bus (Go `ipn`'s `WatchIPNBus`).
     ///
     /// Returns an [`IpnBusWatcher`]; await [`next`](IpnBusWatcher::next) to receive [`Notify`]

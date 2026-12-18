@@ -317,7 +317,7 @@ impl Message<Arc<ts_control::StateUpdate>> for NetstackActor {
             return;
         };
 
-        tracing::debug!(new_tailnet_ips = ?self_node.tailnet_address, self.enable_ipv6);
+        tracing::debug!(self.enable_ipv6, "updated tailnet addresses");
 
         let ips = overlay_addresses(self_node, self.enable_ipv6);
 

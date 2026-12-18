@@ -25,6 +25,7 @@ pub(crate) const MAX_CONTROL_RESPONSE: usize = 1024 * 1024;
 /// Client-side ACME (Let's Encrypt) DNS-01 cert issuance engine (`acme` feature, SaaS-only).
 #[cfg(feature = "acme")]
 pub mod acme;
+mod browser_url;
 #[cfg(feature = "async_tokio")]
 mod cert;
 mod config;
@@ -53,6 +54,8 @@ pub mod wif;
 
 use std::fmt;
 
+pub use browser_url::{parse_http_url, valid_browser_url};
+
 #[cfg(feature = "async_tokio")]
 pub use cert::{
     CertError, MISSING_CERT_RPC, certified_key_from_pem, get_certificate, is_tailnet_name,
@@ -66,10 +69,7 @@ pub use config::{
     Config, DEFAULT_CONTROL_SERVER, DEFAULT_PERSISTENT_KEEPALIVE, ExitProxyConfig, ExitProxyScheme,
     LocalApi, PortMapperOptions, TransportMode, TunConfig, exit_node_routes, services_hash,
 };
-pub use control_dialer::{
-    ControlDialer, TcpDialer, complete_connection, complete_connection_with,
-};
-pub use ts_tls_util::{AsyncStream, BoxAsyncStream, NetUnderlay, RootCertStore, UnderlayTcpDialer};
+pub use control_dialer::{ControlDialer, TcpDialer, complete_connection, complete_connection_with};
 pub use derp::{Map as DerpMap, Region as DerpRegion, convert_derp_map};
 pub use dial_plan::{DialCandidate, DialMode, DialPlan};
 pub use dns::{DnsConfig, ExtraRecord, Resolver as DnsResolver, ResolverTransport};
@@ -105,6 +105,7 @@ pub use ts_control_serde::{
     TkaSubmitSignatureResponse, TkaSyncOfferRequest, TkaSyncOfferResponse, TkaSyncSendRequest,
     TkaSyncSendResponse, UserId,
 };
+pub use ts_tls_util::{AsyncStream, BoxAsyncStream, NetUnderlay, RootCertStore, UnderlayTcpDialer};
 #[cfg(feature = "async_tokio")]
 pub use view::{DisplayNames, NetmapView};
 #[cfg(feature = "identity-federation")]
@@ -138,10 +139,10 @@ pub use crate::tokio::{
 };
 
 /// An error which occurred while connecting to the control server or control plane.
-#[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
+#[derive(thiserror::Error, Clone, Eq, PartialEq)]
 pub enum Error {
     /// A machine was not authorized by control to join tailnet; authorize via the supplied URL.
-    #[error("machine was not authorized by control to join tailnet, authorize at {0}")]
+    #[error("interactive login required")]
     MachineNotAuthorized(url::Url),
 
     /// A machine is not yet authorized and control offered **no** interactive auth URL — it is
@@ -155,12 +156,12 @@ pub enum Error {
     NeedsMachineAuth,
 
     /// The user supplied an invalid URL.
-    #[error("invalid URL: {0}")]
+    #[error("invalid control URL")]
     InvalidUrl(url::Url),
 
     /// Control rejected registration with a specific reason (e.g. a bad/expired/unknown auth key).
-    /// The string is control's verbatim `RegisterResponse.Error` message.
-    #[error("control rejected registration: {0}")]
+    /// 只保留本地分类，控制端可能在错误消息中回显凭据。
+    #[error("control rejected registration")]
     Registration(String),
 
     /// Control rate-limited a register or map request: HTTP 429, or 503 with a `Retry-After`
@@ -184,6 +185,12 @@ pub enum Error {
     /// inspected during handling.
     #[error("{0} error in {1}")]
     Internal(InternalErrorKind, Operation),
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
 }
 
 impl Error {

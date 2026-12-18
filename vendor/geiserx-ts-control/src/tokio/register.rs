@@ -12,14 +12,13 @@ use super::client::CarriedNodeState;
 
 const LOAD_BALANCER_HEADER_KEY: &str = "Ts-Lb";
 
-#[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
+#[derive(thiserror::Error, Clone, Eq, PartialEq)]
 pub enum RegistrationError {
     #[error("machine was not authorized by control to join tailnet")]
     MachineNotAuthorized(Option<Url>),
 
-    /// Control rejected registration with a specific reason (the RegisterResponse `Error` field),
-    /// e.g. "invalid key: API key does not exist". No interactive auth URL was offered.
-    #[error("control rejected registration: {0}")]
+    /// 注册被拒绝或控制端返回了无效的授权链接。
+    #[error("control rejected registration")]
     Rejected(String),
 
     /// Control rate-limited registration: HTTP 429, or 503 with a `Retry-After` (Go
@@ -33,6 +32,12 @@ pub enum RegistrationError {
 
     #[error("error during registration: {0}")]
     Internal(InternalErrorKind),
+}
+
+impl fmt::Debug for RegistrationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -63,7 +68,7 @@ impl From<url::ParseError> for RegistrationError {
 
 impl From<serde_json::Error> for RegistrationError {
     fn from(error: serde_json::Error) -> Self {
-        tracing::error!(%error, "serialization/deserialization error in registration");
+        tracing::error!(category = ?error.classify(), "invalid registration message");
         RegistrationError::Internal(InternalErrorKind::SerDe)
     }
 }
@@ -125,23 +130,19 @@ impl From<InternalErrorKind> for crate::InternalErrorKind {
 
 /// Classify a parsed [`RegisterResponse`] into success or a typed [`RegistrationError`].
 ///
-/// Pure and side-effect-free so it can be unit-tested directly (the network round-trip in
-/// [`register`] is not). When the machine is not authorized:
-/// - a non-empty `auth_url` means interactive auth is pending -> `MachineNotAuthorized(Some(url))`;
-/// - otherwise control gave a hard rejection. Surface its `error` reason verbatim if present
-///   (e.g. "invalid key: API key does not exist") instead of a generic error (tsr-kqj);
-/// - an empty `error` with no auth URL falls back to `MachineNotAuthorized(None)`.
-fn classify_register_response(resp: &RegisterResponse) -> Result<(), RegistrationError> {
+/// 只有没有授权链接也没有错误的响应才表示等待管理员批准。
+fn classify_register_response(
+    control: &Url,
+    resp: &RegisterResponse,
+) -> Result<(), RegistrationError> {
     if !resp.machine_authorized {
         if !resp.auth_url.is_empty() {
-            return Err(RegistrationError::MachineNotAuthorized(Some(
-                resp.auth_url.parse()?,
-            )));
+            let url = crate::browser_url::parse_browser_url(control, resp.auth_url.as_ref())
+                .ok_or_else(|| RegistrationError::Rejected("invalid authorization URL".into()))?;
+            return Err(RegistrationError::MachineNotAuthorized(Some(url)));
         }
-        // No interactive auth URL — control gave a hard rejection. Surface its reason verbatim if
-        // present (e.g. "invalid key: API key does not exist") instead of a generic error.
         if !resp.error.is_empty() {
-            return Err(RegistrationError::Rejected(resp.error.to_string()));
+            return Err(RegistrationError::Rejected("registration denied".into()));
         }
         return Err(RegistrationError::MachineNotAuthorized(None));
     }
@@ -208,7 +209,7 @@ pub(super) fn register_hostinfo<'a>(
 /// Register `node_keystate`'s node key with control. A non-empty `node_key_signature` goes out as
 /// `RegisterRequest.NodeKeySignature`, which writes it as Go's `encoding/json` writes a `[]byte`
 /// (Go `doLogin`, `direct.go:771`); an empty one is left out.
-#[tracing::instrument(skip_all, fields(%control_url))]
+#[tracing::instrument(skip_all)]
 #[allow(clippy::too_many_arguments)]
 pub async fn register(
     config: &crate::Config,
@@ -254,18 +255,9 @@ pub async fn register(
         ..Default::default()
     };
 
-    let body = if cfg!(debug_assertions) {
-        serde_json::to_string_pretty(&register_req)?
-    } else {
-        serde_json::to_string(&register_req)?
-    };
-
+    let body = serde_json::to_vec(&register_req)?;
     let register_url = control_url.join("machine/register")?;
-    tracing::trace!(
-        url = %register_url.as_str(),
-        %body,
-        "sending registration request"
-    );
+    tracing::trace!("sending registration request");
 
     let response = http2_conn
         .post(
@@ -292,14 +284,7 @@ pub async fn register(
     }
 
     if !status.is_success() {
-        // Attempt to collect the body to log the error, truncating to prevent spamming the logs.
-        let mut body = response
-            .collect_bytes_limited(crate::MAX_CONTROL_RESPONSE)
-            .await
-            .unwrap_or_default();
-        body.truncate(512);
-        let body = core::str::from_utf8(&body).unwrap_or("<invalid utf8>");
-        tracing::error!(%body, %status, "registration failed");
+        tracing::error!(%status, "registration failed");
 
         return Err(RegistrationError::Internal(InternalErrorKind::Http));
     }
@@ -309,11 +294,9 @@ pub async fn register(
         .await?;
     let body = core::str::from_utf8(&body)?;
 
-    tracing::trace!(registration_response_body = %body);
-
     let register_resp: RegisterResponse = serde_json::from_str(body)?;
 
-    classify_register_response(&register_resp)
+    classify_register_response(control_url, &register_resp)
 }
 
 /// `old_signature` re-signed for `keys`' node key with its tailnet-lock key (Go `tka.ResignNKS`, as
@@ -341,8 +324,8 @@ pub(super) fn resign(keys: &ts_keys::NodeState, old_signature: &[u8]) -> Marshal
         &keys.node_keys.public.to_bytes(),
         old_signature,
     )
-    .unwrap_or_else(|error| {
-        tracing::warn!(%error, "failed re-signing the node-key signature; registering without one");
+    .unwrap_or_else(|_| {
+        tracing::warn!("failed re-signing the node-key signature; registering without one");
         MarshaledSignature::new()
     })
 }
@@ -613,18 +596,90 @@ mod tests {
         )
     }
 
-    /// A hard rejection (no auth URL) with a populated `Error` must surface control's verbatim
-    /// reason as `RegistrationError::Rejected`, not a generic error (tsr-kqj).
-    #[test]
-    fn rejection_with_error_surfaces_reason() {
-        let body = register_response_json(false, "", "invalid key: API key does not exist");
-        let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn registration_traces_never_include_credentials_or_identity() {
+        use crate::tokio::fake_control::{FakeControl, Rejection, connect_with};
 
-        let err = classify_register_response(&resp).unwrap_err();
-        assert_eq!(
-            err,
-            RegistrationError::Rejected("invalid key: API key does not exist".to_string())
-        );
+        let control = FakeControl {
+            reject: Some(std::sync::Arc::new(|_, _| {
+                Some(Rejection {
+                    status: 200,
+                    retry_after: None,
+                    body: r#"{"User":{"ID":1},"Login":{"ID":2,"Provider":"","LoginName":"private-id"},"NodeKeyExpired":false,"MachineAuthorized":false,"AuthURL":"","Error":"private-reason"}"#,
+                })
+            })),
+            ..Default::default()
+        };
+        let (conn, _received) = connect_with(control).await;
+        let config = crate::Config {
+            server_url: "https://control.private.example/".parse().unwrap(),
+            hostname: Some("private-node".into()),
+            ..Default::default()
+        };
+        let keys = ts_keys::NodeState::generate();
+        let followup = config.server_url.join("/private-link").unwrap();
+        let err = register(
+            &config,
+            &CarriedNodeState::default(),
+            &config.server_url,
+            Some("tskey-private-auth"),
+            Some(&followup),
+            &keys,
+            &[],
+            &conn,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, RegistrationError::Rejected(_)));
+        assert!(logs_contain("received registration response"));
+        assert!(!logs_contain("private-"));
+        assert!(!logs_contain("control.private.example"));
+        assert!(!logs_contain(&keys.node_keys.public.to_string()));
+    }
+
+    #[test]
+    fn registration_does_not_echo_control_reasons_or_urls() {
+        let control = Url::parse("https://login.example.com").unwrap();
+        for raw in [
+            "",
+            "https://login.example.com/secret",
+            "https://login.example.com/ secret",
+            "https://other.example.com/secret",
+        ] {
+            let body = register_response_json(false, raw, "invalid key: tskey-secret");
+            let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
+            let err = classify_register_response(&control, &resp).unwrap_err();
+            if raw == "https://login.example.com/secret" {
+                assert!(matches!(
+                    err,
+                    RegistrationError::MachineNotAuthorized(Some(_))
+                ));
+            } else {
+                assert!(matches!(&err, RegistrationError::Rejected(s) if !s.contains("secret")));
+            }
+            let public = crate::Error::from(err.clone());
+            let shown = format!("{err} {err:?} {public} {public:?}");
+            assert!(!shown.contains("secret"));
+            assert!(!shown.contains("login.example.com"));
+        }
+    }
+
+    #[test]
+    fn malformed_auth_url_is_not_approval_or_an_interactive_login() {
+        let control = Url::parse("https://login.example.com").unwrap();
+        for raw in [
+            "https://@login.example.com/",
+            "https://login.example.com/a b",
+            "https://evil.example/",
+        ] {
+            let body = register_response_json(false, raw, "");
+            let resp = serde_json::from_str(&body).unwrap();
+            assert!(matches!(
+                classify_register_response(&control, &resp),
+                Err(RegistrationError::Rejected(_))
+            ));
+        }
     }
 
     /// A not-authorized response with neither an auth URL nor an `Error` falls back to
@@ -634,7 +689,8 @@ mod tests {
         let body = register_response_json(false, "", "");
         let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
 
-        let err = classify_register_response(&resp).unwrap_err();
+        let control = Url::parse("https://login.example.com").unwrap();
+        let err = classify_register_response(&control, &resp).unwrap_err();
         assert_eq!(err, RegistrationError::MachineNotAuthorized(None));
     }
 
@@ -645,7 +701,8 @@ mod tests {
         let body = register_response_json(false, "https://login.example.com/a/abc123", "");
         let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
 
-        let err = classify_register_response(&resp).unwrap_err();
+        let control = Url::parse("https://login.example.com").unwrap();
+        let err = classify_register_response(&control, &resp).unwrap_err();
         assert_eq!(
             err,
             RegistrationError::MachineNotAuthorized(Some(
@@ -660,7 +717,7 @@ mod tests {
         let body = register_response_json(true, "", "");
         let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
 
-        assert!(classify_register_response(&resp).is_ok());
+        assert!(classify_register_response(&crate::Config::default().server_url, &resp).is_ok());
     }
 
     /// `MachineNotAuthorized(None)` — the await-admin-approval case — must map to the DISTINCT

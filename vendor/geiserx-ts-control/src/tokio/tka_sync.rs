@@ -93,7 +93,7 @@ impl From<url::ParseError> for TkaSyncError {
 
 impl From<serde_json::Error> for TkaSyncError {
     fn from(error: serde_json::Error) -> Self {
-        tracing::error!(%error, "serde error in TKA-sync request");
+        tracing::error!(category = ?error.classify(), "serde error in TKA-sync request");
         TkaSyncError::Internal(TkaSyncInternalErrorKind::SerDe)
     }
 }
@@ -171,7 +171,7 @@ pub(crate) async fn tka_sync_offer_with(
 
     let body = serde_json::to_string(&offer)?;
     let url = control_url.join("machine/tka/sync/offer")?;
-    tracing::debug!(url = %url.as_str(), "TKA sync/offer to control");
+    tracing::debug!("TKA sync/offer to control");
 
     let response = http2_conn
         .get_with_body(
@@ -221,7 +221,7 @@ pub(crate) async fn tka_sync_send_with(
 
     let body = serde_json::to_string(&send)?;
     let url = control_url.join("machine/tka/sync/send")?;
-    tracing::debug!(url = %url.as_str(), "TKA sync/send to control");
+    tracing::debug!("TKA sync/send to control");
 
     let response = http2_conn
         .get_with_body(
@@ -275,7 +275,7 @@ pub(crate) async fn tka_bootstrap_with(
     };
     let body = serde_json::to_string(&req)?;
     let url = control_url.join("machine/tka/bootstrap")?;
-    tracing::debug!(url = %url.as_str(), "TKA bootstrap to control");
+    tracing::debug!("TKA bootstrap to control");
 
     let response = http2_conn
         .get_with_body(
@@ -304,7 +304,7 @@ pub(crate) fn lb_header(
 /// Map a non-2xx status to the right error: 404/501 ⇒ [`TkaSyncError::Unsupported`] (control has no
 /// TKA endpoint — stay inert), anything else ⇒ a coarse HTTP internal error. Pure (no I/O), so the
 /// status/body branch logic is unit-testable without a live stream.
-pub(crate) fn classify_status(status: StatusCode, body: &[u8]) -> Option<TkaSyncError> {
+pub(crate) fn classify_status(status: StatusCode) -> Option<TkaSyncError> {
     if status.is_success() {
         return None;
     }
@@ -312,10 +312,7 @@ pub(crate) fn classify_status(status: StatusCode, body: &[u8]) -> Option<TkaSync
         tracing::info!(%status, "control has no TKA-sync endpoint; staying inert");
         return Some(TkaSyncError::Unsupported);
     }
-    let mut truncated = body.to_vec();
-    truncated.truncate(512);
-    let preview = core::str::from_utf8(&truncated).unwrap_or("<invalid utf8>");
-    tracing::error!(body = %preview, %status, "TKA-sync request failed");
+    tracing::error!(%status, "TKA-sync request failed");
     Some(TkaSyncError::Internal(TkaSyncInternalErrorKind::Http))
 }
 
@@ -323,7 +320,7 @@ fn parse_offer_response(
     status: StatusCode,
     body: &[u8],
 ) -> Result<TkaSyncOfferResponse, TkaSyncError> {
-    if let Some(err) = classify_status(status, body) {
+    if let Some(err) = classify_status(status) {
         return Err(err);
     }
     // Defense-in-depth: the network read now uses `collect_bytes_limited(MAX_TKA_SYNC_RESPONSE)`, so
@@ -341,7 +338,7 @@ fn parse_send_response(
     status: StatusCode,
     body: &[u8],
 ) -> Result<TkaSyncSendResponse, TkaSyncError> {
-    if let Some(err) = classify_status(status, body) {
+    if let Some(err) = classify_status(status) {
         return Err(err);
     }
     if body.len() > MAX_TKA_SYNC_RESPONSE {
@@ -355,7 +352,7 @@ fn parse_bootstrap_response(
     status: StatusCode,
     body: &[u8],
 ) -> Result<TkaBootstrapResponse, TkaSyncError> {
-    if let Some(err) = classify_status(status, body) {
+    if let Some(err) = classify_status(status) {
         return Err(err);
     }
     if body.len() > MAX_TKA_SYNC_RESPONSE {

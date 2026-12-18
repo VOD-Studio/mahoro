@@ -161,6 +161,9 @@ pub struct Params {
     /// the cell when `Params` drops.
     pub(crate) state_tx: watch::Sender<crate::DeviceState>,
 
+    /// 在控制客户端启动前就能订阅的浏览器授权状态。
+    pub browser_tx: watch::Sender<Option<url::Url>>,
+
     /// Sender for the TKA enforcement-authority cell the peer tracker reads (Go
     /// `tkaFilterNetmapLocked`). Created in [`Runtime::spawn`](crate::Runtime) and threaded into BOTH
     /// the peer tracker (the `Receiver`) and this runner (the `Sender`), so the runner is the sole
@@ -286,11 +289,8 @@ impl kameo::Actor for ControlRunner {
             // profile's lease meanwhile (design F2a-3), so the runtime's shutdown ends them (below);
             // they would otherwise keep the profile from the next runtime for as long as control
             // waits.
-            let registration = async {
-                // The interactive AuthURL, captured on the first unauthorized reply and reused as the
-                // `followup` on every subsequent poll so control long-polls ONE stable URL (rather than
-                // minting a fresh, racing URL each retry) until the user visits it.
-                let mut login_url: Option<url::Url> = None;
+            let mut login_url: Option<url::Url> = None;
+            let (client, statuses, sideband, epoch, login_gen) = 'registration: loop {
                 loop {
                     match AsyncControlClient::check_auth(
                         &params.config,
@@ -300,12 +300,13 @@ impl kameo::Actor for ControlRunner {
                     )
                     .await
                     {
-                        Ok(()) => break,
-                        Err(ControlError::MachineNotAuthorized(u)) => {
-                            // Capture the FIRST url and keep showing/following-up on it, so the link the
-                            // user opened stays valid instead of being superseded by the next poll.
-                            let url = login_url.get_or_insert(u).clone();
-                            tracing::info!(auth_url = %url, "please authorize this machine or pass an auth key");
+                        Ok(()) => {
+                            backend.on_startup(StartupEvent::Pending);
+                            break;
+                        }
+                        Err(ControlError::MachineNotAuthorized(url)) => {
+                            login_url = Some(url.clone());
+                            tracing::info!("interactive authorization required");
                             // Publish `NeedsLogin(url)` only when it actually changes the cell. With `followup`
                             // set, the SAME URL is re-affirmed on every long-poll timeout; a bare `send_replace`
                             // re-notifies `state_rx` each cycle, so the bus re-emits `browse_to_url` for a link
@@ -328,6 +329,7 @@ impl kameo::Actor for ControlRunner {
                             tracing::info!(
                                 "machine awaiting admin approval to join the tailnet; polling until approved"
                             );
+                            login_url = None;
                             backend.on_startup(StartupEvent::Approval);
                             tokio::time::sleep(Duration::from_secs(5)).await;
                         }
@@ -361,15 +363,10 @@ impl kameo::Actor for ControlRunner {
                                     "followup auth path gone (approved or expired); re-registering"
                                 );
                                 login_url = None;
+                                backend.on_startup(StartupEvent::Pending);
                                 tokio::time::sleep(Duration::from_secs(1)).await;
                                 continue;
                             }
-                            // A hard registration failure (bad/expired/unknown auth key, etc.). Log the
-                            // specific reason control gave AND publish it as a typed `Failed` state so
-                            // `Device::wait_until_running` returns the actionable reason (tsr-kqj) instead
-                            // of the opaque `Internal(Actor)` the caller would otherwise see once the
-                            // stopped actor is next asked. Publishing before `return Err` is why the state
-                            // sender lives on `Runtime`, not on `Self` (which never gets constructed here).
                             let reason = crate::RegistrationError::from(&e);
                             tracing::error!(error = %e, "registration failed; control runner stopping");
                             backend.on_startup(StartupEvent::Failed(reason));
@@ -418,6 +415,14 @@ impl kameo::Actor for ControlRunner {
                             )
                             .await?;
                         }
+                        Err(ControlRunnerError::Control(ControlError::MachineNotAuthorized(
+                            url,
+                        ))) => {
+                            // 两次注册之间授权也可能失效，回到同一条交互登录流程。
+                            login_url = Some(url.clone());
+                            backend.on_startup(StartupEvent::Url(url));
+                            continue 'registration;
+                        }
                         Err(ControlRunnerError::Control(ControlError::NeedsMachineAuth)) => {
                             // `connect` issues its OWN `machine/register` POST (a second one after
                             // `check_auth`'s), so it too can come back "awaiting admin approval, no URL". In
@@ -437,19 +442,19 @@ impl kameo::Actor for ControlRunner {
                         }
                         Err(e) => {
                             tracing::error!(error = %e, "bringing up the control session failed");
-                            // The control session never came up; surface it as a transient registration
-                            // failure (a retry / fresh `Device::new` may succeed) rather than leaving the
-                            // state stuck at `Connecting`.
-                            backend.on_startup(StartupEvent::Failed(
-                                crate::RegistrationError::NetworkUnreachable,
-                            ));
+                            let reason = match &e {
+                                ControlRunnerError::Control(err) => {
+                                    crate::RegistrationError::from(err)
+                                }
+                                _ => crate::RegistrationError::NetworkUnreachable,
+                            };
+                            backend.on_startup(StartupEvent::Failed(reason));
                             return Err(e);
                         }
                     }
                 };
-                Ok::<_, ControlRunnerError>((client, statuses, sideband, epoch, login_gen))
+                break (client, statuses, sideband, epoch, login_gen);
             };
-            let (client, statuses, sideband, epoch, login_gen) = registration.await?;
             Ok::<_, ControlRunnerError>((
                 authority,
                 cached_home_derp,
@@ -465,6 +470,7 @@ impl kameo::Actor for ControlRunner {
             biased;
             _ = shutdown.wait_for(|stopping| *stopping) => {
                 tracing::info!("runtime shut down while starting; control runner stopping");
+                backend.on_startup(StartupEvent::Pending);
                 return Err(ControlRunnerError::Shutdown);
             }
             started = startup => started?,
@@ -495,7 +501,7 @@ impl kameo::Actor for ControlRunner {
         // makes the client hold, then pause, rather than grow a mailbox. The sideband values go
         // straight to their cells.
         let epoch_rx = backend.subscribe_epoch();
-        let pop_browser_url = watch::Sender::new(None);
+        let pop_browser_url = params.browser_tx.clone();
         let client_clock = sideband.control_time.clone();
         let tasks = vec![
             spawn_status_pump(statuses, slf.downgrade()),
@@ -934,8 +940,7 @@ fn log_self_lockout(self_node: &Node, authority: &ts_tka::Authority) {
         SelfLockVerdict::Authorized => {
             tracing::debug!("TKA: self node-key is authorized by the active lock")
         }
-        SelfLockVerdict::LockedOut(error) => tracing::warn!(
-            %error,
+        SelfLockVerdict::LockedOut(_) => tracing::warn!(
             "TKA self locked out: this node's key-signature is not authorized by the active \
              network lock; locked peers will reject it until control re-signs this node \
              (Go LockedOut)"
@@ -2069,7 +2074,6 @@ pub(crate) fn vouch_cached_peers(
 
     if !ts_tka::AumHash::from_base32(&tka.head).is_some_and(|head| authority.head_matches(&head)) {
         tracing::warn!(
-            head = %tka.head,
             "the tailnet-lock chain is not at the head the cached netmap recorded; withholding its \
              peers"
         );
@@ -2102,8 +2106,8 @@ async fn run_tka_sync(
 /// Hand a sync's outcome back to the actor thread to apply. A send failure just means the actor is
 /// gone — nothing to do; the chain the task stored, if any, has committed.
 async fn report_tka_synced(runner: ActorRef<ControlRunner>, synced: TkaSynced) {
-    if let Err(e) = runner.tell(synced).await {
-        tracing::debug!(error = ?e, "TKA sync result not delivered (actor gone)");
+    if runner.tell(synced).await.is_err() {
+        tracing::debug!("TKA sync result not delivered (actor gone)");
     }
 }
 
@@ -2161,16 +2165,21 @@ fn spawn_sideband_reader(
                         *epoch.borrow()
                     });
                 }
-                url = sideband.consent_urls.recv(), if urls_open => {
-                    let Some((at, url)) = url else {
+                changed = sideband.consent_urls.changed(), if urls_open => {
+                    if changed.is_err() {
                         urls_open = false;
+                        pop_browser_url.send_if_modified(|url| url.take().is_some());
                         continue;
-                    };
-                    let current = epoch.borrow();
-                    if at == *current {
-                        sticky_update_pop_browser_url(&pop_browser_url, Some(&url));
                     }
-                    drop(current);
+                    let latest = sideband.consent_urls.borrow_and_update();
+                    let current = epoch.borrow();
+                    if latest.0 == *current {
+                        if let Some(url) = &latest.1 {
+                            sticky_update_pop_browser_url(&pop_browser_url, Some(url));
+                        } else {
+                            pop_browser_url.send_if_modified(|url| url.take().is_some());
+                        }
+                    }
                 }
             }
         }
@@ -2212,6 +2221,8 @@ impl ControlRunner {
         // nothing of the old session's peer set again, not even for an authority the stopped
         // sync below committed (review 88 R3-H4).
         let epoch = self.backend.epoch();
+        self.pop_browser_url
+            .send_if_modified(|url| url.take().is_some());
         self.finish_tka_task().await;
         // A control time the tracker has not applied yet is from the old epoch.
         self.params.control_time.send_replace(None);
@@ -2241,22 +2252,20 @@ impl ControlRunner {
 
     /// A login result for the current goal.
     fn on_auth(&mut self, kind: AuthKind) {
-        match kind {
-            AuthKind::Url(url) => {
-                tracing::info!(auth_url = %url, "control asks to authorize this machine again");
-                self.backend.on_auth_url(url);
-            }
+        match &kind {
+            AuthKind::Url(_) => tracing::info!("interactive authorization required"),
             AuthKind::Succeeded => tracing::info!("login finished"),
             AuthKind::NeedsMachineApproval => {
                 tracing::info!("machine awaiting admin approval to join the tailnet");
             }
-            AuthKind::Rejected(reason) => tracing::warn!(%reason, "control rejected the login"),
+            AuthKind::Rejected(_) => tracing::warn!("control rejected the login"),
             AuthKind::Failed(failure) => tracing::warn!(
                 error = %failure.error,
                 "login attempt failed; the client retries"
             ),
             _ => {}
         }
+        self.backend.on_auth(kind);
     }
 
     /// One map from control: the self node's expiry, SSH policy, Tailnet Lock, DNS, then its
@@ -2973,6 +2982,41 @@ mod sticky_pop_browser_url_tests {
     use tokio::sync::watch;
 
     use super::sticky_update_pop_browser_url;
+
+    #[tokio::test]
+    async fn consent_revocation_reaches_existing_watchers_and_old_epochs_cannot_restore_it() {
+        use ts_control::{Epoch, Sideband};
+
+        let epoch = Epoch::initial();
+        let (epochs, current) = watch::channel(epoch);
+        let (clock, control_time) = watch::channel(None);
+        let (urls, consent_urls) = watch::channel((epoch, None));
+        let (browser, mut subscriber) = watch::channel(None);
+        let task = super::spawn_sideband_reader(
+            Sideband {
+                control_time,
+                consent_urls,
+            },
+            current,
+            watch::Sender::new(None),
+            browser,
+        );
+        let link = url("https://login.tailscale.com/one-use");
+        urls.send_replace((epoch, Some(link.clone())));
+        subscriber.changed().await.unwrap();
+        assert_eq!(subscriber.borrow_and_update().as_ref(), Some(&link));
+        urls.send_replace((epoch, None));
+        subscriber.changed().await.unwrap();
+        assert!(subscriber.borrow_and_update().is_none());
+
+        epochs.send_replace(epoch.next());
+        urls.send_replace((epoch, Some(link)));
+        drop(urls);
+        drop(clock);
+        task.await.unwrap();
+        assert!(subscriber.changed().await.is_err());
+        assert!(subscriber.borrow().is_none());
+    }
 
     fn url(s: &str) -> url::Url {
         s.parse().unwrap()

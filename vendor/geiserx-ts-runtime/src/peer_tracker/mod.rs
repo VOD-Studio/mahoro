@@ -544,17 +544,14 @@ impl PeerTracker {
         }
 
         if node.key_signature.is_empty() {
-            tracing::warn!(
-                stable_id = ?node.stable_id,
-                "TKA: dropping unsigned peer under tailnet lock"
-            );
+            tracing::warn!("TKA: dropping unsigned peer under tailnet lock");
             return TkaVerdict::drop();
         }
 
         match auth.node_key_authorized_with_details(&node.node_key.to_bytes(), &node.key_signature)
         {
             Ok(rotation) => {
-                tracing::debug!(stable_id = ?node.stable_id, "TKA: peer node-key authorized");
+                tracing::debug!("TKA: peer node-key authorized");
                 TkaVerdict {
                     admitted: true,
                     rotation,
@@ -562,7 +559,6 @@ impl PeerTracker {
             }
             Err(e) => {
                 tracing::warn!(
-                    stable_id = ?node.stable_id,
                     error = %e,
                     "TKA: dropping peer with unauthorized node key"
                 );
@@ -1769,15 +1765,12 @@ impl PeerTracker {
     /// [`magicsock.Conn.HandleDiscoKeyAdvertisement`]: https://github.com/tailscale/tailscale/blob/49e148c4a30b4f8098f69468fd27a7021d85ea02/wgengine/magicsock/magicsock.go
     fn learn_disco_key(&mut self, peer: PeerId, key: DiscoPublicKey) -> bool {
         if disco_key_is_zero(&key) {
-            tracing::debug!(?peer, "TSMP-advertised disco key is the zero key; ignoring");
+            tracing::debug!("TSMP-advertised disco key is the zero key; ignoring");
             return false;
         }
 
-        let Some((id, existing)) = self.peer_db.get(&peer) else {
-            tracing::debug!(
-                ?peer,
-                "TSMP disco-key advertisement for unknown peer; ignoring"
-            );
+        let Some((id, _)) = self.peer_db.get(&peer) else {
+            tracing::debug!("TSMP disco-key advertisement for unknown peer; ignoring");
             return false;
         };
 
@@ -1787,22 +1780,16 @@ impl PeerTracker {
             .and_then(EndpointDisco::key_from_tsmp)
             == Some(key)
         {
-            tracing::trace!(?peer, "TSMP-advertised disco key is unchanged");
+            tracing::trace!("TSMP-advertised disco key is unchanged");
             return false;
         }
 
-        let stable_id = existing.stable_id.clone();
         let disco = self.endpoint_disco.entry(id).or_default();
         disco.update_from_tsmp(Some(key));
         let disco = *disco;
         self.store_disco(id, disco);
 
-        tracing::info!(
-            ?peer,
-            ?stable_id,
-            %key,
-            "learned peer disco key from a TSMP advertisement"
-        );
+        tracing::info!("learned peer disco key from a TSMP advertisement");
 
         true
     }
@@ -1849,26 +1836,20 @@ impl PeerTracker {
     ///
     /// [`endpoint.checkAndUpdateDiscoKey`]: https://github.com/tailscale/tailscale/blob/9ea7cba44591e0cd840c6c94d23274dd222059bf/wgengine/magicsock/endpoint.go
     fn observe_disco_key(&mut self, peer: PeerId, key: DiscoPublicKey) -> bool {
-        let Some((id, existing)) = self.peer_db.get(&peer) else {
-            tracing::debug!(?peer, "disco received for an unknown peer; ignoring");
+        let Some((id, _)) = self.peer_db.get(&peer) else {
+            tracing::debug!("disco received for an unknown peer; ignoring");
             return false;
         };
 
-        let stable_id = existing.stable_id.clone();
         let Some(disco) = self.endpoint_disco.get_mut(&id) else {
             // Go's `epDisco == nil`: the peer has no key from either source, so there is nothing
             // this key could match and nothing to switch to.
-            tracing::debug!(
-                ?peer,
-                "disco received for a peer with no known disco key; ignoring"
-            );
+            tracing::debug!("disco received for a peer with no known disco key; ignoring");
             return false;
         };
 
         let Some(changed) = disco.check_and_update(key) else {
             tracing::debug!(
-                ?peer,
-                %key,
                 "refusing disco under a key that is neither of the peer's known disco keys"
             );
             return false;
@@ -1881,12 +1862,7 @@ impl PeerTracker {
         let disco = *disco;
         self.store_disco(id, disco);
 
-        tracing::info!(
-            ?peer,
-            ?stable_id,
-            %key,
-            "peer is sending disco under its other known key; making that key active"
-        );
+        tracing::info!("peer is sending disco under its other known key; making that key active");
 
         true
     }
@@ -1990,15 +1966,11 @@ impl PeerTracker {
         if let Some(flagged) = flagged.as_ref().filter(|f| f.first_transition) {
             if flagged.peer.expired {
                 tracing::info!(
-                    stable_id = ?flagged.peer.stable_id,
                     "peer's node key has expired; clearing its endpoints and DERP home and \
                      breaking its node key"
                 );
             } else {
-                tracing::info!(
-                    stable_id = ?flagged.peer.stable_id,
-                    "peer's node-key expiry was extended; restoring its node key"
-                );
+                tracing::info!("peer's node-key expiry was extended; restoring its node key");
             }
         }
         match flagged {
@@ -2228,7 +2200,6 @@ impl PeerTracker {
                         // By control ID: a rejected upsert replaces the row control sent under it.
                         if let Some(id) = self.peer_db.remove_control(peer.id) {
                             tracing::warn!(
-                                stable_id = ?peer.stable_id,
                                 "TKA: delta re-upsert rejected; evicting now-unauthorized peer"
                             );
                             deletions.insert(id);
@@ -2520,7 +2491,6 @@ impl PeerTracker {
         for (id, flagged) in flagged {
             if flagged.first_transition && flagged.peer.expired {
                 tracing::info!(
-                    stable_id = ?flagged.peer.stable_id,
                     "peer's node key has expired; clearing its endpoints and DERP home and \
                      breaking its node key"
                 );

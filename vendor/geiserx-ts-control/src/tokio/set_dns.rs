@@ -75,7 +75,7 @@ impl From<url::ParseError> for SetDnsError {
 
 impl From<serde_json::Error> for SetDnsError {
     fn from(error: serde_json::Error) -> Self {
-        tracing::error!(%error, "serde error in set-dns request");
+        tracing::error!(category = ?error.classify(), "serde error in set-dns request");
         SetDnsError::Internal(SetDnsInternalErrorKind::SerDe)
     }
 }
@@ -184,7 +184,7 @@ pub(crate) async fn set_dns_with(
     let body = serde_json::to_string(&req)?;
     let url = control_url.join("machine/set-dns")?;
 
-    tracing::debug!(url = %url.as_str(), name, record_type, "publishing dns record via control");
+    tracing::debug!("publishing dns record via control");
 
     let response = http2_conn
         .post(
@@ -206,17 +206,10 @@ pub(crate) async fn set_dns_with(
 
 /// Turn a `/machine/set-dns` HTTP response into a success/failure verdict.
 ///
-/// Pure (no I/O): factored out of [`set_dns_with`] so the status/body branch logic is
-/// unit-testable without a live stream. A non-2xx status is [`SetDnsInternalErrorKind::Http`]
-/// (logging a truncated body). On 2xx the body is an empty [`SetDnsResponse`]; an empty body is
-/// tolerated as success, and a non-empty body is parsed to confirm the shape (Go's
-/// `SetDnsResponse{}`).
+/// 非成功状态归为 [`SetDnsInternalErrorKind::Http`]。成功时接受空响应或 [`SetDnsResponse`]。
 fn check_set_dns_status(status: StatusCode, body: &[u8]) -> Result<(), SetDnsError> {
     if !status.is_success() {
-        let mut truncated = body.to_vec();
-        truncated.truncate(512);
-        let preview = core::str::from_utf8(&truncated).unwrap_or("<invalid utf8>");
-        tracing::error!(body = %preview, %status, "set-dns request failed");
+        tracing::error!(%status, "set-dns request failed");
         return Err(SetDnsError::Internal(SetDnsInternalErrorKind::Http));
     }
 

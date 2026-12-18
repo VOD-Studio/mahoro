@@ -99,7 +99,6 @@ pub enum PeerUpdate {
 pub type FilterUpdate = (Option<pf::Ruleset>, BTreeMap<String, Option<pf::Ruleset>>);
 
 /// An update to the netmap state produced from a mapresponse.
-#[derive(Debug)]
 pub struct StateUpdate {
     /// The opaque map-session handle, set only when control assigns one (the first
     /// [`MapResponse`] of a session). Carried so a reconnect can request stream resumption via
@@ -191,6 +190,16 @@ pub struct StateUpdate {
     /// it after `setNetMapLocked`). `None` when no cache is configured, for a keep-alive, and for a
     /// netmap replayed from the cache.
     pub netmap_cache: Option<crate::NetmapCacheAck>,
+}
+
+impl core::fmt::Debug for StateUpdate {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StateUpdate")
+            .field("keep_alive", &self.keep_alive)
+            .field("has_node", &self.node.is_some())
+            .field("peer_patches", &self.peer_patches.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Upper bound on a single netmap frame as read off the wire, checked before allocating the read
@@ -529,26 +538,6 @@ async fn next_frame(
     Ok(Some(decoded))
 }
 
-/// `map_response` as the wire trace shows it: the self node's log-upload bearer token removed
-/// ([`without_log_upload_auth`]).
-pub(super) fn for_trace<'a>(map_response: &MapResponse<'a>) -> MapResponse<'a> {
-    let mut sanitized = map_response.clone();
-    if let Some(node) = sanitized.node.as_mut() {
-        without_log_upload_auth(node);
-    }
-    sanitized
-}
-
-/// Remove [`NODE_ATTR_LOG_UPLOAD_AUTH`](crate::NODE_ATTR_LOG_UPLOAD_AUTH) from a wire node's
-/// `CapMap` and `Capabilities`, keeping every other capability (Go `stripLogUploadAuth`,
-/// `ipn/ipnlocal/logauth.go`). Only ever applied to the self node, as in Go.
-fn without_log_upload_auth(node: &mut ts_control_serde::Node<'_>) {
-    node.cap_map.remove(crate::NODE_ATTR_LOG_UPLOAD_AUTH);
-    #[allow(deprecated)] // Go strips the deprecated `Capabilities` list too.
-    node.capabilities
-        .retain(|cap| *cap != crate::NODE_ATTR_LOG_UPLOAD_AUTH);
-}
-
 /// Decode one decompressed map-poll frame (the raw `MapResponse` JSON) into a [`StateUpdate`].
 ///
 /// The cold-start netmap cache ([`NetmapCache::load_state_update`]) decodes the frame it persisted
@@ -570,11 +559,7 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
         })
         .ok()?;
 
-    // The wire trace is taken before `Node::from_self` drops the self node's log-upload bearer
-    // token below, so trace a copy without it: the token is a secret.
-    if tracing::enabled!(tracing::Level::TRACE) {
-        tracing::trace!(map_response = ?for_trace(&map_response));
-    }
+    tracing::trace!(frame_bytes = decoded.len(), "decoded cached map frame");
 
     let packetfilter = packet_filter(&map_response);
     let cap_grants = cap_grants(&map_response);
@@ -648,11 +633,8 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
         ping: map_response.ping_request,
         packetfilter,
         cap_grants,
-        pop_browser_url: map_response.pop_browser_url.and_then(|u| {
-            u.parse()
-                .inspect_err(|e| tracing::error!(error = %e, "invalid pop browser url"))
-                .ok()
-        }),
+        // 缓存没有当前控制端和会话的授权上下文，不能重放旧链接。
+        pop_browser_url: None,
         dial_plan: map_response.control_dial_plan.map(Into::into),
         dns_config: map_response
             .dns_config
@@ -729,7 +711,7 @@ fn cap_grants(map_response: &MapResponse<'_>) -> Option<Vec<ts_packetfilter_stat
     Some(grants)
 }
 
-#[tracing::instrument(skip_all, fields(map_url = %url.as_str()))]
+#[tracing::instrument(skip_all)]
 pub async fn send_map_request(
     map_request: MapRequest<'_>,
     url: &Url,
@@ -737,15 +719,7 @@ pub async fn send_map_request(
 ) -> Result<impl AsyncRead + 'static, MapStreamError> {
     tracing::debug!("sending map request to control server...");
 
-    let body = if cfg!(debug_assertions) {
-        serde_json::to_string_pretty(&map_request)?
-    } else {
-        serde_json::to_string(&map_request)?
-    };
-    tracing::trace!(
-        %body,
-        "sending map request"
-    );
+    let body = serde_json::to_vec(&map_request)?;
 
     let resp = http2_conn.post(url, None, Bytes::from(body).into()).await?;
 
@@ -1317,8 +1291,7 @@ mod tests {
     ///
     /// - the self node's cap map has no `log-upload-auth` and keeps `debug` with its value (Go
     ///   checks `CapMap`, `Capabilities` and `AllCaps`; the domain node has the cap map only);
-    /// - the token is in neither the update's `Debug` output nor the wire trace, while the trace did
-    ///   fire (the kept `debug` value is in it);
+    /// - 日志和调试输出均不包含凭据或节点身份；
     /// - a peer's own `log-upload-auth` is not touched (Go strips the self node only).
     #[tokio::test]
     #[tracing_test::traced_test]
@@ -1355,35 +1328,21 @@ mod tests {
             other => panic!("expected a full peer set, got {other:?}"),
         }
 
-        assert!(logs_contain("keep-me"), "the wire trace fired");
+        assert!(logs_contain("decoded cached map frame"));
+        assert!(!logs_contain("keep-me"));
+        assert!(!logs_contain("nself"));
+        assert!(!logs_contain("npeer"));
         assert!(!logs_contain(LOG_UPLOAD_TOKEN));
         assert!(!logs_contain(refreshed));
     }
 
-    /// Go `TestLogUploadAuthNotPublished`'s `Capabilities` check, on the wire node the trace
-    /// prints: the traced self node's deprecated `Capabilities` list is exactly `["debug"]` and its
-    /// `CapMap` keeps `debug` only, while the decoded original and a peer's own entry are untouched.
     #[test]
-    #[allow(deprecated)] // the deprecated `Capabilities` list is what this checks.
-    fn traced_self_node_drops_log_upload_auth_from_both_cap_lists() {
-        let body = log_upload_auth_frame(LOG_UPLOAD_TOKEN, true);
-        let map_response: MapResponse = serde_json::from_str(&body).expect("decodes");
-
-        let traced = for_trace(&map_response);
-        let node = traced.node.as_ref().expect("self node");
-        assert_eq!(node.capabilities, ["debug"]);
-        assert_eq!(node.cap_map.keys().copied().collect::<Vec<_>>(), ["debug"]);
-
-        let peer = &traced.peers.as_ref().expect("peers")[0];
-        assert!(peer.cap_map.contains_key(crate::NODE_ATTR_LOG_UPLOAD_AUTH));
-
-        let original = map_response.node.as_ref().expect("self node");
-        assert_eq!(original.capabilities, ["log-upload-auth", "debug"]);
-        assert!(
-            original
-                .cap_map
-                .contains_key(crate::NODE_ATTR_LOG_UPLOAD_AUTH)
-        );
+    #[tracing_test::traced_test]
+    fn cached_map_never_replays_consent_urls() {
+        let body = br#"{"PopBrowserURL":"https://login.tailscale.com/stale-secret"}"#;
+        let update = state_update_from_frame(body).unwrap();
+        assert!(update.pop_browser_url.is_none());
+        assert!(!logs_contain("stale-secret"));
     }
 
     /// A frame that fails to decode is logged without the value the decoder rejected. A

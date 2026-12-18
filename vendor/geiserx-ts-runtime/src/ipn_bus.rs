@@ -116,7 +116,7 @@ impl core::ops::BitOr for NotifyWatchOpt {
 ///
 /// `#[non_exhaustive]` so future Go-parity fields (prefs, engine status, health) can be added
 /// without breaking embedders that match on it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Notify {
     /// The new device connection-state, if it changed (Go `Notify.State`).
@@ -134,6 +134,16 @@ pub struct Notify {
     pub browse_to_url: Option<url::Url>,
 }
 
+impl core::fmt::Debug for Notify {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Notify")
+            .field("state", &self.state)
+            .field("has_net_map", &self.net_map.is_some())
+            .field("has_browser_url", &self.browse_to_url.is_some())
+            .finish()
+    }
+}
+
 impl Notify {
     /// Whether this notification carries no populated field. An all-`None` `Notify` is never
     /// delivered (the bus skips it), so observing one from [`IpnBusWatcher::next`] is impossible;
@@ -146,9 +156,16 @@ impl Notify {
 /// A handle to a live [IPN bus](self) subscription, mirroring Go's `IPNBusWatcher`. Await
 /// [`next`](Self::next) to receive [`Notify`] events; it returns `None` when the stream ends (the
 /// runtime shut down, or this watcher was dropped).
-#[derive(Debug)]
 pub struct IpnBusWatcher {
     rx: mpsc::Receiver<Notify>,
+    state: watch::Receiver<DeviceState>,
+    browser: watch::Receiver<Option<url::Url>>,
+}
+
+impl core::fmt::Debug for IpnBusWatcher {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IpnBusWatcher").finish_non_exhaustive()
+    }
 }
 
 impl IpnBusWatcher {
@@ -156,7 +173,27 @@ impl IpnBusWatcher {
     /// every source cell's sender dropped) — the clean end-of-stream signal, like Go's watcher
     /// channel closing.
     pub async fn next(&mut self) -> Option<Notify> {
-        self.rx.recv().await
+        while let Some(mut event) = self.rx.recv().await {
+            // 慢订阅者的队列可能还留着已用过或已撤销的链接。首次快照与后续事件都要检查。
+            if let Some(url) = &event.browse_to_url {
+                let current = if event.state.is_some() {
+                    self.state.has_changed().is_ok()
+                        && matches!(&*self.state.borrow(), DeviceState::NeedsLogin(u) if u == url)
+                } else {
+                    self.browser.has_changed().is_ok()
+                        && self.browser.borrow().as_ref() == Some(url)
+                };
+                if !current {
+                    event.browse_to_url = None;
+                    event.state = None;
+                    if event.is_empty() {
+                        continue;
+                    }
+                }
+            }
+            return Some(event);
+        }
+        None
     }
 }
 
@@ -174,6 +211,11 @@ pub(crate) fn spawn_watcher(
     shutdown_rx: watch::Receiver<bool>,
 ) -> IpnBusWatcher {
     let (tx, rx) = mpsc::channel(NOTIFY_BUFFER);
+    let watcher = IpnBusWatcher {
+        rx,
+        state: state_rx.clone(),
+        browser: browser_rx.clone(),
+    };
     tokio::spawn(run_bus(
         mask,
         state_rx,
@@ -183,7 +225,7 @@ pub(crate) fn spawn_watcher(
         shutdown_rx,
         tx,
     ));
-    IpnBusWatcher { rx }
+    watcher
 }
 
 /// Try to deliver `n`, returning `true` when the bus should stop (the consumer is gone).
@@ -345,10 +387,7 @@ pub(crate) async fn run_bus(
                 if changed.is_err() {
                     return;
                 }
-                // The running-node consent URL (`MapResponse.PopBrowserURL`). The producer cell is
-                // de-thrashed (updated only on a new non-empty URL, never reset to `None`), so a
-                // change here carries a fresh `Some(url)`; skip the defensive `None` case rather than
-                // emit an empty `browse_to_url`.
+                // 撤销只使已排队的授权事件失效，不向用户发送空链接。
                 let url = browser_rx.borrow_and_update().clone();
                 if let Some(url) = url {
                     let notify = Notify {
@@ -405,24 +444,8 @@ mod tests {
         let (browser_tx, browser_rx) = watch::channel(None);
         let (self_tx, self_rx) = watch::channel(self_node);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (tx, rx) = mpsc::channel(NOTIFY_BUFFER);
-        tokio::spawn(run_bus(
-            mask,
-            state_rx,
-            peer_rx,
-            browser_rx,
-            self_rx,
-            shutdown_rx,
-            tx,
-        ));
-        (
-            state_tx,
-            peer_tx,
-            browser_tx,
-            shutdown_tx,
-            self_tx,
-            IpnBusWatcher { rx },
-        )
+        let watcher = spawn_watcher(mask, state_rx, peer_rx, browser_rx, self_rx, shutdown_rx);
+        (state_tx, peer_tx, browser_tx, shutdown_tx, self_tx, watcher)
     }
 
     /// How long a test waits for a frame it expects. A missing frame then fails the test instead of
@@ -652,17 +675,14 @@ mod tests {
         let (browser_tx, browser_rx) = watch::channel(None);
         let (self_tx, self_rx) = watch::channel(None);
         let (_shutdown_tx, shutdown_rx) = watch::channel(true);
-        let (tx, rx) = mpsc::channel(NOTIFY_BUFFER);
-        tokio::spawn(run_bus(
+        let mut w = spawn_watcher(
             NotifyWatchOpt::INITIAL_STATE,
             state_rx,
             peer_rx,
             browser_rx,
             self_rx,
             shutdown_rx,
-            tx,
-        ));
-        let mut w = IpnBusWatcher { rx };
+        );
         assert_eq!(w.next().await, None, "already-shutdown must emit nothing");
         // Keep the source senders alive until after the assertion so termination is attributable to
         // the shutdown flag, not a sender drop.
@@ -799,27 +819,16 @@ mod tests {
     /// the sender's `receiver_count` back to 0 once the task returns.
     #[tokio::test]
     async fn consumer_drop_terminates_task() {
-        let (state_tx, _p, _b, _sd, _me, w) =
+        let (state, peers, browser, _sd, _me, w) =
             harness(NotifyWatchOpt::empty(), DeviceState::Connecting, Vec::new());
-        // Sanity: the bus task is live and holds a clone of the state receiver.
-        assert_eq!(
-            state_tx.receiver_count(),
-            1,
-            "bus task holds the source receiver"
-        );
-        // Drop the consumer with NO further change: its mpsc Receiver is gone, so `tx.closed()`
-        // resolves and the task must return on its own (not wait for an event).
+        assert!(!peers.is_closed());
+        // 不再推事件。总线任务和消费者持有的校验订阅都应主动释放。
         drop(w);
-        // Poll until the task has returned (and thus dropped its state_rx). Bounded: a real leak
-        // never reaches 0 and fails by timing out under the suite cap. yield_now lets the task run.
-        while state_tx.receiver_count() != 0 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            state_tx.receiver_count(),
-            0,
-            "bus task must reclaim (drop its source receiver) once the consumer is gone"
-        );
+        tokio::time::timeout(EXPECT_WITHIN, async {
+            tokio::join!(state.closed(), peers.closed(), browser.closed());
+        })
+        .await
+        .expect("dropping a watcher must release its source subscriptions");
     }
 
     /// A running-node consent URL (`MapResponse.PopBrowserURL`, via the de-thrashed browser cell)
@@ -857,17 +866,14 @@ mod tests {
         let (browser_tx, browser_rx) = watch::channel(Some(consent_url()));
         let (self_tx, self_rx) = watch::channel(None);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (tx, rx) = mpsc::channel(NOTIFY_BUFFER);
-        tokio::spawn(run_bus(
+        let mut w = spawn_watcher(
             NotifyWatchOpt::INITIAL_STATE | NotifyWatchOpt::INITIAL_NETMAP,
             state_rx,
             peer_rx,
             browser_rx,
             self_rx,
             shutdown_rx,
-            tx,
-        ));
-        let mut w = IpnBusWatcher { rx };
+        );
         let snap = w.next().await.expect("initial snapshot");
         // The snapshot carries state + net_map (masked) but NOT the pre-existing browser URL.
         assert_eq!(snap.state, Some(DeviceState::Running));
@@ -924,6 +930,28 @@ mod tests {
             n.browse_to_url, None,
             "recovering to Running clears the browse_to_url"
         );
+    }
+
+    #[tokio::test]
+    async fn queued_authorization_events_expire_with_their_source() {
+        let (state_tx, state) = watch::channel(DeviceState::NeedsLogin(login_url()));
+        let (browser_tx, browser) = watch::channel(Some(consent_url()));
+        let (tx, rx) = mpsc::channel(3);
+        let mut watcher = IpnBusWatcher { rx, state, browser };
+        let initial = state_notify(state_tx.borrow().clone());
+        assert!(!format!("{initial:?}").contains("login.example"));
+        tx.try_send(initial).unwrap();
+        tx.try_send(Notify {
+            browse_to_url: Some(consent_url()),
+            ..Default::default()
+        })
+        .unwrap();
+        state_tx.send_replace(DeviceState::Running);
+        browser_tx.send_replace(None);
+        tx.try_send(state_notify(DeviceState::Running)).unwrap();
+        let next = next_within(&mut watcher, "current state").await;
+        assert_eq!(next.state, Some(DeviceState::Running));
+        assert!(next.browse_to_url.is_none());
     }
 
     /// Two distinct consent URLs in sequence stream as two `browse_to_url` events.

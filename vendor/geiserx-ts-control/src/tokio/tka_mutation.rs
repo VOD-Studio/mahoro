@@ -54,7 +54,7 @@ pub(crate) async fn tka_init_begin_with(
     req.version = CapabilityVersion::CURRENT;
     let body = serde_json::to_string(&req)?;
     let url = control_url.join("machine/tka/init/begin")?;
-    tracing::debug!(url = %url.as_str(), "TKA init/begin to control");
+    tracing::debug!("TKA init/begin to control");
     let (status, body) = send(http2_conn, &url, &node_public_key, body).await?;
     parse_response(status, &body)
 }
@@ -85,7 +85,7 @@ pub(crate) async fn tka_init_finish_with(
     req.version = CapabilityVersion::CURRENT;
     let body = serde_json::to_string(&req)?;
     let url = control_url.join("machine/tka/init/finish")?;
-    tracing::debug!(url = %url.as_str(), "TKA init/finish to control");
+    tracing::debug!("TKA init/finish to control");
     let (status, body) = send(http2_conn, &url, &node_public_key, body).await?;
     parse_response(status, &body)
 }
@@ -116,7 +116,7 @@ pub(crate) async fn tka_submit_signature_with(
     req.version = CapabilityVersion::CURRENT;
     let body = serde_json::to_string(&req)?;
     let url = control_url.join("machine/tka/sign")?;
-    tracing::debug!(url = %url.as_str(), "TKA sign to control");
+    tracing::debug!("TKA sign to control");
     let (status, body) = send(http2_conn, &url, &node_public_key, body).await?;
     parse_response(status, &body)
 }
@@ -147,7 +147,7 @@ pub(crate) async fn tka_disable_with(
     req.version = CapabilityVersion::CURRENT;
     let body = serde_json::to_string(&req)?;
     let url = control_url.join("machine/tka/disable")?;
-    tracing::debug!(url = %url.as_str(), "TKA disable to control");
+    tracing::debug!("TKA disable to control");
     let (status, body) = send(http2_conn, &url, &node_public_key, body).await?;
     parse_response(status, &body)
 }
@@ -191,7 +191,7 @@ fn parse_response<T: serde::de::DeserializeOwned>(
     status: StatusCode,
     body: &[u8],
 ) -> Result<T, TkaSyncError> {
-    if let Some(err) = classify_status(status, body) {
+    if let Some(err) = classify_status(status) {
         return Err(err);
     }
     // Defense-in-depth: the network read already caps at MAX_TKA_SYNC_RESPONSE; this still guards the

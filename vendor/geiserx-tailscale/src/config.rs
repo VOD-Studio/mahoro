@@ -635,7 +635,7 @@ pub async fn load_key_file(
 ) -> Result<PersistState, crate::Error> {
     let p = p.as_ref();
 
-    tracing::trace!(key_file = %p.display(), "loading key file");
+    tracing::trace!("loading key file");
 
     let key_file = load_or_init::<KeyFile>(
         &p,
@@ -1148,7 +1148,7 @@ async fn restrict_existing_key_file(path: &Path) {
 
 /// Attempt to load a file from a path. If it doesn't exist, create it with the
 /// specified default value.
-#[tracing::instrument(skip_all, fields(?bad_format_behavior, path = %path.as_ref().display()))]
+#[tracing::instrument(skip_all, fields(?bad_format_behavior))]
 async fn load_or_init<KeyState>(
     path: impl AsRef<Path>,
     default: impl FnOnce() -> KeyState,
@@ -1205,7 +1205,7 @@ where
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
-            tracing::error!(error = %e, path = %path.display(), "reading key file");
+            tracing::error!(kind = ?e.kind(), "reading key file");
             return Err(crate::Error::KeyFileRead);
         }
     }

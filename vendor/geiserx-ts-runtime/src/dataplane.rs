@@ -481,7 +481,7 @@ impl kameo::Actor for DataplaneActor {
             while let Some((peer, advert)) = disco_key_rx.recv().await {
                 let key = ts_keys::DiscoPublicKey::from(advert.key);
 
-                tracing::debug!(?peer, %key, "publishing TSMP-advertised peer disco key");
+                tracing::debug!("publishing TSMP-advertised peer disco key");
 
                 if let Err(e) = disco_key_env
                     .publish(PeerDiscoKeyAdvertisement { peer, key })

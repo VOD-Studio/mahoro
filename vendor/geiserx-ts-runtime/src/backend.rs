@@ -22,33 +22,16 @@ use crate::{
     },
 };
 
-/// What a start-up registration attempt reported before the control client exists.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 建立会话时的登录进度，重新登录时同样适用。
 pub(crate) enum StartupEvent {
-    /// Control asks for interactive authorization at this URL (the registration loop keeps the
-    /// first URL of a follow-up attempt).
+    /// 授权链接已被使用或失效，正在建立新会话。
+    Pending,
+    /// 控制端返回的最新有效授权链接。
     Url(url::Url),
     /// The node is registered but waits for an admin's approval, with no URL to open.
     Approval,
     /// Registration or the session bring-up failed; the runner stops.
     Failed(RegistrationError),
-}
-
-/// Where the runner is in bringing up its control client.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Phase {
-    /// Registering; the last thing the registration loop reported, if anything.
-    Registering(Option<Registering>),
-    /// The client is started and reports through statuses.
-    Registered,
-    /// Start-up failed for good.
-    Failed(RegistrationError),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Registering {
-    Url(url::Url),
-    Approval,
 }
 
 /// The result of [`Backend::logout`].
@@ -78,9 +61,8 @@ pub(crate) struct Backend {
     /// A login with a new node key was submitted, so the client may hold a key this backend does
     /// not know.
     rotated: bool,
-    phase: Phase,
-    /// The last login URL accepted for the current goal that no self node has superseded since.
-    auth_url: Option<url::Url>,
+    /// 管理员审批、拒绝或完成都会取代之前的授权链接。
+    auth: Option<StartupEvent>,
     /// The device state the last self node resolved to.
     verdict: Option<ReauthState>,
     /// Consecutive automatic re-auth attempts that have not recovered the node (see
@@ -98,8 +80,7 @@ impl Backend {
             epoch: Epoch::initial(),
             current_login: None,
             rotated: false,
-            phase: Phase::Registering(None),
-            auth_url: None,
+            auth: Some(StartupEvent::Pending),
             verdict: None,
             reauth_attempts: 0,
         }
@@ -108,19 +89,14 @@ impl Backend {
     /// The device state this backend's fields describe. The cell holds this value after every
     /// method returns.
     pub(crate) fn project(&self) -> DeviceState {
-        match &self.phase {
-            Phase::Failed(reason) => DeviceState::Failed(reason.clone()),
-            Phase::Registering(None) => DeviceState::Connecting,
-            Phase::Registering(Some(Registering::Url(url))) => DeviceState::NeedsLogin(url.clone()),
-            Phase::Registering(Some(Registering::Approval)) => DeviceState::NeedsMachineAuth,
-            Phase::Registered => match (self.verdict, &self.auth_url) {
-                // A URL does not override an automatic re-auth in flight: on a headless auth-key
-                // node nobody can visit it.
-                (Some(ReauthState::Reauthenticating), _) => DeviceState::Reauthenticating,
-                (_, Some(url)) => DeviceState::NeedsLogin(url.clone()),
-                (Some(ReauthState::Expired), None) => DeviceState::Expired,
-                (Some(ReauthState::Running) | None, None) => DeviceState::Running,
-            },
+        match (self.verdict, &self.auth) {
+            (Some(ReauthState::Reauthenticating), _) => DeviceState::Reauthenticating,
+            (_, Some(StartupEvent::Pending)) => DeviceState::Connecting,
+            (_, Some(StartupEvent::Url(url))) => DeviceState::NeedsLogin(url.clone()),
+            (_, Some(StartupEvent::Approval)) => DeviceState::NeedsMachineAuth,
+            (_, Some(StartupEvent::Failed(reason))) => DeviceState::Failed(reason.clone()),
+            (Some(ReauthState::Expired), None) => DeviceState::Expired,
+            (Some(ReauthState::Running) | None, None) => DeviceState::Running,
         }
     }
 
@@ -154,28 +130,19 @@ impl Backend {
 
     /// What the start-up registration reported.
     pub(crate) fn on_startup(&mut self, event: StartupEvent) {
-        match event {
-            StartupEvent::Url(url) => {
-                // Control re-affirms the same URL on every long-poll timeout; a repeated value
-                // must not re-notify the bus, which would reopen the link.
-                self.phase = Phase::Registering(Some(Registering::Url(url)));
-                self.publish_if_modified();
-            }
-            StartupEvent::Approval => {
-                self.phase = Phase::Registering(Some(Registering::Approval));
-                self.publish_replace();
-            }
-            StartupEvent::Failed(reason) => {
-                self.phase = Phase::Failed(reason);
-                self.publish_replace();
-            }
+        let notify = matches!(event, StartupEvent::Approval | StartupEvent::Failed(_));
+        self.auth = Some(event);
+        if notify {
+            self.publish_replace();
+        } else {
+            self.publish_if_modified();
         }
     }
 
     /// The control client is started under `epoch` and the goal `login_gen`: the node is up
     /// until a status says otherwise. Publishes the state, then the epoch.
     pub(crate) fn on_registered(&mut self, epoch: Epoch, login_gen: LoginGen) {
-        self.phase = Phase::Registered;
+        self.auth = None;
         self.epoch = epoch;
         self.current_login = Some(login_gen);
         self.publish_replace();
@@ -188,10 +155,33 @@ impl Backend {
         accepts(st, self.epoch, self.current_login)
     }
 
-    /// Control asks to authorize this machine again, for the current goal.
-    pub(crate) fn on_auth_url(&mut self, url: url::Url) {
-        self.auth_url = Some(url);
+    /// 只允许当前登录目标保留授权链接；成功或明确拒绝后不能再次打开。
+    pub(crate) fn on_auth(&mut self, kind: ts_control::AuthKind) {
+        self.auth = match kind {
+            ts_control::AuthKind::Url(url) => Some(StartupEvent::Url(url)),
+            ts_control::AuthKind::NeedsMachineApproval => Some(StartupEvent::Approval),
+            ts_control::AuthKind::Rejected(reason) => Some(StartupEvent::Failed(
+                RegistrationError::AuthRejected(reason),
+            )),
+            ts_control::AuthKind::Succeeded => None,
+            ts_control::AuthKind::Failed(failure)
+                if matches!(&self.auth, Some(StartupEvent::Url(_)))
+                    && matches!(
+                        *failure.error,
+                        ts_control::Error::Internal(_, ts_control::Operation::Registration)
+                    ) =>
+            {
+                Some(StartupEvent::Pending)
+            }
+            _ => return,
+        };
         self.publish_if_modified();
+    }
+
+    fn clear_auth(&mut self) {
+        if self.auth.take().is_some() {
+            self.publish_if_modified();
+        }
     }
 
     /// A self node whose expiry resolves to `action`. Runs one step of the bounded re-auth
@@ -214,7 +204,7 @@ impl Backend {
             );
         }
         self.verdict = Some(step.next);
-        self.auth_url = None;
+        self.auth = None;
         let changed = self.publish_if_modified();
         changed && step.fire_reauth
     }
@@ -230,6 +220,7 @@ impl Backend {
         match reserve {
             Ok(send) => {
                 let login_gen = LoginGen::next();
+                self.clear_auth();
                 self.current_login = Some(login_gen);
                 self.rotated |= flags.new_node_key;
                 send(login_gen, flags);
@@ -248,7 +239,7 @@ impl Backend {
 
     /// Log out: `submit` hands the logout under the next epoch to the client. Unless the
     /// queue is full, the epoch moves (the cell first) and no login goal is current any more.
-    /// The device state does not change.
+    /// 清除旧会话的登录提示。
     pub(crate) fn logout<F>(
         &mut self,
         submit: impl FnOnce(Epoch) -> Result<F, SubmitError>,
@@ -273,6 +264,7 @@ impl Backend {
         self.epoch = epoch;
         self.epoch_cell.send_replace(epoch);
         self.current_login = None;
+        self.clear_auth();
     }
 }
 
@@ -451,17 +443,40 @@ mod tests {
             url("https://login.example/1"),
             url("https://login.example/2"),
         );
-        b.on_auth_url(u1.clone());
+        b.on_auth(AuthKind::Url(u1.clone()));
         assert_eq!(take(&mut rx), (DeviceState::NeedsLogin(u1.clone()), true));
-        b.on_auth_url(u1);
+        b.on_auth(AuthKind::Url(u1));
         assert_quiet(&mut rx, &b);
-        b.on_auth_url(u2.clone());
+        b.on_auth(AuthKind::Url(u2.clone()));
         assert_eq!(take(&mut rx), (DeviceState::NeedsLogin(u2.clone()), true));
 
         assert!(!b.on_self_node(ExpiryAction::Expired));
         assert_eq!(take(&mut rx), (DeviceState::Expired, true));
-        b.on_auth_url(u2.clone());
+        b.on_auth(AuthKind::Url(u2.clone()));
         assert_eq!(take(&mut rx), (DeviceState::NeedsLogin(u2), true));
+    }
+
+    #[test]
+    fn consumed_and_invalid_login_links_stop_being_visible() {
+        let (mut b, mut rx, _) = backend();
+        let link = url("https://login.example/one-use");
+        b.on_startup(StartupEvent::Url(link.clone()));
+        b.on_startup(StartupEvent::Pending);
+        assert_eq!(take(&mut rx), (DeviceState::Connecting, true));
+
+        b.on_registered(Epoch::initial(), LoginGen::next());
+        b.on_auth(AuthKind::Url(link.clone()));
+        b.on_auth(AuthKind::NeedsMachineApproval);
+        assert_eq!(take(&mut rx), (DeviceState::NeedsMachineAuth, true));
+        b.on_auth(AuthKind::Url(link.clone()));
+        b.on_auth(AuthKind::Rejected("denied".into()));
+        assert!(matches!(take(&mut rx), (DeviceState::Failed(_), true)));
+        b.on_auth(AuthKind::Url(link.clone()));
+        b.on_auth(AuthKind::Succeeded);
+        assert_eq!(take(&mut rx), (DeviceState::Running, true));
+        b.on_auth(AuthKind::Url(link));
+        assert!(matches!(b.logout(|_| Ok(())), LogoutStep::Submitted(())));
+        assert_eq!(take(&mut rx), (DeviceState::Running, true));
     }
 
     /// A URL does not downgrade an automatic re-auth in flight, and does not notify. Leaving
@@ -472,7 +487,7 @@ mod tests {
         let (mut b, mut rx, _, _) = registered();
         assert!(b.on_self_node(ExpiryAction::Reauthenticate));
         assert_eq!(take(&mut rx), (DeviceState::Reauthenticating, true));
-        b.on_auth_url(url("https://login.example/1"));
+        b.on_auth(AuthKind::Url(url("https://login.example/1")));
         assert_quiet(&mut rx, &b);
         assert_eq!(b.project(), DeviceState::Reauthenticating);
     }
@@ -484,7 +499,7 @@ mod tests {
         let (mut b, mut rx, _, _) = registered();
         assert!(!b.on_self_node(ExpiryAction::Running));
         assert_quiet(&mut rx, &b);
-        b.on_auth_url(url("https://login.example/1"));
+        b.on_auth(AuthKind::Url(url("https://login.example/1")));
         rx.mark_unchanged();
         assert!(!b.on_self_node(ExpiryAction::Running));
         assert_eq!(take(&mut rx), (DeviceState::Running, true));
@@ -698,7 +713,7 @@ mod tests {
         assert_eq!(*rx.borrow_and_update(), DeviceState::Reauthenticating);
 
         state.send_replace(DeviceState::Running);
-        b.on_auth_url(url("https://login.example/1"));
+        b.on_auth(AuthKind::Url(url("https://login.example/1")));
         assert_eq!(
             *rx.borrow_and_update(),
             DeviceState::Reauthenticating,

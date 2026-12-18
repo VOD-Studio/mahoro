@@ -19,7 +19,7 @@
 /// embedder matching on this must include a wildcard arm and treat an unknown state conservatively
 /// (e.g. as "still coming up") rather than failing to compile on a fork upgrade. (Same-crate matches
 /// are unaffected — `#[non_exhaustive]` only forces the wildcard on out-of-crate consumers.)
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DeviceState {
     /// The runtime has spawned and is registering / establishing the control session. The initial
@@ -57,18 +57,30 @@ pub enum DeviceState {
     Failed(RegistrationError),
 }
 
+impl core::fmt::Debug for DeviceState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Connecting => f.write_str("Connecting"),
+            Self::Running => f.write_str("Running"),
+            Self::NeedsLogin(_) => f.write_str("NeedsLogin"),
+            Self::NeedsMachineAuth => f.write_str("NeedsMachineAuth"),
+            Self::Reauthenticating => f.write_str("Reauthenticating"),
+            Self::Expired => f.write_str("Expired"),
+            Self::Failed(reason) => f.debug_tuple("Failed").field(reason).finish(),
+        }
+    }
+}
+
 /// A typed registration outcome, distinguishing a **permanent** failure (don't retry — tell the
 /// user) from a **transient** one (worth retrying).
 ///
 /// This is the error surfaced by [`Runtime::wait_until_running`](crate::Runtime::wait_until_running),
 /// replacing the previous "poll `ipv4_addr` until a deadline and report a generic timeout" workaround
 /// with an actionable reason.
-#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, PartialEq, Eq)]
 pub enum RegistrationError {
-    /// Control rejected registration with a permanent reason — typically a bad, expired, or unknown
-    /// auth key. The string is control's verbatim reason. **Permanent**: re-pairing (a new auth
-    /// key) is required; retrying with the same key will not succeed.
-    #[error("authentication rejected by control: {0}")]
+    /// 注册被拒绝。只携带本地错误分类，避免泄露控制端回显的认证信息。
+    #[error("authentication rejected by control")]
     AuthRejected(String),
 
     /// The node key has expired. **Permanent** until re-authentication.
@@ -81,7 +93,7 @@ pub enum RegistrationError {
     /// [`is_permanent`](Self::is_permanent)). A caller using an auth key should not hit this; a
     /// caller doing interactive auth should drive it via
     /// [`watch_state`](crate::Runtime::watch_state) rather than treating this as a hard failure.
-    #[error("interactive login required at {0}")]
+    #[error("interactive login required")]
     NeedsLogin(url::Url),
 
     /// The control plane was unreachable (network/transport error). **Transient**: retrying later
@@ -93,6 +105,12 @@ pub enum RegistrationError {
     /// registration may still be in flight (e.g. slow control plane); the caller may retry the wait.
     #[error("timed out waiting for the device to finish registering")]
     Timeout,
+}
+
+impl core::fmt::Debug for RegistrationError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(self, f)
+    }
 }
 
 impl RegistrationError {
@@ -193,6 +211,19 @@ mod tests {
     use tokio::sync::watch;
 
     use super::*;
+
+    #[test]
+    fn registration_diagnostics_omit_secrets() {
+        let url = url::Url::parse("https://login.example/secret").unwrap();
+        for error in [
+            RegistrationError::NeedsLogin(url.clone()),
+            RegistrationError::AuthRejected("tskey-secret".into()),
+        ] {
+            let state = DeviceState::Failed(error.clone());
+            assert!(!format!("{error} {error:?} {state:?}").contains("secret"));
+        }
+        assert!(!format!("{:?}", DeviceState::NeedsLogin(url)).contains("secret"));
+    }
 
     #[test]
     fn permanence_classification() {

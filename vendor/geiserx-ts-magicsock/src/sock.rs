@@ -1492,7 +1492,7 @@ impl MagicSock {
                 .add_learned_candidates_at(eps, Instant::now())
         };
 
-        tracing::trace!(%peer, ?accepted, ?evicted, "magicsock: learned peer candidates");
+        tracing::trace!("magicsock: learned peer candidates");
         let mut a2d = lock(&self.addr_to_disco);
         // An evicted address is no longer this peer's: drop its attribution and, below, its
         // connected socket, unless another peer owns the address.
@@ -1890,7 +1890,7 @@ impl MagicSock {
             // attempt before `sendDiscoMessage` decides); with no pong it simply expires.
             match self.send_udp(&wire, addr).await {
                 Ok(true) => {
-                    tracing::trace!(%peer, %addr, ?tx_id, "magicsock: disco ping sent");
+                    tracing::trace!(?tx_id, "magicsock: disco ping sent");
                     m.disco_ping_sent.inc();
                     sent += 1;
                 }
@@ -1898,7 +1898,7 @@ impl MagicSock {
                 Err(e) => {
                     // The candidate's `last_ping` was already stamped by the caller; aborting here
                     // would starve the rest of the sweep again on every subsequent round.
-                    tracing::debug!(error = %e, %peer, %addr, "sending disco ping; continuing discovery");
+                    tracing::debug!(error = %e, "sending disco ping; continuing discovery");
                     failed += 1;
                     last_error = Some(e);
                 }
@@ -2236,10 +2236,7 @@ impl MagicSock {
                     match self.send_wireguard_only(node_key, p.as_ref()).await {
                         Ok(()) => {}
                         Err(Error::NoPath) => {
-                            tracing::trace!(
-                                %node_key,
-                                "no endpoint for WireGuard-only peer, dropping"
-                            );
+                            tracing::trace!("no endpoint for WireGuard-only peer, dropping");
                             return Ok(());
                         }
                         Err(e) => return Err(e),
@@ -2294,7 +2291,7 @@ impl MagicSock {
                 // No trusted path, direct or peer relay: drop, fail-closed; the route layer moves
                 // the peer to DERP on its next rebuild.
                 Err(Error::NoPath) => {
-                    tracing::trace!(%peer, "no trusted direct or peer-relay path, dropping");
+                    tracing::trace!("no trusted direct or peer-relay path, dropping");
                     return Ok(());
                 }
                 Err(e) => return Err(e),
@@ -2670,7 +2667,6 @@ impl MagicSock {
         };
         if !bound {
             tracing::debug!(
-                node_key = %src.node_key,
                 region_id = src.region_id,
                 "dropping disco ping over DERP: source node key not bound to sender disco key"
             );
@@ -2728,14 +2724,13 @@ impl MagicSock {
         let m = crate::metrics::metrics();
         if !endpoint.is_for_pair(&self.our_disco.public_key(), &peer) {
             tracing::debug!(
-                %peer,
                 "dropping call-me-maybe-via: relay endpoint was not allocated for this pair"
             );
             m.disco_call_me_maybe_via_recv_rejected.inc();
             return;
         }
 
-        let mut refused: Vec<SocketAddr> = Vec::new();
+        let mut refused = 0;
         let addrs: Vec<SocketAddr> = endpoint
             .addr_ports
             .iter()
@@ -2743,14 +2738,13 @@ impl MagicSock {
             .filter(|addr| {
                 let ok = self.relay_addr_allowed(addr);
                 if !ok {
-                    tracing::debug!(%addr, "dropping non-pingable relay candidate address");
-                    refused.push(*addr);
+                    refused += 1;
                 }
                 ok
             })
             .collect();
-        if !refused.is_empty() {
-            m.peer_relay_addr_refused.add(refused.len() as i64);
+        if refused > 0 {
+            m.peer_relay_addr_refused.add(refused);
         }
         if addrs.is_empty() {
             // Distinguish the two ways of arriving here. An endpoint that advertised nothing
@@ -2758,9 +2752,9 @@ impl MagicSock {
             // upstream, and it is the one an operator running a self-hosted relay server needs to
             // be told about; an endpoint that advertised no addresses at all is refused by
             // upstream too (its `sentBindAny` stays false) and needs no special signal.
-            if !refused.is_empty() {
+            if refused > 0 {
                 m.peer_relay_endpoint_all_addrs_refused.inc();
-                self.warn_relay_addrs_all_refused_once(&peer, &refused);
+                self.warn_relay_addrs_all_refused_once();
             }
             m.disco_call_me_maybe_via_recv_rejected.inc();
             return;
@@ -2776,7 +2770,7 @@ impl MagicSock {
         {
             let mut relay = lock(&self.relay_paths);
             if !relay.insert(peer, endpoint, generation) {
-                tracing::trace!(%peer, "ignoring superseded relay endpoint allocation");
+                tracing::trace!("ignoring superseded relay endpoint allocation");
                 m.disco_call_me_maybe_via_recv_rejected.inc();
                 return;
             }
@@ -3469,8 +3463,6 @@ impl MagicSock {
                 let bound = verify(sender, Some(node));
                 if !bound {
                     tracing::debug!(
-                        %sender,
-                        %node,
                         "[unexpected] call-me-maybe from peer via DERP whose netmap discokey != \
                          disco source"
                     );
@@ -3506,10 +3498,7 @@ impl MagicSock {
         };
         let capable = lookup(node).is_some_and(CapabilityVersion::is_relay_capable);
         if !capable {
-            tracing::debug!(
-                %node,
-                "ignoring call-me-maybe-via: sender is not known to be relay capable"
-            );
+            tracing::debug!("ignoring call-me-maybe-via: sender is not known to be relay capable");
         }
         capable
     }
@@ -3541,21 +3530,17 @@ impl MagicSock {
     /// default log level: the per-address drops are `debug!`, and the endpoint-level drop shares
     /// one counter with four unrelated `CallMeMaybeVia` rejections, so an operator whose
     /// self-hosted relay server sits on an RFC 1918 address sees only that peers keep using DERP
-    /// and has nothing to search for. The message names the cause and the fix, and lists the
-    /// addresses that were turned away (at most [`MAX_RELAY_ADDR_PORTS`][crate::relay::MAX_RELAY_ADDR_PORTS]
-    /// of them) so the operator can recognise their own server.
+    /// and has nothing to search for. The message names the cause and the fix.
     ///
     /// Warn-level is safe here despite the trigger being a peer-supplied message: the one-shot flag
     /// bounds it to a single line for the socket's lifetime, and the counters carry the rest. Same
     /// shape, and the same reason, as [`warn_no_verifier_once`](Self::warn_no_verifier_once).
-    fn warn_relay_addrs_all_refused_once(&self, peer: &DiscoPublicKey, refused: &[SocketAddr]) {
+    fn warn_relay_addrs_all_refused_once(&self) {
         if !self
             .warned_relay_addrs_all_refused
             .swap(true, Ordering::Relaxed)
         {
             tracing::warn!(
-                %peer,
-                ?refused,
                 "no peer-relay path: every relay address advertised for this peer was refused by \
                  the relay-address filter, so the peer stays on DERP. A relay server is only \
                  handshaked with on a routable address — loopback, RFC 1918, link-local and \
@@ -3570,18 +3555,16 @@ impl MagicSock {
     /// Log a disco pong that failed to send (e.g. `EHOSTUNREACH` to an on-link host the OS will
     /// not let us reach): a warning at most once per [`PONG_SEND_FAILURE_LOG_WINDOW`], carrying
     /// how many were suppressed since the last one, and debug otherwise.
-    fn note_pong_send_failure(&self, sender: &DiscoPublicKey, to: SocketAddr, error: &Error) {
+    fn note_pong_send_failure(&self, error: &Error) {
         let admitted =
             lock(&self.pong_send_failures).admit(Instant::now(), PONG_SEND_FAILURE_LOG_WINDOW);
         match admitted {
             Some(suppressed) => tracing::warn!(
-                %sender,
-                %to,
                 %error,
                 suppressed,
                 "magicsock: disco pong failed to send; still receiving"
             ),
-            None => tracing::debug!(%sender, %to, %error, "magicsock: disco pong failed to send"),
+            None => tracing::debug!(%error, "magicsock: disco pong failed to send"),
         }
     }
 
@@ -3840,11 +3823,11 @@ impl MagicSock {
                 // detached from the receive, not the send's latency.
                 match self.send_udp(&pong, from).await {
                     Ok(true) => {
-                        tracing::trace!(%sender, %from, ?tx_id, "magicsock: disco pong sent");
+                        tracing::trace!(?tx_id, "magicsock: disco pong sent");
                         m.disco_pong_sent.inc();
                     }
                     Ok(false) => {}
-                    Err(e) => self.note_pong_send_failure(&sender, from, &e),
+                    Err(e) => self.note_pong_send_failure(&e),
                 }
             }
             Inbound::Pong { sender, tx_id, src } => {
@@ -3867,8 +3850,12 @@ impl MagicSock {
                     }
                 };
                 let solicited = latency.is_some();
-                tracing::trace!(%sender, %from, ?tx_id, ?latency, solicited,
-                    "magicsock: disco pong received");
+                tracing::trace!(
+                    ?tx_id,
+                    ?latency,
+                    solicited,
+                    "magicsock: disco pong received"
+                );
                 // Wake any on-demand `ping_now` waiter for this tx_id with the fresh RTT. Gated on
                 // `solicited` (a genuine match) and locked disjointly from `paths` above. The send
                 // can fail only if the waiter already timed out and dropped its receiver — harmless.
@@ -3903,7 +3890,7 @@ impl MagicSock {
                     }
                 }
             }
-            Inbound::CallMeMaybe { sender, .. } => {
+            Inbound::CallMeMaybe { .. } => {
                 // A CallMeMaybe that arrived on the UDP socket is dropped, unread. Upstream's
                 // `Conn.handleDiscoMessage` takes `derpNodeSrc` as the sender's identity for this
                 // message, and the UDP receive path calls it with a zero one, so the very first
@@ -3919,11 +3906,7 @@ impl MagicSock {
                 crate::metrics::metrics()
                     .disco_call_me_maybe_recv_rejected
                     .inc();
-                tracing::debug!(
-                    %sender,
-                    %from,
-                    "[unexpected] call-me-maybe packets should only come via DERP"
-                );
+                tracing::debug!("[unexpected] call-me-maybe packets should only come via DERP");
             }
             // Every peer-relay message is Geneve-encapsulated on the wire (upstream
             // `sendDiscoMessage` sets a Geneve header whenever the destination carries a VNI), so
@@ -6543,6 +6526,12 @@ mod tests {
             "the one-shot warning flag is set by the first fully refused endpoint"
         );
         logs_assert(|lines: &[&str]| {
+            if lines.iter().any(|line| {
+                line.contains(&peer_pub.to_string())
+                    || refused.iter().any(|addr| line.contains(&addr.to_string()))
+            }) {
+                return Err("relay warning exposed peer identity".to_owned());
+            }
             match lines
                 .iter()
                 .filter(|line| line.contains("no peer-relay path"))
