@@ -4293,11 +4293,17 @@ fn parse_proxy_in_scope(
     home: &Path,
     provider_name: Option<&str>,
 ) -> Result<Arc<dyn ProxyAdapter>, String> {
-    sing_mux::SingMuxAdapter::wrap(
+    let adapter = sing_mux::SingMuxAdapter::wrap(
         parse_base_proxy(map, home, provider_name)?,
         &StructureDecoder::new_proxy_or_inbound(map),
         provider_name.unwrap_or_default(),
-    )
+    )?;
+    #[cfg(feature = "embed")]
+    adapter
+        .delay_store()
+        .ok_or("configured proxy has no node storage")?
+        .capture_definition(map)?;
+    Ok(adapter)
 }
 
 fn parse_base_proxy(

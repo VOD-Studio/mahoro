@@ -368,3 +368,46 @@ pub async fn group_delay(
     }
     Ok(Json(json!(results)))
 }
+
+#[cfg(all(test, feature = "embed"))]
+#[tokio::test]
+async fn proxy_json_keeps_node_metadata_without_exposing_authentication() {
+    use mahoro_core::config::parse_and_validate;
+    use mahoro_core::stats::ConnectionManager;
+    use mahoro_core::tunnel::Tunnel;
+
+    let config = parse_and_validate(
+         br#"
+ proxies:
+   - {name: endpoint, type: socks5, server: 127.0.0.1, port: 1080, username: client, password: direct-marker}
+ proxy-providers:
+   local:
+     type: inline
+     override: {routing-mark: 41, dialer-proxy: DIRECT}
+     payload:
+       - {name: endpoint, type: socks5, server: 127.0.0.1, port: 2080, username: client, password: provider-marker, interface_name: lo}
+ "#,
+     )
+     .unwrap();
+    let tunnel = Tunnel::from_validated_config(&config, None, ConnectionManager::new()).unwrap();
+    let direct = tunnel.get_proxy("endpoint").unwrap();
+    let snapshot = tunnel.proxy_providers()["local"].snapshot();
+    let provider = &snapshot.proxies[0];
+    let render = |proxy: &dyn ProxyAdapter| {
+        let value = proxy_json(&config.raw, proxy).unwrap();
+        assert_eq!(value["id"], proxy.id().to_string());
+        let payload = value.to_string();
+        assert!(
+            !payload.contains("marker")
+                && !payload.contains("password")
+                && !payload.contains("username")
+        );
+        value
+    };
+    assert_eq!(render(&*direct)["routing-mark"], 0);
+    let metadata = render(&**provider);
+    assert_eq!(metadata["provider-name"], "local");
+    assert_eq!(metadata["interface"], "lo");
+    assert_eq!(metadata["routing-mark"], 41);
+    assert_eq!(metadata["dialer-proxy"], "DIRECT");
+}

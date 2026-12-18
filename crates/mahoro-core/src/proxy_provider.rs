@@ -712,10 +712,19 @@ impl ProxyParser {
                         ConfigError::from_proxy(definition, format!("proxy {index} error: {error}"))
                     })?;
                 seen.insert(original);
+                #[cfg(not(feature = "embed"))]
                 let definition = if passes.len() == 0 {
                     std::mem::take(definition)
                 } else {
                     definition.clone()
+                };
+                #[cfg(feature = "embed")]
+                let definition = {
+                    let fields = ProviderProxy::controller_fields(definition);
+                    if passes.len() == 0 {
+                        *definition = Definition::new();
+                    }
+                    fields
                 };
                 proxies.push(Arc::new(ProviderProxy {
                     provider_name: name.to_owned(),
@@ -849,6 +858,33 @@ struct ProviderProxy {
     definition: Definition,
 }
 
+#[cfg(feature = "embed")]
+impl ProviderProxy {
+    // 对应 mahoro-api 的 proxy_json，避免列举节点时重复解码含凭证的完整 JSON。
+    fn controller_fields(definition: &Definition) -> Definition {
+        let options = StructureDecoder::new_proxy_or_inbound(definition);
+        let mut fields = Definition::new();
+        for key in ["interface-name", "routing-mark"] {
+            if let Some(value) = options.get(key)
+                && !matches!(value, DynValue::Map(_) | DynValue::Seq(_))
+            {
+                fields.insert(key.to_owned(), value.clone());
+            }
+        }
+        for key in ["packet-encoding", "dialer-proxy"] {
+            if let Some(value @ DynValue::String(_)) = definition.get(key) {
+                fields.insert(key.to_owned(), value.clone());
+            }
+        }
+        for key in ["udp-over-tcp", "xudp", "packet-addr"] {
+            if let Some(DynValue::Bool(true)) = definition.get(key) {
+                fields.insert(key.to_owned(), DynValue::Bool(true));
+            }
+        }
+        fields
+    }
+}
+
 impl ProxyAdapter for ProviderProxy {
     fn name(&self) -> &str {
         self.adapter.name()
@@ -958,6 +994,12 @@ mod tests {
         let nodes: Vec<_> = proxies
             .iter()
             .map(|proxy| {
+                #[cfg(feature = "embed")]
+                let parsed: Definition =
+                    serde_json::from_slice(proxy.raw_definition().unwrap()).unwrap();
+                #[cfg(feature = "embed")]
+                let decoder = StructureDecoder::new_weak(&parsed);
+                #[cfg(not(feature = "embed"))]
                 let decoder = StructureDecoder::new_weak(proxy.definition().unwrap());
                 let name = decoder.get_string("name").unwrap();
                 assert_eq!(proxy.name(), name);

@@ -400,6 +400,8 @@ pub struct DelayHistory {
 #[derive(Debug)]
 pub struct DelayStore {
     id: uuid::Uuid,
+    #[cfg(feature = "embed")]
+    definition: std::sync::OnceLock<RawDefinition>,
     history: HistoryQueue<DelayHistory>,
     urls: RwLock<BTreeMap<String, HistoryQueue<DelayHistory>>>,
 }
@@ -408,6 +410,8 @@ impl Default for DelayStore {
     fn default() -> Self {
         Self {
             id: uuid::Uuid::new_v4(),
+            #[cfg(feature = "embed")]
+            definition: std::sync::OnceLock::new(),
             history: HistoryQueue::new(MAX_DELAY_HISTORY),
             urls: RwLock::default(),
         }
@@ -970,6 +974,30 @@ impl RematchTarget {
     }
 }
 
+#[cfg(feature = "embed")]
+struct RawDefinition(Box<[u8]>);
+
+#[cfg(feature = "embed")]
+impl std::fmt::Debug for RawDefinition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RawDefinition(<redacted>)")
+    }
+}
+
+#[cfg(feature = "embed")]
+impl DelayStore {
+    // 各层适配器共享节点 ID 和 DelayStore，定义也只随节点保存一份。
+    pub(crate) fn capture_definition(
+        &self,
+        map: &IndexMap<String, DynValue>,
+    ) -> Result<(), String> {
+        let bytes = serde_json::to_vec(map).map_err(|_| "cannot encode proxy definition")?;
+        self.definition
+            .set(RawDefinition(bytes.into_boxed_slice()))
+            .map_err(|_| "proxy definition already initialized".to_owned())
+    }
+}
+
 /// Unified async outbound proxy interface mirroring mihomo's `constant.ProxyAdapter`.
 pub trait ProxyAdapter: Send + Sync {
     /// Unique proxy or group name.
@@ -1055,8 +1083,16 @@ pub trait ProxyAdapter: Send + Sync {
         None
     }
 
+    /// 供控制器读取的订阅节点字段；嵌入模式只保留控制器使用的标量。
     fn definition(&self) -> Option<&IndexMap<String, DynValue>> {
         None
+    }
+
+    /// 节点解析时的紧凑 JSON，已应用本轮订阅覆盖。内置节点与组返回 `None`。
+    /// 借用与当前节点同寿命，可能含认证信息，不得写入日志或控制器响应。
+    #[cfg(feature = "embed")]
+    fn raw_definition(&self) -> Option<&[u8]> {
+        Some(&self.delay_store()?.definition.get()?.0)
     }
 
     fn members(&self) -> Option<crate::provider::ProxySnapshot> {
