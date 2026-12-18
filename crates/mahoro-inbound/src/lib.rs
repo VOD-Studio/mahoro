@@ -7,6 +7,9 @@ mod brutal;
 pub mod http;
 pub mod hysteria2;
 pub mod jls;
+mod listener;
+#[cfg(feature = "embed")]
+pub use listener::{ListenerHandle, spawn_connection};
 pub mod mieru;
 pub mod mixed;
 pub mod reality;

@@ -234,6 +234,12 @@ impl SocksListener {
         self.local_addr
     }
 
+    /// 启动监听，返回可等待关闭的句柄。
+    #[cfg(feature = "embed")]
+    pub fn start(self) -> crate::ListenerHandle {
+        crate::ListenerHandle::start(self.serve())
+    }
+
     /// Runs the accept loop, auto-detecting SOCKS4 (`0x04`) vs SOCKS5 (`0x05`) on the first byte.
     pub async fn serve(self) -> io::Result<()> {
         let tcp = async {
@@ -246,7 +252,7 @@ impl SocksListener {
                 let auth = self.auth.clone();
                 let local_addr = self.local_addr;
                 let name = self.name.clone();
-                tokio::spawn(async move {
+                crate::listener::spawn_connection(&self.tunnel, InboundType::Socks5, async move {
                     let _ =
                         handle_socks_conn(stream, peer, local_addr, &name, auth.as_deref(), tunnel)
                             .await;
@@ -254,7 +260,7 @@ impl SocksListener {
             }
         };
         let udp = serve_socks_udp(self.udp, |_| Some((self.name.clone(), self.tunnel.clone())));
-        tokio::try_join!(tcp, udp).map(|_| ())
+        crate::listener::serve(async { tokio::try_join!(tcp, udp).map(|_| ()) }).await
     }
 }
 

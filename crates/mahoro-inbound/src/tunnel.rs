@@ -147,27 +147,32 @@ pub async fn serve_tcp(
     current: impl Fn() -> (Arc<Tunnel>, Arc<RawConfig>),
 ) -> io::Result<()> {
     let listen_address = listener.local_addr()?;
-    loop {
-        let (stream, peer) = listener.accept().await?;
-        let Ok(local) = stream.local_addr() else {
-            continue;
-        };
-        let Ok(metadata) = target.metadata(&stream, peer, local, listen_address) else {
-            continue;
-        };
-        let (tunnel, raw) = current();
-        if !matches!(target.destination, Destination::Fixed(_)) {
-            configure_accepted_tcp(
-                &stream,
-                raw.disable_keep_alive,
-                raw.keep_alive_idle,
-                raw.keep_alive_interval,
-            );
+    crate::listener::serve(async {
+        loop {
+            let (stream, peer) = listener.accept().await?;
+            let Ok(local) = stream.local_addr() else {
+                continue;
+            };
+            let Ok(metadata) = target.metadata(&stream, peer, local, listen_address) else {
+                continue;
+            };
+            let (tunnel, raw) = current();
+            if !matches!(target.destination, Destination::Fixed(_)) {
+                configure_accepted_tcp(
+                    &stream,
+                    raw.disable_keep_alive,
+                    raw.keep_alive_idle,
+                    raw.keep_alive_interval,
+                );
+            }
+            if let Some(permit) = tunnel.admit_forwarding(metadata.inbound_type) {
+                crate::listener::spawn(permit, async move {
+                    let _ = tunnel.handle_tcp(stream, metadata).await;
+                });
+            }
         }
-        tokio::spawn(async move {
-            let _ = tunnel.handle_tcp(stream, metadata).await;
-        });
-    }
+    })
+    .await
 }
 
 pub async fn serve_udp(

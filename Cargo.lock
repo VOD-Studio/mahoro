@@ -4418,6 +4418,7 @@ dependencies = [
  "sha2 0.11.3",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower-http",
  "tower-service",
  "url",
