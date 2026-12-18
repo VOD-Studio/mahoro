@@ -101,14 +101,17 @@ opt-level = 3
 opt-level = 3
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
 
-# Keep hot data-plane, rule-matching, DNS, TLS, QUIC, and crypto crates at opt-level = 3
-# while cold control-plane, config, CLI, firewall, and archive crates optimize for size.
+# Keep hot data-plane, rule-matching, DNS, TLS, QUIC, and crypto crates at opt-level = 3,
+# handshake/setup crates at opt-level = "s", and cold control-plane, config, VPN, firewall,
+# and archive crates at the workspace default opt-level = "z".
+[profile.release.package.mahoro-common]
+opt-level = 3
 [profile.release.package.mahoro-core]
 opt-level = 3
 [profile.release.package.mahoro-crypto]
@@ -116,15 +119,15 @@ opt-level = 3
 [profile.release.package.mahoro-dns]
 opt-level = 3
 [profile.release.package.mahoro-inbound]
-opt-level = 3
+opt-level = "s"
 [profile.release.package.mahoro-net]
 opt-level = 3
 [profile.release.package.mahoro-outbound]
-opt-level = 3
+opt-level = "s"
 [profile.release.package.mahoro-rules]
 opt-level = 3
 [profile.release.package.mahoro-tls]
-opt-level = 3
+opt-level = "s"
 [profile.release.package.mahoro-transport]
 opt-level = 3
 [profile.release.package.mahoro-tun]
@@ -173,6 +176,18 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.shaped-rustls]
 opt-level = 3
+[profile.release.package.tokio-rustls]
+opt-level = 3
+[profile.release.package.tokio-rustls-jls]
+opt-level = 3
+[profile.release.package.socket2]
+opt-level = 3
+[profile.release.package.futures-core]
+opt-level = 3
+[profile.release.package.futures-util]
+opt-level = 3
+[profile.release.package."parking_lot:0.12"]
+opt-level = 3
 [profile.release.package."hashbrown:0.17"]
 opt-level = 3
 [profile.release.package.dashmap]
@@ -191,42 +206,6 @@ opt-level = 3
 [profile.release.package.mahoro-cli]
 opt-level = 3
 strip = "symbols"
-
-# Cold controller API, config parser, cache DB, certificate, and archive crates.
-[profile.release.package.mahoro-api]
-opt-level = "z"
-[profile.release.package.redb]
-opt-level = "z"
-[profile.release.package.serde-saphyr]
-opt-level = "z"
-[profile.release.package.granit-parser]
-opt-level = "z"
-[profile.release.package.annotate-snippets]
-opt-level = "z"
-[profile.release.package.age]
-opt-level = "z"
-[profile.release.package.sevenz-rust2]
-opt-level = "z"
-[profile.release.package.zip]
-opt-level = "z"
-[profile.release.package.tar]
-opt-level = "z"
-[profile.release.package.x509-parser]
-opt-level = "z"
-[profile.release.package.rcgen]
-opt-level = "z"
-[profile.release.package.rsa]
-opt-level = "z"
-[profile.release.package.crypto-bigint]
-opt-level = "z"
-[profile.release.package.hpke]
-opt-level = "z"
-[profile.release.package.axum]
-opt-level = "z"
-[profile.release.package.axum-server]
-opt-level = "z"
-[profile.release.package.tower-http]
-opt-level = "z"
 
 [patch."https://github.com/easytier/easytier"]
 # Use zip 9 for the pinned Windows protoc bootstrap.
