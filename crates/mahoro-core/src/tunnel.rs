@@ -33,7 +33,7 @@ use mahoro_dns::resolver::{
 use mahoro_dns::upstream::{DnsDatagram, DnsIo, DnsStream, RESPECT_RULES_TAG, UpstreamRouter};
 use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_outbound::adapter::{
-    BoxFuture, DatagramSocket, DialContext, ProxyAdapter, ProxyDialer, ProxyInfo, ProxyType,
+    BoxFuture, DatagramSocket, DialContext, ProxyAdapter, ProxyInfo, ProxyType,
 };
 use mahoro_outbound::outbound::DirectAdapter;
 use mahoro_rules::rule::logic::SubRulesMap;
@@ -49,7 +49,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::cache::CacheStore;
 use crate::config::{ConfigError, RawConfig, ValidatedConfig};
-use crate::dial_proxy::RuntimeProxyDialer;
+use crate::dial_proxy::{RuntimeProxyDialer, runtime_log};
 use crate::dial_retry::DialRetry;
 use crate::dns_config::Geodata;
 use crate::geo_rules::GeoRuleLists;
@@ -944,9 +944,10 @@ impl Tunnel {
                     };
                     let force = std::mem::take(&mut stale_cache);
                     if force {
-                        tunnel.proxy_dialer.log(
+                        runtime_log!(
+                            tunnel.proxy_dialer,
                             LogLevel::Warning,
-                            format!("[Provider] {name} not updated for a long time, force refresh"),
+                            "[Provider] {name} not updated for a long time, force refresh",
                         );
                     }
                     let result = update(&tunnel, &provider).await;
@@ -1185,21 +1186,29 @@ impl Tunnel {
         metadata: &Metadata,
         error: &io::Error,
     ) {
-        let network = metadata.network.as_str().to_ascii_uppercase();
-        let proxy = route.adapter.name();
-        let rule = if route.rule_name.is_empty() {
-            String::new()
-        } else {
-            format!(" (match {}/{})", route.rule_name, route.rule_payload)
-        };
-        self.proxy_dialer.log(
-            LogLevel::Warning,
-            format!(
-                "[{network}] dial {proxy}{rule} {} --> {} error: {error}",
+        if route.rule_name.is_empty() {
+            runtime_log!(
+                self.proxy_dialer,
+                LogLevel::Warning,
+                "[{}] dial {} {} --> {} error: {error}",
+                metadata.network.as_str().to_ascii_uppercase(),
+                route.adapter.name(),
                 metadata.source_detail(),
-                metadata.remote_address(),
-            ),
-        );
+                metadata.remote_address()
+            );
+        } else {
+            runtime_log!(
+                self.proxy_dialer,
+                LogLevel::Warning,
+                "[{}] dial {} (match {}/{}) {} --> {} error: {error}",
+                metadata.network.as_str().to_ascii_uppercase(),
+                route.adapter.name(),
+                route.rule_name,
+                route.rule_payload,
+                metadata.source_detail(),
+                metadata.remote_address()
+            );
+        }
     }
 
     /// Dials a daemon-owned UDP service, optionally through a tracked named outbound.

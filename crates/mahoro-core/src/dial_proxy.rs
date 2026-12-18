@@ -77,9 +77,7 @@ impl ProxyDialer for RuntimeProxyDialer {
     }
 
     fn log(&self, level: LogLevel, message: String) {
-        if let Some(logs) = self.logs.get() {
-            let _ = logs.try_send((level, message));
-        }
+        self.log_formatted(level, "{}", || message);
     }
 
     fn track_tcp(&self, dial: TrackedStream, metadata: Metadata) -> BoxedStream {
@@ -145,7 +143,41 @@ impl ProxyDialer for RuntimeProxyDialer {
     }
 }
 
+// 模板和格式化参数在同一处定义。未安装日志出口时不构造字符串。
+macro_rules! runtime_log {
+    ($runtime:expr, $level:expr, $template:literal $(, $arg:expr)* $(,)?) => {
+        $runtime.log_formatted($level, $template, || format!($template $(, $arg)*))
+    };
+}
+
+pub(crate) use runtime_log;
+
 impl RuntimeProxyDialer {
+    pub(crate) fn log_formatted(
+        &self,
+        level: LogLevel,
+        template: &'static str,
+        render: impl FnOnce() -> String,
+    ) {
+        #[cfg(not(feature = "embed"))]
+        let _ = template;
+        if let Some(logs) = self.logs.get() {
+            let message = render();
+            #[cfg(feature = "embed")]
+            crate::logging::emit_log(level, template, &message);
+            let _ = logs.try_send((level, message));
+        } else {
+            #[cfg(feature = "embed")]
+            crate::logging::with_observer(level, |callback| {
+                callback(crate::logging::LogRecord {
+                    level,
+                    template,
+                    message: &render(),
+                });
+            });
+        }
+    }
+
     fn proxy(&self, name: &str) -> io::Result<Arc<dyn ProxyAdapter>> {
         self.proxies
             .read()

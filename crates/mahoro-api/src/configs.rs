@@ -240,7 +240,11 @@ async fn apply(state: Controller, change: ConfigChange) -> Result<StatusCode, Ap
         .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error))?;
     let level = state.runtime.current().raw.log_level;
     if matches!(level, LogLevel::Debug | LogLevel::Info) {
-        state.log(LogLevel::Info, "Configuration updated");
+        state.log_formatted(
+            LogLevel::Info,
+            "Configuration updated",
+            "Configuration updated".into(),
+        );
     }
     Ok(StatusCode::NO_CONTENT)
 }
