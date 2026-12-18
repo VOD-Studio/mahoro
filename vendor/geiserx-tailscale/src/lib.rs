@@ -203,6 +203,12 @@ pub use ts_runtime::{
     RegionLatency, RegistrationError, Status, StatusNode, TailnetStatus, TkaLogEntry,
     UdpSocketBinder, WhoIs,
 };
+#[cfg(feature = "network-monitor")]
+#[doc(inline)]
+pub use ts_runtime::{
+    DEBOUNCE_MAX_WAIT, DEBOUNCE_SETTLE, InterfaceAddr, InterfaceAddrSource, LinkChangeEvent,
+    LinkMonitor, LinkMonitorHandle, ManualLinkMonitor, ManualTrigger, debounce,
+};
 /// The interactive-login URL type returned by [`Device::pop_browser_url`].
 #[doc(inline)]
 pub use url::Url;
@@ -405,11 +411,22 @@ impl Device {
         let auth_key = auth_key.or_else(|| config.auth_key.clone());
         let auth_key = resolve_auth_key(config, auth_key).await?;
 
+        #[cfg(not(feature = "network-monitor"))]
         let rt = ts_runtime::Runtime::spawn_with_udp_binder(
             config.into(),
             auth_key,
             (&config.key_state).into(),
             config.udp_binder.clone(),
+        )
+        .await?;
+        #[cfg(feature = "network-monitor")]
+        let rt = ts_runtime::Runtime::spawn_with_network(
+            config.into(),
+            auth_key,
+            (&config.key_state).into(),
+            config.udp_binder.clone(),
+            config.link_monitor.clone(),
+            config.interface_addrs.clone(),
         )
         .await?;
         // In TUN transport mode there is no application netstack, so the runtime has no command

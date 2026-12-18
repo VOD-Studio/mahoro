@@ -98,6 +98,13 @@ pub use ts_control::{
 };
 pub use ts_dataplane::{CaptureHook, CapturePath};
 pub use ts_magicsock::{BoundUdpSocket, PacketSocket, UdpSocketBinder};
+#[cfg(feature = "network-monitor")]
+pub use ts_magicsock::{InterfaceAddr, InterfaceAddrSource};
+#[cfg(feature = "network-monitor")]
+pub use ts_netmon::{
+    DEBOUNCE_MAX_WAIT, DEBOUNCE_SETTLE, LinkChangeEvent, LinkMonitor, LinkMonitorHandle,
+    ManualLinkMonitor, ManualTrigger, debounce,
+};
 
 use crate::peer_tracker::PeerTracker;
 
@@ -200,14 +207,9 @@ pub struct Runtime {
     /// `feature/taildrop/delete.go` `fileDeleter`). `None` when no taildrop store is configured.
     /// Aborted on [`Drop`] so it cannot outlive the runtime (the `reauth_bridge` pattern).
     taildrop_reaper: Option<tokio::task::JoinHandle<()>>,
-    /// The opt-in OS network-link-change supervisor (`network-monitor` feature + the
-    /// `Config::network_monitor` flag). Retained so the actor — and thus the
-    /// `LinkMonitorHandle` it holds, which aborts the monitor's watcher task on drop — lives for the
-    /// device's life and is torn down when the runtime drops. `None` when the flag is off. Only
-    /// present when built with the `network-monitor` feature.
+    /// 设备独占监听任务和切网处理任务，销毁时一起取消。
     #[cfg(feature = "network-monitor")]
-    #[allow(dead_code)]
-    netmon_supervisor: Option<ActorRef<netmon::NetmonSupervisor>>,
+    netmon_supervisor: Option<netmon::NetmonSupervisor>,
     /// The NAT port mapper's client, when it runs, behind its release guard:
     /// [`graceful_shutdown`](Self::graceful_shutdown) closes it (bounded, deletes acknowledged),
     /// and dropping the guard, which every drop of the runtime does, sends one unacknowledged
@@ -288,6 +290,37 @@ impl Runtime {
         keys: ts_keys::NodeState,
         udp_binder: Option<Arc<dyn ts_magicsock::UdpSocketBinder>>,
     ) -> Result<Self, Error> {
+        Self::spawn_with_network(
+            config,
+            auth_key,
+            keys,
+            udp_binder,
+            #[cfg(feature = "network-monitor")]
+            None,
+            #[cfg(feature = "network-monitor")]
+            None,
+        )
+        .await
+    }
+
+    /// 使用设备专属的底层网络。仅启用 `network_monitor` 时订阅切网；地址快照独立生效。
+    pub async fn spawn_with_network(
+        config: ts_control::Config,
+        auth_key: Option<String>,
+        keys: ts_keys::NodeState,
+        udp_binder: Option<Arc<dyn UdpSocketBinder>>,
+        #[cfg(feature = "network-monitor")] link_monitor: Option<Arc<dyn LinkMonitor>>,
+        #[cfg(feature = "network-monitor")] interface_addrs: Option<InterfaceAddrSource>,
+    ) -> Result<Self, Error> {
+        #[cfg(not(feature = "network-monitor"))]
+        if config.network_monitor {
+            return Err(Error {
+                kind: ErrorKind::NetworkMonitorUnavailable,
+                target_actor: None,
+                message_ty: None,
+            });
+        }
+
         // The Tailnet-Lock chain's lease comes first, before any actor starts, so a start that
         // cannot own the profile replays no cached netmap and never reaches control (design F2a-3).
         let lease_error = |kind, e: &dyn core::fmt::Display| {
@@ -385,10 +418,25 @@ impl Runtime {
         security.watch(&multiderp);
         security.ready(&multiderp).await?;
 
+        // Device connection-state cell. Created here (not inside the actor) so the control runner's
+        // `on_start` can publish `Failed`/`NeedsLogin` and still return `Err` without the sender
+        // being tied to a `Self` that never gets constructed on a hard registration failure.
+        let (state_tx, state_rx) = watch::channel(DeviceState::Connecting);
+
         // Spawn the direct (disco) underlay manager before the route updater. Its `on_start`
         // binds the UDP socket and registers its transport synchronously, so by the time the
         // route updater asks it for the direct transport id it is guaranteed to be available.
-        let direct = DirectManager::spawn((env.clone(), dataplane.clone(), multiderp.clone()));
+        // 先订阅再绑定和读取首份快照；启动期间的切网留在队列里，等控制通道就绪再处理。
+        #[cfg(feature = "network-monitor")]
+        let subscription = netmon::Subscription::watch(&env, link_monitor)?;
+        let direct_env = env.clone();
+        #[cfg(feature = "network-monitor")]
+        let direct_env = {
+            let mut direct_env = direct_env;
+            direct_env.interface_addrs = interface_addrs.map(|source| (source, state_rx.clone()));
+            direct_env
+        };
+        let direct = DirectManager::spawn((direct_env, dataplane.clone(), multiderp.clone()));
         security.watch(&direct);
         security.ready(&direct).await?;
         #[cfg(feature = "portmapper")]
@@ -561,10 +609,6 @@ impl Runtime {
             }
         };
 
-        // Device connection-state cell. Created here (not inside the actor) so the control runner's
-        // `on_start` can publish `Failed`/`NeedsLogin` and still return `Err` without the sender
-        // being tied to a `Self` that never gets constructed on a hard registration failure.
-        let (state_tx, state_rx) = watch::channel(DeviceState::Connecting);
 
         // Seed the live advertised-route preference from the startup config before `config` moves
         // into the control runner, so the runtime setters compose against the configured baseline.
@@ -608,47 +652,8 @@ impl Runtime {
             crate::taildrop::spawn_partial_reaper(store.clone(), shutdown_tx.subscribe())
         });
 
-        // Opt-in OS network-link monitor (`Config::network_monitor`, default off). When enabled it
-        // spawns a `NetmonSupervisor` that, on a coalesced link change, asks the direct manager to
-        // rebind + re-probe and republishes `MeasureNow` for a re-netcheck — the auto-recovery a
-        // real `tailscaled` performs and the engine otherwise leaves to the embedder. When the flag
-        // is off this is a complete no-op: zero extra threads/sockets, byte-for-byte today's
-        // behavior. The manual `Device::rebind` path is unchanged either way.
-        //
-        // Feature gating is strict and never silent: with the `network-monitor` feature ON the
-        // supervisor (and its `ts_netmon` dep) compile in and spawn when the flag is set; with the
-        // feature OFF, setting the flag is a HARD error at spawn (mirrors the `TransportMode::Tun`
-        // without-`tun`-feature error above), so a build that cannot honor the request fails loudly
-        // rather than booting a node that silently won't auto-recover.
         #[cfg(feature = "network-monitor")]
-        let netmon_supervisor = if env.network_monitor {
-            // Slice (a): no OS event-source backend is wired yet (the Linux netlink / macOS
-            // PF_ROUTE backends are later slices), so the supervisor runs against a `NoopLinkMonitor`
-            // — it is live and correctly shaped (it will react the moment a real backend feeds it),
-            // it just never sees a synthetic/OS event in this build. Production end-to-end reaction
-            // is proven in the integration test via a `ManualLinkMonitor`.
-            let monitor: std::sync::Arc<dyn ts_netmon::LinkMonitor> =
-                std::sync::Arc::new(ts_netmon::NoopLinkMonitor);
-            Some(netmon::NetmonSupervisor::spawn(
-                netmon::NetmonSupervisorArgs {
-                    monitor,
-                    direct: direct.clone(),
-                    env: env.clone(),
-                },
-            ))
-        } else {
-            None
-        };
-
-        #[cfg(not(feature = "network-monitor"))]
-        if env.network_monitor {
-            // The flag is set but this build cannot honor it. Fail loudly (never a silent no-op).
-            return Err(Error {
-                kind: ErrorKind::NetworkMonitorUnavailable,
-                target_actor: None,
-                message_ty: None,
-            });
-        }
+        let netmon_supervisor = subscription.map(|s| s.start(direct.clone(), env.clone()));
 
         Ok(Self {
             control,
@@ -1647,6 +1652,8 @@ impl Runtime {
         // over its own LAN sockets (never the underlay socket). Its budget is at most 1 s and
         // never more than `timeout`, so the whole shutdown stays within `timeout`.
         async fn _shutdown_all(mut runtime: Runtime, timeout: Option<Duration>) {
+            #[cfg(feature = "network-monitor")]
+            drop(runtime.netmon_supervisor.take());
             #[cfg(feature = "portmapper")]
             runtime.portmap.close(timeout).await;
             #[cfg(not(feature = "portmapper"))]

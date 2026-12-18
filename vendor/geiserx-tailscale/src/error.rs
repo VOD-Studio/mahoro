@@ -104,6 +104,8 @@ pub enum InternalErrorKind {
     /// supervisor could not be started. Rebuild with the feature enabled, or leave
     /// `network_monitor` off and drive `Device::rebind` from your own link monitor.
     NetworkMonitorUnavailable,
+    /// 宿主提供的切网监听器未能订阅网络事件。
+    NetworkMonitorStart(std::io::ErrorKind),
     /// The requested resource (e.g. a Taildrop file) does not exist.
     NotFound,
     /// The resource already exists (e.g. a Taildrop transfer for the same file is in progress).
@@ -133,6 +135,9 @@ impl fmt::Display for InternalErrorKind {
                     f,
                     "network monitor requested but the `network-monitor` feature is disabled"
                 )
+            }
+            InternalErrorKind::NetworkMonitorStart(kind) => {
+                write!(f, "network monitor startup failed: {kind}")
             }
             InternalErrorKind::NotFound => write!(f, "resource not found"),
             InternalErrorKind::AlreadyExists => write!(f, "resource already exists"),
@@ -180,6 +185,9 @@ impl From<ts_runtime::Error> for Error {
             // The network monitor was requested but this build lacks the `network-monitor` feature.
             ts_runtime::ErrorKind::NetworkMonitorUnavailable => {
                 Error::Internal(InternalErrorKind::NetworkMonitorUnavailable)
+            }
+            ts_runtime::ErrorKind::NetworkMonitorStart(kind) => {
+                Error::Internal(InternalErrorKind::NetworkMonitorStart(kind))
             }
             ts_runtime::ErrorKind::ProfileBusy => Error::ProfileBusy,
         }

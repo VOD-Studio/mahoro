@@ -179,6 +179,9 @@ pub enum ErrorKind {
     /// [`TunUnavailable`](Self::TunUnavailable)).
     NetworkMonitorUnavailable,
 
+    /// 宿主网络订阅失败。仅传递错误类别，避免把宿主返回的敏感信息放进日志。
+    NetworkMonitorStart(std::io::ErrorKind),
+
     /// Another runtime held the configured profile directory's Tailnet-Lock chain
     /// ([`netmap_cache_dir`](ts_control::Config::netmap_cache_dir)) for the whole start-up wait:
     /// one runtime owns a directory at a time. Retry once the other runtime has stopped.
@@ -200,6 +203,7 @@ impl core::fmt::Display for ErrorKind {
                 f,
                 "network monitor requested but the `network-monitor` feature is not enabled"
             ),
+            Self::NetworkMonitorStart(kind) => write!(f, "network monitor startup failed: {kind}"),
             Self::ProfileBusy => write!(f, "the profile directory is held by another runtime"),
         }
     }

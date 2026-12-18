@@ -27,7 +27,10 @@ use kameo::{
     actor::ActorRef,
     message::{Context, Message},
 };
-use tokio::{sync::Mutex, task::JoinSet};
+use tokio::{
+    sync::{Mutex, Notify},
+    task::JoinSet,
+};
 use ts_capabilityversion::CapabilityVersion;
 use ts_keys::{DiscoPublicKey, NodePublicKey};
 use ts_magicsock::{
@@ -320,6 +323,8 @@ async fn bind_underlay_addr_with_binder(
 /// so no peer is ever upgraded off DERP and the real origin IP cannot leak.
 pub struct DirectManager {
     sock: Option<Arc<MagicSock>>,
+    /// 注入的快照可能在切网时失效，重绑后立即唤醒唯一的端点发布任务。
+    refresh_endpoints: Option<Arc<Notify>>,
     transport_id: Option<UnderlayTransportId>,
     peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
     /// Retained so the `RebindAndReprobe` handler can fetch the current v4 STUN servers
@@ -439,13 +444,18 @@ impl DirectManager {
     #[message]
     pub async fn rebind(&self) -> Result<(), ts_magicsock::Error> {
         match self.sock.as_ref() {
-            Some(sock) => {
-                let r = sock.rebind().await;
-                self.portmap_note_rebind(sock);
-                r
-            }
+            Some(sock) => self.rebind_socket(sock).await,
             None => Ok(()),
         }
+    }
+
+    async fn rebind_socket(&self, sock: &MagicSock) -> Result<(), ts_magicsock::Error> {
+        let result = sock.rebind().await;
+        self.portmap_note_rebind(sock);
+        if let Some(refresh) = &self.refresh_endpoints {
+            refresh.notify_one();
+        }
+        result
     }
 
     /// Re-bind the underlay socket AND immediately re-probe connectivity, atomically in the actor —
@@ -489,9 +499,7 @@ impl DirectManager {
         // 1. Swap the socket + reset stale local mapping (clears best paths, keeps candidates).
         //    The port mapping is invalidated (or, same network and port, re-installed) before
         //    anything else runs.
-        let rebound = sock.rebind().await;
-        self.portmap_note_rebind(sock);
-        rebound?;
+        self.rebind_socket(sock).await?;
 
         // 2. Re-ping candidates now on the new socket (every best is None post-rebind, so this
         //    re-pings every candidate of every active peer under the normal cadence gates; idle
@@ -528,6 +536,10 @@ impl DirectManager {
             // Inert / DERP-only: no socket to STUN from.
             return Ok(());
         };
+        if let Some(refresh) = &self.refresh_endpoints {
+            sock.invalidate_interface_addrs();
+            refresh.notify_one();
+        }
         self.stun_sweep_once(sock).await;
         // Go's `ReSTUN` re-runs endpoint determination, which asks the port mapper too.
         #[cfg(feature = "portmapper")]
@@ -1107,6 +1119,8 @@ fn stun_probe_window(
 /// is the leak-safe, parity-correct source for Tier 1.
 async fn run_advertiser<F, Fut>(
     sock: Arc<MagicSock>,
+    refresh: Option<Arc<Notify>>,
+    mut control: Option<tokio::sync::watch::Receiver<crate::DeviceState>>,
     mut port_map_rx: tokio::sync::watch::Receiver<Option<ts_control::PortMapFacets>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     publish: F,
@@ -1123,6 +1137,23 @@ async fn run_advertiser<F, Fut>(
         tokio::select! {
             _ = shutdown.changed() => break,
             _ = interval.tick() => {}
+            _ = async {
+                if let Some(signal) = &refresh {
+                    signal.notified().await;
+                }
+            }, if refresh.is_some() => {}
+            ready = async {
+                let state = control.as_mut().expect("control is present");
+                state.wait_for(|s| matches!(s, crate::DeviceState::Running)).await.is_ok()
+            }, if control.is_some() => {
+                // 控制端在注册完成后才订阅端点。此时即使地址没变，也要补发首份快照。
+                control = None;
+                if !ready {
+                    return;
+                }
+                sock.invalidate_interface_addrs();
+                last = None;
+            }
             r = port_map_rx.changed(), if port_map_open => {
                 // The driver is gone (port mapper off or stopped): keep the tick only.
                 port_map_open = r.is_ok();
@@ -1389,6 +1420,12 @@ impl kameo::Actor for DirectManager {
         (env, dataplane, multiderp): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
+        #[cfg(feature = "network-monitor")]
+        let (env, interface_addrs) = {
+            let mut env = env;
+            let interface_addrs = env.interface_addrs.take();
+            (env, interface_addrs)
+        };
         env.subscribe::<Arc<PeerState>>(&slf).await?;
         // The self node, for control's `debug-always-stun` knob — the only override on the periodic
         // sweep's idle stop. Peers arrive via `PeerState`; the cap map does not.
@@ -1454,11 +1491,10 @@ impl kameo::Actor for DirectManager {
         )
         .await
         {
-            Ok(sock) => Arc::new(
-                sock.with_enable_ipv6(env.enable_ipv6)
-                    .with_binding_verifier(binding_verifier)
-                    .with_peer_cap_version(peer_cap_version),
-            ),
+            Ok(sock) => sock
+                .with_enable_ipv6(env.enable_ipv6)
+                .with_binding_verifier(binding_verifier)
+                .with_peer_cap_version(peer_cap_version),
             Err(e) => {
                 tracing::error!(
                     error = %e,
@@ -1467,6 +1503,7 @@ impl kameo::Actor for DirectManager {
                 );
                 return Ok(Self {
                     sock: None,
+                    refresh_endpoints: None,
                     transport_id: None,
                     peer_db,
                     multiderp,
@@ -1479,6 +1516,19 @@ impl kameo::Actor for DirectManager {
                 });
             }
         };
+
+        #[cfg(feature = "network-monitor")]
+        let (sock, refresh_endpoints, control) = match interface_addrs {
+            Some((source, state)) => (
+                sock.with_interface_addrs(source),
+                Some(Arc::new(Notify::new())),
+                Some(state),
+            ),
+            None => (sock, None, None),
+        };
+        #[cfg(not(feature = "network-monitor"))]
+        let (refresh_endpoints, control) = (None::<Arc<Notify>>, None);
+        let sock = Arc::new(sock);
 
         let (transport_id, from_dataplane, to_dataplane) =
             dataplane.ask(NewUnderlayTransport).await?;
@@ -1500,6 +1550,8 @@ impl kameo::Actor for DirectManager {
         let advertiser_env = env.clone();
         tasks.spawn(run_advertiser(
             sock.clone(),
+            refresh_endpoints.clone(),
+            control,
             port_map_rx,
             env.shutdown.clone(),
             move |adv| {
@@ -1588,6 +1640,7 @@ impl kameo::Actor for DirectManager {
 
         Ok(Self {
             sock: Some(sock),
+            refresh_endpoints,
             transport_id: Some(transport_id),
             peer_db,
             multiderp: multiderp_for_field,
@@ -2913,12 +2966,19 @@ mod tests {
         let (pm_tx, pm_rx) = tokio::sync::watch::channel(None);
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(run_advertiser(sock.clone(), pm_rx, shutdown_rx, move |a| {
-            let out = out_tx.clone();
-            async move {
-                out.send(a).ok();
-            }
-        }));
+        let task = tokio::spawn(run_advertiser(
+            sock.clone(),
+            None,
+            None,
+            pm_rx,
+            shutdown_rx,
+            move |a| {
+                let out = out_tx.clone();
+                async move {
+                    out.send(a).ok();
+                }
+            },
+        ));
         let first = out_rx.recv().await.unwrap();
         assert_eq!(first.endpoints.len(), 1);
         assert_eq!(first.port_map, None);

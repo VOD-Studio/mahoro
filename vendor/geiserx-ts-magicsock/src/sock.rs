@@ -31,6 +31,12 @@ use crate::{
     underlay::{BoundUdpSocket, DirectPeerKey, UdpSocketBinder},
 };
 
+/// 端点定时器和对端探测只复用快照，不反复触发宿主网络查询。
+struct InjectedInterfaces {
+    source: crate::InterfaceAddrSource,
+    snapshot: Mutex<Option<Vec<IpAddr>>>,
+}
+
 /// Maximum UDP datagram we will read. Tailscale uses 1280-byte WireGuard MTU; round up for
 /// disco and headers.
 const RECV_BUF: usize = crate::receive_batch::BUFFER_LEN;
@@ -490,10 +496,8 @@ pub struct MagicSock {
     /// considered pingable — never the underlay bind or the exit egress path, both of which stay
     /// IPv4-only by their own gates.
     enable_ipv6: bool,
-    /// Where [`self_endpoints`](Self::self_endpoints) reads the host's interface addresses: to
-    /// expand a wildcard bind into the addresses peers can dial, and for the gated local IPv6
-    /// candidates. `getifaddrs` in production; tests inject a fixed list.
-    interface_addrs: crate::local_addrs::InterfaceAddrSource,
+    /// 仅未指定快照源时才允许用系统接口枚举地址。
+    interface_addrs: Option<InjectedInterfaces>,
     /// Whether this node sits behind a symmetric (endpoint-dependent-mapping) NAT, per netcheck's
     /// `MappingVariesByDestIP`. When `true`, [`self_endpoints`](Self::self_endpoints) additionally
     /// advertises a hard-NAT [`SelfEndpointType::Stun4LocalPort`] guess pairing a reflexive IPv4
@@ -679,7 +683,7 @@ impl MagicSock {
             warned_relay_addrs_all_refused: AtomicBool::new(false),
             pong_send_failures: Mutex::default(),
             enable_ipv6: false,
-            interface_addrs: Arc::new(crate::local_addrs::system_interface_addrs),
+            interface_addrs: None,
             symmetric_nat: AtomicBool::new(false),
             silent_disco: AtomicBool::new(false),
             only_tcp_443: AtomicBool::new(false),
@@ -862,6 +866,7 @@ impl MagicSock {
     /// in Go. Either way the error is returned so the caller can log/retry.
     pub async fn rebind(&self) -> Result<(), Error> {
         let _one_at_a_time = self.rebinding.lock().await;
+        self.invalidate_interface_addrs();
         // Re-bind the same local port so our advertised endpoint stays stable; fall back to an
         // ephemeral port if it can't be. Honor the IPv4-only-by-default invariant via the same
         // family choice `bind` uses.
@@ -970,18 +975,20 @@ impl MagicSock {
         self
     }
 
-    /// Test-only: read interface addresses from `source` instead of `getifaddrs`, so wildcard
-    /// expansion is deterministic.
-    #[cfg(test)]
-    pub(crate) fn with_interface_addrs(
-        mut self,
-        source: impl Fn() -> std::io::Result<Vec<crate::local_addrs::InterfaceAddr>>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        self.interface_addrs = Arc::new(source);
+    /// 首次确定端点和重绑后读取快照；空列表和错误都不回退到系统枚举。
+    pub fn with_interface_addrs(mut self, source: crate::InterfaceAddrSource) -> Self {
+        self.interface_addrs = Some(InjectedInterfaces {
+            source,
+            snapshot: Mutex::new(None),
+        });
         self
+    }
+
+    /// 下一次确定端点时重读宿主快照。重绑会自动失效，单独触发探测时由运行时调用。
+    pub fn invalidate_interface_addrs(&self) {
+        if let Some(injected) = &self.interface_addrs {
+            *lock(&injected.snapshot) = None;
+        }
     }
 
     /// Whether a peer-relay address is safe to send a host-sourced disco frame to. Also the filter
@@ -1169,9 +1176,8 @@ impl MagicSock {
     /// unspecified address (`0.0.0.0:port`, the runtime's default) offers the host's interface
     /// addresses on its port instead, selected as Go's `netmon.LocalAddresses` does (see
     /// `local_addresses`), because `0.0.0.0` names no host
-    /// a peer can send to. A dual-stack `[::]:port` bind drops its unspecified address and relies on
-    /// the IPv6 enumeration below: whether it also receives IPv4 depends on the platform's
-    /// `IPV6_V6ONLY` default.
+    /// a peer can send to.
+    /// `[::]:port` 只有在底层套接字明确支持双栈时才额外公布 IPv4。
     ///
     /// When `enable_ipv6` is set, the host's real global-unicast IPv6 interface addresses are also
     /// enumerated and advertised as [`SelfEndpointType::Local`] candidates (each paired with the
@@ -1197,78 +1203,39 @@ impl MagicSock {
         let mut locals = Vec::new();
 
         let local = self.local_addr().ok();
-        let wildcard = local.is_some_and(|l| l.ip().is_unspecified());
-
-        // Read the interfaces once, and only when something below needs them. On error, offer no
-        // interface-derived candidate: never the wildcard in its place. This diverges from Go,
-        // which aborts the whole endpoint update and keeps its previous set
-        // (magicsock.go:1412-1415, updateEndpoints 945-951); self_endpoints keeps no previous set,
-        // so the reflexive endpoints are still published and only the interface-derived
-        // candidates are missing until the next tick.
-        let ifaces = if wildcard || self.enable_ipv6 {
-            match (self.interface_addrs)() {
-                Ok(ifaces) => ifaces,
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "self_endpoints: interface enumeration failed; advertising no interface \
-                         addresses"
-                    );
-                    Vec::new()
-                }
-            }
-        } else {
-            Vec::new()
-        };
-
         if let Some(local) = local {
-            if !wildcard {
-                // Bound to one address: offer it, not the addresses of other interfaces (Go: "Do
-                // not offer addresses on other local interfaces"). The gated IPv6 enumeration
-                // below is separate and unchanged.
+            if !local.ip().is_unspecified() {
                 locals.push(local);
-            } else if local.is_ipv4() {
-                // Go `determineEndpoints` (`magicsock.go`, "localAddr.IP.IsUnspecified()"): one
-                // Local endpoint per interface address on the bound port. IPv4 only, because this
-                // socket cannot send IPv6.
-                for ip in crate::local_addrs::local_addresses(&ifaces) {
-                    if ip.is_ipv4() {
-                        locals.push(SocketAddr::new(ip, local.port()));
+            } else {
+                let load = |result: std::io::Result<Vec<crate::InterfaceAddr>>| match result {
+                    Ok(ifaces) => crate::local_addrs::local_addresses(&ifaces),
+                    Err(e) => {
+                        tracing::warn!(
+                            error = ?e.kind(),
+                            "self_endpoints: interface enumeration failed; advertising no interface addresses"
+                        );
+                        Vec::new()
+                    }
+                };
+                let mut cached;
+                let system;
+                let ips = if let Some(injected) = &self.interface_addrs {
+                    cached = lock(&injected.snapshot);
+                    cached.get_or_insert_with(|| load((injected.source)())).as_slice()
+                } else {
+                    system = load(crate::local_addrs::system_interface_addrs());
+                    &system
+                };
+                // IPv6 也走同一份过滤结果，不能把已断开的接口或其他隧道地址公布给对端。
+                let accepts_v4 = local.is_ipv4()
+                    || self.sock.borrow().as_ref().and_then(|s| s.as_os())
+                        .is_some_and(|s| matches!(socket2::SockRef::from(s).only_v6(), Ok(false)));
+                for &ip in ips {
+                    let addr = SocketAddr::new(ip, local.port());
+                    if (ip.is_ipv4() && accepts_v4) || (ip.is_ipv6() && self.is_pingable_candidate(&addr)) {
+                        locals.push(addr);
                     }
                 }
-            }
-        }
-
-        // Local IPv6 candidate enumeration (gated on `enable_ipv6`; default `false` ⇒ this whole
-        // block is skipped and the candidate set is byte-for-byte the prior IPv4-only behavior).
-        //
-        // A dual-stack `[::]:0` underlay bind has no dialable address of its own, so without this
-        // no usable local v6 candidate would ever be advertised and a direct v6 path could never
-        // form. STUN is v4-only here, so v6 reflexive addresses only ever arrive via peer pongs;
-        // this fills the local-candidate gap by advertising the host's real global-unicast IPv6
-        // interface addresses paired with the bound socket's port.
-        //
-        // Each enumerated v6 address is filtered through `is_pingable_candidate` (built into a
-        // `SocketAddr` on the local port), so only global unicast is advertised (rejects `::`,
-        // `::1`, ULA `fc00::/7`, link-local `fe80::/10`, multicast). A peer applying
-        // `is_learnable_candidate` accepts all of these.
-        //
-        // Fail-safe, not fail-closed: if interface enumeration errors we simply add no v6 locals
-        // (a missing v6 candidate only means v6 falls back to DERP relay, which is safe) — it must
-        // never block the v4 candidates already pushed above.
-        if self.enable_ipv6
-            && let Some(local) = local
-        {
-            let local_port = local.port();
-            for iface in &ifaces {
-                let IpAddr::V6(v6) = iface.ip else {
-                    continue;
-                };
-                let cand = SocketAddr::new(IpAddr::V6(v6), local_port);
-                if !self.is_pingable_candidate(&cand) {
-                    continue;
-                }
-                locals.push(cand);
             }
         }
 
@@ -9056,10 +9023,10 @@ mod tests {
             )
             .await
             .unwrap()
-            .with_interface_addrs(move || {
+            .with_interface_addrs(Arc::new(move || {
                 calls.fetch_add(1, Ordering::Relaxed);
                 ifaces.clone().map_err(std::io::Error::from)
-            })
+            }))
         }
         let host = || {
             vec![
@@ -9115,6 +9082,23 @@ mod tests {
             other => panic!("expected CallMeMaybe, got {other:?}"),
         }
 
+        let mut both = host();
+        both.push(iface("en7", "2001:db8:2::1", false));
+        both.push(iface("zt0", "2001:db8:3::1", true));
+        let sock = bind_with_ifaces("[::]:0", Ok(both), calls.clone())
+            .await
+            .with_enable_ipv6(true);
+        let port = sock.local_addr().unwrap().port();
+        let v6_only = socket2::SockRef::from(sock.sock.borrow().as_ref().unwrap().as_os().unwrap())
+            .only_v6()
+            .unwrap();
+        let mut expected = vec![SocketAddr::new("2001:db8:1::1".parse().unwrap(), port)];
+        if !v6_only {
+            expected.insert(0, SocketAddr::new("192.168.50.76".parse().unwrap(), port));
+        }
+        let offered: Vec<_> = sock.self_endpoints().into_iter().map(|e| e.addr).collect();
+        assert_eq!(offered, expected);
+
         // Only loopback and IPv4 link-local: Go's fallback offers the link-local address.
         let only_link_local = vec![
             iface("lo0", "127.0.0.1", true),
@@ -9128,6 +9112,9 @@ mod tests {
             [SocketAddr::new("169.254.10.20".parse().unwrap(), port)]
         );
 
+        let sock = bind_with_ifaces("0.0.0.0:0", Ok(Vec::new()), calls.clone()).await;
+        assert!(sock.self_endpoints().is_empty());
+
         // Enumeration failure: no local candidate, and still never the wildcard.
         let failed = Err(std::io::Error::other("getifaddrs failed"));
         let sock = bind_with_ifaces("0.0.0.0:0", failed, calls.clone()).await;
@@ -9140,6 +9127,46 @@ mod tests {
         let addrs: Vec<SocketAddr> = sock.self_endpoints().iter().map(|e| e.addr).collect();
         assert_eq!(addrs, [sock.local_addr().unwrap()]);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn injected_snapshot_is_event_driven_and_failure_withdraws_old_endpoints() {
+        use std::sync::atomic::AtomicUsize;
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        let sock = MagicSock::bind(
+            "0.0.0.0:0".parse().unwrap(),
+            DiscoPrivateKey::random(),
+            ts_keys::NodePrivateKey::random().public_key(),
+        )
+        .await
+        .unwrap()
+        .with_interface_addrs(Arc::new(move || {
+            match count.fetch_add(1, Ordering::Relaxed) {
+                1 => Err(std::io::ErrorKind::PermissionDenied.into()),
+                3 => Ok(Vec::new()),
+                _ => Ok(vec![crate::InterfaceAddr {
+                    name: "physical".into(),
+                    ip: "192.0.2.7".parse().unwrap(),
+                    prefix_len: 24,
+                    up: true,
+                    loopback_iface: false,
+                }]),
+            }
+        }));
+        for _ in 0..3 {
+            assert_eq!(sock.self_endpoints().len(), 1);
+        }
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        sock.rebind().await.unwrap();
+        assert!(sock.self_endpoints().is_empty());
+        assert!(sock.self_endpoints().is_empty());
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        sock.invalidate_interface_addrs();
+        assert_eq!(sock.self_endpoints().len(), 1);
+        sock.invalidate_interface_addrs();
+        assert!(sock.self_endpoints().is_empty());
     }
 
     #[tokio::test]

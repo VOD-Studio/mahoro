@@ -255,10 +255,17 @@ pub struct Config {
     /// `Device::rebind` path is always available regardless of this flag.
     ///
     /// Enabling it requires the crate to be built with the `network-monitor` feature; setting this
-    /// `true` without that feature is a hard error at device startup (never a silent no-op). In this
-    /// slice the monitor has no OS backend wired yet, so enabling it spawns the supervisor against a
-    /// no-op event source (the Linux/macOS backends land in later slices).
+    /// `true` without that feature is a hard error at device startup (never a silent no-op).
     pub network_monitor: bool,
+
+    /// 仅在 `network_monitor` 开启时订阅。未提供时可手动重绑，显式订阅失败会阻止设备启动。
+    /// 订阅归设备所有；若使用 `ManualLinkMonitor`，每台设备须创建独立实例。
+    #[cfg(feature = "network-monitor")]
+    pub link_monitor: Option<std::sync::Arc<dyn crate::LinkMonitor>>,
+
+    /// 取代系统网卡枚举，与是否自动监听切网无关。重绑或重新探测时更新快照，离线或读取失败清空地址。
+    #[cfg(feature = "network-monitor")]
+    pub interface_addrs: Option<crate::InterfaceAddrSource>,
 
     /// The fixed UDP port magicsock binds for WireGuard + disco, or `None` for an OS-chosen
     /// ephemeral port (Go `tailscaled --port`; Go's `ListenPort`). Defaults to `None`.
@@ -773,6 +780,10 @@ impl Default for Config {
             persistent_keepalive_interval: Some(ts_control::DEFAULT_PERSISTENT_KEEPALIVE),
             enable_ipv6: false,
             network_monitor: false,
+            #[cfg(feature = "network-monitor")]
+            link_monitor: None,
+            #[cfg(feature = "network-monitor")]
+            interface_addrs: None,
             wireguard_listen_port: None,
             disable_port_mapper: false,
             port_mapper: ts_control::PortMapperOptions::default(),

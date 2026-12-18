@@ -24,9 +24,8 @@
 //! even after the debouncer) cannot drive a rebind loop, yet a genuinely distinct second link change
 //! within the interval is still honored (bounded to [`MIN_REBIND_INTERVAL`] worst-case latency)
 //! rather than lost until the periodic pinger/STUN eventually catch up. The loop ends on
-//! `env.shutdown` (which wins over a pending deferred rebind), and the
-//! [`LinkMonitorHandle`](ts_netmon::LinkMonitorHandle) (held for the actor's life) aborts the
-//! monitor's watcher task on drop, so no monitor task outlives the device.
+//! `env.shutdown` (which wins over a pending deferred rebind).
+//! 运行时持有监听和处理任务的句柄，启动失败、取消或销毁设备时不遗留后台任务。
 //!
 //! [`RebindAndReprobe`]: crate::direct::RebindAndReprobe
 //! [`DirectManager`]: crate::direct::DirectManager
@@ -39,7 +38,7 @@ use kameo::{actor::ActorRef, message::Message};
 use ts_netmon::{LinkMonitor, LinkMonitorHandle};
 
 use crate::{
-    Env, Error,
+    Env,
     derp_latency::MeasureNow,
     direct::{DirectManager, RebindAndReprobe},
 };
@@ -54,70 +53,63 @@ use crate::{
 /// comfortably longer than a rebind+reprobe round-trip yet short enough that recovery stays prompt.
 const MIN_REBIND_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Supervises an OS link monitor and fires the engine's re-bind / re-probe / re-netcheck kicks on
-/// each coalesced link change. See the [module docs](self).
-pub struct NetmonSupervisor {
-    /// Held for the actor's life: its `Drop` aborts the monitor's watcher task (clean shutdown).
-    _handle: LinkMonitorHandle,
+/// 先取得平台订阅，避免首次绑定到开始处理事件之间丢失切网通知。
+pub(super) struct Subscription {
+    monitor: Arc<dyn LinkMonitor>,
+    watcher: LinkMonitorHandle,
+    events: tokio::sync::mpsc::Receiver<ts_netmon::LinkChangeEvent>,
 }
 
-/// Construction args: the link monitor to watch, the direct manager to drive, and the env (bus +
-/// shutdown).
-pub struct NetmonSupervisorArgs {
-    /// The OS (or, in this slice, synthetic / no-op) link-change source.
-    pub monitor: Arc<dyn LinkMonitor>,
-    /// The direct underlay manager — `ask`ed [`RebindAndReprobe`] on each event.
-    pub direct: ActorRef<DirectManager>,
-    /// Bus + shutdown signal. `MeasureNow` is published here; the loop exits when `shutdown` flips.
-    pub env: Env,
+/// 平台可把注销逻辑放在监听任务或监视器的析构里，两者的生命周期都覆盖整个设备。
+pub(super) struct NetmonSupervisor {
+    _reaction: LinkMonitorHandle,
+    _watcher: LinkMonitorHandle,
+    _monitor: Arc<dyn LinkMonitor>,
 }
 
-impl kameo::Actor for NetmonSupervisor {
-    type Args = NetmonSupervisorArgs;
-    type Error = Error;
-
-    async fn on_start(args: Self::Args, _slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        let NetmonSupervisorArgs {
-            monitor,
-            direct,
-            env,
-        } = args;
-
-        // Start the monitor's watcher, wired to the runtime shutdown signal. A failure to start the
-        // OS watcher (e.g. a route/netlink socket could not be opened) is non-fatal: log and run a
-        // never-yielding loop so the actor still exists (and tears down cleanly on shutdown) rather
-        // than failing the whole device for an opt-in convenience.
-        let (mut events, handle) = match monitor.watch(env.shutdown.clone()) {
-            Ok(pair) => pair,
-            Err(e) => {
-                tracing::error!(error = %e, "network monitor failed to start; link-change auto-rebind disabled");
-                // A no-op monitor's watch is infallible, but a real OS backend's may fail; keep the
-                // actor alive with a closed event stream so its lifecycle matches the others.
-                let (mut events, handle) = ts_netmon::NoopLinkMonitor
-                    .watch(env.shutdown.clone())
-                    .expect("noop monitor watch is infallible");
-                let loop_env = env.clone();
-                tokio::spawn(async move {
-                    run(&mut events, &direct, &loop_env).await;
-                });
-                return Ok(Self { _handle: handle });
-            }
+impl Subscription {
+    pub(super) fn watch(
+        env: &Env,
+        monitor: Option<Arc<dyn LinkMonitor>>,
+    ) -> Result<Option<Self>, crate::Error> {
+        let Some(monitor) = monitor else {
+            return Ok(None);
         };
+        if !env.network_monitor || *env.shutdown.borrow() {
+            return Ok(None);
+        }
+        let (events, watcher) = monitor
+            .watch(env.shutdown.clone())
+            .map_err(|e| crate::Error {
+                kind: crate::ErrorKind::NetworkMonitorStart(e.kind()),
+                target_actor: None,
+                message_ty: None,
+            })?;
+        Ok(Some(Self {
+            monitor,
+            watcher,
+            events,
+        }))
+    }
 
-        tracing::debug!("network-monitor supervisor running");
-
-        // The reaction loop runs detached; it observes `env.shutdown` and ends when the event
-        // stream closes (handle dropped on actor stop) or shutdown flips. `direct`/`env` are moved
-        // in; the handle stays on `Self` so dropping the actor aborts the watcher.
-        tokio::spawn(async move {
+    pub(super) fn start(self, direct: ActorRef<DirectManager>, env: Env) -> NetmonSupervisor {
+        let Self {
+            monitor,
+            watcher,
+            mut events,
+        } = self;
+        let reaction = tokio::spawn(async move {
             run(&mut events, &direct, &env).await;
         });
-
-        Ok(Self { _handle: handle })
+        NetmonSupervisor {
+            _reaction: LinkMonitorHandle::new(reaction),
+            _watcher: watcher,
+            _monitor: monitor,
+        }
     }
 }
 
-/// The reaction loop, factored out of `on_start` so the success and watch-failure paths share it.
+/// 设备就绪后顺序处理切网事件。
 ///
 /// For each coalesced event: if within [`MIN_REBIND_INTERVAL`] of the last completed rebind, mark a
 /// deferred rebind (coalescing further within-interval events into it) rather than reacting now;
@@ -169,16 +161,12 @@ async fn run<A>(
     tokio::pin!(timer);
     timer.as_mut().await; // consume the initial immediate expiry so idle truly waits.
 
-    loop {
+    while !*shutdown.borrow() {
         tokio::select! {
             // Bias toward shutdown so a flip wins even over a pending deferred rebind.
             biased;
 
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    break;
-                }
-            }
+            _ = shutdown.changed() => break,
 
             event = events.recv() => {
                 match event {
@@ -237,10 +225,11 @@ mod tests {
         actor::Spawn,
         message::{Context, Message},
     };
-    use tokio::sync::watch;
+    use tokio::sync::{mpsc, watch};
     use ts_netmon::ManualLinkMonitor;
 
     use super::*;
+    use crate::{DeviceState, Error, direct::EndpointAdvertisement};
 
     /// Build a minimal `Env` for the supervisor tests (only the bus + shutdown matter here).
     fn test_env(shutdown_rx: watch::Receiver<bool>) -> Env {
@@ -505,12 +494,152 @@ mod tests {
             .expect("loop task joins");
     }
 
-    /// End-to-end through the REAL `NetmonSupervisor` actor and a REAL `ManualLinkMonitor`, driving
-    /// a REAL `DirectManager` (full underlay stack: dataplane + multiderp + direct). Fires ONE
-    /// synthetic link event and asserts the reaction actually happened: the underlay socket is
-    /// rebound AND a `MeasureNow`-driven re-measure path is exercised (the supervisor publishes
-    /// `MeasureNow` on the bus). This proves the whole slice-(a) pipeline with no OS code — the
-    /// manual monitor stands in for the (later-slice) OS backend.
+    struct PlatformMonitor(mpsc::UnboundedSender<mpsc::Sender<()>>);
+
+    impl LinkMonitor for PlatformMonitor {
+        fn watch(
+            &self,
+            shutdown: watch::Receiver<bool>,
+        ) -> std::io::Result<(mpsc::Receiver<crate::LinkChangeEvent>, LinkMonitorHandle)> {
+            let (raw_tx, raw_rx) = mpsc::channel(1);
+            self.0.send(raw_tx).unwrap();
+            let (tx, rx) = mpsc::channel(1);
+            let task = tokio::spawn(crate::debounce(
+                raw_rx,
+                tx,
+                crate::DEBOUNCE_SETTLE,
+                crate::DEBOUNCE_MAX_WAIT,
+                shutdown,
+            ));
+            Ok((rx, LinkMonitorHandle::new(task)))
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_monitor_is_not_consumed_and_cancelled_start_releases_it() {
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let mut env = test_env(sd_rx);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let monitor = Arc::new(PlatformMonitor(tx));
+        env.network_monitor = false;
+        assert!(matches!(
+            Subscription::watch(&env, Some(monitor.clone())),
+            Ok(None)
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        env.network_monitor = true;
+        let subscription = Subscription::watch(&env, Some(monitor)).unwrap().unwrap();
+        let trigger = rx.try_recv().unwrap();
+        trigger.try_send(()).unwrap();
+        drop(subscription);
+        tokio::time::timeout(Duration::from_secs(1), trigger.closed())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn runtime_drop_stops_only_its_own_platform_watch() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let monitor = Arc::new(PlatformMonitor(tx));
+        let start = async || {
+            let config = ts_control::Config {
+                server_url: server_url.parse().unwrap(),
+                network_monitor: true,
+                disable_port_mapper: true,
+                ..Default::default()
+            };
+            crate::Runtime::spawn_with_network(
+                config,
+                None,
+                ts_keys::NodeState::generate(),
+                None,
+                Some(monitor.clone()),
+                Some(Arc::new(|| Ok(Vec::new()))),
+            )
+            .await
+            .unwrap()
+        };
+        let first = start().await;
+        let first_trigger = rx.try_recv().unwrap();
+        let second = start().await;
+        let second_trigger = rx.try_recv().unwrap();
+        first_trigger.try_send(()).unwrap();
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(1), first_trigger.closed())
+            .await
+            .unwrap();
+        second_trigger.try_send(()).unwrap();
+        drop(second);
+        tokio::time::timeout(Duration::from_secs(1), second_trigger.closed())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_subscription_prevents_runtime_startup() {
+        let (_shutdown, rx) = watch::channel(false);
+        let (monitor, _trigger) = ManualLinkMonitor::new();
+        let _active = monitor.watch(rx).unwrap();
+        let config = ts_control::Config {
+            server_url: "http://127.0.0.1:0".parse().unwrap(),
+            network_monitor: true,
+            disable_port_mapper: true,
+            ..Default::default()
+        };
+        let result = crate::Runtime::spawn_with_network(
+            config,
+            None,
+            ts_keys::NodeState::generate(),
+            None,
+            Some(Arc::new(monitor)),
+            None,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(Error {
+                kind: crate::ErrorKind::NetworkMonitorStart(std::io::ErrorKind::AlreadyExists),
+                ..
+            })
+        ));
+    }
+
+    struct EndpointTap(mpsc::UnboundedSender<EndpointAdvertisement>);
+
+    impl kameo::Actor for EndpointTap {
+        type Args = mpsc::UnboundedSender<EndpointAdvertisement>;
+        type Error = Error;
+
+        async fn on_start(tx: Self::Args, _: ActorRef<Self>) -> Result<Self, Self::Error> {
+            Ok(Self(tx))
+        }
+    }
+
+    impl Message<EndpointAdvertisement> for EndpointTap {
+        type Reply = ();
+
+        async fn handle(&mut self, adv: EndpointAdvertisement, _: &mut Context<Self, Self::Reply>) {
+            self.0.send(adv).unwrap();
+        }
+    }
+
+    async fn next_endpoint(
+        rx: &mut mpsc::UnboundedReceiver<EndpointAdvertisement>,
+    ) -> std::net::IpAddr {
+        let adv = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(adv.endpoints.len(), 1);
+        adv.endpoints[0].addr.ip()
+    }
+
+    /// 在启动期间切网，设备就绪后应重绑、重读物理网卡地址并重新测量。
     ///
     /// A rebind is a NEW socket on the SAME port, as Go's `Rebind` (`rebind(keepCurrentPort)`,
     /// `wgengine/magicsock/magicsock.go:3840-3846`) followed by `ReSTUN`
@@ -525,7 +654,30 @@ mod tests {
     #[tokio::test]
     async fn supervisor_reacts_end_to_end_with_manual_monitor() {
         let (_sd_tx, sd_rx) = watch::channel(false);
-        let env = test_env(sd_rx);
+        let mut env = test_env(sd_rx);
+        let (monitor, trigger) = ManualLinkMonitor::with_settle(Duration::from_millis(50));
+        let subscription = Subscription::watch(&env, Some(Arc::new(monitor)))
+            .unwrap()
+            .unwrap();
+        let (ip_tx, ip_rx) = watch::channel("192.0.2.8".parse::<std::net::IpAddr>().unwrap());
+        let (state_tx, state_rx) = watch::channel(DeviceState::Connecting);
+        env.interface_addrs = Some((
+            Arc::new(move || {
+                Ok(vec![crate::InterfaceAddr {
+                    name: "physical".into(),
+                    ip: *ip_rx.borrow(),
+                    prefix_len: 24,
+                    up: true,
+                    loopback_iface: false,
+                }])
+            }),
+            state_rx,
+        ));
+        let (tx, mut endpoints) = mpsc::unbounded_channel();
+        let endpoint_tap = EndpointTap::spawn(tx);
+        env.subscribe::<EndpointAdvertisement>(&endpoint_tap)
+            .await
+            .unwrap();
 
         // Stand up the real underlay stack the supervisor drives.
         let dataplane = crate::dataplane::DataplaneActor::spawn(env.clone());
@@ -548,6 +700,10 @@ mod tests {
             .local_addr()
             .expect("bound socket has a local addr")
             .port();
+
+        assert_eq!(next_endpoint(&mut endpoints).await, *ip_tx.borrow());
+        state_tx.send_replace(DeviceState::Running);
+        assert_eq!(next_endpoint(&mut endpoints).await, *ip_tx.borrow());
 
         // A STUN sink on loopback that never answers, so a request to it stays in flight until the
         // rebind drops it. The request also shows which port the underlay socket sends from.
@@ -583,20 +739,9 @@ mod tests {
         let tap = MeasureNowTap::spawn(measures.clone());
         env.subscribe::<MeasureNow>(&tap).await.unwrap();
 
-        // The REAL supervisor actor + a REAL manual monitor (short settle for a quick test).
-        let (monitor, trigger) = ManualLinkMonitor::with_settle(Duration::from_millis(50));
-        let monitor: Arc<dyn ts_netmon::LinkMonitor> = Arc::new(monitor);
-        let _supervisor = NetmonSupervisor::spawn(NetmonSupervisorArgs {
-            monitor,
-            direct: direct.clone(),
-            env: env.clone(),
-        });
-
-        // Fire ONE synthetic link change (a small burst → one coalesced event).
-        for _ in 0..4 {
-            assert!(trigger.trigger());
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        ip_tx.send_replace("198.51.100.9".parse().unwrap());
+        assert!(trigger.trigger());
+        let supervisor = subscription.start(direct.clone(), env.clone());
 
         // The re-netcheck kick must reach the bus exactly once.
         wait_until(&measures, 1, "MeasureNow published end-to-end").await;
@@ -607,6 +752,7 @@ mod tests {
             .await
             .expect("direct manager up");
         let sock_after = sock_after.expect("the underlay socket must still be bound (not inert)");
+        assert_eq!(next_endpoint(&mut endpoints).await, *ip_tx.borrow());
         let port_after = sock_after
             .local_addr()
             .expect("bound socket has a local addr")
@@ -639,6 +785,6 @@ mod tests {
             "exactly one MeasureNow for one coalesced link event"
         );
 
-        drop(trigger);
+        drop(supervisor);
     }
 }

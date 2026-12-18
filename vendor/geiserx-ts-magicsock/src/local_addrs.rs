@@ -9,26 +9,24 @@
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::{collections::HashMap, io, sync::Arc};
 
-/// One address assigned to a host interface: the parts of a `getifaddrs` entry that
-/// [`local_addresses`] needs, in a form a test can build.
+/// 供直连端点发现使用的一条物理网卡地址。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct InterfaceAddr {
+pub struct InterfaceAddr {
     /// The interface name, e.g. `en0`.
-    pub(crate) name: String,
+    pub name: String,
     /// The address assigned to the interface.
-    pub(crate) ip: IpAddr,
+    pub ip: IpAddr,
     /// The address's prefix length.
-    pub(crate) prefix_len: u8,
+    pub prefix_len: u8,
     /// Whether the interface is administratively up (Go: `net.FlagUp`).
-    pub(crate) up: bool,
+    pub up: bool,
     /// Whether the interface is a loopback interface (Go: `net.FlagLoopback`), whatever the
     /// class of this address.
-    pub(crate) loopback_iface: bool,
+    pub loopback_iface: bool,
 }
 
-/// Where [`MagicSock`](crate::MagicSock) reads the host's interface addresses. Production reads
-/// `getifaddrs` ([`system_interface_addrs`]); tests inject a fixed list.
-pub(crate) type InterfaceAddrSource = Arc<dyn Fn() -> io::Result<Vec<InterfaceAddr>> + Send + Sync>;
+/// 读取当前地址快照。可被多个异步任务同步调用，不应阻塞；离线时返回空列表。
+pub type InterfaceAddrSource = Arc<dyn Fn() -> io::Result<Vec<InterfaceAddr>> + Send + Sync>;
 
 /// The host's interface addresses, from `getifaddrs`.
 ///

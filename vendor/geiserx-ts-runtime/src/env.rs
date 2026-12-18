@@ -439,6 +439,13 @@ pub struct Env {
     /// when binding magicsock's underlay UDP socket.
     pub udp_binder: Option<Arc<dyn ts_magicsock::UdpSocketBinder>>,
 
+    /// 只随直连管理器的启动参数传递，不随控制配置持久化。
+    #[cfg(feature = "network-monitor")]
+    pub interface_addrs: Option<(
+        ts_magicsock::InterfaceAddrSource,
+        watch::Receiver<crate::DeviceState>,
+    )>,
+
     /// Whether the runtime is shutdown.
     ///
     /// This is provided so that actors can check whether a message send has failed because
@@ -584,6 +591,8 @@ impl Env {
             peer_activity: crate::dataplane::PeerActivity::default(),
             net_underlay: ts_control::NetUnderlay::default(),
             udp_binder: None,
+            #[cfg(feature = "network-monitor")]
+            interface_addrs: None,
         };
 
         (
