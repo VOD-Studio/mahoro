@@ -16,6 +16,11 @@ use crate::geodata::router::{
     MphDomainMatcher, NotDomainMatcher, NotIpMatcher, RouterError, SuccinctDomainMatcher,
 };
 
+#[cfg(feature = "embed")]
+mod validation;
+#[cfg(feature = "embed")]
+pub use validation::{validate_geoip, validate_geosite};
+
 /// Geodata loader strategy (`geodata-loader: standard | memconservative`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LoaderKind {

@@ -90,6 +90,14 @@ impl IpReader {
         Ok(Self { reader, kind })
     }
 
+    /// 校验待安装的国家库，成功后直接复用这个 reader。
+    #[cfg(feature = "embed")]
+    pub fn from_candidate(bytes: Vec<u8>) -> Result<Self, String> {
+        let candidate = Self::from_bytes(bytes).map_err(|e| e.to_string())?;
+        verify_candidate(&candidate.reader)?;
+        Ok(candidate)
+    }
+
     /// Returns the detected MMDB schema kind.
     #[must_use]
     pub const fn database_kind(&self) -> GeoIpDatabaseKind {
@@ -152,6 +160,20 @@ impl AsnReader {
         Ok(Self { reader })
     }
 
+    /// 只接受查询路径能识别的 ASN 数据库。
+    #[cfg(feature = "embed")]
+    pub fn from_candidate(bytes: Vec<u8>) -> Result<Self, String> {
+        let candidate = Self::from_bytes(bytes).map_err(|e| e.to_string())?;
+        if !matches!(
+            candidate.reader.metadata().database_type.as_str(),
+            "GeoLite2-ASN" | "DBIP-ASN-Lite (compat=GeoLite2-ASN)" | "ipinfo generic_asn_free.mmdb"
+        ) {
+            return Err("unsupported ASN database type".into());
+        }
+        verify_candidate(&candidate.reader)?;
+        Ok(candidate)
+    }
+
     /// Looks up `(asn_number, organization_name)` for `ip` (`ASNReader.LookupASN`).
     #[must_use]
     pub fn lookup_asn(&self, ip: IpAddr) -> (String, String) {
@@ -182,6 +204,43 @@ impl AsnReader {
             _ => (String::new(), String::new()),
         }
     }
+}
+
+#[cfg(feature = "embed")]
+fn verify_candidate(reader: &Reader<Vec<u8>>) -> Result<(), String> {
+    let meta = reader.metadata();
+    // Reader 已检查主版本、节点数、地址族、记录宽度和搜索树边界。
+    if meta.binary_format_minor_version != 0 || meta.database_type.trim().is_empty() {
+        return Err("invalid MMDB metadata".into());
+    }
+    if !meta.description.is_empty() {
+        return reader.verify().map_err(|e| e.to_string());
+    }
+
+    // Meta-geoip0 等社区库的 description 为空，verify 会在遍历搜索树之前拒绝。
+    // 沿用 verify 的遍历上限和跳过别名策略，逐项检查非空记录，不展开成对象树。
+    let options = maxminddb::WithinOptions::default().include_networks_without_data();
+    let networks = reader.networks(options).map_err(|e| e.to_string())?;
+    let limit = (meta.node_count as usize).saturating_mul(3);
+    let mut last = None;
+    for (index, result) in networks.enumerate() {
+        if index >= limit {
+            return Err("invalid MMDB search tree".into());
+        }
+        let lookup = result.map_err(|e| e.to_string())?;
+        if let Some(offset) = lookup.offset()
+            && last != Some(offset)
+        {
+            lookup
+                .decode::<serde::de::IgnoredAny>()
+                .map_err(|e| e.to_string())?;
+            last = Some(offset);
+        }
+    }
+    if last.is_none() {
+        return Err("empty MMDB database".into());
+    }
+    Ok(())
 }
 
 /// Validates whether `path` points to a readable MaxMind DB file (`mmdb.Verify`).
