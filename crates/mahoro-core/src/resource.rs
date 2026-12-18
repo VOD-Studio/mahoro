@@ -161,6 +161,10 @@ impl ResourceFile {
     }
 
     pub(crate) fn geodata(home: &Path, path: &Path) -> Result<Self, String> {
+        #[cfg(feature = "embed")]
+        if home.join(path).is_symlink() {
+            return Err("geodata target is a symbolic link".into());
+        }
         Ok(Self {
             path: SafePath::new(home, path)?,
             #[cfg(unix)]

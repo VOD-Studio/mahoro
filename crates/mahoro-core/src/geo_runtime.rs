@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
+use mahoro_rules::mmdb::{AsnReader, IpReader};
 use mahoro_rules::provider::ProviderRules;
 
 use crate::config::RawConfig;
@@ -9,8 +10,58 @@ use crate::dns_config::{Geodata, GeodataSettings, required_geodata};
 use crate::geo_rules::{AsnRules, GeoIpRules, GeoRuleLists, GeoSiteRules};
 use crate::tunnel::Tunnel;
 
+pub(crate) enum GeoContent {
+    GeoIp,
+    GeoSite,
+    Mmdb(Arc<IpReader>),
+    Asn(Arc<AsnReader>),
+}
+
+#[cfg(feature = "embed")]
+pub(crate) const MAX_GEO_BYTES: usize = 64 * 1024 * 1024;
+
+#[cfg(feature = "embed")]
+impl GeoContent {
+    pub(crate) fn validate(
+        kind: Geodata,
+        bytes: std::borrow::Cow<'_, [u8]>,
+    ) -> Result<Self, String> {
+        use mahoro_rules::geodata::loader::{validate_geoip, validate_geosite};
+
+        if bytes.is_empty() || bytes.len() > MAX_GEO_BYTES {
+            return Err("invalid geodata size".into());
+        }
+        match kind {
+            Geodata::GeoIp => {
+                validate_geoip(&bytes).map_err(|e| e.to_string())?;
+                Ok(Self::GeoIp)
+            }
+            Geodata::GeoSite => {
+                validate_geosite(&bytes).map_err(|e| e.to_string())?;
+                Ok(Self::GeoSite)
+            }
+            Geodata::Mmdb => Ok(Self::Mmdb(Arc::new(IpReader::from_candidate(
+                bytes.into_owned(),
+            )?))),
+            Geodata::Asn => Ok(Self::Asn(Arc::new(AsnReader::from_candidate(
+                bytes.into_owned(),
+            )?))),
+        }
+    }
+}
+
+/// 已校验且已落盘的候选；丢弃会清理临时文件，并释放同目录同资源的更新锁。
+#[cfg(feature = "embed")]
+#[must_use]
+pub struct GeoCandidate {
+    owner: Weak<GeoRuntime>,
+    file: crate::resource::StagedFile,
+    content: GeoContent,
+    _lock: tokio::sync::OwnedMutexGuard<()>,
+}
+
 /// The configured databases and matcher caches shared by routing, DNS and rule providers.
-pub(crate) struct GeoRuntime {
+pub struct GeoRuntime {
     pub(crate) sites: Arc<GeoSiteRules>,
     pub(crate) ips: Arc<GeoIpRules>,
     pub(crate) asns: AsnRules,
@@ -57,6 +108,54 @@ impl GeoRuntime {
             .fetch_or(previous.used.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
+    /// 在后台校验并暂存，尚不改变文件或查询结果。同一资源的下一次准备会等到提交或取消。
+    #[cfg(feature = "embed")]
+    pub async fn prepare_update(
+        self: &Arc<Self>,
+        kind: Geodata,
+        bytes: Vec<u8>,
+    ) -> Result<GeoCandidate, String> {
+        if bytes.is_empty() || bytes.len() > MAX_GEO_BYTES {
+            return Err("invalid geodata size".into());
+        }
+        let lock = kind.lock(&self.home).await;
+        let runtime = self.clone();
+        tokio::task::spawn_blocking(move || {
+            // 沿用规则绑定的文件名，避免暂时缺失的大小写别名被替换成另一个文件。
+            let path = match (kind, runtime.ips.as_ref()) {
+                (Geodata::GeoSite, _) => &runtime.sites.path,
+                (Geodata::Asn, _) => &runtime.asns.path,
+                (Geodata::GeoIp, GeoIpRules::Dat { path, .. })
+                | (Geodata::Mmdb, GeoIpRules::Mmdb { path, .. }) => path,
+                _ => &kind.path(&runtime.home),
+            };
+            let name = path.file_name().ok_or("missing geodata filename")?;
+            let target = crate::resource::ResourceFile::geodata(&runtime.home, Path::new(name))?;
+            // 文件先写到同目录临时路径，随后将原缓冲区直接移交给 MMDB reader。
+            let file = target.stage(&bytes)?;
+            let content = GeoContent::validate(kind, bytes.into())?;
+            Ok(GeoCandidate {
+                owner: Arc::downgrade(&runtime),
+                file,
+                content,
+                _lock: lock,
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    /// 宿主在提交边界从当前隧道取回运行时，避免热切换后安装上一代的候选。
+    #[cfg(feature = "embed")]
+    pub fn install(&self, candidate: GeoCandidate) -> Result<(), String> {
+        if !std::ptr::eq(self, candidate.owner.as_ptr()) {
+            return Err("geodata candidate belongs to another runtime".into());
+        }
+        candidate.file.commit()?;
+        self.publish(candidate.content);
+        Ok(())
+    }
+
     pub(crate) async fn update(self: &Arc<Self>, tunnel: &Arc<Tunnel>) -> Result<(), String> {
         let usage = self.used.load(Ordering::Relaxed);
         let mut updates = tokio::task::JoinSet::new();
@@ -68,8 +167,8 @@ impl GeoRuntime {
             let tunnel = tunnel.clone();
             updates.spawn(async move {
                 let _file = kind.lock(&geo.home).await;
-                if kind.update(&geo.settings, &geo.home, &tunnel).await? {
-                    geo.invalidate(kind);
+                if let Some(content) = kind.update(&geo.settings, &geo.home, &tunnel).await? {
+                    geo.publish(content);
                 }
                 Ok::<(), String>(())
             });
@@ -115,8 +214,8 @@ impl GeoRuntime {
                 .ensure_available(&self.settings, &self.home, tunnel.as_ref())
                 .await
             {
-                Ok(true) => self.invalidate(kind),
-                Ok(false) => (),
+                Ok(Some(content)) => self.publish(content),
+                Ok(None) => (),
                 Err(error) => {
                     eprintln!("load geodata for rule provider {name}: {error}");
                     unavailable |= kind.usage_flag();
@@ -175,11 +274,12 @@ impl GeoRuntime {
         [self.ip_database, Geodata::Asn, Geodata::GeoSite].into_iter()
     }
 
-    fn invalidate(&self, kind: Geodata) {
-        match kind {
-            Geodata::GeoIp | Geodata::Mmdb => self.ips.invalidate(),
-            Geodata::GeoSite => self.sites.invalidate(),
-            Geodata::Asn => self.asns.invalidate(),
+    fn publish(&self, content: GeoContent) {
+        match content {
+            GeoContent::GeoIp => self.ips.invalidate_dat(),
+            GeoContent::GeoSite => self.sites.invalidate(),
+            GeoContent::Mmdb(reader) => self.ips.install_mmdb(reader),
+            GeoContent::Asn(reader) => self.asns.install(reader),
         }
     }
 }

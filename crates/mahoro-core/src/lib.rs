@@ -28,6 +28,11 @@ pub mod udp;
 pub mod udp_dispatch;
 pub mod ui;
 
+#[cfg(feature = "embed")]
+pub use dns_config::Geodata;
+#[cfg(feature = "embed")]
+pub use geo_runtime::{GeoCandidate, GeoRuntime};
+
 /// Aggregates compile-time feature tags from core subsystems.
 pub fn feature_tags() -> Vec<&'static str> {
     let mut tags = mahoro_tun::feature_tags();

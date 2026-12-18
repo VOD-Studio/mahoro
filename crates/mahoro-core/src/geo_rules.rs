@@ -1,7 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+use arc_swap::{ArcSwap, ArcSwapOption};
 
 use mahoro_common::constant::RuleType;
 use mahoro_common::metadata::Metadata;
@@ -16,11 +18,30 @@ use crate::config::RawConfig;
 use crate::dns_config::Geodata;
 
 type MatcherLoad<T> = Arc<OnceLock<Result<Arc<T>, String>>>;
-type Matchers<T> = RwLock<HashMap<String, MatcherLoad<T>>>;
-type Reader<T> = RwLock<Option<Arc<T>>>;
+type Matchers<T> = ArcSwap<RwLock<HashMap<String, MatcherLoad<T>>>>;
+
+pub(crate) struct Reader<T> {
+    current: ArcSwapOption<T>,
+    initialize: Mutex<()>,
+}
+
+impl<T> Default for Reader<T> {
+    fn default() -> Self {
+        Self {
+            current: ArcSwapOption::empty(),
+            initialize: Mutex::new(()),
+        }
+    }
+}
+
+impl<T> Reader<T> {
+    fn install(&self, candidate: Arc<T>) {
+        self.current.store(Some(candidate));
+    }
+}
 
 pub(crate) struct GeoSiteRules {
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     loader: LoaderKind,
     kind: SiteMatcherKind,
     matchers: Matchers<dyn DomainMatcher>,
@@ -32,7 +53,7 @@ impl GeoSiteRules {
             path: Geodata::GeoSite.path(home),
             loader: LoaderKind::parse(&raw.geodata_loader),
             kind: SiteMatcherKind::parse(&raw.geosite_matcher),
-            matchers: RwLock::default(),
+            matchers: Matchers::default(),
         }
     }
 
@@ -61,10 +82,7 @@ impl GeoSiteRules {
     }
 
     pub(crate) fn invalidate(&self) {
-        self.matchers
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        self.matchers.store(Arc::default());
     }
 
     fn matcher(&self, site: &str) -> Result<Arc<dyn DomainMatcher>, String> {
@@ -108,12 +126,12 @@ impl GeoIpRules {
             Self::Dat {
                 path: Geodata::GeoIp.path(home),
                 loader: LoaderKind::parse(&raw.geodata_loader),
-                matchers: RwLock::default(),
+                matchers: Matchers::default(),
             }
         } else {
             Self::Mmdb {
                 path: Geodata::Mmdb.path(home),
-                reader: RwLock::default(),
+                reader: Reader::default(),
             }
         }
     }
@@ -190,19 +208,15 @@ impl GeoIpRules {
         }
     }
 
-    pub(crate) fn invalidate(&self) {
-        match self {
-            Self::Dat { matchers, .. } => {
-                matchers
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear();
-            }
-            Self::Mmdb { reader, .. } => {
-                *reader
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            }
+    pub(crate) fn invalidate_dat(&self) {
+        if let Self::Dat { matchers, .. } = self {
+            matchers.store(Arc::default());
+        }
+    }
+
+    pub(crate) fn install_mmdb(&self, candidate: Arc<IpReader>) {
+        if let Self::Mmdb { reader, .. } = self {
+            reader.install(candidate);
         }
     }
 
@@ -221,7 +235,7 @@ impl GeoIpRules {
 }
 
 pub(crate) struct AsnRules {
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     reader: Reader<AsnReader>,
 }
 
@@ -229,7 +243,7 @@ impl AsnRules {
     pub(crate) fn new(home: &Path) -> Self {
         Self {
             path: Geodata::Asn.path(home),
-            reader: RwLock::default(),
+            reader: Reader::default(),
         }
     }
 
@@ -254,11 +268,8 @@ impl AsnRules {
         asn == expected
     }
 
-    pub(crate) fn invalidate(&self) {
-        *self
-            .reader
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    pub(crate) fn install(&self, candidate: Arc<AsnReader>) {
+        self.reader.install(candidate);
     }
 
     fn reader(&self) -> Result<Arc<AsnReader>, String> {
@@ -283,22 +294,22 @@ fn open_reader<T, E: std::fmt::Display>(
     reader: &Reader<T>,
     open: impl FnOnce(&Path) -> Result<T, E>,
 ) -> Result<Arc<T>, String> {
-    if let Some(loaded) = reader
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-    {
-        return Ok(loaded.clone());
+    if let Some(loaded) = reader.current.load_full() {
+        return Ok(loaded);
     }
-    let mut reader = reader
-        .write()
+    let _guard = reader
+        .initialize
+        .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(loaded) = reader.as_ref() {
-        return Ok(loaded.clone());
+    if let Some(loaded) = reader.current.load_full() {
+        return Ok(loaded);
     }
     let loaded = Arc::new(open(path).map_err(|error| format!("{}: {error}", path.display()))?);
-    *reader = Some(loaded.clone());
-    Ok(loaded)
+    // 发布不等文件 I/O。若打开期间已换代，只返回新库，不能把旧文件放回去。
+    let previous = reader
+        .current
+        .compare_and_swap(&None::<Arc<T>>, Some(loaded.clone()));
+    Ok(previous.as_ref().cloned().unwrap_or(loaded))
 }
 
 fn get_matcher<T: ?Sized>(
@@ -306,6 +317,8 @@ fn get_matcher<T: ?Sized>(
     key: &str,
     load: impl FnOnce() -> Result<Box<T>, String>,
 ) -> Result<Arc<T>, String> {
+    // 单次加载只写入开始时的缓存。换代后，慢查询不能把旧匹配器放回新表。
+    let matchers = matchers.load();
     let existing = matchers
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -381,9 +394,30 @@ mod matcher_tests {
             original
         });
 
-        let _ = reader.write().unwrap().take();
-        let updated = open_reader(path, &reader, |_| Ok::<_, String>(2)).unwrap();
+        reader.install(Arc::new(2));
+        let updated = open_reader(path, &reader, |_| Err("should not reopen")).unwrap();
         assert_eq!((*old, *updated), (1, 2));
+    }
+
+    #[test]
+    fn publishing_a_candidate_wins_against_a_slow_initial_open() {
+        let reader = Reader::<u8>::default();
+        let (started, starting) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let opening = scope.spawn(|| {
+                open_reader(Path::new("ASN.mmdb"), &reader, move |_| {
+                    started.send(()).unwrap();
+                    blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+                    Ok::<_, String>(1)
+                })
+            });
+            starting.recv().unwrap();
+            reader.install(Arc::new(2));
+            release.send(()).unwrap();
+            assert_eq!(*opening.join().unwrap().unwrap(), 2);
+            assert_eq!(reader.current.load_full().as_deref(), Some(&2));
+        });
     }
 
     #[test]
@@ -419,6 +453,32 @@ mod matcher_tests {
     }
 
     #[test]
+    fn invalidation_does_not_wait_for_or_reuse_a_pending_matcher() {
+        let matchers = Matchers::<u8>::default();
+        let (started, starting) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let old = scope.spawn(|| {
+                get_matcher(&matchers, "cn", move || {
+                    started.send(()).unwrap();
+                    blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+                    Ok(Box::new(1))
+                })
+            });
+            starting.recv().unwrap();
+            matchers.store(Arc::default());
+            let new = get_matcher(&matchers, "cn", || Ok(Box::new(2))).unwrap();
+            release.send(()).unwrap();
+            assert_eq!(*old.join().unwrap().unwrap(), 1);
+            assert_eq!(*new, 2);
+            assert!(Arc::ptr_eq(
+                &new,
+                &get_matcher(&matchers, "cn", || panic!()).unwrap()
+            ));
+        });
+    }
+
+    #[test]
     fn matcher_errors_are_shared_until_the_database_is_invalidated() {
         let matchers = Matchers::<u8>::default();
         let bad = get_matcher(&matchers, "country", || Err("unavailable".to_owned()));
@@ -427,7 +487,7 @@ mod matcher_tests {
             get_matcher(&matchers, "country", || panic!("duplicate load")).unwrap_err(),
             "unavailable"
         );
-        matchers.write().unwrap().clear();
+        matchers.store(Arc::default());
         assert_eq!(
             *get_matcher(&matchers, "country", || Ok(Box::new(7))).unwrap(),
             7

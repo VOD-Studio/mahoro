@@ -4334,6 +4334,7 @@ dependencies = [
 name = "mahoro-core"
 version = "1.19.35"
 dependencies = [
+ "arc-swap",
  "base64 0.22.1",
  "chrono",
  "dashmap",

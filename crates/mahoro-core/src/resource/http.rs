@@ -172,6 +172,9 @@ impl HttpResource {
                 url,
                 proxy: String::new(),
                 headers: HeaderMap::new(),
+                #[cfg(feature = "embed")]
+                limit: Some(crate::geo_runtime::MAX_GEO_BYTES as u64 + 1),
+                #[cfg(not(feature = "embed"))]
                 limit: None,
                 kind: RequestKind::Resource,
             },
@@ -368,13 +371,13 @@ impl HttpResource {
         result.map_err(RefreshError::message)
     }
 
-    pub(crate) async fn update_geodata(
+    pub(crate) async fn update_geodata<T: Send + 'static>(
         &self,
         tunnel: &Arc<Tunnel>,
         settings: &HttpSettings,
         label: &str,
-        validate: impl FnOnce(&[u8]) -> Result<(), String> + Send + 'static,
-    ) -> Result<bool, String> {
+        validate: impl FnOnce(&[u8]) -> Result<T, String> + Send + 'static,
+    ) -> Result<Option<T>, String> {
         let file = self.file.clone();
         let hash = tokio::task::spawn_blocking(move || {
             file.read()
@@ -387,10 +390,10 @@ impl HttpResource {
             .await
             .and_then(|updated| {
                 let Some(update) = updated else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 update.file.commit().map_err(RefreshError::Save)?;
-                Ok(true)
+                Ok(Some(update.content))
             })
             .map_err(|error| match error {
                 RefreshError::Download(error) => {

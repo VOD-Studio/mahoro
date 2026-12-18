@@ -12,11 +12,16 @@ use mahoro_dns::fallback::{DnsFallback, GeoIpFilter};
 use mahoro_dns::policy::DnsPolicy;
 use mahoro_dns::resolver::{NameServer, NameServerProtocol};
 use mahoro_rules::geodata::loader::{
-    LoaderKind, SiteMatcherKind, build_geoip_matcher_from_bytes, build_geosite_matcher_from_bytes,
-    load_ip_from_path, load_site_from_path,
+    LoaderKind, SiteMatcherKind, load_ip_from_path, load_site_from_path,
+};
+#[cfg(not(feature = "embed"))]
+use mahoro_rules::geodata::loader::{
+    build_geoip_matcher_from_bytes, build_geosite_matcher_from_bytes,
 };
 use mahoro_rules::geodata::router::DomainMatcher;
-use mahoro_rules::mmdb::{self, AsnReader, IpReader};
+use mahoro_rules::mmdb;
+#[cfg(not(feature = "embed"))]
+use mahoro_rules::mmdb::{AsnReader, IpReader};
 use mahoro_rules::mrs::RuleBehavior;
 use mahoro_rules::rule::RuleMatchHelper;
 use mahoro_rules::rule::parser::{parse_rule_payload, parse_rule_with_subrules};
@@ -26,20 +31,21 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use crate::config::string_list::{INVALID_VALUE, format_items};
 use crate::config::{RawConfig, RawDns, RawGeoXUrl, StringOrVec};
 use crate::geo_rules::{GeoIpRules, GeoRuleLists, GeoSiteRules};
+use crate::geo_runtime::GeoContent;
 use crate::resource::ResourceFile;
 use crate::resource::http::{HttpResource, HttpSettings};
 use crate::rule_provider::{RuleProvider, RuleProviders};
 use crate::tunnel::Tunnel;
 
-#[derive(Clone, Copy)]
-pub(crate) enum Geodata {
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Geodata {
     GeoIp,
     GeoSite,
     Mmdb,
     Asn,
 }
 
-type DatabaseLocks = Mutex<HashMap<(PathBuf, u8), Weak<AsyncMutex<()>>>>;
+type DatabaseLocks = Mutex<HashMap<(PathBuf, Geodata), Weak<AsyncMutex<()>>>>;
 static DATABASE_LOCKS: LazyLock<DatabaseLocks> = LazyLock::new(Default::default);
 
 pub(crate) struct GeodataSettings {
@@ -90,7 +96,7 @@ impl Geodata {
     /// Serializes writes even while two configurations share the same data directory.
     pub(crate) async fn lock(self, home: &Path) -> OwnedMutexGuard<()> {
         let directory = home.canonicalize().unwrap_or_else(|_| home.to_owned());
-        let key = (directory, self.usage_flag());
+        let key = (directory, self);
         let lock = {
             let mut locks = DATABASE_LOCKS
                 .lock()
@@ -117,31 +123,53 @@ impl Geodata {
     }
 
     fn available(self, path: &Path, loader: LoaderKind) -> bool {
-        match self {
+        let available = match self {
             Self::GeoIp => load_ip_from_path(path, "cn", loader).is_ok(),
             Self::GeoSite => load_site_from_path(path, "cn", loader).is_ok(),
-            Self::Mmdb | Self::Asn => mmdb::verify(path),
+            Self::Mmdb | Self::Asn => return mmdb::verify(path),
+        };
+        // 有效的自定义 DAT 可能不含 CN；重启后不能因此覆盖宿主安装的数据库。
+        #[cfg(feature = "embed")]
+        if !available
+            && path
+                .metadata()
+                .is_ok_and(|m| m.len() <= crate::geo_runtime::MAX_GEO_BYTES as u64)
+        {
+            return std::fs::read(path)
+                .is_ok_and(|bytes| GeoContent::validate(self, bytes.into()).is_ok());
         }
+        available
     }
 
+    #[cfg(feature = "embed")]
+    fn validate(
+        self,
+        bytes: &[u8],
+        _: LoaderKind,
+        _: SiteMatcherKind,
+    ) -> Result<GeoContent, String> {
+        GeoContent::validate(self, bytes.into())
+    }
+
+    #[cfg(not(feature = "embed"))]
     fn validate(
         self,
         bytes: &[u8],
         loader: LoaderKind,
         matcher: SiteMatcherKind,
-    ) -> Result<(), String> {
+    ) -> Result<GeoContent, String> {
         match self {
             Self::GeoIp => build_geoip_matcher_from_bytes(bytes, "cn", loader)
-                .map(|_| ())
+                .map(|_| GeoContent::GeoIp)
                 .map_err(|error| error.to_string()),
             Self::GeoSite => build_geosite_matcher_from_bytes(bytes, "cn", loader, matcher)
-                .map(|_| ())
+                .map(|_| GeoContent::GeoSite)
                 .map_err(|error| error.to_string()),
             Self::Mmdb => IpReader::from_bytes(bytes.to_vec())
-                .map(|_| ())
+                .map(|reader| GeoContent::Mmdb(Arc::new(reader)))
                 .map_err(|error| error.to_string()),
             Self::Asn => AsnReader::from_bytes(bytes.to_vec())
-                .map(|_| ())
+                .map(|reader| GeoContent::Asn(Arc::new(reader)))
                 .map_err(|error| error.to_string()),
         }
     }
@@ -151,7 +179,7 @@ impl Geodata {
         settings: &GeodataSettings,
         home: &Path,
         tunnel: &Arc<Tunnel>,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<GeoContent>, String> {
         let label = match self {
             Self::GeoIp => "GeoIP",
             Self::GeoSite => "GeoSite",
@@ -173,13 +201,13 @@ impl Geodata {
             .await
     }
 
-    /// Ensures a valid initial database is present. Returns whether it was downloaded.
+    /// 需要下载时交回已验证的内容，避免提交后再次打开数据库。
     pub(crate) async fn ensure_available(
         self,
         settings: &GeodataSettings,
         home: &Path,
         tunnel: Option<&Arc<Tunnel>>,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<GeoContent>, String> {
         let path = self.path(home);
         let existing = path.clone();
         let loader = settings.loader;
@@ -187,7 +215,7 @@ impl Geodata {
             .await
             .map_err(|error| error.to_string())?;
         if available {
-            return Ok(false);
+            return Ok(None);
         }
         let filename = path.file_name().ok_or("missing geodata filename")?;
         let file = ResourceFile::geodata(home, Path::new(filename))?;
@@ -209,10 +237,10 @@ impl Geodata {
             .await
             .map_err(|error| format!("can't download {}: {error}", path.display()))?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         update.file.commit()?;
-        Ok(true)
+        Ok(Some(update.content))
     }
 }
 

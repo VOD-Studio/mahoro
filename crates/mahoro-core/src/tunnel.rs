@@ -697,6 +697,12 @@ impl Tunnel {
         Err(last_error)
     }
 
+    /// 配置构建的隧道共享这一代 Geo 规则、DNS 和提供者使用的数据库。
+    #[cfg(feature = "embed")]
+    pub fn geo_runtime(&self) -> Option<&Arc<GeoRuntime>> {
+        self.geo.as_ref()
+    }
+
     /// Refreshes the active databases and makes each successful replacement visible to matchers.
     pub async fn update_geodata(self: &Arc<Self>) -> Result<(), String> {
         if let Some(geo) = &self.geo {

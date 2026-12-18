@@ -16,11 +16,12 @@ default = ["tun-userspace"]
 mitm = ["dep:mahoro-mitm"]
 mitm-script = ["mitm", "dep:mahoro-script"]
 tun-userspace = ["mahoro-tun/tun-userspace"]
-embed = ["mahoro-common/embed", "mahoro-net/embed", "mahoro-dns/embed", "mahoro-outbound/embed"]
+embed = ["mahoro-common/embed", "mahoro-net/embed", "mahoro-dns/embed", "mahoro-outbound/embed", "mahoro-rules/embed"]
 low-memory = ["mahoro-common/low-memory", "mahoro-rules/low-memory", "mahoro-outbound/low-memory"]
 android-cmfa = ["mahoro-tun/android-cmfa", "mahoro-net/android-cmfa", "mahoro-dns/android-cmfa"]
 
 [dependencies]
+arc-swap = "1"
 base64 = "0.22"
 dashmap.workspace = true
 flate2 = "1"
