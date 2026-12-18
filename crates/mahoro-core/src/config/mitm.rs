@@ -1,25 +1,55 @@
-//! `mitm:` configuration schema and read-only validation (ADR-017, ADR-018).
+//! `mitm:`, `http-engine:`, `rewrite:`, and `map-local:` configuration schemas
+//! and read-only validation (ADR-017, ADR-018).
 
+#[cfg(feature = "mitm")]
+use std::collections::HashSet;
 use std::fmt;
+#[cfg(feature = "mitm")]
 use std::path::Path;
 #[cfg(feature = "mitm")]
 use std::sync::Arc;
 
+use indexmap::IndexMap;
 #[cfg(feature = "mitm")]
 use mahoro_mitm::ca::{PemSource, RootCa};
 #[cfg(feature = "mitm")]
+use mahoro_mitm::map_local::{MapLocalInterceptor, MapLocalRuleSpec, MapLocalSource};
+#[cfg(feature = "mitm")]
 use mahoro_mitm::matcher::HostPortMatcher;
+#[cfg(feature = "mitm")]
+use mahoro_mitm::rewrite::{
+    HeaderOp, RedirectStatus, RejectKind, RewriteActionSpec, RewriteInterceptor, RewriteRuleSpec,
+    StatusFilter,
+};
 use serde::Deserialize;
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
+
+#[cfg(feature = "mitm")]
+use crate::mitm::MitmRules;
 
 use super::{ConfigError, null_default};
 
 /// Whether the `mitm` Cargo feature is compiled into this crate.
 pub const MITM_ENABLED: bool = cfg!(feature = "mitm");
 
+/// Default maximum buffered/decompressed body size for `http-engine:` (2 MiB).
+pub const DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE: usize = 2 * 1024 * 1024;
+
 /// Error message returned when `mitm.enable: true` is loaded without the `mitm` feature.
 pub const MITM_DISABLED_ERROR: &str =
     "mitm is disabled in this build (compile with the `mitm` Cargo feature enabled)";
+
+/// Error message returned when `http-engine.enable: true` is loaded without the `mitm` feature.
+pub const HTTP_ENGINE_DISABLED_ERROR: &str =
+    "http-engine is disabled in this build (compile with the `mitm` Cargo feature enabled)";
+
+/// Error message returned when `rewrite:` rules are loaded without the `mitm` feature.
+pub const REWRITE_DISABLED_ERROR: &str =
+    "rewrite is disabled in this build (compile with the `mitm` Cargo feature enabled)";
+
+/// Error message returned when `map-local:` rules are loaded without the `mitm` feature.
+pub const MAP_LOCAL_DISABLED_ERROR: &str =
+    "map-local is disabled in this build (compile with the `mitm` Cargo feature enabled)";
 
 /// Top-level `mitm:` YAML configuration block.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -59,11 +89,173 @@ impl Default for RawMitm {
     }
 }
 
+/// Top-level `http-engine:` YAML configuration block for plaintext HTTP interception.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct RawHttpEngine {
+    pub enable: bool,
+    #[serde(deserialize_with = "null_default")]
+    pub hostname: Vec<String>,
+    #[serde(
+        default = "default_http_engine_ports",
+        deserialize_with = "deserialize_http_engine_ports"
+    )]
+    pub ports: Vec<String>,
+    #[serde(
+        default = "default_max_body_size",
+        deserialize_with = "deserialize_byte_size"
+    )]
+    pub max_body_size: usize,
+}
+
+impl Default for RawHttpEngine {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            hostname: Vec::new(),
+            ports: default_http_engine_ports(),
+            max_body_size: DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE,
+        }
+    }
+}
+
+/// Single entry inside top-level `rewrite:` YAML list.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct RawRewriteRule {
+    pub id: Option<String>,
+    pub name: String,
+    pub tag: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(rename = "match")]
+    pub url_match: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    pub method: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    pub status: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    pub content_type: Vec<String>,
+    pub action: String,
+    pub target: Option<String>,
+    pub op: Option<String>,
+    pub header: Option<String>,
+    pub value: Option<String>,
+    pub pattern: Option<String>,
+    pub regex: Option<String>,
+    pub find: Option<String>,
+    pub replacement: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_byte_size")]
+    pub max_body_size: Option<usize>,
+}
+
+impl Default for RawRewriteRule {
+    fn default() -> Self {
+        Self {
+            id: None,
+            name: String::new(),
+            tag: String::new(),
+            enabled: true,
+            url_match: String::new(),
+            method: Vec::new(),
+            status: Vec::new(),
+            content_type: Vec::new(),
+            action: String::new(),
+            target: None,
+            op: None,
+            header: None,
+            value: None,
+            pattern: None,
+            regex: None,
+            find: None,
+            replacement: None,
+            max_body_size: None,
+        }
+    }
+}
+
+/// Single entry inside top-level `map-local:` YAML list.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct RawMapLocalRule {
+    pub id: Option<String>,
+    pub name: String,
+    pub tag: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(rename = "match")]
+    pub url_match: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    pub method: Vec<String>,
+    pub path: Option<String>,
+    pub body: Option<String>,
+    pub body_base64: Option<String>,
+    #[serde(default = "default_map_local_status")]
+    pub status: u16,
+    pub content_type: Option<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub headers: IndexMap<String, String>,
+    pub url_prefix: Option<String>,
+}
+
+impl Default for RawMapLocalRule {
+    fn default() -> Self {
+        Self {
+            id: None,
+            name: String::new(),
+            tag: String::new(),
+            enabled: true,
+            url_match: String::new(),
+            method: Vec::new(),
+            path: None,
+            body: None,
+            body_base64: None,
+            status: default_map_local_status(),
+            content_type: None,
+            headers: IndexMap::new(),
+            url_prefix: None,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_map_local_status() -> u16 {
+    200
+}
+
+fn default_max_body_size() -> usize {
+    DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE
+}
+
 fn default_mitm_ports() -> Vec<String> {
     vec!["443".to_owned()]
 }
 
+fn default_http_engine_ports() -> Vec<String> {
+    vec!["80".to_owned()]
+}
+
 fn deserialize_mitm_ports<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_ports_with_default(deserializer, default_mitm_ports)
+}
+
+fn deserialize_http_engine_ports<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_ports_with_default(deserializer, default_http_engine_ports)
+}
+
+fn deserialize_ports_with_default<'de, D>(
+    deserializer: D,
+    default_fn: fn() -> Vec<String>,
+) -> Result<Vec<String>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -104,7 +296,7 @@ where
         }
     }
 
-    struct PortsVisitor;
+    struct PortsVisitor(fn() -> Vec<String>);
 
     impl<'de> Visitor<'de> for PortsVisitor {
         type Value = Vec<String>;
@@ -114,11 +306,11 @@ where
         }
 
         fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(default_mitm_ports())
+            Ok((self.0)())
         }
 
         fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(default_mitm_ports())
+            Ok((self.0)())
         }
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
@@ -130,7 +322,209 @@ where
         }
     }
 
-    deserializer.deserialize_any(PortsVisitor)
+    deserializer.deserialize_any(PortsVisitor(default_fn))
+}
+
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct ScalarEntry(String);
+
+    impl<'de> Deserialize<'de> for ScalarEntry {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            struct ScalarVisitor;
+
+            impl Visitor<'_> for ScalarVisitor {
+                type Value = ScalarEntry;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a string or integer")
+                }
+
+                fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                    Ok(ScalarEntry(value.to_owned()))
+                }
+
+                fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                    Ok(ScalarEntry(value))
+                }
+
+                fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                    Ok(ScalarEntry(value.to_string()))
+                }
+
+                fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                    Ok(ScalarEntry(value.to_string()))
+                }
+            }
+
+            deserializer.deserialize_any(ScalarVisitor)
+        }
+    }
+
+    struct StringOrVecVisitor;
+
+    impl<'de> Visitor<'de> for StringOrVecVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a string, integer, or list of strings/integers")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(vec![value.to_owned()])
+        }
+
+        fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+            Ok(vec![value])
+        }
+
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            Ok(vec![value.to_string()])
+        }
+
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            Ok(vec![value.to_string()])
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut items = Vec::new();
+            while let Some(ScalarEntry(item)) = seq.next_element()? {
+                items.push(item);
+            }
+            Ok(items)
+        }
+    }
+
+    deserializer.deserialize_any(StringOrVecVisitor)
+}
+
+fn parse_byte_size(raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("byte size must not be empty".to_owned());
+    }
+    let split_idx = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (num_part, unit_part) = trimmed.split_at(split_idx);
+    let base: u64 = num_part
+        .parse()
+        .map_err(|_| format!("invalid byte size {raw:?}"))?;
+    let multiplier: u64 = match unit_part.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        _ => return Err(format!("unknown byte size unit in {raw:?}")),
+    };
+    let total = base
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("byte size overflow in {raw:?}"))?;
+    usize::try_from(total).map_err(|_| format!("byte size exceeds platform limit in {raw:?}"))
+}
+
+fn deserialize_byte_size<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct ByteSizeVisitor;
+
+    impl Visitor<'_> for ByteSizeVisitor {
+        type Value = usize;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a non-negative byte count or size string (e.g. 2097152 or \"2MB\")")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE)
+        }
+
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            usize::try_from(value).map_err(|_| de::Error::custom("byte size exceeds limit"))
+        }
+
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            if value < 0 {
+                return Err(de::Error::custom("byte size must be non-negative"));
+            }
+            usize::try_from(value as u64).map_err(|_| de::Error::custom("byte size exceeds limit"))
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            parse_byte_size(value).map_err(de::Error::custom)
+        }
+    }
+
+    deserializer.deserialize_any(ByteSizeVisitor)
+}
+
+fn deserialize_opt_byte_size<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptByteSizeVisitor;
+
+    impl<'de> Visitor<'de> for OptByteSizeVisitor {
+        type Value = Option<usize>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("null, a non-negative byte count, or a size string (e.g. \"2MB\")")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            deserialize_byte_size(deserializer).map(Some)
+        }
+
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            usize::try_from(value)
+                .map(Some)
+                .map_err(|_| de::Error::custom("byte size exceeds limit"))
+        }
+
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            if value < 0 {
+                return Err(de::Error::custom("byte size must be non-negative"));
+            }
+            usize::try_from(value as u64)
+                .map(Some)
+                .map_err(|_| de::Error::custom("byte size exceeds limit"))
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            parse_byte_size(value).map(Some).map_err(de::Error::custom)
+        }
+    }
+
+    deserializer.deserialize_any(OptByteSizeVisitor)
 }
 
 /// Validated, compiled MITM policy ready for runtime attachment.
@@ -139,6 +533,16 @@ where
 pub struct ValidatedMitm {
     /// Compiled hostname and port inclusion/exclusion matcher.
     pub matcher: Arc<HostPortMatcher>,
+}
+
+/// Validated, compiled plaintext `http-engine:` policy ready for runtime attachment.
+#[cfg(feature = "mitm")]
+#[derive(Debug, Clone)]
+pub struct ValidatedHttpEngine {
+    /// Compiled hostname and port inclusion/exclusion matcher.
+    pub matcher: Arc<HostPortMatcher>,
+    /// Configured default maximum body buffering size in bytes.
+    pub max_body_size: usize,
 }
 
 /// Validates `mitm:` without creating or modifying any files on disk.
@@ -179,11 +583,360 @@ pub(crate) fn validate_mitm(
     }))
 }
 
-/// Rejects `mitm.enable: true` when compiled without the `mitm` feature.
+/// Validates `http-engine:` read-only.
+#[cfg(feature = "mitm")]
+pub(crate) fn validate_http_engine(
+    raw: &RawHttpEngine,
+) -> Result<Option<ValidatedHttpEngine>, ConfigError> {
+    if !raw.enable {
+        return Ok(None);
+    }
+    if raw.max_body_size == 0 {
+        return Err(ConfigError::Validation(
+            "http-engine: max-body-size must be greater than 0".to_owned(),
+        ));
+    }
+    let matcher = HostPortMatcher::new(&raw.hostname, &raw.ports)
+        .map_err(|error| ConfigError::Validation(format!("http-engine: {error}")))?;
+    Ok(Some(ValidatedHttpEngine {
+        matcher: Arc::new(matcher),
+        max_body_size: raw.max_body_size,
+    }))
+}
+
+/// Compiles and validates `rewrite:` and `map-local:` read-only (zero disk writes).
+#[cfg(feature = "mitm")]
+pub fn compile_mitm_rules(
+    rewrite_raw: &[RawRewriteRule],
+    map_local_raw: &[RawMapLocalRule],
+    default_max_body_size: usize,
+    home: Option<&Path>,
+) -> Result<Option<Arc<MitmRules>>, ConfigError> {
+    if rewrite_raw.is_empty() && map_local_raw.is_empty() {
+        return Ok(None);
+    }
+
+    let base = home.unwrap_or_else(|| Path::new("."));
+    let mut map_local_specs = Vec::with_capacity(map_local_raw.len());
+    for (idx, rule) in map_local_raw.iter().enumerate() {
+        map_local_specs.push(compile_map_local_spec(idx, rule, base)?);
+    }
+
+    let mut rewrite_specs = Vec::with_capacity(rewrite_raw.len());
+    for (idx, rule) in rewrite_raw.iter().enumerate() {
+        rewrite_specs.push(compile_rewrite_spec(idx, rule)?);
+    }
+
+    let map_local = Arc::new(
+        MapLocalInterceptor::new(map_local_specs)
+            .map_err(|error| ConfigError::Validation(format!("map-local: {error}")))?,
+    );
+    let rewrite = Arc::new(
+        RewriteInterceptor::with_default_max_body_size(rewrite_specs, default_max_body_size)
+            .map_err(|error| ConfigError::Validation(format!("rewrite: {error}")))?,
+    );
+
+    // Ensure rule IDs are globally unique across `map-local` and `rewrite`.
+    let mut seen_ids = HashSet::new();
+    for summary in map_local.summaries().into_iter().chain(rewrite.summaries()) {
+        if !seen_ids.insert(summary.id.clone()) {
+            return Err(ConfigError::Validation(format!(
+                "duplicate rule id {:?} across map-local and rewrite",
+                summary.id
+            )));
+        }
+    }
+
+    Ok(Some(Arc::new(MitmRules::new(map_local, rewrite))))
+}
+
+#[cfg(feature = "mitm")]
+fn parse_methods(
+    prefix: &str,
+    raw_methods: &[String],
+) -> Result<Vec<mahoro_mitm::http::Method>, ConfigError> {
+    let mut out = Vec::with_capacity(raw_methods.len());
+    for raw in raw_methods {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "{prefix}: method filter must not be empty"
+            )));
+        }
+        let method = mahoro_mitm::http::Method::from_bytes(trimmed.to_ascii_uppercase().as_bytes())
+            .map_err(|error| {
+                ConfigError::Validation(format!("{prefix}: invalid HTTP method {raw:?}: {error}"))
+            })?;
+        out.push(method);
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "mitm")]
+fn compile_rewrite_spec(idx: usize, raw: &RawRewriteRule) -> Result<RewriteRuleSpec, ConfigError> {
+    let label = format!("rewrite[{idx}]");
+    let methods = parse_methods(&label, &raw.method)?;
+    let statuses = raw
+        .status
+        .iter()
+        .map(|s| {
+            StatusFilter::parse(s).map_err(|e| ConfigError::Validation(format!("{label}: {e}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if raw.max_body_size == Some(0) {
+        return Err(ConfigError::Validation(format!(
+            "{label}: max-body-size must be greater than 0"
+        )));
+    }
+
+    let action_key = raw.action.trim().to_ascii_lowercase();
+    let action = match action_key.as_str() {
+        "301" => RewriteActionSpec::Redirect {
+            status: RedirectStatus::MovedPermanently,
+            target: require_non_empty(&label, "target", raw.target.as_deref())?,
+        },
+        "302" => RewriteActionSpec::Redirect {
+            status: RedirectStatus::Found,
+            target: require_non_empty(&label, "target", raw.target.as_deref())?,
+        },
+        "307" => RewriteActionSpec::Redirect {
+            status: RedirectStatus::TemporaryRedirect,
+            target: require_non_empty(&label, "target", raw.target.as_deref())?,
+        },
+        "308" => RewriteActionSpec::Redirect {
+            status: RedirectStatus::PermanentRedirect,
+            target: require_non_empty(&label, "target", raw.target.as_deref())?,
+        },
+        "header" => RewriteActionSpec::UrlHeader {
+            target: require_non_empty(&label, "target", raw.target.as_deref())?,
+        },
+        "reject" => RewriteActionSpec::Reject(RejectKind::Forbidden),
+        "reject-200" => RewriteActionSpec::Reject(RejectKind::Ok200),
+        "reject-img" | "reject-tinygif" => RewriteActionSpec::Reject(RejectKind::Img),
+        "reject-dict" => RewriteActionSpec::Reject(RejectKind::Dict),
+        "reject-array" => RewriteActionSpec::Reject(RejectKind::Array),
+        "reject-no-drop" => RewriteActionSpec::Reject(RejectKind::NoDrop),
+        "reject-drop" => RewriteActionSpec::Reject(RejectKind::Drop),
+        "request-header" => RewriteActionSpec::RequestHeader(parse_header_op(&label, raw)?),
+        "response-header" => RewriteActionSpec::ResponseHeader(parse_header_op(&label, raw)?),
+        "request-body" => {
+            let pattern = require_replace_pattern(&label, raw)?;
+            let replacement = raw.replacement.clone().ok_or_else(|| {
+                ConfigError::Validation(format!("{label}: request-body requires `replacement`"))
+            })?;
+            RewriteActionSpec::RequestBody {
+                pattern,
+                replacement,
+                max_body_size: raw.max_body_size,
+            }
+        }
+        "response-body" => {
+            let pattern = require_replace_pattern(&label, raw)?;
+            let replacement = raw.replacement.clone().ok_or_else(|| {
+                ConfigError::Validation(format!("{label}: response-body requires `replacement`"))
+            })?;
+            RewriteActionSpec::ResponseBody {
+                pattern,
+                replacement,
+                max_body_size: raw.max_body_size,
+            }
+        }
+        "" => {
+            return Err(ConfigError::Validation(format!(
+                "{label}: missing required `action`"
+            )));
+        }
+        other => {
+            return Err(ConfigError::Validation(format!(
+                "{label}: unsupported rewrite action {other:?}"
+            )));
+        }
+    };
+
+    Ok(RewriteRuleSpec {
+        id: raw.id.clone(),
+        name: raw.name.clone(),
+        tag: raw.tag.clone(),
+        enabled: raw.enabled,
+        url_pattern: raw.url_match.clone(),
+        methods,
+        statuses,
+        content_types: raw.content_type.clone(),
+        action,
+    })
+}
+
+#[cfg(feature = "mitm")]
+fn require_non_empty(label: &str, field: &str, value: Option<&str>) -> Result<String, ConfigError> {
+    match value.map(str::trim) {
+        Some(v) if !v.is_empty() => Ok(v.to_owned()),
+        _ => Err(ConfigError::Validation(format!(
+            "{label}: missing required `{field}`"
+        ))),
+    }
+}
+
+#[cfg(feature = "mitm")]
+fn require_replace_pattern(label: &str, raw: &RawRewriteRule) -> Result<String, ConfigError> {
+    let candidate = raw
+        .pattern
+        .as_deref()
+        .or(raw.regex.as_deref())
+        .or(raw.find.as_deref());
+    match candidate {
+        Some(p) if !p.is_empty() => Ok(p.to_owned()),
+        _ => Err(ConfigError::Validation(format!(
+            "{label}: missing required `pattern` regex"
+        ))),
+    }
+}
+
+#[cfg(feature = "mitm")]
+fn parse_header_op(label: &str, raw: &RawRewriteRule) -> Result<HeaderOp, ConfigError> {
+    let name = require_non_empty(label, "header", raw.header.as_deref())?;
+    let op = raw
+        .op
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ConfigError::Validation(format!(
+                "{label}: header rewrite requires `op` (one of set, add, del, replace)"
+            ))
+        })?
+        .to_ascii_lowercase();
+    match op.as_str() {
+        "set" => {
+            let value = raw.value.clone().ok_or_else(|| {
+                ConfigError::Validation(format!("{label}: header `set` requires `value`"))
+            })?;
+            Ok(HeaderOp::Set { name, value })
+        }
+        "add" => {
+            let value = raw.value.clone().ok_or_else(|| {
+                ConfigError::Validation(format!("{label}: header `add` requires `value`"))
+            })?;
+            Ok(HeaderOp::Add { name, value })
+        }
+        "del" | "delete" | "remove" => Ok(HeaderOp::Del { name }),
+        "replace" => {
+            let pattern = require_replace_pattern(label, raw)?;
+            let replacement = raw.replacement.clone().ok_or_else(|| {
+                ConfigError::Validation(format!("{label}: header `replace` requires `replacement`"))
+            })?;
+            Ok(HeaderOp::Replace {
+                name,
+                pattern,
+                replacement,
+            })
+        }
+        other => Err(ConfigError::Validation(format!(
+            "{label}: unsupported header op {other:?} (expected set, add, del, or replace)"
+        ))),
+    }
+}
+
+#[cfg(feature = "mitm")]
+fn compile_map_local_spec(
+    idx: usize,
+    raw: &RawMapLocalRule,
+    base_dir: &Path,
+) -> Result<MapLocalRuleSpec, ConfigError> {
+    let label = format!("map-local[{idx}]");
+    let methods = parse_methods(&label, &raw.method)?;
+    let status = mahoro_mitm::http::StatusCode::from_u16(raw.status).map_err(|_| {
+        ConfigError::Validation(format!("{label}: invalid HTTP status code {}", raw.status))
+    })?;
+
+    let source_count = usize::from(raw.path.is_some())
+        + usize::from(raw.body.is_some())
+        + usize::from(raw.body_base64.is_some());
+    if source_count != 1 {
+        return Err(ConfigError::Validation(format!(
+            "{label}: must specify exactly one of `path`, `body`, or `body-base64`"
+        )));
+    }
+
+    let source = if let Some(raw_path) = &raw.path {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "{label}: `path` must not be empty"
+            )));
+        }
+        let path_obj = Path::new(trimmed);
+        let resolved = if path_obj.is_absolute() {
+            path_obj.to_path_buf()
+        } else {
+            base_dir.join(path_obj)
+        };
+        let meta = std::fs::metadata(&resolved).map_err(|error| {
+            ConfigError::Validation(format!(
+                "{label}: path {} is not accessible: {error}",
+                resolved.display()
+            ))
+        })?;
+        if meta.is_dir() {
+            MapLocalSource::Directory {
+                root: resolved,
+                url_prefix: raw.url_prefix.clone(),
+            }
+        } else if meta.is_file() {
+            MapLocalSource::File(resolved)
+        } else {
+            return Err(ConfigError::Validation(format!(
+                "{label}: path {} must be a regular file or directory",
+                resolved.display()
+            )));
+        }
+    } else if let Some(text) = &raw.body {
+        MapLocalSource::InlineText(text.clone())
+    } else if let Some(b64) = &raw.body_base64 {
+        MapLocalSource::InlineBase64(b64.clone())
+    } else {
+        unreachable!("source_count == 1");
+    };
+
+    Ok(MapLocalRuleSpec {
+        id: raw.id.clone(),
+        name: raw.name.clone(),
+        tag: raw.tag.clone(),
+        enabled: raw.enabled,
+        url_pattern: raw.url_match.clone(),
+        methods,
+        status,
+        content_type: raw.content_type.clone(),
+        headers: raw
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        source,
+    })
+}
+
+/// Rejects `mitm.enable`, `http-engine.enable`, `rewrite`, and `map-local` when
+/// compiled without the `mitm` feature (`low-memory` builds).
 #[cfg(not(feature = "mitm"))]
-pub(crate) fn validate_mitm(raw: &RawMitm, _home: Option<&Path>) -> Result<(), ConfigError> {
-    if raw.enable {
+pub(crate) fn validate_mitm_without_feature(
+    mitm: &RawMitm,
+    http_engine: &RawHttpEngine,
+    rewrite: &[RawRewriteRule],
+    map_local: &[RawMapLocalRule],
+) -> Result<(), ConfigError> {
+    if mitm.enable {
         return Err(ConfigError::Validation(MITM_DISABLED_ERROR.to_owned()));
+    }
+    if http_engine.enable {
+        return Err(ConfigError::Validation(
+            HTTP_ENGINE_DISABLED_ERROR.to_owned(),
+        ));
+    }
+    if !rewrite.is_empty() {
+        return Err(ConfigError::Validation(REWRITE_DISABLED_ERROR.to_owned()));
+    }
+    if !map_local.is_empty() {
+        return Err(ConfigError::Validation(MAP_LOCAL_DISABLED_ERROR.to_owned()));
     }
     Ok(())
 }

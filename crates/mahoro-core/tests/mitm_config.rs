@@ -166,3 +166,152 @@ mitm:
         .is_err()
     );
 }
+
+#[test]
+fn omitting_m2_blocks_preserves_defaults_and_validates() {
+    let validated = parse_and_validate(b"mixed-port: 7890\n").expect("valid config");
+    assert!(!validated.raw.http_engine.enable);
+    assert_eq!(validated.raw.http_engine.ports, vec!["80"]);
+    assert_eq!(
+        validated.raw.http_engine.max_body_size,
+        mahoro_core::config::DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE
+    );
+    assert!(validated.raw.rewrite.is_empty());
+    assert!(validated.raw.map_local.is_empty());
+    #[cfg(feature = "mitm")]
+    {
+        assert!(validated.http_engine.is_none());
+        assert!(validated.mitm_rules.is_none());
+    }
+}
+
+#[cfg(not(feature = "mitm"))]
+#[test]
+fn m2_blocks_are_rejected_without_mitm_feature() {
+    let err = parse_and_validate(b"http-engine:\n  enable: true\n").unwrap_err();
+    assert!(err.to_string().contains("http-engine is disabled"), "{err}");
+
+    let err = parse_and_validate(
+        b"rewrite:\n  - match: \"^https://ads\\\\.test/\"\n    action: reject\n",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("rewrite is disabled"), "{err}");
+
+    let err = parse_and_validate(
+        b"map-local:\n  - match: \"^https://mock\\\\.test/\"\n    body: \"ok\"\n",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("map-local is disabled"), "{err}");
+}
+
+#[cfg(feature = "mitm")]
+#[test]
+fn m2_schema_validates_read_only_and_rejects_bad_rules_and_missing_paths() {
+    let home = tempfile::tempdir().unwrap();
+    let fixture = home.path().join("mock.json");
+    std::fs::write(&fixture, r#"{"mock":true}"#).unwrap();
+
+    let valid_yaml = br#"
+http-engine:
+  enable: true
+  hostname:
+    - "plain.test"
+    - "-skip.plain.test"
+  ports: [80, "8080-8081"]
+  max-body-size: 512KB
+rewrite:
+  - id: ad-img
+    name: Block Ad Pixel
+    tag: ads
+    match: "^https?://ads\\.test/pixel"
+    method: GET
+    action: reject-tinygif
+  - id: strip-utm
+    match: "^https://shop\\.test/item/(\\d+)\\?utm=.*"
+    action: 302
+    target: "https://shop.test/item/$1"
+  - id: patch-json
+    match: "^https://api\\.test/profile$"
+    status: [200, "2xx"]
+    content-type: "application/json"
+    action: response-body
+    pattern: "\"vip\":false"
+    replacement: "\"vip\":true"
+    max-body-size: 64KB
+  - id: hdr-edit
+    match: "^https://api\\.test/"
+    action: request-header
+    op: set
+    header: X-Custom
+    value: "enabled"
+map-local:
+  - id: local-file
+    name: Local Fixture
+    tag: dev
+    match: "^https://api\\.test/mock$"
+    path: mock.json
+    headers:
+      Access-Control-Allow-Origin: "*"
+  - id: local-inline
+    match: "^https://api\\.test/inline$"
+    body: "hello"
+    status: 201
+    content-type: text/plain
+"#;
+
+    let validated = parse_and_validate_at(valid_yaml, home.path()).expect("valid M2 config");
+    let he = validated.http_engine.expect("compiled http-engine");
+    assert_eq!(he.max_body_size, 512 * 1024);
+    assert!(he.matcher.matches("plain.test", 80));
+    assert!(he.matcher.matches("plain.test", 8080));
+    assert!(!he.matcher.matches("skip.plain.test", 80));
+    let rules = validated.mitm_rules.expect("compiled M2 rules");
+    assert_eq!(rules.summaries().len(), 6);
+
+    // Malformed regex is rejected.
+    assert!(
+        parse_and_validate_at(
+            b"rewrite:\n  - match: \"([unclosed\"\n    action: reject\n",
+            home.path()
+        )
+        .is_err()
+    );
+
+    // Invalid rewrite action is rejected.
+    assert!(
+        parse_and_validate_at(
+            b"rewrite:\n  - match: \"^https://a\\\\.test/\"\n    action: explode\n",
+            home.path()
+        )
+        .is_err()
+    );
+
+    // Missing Map Local file path is rejected with actionable error.
+    let missing_err = parse_and_validate_at(
+        b"map-local:\n  - match: \"^https://a\\\\.test/\"\n    path: missing-file.json\n",
+        home.path(),
+    )
+    .unwrap_err();
+    assert!(
+        missing_err.to_string().contains("not accessible"),
+        "{missing_err}"
+    );
+
+    // Conflicting Map Local sources (`path` + `body`) are rejected.
+    assert!(
+        parse_and_validate_at(
+            b"map-local:\n  - match: \"^https://a\\\\.test/\"\n    path: mock.json\n    body: hi\n",
+            home.path()
+        )
+        .is_err()
+    );
+
+    // Duplicate rule ID across rewrite and map-local is rejected.
+    assert!(
+        parse_and_validate_at(
+            b"rewrite:\n  - id: dup\n    match: \"^https://a\\\\.test/\"\n    action: reject\nmap-local:\n  - id: dup\n    match: \"^https://b\\\\.test/\"\n    body: ok\n",
+            home.path()
+        )
+        .is_err()
+    );
+}

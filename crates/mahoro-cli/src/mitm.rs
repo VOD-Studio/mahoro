@@ -4,13 +4,16 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mahoro_core::config::{RawConfig, RawMitm, ValidatedMitm};
-use mahoro_core::mitm::MitmRuntime;
+use mahoro_core::config::{
+    DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE, RawConfig, RawMitm, ValidatedHttpEngine, ValidatedMitm,
+    compile_mitm_rules,
+};
+use mahoro_core::mitm::{HttpEngineRuntime, MitmRules, MitmRuntime};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_mitm::ca::{
     DEFAULT_CA_CERT_FILENAME, DEFAULT_CA_KEY_FILENAME, PemSource, RootCa, RootCaStore,
 };
-use mahoro_mitm::interceptor::NoopInterceptor;
+use mahoro_mitm::interceptor::{Interceptor, NoopInterceptor};
 use mahoro_mitm::matcher::HostPortMatcher;
 
 use crate::log_line;
@@ -251,35 +254,91 @@ impl MitmSlot {
         Ok(())
     }
 
-    /// Updates the Root CA lifecycle and attaches (or clears) [`MitmRuntime`] on `tunnel`.
+    /// Updates the Root CA lifecycle and attaches (or clears) [`MitmRuntime`],
+    /// [`HttpEngineRuntime`], and [`MitmRules`] on `tunnel`.
     pub(crate) async fn configure_tunnel(
         &mut self,
         home: &Path,
         raw: &RawConfig,
-        validated: Option<&ValidatedMitm>,
+        validated_mitm: Option<&ValidatedMitm>,
+        validated_http_engine: Option<&ValidatedHttpEngine>,
+        validated_rules: Option<&Arc<MitmRules>>,
         tunnel: &Arc<Tunnel>,
     ) -> Result<Option<Arc<MitmRuntime>>, String> {
-        self.update(home, &raw.mitm).await?;
-        if !raw.mitm.enable {
-            tunnel.set_mitm_runtime(None);
-            return Ok(None);
-        }
-        let store = self
-            .store()
-            .ok_or_else(|| "mitm: Root CA store unavailable".to_owned())?;
-        let matcher = match validated {
-            Some(validated) => Arc::clone(&validated.matcher),
-            None => Arc::new(
-                HostPortMatcher::new(&raw.mitm.hostname, &raw.mitm.ports)
-                    .map_err(|error| format!("mitm: {error}"))?,
-            ),
+        let default_max_body = validated_http_engine
+            .map_or(raw.http_engine.max_body_size, |he| he.max_body_size)
+            .max(1);
+        let rules: Option<Arc<MitmRules>> = match validated_rules {
+            Some(existing) => Some(Arc::clone(existing)),
+            None => compile_mitm_rules(
+                &raw.rewrite,
+                &raw.map_local,
+                if raw.http_engine.enable {
+                    default_max_body
+                } else {
+                    DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE
+                },
+                Some(home),
+            )
+            .map_err(|error| error.to_string())?,
         };
-        let runtime = Arc::new(
-            MitmRuntime::from_config(raw, matcher, store, tunnel, Arc::new(NoopInterceptor))
-                .map_err(|error| format!("mitm: {error}"))?,
-        );
-        tunnel.set_mitm_runtime(Some(Arc::clone(&runtime)));
-        Ok(Some(runtime))
+        let interceptor: Arc<dyn Interceptor> = match &rules {
+            Some(bundle) => bundle.build_interceptor(),
+            None => Arc::new(NoopInterceptor),
+        };
+
+        self.update(home, &raw.mitm).await?;
+
+        let mitm_runtime = if raw.mitm.enable {
+            let store = self
+                .store()
+                .ok_or_else(|| "mitm: Root CA store unavailable".to_owned())?;
+            let matcher = match validated_mitm {
+                Some(validated) => Arc::clone(&validated.matcher),
+                None => Arc::new(
+                    HostPortMatcher::new(&raw.mitm.hostname, &raw.mitm.ports)
+                        .map_err(|error| format!("mitm: {error}"))?,
+                ),
+            };
+            let runtime = Arc::new(
+                MitmRuntime::from_config(raw, matcher, store, tunnel, Arc::clone(&interceptor))
+                    .map_err(|error| format!("mitm: {error}"))?,
+            );
+            tunnel.set_mitm_runtime(Some(Arc::clone(&runtime)));
+            Some(runtime)
+        } else {
+            tunnel.set_mitm_runtime(None);
+            None
+        };
+
+        if raw.http_engine.enable {
+            let (matcher, max_body_size) = match validated_http_engine {
+                Some(validated) => (Arc::clone(&validated.matcher), validated.max_body_size),
+                None => {
+                    let matcher =
+                        HostPortMatcher::new(&raw.http_engine.hostname, &raw.http_engine.ports)
+                            .map_err(|error| format!("http-engine: {error}"))?;
+                    (Arc::new(matcher), raw.http_engine.max_body_size)
+                }
+            };
+            let http_rt = match &mitm_runtime {
+                Some(rt) => HttpEngineRuntime::with_shared_engine(
+                    matcher,
+                    Arc::clone(rt.engine.http_engine()),
+                    max_body_size,
+                ),
+                None => {
+                    HttpEngineRuntime::from_config(raw, matcher, tunnel, interceptor, max_body_size)
+                        .map_err(|error| format!("http-engine: {error}"))?
+                }
+            };
+            tunnel.set_http_engine_runtime(Some(Arc::new(http_rt)));
+        } else {
+            tunnel.set_http_engine_runtime(None);
+        }
+
+        tunnel.set_mitm_rules(rules);
+        Ok(mitm_runtime)
     }
 
     /// Returns the active reload-safe Root CA store for downstream Leaf Certificate issuers.

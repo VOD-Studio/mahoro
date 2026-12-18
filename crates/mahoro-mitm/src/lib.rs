@@ -3,6 +3,8 @@
 //! Provides Root CA generation, PEM loading, atomic persistence, reload-safe storage,
 //! and hostname/port matching policies.
 
+pub use http;
+
 pub mod ca;
 pub mod cert;
 pub mod codec;

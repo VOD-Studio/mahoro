@@ -205,6 +205,8 @@ pub struct Tunnel {
     mitm: RwLock<Option<Arc<crate::mitm::MitmRuntime>>>,
     #[cfg(feature = "mitm")]
     http_engine: RwLock<Option<Arc<crate::mitm::HttpEngineRuntime>>>,
+    #[cfg(feature = "mitm")]
+    mitm_rules: RwLock<Option<Arc<crate::mitm::MitmRules>>>,
 }
 
 enum TunnelContinuity<'a> {
@@ -313,6 +315,8 @@ impl Tunnel {
             mitm: RwLock::new(None),
             #[cfg(feature = "mitm")]
             http_engine: RwLock::new(None),
+            #[cfg(feature = "mitm")]
+            mitm_rules: RwLock::new(None),
         }
     }
 
@@ -1921,6 +1925,25 @@ impl Tunnel {
     #[must_use]
     pub fn http_engine_runtime(&self) -> Option<Arc<crate::mitm::HttpEngineRuntime>> {
         self.http_engine
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Attaches or clears the compiled M2 Map Local and Rewrite rules on this tunnel.
+    #[cfg(feature = "mitm")]
+    pub fn set_mitm_rules(&self, rules: Option<Arc<crate::mitm::MitmRules>>) {
+        *self
+            .mitm_rules
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = rules;
+    }
+
+    /// Returns a cloned handle to the compiled M2 Map Local and Rewrite rules, if any.
+    #[cfg(feature = "mitm")]
+    #[must_use]
+    pub fn mitm_rules(&self) -> Option<Arc<crate::mitm::MitmRules>> {
+        self.mitm_rules
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()

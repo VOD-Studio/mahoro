@@ -296,7 +296,11 @@ impl Controller {
         {
             router = router
                 .route("/mitm/status", get(mitm::status))
-                .route("/mitm/ca", get(mitm::ca));
+                .route("/mitm/ca", get(mitm::ca))
+                .route(
+                    "/mitm/rewrites",
+                    get(mitm::rewrites).patch(mitm::patch_rewrites),
+                );
         }
         let secret = Arc::<str>::from(if self.local_socket { "" } else { &raw.secret });
         router = router.route_layer(middleware::from_fn_with_state(
@@ -808,7 +812,10 @@ mod tests {
             .await
             .unwrap();
         let parsed: Value = serde_json::from_slice(&body).unwrap();
-        assert!(parsed.as_object().unwrap().get("mitm").is_none());
+        let obj = parsed.as_object().unwrap();
+        for key in ["mitm", "http-engine", "rewrite", "map-local"] {
+            assert!(obj.get(key).is_none(), "unexpected {key} in /configs");
+        }
     }
 
     #[cfg(not(feature = "mitm"))]
@@ -821,7 +828,7 @@ mod tests {
             tunnel,
         })))
         .router();
-        for path in ["/mitm/status", "/mitm/ca"] {
+        for path in ["/mitm/status", "/mitm/ca", "/mitm/rewrites"] {
             let response = router
                 .clone()
                 .oneshot(

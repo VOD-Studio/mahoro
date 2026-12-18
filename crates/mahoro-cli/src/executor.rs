@@ -760,8 +760,15 @@ impl Executor {
         #[cfg(feature = "mitm")]
         let mitm = {
             let mut slot = crate::mitm::MitmSlot::default();
-            slot.configure_tunnel(&home, &config.raw, config.mitm.as_ref(), &tunnel)
-                .await?;
+            slot.configure_tunnel(
+                &home,
+                &config.raw,
+                config.mitm.as_ref(),
+                config.http_engine.as_ref(),
+                config.mitm_rules.as_ref(),
+                &tunnel,
+            )
+            .await?;
             Arc::new(Mutex::new(slot))
         };
         let live = Live::new(config.raw, tunnel)?;
@@ -991,7 +998,14 @@ impl Executor {
         self.mitm
             .lock()
             .await
-            .configure_tunnel(&self.home, &config.raw, config.mitm.as_ref(), &tunnel)
+            .configure_tunnel(
+                &self.home,
+                &config.raw,
+                config.mitm.as_ref(),
+                config.http_engine.as_ref(),
+                config.mitm_rules.as_ref(),
+                &tunnel,
+            )
             .await?;
         let live = Live::new(config.raw, tunnel)?;
         // Wait for transactional firewall changes before mutating named

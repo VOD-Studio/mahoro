@@ -52,9 +52,13 @@ mod yaml_input;
 pub use diagnostic::{format_without_arguments as format_diagnostic, quote as quote_diagnostic};
 pub use global_shadowsocks::GlobalShadowsocksConfig;
 pub use global_vmess::GlobalVmessConfig;
+pub use mitm::{
+    DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE, HTTP_ENGINE_DISABLED_ERROR, MAP_LOCAL_DISABLED_ERROR,
+    MITM_DISABLED_ERROR, MITM_ENABLED, REWRITE_DISABLED_ERROR, RawHttpEngine, RawMapLocalRule,
+    RawMitm, RawRewriteRule,
+};
 #[cfg(feature = "mitm")]
-pub use mitm::ValidatedMitm;
-pub use mitm::{MITM_DISABLED_ERROR, MITM_ENABLED, RawMitm};
+pub use mitm::{ValidatedHttpEngine, ValidatedMitm, compile_mitm_rules};
 pub use named_hysteria2::{Hysteria2Masquerade, Hysteria2RealmOptions, NamedHysteria2};
 pub use named_mieru::NamedMieru;
 pub use named_proxy::{
@@ -250,6 +254,12 @@ pub struct RawConfig {
     pub tls: RawTls,
     #[serde(deserialize_with = "null_default")]
     pub mitm: RawMitm,
+    #[serde(deserialize_with = "null_default")]
+    pub http_engine: RawHttpEngine,
+    #[serde(deserialize_with = "null_default")]
+    pub rewrite: Vec<RawRewriteRule>,
+    #[serde(deserialize_with = "null_default")]
+    pub map_local: Vec<RawMapLocalRule>,
     pub clash_for_android: RawClashForAndroid,
 }
 
@@ -322,6 +332,9 @@ impl Default for RawConfig {
             sniffer: RawSniffer::default(),
             tls: RawTls::default(),
             mitm: RawMitm::default(),
+            http_engine: RawHttpEngine::default(),
+            rewrite: Vec::new(),
+            map_local: Vec::new(),
             clash_for_android: RawClashForAndroid::default(),
         }
     }
@@ -989,6 +1002,12 @@ pub struct ValidatedConfig {
     /// Validated MITM policy when `mitm.enable` is true.
     #[cfg(feature = "mitm")]
     pub mitm: Option<ValidatedMitm>,
+    /// Validated plaintext HTTP Engine policy when `http-engine.enable` is true.
+    #[cfg(feature = "mitm")]
+    pub http_engine: Option<ValidatedHttpEngine>,
+    /// Compiled `rewrite:` and `map-local:` interceptors when any rules are configured.
+    #[cfg(feature = "mitm")]
+    pub mitm_rules: Option<Arc<crate::mitm::MitmRules>>,
 }
 
 impl ValidatedConfig {
@@ -1298,9 +1317,18 @@ pub(crate) fn parse_with_home(
     }
 
     #[cfg(feature = "mitm")]
-    let mitm = mitm::validate_mitm(&raw.mitm, home)?;
+    let (mitm, http_engine, mitm_rules) = {
+        let mitm = mitm::validate_mitm(&raw.mitm, home)?;
+        let http_engine = mitm::validate_http_engine(&raw.http_engine)?;
+        let default_max_body = http_engine
+            .as_ref()
+            .map_or(DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE, |he| he.max_body_size);
+        let mitm_rules =
+            mitm::compile_mitm_rules(&raw.rewrite, &raw.map_local, default_max_body, home)?;
+        (mitm, http_engine, mitm_rules)
+    };
     #[cfg(not(feature = "mitm"))]
-    mitm::validate_mitm(&raw.mitm, home)?;
+    mitm::validate_mitm_without_feature(&raw.mitm, &raw.http_engine, &raw.rewrite, &raw.map_local)?;
 
     Ok(ValidatedConfig {
         raw,
@@ -1314,6 +1342,10 @@ pub(crate) fn parse_with_home(
         named_proxy,
         #[cfg(feature = "mitm")]
         mitm,
+        #[cfg(feature = "mitm")]
+        http_engine,
+        #[cfg(feature = "mitm")]
+        mitm_rules,
     })
 }
 

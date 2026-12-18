@@ -10,9 +10,12 @@ use mahoro_mitm::ca::RootCaStore;
 use mahoro_mitm::cert::LazyCertIssuer;
 use mahoro_mitm::engine::{MitmEngine, MitmEngineConfig};
 use mahoro_mitm::http_engine::HttpEngine;
-use mahoro_mitm::interceptor::Interceptor;
+use mahoro_mitm::interceptor::{Interceptor, InterceptorChain, NoopInterceptor};
+use mahoro_mitm::map_local::MapLocalInterceptor;
 use mahoro_mitm::matcher::HostPortMatcher;
 use mahoro_mitm::pinning::{PinningConfig, PinningEvent, PinningInterceptor, PinningTracker};
+use mahoro_mitm::rewrite::RewriteInterceptor;
+pub use mahoro_mitm::rewrite::RuleSummary;
 use mahoro_mitm::upstream::{
     BoxedStream, UpstreamDialer, UpstreamTarget, UpstreamTlsConfig, UpstreamTlsConnector,
 };
@@ -234,6 +237,76 @@ impl HttpEngineRuntime {
     #[must_use]
     pub fn next_connection_id(&self) -> u64 {
         self.next_conn_id.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+/// Compiled M2 Map Local and Rewrite interceptors shared across TLS MITM Interception,
+/// the plaintext HTTP Engine, and the External Controller `/mitm/rewrites` API.
+#[derive(Debug)]
+pub struct MitmRules {
+    /// Compiled pre-dial Map Local rules (evaluated ahead of Rewrite rules).
+    pub map_local: Arc<MapLocalInterceptor>,
+    /// Compiled Rewrite rules (redirects, reverse-proxy URL rewrites, rejects, headers, bodies).
+    pub rewrite: Arc<RewriteInterceptor>,
+}
+
+impl MitmRules {
+    /// Creates a new [`MitmRules`] bundle.
+    #[must_use]
+    pub fn new(map_local: Arc<MapLocalInterceptor>, rewrite: Arc<RewriteInterceptor>) -> Self {
+        Self { map_local, rewrite }
+    }
+
+    /// Returns `true` when neither Map Local nor Rewrite rules are configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.map_local.is_empty() && self.rewrite.is_empty()
+    }
+
+    /// Builds an ordered [`Interceptor`] placing Map Local ahead of Rewrite rules,
+    /// or [`NoopInterceptor`] when both lists are empty.
+    #[must_use]
+    pub fn build_interceptor(&self) -> Arc<dyn Interceptor> {
+        if self.is_empty() {
+            return Arc::new(NoopInterceptor);
+        }
+        let mut chain = InterceptorChain::new();
+        if !self.map_local.is_empty() {
+            chain.push(Arc::clone(&self.map_local) as Arc<dyn Interceptor>);
+        }
+        if !self.rewrite.is_empty() {
+            chain.push(Arc::clone(&self.rewrite) as Arc<dyn Interceptor>);
+        }
+        Arc::new(chain)
+    }
+
+    /// Returns a snapshot of all compiled Map Local and Rewrite rules with live hit counts.
+    #[must_use]
+    pub fn summaries(&self) -> Vec<RuleSummary> {
+        let mut out = self.map_local.summaries();
+        out.extend(self.rewrite.summaries());
+        out
+    }
+
+    /// Toggles the rule matching `id`, returning the updated summary if found.
+    pub fn set_enabled_by_id(&self, id: &str, enabled: bool) -> Option<RuleSummary> {
+        self.map_local
+            .set_enabled_by_id(id, enabled)
+            .or_else(|| self.rewrite.set_enabled_by_id(id, enabled))
+    }
+
+    /// Toggles all rules matching `name`, returning updated summaries.
+    pub fn set_enabled_by_name(&self, name: &str, enabled: bool) -> Vec<RuleSummary> {
+        let mut updated = self.map_local.set_enabled_by_name(name, enabled);
+        updated.extend(self.rewrite.set_enabled_by_name(name, enabled));
+        updated
+    }
+
+    /// Toggles all rules matching `tag`, returning updated summaries.
+    pub fn set_enabled_by_tag(&self, tag: &str, enabled: bool) -> Vec<RuleSummary> {
+        let mut updated = self.map_local.set_enabled_by_tag(tag, enabled);
+        updated.extend(self.rewrite.set_enabled_by_tag(tag, enabled));
+        updated
     }
 }
 

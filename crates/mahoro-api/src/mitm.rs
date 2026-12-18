@@ -1,7 +1,10 @@
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use mahoro_core::mitm::RuleSummary;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{ApiError, Controller};
@@ -124,6 +127,107 @@ pub async fn ca(
             .into_response(),
     };
     Ok(response)
+}
+
+fn rule_summary_json(rule: RuleSummary) -> Value {
+    json!({
+        "id": rule.id,
+        "name": rule.name,
+        "tag": rule.tag,
+        "kind": rule.kind,
+        "pattern": rule.pattern,
+        "enabled": rule.enabled,
+        "hits": rule.hits,
+    })
+}
+
+/// Lists all compiled `map-local:` and `rewrite:` rules with live hit counts and enabled state.
+pub async fn rewrites(State(state): State<Controller>) -> Json<Value> {
+    let rules: Vec<Value> = state
+        .tunnel()
+        .mitm_rules()
+        .map(|bundle| {
+            bundle
+                .summaries()
+                .into_iter()
+                .map(rule_summary_json)
+                .collect()
+        })
+        .unwrap_or_default();
+    Json(json!({ "rules": rules }))
+}
+
+#[derive(Debug, Deserialize)]
+struct PatchRewritesRequest {
+    id: Option<String>,
+    name: Option<String>,
+    tag: Option<String>,
+    enabled: bool,
+}
+
+/// Toggles compiled `map-local:` or `rewrite:` rules at runtime by `id`, `name`, or `tag`.
+pub async fn patch_rewrites(
+    State(state): State<Controller>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let payload: PatchRewritesRequest = serde_json::from_slice(&body).map_err(|error| {
+        ApiError::new(StatusCode::BAD_REQUEST, format!("invalid JSON: {error}"))
+    })?;
+
+    let id = payload
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let name = payload
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tag = payload
+        .tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let selector_count =
+        usize::from(id.is_some()) + usize::from(name.is_some()) + usize::from(tag.is_some());
+    if selector_count != 1 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "exactly one of `id`, `name`, or `tag` must be specified",
+        ));
+    }
+
+    let Some(rules) = state.tunnel().mitm_rules() else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no rewrite or map-local rules are configured",
+        ));
+    };
+
+    let updated: Vec<RuleSummary> = if let Some(id) = id {
+        rules
+            .set_enabled_by_id(id, payload.enabled)
+            .into_iter()
+            .collect()
+    } else if let Some(name) = name {
+        rules.set_enabled_by_name(name, payload.enabled)
+    } else if let Some(tag) = tag {
+        rules.set_enabled_by_tag(tag, payload.enabled)
+    } else {
+        Vec::new()
+    };
+
+    if updated.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no matching rewrite or map-local rule found",
+        ));
+    }
+
+    let updated_json: Vec<Value> = updated.into_iter().map(rule_summary_json).collect();
+    Ok(Json(json!({ "updated": updated_json })))
 }
 
 #[cfg(test)]
@@ -385,5 +489,179 @@ mod tests {
         assert_eq!(parsed["auto_bypass_on_pinning"], false);
         assert_eq!(parsed["pinning_events"], json!([]));
         assert_eq!(parsed["pinning_bypasses"], json!([]));
+    }
+
+    async fn patch_response(
+        router: &axum::Router,
+        uri: &str,
+        auth: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Vec<u8>) {
+        let mut req = Request::builder()
+            .method("PATCH")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(token) = auth {
+            req = req.header(header::AUTHORIZATION, token);
+        }
+        let resp = router
+            .clone()
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+        (status, bytes)
+    }
+
+    #[tokio::test]
+    async fn mitm_rewrites_requires_auth_lists_rules_and_toggles_by_id_name_tag() {
+        use mahoro_core::mitm::MitmRules;
+        use mahoro_mitm::map_local::{MapLocalInterceptor, MapLocalRuleSpec, MapLocalSource};
+        use mahoro_mitm::rewrite::{
+            RejectKind, RewriteActionSpec, RewriteInterceptor, RewriteRuleSpec,
+        };
+
+        let (runtime, router) = build_runtime("secret");
+        let auth = Some("Bearer secret");
+
+        // Unauthenticated requests are rejected with 401.
+        let (status, _, _) = get_response(&router, "/mitm/rewrites", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = patch_response(
+            &router,
+            "/mitm/rewrites",
+            None,
+            json!({ "id": "r1", "enabled": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Empty list before rules are attached; PATCH returns 404.
+        let (status, _, body) = get_response(&router, "/mitm/rewrites", auth).await;
+        assert_eq!(status, StatusCode::OK);
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["rules"], json!([]));
+        let (status, _) = patch_response(
+            &router,
+            "/mitm/rewrites",
+            auth,
+            json!({ "id": "r1", "enabled": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Attach compiled rules to the tunnel.
+        let map_local = Arc::new(
+            MapLocalInterceptor::new(vec![
+                MapLocalRuleSpec::new(
+                    r"^https://mock\.test/a$",
+                    MapLocalSource::InlineText("ok".to_owned()),
+                )
+                .with_id("ml-1")
+                .with_name("Mock A")
+                .with_tag("dev"),
+            ])
+            .unwrap(),
+        );
+        let rewrite = Arc::new(
+            RewriteInterceptor::new(vec![
+                RewriteRuleSpec::new(
+                    r"^https://ads\.test/.*",
+                    RewriteActionSpec::Reject(RejectKind::Img),
+                )
+                .with_id("rw-1")
+                .with_name("Block Ads")
+                .with_tag("ads"),
+                RewriteRuleSpec::new(
+                    r"^https://track\.test/.*",
+                    RewriteActionSpec::Reject(RejectKind::Dict),
+                )
+                .with_id("rw-2")
+                .with_name("Block Track")
+                .with_tag("ads"),
+            ])
+            .unwrap(),
+        );
+        runtime
+            .current()
+            .tunnel
+            .set_mitm_rules(Some(Arc::new(MitmRules::new(map_local, rewrite))));
+
+        let (status, _, body) = get_response(&router, "/mitm/rewrites", auth).await;
+        assert_eq!(status, StatusCode::OK);
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["rules"].as_array().unwrap().len(), 3);
+
+        // Invalid selector combinations return 400.
+        let (status, _) =
+            patch_response(&router, "/mitm/rewrites", auth, json!({ "enabled": false })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = patch_response(
+            &router,
+            "/mitm/rewrites",
+            auth,
+            json!({ "id": "rw-1", "tag": "ads", "enabled": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Toggle by tag disables both `ads` rules at once.
+        let (status, body) = patch_response(
+            &router,
+            "/mitm/rewrites",
+            auth,
+            json!({ "tag": "ads", "enabled": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["updated"].as_array().unwrap().len(), 2);
+        assert!(
+            parsed["updated"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["enabled"] == false)
+        );
+
+        // Toggle by id re-enables rw-1 only.
+        let (status, body) = patch_response(
+            &router,
+            "/mitm/rewrites",
+            auth,
+            json!({ "id": "rw-1", "enabled": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["updated"][0]["id"], "rw-1");
+        assert_eq!(parsed["updated"][0]["enabled"], true);
+
+        // Toggle by name disables Mock A.
+        let (status, body) = patch_response(
+            &router,
+            "/mitm/rewrites",
+            auth,
+            json!({ "name": "Mock A", "enabled": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["updated"][0]["id"], "ml-1");
+        assert_eq!(parsed["updated"][0]["enabled"], false);
+
+        // Unknown rule returns 404.
+        let (status, _) = patch_response(
+            &router,
+            "/mitm/rewrites",
+            auth,
+            json!({ "id": "does-not-exist", "enabled": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }

@@ -80,6 +80,7 @@ crabtables = { path = "../../vendor/crabtables", version = "=0.1.0", features = 
 libloading = "0.8.9"
 
 [dev-dependencies]
+flate2 = "1"
 trycmd = "1"
 tempfile = "3"
 x509-parser = "0.18"
