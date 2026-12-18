@@ -562,6 +562,7 @@ impl Tunnel {
             fakeip_v4,
             fakeip_v6,
             fakeip_filter,
+            fakeip_disable_mapping: raw.dns.fake_ip_disable_mapping,
             fakeip_ttl: raw.dns.fake_ip_ttl,
             cache_max_size: raw.dns.cache_max_size,
             cache_algorithm: match raw.dns.cache_algorithm.as_str() {

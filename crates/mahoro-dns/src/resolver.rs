@@ -379,6 +379,7 @@ pub struct ResolverConfig {
     pub fakeip_v4: Option<Arc<FakeIpPool>>,
     pub fakeip_v6: Option<Arc<FakeIpPool>>,
     pub fakeip_filter: FakeIpFilter,
+    pub fakeip_disable_mapping: bool,
     pub fakeip_ttl: u32,
     pub cache_max_size: usize,
     pub cache_algorithm: CacheAlgorithm,
@@ -404,6 +405,7 @@ impl Default for ResolverConfig {
             fakeip_v4: None,
             fakeip_v6: None,
             fakeip_filter: FakeIpFilter::default(),
+            fakeip_disable_mapping: false,
             fakeip_ttl: 1,
             cache_max_size: 4096,
             cache_algorithm: CacheAlgorithm::Lru,
@@ -499,13 +501,25 @@ impl DnsResolver {
         }
     }
 
-    /// Releases pooled upstream connections after a network change. Cached answers remain valid.
+    /// Releases pooled upstream connections after a network change. Cached answers remain valid,
+    /// while in-flight singleflight queries are forgotten before and after resetting pools so new
+    /// requests do not join lookups stuck on the old network.
     pub fn reset_connections(&self) {
+        self.forget_inflight();
         self.bootstrap.doq.reset();
         self.bootstrap.dot.reset();
         self.bootstrap.doh3.reset();
         self.bootstrap.doh_tcp.reset();
         self.bootstrap.doh_plain.reset();
+        self.forget_inflight();
+    }
+
+    fn forget_inflight(&self) {
+        self.cache.reset_pending();
+        self.bootstrap.cache.reset_pending();
+        for resolver in self.outbound_resolvers() {
+            resolver.forget_inflight();
+        }
     }
 
     /// Android's separate network-change notification flushes the default
@@ -982,7 +996,10 @@ impl DnsResolver {
 
     async fn exchange_for_service(&self, req: &Message) -> Result<Message, DnsError> {
         let mut response = self.exchange_upstream(req).await?;
-        if let Some(q) = req.queries.first()
+        let disable_mapping =
+            self.config.mode == DnsMode::FakeIp && self.config.fakeip_disable_mapping;
+        if !disable_mapping
+            && let Some(q) = req.queries.first()
             && q.query_class() == DNSClass::IN
             && matches!(
                 q.query_type(),
@@ -2715,5 +2732,80 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[tokio::test]
+    async fn fakeip_disable_mapping_skips_upstream_reverse_mapping_but_keeps_hosts_and_fakeip() {
+        use hickory_proto::op::Query;
+        use hickory_proto::rr::Name;
+
+        let addr = spawn_mock_udp_dns(Ipv4Addr::new(93, 184, 216, 34)).await;
+        let mut hosts = HostsTable::new(false);
+        hosts.insert_str("host.example", "93.184.216.35").unwrap();
+        let hosts = Arc::new(hosts);
+
+        let make_resolver = |disable_mapping: bool| {
+            let mut filter = FakeIpFilter::new(FakeIpFilterMode::Blacklist);
+            filter.insert("bypass.example").unwrap();
+            let pool = Arc::new(FakeIpPool::new(DEFAULT_FAKEIP_RANGE_V4, 64).unwrap());
+            DnsResolver::new(ResolverConfig {
+                mode: DnsMode::FakeIp,
+                nameservers: vec![NameServer::parse(&format!("udp://{addr}")).unwrap()],
+                hosts: hosts.clone(),
+                use_hosts: true,
+                fakeip_v4: Some(pool),
+                fakeip_filter: filter,
+                fakeip_disable_mapping: disable_mapping,
+                ..Default::default()
+            })
+        };
+
+        let make_query = |name: &str| {
+            let mut msg = Message::query();
+            msg.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+            msg
+        };
+
+        let enabled = make_resolver(false);
+        enabled
+            .exchange(&make_query("bypass.example."))
+            .await
+            .unwrap();
+        assert_eq!(
+            enabled.mapped_host(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+            Some("bypass.example".to_owned())
+        );
+
+        let disabled = make_resolver(true);
+        disabled
+            .exchange(&make_query("bypass.example."))
+            .await
+            .unwrap();
+        assert_eq!(
+            disabled.mapped_host(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+            None
+        );
+
+        // Hosts mapping and FakeIP leases still resolve as expected.
+        disabled
+            .exchange(&make_query("host.example."))
+            .await
+            .unwrap();
+        assert_eq!(
+            disabled.mapped_host(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35))),
+            Some("host.example".to_owned())
+        );
+
+        let fake_resp = disabled
+            .exchange(&make_query("fake.example."))
+            .await
+            .unwrap();
+        let RData::A(fake_ip) = fake_resp.answers[0].data else {
+            panic!("expected fake-ip A record");
+        };
+        assert_eq!(
+            disabled.mapped_host(IpAddr::V4(fake_ip.0)),
+            Some("fake.example".to_owned())
+        );
     }
 }

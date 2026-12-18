@@ -286,7 +286,10 @@ fn field_type(parent: &str, key: &str) -> Option<&'static str> {
         ("config.RawTun", "device" | "dns-mode") => "string",
         ("config.RawDNS", "enhanced-mode") => "constant.DNSMode",
         ("config.RawDNS", "fake-ip-filter-mode") => "constant.FilterMode",
-        ("config.RawDNS", "enable" | "ipv6" | "respect-rules" | "use-hosts") => "bool",
+        (
+            "config.RawDNS",
+            "enable" | "ipv6" | "respect-rules" | "use-hosts" | "fake-ip-disable-mapping",
+        ) => "bool",
         ("config.RawDNS", "listen" | "fake-ip-range" | "fake-ip-range6") => "string",
         ("config.RawDNS", "nameserver" | "default-nameserver" | "fallback") => "[]string",
         _ => return None,
