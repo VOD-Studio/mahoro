@@ -64,6 +64,7 @@ pub struct Config {
     pub sc_max_buffered_posts: String,
     pub sc_max_each_post_bytes: String,
     pub sc_min_posts_interval_ms: String,
+    pub max_receive_buffer_per_stream: u32,
     pub reuse: Option<ReuseConfig>,
     pub download: Option<Box<Config>>,
 }

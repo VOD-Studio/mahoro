@@ -808,3 +808,103 @@ async fn closing_a_stream_ends_the_server_session_in_every_mode() {
             .unwrap_or_else(|_| panic!("{mode} session outlived the closed client"));
     }
 }
+
+#[tokio::test]
+async fn h2_receive_window_emits_initial_window_size_setting() {
+    const CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+    for (configured, expected) in [(0u32, 2u32 << 20), (8 << 20, 8 << 20), (16 << 20, 16 << 20)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut preface = [0u8; 24];
+            stream.read_exact(&mut preface).await.unwrap();
+            assert_eq!(&preface, CLIENT_PREFACE);
+
+            let mut header = [0u8; 9];
+            stream.read_exact(&mut header).await.unwrap();
+            let length =
+                ((header[0] as usize) << 16) | ((header[1] as usize) << 8) | (header[2] as usize);
+            assert_eq!(header[3], 0x04, "expected HTTP/2 SETTINGS frame");
+            let mut payload = vec![0u8; length];
+            stream.read_exact(&mut payload).await.unwrap();
+            let mut initial_window = None;
+            for entry in payload.chunks_exact(6) {
+                let id = u16::from_be_bytes([entry[0], entry[1]]);
+                let value = u32::from_be_bytes([entry[2], entry[3], entry[4], entry[5]]);
+                if id == 0x04 {
+                    initial_window = Some(value);
+                }
+            }
+            initial_window
+        });
+
+        let client = Client::new(
+            Config {
+                path: "/win".to_owned(),
+                host: "localhost".to_owned(),
+                mode: "stream-one".to_owned(),
+                max_receive_buffer_per_stream: configured,
+                ..Config::default()
+            },
+            false,
+        )
+        .unwrap();
+        let make = move || {
+            Transport::with_h2_receive_window(HttpVersion::Http2, -1, configured, tcp_dial(address))
+        };
+        let reuse = client.reuse_set();
+        let dial_task = tokio::spawn(async move {
+            let _ = client.dial(&reuse, &make, None).await;
+        });
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        dial_task.abort();
+        assert_eq!(got, Some(expected), "configured window {configured}");
+    }
+}
+
+#[tokio::test]
+async fn reuse_manager_skips_expired_busy_entries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for config in [
+        ReuseConfig {
+            max_concurrency: "16".to_owned(),
+            h_max_reusable_secs: "1".to_owned(),
+            ..ReuseConfig::default()
+        },
+        ReuseConfig {
+            max_connections: "1".to_owned(),
+            h_max_reusable_secs: "1".to_owned(),
+            ..ReuseConfig::default()
+        },
+    ] {
+        let manager = super::reuse::ReuseManager::new(&config).unwrap();
+        let created = Arc::new(AtomicUsize::new(0));
+        let make = || {
+            created.fetch_add(1, Ordering::SeqCst);
+            Transport::new(
+                HttpVersion::Http2,
+                -1,
+                Arc::new(|| Box::pin(async { Err(std::io::Error::other("unused")) })),
+            )
+        };
+        let lease1 = manager.get(&make);
+        assert_eq!(created.load(Ordering::SeqCst), 1);
+
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+        let lease2 = manager.get(&make);
+        assert_eq!(
+            created.load(Ordering::SeqCst),
+            2,
+            "expired busy entry should not be reused"
+        );
+        drop(lease1);
+        drop(lease2);
+    }
+}
