@@ -1008,6 +1008,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
+name = "cms"
+version = "0.3.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d089eddc8a5c984d82fcf1427367a6fa0d019d5af04b6e3197e86c8989533b8d"
+dependencies = [
+ "const-oid 0.10.3",
+ "der 0.8.3",
+ "spki 0.8.1",
+ "x509-cert",
+]
+
+[[package]]
 name = "colorchoice"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1496,6 +1508,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
 dependencies = [
  "const-oid 0.10.3",
+ "der_derive",
+ "flagset",
  "pem-rfc7468 1.0.0",
  "zeroize",
 ]
@@ -1512,6 +1526,17 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "rusticata-macros",
+]
+
+[[package]]
+name = "der_derive"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59600e2c2d636fde9b65e99cc6445ac770c63d3628195ff39932b8d6d7409903"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2017,6 +2042,12 @@ name = "fixedbitset"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
+
+[[package]]
+name = "flagset"
+version = "0.4.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
 
 [[package]]
 name = "flate2"
@@ -4206,16 +4237,23 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "flate2",
  "futures-util",
  "hickory-proto 0.26.4",
  "mahoro-common",
  "mahoro-core",
  "mahoro-dns",
+ "mahoro-mitm",
  "mahoro-outbound",
+ "mahoro-tls",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "subtle",
+ "tempfile",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tower-http",
  "url",
@@ -4229,6 +4267,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "crabtables",
+ "flate2",
  "getrandom 0.4.4",
  "ipnet",
  "jni",
@@ -4242,15 +4281,20 @@ dependencies = [
  "mahoro-inbound",
  "mahoro-kcptun",
  "mahoro-kcptun-snappy",
+ "mahoro-mitm",
  "mahoro-net",
  "mahoro-outbound",
  "mahoro-rules",
+ "mahoro-script",
  "mahoro-tls",
  "mahoro-transport",
  "notify",
  "openssl",
  "quinn-jls",
+ "rcgen",
+ "rustls",
  "serde_json",
+ "sha2 0.11.3",
  "socket2",
  "system-configuration",
  "tempfile",
@@ -4259,6 +4303,7 @@ dependencies = [
  "tokio-rustls",
  "trycmd",
  "windows-sys 0.61.2",
+ "x509-parser",
 ]
 
 [[package]]
@@ -4307,18 +4352,22 @@ dependencies = [
  "mahoro-dns",
  "mahoro-kcptun",
  "mahoro-mieru",
+ "mahoro-mitm",
  "mahoro-net",
  "mahoro-outbound",
  "mahoro-rules",
+ "mahoro-script",
  "mahoro-tls",
  "mahoro-transport",
  "mahoro-tun",
  "md-5",
  "notify",
  "percent-encoding",
+ "rcgen",
  "redb",
  "regex",
  "regex-syntax",
+ "rustls",
  "serde",
  "serde_json",
  "sevenz-rust2",
@@ -4326,6 +4375,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "url",
  "uuid",
@@ -4478,6 +4528,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "mahoro-mitm"
+version = "1.19.35"
+dependencies = [
+ "base64 0.22.1",
+ "brotli",
+ "brotli-decompressor",
+ "bytes",
+ "fancy-regex",
+ "flate2",
+ "futures-util",
+ "getrandom 0.4.4",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "lru 0.18.5",
+ "mahoro-tls",
+ "mime_guess",
+ "p12-keystore",
+ "rcgen",
+ "regex",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "url",
+ "x509-parser",
+ "zstd",
+]
+
+[[package]]
 name = "mahoro-net"
 version = "1.19.35"
 dependencies = [
@@ -4609,6 +4695,26 @@ dependencies = [
  "serde_json",
  "twox-hash",
  "zstd",
+]
+
+[[package]]
+name = "mahoro-script"
+version = "1.19.35"
+dependencies = [
+ "bytes",
+ "chrono",
+ "flate2",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "mahoro-mitm",
+ "rquickjs",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -5335,6 +5441,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c45bb4a6ae1280ec0803b1ef9d3455eb50f01efbbe1447ab020f1d54fba9d8"
 
 [[package]]
+name = "p12-keystore"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e3deca284d37ac9cda576fccec53919f8d7932c58af3f81ae4632e922c9bff7"
+dependencies = [
+ "cbc",
+ "cms",
+ "der 0.8.3",
+ "des",
+ "hex",
+ "hmac 0.13.0",
+ "pkcs12",
+ "pkcs5",
+ "pkcs8 0.11.0",
+ "rand 0.10.5",
+ "rc2",
+ "sha1 0.11.0",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "x509-parser",
+]
+
+[[package]]
 name = "p224"
 version = "0.14.0-rc.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5602,6 +5731,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "pkcs12"
+version = "0.2.0-rc.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9fd993500a1de8a428a2e6cc9a2ec942c99a801a88d58a24fb986c5ad3b767ca"
+dependencies = [
+ "cms",
+ "const-oid 0.10.3",
+ "der 0.8.3",
+ "digest 0.11.3",
+ "spki 0.8.1",
+ "x509-cert",
+ "zeroize",
+]
+
+[[package]]
 name = "pkcs5"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5614,6 +5758,7 @@ dependencies = [
  "pbkdf2",
  "rand_core 0.10.1",
  "scrypt",
+ "sha1 0.11.0",
  "sha2 0.11.3",
  "spki 0.8.1",
 ]
@@ -6220,6 +6365,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rc2"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ceda21af1ae61033b63175653a1af86cae399d79cd03ca80ba347eb3a6c4a7fe"
+dependencies = [
+ "cipher 0.5.2",
+]
+
+[[package]]
 name = "rc4"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6350,6 +6504,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "relative-path"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "efd67dfe9799ae99114bb9b722150079d2b907a178d66492f4402df6b84f4d68"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "rend"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6471,6 +6634,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "rquickjs"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a4dcc7db1e888829a16605ecec1c3a9a77aced8f768f2edd8206aabfeeef5eb"
+dependencies = [
+ "rquickjs-core",
+]
+
+[[package]]
+name = "rquickjs-core"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e1d41096cc0f517c0549e590c4aeca7ddde905b5e8db4a30b184210378f5bc5"
+dependencies = [
+ "hashbrown 0.17.2",
+ "relative-path",
+ "rquickjs-sys",
+]
+
+[[package]]
+name = "rquickjs-sys"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0204d8d85764c3e52c58764a91cfcd962d4f3eeb7cba6f37f570e86d4c3a940"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -8866,6 +9058,17 @@ dependencies = [
  "getrandom 0.4.4",
  "rand_core 0.10.1",
  "zeroize",
+]
+
+[[package]]
+name = "x509-cert"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f475459b263c01a885f4bae7ebff1d4a936bc24a82e0e96188e4c4c70b92704d"
+dependencies = [
+ "const-oid 0.10.3",
+ "der 0.8.3",
+ "spki 0.8.1",
 ]
 
 [[package]]

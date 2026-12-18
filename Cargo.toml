@@ -30,6 +30,8 @@ members = [
     "crates/mahoro-common",
     "crates/mahoro-crypto",
     "crates/mahoro-tls",
+    "crates/mahoro-mitm",
+    "crates/mahoro-script",
     "crates/mahoro-net",
     "crates/mahoro-dns",
     "crates/mahoro-rules",
@@ -82,6 +84,8 @@ mahoro-crypto = { path = "crates/mahoro-crypto" }
 mahoro-dns = { path = "crates/mahoro-dns" }
 mahoro-net = { path = "crates/mahoro-net" }
 mahoro-tls = { path = "crates/mahoro-tls" }
+mahoro-mitm = { path = "crates/mahoro-mitm" }
+mahoro-script = { path = "crates/mahoro-script" }
 mahoro-rules = { path = "crates/mahoro-rules" }
 mahoro-zstd = { package = "zstd", version = "=0.13.6", path = "crates/mahoro-zstd" }
 mahoro-transport = { path = "crates/mahoro-transport", default-features = false }
@@ -120,12 +124,16 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.mahoro-inbound]
 opt-level = "s"
+[profile.release.package.mahoro-mitm]
+opt-level = 3
 [profile.release.package.mahoro-net]
 opt-level = 3
 [profile.release.package.mahoro-outbound]
 opt-level = "s"
 [profile.release.package.mahoro-rules]
 opt-level = 3
+[profile.release.package.mahoro-script]
+opt-level = "s"
 [profile.release.package.mahoro-tls]
 opt-level = "s"
 [profile.release.package.mahoro-transport]

@@ -4,6 +4,8 @@ mod configs;
 mod dns;
 mod doh;
 mod logging;
+#[cfg(feature = "mitm")]
+mod mitm;
 mod observable;
 mod proxies;
 mod proxy_providers;
@@ -101,6 +103,39 @@ pub trait ConfigRuntime: Send + Sync {
         _force: bool,
     ) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Err("Core updating is unavailable".to_owned()) })
+    }
+
+    /// Toggles or refreshes a named third-party MITM module (`PATCH`/`PUT /mitm/modules/{name}`).
+    #[cfg(feature = "mitm-script")]
+    fn update_module(
+        &self,
+        name: String,
+        enabled: Option<bool>,
+        _refresh: bool,
+    ) -> BoxFuture<'_, Result<mahoro_core::script::ModuleSummary, (u16, String)>> {
+        let running = self.current();
+        Box::pin(async move {
+            let Some(registry) = running.tunnel.module_registry() else {
+                return Err((404, format!("module {name:?} not found")));
+            };
+            if let Some(en) = enabled {
+                let Some(summary) = registry.set_enabled(&name, en) else {
+                    return Err((404, format!("module {name:?} not found")));
+                };
+                if let Some(mgr) = running.tunnel.script_manager() {
+                    mgr.set_enabled_by_module(&name, en);
+                }
+                if let Some(rules) = running.tunnel.mitm_rules() {
+                    let _ = rules.set_enabled_by_tag(&name, en);
+                }
+                return Ok(summary);
+            }
+            registry
+                .summaries()
+                .into_iter()
+                .find(|m| m.name == name)
+                .ok_or_else(|| (404, format!("module {name:?} not found")))
+        })
     }
 }
 
@@ -307,6 +342,65 @@ impl Controller {
                 .route("/upgrade/geo", post(update_geodata))
                 .route("/restart", post(restart))
                 .route("/restart/", post(restart));
+        }
+        #[cfg(feature = "mitm")]
+        {
+            router = router
+                .route("/mitm/status", get(mitm::status))
+                .route("/mitm/ca", get(mitm::ca))
+                .route(
+                    "/mitm/rewrites",
+                    get(mitm::rewrites).patch(mitm::patch_rewrites),
+                )
+                .route(
+                    "/mitm/capture/state",
+                    get(mitm::capture_state).patch(mitm::patch_capture_state),
+                )
+                .route(
+                    "/mitm/captures",
+                    get(mitm::captures).delete(mitm::clear_captures),
+                )
+                .route("/mitm/captures/stream", get(mitm::captures_stream))
+                .route(
+                    "/mitm/captures/har",
+                    get(mitm::export_har_get).post(mitm::export_har_post),
+                )
+                .route(
+                    "/mitm/captures/{id}",
+                    get(mitm::capture_detail).delete(mitm::delete_capture),
+                )
+                .route(
+                    "/mitm/captures/{id}/request-body",
+                    get(mitm::capture_request_body),
+                )
+                .route(
+                    "/mitm/captures/{id}/response-body",
+                    get(mitm::capture_response_body),
+                )
+                .route("/mitm/captures/{id}/replay", post(mitm::replay_capture))
+                .route("/mitm/replay", post(mitm::replay_standalone));
+        }
+        #[cfg(feature = "mitm-script")]
+        {
+            router = router
+                .route("/mitm/scripts", get(mitm::scripts))
+                .route("/mitm/scripts/store", get(mitm::script_store_list))
+                .route(
+                    "/mitm/scripts/store/{key}",
+                    get(mitm::script_store_get)
+                        .put(mitm::script_store_put)
+                        .delete(mitm::script_store_delete),
+                )
+                .route(
+                    "/mitm/scripts/{name}",
+                    axum::routing::patch(mitm::patch_script),
+                )
+                .route("/mitm/scripts/{name}/run", post(mitm::run_script))
+                .route("/mitm/modules", get(mitm::modules))
+                .route(
+                    "/mitm/modules/{name}",
+                    axum::routing::patch(mitm::patch_module).put(mitm::put_module),
+                );
         }
         let secret = Arc::<str>::from(if self.local_socket { "" } else { &raw.secret });
         router = router.route_layer(middleware::from_fn_with_state(
@@ -894,6 +988,121 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), status);
+        }
+    }
+
+    #[tokio::test]
+    async fn configs_omits_mitm_key_by_default() {
+        let raw = RawConfig::default();
+        let tunnel = Tunnel::from_raw_config(&raw, None).unwrap();
+        let router = Controller::new(Arc::new(TestRuntime(RunningConfig {
+            raw: Arc::new(raw),
+            tunnel,
+        })))
+        .router();
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/configs")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        let obj = parsed.as_object().unwrap();
+        for key in [
+            "mitm",
+            "http-engine",
+            "rewrite",
+            "map-local",
+            "capture",
+            "scripts",
+            "modules",
+        ] {
+            assert!(obj.get(key).is_none(), "unexpected {key} in /configs");
+        }
+    }
+
+    #[cfg(not(feature = "mitm"))]
+    #[tokio::test]
+    async fn mitm_routes_are_unmounted_without_feature() {
+        let raw = RawConfig::default();
+        let tunnel = Tunnel::from_raw_config(&raw, None).unwrap();
+        let router = Controller::new(Arc::new(TestRuntime(RunningConfig {
+            raw: Arc::new(raw),
+            tunnel,
+        })))
+        .router();
+        for path in [
+            "/mitm/status",
+            "/mitm/ca",
+            "/mitm/rewrites",
+            "/mitm/capture/state",
+            "/mitm/captures",
+            "/mitm/captures/stream",
+            "/mitm/captures/har",
+            "/mitm/captures/1",
+            "/mitm/captures/1/request-body",
+            "/mitm/captures/1/response-body",
+            "/mitm/captures/1/replay",
+            "/mitm/replay",
+            "/mitm/scripts",
+            "/mitm/scripts/store",
+            "/mitm/scripts/store/k",
+            "/mitm/scripts/demo",
+            "/mitm/scripts/demo/run",
+            "/mitm/modules",
+            "/mitm/modules/demo",
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    #[cfg(all(feature = "mitm", not(feature = "mitm-script")))]
+    #[tokio::test]
+    async fn mitm_script_routes_are_unmounted_without_mitm_script_feature() {
+        let raw = RawConfig::default();
+        let tunnel = Tunnel::from_raw_config(&raw, None).unwrap();
+        let router = Controller::new(Arc::new(TestRuntime(RunningConfig {
+            raw: Arc::new(raw),
+            tunnel,
+        })))
+        .router();
+        for path in [
+            "/mitm/scripts",
+            "/mitm/scripts/store",
+            "/mitm/scripts/store/k",
+            "/mitm/scripts/demo",
+            "/mitm/scripts/demo/run",
+            "/mitm/modules",
+            "/mitm/modules/demo",
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
         }
     }
 }

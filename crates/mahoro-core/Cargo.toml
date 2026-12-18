@@ -13,6 +13,8 @@ workspace = true
 
 [features]
 default = ["tun-userspace"]
+mitm = ["dep:mahoro-mitm"]
+mitm-script = ["mitm", "dep:mahoro-script"]
 tun-userspace = ["mahoro-tun/tun-userspace"]
 embed = ["mahoro-common/embed", "mahoro-net/embed", "mahoro-dns/embed", "mahoro-outbound/embed"]
 low-memory = ["mahoro-common/low-memory", "mahoro-rules/low-memory", "mahoro-outbound/low-memory"]
@@ -37,6 +39,8 @@ lru.workspace = true
 mahoro-common.workspace = true
 mahoro-crypto.workspace = true
 mahoro-dns.workspace = true
+mahoro-mitm = { workspace = true, optional = true }
+mahoro-script = { workspace = true, optional = true }
 mahoro-net.workspace = true
 mahoro-outbound.workspace = true
 mahoro-rules.workspace = true
@@ -61,3 +65,8 @@ tokio-util = { version = "0.7", features = ["rt"] }
 uuid = { version = "1.29", features = ["v4", "serde"] }
 url = "2"
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+rustls = { version = "0.23", default-features = false }
+tokio-rustls = { version = "0.26", default-features = false }

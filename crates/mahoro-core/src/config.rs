@@ -33,6 +33,7 @@ use serde::{Deserialize, Deserializer};
 mod global_listener;
 mod global_shadowsocks;
 mod global_vmess;
+mod mitm;
 mod named_hysteria2;
 mod named_mieru;
 mod named_proxy;
@@ -51,6 +52,26 @@ mod yaml_input;
 pub use diagnostic::{format_without_arguments as format_diagnostic, quote as quote_diagnostic};
 pub use global_shadowsocks::GlobalShadowsocksConfig;
 pub use global_vmess::GlobalVmessConfig;
+pub use mitm::{
+    CAPTURE_DISABLED_ERROR, DEFAULT_CONFIG_CAPTURE_MAX_BODY_SIZE,
+    DEFAULT_CONFIG_CAPTURE_MAX_ENTRIES, DEFAULT_CONFIG_CAPTURE_MAX_MEMORY,
+    DEFAULT_CONFIG_CAPTURE_MAX_WS_FRAMES, DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE,
+    DEFAULT_MODULE_INTERVAL_SECS, HTTP_ENGINE_DISABLED_ERROR, MAP_LOCAL_DISABLED_ERROR,
+    MITM_DISABLED_ERROR, MITM_ENABLED, MODULES_DISABLED_ERROR, REWRITE_DISABLED_ERROR, RawCapture,
+    RawHttpEngine, RawMapLocalRule, RawMitm, RawModule, RawRewriteRule, RawScriptRule,
+    SCRIPTS_DISABLED_ERROR,
+};
+#[cfg(feature = "mitm")]
+pub use mitm::{
+    ValidatedCapture, ValidatedHttpEngine, ValidatedMitm, compile_mitm_rules, validate_capture,
+    validate_http_engine, validate_mitm,
+};
+#[cfg(feature = "mitm-script")]
+pub use mitm::{
+    ValidatedModule, ValidatedModuleSource, ValidatedScriptRule, ValidatedScriptSource,
+    compiled_module_to_raw_map_locals, compiled_module_to_raw_rewrites,
+    compiled_module_to_raw_scripts, validate_modules, validate_scripts,
+};
 pub use named_hysteria2::{Hysteria2Masquerade, Hysteria2RealmOptions, NamedHysteria2};
 pub use named_mieru::NamedMieru;
 pub use named_proxy::{
@@ -244,6 +265,20 @@ pub struct RawConfig {
     pub geox_url: RawGeoXUrl,
     pub sniffer: RawSniffer,
     pub tls: RawTls,
+    #[serde(deserialize_with = "null_default")]
+    pub mitm: RawMitm,
+    #[serde(deserialize_with = "null_default")]
+    pub http_engine: RawHttpEngine,
+    #[serde(deserialize_with = "null_default")]
+    pub rewrite: Vec<RawRewriteRule>,
+    #[serde(deserialize_with = "null_default")]
+    pub map_local: Vec<RawMapLocalRule>,
+    #[serde(deserialize_with = "null_default")]
+    pub capture: RawCapture,
+    #[serde(deserialize_with = "null_default")]
+    pub scripts: Vec<RawScriptRule>,
+    #[serde(deserialize_with = "null_default")]
+    pub modules: Vec<RawModule>,
     pub clash_for_android: RawClashForAndroid,
 }
 
@@ -315,6 +350,13 @@ impl Default for RawConfig {
             geox_url: RawGeoXUrl::default(),
             sniffer: RawSniffer::default(),
             tls: RawTls::default(),
+            mitm: RawMitm::default(),
+            http_engine: RawHttpEngine::default(),
+            rewrite: Vec::new(),
+            map_local: Vec::new(),
+            capture: RawCapture::default(),
+            scripts: Vec::new(),
+            modules: Vec::new(),
             clash_for_android: RawClashForAndroid::default(),
         }
     }
@@ -979,6 +1021,23 @@ pub struct ValidatedConfig {
     pub named_transparent: Vec<NamedTransparentConfig>,
     /// Named HTTP, SOCKS and Mixed proxy listeners.
     pub named_proxy: Vec<NamedProxyConfig>,
+    /// Validated MITM policy when `mitm.enable` is true.
+    #[cfg(feature = "mitm")]
+    pub mitm: Option<ValidatedMitm>,
+    /// Validated plaintext HTTP Engine policy when `http-engine.enable` is true.
+    #[cfg(feature = "mitm")]
+    pub http_engine: Option<ValidatedHttpEngine>,
+    /// Compiled `rewrite:` and `map-local:` interceptors when any rules are configured.
+    #[cfg(feature = "mitm")]
+    pub mitm_rules: Option<Arc<crate::mitm::MitmRules>>,
+    /// Validated `capture:` policy when `capture.enable` is true.
+    #[cfg(feature = "mitm")]
+    pub capture: Option<ValidatedCapture>,
+    /// Validated `scripts:` definitions when configured.
+    #[cfg(feature = "mitm-script")]
+    pub scripts: Vec<ValidatedScriptRule>,
+    #[cfg(feature = "mitm-script")]
+    pub modules: Vec<ValidatedModule>,
 }
 
 impl ValidatedConfig {
@@ -1287,6 +1346,34 @@ pub(crate) fn parse_with_home(
         }
     }
 
+    #[cfg(feature = "mitm")]
+    let (mitm, http_engine, mitm_rules, capture) = {
+        let mitm = mitm::validate_mitm(&raw.mitm, home)?;
+        let http_engine = mitm::validate_http_engine(&raw.http_engine)?;
+        let default_max_body = http_engine
+            .as_ref()
+            .map_or(DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE, |he| he.max_body_size);
+        let mitm_rules =
+            mitm::compile_mitm_rules(&raw.rewrite, &raw.map_local, default_max_body, home)?;
+        let capture = mitm::validate_capture(&raw.capture)?;
+        (mitm, http_engine, mitm_rules, capture)
+    };
+    #[cfg(not(feature = "mitm"))]
+    mitm::validate_mitm_without_feature(
+        &raw.mitm,
+        &raw.http_engine,
+        &raw.rewrite,
+        &raw.map_local,
+        &raw.capture,
+    )?;
+
+    #[cfg(feature = "mitm-script")]
+    let scripts = mitm::validate_scripts(&raw.scripts, home)?;
+    #[cfg(feature = "mitm-script")]
+    let modules = mitm::validate_modules(&raw.modules, home)?;
+    #[cfg(not(feature = "mitm-script"))]
+    mitm::validate_scripts_without_feature(&raw.scripts, &raw.modules)?;
+
     Ok(ValidatedConfig {
         raw,
         proxy_groups,
@@ -1297,6 +1384,18 @@ pub(crate) fn parse_with_home(
         named_tun,
         named_transparent,
         named_proxy,
+        #[cfg(feature = "mitm")]
+        mitm,
+        #[cfg(feature = "mitm")]
+        http_engine,
+        #[cfg(feature = "mitm")]
+        mitm_rules,
+        #[cfg(feature = "mitm")]
+        capture,
+        #[cfg(feature = "mitm-script")]
+        scripts,
+        #[cfg(feature = "mitm-script")]
+        modules,
     })
 }
 

@@ -273,6 +273,9 @@ pub struct Metadata {
     /// Original remote endpoint supplied by the inbound for package resolution.
     #[serde(skip)]
     pub raw_dst_addr: Option<SocketAddr>,
+    /// Internal anti-recursion flag preventing MITM Interception on upstream sub-connections (ADR-017).
+    #[serde(skip)]
+    pub skip_mitm: bool,
 }
 
 impl Metadata {
@@ -424,5 +427,25 @@ mod tests {
         assert_eq!(json["destinationPort"], "443");
         assert_eq!(json["sourceGeoIP"], serde_json::Value::Null);
         assert_eq!(json["dnsMode"], "fake-ip");
+        assert!(json.get("skipMitm").is_none());
+    }
+
+    #[test]
+    fn skip_mitm_defaults_false_is_skipped_in_json_and_preserved_by_pure() {
+        let mut meta = Metadata {
+            host: "example.com".to_owned(),
+            dst_ip: Some("127.0.0.1".parse().unwrap()),
+            dns_mode: DnsMode::Hosts,
+            ..Metadata::default()
+        };
+        assert!(!meta.skip_mitm);
+
+        meta.skip_mitm = true;
+        let json: serde_json::Value = serde_json::to_value(&meta).unwrap();
+        assert!(json.get("skipMitm").is_none());
+
+        let pure = meta.pure();
+        assert!(pure.skip_mitm);
+        assert!(pure.host.is_empty());
     }
 }

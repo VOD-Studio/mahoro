@@ -13,10 +13,14 @@ mod hosts_config;
 pub mod inner;
 #[cfg(feature = "embed")]
 pub mod logging;
+#[cfg(feature = "mitm")]
+pub mod mitm;
 pub mod process;
 pub mod proxy_provider;
 mod resource;
 pub mod rule_provider;
+#[cfg(feature = "mitm-script")]
+pub mod script;
 mod sniffer;
 pub mod stats;
 pub mod tunnel;
