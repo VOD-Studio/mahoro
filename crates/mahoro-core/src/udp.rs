@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use mahoro_common::buffer_pool::PooledBuffer;
 use mahoro_common::metadata::Metadata;
-use mahoro_dns::resolver::DnsResolver;
+use mahoro_dns::resolver::{DnsResolver, QueryInitiator, with_query_initiator};
 use mahoro_outbound::adapter::{
     DatagramSocket, DirectIpPreference, resolve_direct_udp_target, resolve_udp_target,
 };
@@ -156,8 +156,15 @@ impl Tunnel {
             return resolved.await;
         }
         if let Some(preference) = direct_ip_preference {
-            resolve_direct_udp_target(resolver.direct().unwrap_or(resolver), &metadata, preference)
-                .await
+            with_query_initiator(
+                QueryInitiator::Direct,
+                resolve_direct_udp_target(
+                    resolver.direct().unwrap_or(resolver),
+                    &metadata,
+                    preference,
+                ),
+            )
+            .await
         } else {
             resolve_udp_target(resolver, &metadata).await
         }
@@ -184,15 +191,21 @@ impl Tunnel {
         let dial_metadata = metadata.pure();
         let mut retry = DialRetry::new();
         let outbound = loop {
-            if let Some(dial) = retry
+            let result = retry
                 .attempt(
                     matched.adapter.dial_datagram(&dial_metadata, &ctx),
                     |error| {
                         self.log_dial_error(&matched, &metadata, error);
                     },
                 )
-                .await?
+                .await;
+            #[cfg(feature = "embed")]
+            if let Err(error) = &result
+                && self.allows_inbound(metadata.inbound_type)
             {
+                self.stats().notify_dial_failure(&matched, &metadata, error);
+            }
+            if let Some(dial) = result? {
                 break dial;
             }
         };

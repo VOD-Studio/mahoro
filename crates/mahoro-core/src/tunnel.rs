@@ -1706,12 +1706,18 @@ impl Tunnel {
                         }
                         Ok(dial)
                     };
-                    if let Some(dial) = retry
+                    let attempt = retry
                         .attempt(establish, |error| {
                             self.log_dial_error(&matched, &metadata, error)
                         })
-                        .await?
+                        .await;
+                    #[cfg(feature = "embed")]
+                    if let Err(error) = &attempt
+                        && self.allows_inbound(metadata.inbound_type)
                     {
+                        self.stats().notify_dial_failure(&matched, &metadata, error);
+                    }
+                    if let Some(dial) = attempt? {
                         break dial;
                     }
                 };

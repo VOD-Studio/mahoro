@@ -10,6 +10,8 @@ use std::sync::{Arc, RwLock};
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use mahoro_common::metadata::Metadata;
+#[cfg(feature = "embed")]
+use mahoro_common::observer::ObserverSlot;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -55,6 +57,34 @@ pub struct MemoryUsage {
     pub oslimit: u64,
 }
 
+/// 回调可关闭连接，但不能阻塞或更换本管理器的观察者。登记回调返回后才能通知同一连接移出。
+#[cfg(feature = "embed")]
+pub trait ConnectionObserver: Send + Sync {
+    fn on_open(&self, tracker: &ConnectionTracker);
+    fn on_close(&self, tracker: &ConnectionTracker);
+    fn on_dial_failure(&self, failure: DialFailure<'_>);
+}
+
+/// 业务出站用尽重试或遇到永久错误时的现场；未建立连接，不产生 tracker。
+#[cfg(feature = "embed")]
+pub struct DialFailure<'a> {
+    pub metadata: &'a Metadata,
+    pub rule: &'a str,
+    pub rule_payload: &'a str,
+    pub error: &'a std::io::Error,
+    pub start: DateTime<Utc>,
+    matched: &'a crate::tunnel::MatchOutcome,
+}
+
+#[cfg(feature = "embed")]
+impl DialFailure<'_> {
+    /// 只在需要记录历史时展开策略组，叶节点在前，最外层策略组在后。
+    #[must_use]
+    pub fn chains(&self) -> Vec<String> {
+        self.matched.adapter.chain(self.metadata)
+    }
+}
+
 /// Optional callback invoked when a connection is force-closed via API (`DELETE /connections`).
 type CloseCallback = Box<dyn Fn() + Send + Sync>;
 
@@ -70,6 +100,8 @@ pub struct ConnectionTracker {
     upload_total: AtomicI64,
     download_total: AtomicI64,
     push_to_manager: bool,
+    #[cfg(feature = "embed")]
+    opened_or_removed: AtomicBool,
     closed: AtomicBool,
     on_close: RwLock<Option<CloseCallback>>,
     manager: Arc<ConnectionManager>,
@@ -111,6 +143,39 @@ impl ConnectionTracker {
     #[must_use]
     pub fn id_string(&self) -> String {
         self.id.to_string()
+    }
+
+    #[cfg(feature = "embed")]
+    #[must_use]
+    pub fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+
+    /// 为 false 的内部拨号不计入全局流量，宿主统计也应跳过。
+    #[cfg(feature = "embed")]
+    #[must_use]
+    pub fn push_to_manager(&self) -> bool {
+        self.push_to_manager
+    }
+
+    /// 返回本连接的累计（上传、下载）字节数，不复制元数据。
+    #[cfg(feature = "embed")]
+    #[must_use]
+    pub fn total(&self) -> (i64, i64) {
+        (
+            self.upload_total.load(Ordering::Relaxed),
+            self.download_total.load(Ordering::Relaxed),
+        )
+    }
+
+    #[cfg(feature = "embed")]
+    fn finish_open_or_leave(&self) {
+        // 登记回调可以重入关闭，不能等它返回。回调结束和移出表各到达一次，由后到者通知关闭。
+        if self.opened_or_removed.swap(true, Ordering::AcqRel) {
+            self.manager
+                .observer
+                .notify(|observer| observer.on_close(self));
+        }
     }
 
     /// Records `bytes` uploaded on this connection and updates global manager totals if enabled.
@@ -189,6 +254,8 @@ impl ConnectionTracker {
 #[derive(Default)]
 pub struct ConnectionManager {
     connections: DashMap<Uuid, Arc<ConnectionTracker>>,
+    #[cfg(feature = "embed")]
+    observer: ObserverSlot<dyn ConnectionObserver>,
     upload_temp: AtomicI64,
     download_temp: AtomicI64,
     upload_blip: AtomicI64,
@@ -218,6 +285,36 @@ impl ConnectionManager {
         Arc::new(Self::default())
     }
 
+    /// 更换或卸载返回后，旧回调已退出。新观察者可在注册后取快照，存量连接移出时也会收到通知。
+    #[cfg(feature = "embed")]
+    pub fn set_observer(&self, observer: Option<Arc<dyn ConnectionObserver>>) {
+        self.observer.set(observer);
+    }
+
+    #[cfg(feature = "embed")]
+    pub(crate) fn notify_dial_failure(
+        &self,
+        matched: &crate::tunnel::MatchOutcome,
+        metadata: &Metadata,
+        error: &std::io::Error,
+    ) {
+        if metadata.inbound_type == mahoro_common::metadata::InboundType::Inner
+            || error.kind() == std::io::ErrorKind::Interrupted
+        {
+            return;
+        }
+        self.observer.notify(|observer| {
+            observer.on_dial_failure(DialFailure {
+                metadata,
+                rule: &matched.rule_name,
+                rule_payload: &matched.rule_payload,
+                error,
+                start: Utc::now(),
+                matched,
+            });
+        });
+    }
+
     /// Creates, registers, and returns a new [`ConnectionTracker`].
     pub fn track(self: &Arc<Self>, params: NewTrackerParams) -> Arc<ConnectionTracker> {
         let id = Uuid::new_v4();
@@ -240,17 +337,29 @@ impl ConnectionManager {
             upload_total: AtomicI64::new(params.initial_upload),
             download_total: AtomicI64::new(params.initial_download),
             push_to_manager: params.push_to_manager,
+            #[cfg(feature = "embed")]
+            opened_or_removed: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             on_close: RwLock::new(None),
             manager: Arc::clone(self),
         });
         self.connections.insert(id, Arc::clone(&tracker));
+        #[cfg(feature = "embed")]
+        {
+            self.observer.notify(|observer| observer.on_open(&tracker));
+            tracker.finish_open_or_leave();
+        }
         tracker
     }
 
     /// Removes a connection by ID from the active table.
     pub fn leave(&self, id: &Uuid) {
+        #[cfg(not(feature = "embed"))]
         self.connections.remove(id);
+        #[cfg(feature = "embed")]
+        if let Some((_, tracker)) = self.connections.remove(id) {
+            tracker.finish_open_or_leave();
+        }
     }
 
     /// Looks up an active connection by UUID.
