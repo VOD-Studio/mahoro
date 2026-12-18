@@ -1103,6 +1103,17 @@ pub trait ProxyAdapter: Send + Sync {
         None
     }
 
+    /// 手选组未指定地址时沿用上层或提供方的检查，不用默认测速地址覆盖它。
+    #[cfg(feature = "embed")]
+    fn health_check_url(&self) -> Option<&str> {
+        let url = self.test_url().filter(|url| !url.is_empty())?;
+        match self.proxy_type() {
+            ProxyType::Selector if url != crate::group::DEFAULT_TEST_URL => Some(url),
+            ProxyType::UrlTest | ProxyType::Fallback => Some(url),
+            _ => None,
+        }
+    }
+
     /// Resolves the ordered proxy chain (leaf proxy first, outer group last) for `metadata`.
     fn chain(&self, _metadata: &Metadata) -> Vec<String> {
         vec![self.name().to_string()]
@@ -1207,21 +1218,80 @@ pub async fn url_test_delay_expected(
     timeout: Duration,
     expected: &[RangeInclusive<u16>],
 ) -> io::Result<u16> {
-    let result = delay::measure(adapter, ctx, url, timeout).await;
-    let delay = result.as_ref().map_or(0, |&(_, delay)| delay);
-    if let Some(store) = adapter.delay_store() {
-        let url_delay = result.as_ref().map_or(0, |&(status, delay)| {
-            if expected.is_empty() || expected.iter().any(|range| range.contains(&status)) {
-                delay
-            } else {
-                0
+    run_url_test(adapter, ctx, url, timeout, expected, None)
+        .await
+        .map(|(delay, _)| delay)
+}
+
+#[cfg(feature = "embed")]
+tokio::task_local! {
+    pub(crate) static URL_TEST: ();
+}
+
+/// 主动取消返回 Interrupted，不记录样本；超时和拨号失败仍记入历史。
+#[cfg(feature = "embed")]
+pub async fn url_test_delay_expected_cancellable(
+    adapter: &dyn ProxyAdapter,
+    ctx: &DialContext,
+    url: &str,
+    timeout: Duration,
+    expected: &[RangeInclusive<u16>],
+    cancel: &tokio_util::sync::CancellationToken,
+) -> io::Result<u16> {
+    run_url_test(adapter, ctx, url, timeout, expected, Some(cancel))
+        .await
+        .map(|(delay, _)| delay)
+}
+
+/// 返回本次请求的状态匹配结果，不回读可能已被并发测速覆盖的历史。
+#[cfg(feature = "embed")]
+pub async fn url_test_health(
+    adapter: &dyn ProxyAdapter,
+    ctx: &DialContext,
+    url: &str,
+    timeout: Duration,
+    expected: &[RangeInclusive<u16>],
+) -> bool {
+    run_url_test(adapter, ctx, url, timeout, expected, None)
+        .await
+        .is_ok_and(|(_, alive)| alive)
+}
+
+async fn run_url_test(
+    adapter: &dyn ProxyAdapter,
+    ctx: &DialContext,
+    url: &str,
+    timeout: Duration,
+    expected: &[RangeInclusive<u16>],
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> io::Result<(u16, bool)> {
+    let measure = delay::measure(adapter, ctx, url, timeout);
+    #[cfg(feature = "embed")]
+    let measure = URL_TEST.scope((), mahoro_dns::resolver::isolated_request(measure));
+    let result = if let Some(cancel) = cancel {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
+            result = measure => {
+                if cancel.is_cancelled() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                result
             }
-        });
-        store.push_probe(url, delay, url_delay);
+        }
+    } else {
+        measure.await
+    };
+    let delay = result.as_ref().map_or(0, |&(_, delay)| delay);
+    let alive = result.as_ref().is_ok_and(|&(status, _)| {
+        expected.is_empty() || expected.iter().any(|range| range.contains(&status))
+    });
+    if let Some(store) = adapter.delay_store() {
+        store.push_probe(url, delay, if alive { delay } else { 0 });
     } else {
         adapter.record_delay(delay);
     }
-    result.map(|(_, delay)| delay)
+    result.map(|(_, delay)| (delay, alive))
 }
 
 fn parse_http_url(url: &str) -> io::Result<(bool, String, u16, String)> {

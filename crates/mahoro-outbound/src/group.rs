@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::DynValue;
-use tokio::task::JoinSet;
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, ProxyAdapter, ProxyInfo,
@@ -76,6 +75,15 @@ impl GroupMembers {
         }
     }
 
+    fn dial_failures(&self) -> Option<&Arc<DialFailures>> {
+        // 测速经过嵌套组时，不能把探测失败当成业务拨号失败，再触发一轮自动检查。
+        #[cfg(feature = "embed")]
+        if crate::adapter::URL_TEST.try_with(|_| ()).is_ok() {
+            return None;
+        }
+        self.failures.as_ref()
+    }
+
     async fn dial_datagram(
         &self,
         group: &dyn ProxyAdapter,
@@ -90,7 +98,7 @@ impl GroupMembers {
             .await
             .inspect_err(|error| {
                 if group.proxy_type() == ProxyType::UrlTest
-                    && let Some(failures) = &self.failures
+                    && let Some(failures) = self.dial_failures()
                 {
                     failures.failed(proxy.proxy_type(), error, ctx);
                 }
@@ -109,7 +117,7 @@ impl GroupMembers {
         self.touch();
         let proxy = select();
         let stream = proxy.dial_tcp(metadata, ctx).await.inspect_err(|error| {
-            if let Some(failures) = &self.failures {
+            if let Some(failures) = self.dial_failures() {
                 failures.failed(proxy.proxy_type(), error, ctx);
             }
         })?;
@@ -129,7 +137,7 @@ impl GroupMembers {
             .dial_tracked(metadata, ctx)
             .await
             .inspect_err(|error| {
-                if let Some(failures) = &self.failures {
+                if let Some(failures) = self.dial_failures() {
                     failures.failed(proxy.proxy_type(), error, ctx);
                 }
             })?;
@@ -144,7 +152,7 @@ impl GroupMembers {
         proxy: ProxyType,
         ctx: &DialContext,
     ) -> BoxedStream {
-        if let Some(failures) = &self.failures
+        if let Some(failures) = self.dial_failures()
             && stream.as_ref().needs_handshake()
         {
             let failures = failures.clone();
@@ -502,33 +510,20 @@ impl UrlTestGroup {
     /// Concurrently tests all members and updates the fastest member respecting `tolerance`.
     pub async fn refresh(&self, ctx: &DialContext) -> Vec<(String, Option<u16>)> {
         let members = self.proxies.members();
-        let mut set = JoinSet::new();
-        for (idx, proxy) in members.iter().enumerate() {
-            let p = Arc::clone(proxy);
-            let c = ctx.clone();
-            let url = self.test_url.clone();
-            let timeout = self.timeout;
-            set.spawn(async move {
-                let res = url_test_delay(p.as_ref(), &c, &url, timeout).await.ok();
-                (idx, res)
-            });
-        }
-
-        let mut results = vec![None; members.len()];
-        while let Some(Ok((idx, delay))) = set.join_next().await {
-            results[idx] = delay;
-        }
+        let results = futures_util::future::join_all(members.iter().map(|proxy| async move {
+            let delay = url_test_delay(proxy.as_ref(), ctx, &self.test_url, self.timeout)
+                .await
+                .ok();
+            (proxy.name().to_owned(), delay)
+        }))
+        .await;
 
         self.selection
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .cached_at = None;
         self.current();
-        members
-            .iter()
-            .zip(results)
-            .map(|(proxy, delay)| (proxy.name().to_owned(), delay))
-            .collect()
+        results
     }
 
     fn current(&self) -> Arc<dyn ProxyAdapter> {

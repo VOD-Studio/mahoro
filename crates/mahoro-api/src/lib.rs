@@ -818,6 +818,41 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "embed")]
+    #[tokio::test]
+    async fn dropping_group_delay_cancels_the_member_before_its_response() {
+        use mahoro_core::config::parse_and_validate;
+        use mahoro_core::stats::ConnectionManager;
+        use tokio::io::AsyncReadExt;
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = parse_and_validate(b"proxy-groups: [{name: group1, type: select, proxies: [DIRECT]}]").unwrap();
+            let tunnel = Tunnel::from_validated_config(&config, None, ConnectionManager::new()).unwrap();
+            let direct = tunnel.get_proxy("DIRECT").unwrap();
+            let router = Controller::new(Arc::new(TestRuntime(RunningConfig {
+                raw: Arc::new(config.raw), tunnel,
+            }))).router();
+            let req = Request::builder()
+                .uri(format!("/group/group1/delay?timeout=10000&url=http://{}/probe", listener.local_addr().unwrap()))
+                .body(axum::body::Body::empty()).unwrap();
+            let mut pending = Box::pin(router.oneshot(req));
+            let mut socket = tokio::select! {
+                response = &mut pending => panic!("premature response: {:?}", response.unwrap().status()),
+                incoming = listener.accept() => incoming.unwrap().0,
+            };
+            let mut buf = [0; 512];
+            tokio::select! {
+                _ = &mut pending => panic!("premature response"),
+                received = socket.read(&mut buf) => assert!(received.unwrap() > 0),
+            }
+            drop(pending);
+            let mut tail = Vec::new();
+            socket.read_to_end(&mut tail).await.unwrap();
+            assert!(direct.delay_history().is_empty());
+        }).await.unwrap();
+    }
+
     #[tokio::test]
     async fn preflight_bypasses_bearer_auth_but_a_query_token_requires_websocket() {
         let raw = RawConfig {

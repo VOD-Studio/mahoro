@@ -18,7 +18,6 @@ use mahoro_outbound::adapter::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, futures::OwnedNotified, mpsc};
-use tokio::task::JoinSet;
 
 use crate::proxy_provider::ProxyProviders;
 use crate::stats::{ConnectionManager, ConnectionTracker, NewTrackerParams};
@@ -133,13 +132,11 @@ impl ProxyDialer for RuntimeProxyDialer {
             let Some(registry) = self.providers.get() else {
                 return;
             };
-            let mut checks = JoinSet::new();
+            let mut checks = futures_util::stream::FuturesUnordered::new();
             for provider in providers.iter().filter_map(|name| registry.get(name)) {
-                let provider = provider.clone();
-                let context = context.clone();
-                checks.spawn(async move { provider.health_check(&context).await });
+                checks.push(provider.automatic_health_check(context));
             }
-            while checks.join_next().await.is_some() {}
+            while futures_util::StreamExt::next(&mut checks).await.is_some() {}
         })
     }
 }

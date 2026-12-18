@@ -7,15 +7,12 @@ use http::header::{HOST, USER_AGENT};
 use http::{Method, Request};
 use http_body_util::Empty;
 use hyper::client::conn::http1;
-use hyper::rt::Executor as _;
 use hyper_util::rt::TokioIo;
 use mahoro_common::constant::LogLevel;
 use mahoro_common::metadata::{Metadata, Network};
 use mahoro_tls::ca::global_trust_roots;
 use mahoro_tls::client::TlsClient;
-use mahoro_transport::http_connection::HttpExecutor;
 use tokio::time::{Instant, timeout_at};
-use tokio_util::sync::CancellationToken;
 
 use super::{BoxedStream, DialContext, ProxyAdapter, parse_http_url};
 
@@ -84,37 +81,40 @@ pub(super) async fn measure(
             .map_err(io::Error::other)
     })
     .await?;
-    let closed = CancellationToken::new();
-    let _close_connection = closed.clone().drop_guard();
-    HttpExecutor(closed).execute(async move {
-        let _ = connection.await;
-    });
-
-    let mut status = read_status(&mut sender, request()?, request_deadline).await?;
-    let mut start = cold_start;
-    if unified {
-        let warm_start = Instant::now();
-        let warm_deadline = deadline.min(warm_start + REQUEST_TIMEOUT);
-        match read_status(&mut sender, request()?, warm_deadline).await {
-            Ok(warm_status) => {
-                start = warm_start;
-                status = warm_status;
-            }
-            Err(error) if !use_tls => {
-                context.log(LogLevel::Error, || {
-                    format!(
-                        "{} failed to get the second response from {url}: {error}",
-                        adapter.name()
-                    )
-                });
-                context.log(LogLevel::Warning, || {
+    // 连接和请求归同一个 future 所有，丢弃测速时同步释放套接字。
+    let requests = async {
+        let mut status = read_status(&mut sender, request()?, request_deadline).await?;
+        let mut start = cold_start;
+        if unified {
+            let warm_start = Instant::now();
+            let warm_deadline = deadline.min(warm_start + REQUEST_TIMEOUT);
+            match read_status(&mut sender, request()?, warm_deadline).await {
+                Ok(warm_status) => {
+                    start = warm_start;
+                    status = warm_status;
+                }
+                Err(error) if !use_tls => {
+                    context.log(LogLevel::Error, || {
+                        format!(
+                            "{} failed to get the second response from {url}: {error}",
+                            adapter.name()
+                        )
+                    });
+                    context.log(LogLevel::Warning, || {
                     "It is recommended to use HTTPS for provider.health-check.url and group.url to ensure better reliability. Due to some proxy providers hijacking test addresses and not being compatible with repeated HEAD requests, using HTTP may result in failed tests.".to_owned()
                 });
+                }
+                Err(_) => {}
             }
-            Err(_) => {}
         }
+        Ok((status, (start.elapsed().as_millis() as u16).max(1)))
+    };
+    tokio::pin!(requests);
+    tokio::select! {
+        biased;
+        result = &mut requests => result,
+        _ = connection => requests.await,
     }
-    Ok((status, (start.elapsed().as_millis() as u16).max(1)))
 }
 
 async fn read_status(

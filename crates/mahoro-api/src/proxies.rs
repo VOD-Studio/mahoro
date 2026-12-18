@@ -7,6 +7,7 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_core::config::RawConfig;
 use mahoro_outbound::adapter::{ProxyAdapter, ProxyType, url_test_delay_expected};
@@ -340,23 +341,19 @@ pub async fn group_delay(
         p.url
     };
     let context = config.tunnel.dial_context();
-    let url: Arc<str> = Arc::from(url);
-    let expected = Arc::new(p.expected);
-    let mut tasks = tokio::task::JoinSet::new();
-    for member in members.iter().cloned() {
-        let context = context.clone();
-        let url = Arc::clone(&url);
-        let expected = Arc::clone(&expected);
-        tasks.spawn(async move {
-            let delay = url_test_delay_expected(&*member, &context, &url, p.timeout, &expected)
+    // 请求退出时同步丢弃在途测速，不给已取消的成员补记失败。
+    let mut tasks = members
+        .iter()
+        .map(|member| async {
+            let delay = url_test_delay_expected(&**member, &context, url, p.timeout, &p.expected)
                 .await
                 .ok()?;
-            Some((member.name().to_owned(), delay))
-        });
-    }
+            Some((member.name(), delay))
+        })
+        .collect::<FuturesUnordered<_>>();
     let mut results = BTreeMap::new();
-    while let Some(result) = tasks.join_next().await {
-        if let Ok(Some((name, delay))) = result {
+    while let Some(result) = tasks.next().await {
+        if let Some((name, delay)) = result {
             results.insert(name, delay);
         }
     }
