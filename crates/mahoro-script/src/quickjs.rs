@@ -6,7 +6,7 @@
 //! `$done` completion across synchronous code, `Promise` microtasks, bounded `setTimeout`,
 //! and async `$httpClient` / `$task.fetch` subrequests.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::rc::Rc;
@@ -224,23 +224,12 @@ fn run_on_worker(
     timeout: Duration,
     tokio_handle: tokio::runtime::Handle,
 ) -> Result<ScriptExecutionOutput, ScriptError> {
-    let started_at = Instant::now();
-    let deadline = started_at + timeout;
     let timed_out = Arc::new(AtomicBool::new(false));
 
     let runtime = Runtime::new()
         .map_err(|error| ScriptError::Runtime(format!("create QuickJS runtime: {error}")))?;
     runtime.set_memory_limit(config.max_memory_bytes);
     runtime.set_max_stack_size(config.max_stack_bytes);
-    let timed_out_flag = Arc::clone(&timed_out);
-    runtime.set_interrupt_handler(Some(Box::new(move || {
-        if Instant::now() >= deadline {
-            timed_out_flag.store(true, Ordering::Relaxed);
-            true
-        } else {
-            false
-        }
-    })));
 
     let context = Context::full(&runtime)
         .map_err(|error| ScriptError::Runtime(format!("create QuickJS context: {error}")))?;
@@ -263,15 +252,18 @@ fn run_on_worker(
     }));
 
     let (http_tx, http_rx) = mpsc::channel::<HttpCompletion>();
+    let shared_deadline = Rc::new(Cell::new(Instant::now() + timeout));
 
-    // Phase 1: Install host globals and evaluate script source.
-    let eval_result: Result<(), ScriptError> = context.with(|ctx| {
+    // Phase 1a: Install trusted host globals and optional QX prelude BEFORE arming the
+    // user-script deadline/interrupt handler so cold-start context setup on loaded hosts
+    // never trips the per-invocation timeout prematurely.
+    let setup_result: Result<(), ScriptError> = context.with(|ctx| {
         install_globals(
             &ctx,
             &invocation,
             &state,
             &services,
-            deadline,
+            Rc::clone(&shared_deadline),
             &tokio_handle,
             &http_tx,
         )
@@ -280,6 +272,29 @@ fn run_on_worker(
         if invocation.compat == ScriptCompat::Qx {
             eval_checked(&ctx, QX_PRELUDE, &timed_out, timeout, &config, &state)?;
         }
+        Ok(())
+    });
+    if let Err(err) = setup_result {
+        clear_persistent_handles(&state);
+        return Err(err);
+    }
+
+    // Arm the wall-clock deadline and QuickJS interrupt handler right before untrusted JS runs.
+    let started_at = Instant::now();
+    let deadline = started_at + timeout;
+    shared_deadline.set(deadline);
+    let timed_out_flag = Arc::clone(&timed_out);
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        if Instant::now() >= deadline {
+            timed_out_flag.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    })));
+
+    // Phase 1b: Evaluate untrusted user script source.
+    let eval_result: Result<(), ScriptError> = context.with(|ctx| {
         eval_checked(
             &ctx,
             &invocation.source,
@@ -287,8 +302,7 @@ fn run_on_worker(
             timeout,
             &config,
             &state,
-        )?;
-        Ok(())
+        )
     });
 
     if let Err(err) = eval_result {
@@ -589,7 +603,7 @@ fn install_globals(
     invocation: &ScriptInvocation,
     state: &SharedState,
     services: &ScriptHostServices,
-    deadline: Instant,
+    deadline: Rc<Cell<Instant>>,
     tokio_handle: &tokio::runtime::Handle,
     http_tx: &mpsc::Sender<HttpCompletion>,
 ) -> rquickjs::Result<()> {
@@ -749,6 +763,7 @@ fn install_globals(
     // 7. Bounded `setTimeout(fn, delayMs?)` and `clearTimeout(id)`
     {
         let state_ref = Rc::clone(state);
+        let timer_deadline = Rc::clone(&deadline);
         let set_timeout = Function::new(ctx.clone(), move |args: Rest<Value<'_>>| -> u64 {
             let mut iter = args.0.into_iter();
             let Some(first) = iter.next() else {
@@ -770,10 +785,11 @@ fn install_globals(
             let id = guard.next_timer_id;
             guard.next_timer_id = guard.next_timer_id.saturating_add(1);
             let now = Instant::now();
+            let current_deadline = timer_deadline.get();
             let fire_at = now
                 .checked_add(Duration::from_millis(delay_ms))
-                .unwrap_or(deadline)
-                .min(deadline);
+                .unwrap_or(current_deadline)
+                .min(current_deadline);
             let persistent = Persistent::save(&c, func);
             guard.timers.insert(
                 id,
@@ -802,6 +818,7 @@ fn install_globals(
         let http_client = services.http_client.clone();
         let handle = tokio_handle.clone();
         let tx = http_tx.clone();
+        let http_deadline = Rc::clone(&deadline);
         let http_bridge = Function::new(ctx.clone(), move |args: Rest<Value<'_>>| {
             let mut iter = args.0.into_iter();
             let Some(opts_val) = iter.next() else {
@@ -814,7 +831,7 @@ fn install_globals(
             let Some(cb_fn) = cb_val.into_function() else {
                 return;
             };
-            let parsed_req = match parse_http_request(&c, opts_val, deadline) {
+            let parsed_req = match parse_http_request(&c, opts_val, http_deadline.get()) {
                 Ok(req) => req,
                 Err(msg) => {
                     let _ = cb_fn.call::<_, Value<'_>>((
