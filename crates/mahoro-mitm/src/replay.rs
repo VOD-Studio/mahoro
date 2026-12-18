@@ -278,7 +278,12 @@ impl ReplayEngine {
                         "exceeded maximum redirect hops ({max_redirects})"
                     )));
                 }
-                let next_url = current_url.join(location).map_err(|error| {
+                // Resolve relative Location headers and same-origin credential stripping
+                // against the effective URL actually dialed on this hop (which may differ
+                // from `current_url` when rewrites are enabled).
+                let effective_base =
+                    Url::parse(&outcome.effective_url).unwrap_or_else(|_| current_url.clone());
+                let next_url = effective_base.join(location).map_err(|error| {
                     ReplayError::Upstream(format!(
                         "invalid redirect Location {location:?}: {error}"
                     ))
@@ -288,7 +293,7 @@ impl ReplayEngine {
                         "redirect Location uses unsupported scheme: {next_url}"
                     )));
                 }
-                if !same_origin(&current_url, &next_url) {
+                if !same_origin(&effective_base, &next_url) {
                     current_headers.remove(AUTHORIZATION);
                     current_headers.remove(PROXY_AUTHORIZATION);
                     current_headers.remove(COOKIE);
@@ -626,6 +631,31 @@ impl ReplayEngine {
                         timings,
                     )
                     .await;
+                }
+                ResponseAction::ReplaceBody(buf) => {
+                    codec::normalize_headers_after_body_mutation(
+                        head_resp.headers_mut(),
+                        buf.len(),
+                        true,
+                    );
+                    let total_bytes = buf.len() as u64;
+                    let truncated = buf.len() > max_response_bytes;
+                    let body = if truncated {
+                        buf.slice(..max_response_bytes)
+                    } else {
+                        buf
+                    };
+                    return Ok(finish_hop_outcome(
+                        &head_resp,
+                        effective_url_str,
+                        body,
+                        total_bytes,
+                        truncated,
+                        false,
+                        req_ctx.annotations.rule_tags(),
+                        timings,
+                        started_at,
+                    ));
                 }
                 ResponseAction::BufferBody { max_bytes } => {
                     let cap = max_bytes.min(max_response_bytes);

@@ -451,6 +451,9 @@ pub enum ResponseAction {
     /// If the response body exceeds `max_bytes`, the HTTP Engine fails open and streams the
     /// original response body untouched without invoking `on_response_body`.
     BufferBody { max_bytes: usize },
+    /// Replace the outgoing response body without buffering the upstream wire body,
+    /// normalizing framing headers automatically.
+    ReplaceBody(Bytes),
     /// Replace the upstream response with a synthetic one.
     Replace(http::Response<BoxBody>),
 }
@@ -852,11 +855,17 @@ impl Interceptor for InterceptorChain {
     ) -> BoxFuture<'a, ResponseAction> {
         Box::pin(async move {
             let mut max_buffer: Option<usize> = None;
-            for interceptor in &self.interceptors {
+            let mut wants_body: Vec<usize> = Vec::new();
+            let mut replaced_body: Option<Bytes> = None;
+            for (idx, interceptor) in self.interceptors.iter().enumerate() {
                 match interceptor.on_response(ctx, resp).await {
                     ResponseAction::Continue => {}
                     ResponseAction::BufferBody { max_bytes } => {
                         max_buffer = Some(max_buffer.map_or(max_bytes, |prev| prev.max(max_bytes)));
+                        wants_body.push(idx);
+                    }
+                    ResponseAction::ReplaceBody(body) => {
+                        replaced_body = Some(body);
                     }
                     ResponseAction::Replace(replacement) => {
                         if !self.observers.is_empty() {
@@ -868,6 +877,37 @@ impl Interceptor for InterceptorChain {
                         return ResponseAction::Replace(replacement);
                     }
                 }
+            }
+
+            if let Some(mut body) = replaced_body {
+                for idx in wants_body {
+                    match self.interceptors[idx]
+                        .on_response_body(ctx, resp, &mut body)
+                        .await
+                    {
+                        ResponseBodyAction::Replace(replacement) => {
+                            if !self.observers.is_empty() {
+                                let mut head = clone_response_head(&replacement);
+                                for observer in &self.observers {
+                                    let _ = observer.on_response(ctx, &mut head).await;
+                                }
+                            }
+                            return ResponseAction::Replace(replacement);
+                        }
+                        ResponseBodyAction::Mutated | ResponseBodyAction::Continue => {}
+                    }
+                }
+                if !self.observers.is_empty() {
+                    let mut resp_snapshot = resp.clone();
+                    let mut body_snapshot = body.clone();
+                    for observer in &self.observers {
+                        let _ = observer.on_response(ctx, &mut resp_snapshot).await;
+                        let _ = observer
+                            .on_response_body(ctx, &mut resp_snapshot, &mut body_snapshot)
+                            .await;
+                    }
+                }
+                return ResponseAction::ReplaceBody(body);
             }
 
             if !self.observers.is_empty() {

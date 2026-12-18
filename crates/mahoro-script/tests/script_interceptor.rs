@@ -597,3 +597,124 @@ async fn chain_with_body_rewrite_and_script_replacement_runs_body_script_only_on
     );
     origin_task.abort();
 }
+
+#[tokio::test]
+async fn response_script_body_mutation_composes_with_later_header_body_scripts_and_rewrites() {
+    use mahoro_mitm::interceptor::InterceptorChain;
+    use mahoro_mitm::rewrite::{RewriteActionSpec, RewriteInterceptor, RewriteRuleSpec};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = listener.local_addr().unwrap();
+    let origin_task = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let service = service_fn(move |_req: Request<Incoming>| async move {
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/plain")
+                    .body(full_body("upstream-ignored"))
+                    .unwrap(),
+            )
+        });
+        let _ = server_http1::Builder::new()
+            .serve_connection(TokioIo::new(stream), service)
+            .await;
+    });
+
+    let rw_rule = RewriteRuleSpec::new(
+        r"^http://resp-chain\.js\.test/data$",
+        RewriteActionSpec::ResponseBody {
+            pattern: "seed".to_owned(),
+            replacement: "rewritten".to_owned(),
+            max_body_size: None,
+        },
+    );
+    let rewriter = Arc::new(RewriteInterceptor::new(vec![rw_rule]).unwrap());
+
+    let runtime = Arc::new(QuickJsRuntime::new(
+        ScriptRuntimeConfig::default(),
+        ScriptHostServices::default(),
+    ));
+    let mut s1_replace = HttpScriptSpec::http_response(
+        "resp-replace",
+        r"^http://resp-chain\.js\.test/data$",
+        r#"$done({ body: "seed" });"#,
+    );
+    s1_replace.requires_body = false;
+
+    let mut s2_header = HttpScriptSpec::http_response(
+        "resp-header",
+        r"^http://resp-chain\.js\.test/data$",
+        r#"const h = $response.headers; h["X-After-Replace"] = "yes"; $done({ headers: h });"#,
+    );
+    s2_header.requires_body = false;
+
+    let mut s3_body = HttpScriptSpec::http_response(
+        "resp-body-append",
+        r"^http://resp-chain\.js\.test/data$",
+        r#"$done({ body: $response.body + "+tail" });"#,
+    );
+    s3_body.requires_body = true;
+
+    let script_ic =
+        Arc::new(ScriptInterceptor::new(runtime, vec![s1_replace, s2_header, s3_body]).unwrap());
+    let chain = Arc::new(
+        InterceptorChain::new()
+            .with_interceptor(rewriter)
+            .with_interceptor(
+                Arc::clone(&script_ic) as Arc<dyn mahoro_mitm::interceptor::Interceptor>
+            ),
+    );
+
+    let dialer = Arc::new(CountingDialer {
+        origin: origin_addr,
+        calls: AtomicUsize::new(0),
+    });
+    let tls = Arc::new(UpstreamTlsConnector::new(UpstreamTlsConfig::default()).unwrap());
+    let engine = Arc::new(HttpEngine::new(dialer, tls, chain));
+
+    let ctx = ConnectionContext {
+        connection_id: 4,
+        client_addr: None,
+        target_host: "resp-chain.js.test".to_owned(),
+        dst_ip: None,
+        target_port: 80,
+        is_tls: false,
+        sni: None,
+        routing_context: None,
+    };
+
+    let resp = send_h1(
+        engine,
+        ctx,
+        Request::builder()
+            .uri("/data")
+            .header(HOST, "resp-chain.js.test")
+            .body(full_body(""))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-after-replace")
+            .and_then(|v| v.to_str().ok()),
+        Some("yes"),
+        "later header-only response script must still run after body mutation"
+    );
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body, "rewritten+tail");
+
+    let summaries = script_ic.summaries();
+    assert_eq!(
+        summaries
+            .iter()
+            .find(|s| s.name == "resp-body-append")
+            .unwrap()
+            .run_count,
+        1
+    );
+    origin_task.abort();
+}

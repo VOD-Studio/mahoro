@@ -589,6 +589,7 @@ impl Interceptor for ScriptInterceptor {
 
             let effective_url = ctx.annotations.attribute(EFFECTIVE_URL_ATTR);
             let mut max_buffer: Option<usize> = None;
+            let mut replaced_body: Option<Bytes> = None;
 
             // Check upfront whether any `requires_body` response script will need cached `$request`.
             let needs_body_script = self.scripts.iter().any(|s| {
@@ -635,26 +636,20 @@ impl Interceptor for ScriptInterceptor {
                         apply_response_head_mutation(resp, &mutation);
                         ctx.annotations.record_rule_tag(&script.spec.name);
                         if let Some(new_body) = mutation.body {
-                            let bytes = new_body.into_bytes();
-                            let mut headers = resp.headers().clone();
-                            mahoro_mitm::codec::normalize_headers_after_body_mutation(
-                                &mut headers,
-                                bytes.len(),
-                                true,
-                            );
-                            let mut replacement = Response::builder()
-                                .status(resp.status())
-                                .body(if bytes.is_empty() {
-                                    empty_body()
-                                } else {
-                                    full_body(bytes)
-                                })
-                                .expect("valid script replacement response");
-                            *replacement.headers_mut() = headers;
-                            return ResponseAction::Replace(replacement);
+                            replaced_body = Some(new_body.into_bytes());
                         }
                     }
                 }
+            }
+
+            if let Some(mut body) = replaced_body {
+                if max_buffer.is_some()
+                    && let ResponseBodyAction::Replace(replacement) =
+                        self.on_response_body(ctx, resp, &mut body).await
+                {
+                    return ResponseAction::Replace(replacement);
+                }
+                return ResponseAction::ReplaceBody(body);
             }
 
             match max_buffer {

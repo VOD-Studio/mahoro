@@ -760,6 +760,15 @@ async fn finalize_response(
     let mut head_resp = Response::from_parts(resp_parts, ());
     let mut response = match state.interceptor.on_response(req_ctx, &mut head_resp).await {
         ResponseAction::Replace(replacement) => replacement,
+        ResponseAction::ReplaceBody(body_buf) => {
+            codec::normalize_headers_after_body_mutation(
+                head_resp.headers_mut(),
+                body_buf.len(),
+                true,
+            );
+            let (resp_parts, ()) = head_resp.into_parts();
+            Response::from_parts(resp_parts, full_body(body_buf))
+        }
         ResponseAction::Continue => {
             let (resp_parts, ()) = head_resp.into_parts();
             let resp_body = map_incoming(resp_incoming, "read response body");
@@ -883,7 +892,9 @@ async fn handle_websocket_upgrade(
                 .tap_response_body(req_ctx, &mut replacement);
             replacement
         }
-        ResponseAction::Continue | ResponseAction::BufferBody { .. } => {
+        ResponseAction::Continue
+        | ResponseAction::BufferBody { .. }
+        | ResponseAction::ReplaceBody(_) => {
             let ws_observer =
                 state
                     .interceptor

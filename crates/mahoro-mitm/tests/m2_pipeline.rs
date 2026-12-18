@@ -1181,6 +1181,57 @@ async fn absolute_rewrite_to_same_host_without_port_uses_scheme_default_port() {
     let replay_targets = replay_dialer.recorded_targets();
     assert_eq!(replay_targets.len(), 1);
     assert_eq!(replay_targets[0].port, 80);
+
+    // ReplayEngine with rewrites + relative redirect resolves `Location` against the rewritten
+    // effective URL (`http://b.test/base/index` + `Location: next` -> `http://b.test/base/next`).
+    let origin_b = spawn_plain_http1_origin(|req| async move {
+        if req.uri().path() == "/base/index" {
+            Response::builder()
+                .status(StatusCode::FOUND)
+                .header(http::header::LOCATION, "next")
+                .body(full_body(""))
+                .unwrap()
+        } else {
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(full_body(format!("final:{}", req.uri().path())))
+                .unwrap()
+        }
+    })
+    .await;
+
+    struct RewriteAToB;
+    impl Interceptor for RewriteAToB {
+        fn on_request<'a>(
+            &'a self,
+            _ctx: &'a RequestContext,
+            req: &'a mut Request<()>,
+        ) -> BoxFuture<'a, RequestAction> {
+            if req.uri().path() == "/old" {
+                *req.uri_mut() = "http://b.test/base/index".parse().unwrap();
+            }
+            Box::pin(std::future::ready(RequestAction::Continue))
+        }
+    }
+
+    let mut redir_routes = HashMap::new();
+    redir_routes.insert(("b.test".to_owned(), 80), origin_b);
+    let redir_dialer = Arc::new(RoutingDialer::with_routes(origin_b, redir_routes));
+    let redir_tls = Arc::new(UpstreamTlsConnector::new(UpstreamTlsConfig::default()).unwrap());
+    let redir_replay = mahoro_mitm::replay::ReplayEngine::new(
+        Arc::clone(&redir_dialer) as Arc<dyn UpstreamDialer>,
+        redir_tls,
+        None,
+        Some(Arc::new(RewriteAToB)),
+    );
+    let mut redir_req =
+        mahoro_mitm::replay::ReplayRequest::standalone(Method::GET, "http://a.test/old".to_owned());
+    redir_req.skip_rewrites = false;
+    redir_req.follow_redirects = true;
+    let redir_resp = redir_replay.execute(redir_req).await.unwrap();
+    assert_eq!(redir_resp.status, 200);
+    assert_eq!(redir_resp.effective_url, "http://b.test/base/next");
+    assert_eq!(redir_resp.body, Bytes::from_static(b"final:/base/next"));
 }
 
 #[tokio::test]
