@@ -14,7 +14,7 @@ use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use endpoint::Endpoint;
 use mahoro_common::structure::DynValue;
 use mahoro_transport::ws::random_user_agent;
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str};
 use url::Url;
 
 use super::Definition;
@@ -507,27 +507,36 @@ fn hysteria2(body: &str, realm: bool, names: &mut HashMap<String, usize>) -> Opt
     let (host, ports) = if host.ends_with(']') {
         (host, "")
     } else {
-        host.rsplit_once(':').unwrap_or((host, ""))
+        match host.rsplit_once(':') {
+            Some((left, right)) if !right.contains(']') => (left, right),
+            _ => (host, ""),
+        }
     };
-    let first_port = if host.ends_with(']') {
-        ports
-    } else {
-        ports.split([',', '-']).next().unwrap_or_default()
-    };
+    let first_port = ports.split([',', '-']).next().unwrap_or_default();
     if !first_port.bytes().all(|byte| byte.is_ascii_digit())
         || (!ports.is_empty() && first_port.is_empty())
     {
         return None;
     }
+    let (parse_host, server) = match host.strip_prefix('[') {
+        Some(bracketed) => {
+            let inner = bracketed.strip_suffix(']')?;
+            if !valid_url_escapes(inner) {
+                return None;
+            }
+            let address = inner.split_once("%25").map_or(inner, |(ip, _)| ip);
+            (format!("[{address}]"), unescape(inner))
+        }
+        None => (host.to_owned(), unescape(host)),
+    };
     let location = if userinfo.is_empty() {
-        host.to_owned()
+        parse_host
     } else {
-        format!("{userinfo}@{host}")
+        format!("{userinfo}@{parse_host}")
     };
     // Keep the original port string for the weak integer decoder, including a leading zero.
     let link = parse_uri(&format!("{location}{path}#{fragment}"))?;
     hostname(&link)?;
-    let server = unescape(host.trim_start_matches('[').trim_end_matches(']'));
     let name = unique_name(
         names,
         unescape(link.fragment().unwrap_or_default()).into_owned(),
@@ -565,7 +574,7 @@ fn hysteria2(body: &str, realm: bool, names: &mut HashMap<String, usize>) -> Opt
     }
     insert_alpn(&mut definition, get("alpn"));
 
-    let password = if realm {
+    if realm {
         let server_url = if first_port.is_empty() {
             format!("https://{host}")
         } else {
@@ -591,19 +600,18 @@ fn hysteria2(body: &str, realm: bool, names: &mut HashMap<String, usize>) -> Opt
             options.insert("stun-servers".to_owned(), DynValue::Seq(stun));
         }
         definition.insert("realm-opts".to_owned(), DynValue::Map(options));
-        get("auth").to_owned()
-    } else {
-        userinfo
-            .splitn(2, ':')
-            .map(|part| {
-                let bytes: Vec<_> = percent_decode_str(part).collect();
-                percent_encode(&bytes, USER_INFO).to_string()
-            })
-            .collect::<Vec<_>>()
-            .join(":")
-    };
-    if !password.is_empty() {
-        definition.insert("password".to_owned(), DynValue::String(password));
+        let password = get("auth");
+        if !password.is_empty() {
+            definition.insert("password".to_owned(), text(password));
+        }
+    } else if !userinfo.is_empty() {
+        if !valid_url_escapes(userinfo) {
+            return None;
+        }
+        definition.insert(
+            "password".to_owned(),
+            subscription_string(percent_decode_str(userinfo).collect()),
+        );
     }
     Some(definition)
 }
@@ -899,16 +907,21 @@ mod tests {
             "obfs-password=p+q&alpn=h3,h4&sni=echo.test&unrelated=%GG#HY%20URI\r\n",
             "hysteria2://secret@[2001:db8::1]/?insecure=false#HY%20URI\r\n",
             "hy2+realm://tok%3Aen@rdv.example:8443/room%2Fname?auth=client+key&stun=one:3478&stun=two:3478#realm\n",
-            "hysteria2://secret@[::1]:444,448/#bad\n",
+            "hysteria2://letmein@[2001:db8::1]:443,5000-6000/?sni=example.com#hop-v6\n",
+            "hysteria2://letmein@[fe80::1%25eth0]:443,5000-6000/?sni=example.com#zone-v6\n",
+            "hy2://test%20%2B%2F%3A%40%23%3F%25@192.0.2.1:443/#escaped\n",
+            "hy2://test%252F@192.0.2.1:443/#pct\n",
+            "hy2://test+value@192.0.2.1:443/#plus\n",
         ).as_bytes()).unwrap();
-        let [hopping, ipv6, realm] = definitions.as_slice() else {
-            panic!("expected three Hysteria 2 links");
+        let [hopping, ipv6, realm, hop_v6, zone_v6, escaped, pct, plus] = definitions.as_slice()
+        else {
+            panic!("expected eight Hysteria 2 links, got {}", definitions.len());
         };
         assert_eq!(hopping["name"], text("HY URI"));
         assert_eq!(hopping["server"], text("EXAMPLE.test"));
         assert_eq!(hopping["port"], text("01234"));
         assert_eq!(hopping["ports"], text("01234,2000-2001"));
-        assert_eq!(hopping["password"], text("a%40b:c%3Ad"));
+        assert_eq!(hopping["password"], text("a@b:c:d"));
         assert_eq!(hopping["obfs-password"], text("p q"));
         assert_eq!(hopping["alpn"], DynValue::Seq(vec![text("h3"), text("h4")]));
         assert_eq!(ipv6["server"], text("2001:db8::1"));
@@ -925,6 +938,15 @@ mod tests {
             options["stun-servers"],
             DynValue::Seq(vec![text("one:3478"), text("two:3478")])
         );
+        assert_eq!(hop_v6["server"], text("2001:db8::1"));
+        assert_eq!(hop_v6["port"], text("443"));
+        assert_eq!(hop_v6["ports"], text("443,5000-6000"));
+        assert_eq!(zone_v6["server"], text("fe80::1%eth0"));
+        assert_eq!(zone_v6["port"], text("443"));
+        assert_eq!(zone_v6["ports"], text("443,5000-6000"));
+        assert_eq!(escaped["password"], text("test +/:@#?%"));
+        assert_eq!(pct["password"], text("test%2F"));
+        assert_eq!(plus["password"], text("test+value"));
     }
 
     #[test]

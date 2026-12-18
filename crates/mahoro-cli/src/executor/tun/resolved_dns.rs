@@ -44,29 +44,67 @@ impl ResolvedDns {
             name: name.to_owned(),
         };
         // Finish generation-specific writes before teardown can revert this interface.
-        let _ = dns.command("domain").arg("~.").status();
-        let _ = dns.command("default-route").arg("true").status();
-        let _ = dns
-            .command("dns")
-            .args(servers.iter().map(ToString::to_string))
-            .status();
+        dns.run("domain", ["~."]);
+        dns.run("default-route", ["true"]);
+        dns.run("dns", servers.iter().map(ToString::to_string));
         Ok(Some(dns))
+    }
+
+    fn run<I, S>(&self, operation: &str, args: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        let mut command = self.command(operation);
+        command.args(args);
+        match command.output() {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let detail = if !stderr.trim().is_empty() {
+                    stderr.trim()
+                } else {
+                    stdout.trim()
+                };
+                let message = if detail.is_empty() {
+                    format!(
+                        "[TUN] set DNS configuration for interface {}: resolvectl {operation} exited with {}",
+                        self.name, output.status
+                    )
+                } else {
+                    format!(
+                        "[TUN] set DNS configuration for interface {}: resolvectl {operation} exited with {}: {detail}",
+                        self.name, output.status
+                    )
+                };
+                crate::log_line("error", &message);
+            }
+            Err(error) => {
+                crate::log_line(
+                    "error",
+                    &format!(
+                        "[TUN] set DNS configuration for interface {}: {error}",
+                        self.name
+                    ),
+                );
+            }
+        }
     }
 
     fn command(&self, operation: &str) -> Command {
         let mut command = Command::new(&self.executable);
-        command
-            .arg(operation)
-            .arg(&self.name)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        command.arg(operation).arg(&self.name).stdin(Stdio::null());
         command
     }
 }
 
 impl Drop for ResolvedDns {
     fn drop(&mut self) {
-        let _ = self.command("revert").status();
+        let _ = self
+            .command("revert")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }
