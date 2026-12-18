@@ -101,6 +101,7 @@ struct Flight {
 pub(super) struct Flow {
     id: u32,
     direction: DataDirection,
+    established: bool,
     profile: Arc<TrafficPattern>,
     low_entropy: bool,
     next_send: u32,
@@ -170,6 +171,7 @@ impl Flow {
             } else {
                 DataDirection::ServerToClient
             },
+            established: !client,
             profile,
             low_entropy,
             next_send: 1,
@@ -199,7 +201,7 @@ impl Flow {
     }
 
     fn opening(&self) -> bool {
-        self.direction == DataDirection::ClientToServer && self.next_recv == 0
+        !self.established
     }
 
     fn chunk_size(&self) -> usize {
@@ -299,6 +301,9 @@ impl Flow {
                     if !valid_open || segment.sequence != 0 || status != 0 {
                         return Err(invalid_session());
                     }
+                    if control == SessionControl::OpenResponse {
+                        self.established = true;
+                    }
                 }
                 SegmentKind::Data {
                     direction,
@@ -308,6 +313,9 @@ impl Flow {
                 } => {
                     if direction == self.direction || segment.sequence == 0 && self.next_recv == 0 {
                         return Err(invalid_session());
+                    }
+                    if self.direction == DataDirection::ClientToServer {
+                        self.established = true;
                     }
                     self.acknowledge(acknowledged_before, receive_window, false, now);
                     if direction == DataDirection::ClientToServer && frame.low_entropy {

@@ -148,7 +148,8 @@ impl Sniffer {
         }
 
         let mut prefix = Vec::new();
-        let result = if read_prefix(inbound, &mut prefix, 1, Instant::now() + READ_WINDOW).await {
+        let initial = read_prefix(inbound, &mut prefix, 1, Instant::now() + READ_WINDOW).await;
+        let result = if initial == PrefixRead::Ready {
             sniff_more(inbound, &mut prefix, &mut candidates).await
         } else {
             None
@@ -165,7 +166,11 @@ impl Sniffer {
                 applied
             }
             None if !force => {
-                self.record_failure(target);
+                // Connections that close or reset before sending any bytes carry no protocol
+                // evidence and must not poison the failure cache for a shared destination.
+                if !(prefix.is_empty() && initial == PrefixRead::Closed) {
+                    self.record_failure(target);
+                }
                 false
             }
             _ => false,
@@ -312,27 +317,47 @@ fn parse_ports(list: &[String]) -> Result<Vec<RangeInclusive<u16>>, String> {
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefixRead {
+    Ready,
+    Closed,
+    Timeout,
+    Error,
+}
+
 async fn read_prefix(
     inbound: &mut (impl AsyncRead + Unpin),
     prefix: &mut Vec<u8>,
     want: usize,
     deadline: Instant,
-) -> bool {
+) -> PrefixRead {
     if want > TCP_SNIFF_LIMIT {
-        return false;
+        return PrefixRead::Error;
     }
     while prefix.len() < want {
         let remaining = TCP_SNIFF_LIMIT - prefix.len();
         prefix.reserve(remaining.min(READ_CHUNK.max(want - prefix.len())));
         let mut reader = (&mut *inbound).take(remaining as u64);
-        if !matches!(
-            timeout_at(deadline, reader.read_buf(prefix)).await,
-            Ok(Ok(1..))
-        ) {
-            return false;
+        match timeout_at(deadline, reader.read_buf(prefix)).await {
+            Ok(Ok(1..)) => {}
+            Ok(Ok(0)) => return PrefixRead::Closed,
+            Ok(Err(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::NotConnected
+                ) =>
+            {
+                return PrefixRead::Closed;
+            }
+            Ok(Err(_)) => return PrefixRead::Error,
+            Err(_) => return PrefixRead::Timeout,
         }
     }
-    true
+    PrefixRead::Ready
 }
 
 struct TcpCandidate<'a> {
@@ -348,7 +373,7 @@ async fn sniff_more<'a>(
 ) -> Option<(String, &'a Protocol)> {
     let deadline = Instant::now() + READ_WINDOW;
     let mut want = prefix.len();
-    while read_prefix(inbound, prefix, want, deadline).await {
+    while read_prefix(inbound, prefix, want, deadline).await == PrefixRead::Ready {
         let mut result = None;
         candidates.retain_mut(|candidate| {
             if result.is_some() {
@@ -540,4 +565,111 @@ fn find_provider(
         ));
     }
     Ok(provider.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::net::Ipv4Addr;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use tokio::io::ReadBuf;
+
+    use super::*;
+
+    struct ErrorReader(Option<io::ErrorKind>);
+
+    impl AsyncRead for ErrorReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            match self.0.take() {
+                Some(kind) => Poll::Ready(Err(io::Error::from(kind))),
+                None => Poll::Ready(Ok(())),
+            }
+        }
+    }
+
+    struct PendingReader;
+
+    impl AsyncRead for PendingReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    fn tls_sniffer() -> Sniffer {
+        Sniffer {
+            protocols: vec![
+                Protocol::new("TLS", std::iter::once(443..=443).collect(), true).unwrap(),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn pure_ip_metadata(octet: u8) -> Metadata {
+        Metadata {
+            dst_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, octet))),
+            dst_port: 443,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_byte_closed_and_reset_connections_do_not_poison_failure_cache() {
+        let sniffer = tls_sniffer();
+        let target = (Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))), 443);
+        for kind in [
+            None,
+            Some(io::ErrorKind::UnexpectedEof),
+            Some(io::ErrorKind::ConnectionReset),
+        ] {
+            for _ in 0..8 {
+                let mut reader = ErrorReader(kind);
+                let mut metadata = pure_ip_metadata(1);
+                let (prefix, applied) = sniffer.sniff_tcp(&mut reader, &mut metadata, None).await;
+                assert_eq!(prefix, Some(Vec::new()));
+                assert!(!applied);
+                assert!(!sniffer.too_many_failures(target));
+            }
+        }
+        assert_eq!(sniffer.failures.lock().unwrap().get(&target), None);
+    }
+
+    #[tokio::test]
+    async fn truncated_payload_and_unrecognized_bytes_still_record_failures() {
+        let sniffer = tls_sniffer();
+        let target = (Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))), 443);
+        for _ in 0..FAILURE_LIMIT {
+            let mut reader: &[u8] = b"\x16\x03\x01";
+            let mut metadata = pure_ip_metadata(2);
+            let (_, applied) = sniffer.sniff_tcp(&mut reader, &mut metadata, None).await;
+            assert!(!applied);
+        }
+        assert!(sniffer.too_many_failures(target));
+        let mut reader: &[u8] = b"SSH-2.0-OpenSSH_9.0\r\n";
+        let mut metadata = pure_ip_metadata(2);
+        let (prefix, applied) = sniffer.sniff_tcp(&mut reader, &mut metadata, None).await;
+        assert_eq!(prefix, None);
+        assert!(!applied);
+    }
+
+    #[tokio::test]
+    async fn read_timeout_still_records_failure() {
+        let sniffer = tls_sniffer();
+        let target = (Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3))), 443);
+        let mut reader = PendingReader;
+        let mut metadata = pure_ip_metadata(3);
+        let (prefix, applied) = sniffer.sniff_tcp(&mut reader, &mut metadata, None).await;
+        assert_eq!(prefix, Some(Vec::new()));
+        assert!(!applied);
+        assert_eq!(sniffer.failures.lock().unwrap().get(&target), Some(&1));
+    }
 }

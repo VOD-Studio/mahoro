@@ -94,7 +94,7 @@ def exercise(label, binary, home, node, url, key, env, log):
             host = f"[{V6}]:15354" if item["path"] == "/moved" else endpoint.split("/")[2]
             assert item["host"] == host and item["method"] == "POST", item
             assert item["proto"] == 1 and item["rd"], item
-            assert item["agent"] == "tailscaled/1.102.3-dev20261111-t0455d0d28", item
+            assert item["agent"] == "tailscaled/1.102.3-dev20261211-taf0c8cd6f", item
             assert item["accept"] == item["content-type"] == "application/dns-message", item
     racing = [item for item in traces if item["name"].endswith(".race.mahoro.test.")]
     for code in ("refused", "servfail", "transport"):

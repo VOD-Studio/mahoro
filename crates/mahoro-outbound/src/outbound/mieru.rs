@@ -455,10 +455,6 @@ impl DatagramSocket for Datagrams {
                     "peer used FQDN in UDP associate header",
                 ));
             };
-            if payload.is_empty() {
-                // The pinned SOCKS UDP wrapper reports EOF once the address exhausts its reader.
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
             let len = output.len().min(payload.len());
             output[..len].copy_from_slice(&payload[..len]);
             Ok((len, canonical_socket_address(source)))

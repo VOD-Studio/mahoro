@@ -404,10 +404,9 @@ pub(crate) enum HelloEncoding {
 
 impl HelloEncoding {
     fn allows_group(self, group: NamedGroup) -> bool {
-        // uTLS strips X25519MLKEM768 for ShadowTLS v2 and for REALITY when disabled.
+        // uTLS strips X25519MLKEM768 for REALITY when disabled.
         match self {
-            Self::ShadowTlsV2
-            | Self::Reality {
+            Self::Reality {
                 support_x25519mlkem768: false,
             } => group != NamedGroup::X25519MLKEM768,
             _ => true,
@@ -475,10 +474,9 @@ impl BrowserProfile {
     fn random() -> Self {
         static PROFILE: OnceLock<BrowserProfile> = OnceLock::new();
         // Mihomo keeps this choice for the life of the process.
-        *PROFILE.get_or_init(|| match rand::random_range(0..12) {
+        *PROFILE.get_or_init(|| match rand::random_range(0..10) {
             0..=5 => Self::Chrome133,
             6..=8 => Self::Safari26,
-            9..=10 => Self::Ios14,
             _ => Self::Firefox148,
         })
     }
@@ -750,7 +748,8 @@ impl ClientHelloCustomizer for Fingerprint {
         let http1_only = matches!(
             self.encoding,
             HelloEncoding::ShadowTlsV2 | HelloEncoding::Standard | HelloEncoding::Websocket
-        ) && context.alpn_protocols == [b"http/1.1"];
+        ) && context.alpn_protocols == [b"http/1.1"]
+            && !self.real_ech;
         let mut order = wire.extension_order.to_vec();
         if explicit_without_h2 {
             order.retain(|kind| ![ALPS, ALPS_NEW].contains(kind));

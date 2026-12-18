@@ -2,9 +2,16 @@
 //!
 //! Ported from `reference/mihomo/component/tls/`.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
+
+const MAX_CACHED_CLIENTS: usize = 64;
+const TLS_WRITE_BUFFER_LIMIT: usize = 128 * 1024;
+
+static CLIENT_CACHE: LazyLock<Mutex<HashMap<TlsClientOptions, TlsClient>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 use rustls::client::danger::ServerCertVerifier;
 use rustls::crypto::CryptoProvider;
@@ -25,7 +32,7 @@ use crate::ca::{
 pub use crate::client_hello::{connect_with_finalized_hello, shaped_client_config};
 
 /// Options configuring an outbound TLS connection (`component/tls`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct TlsClientOptions {
     /// Override SNI hostname (falls back to dial target host).
     pub server_name: Option<String>,
@@ -51,7 +58,7 @@ pub struct TlsClientOptions {
     pub ech: Option<EchSource>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EchSource {
     Config(Vec<u8>),
     Dns(Option<String>),
@@ -110,6 +117,24 @@ impl TlsClient {
     pub fn new(opts: &TlsClientOptions) -> Result<Self, TlsClientError> {
         let config = Self::rustls_config(opts, opts.certificate_name.as_deref())?;
         Ok(Self::from_rustls_config(config, opts.server_name.clone()))
+    }
+
+    /// Returns a cached [`TlsClient`] for `opts`, reusing the underlying `ClientConfig`,
+    /// trust store, and TLS 1.3 session resumption cache across dials.
+    pub fn cached(opts: &TlsClientOptions) -> Result<Self, TlsClientError> {
+        if let Ok(cache) = CLIENT_CACHE.lock()
+            && let Some(client) = cache.get(opts)
+        {
+            return Ok(client.clone());
+        }
+        let client = Self::new(opts)?;
+        if let Ok(mut cache) = CLIENT_CACHE.lock() {
+            if cache.len() >= MAX_CACHED_CLIENTS {
+                cache.clear();
+            }
+            cache.insert(opts.clone(), client.clone());
+        }
+        Ok(client)
     }
 
     /// Builds a default TLS client using caller-selected trust anchors.
@@ -287,7 +312,11 @@ impl TlsClient {
             .unwrap_or(server_name);
         let sni = ServerName::try_from(sni_host.to_string())
             .map_err(|_| TlsClientError::InvalidServerName(sni_host.to_string()))?;
-        let tls_stream = self.connector.connect(sni, stream).await?;
+        let mut tls_stream = self.connector.connect(sni, stream).await?;
+        tls_stream
+            .get_mut()
+            .1
+            .set_buffer_limit(Some(TLS_WRITE_BUFFER_LIMIT));
         Ok(tls_stream)
     }
 }
@@ -439,5 +468,20 @@ mod tests {
         s4.write_all(b"ping").await.unwrap();
         s4.read_exact(&mut resp).await.unwrap();
         assert_eq!(&resp, b"pong");
+    }
+
+    #[test]
+    fn cached_client_reuses_arc_config_for_identical_options() {
+        let opts = TlsClientOptions {
+            skip_cert_verify: true,
+            server_name: Some("cached.example.test".to_owned()),
+            ..Default::default()
+        };
+        let first = TlsClient::cached(&opts).unwrap();
+        let second = TlsClient::cached(&opts).unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            first.connector.config(),
+            second.connector.config()
+        ));
     }
 }

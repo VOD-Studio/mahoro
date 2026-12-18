@@ -566,6 +566,7 @@ impl Tunnel {
             fakeip_v4,
             fakeip_v6,
             fakeip_filter,
+            fakeip_disable_mapping: raw.dns.fake_ip_disable_mapping,
             fakeip_ttl: raw.dns.fake_ip_ttl,
             cache_max_size: raw.dns.cache_max_size,
             cache_algorithm: match raw.dns.cache_algorithm.as_str() {
@@ -1809,17 +1810,35 @@ impl Tunnel {
         });
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if let (Some(in_tcp), Some(out_tcp)) = (inbound.as_tcp(), outbound.as_ref().as_tcp_stream())
+        if let (Some(in_tcp), Some(target)) =
+            (inbound.as_tcp(), outbound.as_ref().tcp_splice_target())
         {
-            return mahoro_net::splice::splice_bidirectional(
-                in_tcp,
-                out_tcp,
-                &relay_prefix,
-                |n| tracker.record_upload(n as i64),
-                |n| tracker.record_download(n as i64),
-                &cancel,
-            )
-            .await;
+            use mahoro_outbound::adapter::TcpSpliceTarget;
+            return match target {
+                TcpSpliceTarget::Raw(out_tcp) => {
+                    mahoro_net::splice::splice_bidirectional(
+                        in_tcp,
+                        out_tcp,
+                        &relay_prefix,
+                        |n| tracker.record_upload(n as i64),
+                        |n| tracker.record_download(n as i64),
+                        &cancel,
+                    )
+                    .await
+                }
+                TcpSpliceTarget::VlessResponseHeader(out_tcp) => {
+                    mahoro_net::splice::splice_bidirectional_with_download_prelude(
+                        in_tcp,
+                        out_tcp,
+                        &relay_prefix,
+                        mahoro_transport::vless::consume_tcp_response_header(out_tcp),
+                        |n| tracker.record_upload(n as i64),
+                        |n| tracker.record_download(n as i64),
+                        &cancel,
+                    )
+                    .await
+                }
+            };
         }
 
         relay_bidirectional(inbound, outbound, relay_prefix, &tracker, &cancel).await

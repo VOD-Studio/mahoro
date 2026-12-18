@@ -83,8 +83,20 @@ struct Route {
     tls: Option<CarrierTls>,
     version: HttpVersion,
     keep_alive_secs: i64,
+    h2_receive_window: u32,
     /// Address family choice for HTTP/3, which resolves the server itself.
     ip_preference: DirectIpPreference,
+}
+
+const MAX_H2_RECEIVE_WINDOW: i64 = (1i64 << 31) - 1;
+
+fn validate_h2_receive_window(value: i64, field: &str) -> Result<u32, String> {
+    if !(0..=MAX_H2_RECEIVE_WINDOW).contains(&value) {
+        return Err(format!(
+            "xhttp {field} must be between 0 and 2147483647 bytes"
+        ));
+    }
+    Ok(value as u32)
 }
 
 impl fmt::Debug for Route {
@@ -178,6 +190,13 @@ impl Network {
         let fields = StructureDecoder::new_proxy_or_inbound(options);
         let mut config = Config::decode(&fields, Side::Client)
             .map_err(|error| format!("xhttp-opts: {error}"))?;
+        let raw_window = fields
+            .get_i64_opt("max-receive-buffer-per-stream")
+            .map_err(|error| format!("xhttp-opts: {error}"))?
+            .unwrap_or_default();
+        let h2_receive_window =
+            validate_h2_receive_window(raw_window, "max-receive-buffer-per-stream")?;
+        config.max_receive_buffer_per_stream = h2_receive_window;
         let request_host = if config.host.is_empty() {
             default_host(get_str(map, "servername"), &adapter.server)
         } else {
@@ -198,6 +217,7 @@ impl Network {
             }),
             version,
             keep_alive_secs,
+            h2_receive_window,
             ip_preference: ip_preference(map),
         };
 
@@ -258,7 +278,11 @@ impl Network {
 }
 
 fn transport(route: &Arc<Route>, context: &PooledDialContext) -> Transport {
-    let (version, keep_alive_secs) = (route.version, route.keep_alive_secs);
+    let (version, keep_alive_secs, h2_receive_window) = (
+        route.version,
+        route.keep_alive_secs,
+        route.h2_receive_window,
+    );
     let (route, context) = (route.clone(), context.clone());
     if version == HttpVersion::Http3 {
         let dial: DialQuicFn = Arc::new(move || {
@@ -300,7 +324,7 @@ fn transport(route: &Arc<Route>, context: &PooledDialContext) -> Transport {
             })
         })
     });
-    Transport::new(version, keep_alive_secs, dial)
+    Transport::with_h2_receive_window(version, keep_alive_secs, h2_receive_window, dial)
 }
 
 /// Opens the QUIC connection for an HTTP/3 route, failing like the reference when the route
@@ -507,6 +531,17 @@ fn download_route(
         download.reuse = Some(reuse);
         download_keep_alive = secs;
     }
+    let download_h2_receive_window = match settings.get("max-receive-buffer-per-stream") {
+        None | Some(DynValue::Null) => config.max_receive_buffer_per_stream,
+        Some(_) => {
+            let raw = download_fields
+                .get_i64_opt("max-receive-buffer-per-stream")
+                .map_err(|error| format!("download-settings: {error}"))?
+                .unwrap_or_default();
+            validate_h2_receive_window(raw, "download-settings.max-receive-buffer-per-stream")?
+        }
+    };
+    download.max_receive_buffer_per_stream = download_h2_receive_window;
     let route = Route {
         server,
         port,
@@ -517,6 +552,7 @@ fn download_route(
         }),
         version,
         keep_alive_secs: download_keep_alive,
+        h2_receive_window: download_h2_receive_window,
         ip_preference: ip_preference(map),
     };
     Ok((route, download))

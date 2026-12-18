@@ -36,6 +36,15 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// Maximum delay history entries retained per proxy (matches mihomo's `maxHistory = 10`).
 pub const MAX_DELAY_HISTORY: usize = 10;
 
+/// Underlying TCP stream target eligible for Linux/Android zero-copy `splice(2)` relay.
+#[derive(Clone, Copy)]
+pub enum TcpSpliceTarget<'a> {
+    /// Both directions are raw TCP with no framing prelude remaining.
+    Raw(&'a tokio::net::TcpStream),
+    /// Write direction is flushed raw TCP; read direction must strip the VLESS v0 response header first.
+    VlessResponseHeader(&'a tokio::net::TcpStream),
+}
+
 /// Type-erased async bidirectional byte stream returned by outbound adapters.
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {
     fn remote_ip(&self) -> Option<IpAddr>;
@@ -47,6 +56,9 @@ pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {
     }
     fn as_tcp_stream(&self) -> Option<&tokio::net::TcpStream> {
         None
+    }
+    fn tcp_splice_target(&self) -> Option<TcpSpliceTarget<'_>> {
+        self.as_tcp_stream().map(TcpSpliceTarget::Raw)
     }
 }
 
@@ -105,8 +117,34 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncStream for T {
         }
         stream
             .downcast_ref::<StreamWithPeer>()
-            .filter(|stream| !stream.pending_handshake)
+            .filter(|stream| !stream.pending_handshake && stream.first_write.is_none())
             .and_then(|stream| stream.stream.as_ref().as_tcp_stream())
+    }
+
+    fn tcp_splice_target(&self) -> Option<TcpSpliceTarget<'_>> {
+        if let Some(tcp) = self.as_tcp_stream() {
+            return Some(TcpSpliceTarget::Raw(tcp));
+        }
+        let stream = self as &dyn Any;
+        if let Some(vless) =
+            stream.downcast_ref::<mahoro_transport::vless::VlessStream<BoxedStream>>()
+        {
+            if vless.is_request_flushed()
+                && let Some(tcp) = vless.get_ref().as_ref().as_tcp_stream()
+            {
+                if vless.is_response_ready() {
+                    return Some(TcpSpliceTarget::Raw(tcp));
+                }
+                if vless.response_header_unstarted() {
+                    return Some(TcpSpliceTarget::VlessResponseHeader(tcp));
+                }
+            }
+            return None;
+        }
+        stream
+            .downcast_ref::<StreamWithPeer>()
+            .filter(|stream| !stream.pending_handshake && stream.first_write.is_none())
+            .and_then(|stream| stream.stream.as_ref().tcp_splice_target())
     }
 }
 

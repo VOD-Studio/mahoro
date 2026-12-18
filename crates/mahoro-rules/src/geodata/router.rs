@@ -235,7 +235,11 @@ impl DomainMatcher for SuccinctDomainMatcher {
         {
             return true;
         }
-        self.other_matchers.iter().any(|m| m.is_match(domain))
+        if self.other_matchers.is_empty() {
+            return false;
+        }
+        let lowered = crate::case::go_to_lower_cow(domain);
+        self.other_matchers.iter().any(|m| m.is_match(&lowered))
     }
 
     fn count(&self) -> usize {
@@ -267,7 +271,7 @@ impl MphDomainMatcher {
 
 impl DomainMatcher for MphDomainMatcher {
     fn apply_domain(&self, domain: &str) -> bool {
-        let lowered = domain.to_ascii_lowercase();
+        let lowered = crate::case::go_to_lower_cow(domain);
         self.group.is_match(&lowered)
     }
 
@@ -419,7 +423,9 @@ mod tests {
             ("exact.cn", true),
             ("sub.exact.cn", false),
             ("a.qqmusic.org", true),
+            ("A.QQMusic.ORG", true),
             ("img9.test.cn", true),
+            ("IMG9.TEST.CN", true),
             ("imgx.test.cn", false),
         ] {
             assert_eq!(succinct.apply_domain(host), expected, "succinct {host}");

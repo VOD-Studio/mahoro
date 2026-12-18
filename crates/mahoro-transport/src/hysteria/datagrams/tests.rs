@@ -24,6 +24,31 @@ fn udp_datagram_preserves_big_endian_header_and_empty_payload() {
     assert!(message.data.is_empty());
 }
 
+#[test]
+fn defragger_accepts_zero_msg_id_and_resets_when_frag_count_changes() {
+    let addr = SocksAddr::Domain("frag.test".to_owned(), 53);
+    let mut partial = None;
+    let frag = |message, index, count, data: &'static [u8]| Fragment {
+        address: addr.clone(),
+        message,
+        index,
+        count,
+        data: Bytes::from_static(data),
+    };
+
+    assert!(reassemble(&mut partial, frag(0, 0, 2, b"ab")).is_none());
+    let (data, got_addr) = reassemble(&mut partial, frag(0, 1, 2, b"cd")).unwrap();
+    assert_eq!(data.as_ref(), b"abcd");
+    assert_eq!(got_addr, addr);
+
+    assert!(reassemble(&mut partial, frag(7, 0, 2, b"1")).is_none());
+    assert!(reassemble(&mut partial, frag(7, 3, 4, b"4")).is_none());
+    assert!(reassemble(&mut partial, frag(7, 0, 4, b"1")).is_none());
+    assert!(reassemble(&mut partial, frag(7, 1, 4, b"2")).is_none());
+    let (data, _) = reassemble(&mut partial, frag(7, 2, 4, b"3")).unwrap();
+    assert_eq!(data.as_ref(), b"1234");
+}
+
 #[tokio::test]
 #[ignore = "requires the pinned Go Hysteria peer executable in MAHORO_HYSTERIA_UDP_PEER"]
 async fn udp_associations_exchange_with_the_pinned_go_session() {

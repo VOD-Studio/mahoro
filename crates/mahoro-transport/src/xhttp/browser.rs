@@ -47,22 +47,27 @@ fn skewed(power: i32, scale: f64) -> i64 {
     (rand::random::<f64>().powi(power) * scale).floor() as i64
 }
 
-fn chrome_version() -> i64 {
+fn chrome_version_at(now_secs: i64, skew: i64) -> i64 {
+    const START_VERSION: i64 = 144;
     let start = days_from_civil(2026, 1, 13);
-    let difference = (now() / DAY - start - 35) - skewed(2, 105.0);
-    144 + difference / 35
+    let difference = (now_secs / DAY - start - 35) - skew;
+    (START_VERSION + difference / 35).max(START_VERSION)
+}
+
+fn chrome_version() -> i64 {
+    chrome_version_at(now(), skewed(2, 105.0))
 }
 
 fn curl_version() -> String {
     let start = days_from_civil(2023, 3, 20);
     let difference = (now() / DAY - start - 60) - skewed(2, 165.0);
-    format!("8.{}.0", difference / 57)
+    format!("8.{}.0", (difference / 57).max(0))
 }
 
 fn firefox_version() -> i64 {
     let start = days_from_civil(2024, 7, 29);
     let difference = now() / DAY - start - 25 - skewed(2, 50.0);
-    difference / 30 + 128
+    (difference / 30 + 128).max(128)
 }
 
 const SAFARI_MINOR: [i64; 25] = [
@@ -81,7 +86,7 @@ fn safari_version() -> String {
     let index = usize::try_from((anchored - split) / 1_296_000)
         .unwrap_or_default()
         .min(SAFARI_MINOR.len() - 1);
-    format!("{}.{}", year - 1999, SAFARI_MINOR[index])
+    format!("{}.{}", (year - 1999).max(18), SAFARI_MINOR[index])
 }
 
 const GREASE_NA: [&str; 11] = [" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"];
@@ -353,5 +358,15 @@ mod tests {
         assert_eq!(headers["sec-fetch-mode"], "cors");
         assert_eq!(headers["priority"], "u=1, i");
         assert!(headers["user-agent"].to_str().unwrap().contains("Chrome/"));
+    }
+
+    #[test]
+    fn chrome_version_clamps_to_baseline_when_clock_is_behind() {
+        assert_eq!(chrome_version_at(0, 0), 144);
+        assert_eq!(
+            chrome_version_at(days_from_civil(2026, 1, 13) * DAY, 105),
+            144
+        );
+        assert!(chrome_version_at(days_from_civil(2027, 1, 1) * DAY, 0) > 144);
     }
 }

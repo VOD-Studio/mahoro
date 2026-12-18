@@ -172,11 +172,17 @@ def exercise(binary, parent, native):
                 patch(ctl, {"tun": {"enable": True, "iproute2-table-index": 254}, "mode": "global"}, status=400)
                 assert current(ctl) == before and policy() == existing_policy and device()["ifindex"] == index
 
+            offset = log.stat().st_size
             state = patch(ctl, {"tun": {"enable": True, "dns-mode": "invalid"}})
-            assert not state["enable"] and state["dns-mode"] == "invalid" and device() is None
+            assert state["enable"] and state["dns-mode"] == "invalid"
+            assert "[TUN] ignored invalid dns-mode: invalid" in log.read_bytes()[offset:].decode()
+            tun["wait_for"](lambda: ready(TUN), "TUN stays active with invalid dns-mode ignored")
+            record("ignored-invalid-dns-mode", state, baseline)
+            state = patch(ctl, {"tun": {"enable": True, "dns-hijack": ["not-a-host-port"]}})
+            assert not state["enable"] and device() is None
             assert policy() == baseline
             record("startup-error-reverts-policy", state, baseline)
-            state = patch(ctl, {"tun": {"enable": True, "dns-mode": "disabled"}})
+            state = patch(ctl, {"tun": {"enable": True, "dns-mode": "disabled", "dns-hijack": ["any:53"]}})
             tun["wait_for"](lambda: ready(TUN), "restored TUN after failed patch")
             record("resume-after-patch-failure", state, baseline)
             state = patch(ctl, {"tun": {"enable": False}})

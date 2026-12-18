@@ -4201,7 +4201,7 @@ checksum = "1574f8e322bb9d442095896ff66d126e521f5a85ef7d7343a269bb7d6eeb3f0b"
 
 [[package]]
 name = "mahoro-api"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4225,7 +4225,7 @@ dependencies = [
 
 [[package]]
 name = "mahoro-cli"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "axum-server",
  "base64 0.22.1",
@@ -4269,7 +4269,7 @@ dependencies = [
 
 [[package]]
 name = "mahoro-common"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -4292,7 +4292,7 @@ dependencies = [
 
 [[package]]
 name = "mahoro-core"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4341,7 +4341,7 @@ dependencies = [
 
 [[package]]
 name = "mahoro-crypto"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "age",
  "base64 0.23.1",
@@ -4362,7 +4362,7 @@ dependencies = [
 
 [[package]]
 name = "mahoro-dns"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.4",
@@ -4393,7 +4393,7 @@ dependencies = [
 
 [[package]]
 name = "mahoro-inbound"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4432,7 +4432,7 @@ dependencies = [
 
 [[package]]
 name = "mahoro-kcptun"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -4457,7 +4457,7 @@ dependencies = [
 
 [[package]]
 name = "mahoro-kcptun-snappy"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -4467,7 +4467,7 @@ dependencies = [
 
 [[package]]
 name = "mahoro-mieru"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305 0.11.0",
@@ -4484,7 +4484,7 @@ dependencies = [
 
 [[package]]
 name = "mahoro-mitm"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "bytes",
  "futures-util",
@@ -4508,7 +4508,7 @@ dependencies = [
 
 [[package]]
 name = "mahoro-net"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -4533,7 +4533,7 @@ dependencies = [
 
 [[package]]
 name = "mahoro-openvpn"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -4563,7 +4563,7 @@ dependencies = [
 
 [[package]]
 name = "mahoro-outbound"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4624,7 +4624,7 @@ dependencies = [
 
 [[package]]
 name = "mahoro-rules"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "fancy-regex",
  "mahoro-common",
@@ -4640,7 +4640,7 @@ dependencies = [
 
 [[package]]
 name = "mahoro-tls"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -4698,7 +4698,7 @@ dependencies = [
 
 [[package]]
 name = "mahoro-transport"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "adler2",
  "aes 0.9.4",
@@ -4767,7 +4767,7 @@ dependencies = [
 
 [[package]]
 name = "mahoro-tun"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "bytes",
  "futures-util",
@@ -4786,7 +4786,7 @@ dependencies = [
 
 [[package]]
 name = "mahoro-zerotier"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "aes 0.9.4",
  "ctr 0.10.1",
@@ -4812,7 +4812,7 @@ dependencies = [
 
 [[package]]
 name = "mahoro-zerotier-bonding"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "getrandom 0.4.4",
  "hex",
@@ -4822,7 +4822,7 @@ dependencies = [
 
 [[package]]
 name = "mahoro-zerotier-iplink"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "ipnet",
  "serde_json",
@@ -4830,7 +4830,7 @@ dependencies = [
 
 [[package]]
 name = "mahoro-zerotier-transport"
-version = "1.19.34"
+version = "1.19.35"
 dependencies = [
  "async-trait",
  "bytes",

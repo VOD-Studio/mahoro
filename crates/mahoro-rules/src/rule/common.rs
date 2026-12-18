@@ -51,7 +51,7 @@ impl DomainRule {
     #[must_use]
     pub fn new(domain: &str, adapter: &str) -> Self {
         Self {
-            domain: domain.to_ascii_lowercase(),
+            domain: crate::case::go_to_lower(domain),
             adapter: adapter.to_owned(),
         }
     }
@@ -67,7 +67,13 @@ impl Rule for DomainRule {
         metadata: &mut Metadata,
         _helper: &mut RuleMatchHelper<'_>,
     ) -> (bool, String) {
-        if metadata.rule_host().eq_ignore_ascii_case(&self.domain) {
+        let host = metadata.rule_host();
+        let matched = if host.is_ascii() && self.domain.is_ascii() {
+            host.eq_ignore_ascii_case(&self.domain)
+        } else {
+            crate::case::go_to_lower_cow(host) == self.domain
+        };
+        if matched {
             (true, self.adapter.clone())
         } else {
             (false, String::new())
@@ -98,7 +104,7 @@ impl DomainSuffixRule {
     #[must_use]
     pub fn new(suffix: &str, adapter: &str) -> Self {
         Self {
-            suffix: suffix.to_ascii_lowercase(),
+            suffix: crate::case::go_to_lower(suffix),
             adapter: adapter.to_owned(),
         }
     }
@@ -115,11 +121,20 @@ impl Rule for DomainSuffixRule {
         _helper: &mut RuleMatchHelper<'_>,
     ) -> (bool, String) {
         let host = metadata.rule_host();
-        let slen = self.suffix.len();
-        let matched = host.len() >= slen
-            && host.is_char_boundary(host.len() - slen)
-            && host[host.len() - slen..].eq_ignore_ascii_case(&self.suffix)
-            && (host.len() == slen || host.as_bytes()[host.len() - slen - 1] == b'.');
+        let matched = if host.is_ascii() && self.suffix.is_ascii() {
+            let slen = self.suffix.len();
+            host.len() >= slen
+                && host[host.len() - slen..].eq_ignore_ascii_case(&self.suffix)
+                && (host.len() == slen || host.as_bytes()[host.len() - slen - 1] == b'.')
+        } else {
+            let lowered = crate::case::go_to_lower_cow(host);
+            lowered == self.suffix
+                || (lowered.ends_with(&self.suffix)
+                    && lowered
+                        .as_bytes()
+                        .get(lowered.len() - self.suffix.len() - 1)
+                        == Some(&b'.'))
+        };
         if matched {
             (true, self.adapter.clone())
         } else {
@@ -155,7 +170,7 @@ impl DomainKeywordRule {
     #[must_use]
     pub fn new(keyword: &str, adapter: &str) -> Self {
         Self {
-            keyword: keyword.to_ascii_lowercase(),
+            keyword: crate::case::go_to_lower(keyword),
             adapter: adapter.to_owned(),
         }
     }
@@ -171,10 +186,8 @@ impl Rule for DomainKeywordRule {
         metadata: &mut Metadata,
         _helper: &mut RuleMatchHelper<'_>,
     ) -> (bool, String) {
-        let matched = metadata
-            .rule_host()
-            .to_ascii_lowercase()
-            .contains(&self.keyword);
+        let domain = crate::case::go_to_lower_cow(metadata.rule_host());
+        let matched = domain.contains(&self.keyword);
         (matched, self.adapter.clone())
     }
 
@@ -225,7 +238,8 @@ impl Rule for DomainRegexRule {
         metadata: &mut Metadata,
         _helper: &mut RuleMatchHelper<'_>,
     ) -> (bool, String) {
-        let matched = self.regex.is_match(metadata.rule_host()).unwrap_or(false);
+        let domain = crate::case::go_to_lower_cow(metadata.rule_host());
+        let matched = self.regex.is_match(domain.as_ref()).unwrap_or(false);
         (matched, self.adapter.clone())
     }
 
@@ -249,7 +263,7 @@ impl DomainWildcardRule {
     #[must_use]
     pub fn new(pattern: &str, adapter: &str) -> Self {
         Self {
-            pattern: pattern.to_ascii_lowercase(),
+            pattern: crate::case::go_to_lower(pattern),
             adapter: adapter.to_owned(),
         }
     }
@@ -265,7 +279,7 @@ impl Rule for DomainWildcardRule {
         metadata: &mut Metadata,
         _helper: &mut RuleMatchHelper<'_>,
     ) -> (bool, String) {
-        let host = metadata.rule_host().to_ascii_lowercase();
+        let host = crate::case::go_to_lower_cow(metadata.rule_host());
         (
             wildcard::r#match(&self.pattern, &host),
             self.adapter.clone(),
@@ -554,11 +568,11 @@ impl Rule for GeoSiteRule {
     }
 
     fn matches(&self, metadata: &mut Metadata, helper: &mut RuleMatchHelper<'_>) -> (bool, String) {
-        let host = metadata.rule_host();
+        let host = crate::case::go_to_lower_cow(metadata.rule_host());
         let matched = !host.is_empty()
             && helper
                 .match_geosite
-                .is_some_and(|matches| matches(&self.country, host));
+                .is_some_and(|matches| matches(&self.country, &host));
         (matched, self.adapter.clone())
     }
 
@@ -1235,5 +1249,38 @@ impl Rule for MatchRule {
 
     fn payload(&self) -> &str {
         ""
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn domain_regex_and_geosite_lowercase_rule_host_before_matching() {
+        let mut helper = RuleMatchHelper::default();
+        let mut metadata = Metadata {
+            host: "Example.COM".to_owned(),
+            ..Default::default()
+        };
+
+        let lower_regex = DomainRegexRule::new("(?-i)^example\\.com$", "PROXY").unwrap();
+        assert!(lower_regex.matches(&mut metadata, &mut helper).0);
+
+        let upper_regex = DomainRegexRule::new("(?-i)^EXAMPLE\\.COM$", "PROXY").unwrap();
+        assert!(!upper_regex.matches(&mut metadata, &mut helper).0);
+
+        let geosite = GeoSiteRule::new("cn", "DIRECT").unwrap();
+        let seen = std::cell::RefCell::new(String::new());
+        let check = |_country: &str, host: &str| {
+            *seen.borrow_mut() = host.to_owned();
+            host == "example.com"
+        };
+        let mut geo_helper = RuleMatchHelper {
+            match_geosite: Some(&check),
+            ..Default::default()
+        };
+        assert!(geosite.matches(&mut metadata, &mut geo_helper).0);
+        assert_eq!(*seen.borrow(), "example.com");
     }
 }

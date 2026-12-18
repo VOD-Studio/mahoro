@@ -66,11 +66,12 @@ impl<IO: AsyncWrite + Unpin + Send + 'static> SnellPool<IO> {
     pub async fn connect(
         self: &Arc<Self>,
         psk: &[u8],
+        client_id: &[u8],
         host: &str,
         port: u16,
         open: impl Future<Output = io::Result<(IO, Option<IpAddr>)>>,
     ) -> io::Result<(SnellLease<IO>, Option<IpAddr>)> {
-        let request = connect_request(true, host, port)?;
+        let request = connect_request(self.version, true, client_id, host, port)?;
         let (client, peer) = match self.take(Instant::now()) {
             Some(Idle {
                 mut client, peer, ..
@@ -300,7 +301,13 @@ mod tests {
         let (io, server) = duplex(11);
         let local = async {
             let (mut client, _) = pool
-                .connect(b"test", "localhost", 443, future::ready(Ok((io, None))))
+                .connect(
+                    b"test",
+                    &[],
+                    "localhost",
+                    443,
+                    future::ready(Ok((io, None))),
+                )
                 .await
                 .unwrap();
             client.shutdown().await.unwrap();
@@ -332,7 +339,13 @@ mod tests {
         let (io, server) = duplex(11);
         let local = async {
             let (mut first, _) = pool
-                .connect(b"test", "localhost", 443, future::ready(Ok((io, None))))
+                .connect(
+                    b"test",
+                    &[],
+                    "localhost",
+                    443,
+                    future::ready(Ok((io, None))),
+                )
                 .await
                 .unwrap();
             let mut reply = Vec::new();
@@ -349,6 +362,7 @@ mod tests {
             let (mut second, _) = pool
                 .connect(
                     b"test",
+                    &[],
                     "localhost",
                     80,
                     future::ready(Err(io::Error::other("expected reuse"))),

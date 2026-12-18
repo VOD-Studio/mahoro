@@ -165,6 +165,10 @@ impl WireCache {
         state.pending.clear();
     }
 
+    pub(crate) fn reset_pending(&self) {
+        self.0.lock().expect("DNS cache lock").pending.clear();
+    }
+
     /// Return the response and whether it came from cache. Expired responses
     /// are available immediately while a single background request refreshes them.
     pub async fn exchange<F>(
@@ -463,5 +467,75 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn resetting_pending_forgets_inflight_lookups_while_preserving_cached_entries() {
+        use hickory_proto::rr::{RData, rdata::A};
+
+        let cache = Arc::new(WireCache::new(4, CacheAlgorithm::Lru));
+        let cached_key = Query::query(Name::from_ascii("cached.test.").unwrap(), RecordType::A);
+        let mut cached_reply = Message::query();
+        cached_reply.metadata.id = 42;
+        cached_reply.add_answer(Record::from_rdata(
+            cached_key.name().clone(),
+            60,
+            RData::A(A::new(1, 2, 3, 4)),
+        ));
+        let (_, hit) = cache
+            .exchange(&cached_key, || async { Ok(cached_reply) })
+            .await
+            .unwrap();
+        assert!(!hit);
+
+        let inflight_key = Query::query(Name::from_ascii("inflight.test.").unwrap(), RecordType::A);
+        let (started, wait_started) = oneshot::channel();
+        let (release, wait_release) = oneshot::channel();
+        let old_lookup = {
+            let cache = cache.clone();
+            let key = inflight_key.clone();
+            tokio::spawn(async move {
+                cache
+                    .exchange(&key, || async move {
+                        started.send(()).unwrap();
+                        wait_release.await.unwrap();
+                        let mut answer = Message::query();
+                        answer.metadata.id = 1;
+                        Ok(answer)
+                    })
+                    .await
+                    .unwrap()
+                    .0
+                    .metadata
+                    .id
+            })
+        };
+        wait_started.await.unwrap();
+
+        cache.reset_pending();
+
+        // Cached entry stays warm after resetting pending lookups.
+        let (cached_again, hit) = cache
+            .exchange(&cached_key, || async {
+                panic!("cached answer should remain after reset_pending")
+            })
+            .await
+            .unwrap();
+        assert!(hit);
+        assert_eq!(cached_again.metadata.id, 42);
+
+        // New caller starts a fresh upstream lookup instead of joining the forgotten one.
+        let mut fresh_reply = Message::query();
+        fresh_reply.metadata.id = 2;
+        let (fresh, hit) = cache
+            .exchange(&inflight_key, || async { Ok(fresh_reply) })
+            .await
+            .unwrap();
+        assert!(!hit);
+        assert_eq!(fresh.metadata.id, 2);
+
+        // Original caller still wakes cleanly when its old upstream finishes.
+        release.send(()).unwrap();
+        assert_eq!(old_lookup.await.unwrap(), 1);
     }
 }

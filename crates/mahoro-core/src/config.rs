@@ -443,7 +443,7 @@ impl Default for RawCors {
     }
 }
 
-/// `dns:` section (27 keys).
+/// `dns:` section (28 keys).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RawDns {
@@ -467,6 +467,7 @@ pub struct RawDns {
     pub fake_ip_filter: Vec<String>,
     #[serde(deserialize_with = "yaml_input::fake_ip_filter_mode")]
     pub fake_ip_filter_mode: String,
+    pub fake_ip_disable_mapping: bool,
     pub fake_ip_ttl: u32,
     pub default_nameserver: Vec<String>,
     pub cache_algorithm: String,
@@ -578,11 +579,12 @@ impl Default for RawDns {
             fake_ip_range: "198.18.0.1/16".to_owned(),
             fake_ip_range6: String::new(),
             fake_ip_filter: vec![
-                "dns.msftnsci.com".to_owned(),
-                "www.msftnsci.com".to_owned(),
+                "dns.msftncsi.com".to_owned(),
+                "www.msftncsi.com".to_owned(),
                 "www.msftconnecttest.com".to_owned(),
             ],
             fake_ip_filter_mode: "blacklist".to_owned(),
+            fake_ip_disable_mapping: false,
             fake_ip_ttl: 1,
             default_nameserver: vec![
                 "114.114.114.114".to_owned(),

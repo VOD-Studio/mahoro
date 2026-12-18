@@ -127,7 +127,7 @@ impl ReuseManager {
         });
     }
 
-    fn pick(&self, entries: &[Arc<Entry>]) -> Option<Arc<Entry>> {
+    fn pick(&self, entries: &[Arc<Entry>], now: Instant) -> Option<Arc<Entry>> {
         let mut best: Option<&Arc<Entry>> = None;
         for entry in entries {
             let open = entry.open.load(Ordering::Acquire);
@@ -135,6 +135,7 @@ impl ReuseManager {
                 || entry.left_requests.load(Ordering::Acquire) <= 0
                 || (entry.max_reuse > 0
                     && entry.reuse_count.load(Ordering::Acquire) >= entry.max_reuse)
+                || entry.expired(now)
                 || (self.max_concurrency > 0 && open >= self.max_concurrency)
             {
                 continue;
@@ -182,7 +183,7 @@ impl ReuseManager {
         let picked = if self.should_create(&entries) {
             None
         } else {
-            self.pick(&entries)
+            self.pick(&entries, now)
         };
         let found = picked.and_then(|entry| {
             let transport = entry

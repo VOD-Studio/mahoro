@@ -379,6 +379,7 @@ pub struct ResolverConfig {
     pub fakeip_v4: Option<Arc<FakeIpPool>>,
     pub fakeip_v6: Option<Arc<FakeIpPool>>,
     pub fakeip_filter: FakeIpFilter,
+    pub fakeip_disable_mapping: bool,
     pub fakeip_ttl: u32,
     pub cache_max_size: usize,
     pub cache_algorithm: CacheAlgorithm,
@@ -404,6 +405,7 @@ impl Default for ResolverConfig {
             fakeip_v4: None,
             fakeip_v6: None,
             fakeip_filter: FakeIpFilter::default(),
+            fakeip_disable_mapping: false,
             fakeip_ttl: 1,
             cache_max_size: 4096,
             cache_algorithm: CacheAlgorithm::Lru,
@@ -499,13 +501,25 @@ impl DnsResolver {
         }
     }
 
-    /// Releases pooled upstream connections after a network change. Cached answers remain valid.
+    /// Releases pooled upstream connections after a network change. Cached answers remain valid,
+    /// while in-flight singleflight queries are forgotten before and after resetting pools so new
+    /// requests do not join lookups stuck on the old network.
     pub fn reset_connections(&self) {
+        self.forget_inflight();
         self.bootstrap.doq.reset();
         self.bootstrap.dot.reset();
         self.bootstrap.doh3.reset();
         self.bootstrap.doh_tcp.reset();
         self.bootstrap.doh_plain.reset();
+        self.forget_inflight();
+    }
+
+    fn forget_inflight(&self) {
+        self.cache.reset_pending();
+        self.bootstrap.cache.reset_pending();
+        for resolver in self.outbound_resolvers() {
+            resolver.forget_inflight();
+        }
     }
 
     /// Android's separate network-change notification flushes the default
@@ -878,13 +892,72 @@ impl DnsResolver {
             })
     }
 
+    /// Fast synchronous path for direct Hosts hits (IP records or empty opposite-family replies).
+    /// Returns `Ok(None)` when the query requires async resolution (CNAME alias or upstream/FakeIP).
+    pub(crate) fn try_exchange_hosts_sync(
+        &self,
+        req: &Message,
+    ) -> Result<Option<Message>, DnsError> {
+        if !self.config.use_hosts {
+            return Ok(None);
+        }
+        let Some(question) = req.queries.first() else {
+            return Err(DnsError::Proto("empty DNS query".to_string()));
+        };
+        let qtype = question.query_type();
+        if question.query_class() != DNSClass::IN
+            || !matches!(qtype, RecordType::A | RecordType::AAAA | RecordType::CNAME)
+        {
+            return Ok(None);
+        }
+        let raw_name = question.name().to_utf8();
+        let trimmed = raw_name.trim_end_matches('.');
+        let domain = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        };
+        let Some(hosts) = dns_hosts(&self.config.hosts, &domain, qtype)? else {
+            return Ok(None);
+        };
+        let ips: Vec<_> = hosts
+            .iter()
+            .filter_map(HostValue::ip)
+            .filter(|ip| {
+                matches!(
+                    (qtype, ip),
+                    (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_))
+                )
+            })
+            .collect();
+        if !ips.is_empty() {
+            self.remember_host(trimmed, ips.iter().copied());
+            return Ok(Some(build_ip_response(req, question, &ips, 10)));
+        }
+        if hosts
+            .iter()
+            .any(|host| matches!(host, HostValue::Domain(_)))
+        {
+            return Ok(None);
+        }
+        if matches!(qtype, RecordType::A | RecordType::AAAA) {
+            return Ok(Some(build_ip_response(req, question, &[], 0)));
+        }
+        Ok(None)
+    }
+
     /// Serves a DNS query with the configured Hosts and FakeIP overlays.
     pub async fn exchange(&self, req: &Message) -> Result<Message, DnsError> {
         let Some(question) = req.queries.first() else {
             return Err(DnsError::Proto("empty DNS query".to_string()));
         };
-        let domain = question.name().to_utf8();
-        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+        let raw_name = question.name().to_utf8();
+        let trimmed = raw_name.trim_end_matches('.');
+        let domain = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        };
         let qtype = question.query_type();
         let is_in = question.query_class() == DNSClass::IN;
 
@@ -904,8 +977,7 @@ impl DnsResolver {
                 })
                 .collect();
             if !ips.is_empty() {
-                let name = question.name().to_utf8();
-                self.remember_host(name.trim_end_matches('.'), ips.iter().copied());
+                self.remember_host(trimmed, ips.iter().copied());
                 return Ok(build_ip_response(req, question, &ips, 10));
             }
             if let Some(target) = hosts.into_iter().find_map(|host| match host {
@@ -982,7 +1054,10 @@ impl DnsResolver {
 
     async fn exchange_for_service(&self, req: &Message) -> Result<Message, DnsError> {
         let mut response = self.exchange_upstream(req).await?;
-        if let Some(q) = req.queries.first()
+        let disable_mapping =
+            self.config.mode == DnsMode::FakeIp && self.config.fakeip_disable_mapping;
+        if !disable_mapping
+            && let Some(q) = req.queries.first()
             && q.query_class() == DNSClass::IN
             && matches!(
                 q.query_type(),
@@ -2715,5 +2790,80 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[tokio::test]
+    async fn fakeip_disable_mapping_skips_upstream_reverse_mapping_but_keeps_hosts_and_fakeip() {
+        use hickory_proto::op::Query;
+        use hickory_proto::rr::Name;
+
+        let addr = spawn_mock_udp_dns(Ipv4Addr::new(93, 184, 216, 34)).await;
+        let mut hosts = HostsTable::new(false);
+        hosts.insert_str("host.example", "93.184.216.35").unwrap();
+        let hosts = Arc::new(hosts);
+
+        let make_resolver = |disable_mapping: bool| {
+            let mut filter = FakeIpFilter::new(FakeIpFilterMode::Blacklist);
+            filter.insert("bypass.example").unwrap();
+            let pool = Arc::new(FakeIpPool::new(DEFAULT_FAKEIP_RANGE_V4, 64).unwrap());
+            DnsResolver::new(ResolverConfig {
+                mode: DnsMode::FakeIp,
+                nameservers: vec![NameServer::parse(&format!("udp://{addr}")).unwrap()],
+                hosts: hosts.clone(),
+                use_hosts: true,
+                fakeip_v4: Some(pool),
+                fakeip_filter: filter,
+                fakeip_disable_mapping: disable_mapping,
+                ..Default::default()
+            })
+        };
+
+        let make_query = |name: &str| {
+            let mut msg = Message::query();
+            msg.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+            msg
+        };
+
+        let enabled = make_resolver(false);
+        enabled
+            .exchange(&make_query("bypass.example."))
+            .await
+            .unwrap();
+        assert_eq!(
+            enabled.mapped_host(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+            Some("bypass.example".to_owned())
+        );
+
+        let disabled = make_resolver(true);
+        disabled
+            .exchange(&make_query("bypass.example."))
+            .await
+            .unwrap();
+        assert_eq!(
+            disabled.mapped_host(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+            None
+        );
+
+        // Hosts mapping and FakeIP leases still resolve as expected.
+        disabled
+            .exchange(&make_query("host.example."))
+            .await
+            .unwrap();
+        assert_eq!(
+            disabled.mapped_host(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35))),
+            Some("host.example".to_owned())
+        );
+
+        let fake_resp = disabled
+            .exchange(&make_query("fake.example."))
+            .await
+            .unwrap();
+        let RData::A(fake_ip) = fake_resp.answers[0].data else {
+            panic!("expected fake-ip A record");
+        };
+        assert_eq!(
+            disabled.mapped_host(IpAddr::V4(fake_ip.0)),
+            Some("fake.example".to_owned())
+        );
     }
 }

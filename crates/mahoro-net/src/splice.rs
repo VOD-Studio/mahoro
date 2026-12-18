@@ -211,8 +211,39 @@ where
     FU: FnMut(usize),
     FD: FnMut(usize),
 {
+    splice_bidirectional_with_download_prelude(
+        a,
+        b,
+        prefix,
+        async { Ok(()) },
+        on_upload,
+        on_download,
+        cancel,
+    )
+    .await
+}
+
+/// Relays bytes in both directions via kernel `splice(2)`, running `download_prelude` on the
+/// `b -> a` direction before entering zero-copy splicing (e.g. stripping a VLESS response header).
+pub async fn splice_bidirectional_with_download_prelude<FU, FD, P>(
+    a: &TcpStream,
+    b: &TcpStream,
+    prefix: &[u8],
+    download_prelude: P,
+    on_upload: FU,
+    on_download: FD,
+    cancel: &Notify,
+) -> io::Result<()>
+where
+    FU: FnMut(usize),
+    FD: FnMut(usize),
+    P: std::future::Future<Output = io::Result<()>>,
+{
     let up = splice_one_way(a, b, prefix, on_upload);
-    let down = splice_one_way(b, a, &[], on_download);
+    let down = async {
+        download_prelude.await?;
+        splice_one_way(b, a, &[], on_download).await
+    };
     tokio::select! {
         _ = cancel.notified() => Ok(()),
         res = async { tokio::try_join!(up, down) } => res.map(|_| ()),
@@ -287,5 +318,72 @@ mod tests {
         relay.await.unwrap();
         assert_eq!(up_bytes.load(Ordering::Relaxed), payload.len());
         assert_eq!(down_bytes.load(Ordering::Relaxed), b"reply-ok".len());
+    }
+
+    #[tokio::test]
+    async fn splice_with_download_prelude_strips_coalesced_header_before_splicing() {
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (c1, s1) = tokio::join!(TcpStream::connect(l1.local_addr().unwrap()), l1.accept());
+        let (c2, s2) = tokio::join!(TcpStream::connect(l2.local_addr().unwrap()), l2.accept());
+        let (mut client, (relay_in, _)) = (c1.unwrap(), s1.unwrap());
+        let (relay_out, (mut server, _)) = (c2.unwrap(), s2.unwrap());
+
+        let down_bytes = Arc::new(AtomicUsize::new(0));
+        let down_c = Arc::clone(&down_bytes);
+        let cancel = Notify::new();
+
+        let relay = tokio::spawn(async move {
+            super::splice_bidirectional_with_download_prelude(
+                &relay_in,
+                &relay_out,
+                &[],
+                async {
+                    let mut hdr = [0u8; 5];
+                    let mut got = 0;
+                    while got < hdr.len() {
+                        match relay_out.try_read(&mut hdr[got..]) {
+                            Ok(n) => got += n,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                relay_out.readable().await?;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    assert_eq!(&hdr, &[0, 3, b'a', b'b', b'c']);
+                    Ok(())
+                },
+                |_| {},
+                move |n| {
+                    down_c.fetch_add(n, Ordering::Relaxed);
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        });
+
+        let expected = vec![0x3Cu8; 512 * 1024 + 19];
+        let mut frame = Vec::with_capacity(5 + expected.len());
+        frame.extend_from_slice(&[0, 3, b'a', b'b', b'c']);
+        frame.extend_from_slice(&expected);
+
+        let srv = tokio::spawn(async move {
+            let mut req = [0u8; 4];
+            server.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req, b"ping");
+            server.write_all(&frame).await.unwrap();
+            server.shutdown().await.unwrap();
+        });
+
+        client.write_all(b"ping").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, expected);
+
+        srv.await.unwrap();
+        relay.await.unwrap();
+        assert_eq!(down_bytes.load(Ordering::Relaxed), expected.len());
     }
 }

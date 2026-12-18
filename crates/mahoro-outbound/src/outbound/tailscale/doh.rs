@@ -28,7 +28,7 @@ use crate::adapter::{BoxFuture, BoxedStream};
 const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
 const MEDIA_TYPE: &str = "application/dns-message";
 // version.Long() from the pinned Mihomo build.
-const USER_AGENT: &str = "tailscaled/1.102.3-dev20261111-t0455d0d28";
+const USER_AGENT: &str = "tailscaled/1.102.3-dev20261211-taf0c8cd6f";
 const NEXT_DNS: &str = "https://dns.nextdns.io/";
 const CONTROL_D: &str = "https://dns.controld.com/";
 

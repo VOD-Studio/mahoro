@@ -250,13 +250,23 @@ impl TunRuntime {
         live: watch::Receiver<Arc<Live>>,
         sessions: &UdpSessions,
     ) -> Result<(Self, String), String> {
-        let mut options = listener_options(tun, inet4, route)?;
+        let mut tun = tun.clone();
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let filters = RouteFilters::parse(tun)?;
+        let filters = RouteFilters::parse(&tun)?;
         #[cfg(all(target_os = "android", not(feature = "android-cmfa")))]
-        let filters = filters.with_android_packages(tun, &live).await?;
+        let filters = filters.with_android_packages(&tun, &live).await?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        validate_mac_filters(tun)?;
+        validate_mac_filters(&tun)?;
+        if check_dns_mode(&tun.dns_mode).is_err() {
+            log(
+                &live.borrow().running.raw,
+                LogLevel::Warning,
+                &format!("[TUN] ignored invalid dns-mode: {}", tun.dns_mode),
+            );
+            tun.dns_mode.clear();
+        }
+        let tun = &tun;
+        let mut options = listener_options(tun, inet4, route)?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(error) = redirect_config_error(tun, &live.borrow().running.raw) {
             return Err(error);
@@ -926,7 +936,6 @@ fn listener_options(
     inet4: &[String],
     route: TunnelRoute,
 ) -> Result<TunOptions, String> {
-    check_dns_mode(&tun.dns_mode)?;
     let dns_hijack = parse_dns_hijack(&tun.dns_hijack)?;
     let parse_addresses = |prefixes: &[String]| {
         prefixes
@@ -1065,7 +1074,9 @@ pub(crate) fn ensure_supported(tun: &RawTun, raw: &RawConfig) -> Result<(), Stri
     }
     let apple = cfg!(target_os = "macos")
         || (cfg!(target_os = "ios")
-            && (tun.file_descriptor != 0 || matches!(tun.dns_mode.as_str(), "" | "disabled")));
+            && (tun.file_descriptor != 0
+                || check_dns_mode(&tun.dns_mode).is_err()
+                || matches!(tun.dns_mode.as_str(), "" | "disabled")));
     if !cfg!(any(target_os = "linux", target_os = "android", windows)) && !apple {
         return Err("TUN is unavailable on this platform".to_owned());
     }

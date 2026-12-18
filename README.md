@@ -5,11 +5,11 @@
 Mahoro is a Rust proxy kernel for clients that use Mihomo configuration files
 and the Mihomo controller API. It combines HTTP and SOCKS listeners, DNS,
 rule-based routing and TUN in one executable. The version tracks the
-[Mihomo compatibility baseline](https://github.com/MetaCubeX/mihomo/tree/v1.19.34).
+[Mihomo compatibility baseline](https://github.com/MetaCubeX/mihomo/tree/v1.19.35).
 
 ## Install
 
-Choose a package from the [v1.19.34 release](https://github.com/VOD-Studio/mahoro/releases/tag/v1.19.34).
+Choose a package from the [v1.19.35 release](https://github.com/VOD-Studio/mahoro/releases/tag/v1.19.35).
 Check its SHA-256 against `SHA256SUMS.txt` before extracting it.
 
 | Platform | Archive | Architectures |
@@ -29,8 +29,8 @@ For example, on x86-64 Linux with glibc, download the archive and checksum file
 into the same directory and run the following commands.
 
 ```sh
-grep '  mahoro-linux-amd64-v1.19.34.tar.gz$' SHA256SUMS.txt | sha256sum -c -
-tar -xzf mahoro-linux-amd64-v1.19.34.tar.gz
+grep '  mahoro-linux-amd64-v1.19.35.tar.gz$' SHA256SUMS.txt | sha256sum -c -
+tar -xzf mahoro-linux-amd64-v1.19.35.tar.gz
 ./mahoro -v
 ./mahoro --compat-version
 ```
@@ -63,29 +63,33 @@ differences in error handling, platform support and updates.
 
 ## Benchmarks
 
-Measured on Linux x86-64 (Ryzen 7 5800, loopback) against Mihomo `v1.19.34`
+Measured on Linux x86-64 (Ryzen 7 5800, loopback) against Mihomo `v1.19.35`
 (`with_gvisor`) using default release builds.
 
-| Metric | Mihomo v1.19.34 | Mahoro v1.19.34 | Delta |
+| Metric | Mihomo v1.19.35 | Mahoro v1.19.35 | Delta |
 | --- | ---: | ---: | --- |
-| Binary size (stripped / `gzip -9`) | 58.3 / 21.4 MiB | **39.2 / 17.2 MiB** | **-32.7% / -19.7%** (vs matched Go tags: **-21.9%**) |
-| Idle memory (`VmRSS`) | 44.6 MiB | **17.6 MiB** | **-60.5%** |
-| 10k-rule memory (`VmRSS` / private) | 48.6 / 15.1 MiB | **22.1 / 6.2 MiB** | **-54.6% / -59.2%** |
-| Peak memory under load (`VmHWM`) | 58.8 MiB | **42.2 MiB** | **-28.2%** |
-| 10k-rule boot / hot reload | 53.1 / 16.8 ms | **27.3 / 16.0 ms** | **1.95× faster / -4.3%** |
-| 10k-rule miss connect RTT (p50 / CPU) | 0.776 ms / 240 ms | **0.221 ms / 30 ms** | **3.51× faster / -87.5% CPU** |
-| SOCKS5 connect + 1B RTT (p50 / p95) | 0.251 / 0.282 ms | **0.213 / 0.263 ms** | **-15.1% / -6.7%** |
-| DNS cached / uncached (16w QPS) | 25.2k / 16.9k | **26.6k / 19.0k** | **+5.8–12.1% QPS (-50–54% CPU)** |
-| DIRECT TCP, single stream (SOCKS5 / HTTP) | 6,341 / 6,326 MiB/s | **6,346 / 6,556 MiB/s** | **+0.1% / +3.6%** |
-| DIRECT TCP, 64 streams (1 GiB) | 6,909 MiB/s | **7,210 MiB/s** | **+4.4% (-61.2% CPU)** |
-| VMess AES-128-GCM, single stream | 959 MiB/s | **1,143 MiB/s** | **+19.2%** |
-| Shadowsocks AES-256-GCM, 16 streams (256 MiB) | 3,717 MiB/s | **4,363 MiB/s** | **+17.4% (-46.2% CPU)** |
-| Shadowsocks AES-256-GCM, single up / down | 1,225 / 973 MiB/s | **1,293 / 1,199 MiB/s** | **+5.6% / +23.2%** |
+| Binary size (stripped / `gzip -9`) | 58.35 / 21.45 MiB | **35.37 / 15.62 MiB** | **-39.4% / -27.2%** (vs matched Go tags: **-29.6%**) |
+| Idle memory (`VmRSS`) | 44.0 MiB | **18.9 MiB** | **-57.1%** |
+| 10k-rule memory (`VmRSS` / private) | 49.3 / 15.9 MiB | **23.3 / 6.1 MiB** | **-52.7% / -61.9%** |
+| Peak stress memory (`VmHWM` / final private) | 54.9 / 19.4 MiB | **34.7 / 10.4 MiB** | **-36.8% / -46.3%** |
+| 10k-rule boot / hot reload | 31.9 / 15.8 ms | **17.6 / 13.3 ms** | **1.81× faster / -16.1%** |
+| 10k-rule miss connect RTT (IP / domain p50) | 0.812 / 0.920 ms | **0.198 / 0.201 ms** | **4.10–4.58× faster (-84–93% CPU)** |
+| SOCKS5 connect + 1B RTT (p50 / p99) | 0.252 / 0.327 ms | **0.196 / 0.268 ms** | **-22.2% / -18.0%** |
+| DNS cached / uncached (16w QPS) | 25.0k / 17.6k | **27.0k / 19.0k** | **+7.8% QPS (-50–71% CPU)** |
+| DIRECT TCP, single stream (SOCKS5 / HTTP) | 6,463 / 6,364 MiB/s | **6,820 / 6,576 MiB/s** | **+5.5% / +3.3%** |
+| DIRECT TCP, 64 streams (1 GiB) | 5,132 MiB/s | **6,348 MiB/s** | **+23.7% (-62.0% CPU)** |
+| Shadowsocks AES-256-GCM, single up / down | 1,195 / 944 MiB/s | **1,300 / 1,223 MiB/s** | **+8.8% / +29.6%** |
+| Shadowsocks AES-256-GCM, 16 streams up / down | 3,776 / 2,866 MiB/s | **4,303 / 4,179 MiB/s** | **+14.0% / +45.8% (-36–47% CPU)** |
+| VMess AES-128-GCM, single up / down | 964 / 1,103 MiB/s | **1,172 / 1,134 MiB/s** | **+21.5% / +2.7%** |
+| Trojan TLS, single up / down | 1,199 / 1,211 MiB/s | **1,248 / 1,285 MiB/s** | **+4.1% / +6.1%** (16w CPU **-18.2%**) |
+| VLESS plain TCP, single up / down | 5,862 / 2,443 MiB/s | **5,970 / 2,545 MiB/s** | **+1.9% / +4.2%** |
 
-> Across the full stress suite (10k rules, hot reload, multi-stream TCP/SS, and
-> 7k DNS queries), Mahoro uses **58.2% less total CPU** (640 vs 1,530 ms) and
-> **28.2% less peak memory** (42.2 vs 58.8 MiB), while shipping a **32.7%
-> smaller** default binary (39.2 vs 58.3 MiB; `low-memory` build is 31.5 MiB).
+> Across the full stress suite (10k rules, 5× consecutive hot reloads,
+> multi-stream DIRECT/SS/Trojan TLS, and 7k DNS queries), Mahoro uses **51.8%
+> less total CPU** (1,320 vs 2,740 ms), **36.8% less peak memory** (34.7 vs
+> 54.9 MiB), and **46.3% less private dirty memory** (10.4 vs 19.4 MiB), while
+> shipping a **39.4% smaller** default binary (35.37 vs 58.35 MiB; `low-memory`
+> build is **29.82 MiB**).
 > See the [full benchmark report](docs/benchmarks/mihomo.md) for details.
 
 ## Build and test

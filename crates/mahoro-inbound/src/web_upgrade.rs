@@ -284,7 +284,6 @@ async fn serve_inner(
     });
     let upgrade = Mutex::new(None);
     // Gun wraps the WebSocket handler and checks the request, not the HTTP version.
-    // Mihomo hijacks the connection on a matched WebSocket route even without Upgrade.
     let http1::Parts { io, read_buf, .. } = grpc::http1::builder(Duration::from_secs(30))
         .serve_connection(
             TokioIo::new(stream),
@@ -356,11 +355,11 @@ pub(crate) fn respond_http1(
         return response.map(Full::new);
     }
     let headers = request.headers();
+    if !is_websocket_upgrade(headers) {
+        return text_response(StatusCode::BAD_REQUEST, "Bad Request\n").map(Full::new);
+    }
     let key = websocket_key(headers);
-    let raw = headers
-        .get(UPGRADE)
-        .is_some_and(|value| value == "websocket")
-        && key.is_empty();
+    let raw = key.is_empty();
     let accept = (!raw).then(|| websocket_accept(key));
     let early_data = headers
         .get(SEC_WEBSOCKET_PROTOCOL)
@@ -384,17 +383,21 @@ pub(crate) fn respond_http1(
 
 pub(crate) fn respond_http2<T>(request: &Request<T>, route: Option<&Pattern>) -> Response<Bytes> {
     route_response(request, route).unwrap_or_else(|| {
-        // Go's WebSocket handler writes an error body after HTTP/2 rejects hijacking.
-        let mut response = Response::new(Bytes::from_static(b"invalid connection, maybe HTTP/2\n"));
-        response
-            .extensions_mut()
-            .insert(grpc::GoResponseHeader::WebSocketUpgrade);
-        response.headers_mut().insert(
-            SEC_WEBSOCKET_ACCEPT,
-            websocket_accept(websocket_key(request.headers())),
-        );
-        response
+        if !is_websocket_upgrade(request.headers()) {
+            text_response(StatusCode::BAD_REQUEST, "Bad Request\n")
+        } else {
+            text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "invalid connection, maybe HTTP/2\n",
+            )
+        }
     })
+}
+
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    headers
+        .get(UPGRADE)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
 }
 
 fn not_found() -> Response<Bytes> {
@@ -665,6 +668,19 @@ mod tests {
             redirect.body(),
             "<a href=\"/other/a%2520b?a=1&amp;b=2\">Temporary Redirect</a>.\n\n"
         );
+
+        let plain = Request::get("/hub/").body(()).unwrap();
+        let rejected = respond_http2(&plain, Some(&route));
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(rejected.body(), "Bad Request\n");
+
+        let ws_h2 = Request::get("/hub/")
+            .header(UPGRADE, "WebSocket")
+            .body(())
+            .unwrap();
+        let failed = respond_http2(&ws_h2, Some(&route));
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(failed.body(), "invalid connection, maybe HTTP/2\n");
     }
 
     struct GunEcho;

@@ -2,7 +2,7 @@
 
 This standalone crate implements the SOCKS request/reply header and UDP stream envelope used inside authenticated Mieru sessions. Callers can pass the encoded address from Mahoro’s `SocksAddr` and use the same codec to parse the remaining address. The decoder borrows its input so the session can retain a partially buffered frame.
 
-The fixtures come from the Mieru module pinned by Mihomo, `github.com/enfein/mieru/v3 v3.39.0`. The Go probe runs the real `apis/model` and `apis/common` encoders in memory. It covers IPv4, IPv6, domain addresses, CONNECT, UDP ASSOCIATE, the listener’s synthetic success reply, and concatenated UDP frames with empty or binary application data. Cargo tests check the same bytes and incremental decoding at every boundary in the recorded UDP frames.
+The fixtures come from the Mieru module pinned by Mihomo, `github.com/enfein/mieru/v3 v3.40.0`. The Go probe runs the real `apis/model` and `apis/common` encoders in memory. It covers IPv4, IPv6, domain addresses, CONNECT, UDP ASSOCIATE, the listener’s synthetic success reply, and concatenated UDP frames with empty or binary application data. Cargo tests check the same bytes and incremental decoding at every boundary in the recorded UDP frames.
 
 Run from the repository root using the pinned reference checkout and cached Go modules.
 
@@ -218,7 +218,7 @@ export MAHORO_MIERU_UDP_SESSION_PEER="$scratch/target/debug/examples/session_udp
 
 `udp_header::DatagramMetadata` preserves session controls, data metadata and both ACK opcodes. `HeaderCodec` authenticates each datagram, verifies the timestamp and lengths, and returns the authenticated nonce prefix for replay admission. Each outgoing datagram gets a fresh nonce. The packet codec also supports all four low-entropy modes.
 
-**Protocol limitation**. The pinned Mieru v3.39.0 UDP format uses one nonce for the independently encrypted header and body of a datagram. This violates ordinary AEAD nonce uniqueness. The Rust implementation keeps this behavior confined to the Mieru packet format for wire compatibility. Mieru TCP carriers use separate counters for those records.
+**Protocol limitation**. The pinned Mieru v3.40.0 UDP format uses one nonce for the independently encrypted header and body of a datagram. This violates ordinary AEAD nonce uniqueness. The Rust implementation keeps this behavior confined to the Mieru packet format for wire compatibility. Mieru TCP carriers use separate counters for those records.
 
 The Go oracle emits eight metadata vectors, including both data directions and a nonzero fragment. The in-memory Go underlay and Rust exchange 17 encrypted records covering empty controls, a populated open, both ACKs, both ordinary data directions and all eight combinations of low-entropy mode and direction. The oracle compares metadata, padding, plaintext and fresh nonces.
 

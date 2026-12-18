@@ -72,7 +72,6 @@ pub(super) struct Randomized {
 
 impl Randomized {
     pub(super) fn configure_shadow_tls_v2(&mut self, http1_only: bool) {
-        self.remove_x25519mlkem768();
         if http1_only && !self.extensions.contains(&ALPN) {
             self.extensions.push(ALPN);
         }
@@ -192,10 +191,10 @@ impl Randomized {
         rng.shuffle(&mut signatures);
 
         let mut groups = Vec::new();
-        if rng.coin(0.71) && tls13 {
+        if rng.coin(1.0) && tls13 {
             groups.push(X25519MLKEM768);
         }
-        if rng.coin(0.71) || tls13 {
+        if rng.coin(1.0) || tls13 {
             groups.push(X25519);
         }
         groups.extend([secp256r1, secp384r1]);
@@ -225,10 +224,10 @@ impl Randomized {
             // A zero first-share weight still consumes a draw in uTLS.
             rng.int63();
             shares.push(X25519);
-            if rng.coin(0.50) {
+            if rng.coin(1.0) {
                 shares.push(secp256r1);
             }
-            if rng.coin(0.50) {
+            if rng.coin(1.0) {
                 shares.insert(0, X25519MLKEM768);
             }
             extensions.extend([KEY_SHARE, super::PSK_KEY_EXCHANGE_MODES, SUPPORTED_VERSIONS]);

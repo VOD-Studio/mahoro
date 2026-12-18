@@ -2,11 +2,11 @@
 
 [English](README.md) · [下载](https://github.com/VOD-Studio/mahoro/releases/latest) · [性能基准](docs/benchmarks/mihomo.md) · [更新记录](CHANGELOG.md)
 
-Mahoro 是用 Rust 编写的代理内核，面向使用 Mihomo 配置文件和控制器 API 的客户端。单个可执行文件提供 HTTP 和 SOCKS 监听、DNS、规则分流及 TUN。版本号与 [Mihomo 兼容基线](https://github.com/MetaCubeX/mihomo/tree/v1.19.34) 对齐。
+Mahoro 是用 Rust 编写的代理内核，面向使用 Mihomo 配置文件和控制器 API 的客户端。单个可执行文件提供 HTTP 和 SOCKS 监听、DNS、规则分流及 TUN。版本号与 [Mihomo 兼容基线](https://github.com/MetaCubeX/mihomo/tree/v1.19.35) 对齐。
 
 ## 安装
 
-在 [v1.19.34 发布页](https://github.com/VOD-Studio/mahoro/releases/tag/v1.19.34) 下载对应压缩包和 `SHA256SUMS.txt`，先核对 SHA-256 再解压。
+在 [v1.19.35 发布页](https://github.com/VOD-Studio/mahoro/releases/tag/v1.19.35) 下载对应压缩包和 `SHA256SUMS.txt`，先核对 SHA-256 再解压。
 
 | 系统 | 文件名中的平台标记 | 架构 |
 | --- | --- | --- |
@@ -21,8 +21,8 @@ Linux 和 macOS 手动安装请选择 `.tar.gz`。单独的 `.gz` 供控制器�
 以 x86-64 Linux glibc 为例，将压缩包和校验文件放在同一目录，执行以下命令。
 
 ```sh
-grep '  mahoro-linux-amd64-v1.19.34.tar.gz$' SHA256SUMS.txt | sha256sum -c -
-tar -xzf mahoro-linux-amd64-v1.19.34.tar.gz
+grep '  mahoro-linux-amd64-v1.19.35.tar.gz$' SHA256SUMS.txt | sha256sum -c -
+tar -xzf mahoro-linux-amd64-v1.19.35.tar.gz
 ./mahoro -v
 ./mahoro --compat-version
 ```
@@ -50,25 +50,27 @@ rules:
 
 ## 性能与资源对比
 
-在 Linux x86-64（Ryzen 7 5800，本机回环）上对比同版本 Mihomo `v1.19.34`（`with_gvisor`）与 Mahoro 默认 Release 构建：
+在 Linux x86-64（Ryzen 7 5800，本机回环）上对比同版本 Mihomo `v1.19.35`（`with_gvisor`）与 Mahoro 默认 Release 构建：
 
-| 指标 | Mihomo v1.19.34 | Mahoro v1.19.34 | 对比 |
+| 指标 | Mihomo v1.19.35 | Mahoro v1.19.35 | 对比 |
 | --- | ---: | ---: | --- |
-| 二进制体积（stripped / `gzip -9`） | 58.3 / 21.4 MiB | **39.2 / 17.2 MiB** | **-32.7% / -19.7%**（对齐 Go tags：**-21.9%**） |
-| 空闲内存（`VmRSS`） | 44.6 MiB | **17.6 MiB** | **-60.5%** |
-| 1 万条规则内存（`VmRSS` / 私有脏页） | 48.6 / 15.1 MiB | **22.1 / 6.2 MiB** | **-54.6% / -59.2%** |
-| 全程压测峰值内存（`VmHWM`） | 58.8 MiB | **42.2 MiB** | **-28.2%** |
-| 1 万条规则启动 / 热重载 | 53.1 / 16.8 ms | **27.3 / 16.0 ms** | **快 1.95× / -4.3%** |
-| 1 万条规则穿透建连 RTT（p50 / CPU） | 0.776 ms / 240 ms | **0.221 ms / 30 ms** | **快 3.51× / CPU -87.5%** |
-| SOCKS5 建连 + 1B RTT（p50 / p95） | 0.251 / 0.282 ms | **0.213 / 0.263 ms** | **-15.1% / -6.7%** |
-| DNS 缓存 / 未命中 QPS（16 并发） | 25.2k / 16.9k | **26.6k / 19.0k** | **+5.8–12.1%（CPU -50–54%）** |
-| DIRECT TCP 单流（SOCKS5 / HTTP） | 6,341 / 6,326 MiB/s | **6,346 / 6,556 MiB/s** | **+0.1% / +3.6%** |
-| DIRECT TCP 64 并发流（共 1 GiB） | 6,909 MiB/s | **7,210 MiB/s** | **+4.4%（CPU -61.2%）** |
-| VMess AES-128-GCM 单流 | 959 MiB/s | **1,143 MiB/s** | **+19.2%** |
-| Shadowsocks AES-256-GCM 16 并发（256 MiB） | 3,717 MiB/s | **4,363 MiB/s** | **+17.4%（CPU -46.2%）** |
-| Shadowsocks AES-256-GCM 单流上行 / 下载 | 1,225 / 973 MiB/s | **1,293 / 1,199 MiB/s** | **+5.6% / +23.2%** |
+| 二进制体积（stripped / `gzip -9`） | 58.35 / 21.45 MiB | **35.37 / 15.62 MiB** | **-39.4% / -27.2%**（对齐 Go tags：**-29.6%**） |
+| 空闲内存（`VmRSS`） | 44.0 MiB | **18.9 MiB** | **-57.1%** |
+| 1 万条规则内存（`VmRSS` / 私有脏页） | 49.3 / 15.9 MiB | **23.3 / 6.1 MiB** | **-52.7% / -61.9%** |
+| 全程压测峰值内存（`VmHWM` / 末期私有脏页） | 54.9 / 19.4 MiB | **34.7 / 10.4 MiB** | **-36.8% / -46.3%** |
+| 1 万条规则启动 / 热重载 | 31.9 / 15.8 ms | **17.6 / 13.3 ms** | **快 1.81× / -16.1%** |
+| 1 万条规则穿透建连 RTT（IP / 域名 p50） | 0.812 / 0.920 ms | **0.198 / 0.201 ms** | **快 4.10–4.58×（CPU -84–93%）** |
+| SOCKS5 建连 + 1B RTT（p50 / p99） | 0.252 / 0.327 ms | **0.196 / 0.268 ms** | **-22.2% / -18.0%** |
+| DNS 缓存 / 未命中 QPS（16 并发） | 25.0k / 17.6k | **27.0k / 19.0k** | **+7.8%（CPU -50–71%）** |
+| DIRECT TCP 单流（SOCKS5 / HTTP） | 6,463 / 6,364 MiB/s | **6,820 / 6,576 MiB/s** | **+5.5% / +3.3%** |
+| DIRECT TCP 64 并发流（共 1 GiB） | 5,132 MiB/s | **6,348 MiB/s** | **+23.7%（CPU -62.0%）** |
+| Shadowsocks AES-256-GCM 单流上行 / 下载 | 1,195 / 944 MiB/s | **1,300 / 1,223 MiB/s** | **+8.8% / +29.6%** |
+| Shadowsocks AES-256-GCM 16 并发上行 / 下载 | 3,776 / 2,866 MiB/s | **4,303 / 4,179 MiB/s** | **+14.0% / +45.8%（CPU -36–47%）** |
+| VMess AES-128-GCM 单流上行 / 下载 | 964 / 1,103 MiB/s | **1,172 / 1,134 MiB/s** | **+21.5% / +2.7%** |
+| Trojan TLS 单流上行 / 下载 | 1,199 / 1,211 MiB/s | **1,248 / 1,285 MiB/s** | **+4.1% / +6.1%**（16 流 CPU **-18.2%**） |
+| VLESS 明文 TCP 单流上行 / 下载 | 5,862 / 2,443 MiB/s | **5,970 / 2,545 MiB/s** | **+1.9% / +4.2%** |
 
-> 全套压测（1 万条规则、热重载、多流 TCP/SS 与 7,000 次 DNS 查询）中，Mahoro 总 CPU 耗时降低 **58.2%**（640 vs 1,530 ms），峰值内存降低 **28.2%**（42.2 vs 58.8 MiB），同时默认构建二进制体积缩小 **32.7%**（39.2 vs 58.3 MiB；`low-memory` 精简版为 31.5 MiB）。完整数据见[性能基准报告](docs/benchmarks/mihomo.md)。
+> 全套压测（1 万条规则、5 次连续热重载、多流 DIRECT/SS/Trojan TLS 与 7,000 次 DNS 查询）中，Mahoro 总 CPU 耗时降低 **51.8%**（1,320 vs 2,740 ms），峰值内存降低 **36.8%**（34.7 vs 54.9 MiB），末期私有脏页降低 **46.3%**（10.4 vs 19.4 MiB），同时默认构建二进制体积缩小 **39.4%**（35.37 vs 58.35 MiB；`low-memory` 精简版为 **29.82 MiB**）。完整数据见[性能基准报告](docs/benchmarks/mihomo.md)。
 
 ## 编译和测试
 

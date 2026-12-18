@@ -138,9 +138,22 @@ impl RequestConnection {
     }
 }
 
+const DEFAULT_HYPER_H2_CONN_WINDOW: u32 = 5 * 1024 * 1024;
+
 impl Transport {
     /// `keep_alive_secs` is zero for the default ping interval and negative to disable pings.
     pub fn new(version: HttpVersion, keep_alive_secs: i64, dial: DialFn) -> Self {
+        Self::with_h2_receive_window(version, keep_alive_secs, 0, dial)
+    }
+
+    /// Creates an HTTP/1.1 or HTTP/2 transport with an optional HTTP/2 per-stream initial receive
+    /// window (`0` keeps the library default).
+    pub fn with_h2_receive_window(
+        version: HttpVersion,
+        keep_alive_secs: i64,
+        h2_receive_window: u32,
+        dial: DialFn,
+    ) -> Self {
         let h2 = version != HttpVersion::Http1;
         let close_h2 = h2.then(CancellationToken::new);
         let mut builder = match &close_h2 {
@@ -153,6 +166,12 @@ impl Transport {
             .pool_idle_timeout(IDLE_TIMEOUT);
         if h2 {
             builder.http2_only(true);
+            if h2_receive_window > 0 {
+                builder.http2_initial_stream_window_size(Some(h2_receive_window));
+                if h2_receive_window > DEFAULT_HYPER_H2_CONN_WINDOW {
+                    builder.http2_initial_connection_window_size(Some(h2_receive_window));
+                }
+            }
             if let Some(interval) = keep_alive_interval(keep_alive_secs, H2_KEEP_ALIVE) {
                 builder
                     .http2_keep_alive_interval(interval)

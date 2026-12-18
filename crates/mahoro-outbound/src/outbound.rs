@@ -588,7 +588,7 @@ async fn connect_standard_tls(
         let h2 = negotiated_h2(stream.alpn_protocol())?;
         return Ok((Box::new(stream), h2));
     }
-    let stream = TlsClient::new(&options)
+    let stream = TlsClient::cached(&options)
         .map_err(io::Error::other)?
         .connect(stream, server)
         .await
@@ -1011,21 +1011,44 @@ impl ProxyAdapter for DirectAdapter {
             )
             .await?;
             let options = self.socket_options(ctx, target.ip().is_loopback());
-            let (socket, dual_stack) = match ctx.dialer.bind_udp_for(
-                (Ipv6Addr::UNSPECIFIED, 0).into(),
-                target,
-                options.as_ref(),
-            ) {
-                Ok(socket) => (socket, true),
-                Err(_) if target.is_ipv4() => (
-                    ctx.dialer.bind_udp_for(
-                        (Ipv4Addr::UNSPECIFIED, 0).into(),
-                        target,
-                        options.as_ref(),
-                    )?,
-                    false,
-                ),
-                Err(err) => return Err(err),
+            let bind_socket = || -> io::Result<(tokio::net::UdpSocket, bool)> {
+                match ctx.dialer.bind_udp_for(
+                    (Ipv6Addr::UNSPECIFIED, 0).into(),
+                    target,
+                    options.as_ref(),
+                ) {
+                    Ok(socket) => Ok((socket, true)),
+                    Err(_) if target.is_ipv4() => Ok((
+                        ctx.dialer.bind_udp_for(
+                            (Ipv4Addr::UNSPECIFIED, 0).into(),
+                            target,
+                            options.as_ref(),
+                        )?,
+                        false,
+                    )),
+                    Err(err) => Err(err),
+                }
+            };
+            let (socket, dual_stack) = {
+                let first = bind_socket()?;
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                if metadata.src_port != 0
+                    && first
+                        .0
+                        .local_addr()
+                        .is_ok_and(|addr| addr.port() == metadata.src_port)
+                {
+                    // Keep the colliding socket open while rebinding so the kernel cannot
+                    // assign the session's source port again and cause a TUN UDP self-loop.
+                    let _conflict = first;
+                    bind_socket()?
+                } else {
+                    first
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+                {
+                    first
+                }
             };
             let registration = self.loopback.as_ref().and_then(|detector| {
                 socket

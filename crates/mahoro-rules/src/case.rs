@@ -1,5 +1,7 @@
 //! Case handling shared by domain tries and routing rules.
 
+use std::borrow::Cow;
+
 mod lowercase;
 
 /// Applies the pinned reference's simple lowercase mapping.
@@ -8,6 +10,15 @@ pub(crate) fn go_to_lower(s: &str) -> String {
         return s.to_ascii_lowercase();
     }
     s.chars().map(lowercase::to_lowercase).collect()
+}
+
+/// Applies [`go_to_lower`] without allocating when `s` is already lowercase ASCII.
+pub(crate) fn go_to_lower_cow(s: &str) -> Cow<'_, str> {
+    if s.is_ascii() && !s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(go_to_lower(s))
+    }
 }
 
 /// Compare the Unicode simple-fold classes used by Go's strings.EqualFold.

@@ -266,7 +266,7 @@ func captureShadowTLSv3Hello(preset utls.ClientHelloID, config *utls.Config, ret
 	}
 	client := utls.UClient(local, config, preset)
 	if len(config.NextProtos) == 1 && config.NextProtos[0] == "http/1.1" {
-		if err := tlsC.BuildWebsocketHandshakeState(client); err != nil {
+		if err := tlsC.BuildWebsocketHandshakeState(client, config); err != nil {
 			return nil, err
 		}
 	}

@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
+	"github.com/metacubex/mihomo/component/ech"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/socks5"
 	"github.com/metacubex/mihomo/transport/tuic"
@@ -103,6 +104,22 @@ func main() {
 	if value := os.Getenv("MAHORO_TUIC_ALPN"); value != "" {
 		alpn = strings.Split(value, ",")
 	}
+	tlsConfig := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   alpn,
+		MinVersion:   tls.VersionTLS13,
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			sni := hello.ServerName
+			if sni == "" {
+				sni = "-"
+			}
+			event("hello %s %s", sni, strings.Join(hello.SupportedProtos, ","))
+			return nil, nil
+		},
+	}
+	if echKey := os.Getenv("MAHORO_TUIC_ECH_KEY"); echKey != "" {
+		check(ech.LoadECHKey(echKey, tlsConfig))
+	}
 	server, err := tuic.NewServer(&tuic.ServerOption{
 		HandleTcpFn: func(conn net.Conn, addr socks5.Addr, _ ...inbound.Addition) error {
 			target := addr.String()
@@ -133,19 +150,7 @@ func main() {
 			_, err := packet.WriteBack(data, M.ParseSocksaddr(addr.String()))
 			return err
 		},
-		TlsConfig: &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			NextProtos:   alpn,
-			MinVersion:   tls.VersionTLS13,
-			GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-				sni := hello.ServerName
-				if sni == "" {
-					sni = "-"
-				}
-				event("hello %s %s", sni, strings.Join(hello.SupportedProtos, ","))
-				return nil, nil
-			},
-		},
+		TlsConfig: tlsConfig,
 		QuicConfig: &quic.Config{
 			EnableDatagrams:       true,
 			MaxIncomingStreams:    110,

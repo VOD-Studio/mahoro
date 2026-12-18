@@ -26,7 +26,9 @@ Use source-local `#[test]` or `#[tokio::test]` tests and crate-level `tests/` fo
 
 ## Commits and Pull Requests
 
-Make one commit per feature as soon as it is complete and verified. Use short imperative subjects, such as `Preserve binary ALPN in DNS service binding records`. In the PR, describe behavior changes, link related issues when available, and list the checks run, including relevant platforms and parity results.
+- **每完成一个功能点，提交一次。** Make one commit per feature as soon as it is complete and verified.
+- Use short imperative subjects, such as `Preserve binary ALPN in DNS service binding records`.
+- In the PR, describe behavior changes, link related issues when available, and list the checks run, including relevant platforms and parity results.
 
 ## Agent skills
 

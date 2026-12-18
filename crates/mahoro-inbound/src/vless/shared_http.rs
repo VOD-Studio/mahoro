@@ -2,8 +2,7 @@ use std::convert::Infallible;
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use http_body::Frame;
-use http_body_util::{BodyExt, Full, StreamBody};
+use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -102,21 +101,10 @@ impl SharedHttp {
             Some(size),
             hyper::body::Bytes::new,
         );
-        let upgraded = response
-            .extensions()
-            .get::<grpc::GoResponseHeader>()
-            .is_some();
         response.map(|body| {
-            if upgraded && !body.is_empty() {
-                // This response is flushed before the diagnostic body, so a
-                // known body size must not trigger an automatic Content-Length.
-                let data = futures_util::stream::iter([Ok(Frame::data(body))]);
-                StreamBody::new(data).boxed_unsync()
-            } else {
-                Full::new(body)
-                    .map_err(|never| match never {})
-                    .boxed_unsync()
-            }
+            Full::new(body)
+                .map_err(|never| match never {})
+                .boxed_unsync()
         })
     }
 }

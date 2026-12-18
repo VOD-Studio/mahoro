@@ -32,11 +32,14 @@ TOKEN = "fixture-token"
 
 
 @contextmanager
-def peer(binary, address, alpn):
+def peer(binary, address, alpn, ech_key=""):
     bind = f"[{address}]:0" if ":" in address else f"{address}:0"
+    env = {**os.environ, "MAHORO_TUIC_ALPN": alpn}
+    if ech_key:
+        env["MAHORO_TUIC_ECH_KEY"] = ech_key
     process = subprocess.Popen(
         [binary, bind], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        env={**os.environ, "MAHORO_TUIC_ALPN": alpn}, text=True,
+        env=env, text=True,
     )
     events = []
     try:
@@ -136,11 +139,14 @@ def exercise(binary, original, peer_binary, address, security, expected):
             "congestion-controller": "bbr", "heartbeat-interval": 3000,
             "max-udp-relay-packet-size": 1400,
         })
+    ech_key = ""
     if security == "ech":
         generated = subprocess.check_output(
             [original, "generate", "ech-keypair", "public.tuic.test"], text=True,
         )
-        config = generated.split("Key: ", 1)[0].removeprefix("Config: ").strip()
+        config_part, key_part = generated.split("Key:", 1)
+        config = config_part.removeprefix("Config:").strip()
+        ech_key = key_part.strip()
         outbound.update({"ech-opts": {"enable": True, "config": config},
                          "congestion-controller": "cubic"})
     if security == "uot":
@@ -156,7 +162,7 @@ def exercise(binary, original, peer_binary, address, security, expected):
     )
     with (
         tempfile.TemporaryDirectory(prefix="mahoro-tuic-case-") as directory,
-        peer(peer_binary, address, alpn) as (port, cert, events),
+        peer(peer_binary, address, alpn, ech_key=ech_key) as (port, cert, events),
         readiness as ready_port,
     ):
         outbound.update({"server": address, "port": port})

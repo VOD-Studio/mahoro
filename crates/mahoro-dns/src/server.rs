@@ -28,10 +28,13 @@ pub async fn serve_udp(
     socket: UdpSocket,
     resolver: impl Fn() -> Arc<DnsResolver>,
 ) -> io::Result<()> {
+    let socket = Arc::new(socket);
     let mut buffer = PooledBuffer::new(u16::MAX as usize);
     let mut queries = JoinSet::new();
     loop {
+        while queries.try_join_next().is_some() {}
         tokio::select! {
+            biased;
             result = socket.recv_from(&mut buffer) => {
                 let (size, peer) = match result {
                     Ok(received) => received,
@@ -39,18 +42,33 @@ pub async fn serve_udp(
                     Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
                     Err(error) => return Err(error),
                 };
-                if queries.len() >= MAX_UDP_QUERIES {
-                    continue;
-                }
-                let wire = buffer[..size].to_vec();
                 let resolver = resolver();
-                queries.spawn(async move { (peer, answer(&resolver, &wire, true).await) });
-            }
-            reply = queries.join_next(), if !queries.is_empty() => {
-                if let Some(Ok((peer, Some(wire)))) = reply {
-                    let _ = socket.send_to(&wire, peer).await;
+                match try_answer_udp_sync(&resolver, &buffer[..size]) {
+                    UdpSyncOutcome::Drop => continue,
+                    UdpSyncOutcome::Reply(wire) => {
+                        match socket.try_send_to(&wire, peer) {
+                            Ok(_) => {}
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                                let _ = socket.send_to(&wire, peer).await;
+                            }
+                            Err(_) => {}
+                        }
+                        continue;
+                    }
+                    UdpSyncOutcome::Async(query) => {
+                        if queries.len() >= MAX_UDP_QUERIES {
+                            continue;
+                        }
+                        let sock = Arc::clone(&socket);
+                        queries.spawn(async move {
+                            if let Some(wire) = answer_query(&resolver, &query, true).await {
+                                let _ = sock.send_to(&wire, peer).await;
+                            }
+                        });
+                    }
                 }
             }
+            _ = queries.join_next(), if !queries.is_empty() => {}
         }
     }
 }
@@ -94,6 +112,51 @@ async fn tcp_client(
         })
         .await??;
     }
+}
+
+enum UdpSyncOutcome {
+    Drop,
+    Reply(Vec<u8>),
+    Async(Message),
+}
+
+fn try_answer_udp_sync(resolver: &DnsResolver, wire: &[u8]) -> UdpSyncOutcome {
+    let Ok(query) = Message::from_bytes(wire) else {
+        return UdpSyncOutcome::Drop;
+    };
+    if query.metadata.message_type == MessageType::Response {
+        return UdpSyncOutcome::Drop;
+    }
+    let invalid = if query.metadata.op_code != OpCode::Query {
+        Some(ResponseCode::NotImp)
+    } else if query.queries.len() != 1 {
+        Some(ResponseCode::FormErr)
+    } else {
+        None
+    };
+    let mut response = if let Some(code) = invalid {
+        error_response(&query, code)
+    } else {
+        match resolver.try_exchange_hosts_sync(&query) {
+            Ok(Some(response)) => response,
+            Ok(None) => return UdpSyncOutcome::Async(query),
+            Err(_) => error_response(&query, ResponseCode::ServFail),
+        }
+    };
+    add_edns(&query, &mut response);
+    match encode(&response, Some(query.max_payload())) {
+        Ok(wire) => UdpSyncOutcome::Reply(wire),
+        Err(_) => UdpSyncOutcome::Drop,
+    }
+}
+
+async fn answer_query(resolver: &DnsResolver, query: &Message, udp: bool) -> Option<Vec<u8>> {
+    let mut response = match resolver.exchange(query).await {
+        Ok(response) => response,
+        Err(_) => error_response(query, ResponseCode::ServFail),
+    };
+    add_edns(query, &mut response);
+    encode(&response, udp.then(|| query.max_payload())).ok()
 }
 
 async fn answer(resolver: &DnsResolver, wire: &[u8], udp: bool) -> Option<Vec<u8>> {
@@ -238,7 +301,7 @@ fn add_edns(query: &Message, response: &mut Message) {
 }
 
 fn encode(response: &Message, max_size: Option<u16>) -> Result<Vec<u8>, hickory_proto::ProtoError> {
-    let mut wire = Vec::new();
+    let mut wire = Vec::with_capacity(512);
     let mut encoder = BinEncoder::new(&mut wire);
     if let Some(max_size) = max_size {
         encoder.set_max_size(max_size);

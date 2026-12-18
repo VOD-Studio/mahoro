@@ -3,14 +3,16 @@
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::time::Duration;
 
 use mahoro_common::metadata::Metadata;
-use mahoro_common::structure::StructureDecoder;
+use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::IpFamily;
 use mahoro_tls::client::TlsClientOptions;
 use mahoro_transport::gost::{self, Datagrams};
-use mahoro_transport::smux;
+use mahoro_transport::smux::{self, KeepAlive, SessionOptions};
 use mahoro_transport::socks5::SocksAddr;
+use mahoro_transport::ws::{WsOptions, connect_ws};
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
@@ -19,7 +21,8 @@ use crate::adapter::{
 };
 
 use super::{
-    ClientKeyFiles, StreamTls, metadata_to_socks_addr, resolve_target_addrs, wrap_server_tls,
+    ClientKeyFiles, StreamTls, TlsLayer, metadata_to_socks_addr, resolve_target_addrs,
+    wrap_server_tls,
 };
 
 pub(super) struct GostRelay {
@@ -31,6 +34,7 @@ pub(super) struct GostRelay {
     forward: bool,
     udp: bool,
     mux: bool,
+    ws: Option<WsOptions>,
     tls: Option<TlsClientOptions>,
     key_files: Option<ClientKeyFiles>,
     interface: Option<String>,
@@ -66,11 +70,67 @@ impl GostRelay {
                 "gost-relay {name} requires a valid server and port"
             ));
         };
+        let ws_enabled = flag("ws")?;
+        let mut ws_host_header = None;
+        let ws = if ws_enabled {
+            let mut opts = WsOptions {
+                path: "/ws".to_owned(),
+                host: server.clone(),
+                ..WsOptions::default()
+            };
+            match fields.get("ws-opts") {
+                None | Some(DynValue::Null) => {}
+                Some(DynValue::Map(ws_map)) => {
+                    let ws_decoder = StructureDecoder::new_weak(ws_map);
+                    if let Some(path) = ws_decoder
+                        .get_string_opt("path")
+                        .map_err(|error| error.to_string())?
+                        .filter(|path| !path.is_empty())
+                    {
+                        opts.path = path;
+                    }
+                    match ws_map.get("headers") {
+                        None | Some(DynValue::Null) => {}
+                        Some(DynValue::Map(headers)) => {
+                            let hdr_decoder = StructureDecoder::new_weak(headers);
+                            for key in headers.keys() {
+                                if let Some(value) = hdr_decoder
+                                    .get_string_opt(key)
+                                    .map_err(|error| error.to_string())?
+                                {
+                                    if key.eq_ignore_ascii_case("host") {
+                                        if !value.is_empty() {
+                                            ws_host_header = Some(value.clone());
+                                            opts.host = value;
+                                        }
+                                    } else {
+                                        opts.headers.push((key.clone(), value));
+                                    }
+                                }
+                            }
+                        }
+                        Some(_) => return Err("'ws-opts.headers' is not a map".to_owned()),
+                    }
+                }
+                Some(_) => return Err("'ws-opts' is not a map".to_owned()),
+            }
+            Some(opts)
+        } else {
+            None
+        };
         let mut key_files = None;
         let tls = if flag("tls")? {
+            let server_name = text("sni")?
+                .filter(|name| !name.is_empty())
+                .or(ws_host_header);
             let mut options = TlsClientOptions {
-                server_name: text("sni")?.filter(|name| !name.is_empty()),
+                server_name,
                 certificate_name: text("name-cert-verify")?.filter(|name| !name.is_empty()),
+                alpn: if ws_enabled {
+                    vec!["http/1.1".to_owned()]
+                } else {
+                    Vec::new()
+                },
                 skip_cert_verify: flag("skip-cert-verify")?,
                 fingerprint: text("fingerprint")?,
                 client_fingerprint: text("client-fingerprint")?,
@@ -96,6 +156,7 @@ impl GostRelay {
             forward: flag("forward")?,
             udp: flag("udp")?,
             mux: flag("mux")?,
+            ws,
             tls,
             key_files,
             interface: text("interface-name")?.filter(|name| !name.is_empty()),
@@ -152,7 +213,11 @@ impl GostRelay {
             wrap_server_tls(
                 tcp,
                 &self.server,
-                Some(StreamTls::from(options.as_ref())),
+                Some(StreamTls {
+                    options: options.as_ref(),
+                    layer: &TlsLayer::Standard,
+                    websocket: self.ws.is_some(),
+                }),
                 false,
                 ctx,
             )
@@ -161,19 +226,22 @@ impl GostRelay {
         } else {
             tcp
         };
+        if let Some(ws) = &self.ws {
+            stream = Box::new(connect_ws(stream, ws).await?);
+        }
         if self.mux {
-            stream = Box::new(smux::open_single(stream).await?);
+            let options = SessionOptions {
+                keep_alive: Some(
+                    KeepAlive::new(Duration::from_secs(10), Duration::from_secs(30))
+                        .expect("default smux keepalive is valid"),
+                ),
+                ..SessionOptions::default()
+            };
+            stream = Box::new(smux::open_single_with_options(stream, options).await?);
         }
         let destination = (!self.forward).then_some(target);
-        gost::connect(
-            &mut stream,
-            destination,
-            udp,
-            &self.username,
-            &self.password,
-        )
-        .await?;
-        Ok(with_remote_ip(stream, peer))
+        let stream = gost::open(stream, destination, udp, &self.username, &self.password).await?;
+        Ok(with_remote_ip(Box::new(stream), peer))
     }
 
     fn connect_error(&self, udp: bool, error: io::Error) -> io::Error {

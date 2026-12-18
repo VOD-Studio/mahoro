@@ -165,21 +165,14 @@ def check_udp(ctl, mixed, destinations, server):
         association, = tracked(ctl, time.monotonic() + 3, through_mieru, 1)
         assert association["metadata"]["remoteDestination"] == server, association
         header = PREFIX + udp["target"](LOCAL, destinations[1])
-        socket_udp.settimeout(0.35)
-        socket_udp.send(header + b"\xff\0\0\0\0")  # The fixture sends a valid empty reply.
-        try:
-            reply = socket_udp.recv(128)
-        except TimeoutError:
-            pass
-        else:
-            raise AssertionError(("the pinned outbound treats an empty UDP reply as EOF", reply))
-        tracked(ctl, time.monotonic() + 3, through_mieru, 0)
         socket_udp.settimeout(4)
-        payload = b"new association after the empty reply"
+        socket_udp.send(header + b"\xff\0\0\0\0")  # The fixture sends a valid empty reply.
+        assert socket_udp.recv(128) == header
+        payload = b"same association after the empty reply"
         socket_udp.send(header + payload)
         assert socket_udp.recv(128) == header + udp["fingerprint"](payload)
-        replacement, = tracked(ctl, time.monotonic() + 3, through_mieru, 1)
-        assert association["id"] != replacement["id"]
+        kept, = tracked(ctl, time.monotonic() + 3, through_mieru, 1)
+        assert association["id"] == kept["id"]
 
 
 def exercise(binary, flavor, backend_ctl, ports, echo, datagrams, profile, hop=None, *, transport="TCP"):

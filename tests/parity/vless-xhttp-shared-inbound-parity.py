@@ -112,16 +112,17 @@ def check_routes(executable, port, identity, websocket, grpc_service, target):
             assert status == (405 if websocket else 404), status
         if websocket:
             # A normal HTTP request and a framed upgrade can share the same HTTP/1.1 connection.
+            assert http1_response(stream, "GET", "/socket", HOST) == (400, b"Bad Request\n")
             header = vless["request_header"](UUID, vless["TCP"], vless["address"](LOOPBACK, target))
             first, last = header[:8], header[8:]
-            ws["upgrade"](stream, "/socket", framed=True, protocol=None, early=first,
+            ws["upgrade"](stream, "/socket", framed=True, protocol="websocket", early=first,
                           prior=ws["frame"](last + b"shared WebSocket"))
             payload = vless["Reply"](ws["WebSocket"](stream))
             assert ws["read"](payload, len(b"shared WebSocket")) == b"shared WebSocket"
     for path, status, body in (
         (f"{XHTTP_PATH}/", 404, "404 page not found\n"),  # The probe sends a different Host.
-        (XHTTP_PATH, 200 if websocket else 404,
-         "invalid connection, maybe HTTP/2\n" if websocket else "404 page not found\n"),
+        (XHTTP_PATH, 400 if websocket else 404,
+         "Bad Request\n" if websocket else "404 page not found\n"),
     ):
         response = h2_response(executable, port, path, bool(identity), "GET")
         assert (response["status"], response["body"]) == (status, body), (path, response)
