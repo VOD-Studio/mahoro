@@ -608,7 +608,24 @@ async fn handle_request(
         }
         RequestAction::Drop => return Err(StreamDropped),
         RequestAction::Continue => map_incoming(incoming_body, "read request body"),
-        RequestAction::ReplaceBody(body_buf) => {
+        RequestAction::ReplaceBody {
+            body: mut body_buf,
+            run_body_hooks,
+        } => {
+            if run_body_hooks {
+                match state
+                    .interceptor
+                    .on_request_body(&req_ctx, &mut head_req, &mut body_buf)
+                    .await
+                {
+                    RequestBodyAction::ShortCircuit(mut response) => {
+                        normalize_response_for_downstream(&mut response, state.downstream_h2);
+                        return Ok(response);
+                    }
+                    RequestBodyAction::Drop => return Err(StreamDropped),
+                    RequestBodyAction::Mutated | RequestBodyAction::Continue => {}
+                }
+            }
             codec::normalize_headers_after_body_mutation(
                 head_req.headers_mut(),
                 body_buf.len(),
@@ -760,7 +777,23 @@ async fn finalize_response(
     let mut head_resp = Response::from_parts(resp_parts, ());
     let mut response = match state.interceptor.on_response(req_ctx, &mut head_resp).await {
         ResponseAction::Replace(replacement) => replacement,
-        ResponseAction::ReplaceBody(body_buf) => {
+        ResponseAction::ReplaceBody {
+            body: mut body_buf,
+            run_body_hooks,
+        } => {
+            if run_body_hooks
+                && let ResponseBodyAction::Replace(replacement) = state
+                    .interceptor
+                    .on_response_body(req_ctx, &mut head_resp, &mut body_buf)
+                    .await
+            {
+                let mut replacement = replacement;
+                normalize_response_for_downstream(&mut replacement, state.downstream_h2);
+                state
+                    .interceptor
+                    .tap_response_body(req_ctx, &mut replacement);
+                return replacement;
+            }
             codec::normalize_headers_after_body_mutation(
                 head_resp.headers_mut(),
                 body_buf.len(),
@@ -894,7 +927,7 @@ async fn handle_websocket_upgrade(
         }
         ResponseAction::Continue
         | ResponseAction::BufferBody { .. }
-        | ResponseAction::ReplaceBody(_) => {
+        | ResponseAction::ReplaceBody { .. } => {
             let ws_observer =
                 state
                     .interceptor

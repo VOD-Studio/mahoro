@@ -408,7 +408,35 @@ impl ReplayEngine {
                         "request dropped by rewrite rule (reject-drop)".to_owned(),
                     ));
                 }
-                RequestAction::ReplaceBody(buf) => {
+                RequestAction::ReplaceBody {
+                    body: mut buf,
+                    run_body_hooks,
+                } => {
+                    if run_body_hooks {
+                        match interceptor
+                            .on_request_body(&req_ctx, &mut head_req, &mut buf)
+                            .await
+                        {
+                            RequestBodyAction::ShortCircuit(resp) => {
+                                return collect_box_response(
+                                    resp,
+                                    url.to_string(),
+                                    max_response_bytes,
+                                    started_at,
+                                    true,
+                                    req_ctx.annotations.rule_tags(),
+                                    CaptureTimings::default(),
+                                )
+                                .await;
+                            }
+                            RequestBodyAction::Drop => {
+                                return Err(ReplayError::Upstream(
+                                    "request dropped by body interceptor".to_owned(),
+                                ));
+                            }
+                            RequestBodyAction::Mutated | RequestBodyAction::Continue => {}
+                        }
+                    }
                     codec::normalize_headers_after_body_mutation(
                         head_req.headers_mut(),
                         buf.len(),
@@ -632,7 +660,26 @@ impl ReplayEngine {
                     )
                     .await;
                 }
-                ResponseAction::ReplaceBody(buf) => {
+                ResponseAction::ReplaceBody {
+                    body: mut buf,
+                    run_body_hooks,
+                } => {
+                    if run_body_hooks
+                        && let ResponseBodyAction::Replace(replacement) = interceptor
+                            .on_response_body(&req_ctx, &mut head_resp, &mut buf)
+                            .await
+                    {
+                        return collect_box_response(
+                            replacement,
+                            effective_url_str,
+                            max_response_bytes,
+                            started_at,
+                            false,
+                            req_ctx.annotations.rule_tags(),
+                            timings,
+                        )
+                        .await;
+                    }
                     codec::normalize_headers_after_body_mutation(
                         head_resp.headers_mut(),
                         buf.len(),

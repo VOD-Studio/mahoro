@@ -538,7 +538,7 @@ async fn chain_with_body_rewrite_and_script_replacement_runs_body_script_only_on
     let mut append_once = HttpScriptSpec::http_request(
         "append-once",
         r"^http://chain\.js\.test/combo$",
-        r#"$done({ body: $request.body + "+once" });"#,
+        r#"$done({ body: $request.body.toUpperCase() + "+ONCE" });"#,
     );
     append_once.requires_body = true;
 
@@ -583,7 +583,7 @@ async fn chain_with_body_rewrite_and_script_replacement_runs_body_script_only_on
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(body, "rewritten+once");
+    assert_eq!(body, "REWRITTEN+ONCE");
 
     let summaries = script_ic.summaries();
     assert_eq!(
@@ -654,7 +654,7 @@ async fn response_script_body_mutation_composes_with_later_header_body_scripts_a
     let mut s3_body = HttpScriptSpec::http_response(
         "resp-body-append",
         r"^http://resp-chain\.js\.test/data$",
-        r#"$done({ body: $response.body + "+tail" });"#,
+        r#"$done({ body: $response.body.toUpperCase() + "+TAIL" });"#,
     );
     s3_body.requires_body = true;
 
@@ -705,7 +705,7 @@ async fn response_script_body_mutation_composes_with_later_header_body_scripts_a
         "later header-only response script must still run after body mutation"
     );
     let body = resp.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(body, "rewritten+tail");
+    assert_eq!(body, "REWRITTEN+TAIL");
 
     let summaries = script_ic.summaries();
     assert_eq!(

@@ -479,22 +479,15 @@ impl Interceptor for ScriptInterceptor {
                 }
             }
 
-            if let Some(mut body) = replaced_body {
-                if max_buffer.is_some() {
-                    match self.on_request_body(ctx, req, &mut body).await {
-                        RequestBodyAction::ShortCircuit(resp) => {
-                            return RequestAction::ShortCircuit(resp);
-                        }
-                        RequestBodyAction::Drop => return RequestAction::Drop,
-                        RequestBodyAction::Mutated | RequestBodyAction::Continue | _ => {}
-                    }
-                    current_url = current_request_url(ctx, req);
-                }
+            if let Some(body) = replaced_body {
                 self.cache_request(
                     ctx,
                     request_to_input(&current_url, req, Some(ScriptBody::Bytes(body.clone()))),
                 );
-                return RequestAction::ReplaceBody(body);
+                return RequestAction::ReplaceBody {
+                    body,
+                    run_body_hooks: max_buffer.is_some(),
+                };
             }
 
             self.cache_request(ctx, request_to_input(&current_url, req, None));
@@ -642,14 +635,11 @@ impl Interceptor for ScriptInterceptor {
                 }
             }
 
-            if let Some(mut body) = replaced_body {
-                if max_buffer.is_some()
-                    && let ResponseBodyAction::Replace(replacement) =
-                        self.on_response_body(ctx, resp, &mut body).await
-                {
-                    return ResponseAction::Replace(replacement);
-                }
-                return ResponseAction::ReplaceBody(body);
+            if let Some(body) = replaced_body {
+                return ResponseAction::ReplaceBody {
+                    body,
+                    run_body_hooks: max_buffer.is_some(),
+                };
             }
 
             match max_buffer {

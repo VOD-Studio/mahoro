@@ -415,9 +415,10 @@ pub enum RequestAction {
     BufferBody { max_bytes: usize },
     /// Replace the outgoing request body immediately without buffering the incoming wire body.
     ///
-    /// Framing headers (`Content-Length`, `Transfer-Encoding`, `Content-Encoding`, `Content-MD5`)
-    /// are normalized automatically before dialing upstream.
-    ReplaceBody(Bytes),
+    /// When `run_body_hooks` is `true`, the caller (or enclosing [`InterceptorChain`]) runs
+    /// matching `on_request_body` hooks in registration order on `body` before normalizing
+    /// framing headers (`Content-Length`, `Transfer-Encoding`, `Content-Encoding`, `Content-MD5`).
+    ReplaceBody { body: Bytes, run_body_hooks: bool },
     /// Return a local HTTP response immediately without calling [`crate::upstream::UpstreamDialer`].
     ShortCircuit(http::Response<BoxBody>),
     /// Abort the downstream stream/connection cleanly without sending an HTTP response
@@ -451,9 +452,12 @@ pub enum ResponseAction {
     /// If the response body exceeds `max_bytes`, the HTTP Engine fails open and streams the
     /// original response body untouched without invoking `on_response_body`.
     BufferBody { max_bytes: usize },
-    /// Replace the outgoing response body without buffering the upstream wire body,
-    /// normalizing framing headers automatically.
-    ReplaceBody(Bytes),
+    /// Replace the outgoing response body without buffering the upstream wire body.
+    ///
+    /// When `run_body_hooks` is `true`, the caller (or enclosing [`InterceptorChain`]) runs
+    /// matching `on_response_body` hooks in registration order on `body` before normalizing
+    /// framing headers automatically.
+    ReplaceBody { body: Bytes, run_body_hooks: bool },
     /// Replace the upstream response with a synthetic one.
     Replace(http::Response<BoxBody>),
 }
@@ -738,8 +742,14 @@ impl Interceptor for InterceptorChain {
                         max_buffer = Some(max_buffer.map_or(max_bytes, |prev| prev.max(max_bytes)));
                         wants_body.push(idx);
                     }
-                    RequestAction::ReplaceBody(body) => {
+                    RequestAction::ReplaceBody {
+                        body,
+                        run_body_hooks,
+                    } => {
                         replaced_body = Some(body);
+                        if run_body_hooks {
+                            wants_body.push(idx);
+                        }
                     }
                     RequestAction::ShortCircuit(mut resp) => {
                         ctx.annotations.mark_short_circuited("");
@@ -755,9 +765,8 @@ impl Interceptor for InterceptorChain {
             }
 
             if let Some(mut body) = replaced_body {
-                // Only invoke `on_request_body` on interceptors that requested `BufferBody`
-                // (never re-invoking the interceptor that already processed its own body hooks
-                // and returned `ReplaceBody`).
+                // Invoke `on_request_body` in exact registration order across every
+                // interceptor that requested body hooks (`BufferBody` or `run_body_hooks`).
                 for idx in wants_body {
                     match self.interceptors[idx]
                         .on_request_body(ctx, req, &mut body)
@@ -786,7 +795,10 @@ impl Interceptor for InterceptorChain {
                             .await;
                     }
                 }
-                return RequestAction::ReplaceBody(body);
+                return RequestAction::ReplaceBody {
+                    body,
+                    run_body_hooks: false,
+                };
             }
 
             if !self.observers.is_empty() {
@@ -864,8 +876,14 @@ impl Interceptor for InterceptorChain {
                         max_buffer = Some(max_buffer.map_or(max_bytes, |prev| prev.max(max_bytes)));
                         wants_body.push(idx);
                     }
-                    ResponseAction::ReplaceBody(body) => {
+                    ResponseAction::ReplaceBody {
+                        body,
+                        run_body_hooks,
+                    } => {
                         replaced_body = Some(body);
+                        if run_body_hooks {
+                            wants_body.push(idx);
+                        }
                     }
                     ResponseAction::Replace(replacement) => {
                         if !self.observers.is_empty() {
@@ -880,6 +898,8 @@ impl Interceptor for InterceptorChain {
             }
 
             if let Some(mut body) = replaced_body {
+                // Invoke `on_response_body` in exact registration order across every
+                // interceptor that requested body hooks (`BufferBody` or `run_body_hooks`).
                 for idx in wants_body {
                     match self.interceptors[idx]
                         .on_response_body(ctx, resp, &mut body)
@@ -907,7 +927,10 @@ impl Interceptor for InterceptorChain {
                             .await;
                     }
                 }
-                return ResponseAction::ReplaceBody(body);
+                return ResponseAction::ReplaceBody {
+                    body,
+                    run_body_hooks: false,
+                };
             }
 
             if !self.observers.is_empty() {
