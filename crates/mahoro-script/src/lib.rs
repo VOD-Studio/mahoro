@@ -7,6 +7,7 @@
 
 pub mod interceptor;
 pub mod quickjs;
+pub mod scheduler;
 
 use std::collections::BTreeMap;
 use std::fmt;

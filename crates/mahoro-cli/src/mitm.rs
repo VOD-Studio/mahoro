@@ -4,13 +4,16 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use mahoro_core::cache::CacheStore;
 use mahoro_core::config::{
-    DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE, RawConfig, RawMitm, ValidatedCapture, ValidatedHttpEngine,
-    ValidatedMitm, compile_mitm_rules, validate_capture,
+    DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE, RawMitm, ValidatedConfig, compile_mitm_rules,
+    validate_capture,
 };
 use mahoro_core::mitm::{
     CaptureInterceptor, CaptureStore, HttpEngineRuntime, MitmRules, MitmRuntime,
 };
+#[cfg(feature = "mitm-script")]
+use mahoro_core::script::{LifecycleEvent, ResolvedScript, ScriptManager};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_mitm::ca::{
     DEFAULT_CA_CERT_FILENAME, DEFAULT_CA_KEY_FILENAME, PemSource, RootCa, RootCaStore,
@@ -153,6 +156,17 @@ struct ActiveMitm {
 #[derive(Default)]
 pub(crate) struct MitmSlot {
     active: Option<ActiveMitm>,
+    #[cfg(feature = "mitm-script")]
+    script_manager: Option<Arc<ScriptManager>>,
+}
+
+impl Drop for MitmSlot {
+    fn drop(&mut self) {
+        #[cfg(feature = "mitm-script")]
+        if let Some(prev) = self.script_manager.take() {
+            prev.shutdown();
+        }
+    }
 }
 
 impl MitmSlot {
@@ -257,18 +271,21 @@ impl MitmSlot {
     }
 
     /// Updates the Root CA lifecycle and attaches (or clears) [`MitmRuntime`],
-    /// [`HttpEngineRuntime`], [`MitmRules`], and [`CaptureStore`] on `tunnel`.
-    #[allow(clippy::too_many_arguments)]
+    /// [`HttpEngineRuntime`], [`MitmRules`], [`CaptureStore`], and [`ScriptManager`] on `tunnel`.
     pub(crate) async fn configure_tunnel(
         &mut self,
         home: &Path,
-        raw: &RawConfig,
-        validated_mitm: Option<&ValidatedMitm>,
-        validated_http_engine: Option<&ValidatedHttpEngine>,
-        validated_rules: Option<&Arc<MitmRules>>,
-        validated_capture: Option<&ValidatedCapture>,
+        config: &ValidatedConfig,
+        cache: Option<Arc<CacheStore>>,
         tunnel: &Arc<Tunnel>,
+        is_reload: bool,
     ) -> Result<Option<Arc<MitmRuntime>>, String> {
+        let raw = &config.raw;
+        let validated_mitm = config.mitm.as_ref();
+        let validated_http_engine = config.http_engine.as_ref();
+        let validated_rules = config.mitm_rules.as_ref();
+        let validated_capture = config.capture.as_ref();
+
         let default_max_body = validated_http_engine
             .map_or(raw.http_engine.max_body_size, |he| he.max_body_size)
             .max(1);
@@ -298,13 +315,38 @@ impl MitmSlot {
         } else {
             None
         };
-        let interceptor: Arc<dyn Interceptor> = match (&rules, &capture_store) {
-            (Some(bundle), cap) => bundle.build_interceptor_with_capture(cap.clone()),
-            (None, Some(store)) => Arc::new(
+
+        #[cfg(feature = "mitm-script")]
+        let script_manager: Option<Arc<ScriptManager>> = {
+            let resolved = ResolvedScript::from_local_validated(&config.scripts);
+            if resolved.is_empty() && cache.is_none() {
+                None
+            } else {
+                Some(Arc::new(ScriptManager::new(raw, tunnel, cache, resolved)?))
+            }
+        };
+        #[cfg(not(feature = "mitm-script"))]
+        let _ = (&cache, is_reload);
+
+        #[cfg(feature = "mitm-script")]
+        let script_interceptor: Option<Arc<dyn Interceptor>> =
+            script_manager.as_ref().and_then(|mgr| mgr.interceptor());
+        #[cfg(not(feature = "mitm-script"))]
+        let script_interceptor: Option<Arc<dyn Interceptor>> = None;
+
+        let interceptor: Arc<dyn Interceptor> = match (&rules, script_interceptor, &capture_store) {
+            (Some(bundle), extra, cap) => bundle.build_interceptor_full(extra, cap.clone()),
+            (None, Some(extra), Some(store)) => Arc::new(
+                InterceptorChain::new()
+                    .with_interceptor(extra)
+                    .with_observer(Arc::new(CaptureInterceptor::new(Arc::clone(store)))),
+            ),
+            (None, Some(extra), None) => extra,
+            (None, None, Some(store)) => Arc::new(
                 InterceptorChain::new()
                     .with_observer(Arc::new(CaptureInterceptor::new(Arc::clone(store)))),
             ),
-            (None, None) => Arc::new(NoopInterceptor),
+            (None, None, None) => Arc::new(NoopInterceptor),
         };
 
         self.update(home, &raw.mitm).await?;
@@ -359,6 +401,28 @@ impl MitmSlot {
 
         tunnel.set_mitm_rules(rules);
         tunnel.set_capture_store(capture_store);
+
+        #[cfg(feature = "mitm-script")]
+        {
+            if let Some(prev) = self.script_manager.take() {
+                prev.shutdown();
+            }
+            tunnel.set_script_manager(script_manager.clone());
+            if let Some(mgr) = script_manager {
+                mgr.start();
+                let event = if is_reload {
+                    LifecycleEvent::ConfigReloaded
+                } else {
+                    LifecycleEvent::Startup
+                };
+                let mgr_for_event = Arc::clone(&mgr);
+                tokio::spawn(async move {
+                    let _ = mgr_for_event.trigger_event(event).await;
+                });
+                self.script_manager = Some(mgr);
+            }
+        }
+
         Ok(mitm_runtime)
     }
 
@@ -441,5 +505,107 @@ mod tests {
 
         slot.update(home.path(), &RawMitm::default()).await.unwrap();
         assert!(slot.store().is_none());
+    }
+
+    #[cfg(feature = "mitm-script")]
+    #[tokio::test]
+    async fn script_scheduler_starts_fires_lifecycle_events_and_cancels_on_reload() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = Arc::new(CacheStore::open(home.path().join("mahoro-cache.redb")).unwrap());
+        let cfg1 = mahoro_core::config::parse_and_validate_at(
+            br#"
+scripts:
+  - name: boot-hook
+    type: event
+    event: startup
+    code: |
+      $persistentStore.write("booted", "lifecycle");
+      $done();
+  - name: fast-cron
+    type: cron
+    cron: "* * * * * *"
+    code: |
+      const n = parseInt($persistentStore.read("cron_n") || "0", 10);
+      $persistentStore.write(String(n + 1), "cron_n");
+      $done();
+"#,
+            home.path(),
+        )
+        .unwrap();
+        let tunnel1 = Tunnel::from_raw_config(&cfg1.raw, Some(Arc::clone(&cache))).unwrap();
+        let mut slot = MitmSlot::default();
+        slot.configure_tunnel(
+            home.path(),
+            &cfg1,
+            Some(Arc::clone(&cache)),
+            &tunnel1,
+            false,
+        )
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let booted = cache.get_script_store("lifecycle").unwrap();
+                let ticks = cache
+                    .get_script_store("cron_n")
+                    .unwrap()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                if booted.as_deref() == Some("booted") && ticks >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("startup event and cron script executed");
+
+        // Reload removes fast-cron and adds config-reloaded event script.
+        let cfg2 = mahoro_core::config::parse_and_validate_at(
+            br#"
+scripts:
+  - name: reload-hook
+    type: event
+    event: config-reloaded
+    code: |
+      $persistentStore.write("reloaded", "lifecycle");
+      $done();
+"#,
+            home.path(),
+        )
+        .unwrap();
+        let tunnel2 = Tunnel::from_raw_config(&cfg2.raw, Some(Arc::clone(&cache))).unwrap();
+        slot.configure_tunnel(home.path(), &cfg2, Some(Arc::clone(&cache)), &tunnel2, true)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if cache.get_script_store("lifecycle").unwrap().as_deref() == Some("reloaded") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("config-reloaded event executed");
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let count_after_reload = cache
+            .get_script_store("cron_n")
+            .unwrap()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        let count_later = cache
+            .get_script_store("cron_n")
+            .unwrap()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        assert_eq!(
+            count_after_reload, count_later,
+            "old cron task must be canceled upon reload"
+        );
     }
 }

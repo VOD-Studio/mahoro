@@ -435,4 +435,18 @@ scripts:
         )
         .is_err()
     );
+    assert!(
+        parse_and_validate_at(
+            b"scripts:\n  - name: badcron\n    type: cron\n    cron: \"0 0 31 2 *\"\n    code: \"$done();\"\n",
+            home.path()
+        )
+        .is_err()
+    );
+    assert!(
+        parse_and_validate_at(
+            b"scripts:\n  - name: goodcron\n    type: cron\n    cron: \"*/5 * * * * *\"\n    code: \"$done();\"\n",
+            home.path()
+        )
+        .is_ok()
+    );
 }

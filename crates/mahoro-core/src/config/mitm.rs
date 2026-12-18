@@ -1174,6 +1174,7 @@ pub fn validate_scripts(
 
     use mahoro_mitm::rewrite::CompiledRegex;
     use mahoro_script::interceptor::{DEFAULT_SCRIPT_MAX_BODY_SIZE, ScriptKind};
+    use mahoro_script::scheduler::{CronSchedule, LifecycleEvent};
     use mahoro_script::{
         DEFAULT_CRON_SCRIPT_TIMEOUT_MS, DEFAULT_HTTP_SCRIPT_TIMEOUT_MS, MAX_SCRIPT_TIMEOUT_MS,
         ScriptCompat,
@@ -1239,13 +1240,15 @@ pub fn validate_scripts(
                         "{label} ({name}): cron script requires `cron` expression"
                     ))
                 })?;
+            CronSchedule::parse(expr)
+                .map_err(|e| ConfigError::Validation(format!("{label} ({name}): {e}")))?;
             Some(expr.to_owned())
         } else {
             None
         };
 
         let event_name = if kind == ScriptKind::Event {
-            let ev = raw
+            let ev_raw = raw
                 .event
                 .as_deref()
                 .map(str::trim)
@@ -1254,17 +1257,10 @@ pub fn validate_scripts(
                     ConfigError::Validation(format!(
                         "{label} ({name}): event script requires `event` (startup, config-reloaded, or network-changed)"
                     ))
-                })?
-                .to_ascii_lowercase();
-            if !matches!(
-                ev.as_str(),
-                "startup" | "config-reloaded" | "network-changed"
-            ) {
-                return Err(ConfigError::Validation(format!(
-                    "{label} ({name}): unsupported event {ev:?}"
-                )));
-            }
-            Some(ev)
+                })?;
+            let ev = LifecycleEvent::parse(ev_raw)
+                .map_err(|e| ConfigError::Validation(format!("{label} ({name}): {e}")))?;
+            Some(ev.as_str().to_owned())
         } else {
             None
         };

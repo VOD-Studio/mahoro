@@ -209,6 +209,8 @@ pub struct Tunnel {
     mitm_rules: RwLock<Option<Arc<crate::mitm::MitmRules>>>,
     #[cfg(feature = "mitm")]
     capture: RwLock<Option<Arc<crate::mitm::CaptureStore>>>,
+    #[cfg(feature = "mitm-script")]
+    script_manager: RwLock<Option<Arc<crate::script::ScriptManager>>>,
 }
 
 enum TunnelContinuity<'a> {
@@ -321,6 +323,8 @@ impl Tunnel {
             mitm_rules: RwLock::new(None),
             #[cfg(feature = "mitm")]
             capture: RwLock::new(None),
+            #[cfg(feature = "mitm-script")]
+            script_manager: RwLock::new(None),
         }
     }
 
@@ -1967,6 +1971,32 @@ impl Tunnel {
     #[must_use]
     pub fn capture_store(&self) -> Option<Arc<crate::mitm::CaptureStore>> {
         self.capture
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Attaches or clears the active [`ScriptManager`] on this tunnel, shutting down any
+    /// previously attached scheduler cleanly.
+    #[cfg(feature = "mitm-script")]
+    pub fn set_script_manager(&self, manager: Option<Arc<crate::script::ScriptManager>>) {
+        let prev = std::mem::replace(
+            &mut *self
+                .script_manager
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            manager,
+        );
+        if let Some(old) = prev {
+            old.shutdown();
+        }
+    }
+
+    /// Returns a cloned handle to the active [`ScriptManager`], if configured.
+    #[cfg(feature = "mitm-script")]
+    #[must_use]
+    pub fn script_manager(&self) -> Option<Arc<crate::script::ScriptManager>> {
+        self.script_manager
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()

@@ -4661,6 +4661,7 @@ name = "mahoro-script"
 version = "1.19.35"
 dependencies = [
  "bytes",
+ "chrono",
  "flate2",
  "futures-util",
  "http",

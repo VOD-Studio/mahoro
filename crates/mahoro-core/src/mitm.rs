@@ -286,7 +286,18 @@ impl MitmRules {
         &self,
         capture: Option<Arc<CaptureStore>>,
     ) -> Arc<dyn Interceptor> {
-        if self.is_empty() && capture.is_none() {
+        self.build_interceptor_full(None, capture)
+    }
+
+    /// Builds an ordered [`Interceptor`] placing Map Local -> Rewrite -> optional extra
+    /// mutating interceptor (e.g. `ScriptInterceptor`) and optional passive [`CaptureInterceptor`].
+    #[must_use]
+    pub fn build_interceptor_full(
+        &self,
+        extra: Option<Arc<dyn Interceptor>>,
+        capture: Option<Arc<CaptureStore>>,
+    ) -> Arc<dyn Interceptor> {
+        if self.is_empty() && extra.is_none() && capture.is_none() {
             return Arc::new(NoopInterceptor);
         }
         let mut chain = InterceptorChain::new();
@@ -295,6 +306,9 @@ impl MitmRules {
         }
         if !self.rewrite.is_empty() {
             chain.push(Arc::clone(&self.rewrite) as Arc<dyn Interceptor>);
+        }
+        if let Some(ext) = extra {
+            chain.push(ext);
         }
         if let Some(store) = capture {
             chain.push_observer(Arc::new(CaptureInterceptor::new(store)));
