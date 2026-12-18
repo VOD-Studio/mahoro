@@ -188,6 +188,8 @@ pub struct RequestContext {
     pub is_tls: bool,
     /// Client SNI hostname, when present.
     pub sni: Option<String>,
+    /// HTTP method of the request.
+    pub method: http::Method,
     /// Canonical full request URL (`scheme://host[:port]/path[?query]`) captured prior to
     /// any interceptor mutations.
     pub original_url: String,

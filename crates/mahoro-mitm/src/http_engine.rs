@@ -576,6 +576,7 @@ async fn handle_request(
         port: state.ctx.target_port,
         is_tls: state.ctx.is_tls,
         sni: state.ctx.sni.clone(),
+        method: head_req.method().clone(),
         original_url,
         annotations: RequestAnnotations::new(),
     };
