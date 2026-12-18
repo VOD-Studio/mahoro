@@ -1100,6 +1100,13 @@ impl ProxyAdapter for ProviderProxy {
     fn rematch_target(&self) -> Option<&RematchTarget> {
         self.adapter.rematch_target()
     }
+    #[cfg(feature = "embed")]
+    fn watch_tailscale_login<'a>(
+        &'a self,
+        context: &'a DialContext,
+    ) -> BoxFuture<'a, std::io::Result<mahoro_outbound::adapter::TailscaleLoginStream>> {
+        self.adapter.watch_tailscale_login(context)
+    }
     fn exchange_dns<'a>(
         &'a self,
         request: &'a Message,

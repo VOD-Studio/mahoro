@@ -998,6 +998,34 @@ impl DelayStore {
     }
 }
 
+/// 仅显式授权操作可取出链接；日志和节点详情不得包含链接。
+#[cfg(feature = "embed")]
+#[derive(PartialEq, Eq)]
+pub enum TailscaleLogin {
+    Pending,
+    Running,
+    KeyConfigured,
+    NeedsApproval,
+    Authorize(String),
+}
+
+#[cfg(feature = "embed")]
+impl std::fmt::Debug for TailscaleLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Pending => "Pending",
+            Self::Running => "Running",
+            Self::KeyConfigured => "KeyConfigured",
+            Self::NeedsApproval => "NeedsApproval",
+            Self::Authorize(_) => "Authorize([redacted])",
+        })
+    }
+}
+
+#[cfg(feature = "embed")]
+pub type TailscaleLoginStream =
+    Pin<Box<dyn futures_util::Stream<Item = io::Result<TailscaleLogin>> + Send>>;
+
 /// Unified async outbound proxy interface mirroring mihomo's `constant.ProxyAdapter`.
 pub trait ProxyAdapter: Send + Sync {
     /// Unique proxy or group name.
@@ -1029,6 +1057,39 @@ pub trait ProxyAdapter: Send + Sync {
 
     fn rematch_target(&self) -> Option<&RematchTarget> {
         None
+    }
+
+    /// 订阅当前节点的登录状态和后续授权事件，不为登录另建节点。
+    #[cfg(feature = "embed")]
+    fn watch_tailscale_login<'a>(
+        &'a self,
+        _ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TailscaleLoginStream>> {
+        Box::pin(async { Err(io::Error::from(io::ErrorKind::Unsupported)) })
+    }
+
+    /// 等到有可操作的状态再返回；超时不取消节点注册。
+    #[cfg(feature = "embed")]
+    fn tailscale_login<'a>(
+        &'a self,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<TailscaleLogin>> {
+        use futures_util::StreamExt;
+
+        Box::pin(async move {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                let mut events = self.watch_tailscale_login(ctx).await?;
+                while let Some(event) = events.next().await {
+                    match event? {
+                        TailscaleLogin::Pending => {}
+                        state => return Ok(state),
+                    }
+                }
+                Err(io::Error::from(io::ErrorKind::NotConnected))
+            })
+            .await
+            .unwrap_or(Ok(TailscaleLogin::Pending))
+        })
     }
 
     /// Queries the outbound's own DNS service, if it has one.

@@ -14,7 +14,7 @@ workspace = true
 [features]
 default = ["proto-wireguard", "proto-faketcp", "proto-masque", "proto-openvpn"]
 low-memory = ["mahoro-common/low-memory"]
-embed = ["mahoro-net/embed", "mahoro-dns/embed", "dep:serde_json"]
+embed = ["mahoro-net/embed", "mahoro-dns/embed", "dep:serde_json", "tailscale?/network-monitor"]
 proto-wireguard = ["dep:blake2", "dep:boringtun-awg", "dep:chacha20", "dep:gotatun", "dep:hex", "dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
 proto-easytier = ["dep:anyhow", "dep:async-trait", "dep:easytier-core", "dep:easytier-proto", "dep:url"]
 proto-masque = ["dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
@@ -88,3 +88,7 @@ tailscale = { package = "geiserx_tailscale", version = "=0.63.0", default-featur
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", default-features = false, features = ["hostname"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }

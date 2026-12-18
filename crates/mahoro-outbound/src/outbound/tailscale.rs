@@ -30,6 +30,8 @@ use crate::adapter::{
 
 mod doh;
 mod local_dns;
+#[cfg(feature = "embed")]
+mod login;
 mod split_dns;
 mod underlay;
 
@@ -113,15 +115,12 @@ impl Profile {
             })
             .transpose()?;
         let raw_control_url = string("control-url")?;
-        let control_url = if raw_control_url.is_empty() {
-            Url::parse(DEFAULT_CONTROL_URL).map_err(|error| error.to_string())?
+        let control_url = ts_control::parse_http_url(if raw_control_url.is_empty() {
+            DEFAULT_CONTROL_URL
         } else {
-            Url::parse(&raw_control_url)
-                .map_err(|error| format!("invalid Tailscale control-url: {error}"))?
-        };
-        if !matches!(control_url.scheme(), "http" | "https") || control_url.host().is_none() {
-            return Err("Tailscale control-url must be an http or https URL with a host".into());
-        }
+            &raw_control_url
+        })
+        .ok_or("invalid Tailscale control-url")?;
         let hostname = {
             let value = string("hostname")?;
             (!value.is_empty()).then_some(value)
@@ -163,13 +162,16 @@ pub(super) struct Tailscale {
     name: String,
     profile: Arc<Profile>,
     state: SafePath,
+    #[cfg(feature = "embed")]
+    runtime: Arc<AsyncMutex<Option<Generation>>>,
+    #[cfg(not(feature = "embed"))]
     runtime: AsyncMutex<Option<Generation>>,
     delays: DelayStore,
 }
 
 enum Generation {
     Starting(Starting),
-    Ready(Arc<RunningDevice>),
+    Started(Arc<RunningDevice>),
 }
 
 struct Starting(JoinHandle<io::Result<Arc<RunningDevice>>>);
@@ -203,14 +205,91 @@ impl Tailscale {
             name,
             profile: Arc::new(profile),
             state,
-            runtime: AsyncMutex::default(),
+            runtime: Default::default(),
             delays: DelayStore::default(),
         })
     }
 
     async fn running(&self, ctx: &DialContext) -> io::Result<Arc<RunningDevice>> {
+        let runtime = self.started(ctx).await?;
+        #[cfg(feature = "embed")]
+        {
+            // 登录与拨号共享设备，等待用户授权时不能占住创建锁或销毁节点。
+            if !matches!(
+                runtime.device().device_state(),
+                tailscale::DeviceState::Running
+            ) {
+                runtime
+                    .device()
+                    .wait_until_running(Some(START_TIMEOUT))
+                    .await
+                    .map_err(registration_error)?;
+            }
+            if self.profile.exit_node.is_some() {
+                runtime
+                    .exit_ready
+                    .get_or_init(|| runtime.configure_exit(&self.profile))
+                    .await;
+            }
+        }
+        Ok(runtime)
+    }
+
+    #[cfg(feature = "embed")]
+    fn terminal(state: &tailscale::DeviceState) -> bool {
+        matches!(
+            state,
+            tailscale::DeviceState::Failed(_) | tailscale::DeviceState::Expired
+        )
+    }
+
+    #[cfg(feature = "embed")]
+    async fn retire(active: &mut Option<Generation>) {
+        if let Some(Generation::Started(previous)) = active.take()
+            && let Some(mut previous) = Arc::into_inner(previous)
+            && let Some((device, lock)) = previous.node.take()
+        {
+            let _ = tokio::spawn(RunningDevice::stop(device, lock)).await;
+        }
+    }
+
+    #[cfg(feature = "embed")]
+    fn retire_on_failure(
+        slot: std::sync::Weak<AsyncMutex<Option<Generation>>>,
+        runtime: &Arc<RunningDevice>,
+    ) {
+        // 所有登录请求都可能已经取消。终态仍须释放监听与目录锁，不能等下一次拨号。
+        let mut state = runtime.device().watch_state();
+        let generation = Arc::downgrade(runtime);
+        let starter = tokio::task::id();
+        tokio::spawn(async move {
+            if state.wait_for(Self::terminal).await.is_err() {
+                return;
+            }
+            if let Some(slot) = slot.upgrade() {
+                let mut active = slot.lock().await;
+                let current = match &*active {
+                    // 首个调用方被取消时，设备仍可能由启动任务的返回值持有。
+                    Some(Generation::Starting(job)) => job.0.id() == starter,
+                    Some(Generation::Started(device)) => generation.as_ptr() == Arc::as_ptr(device),
+                    None => false,
+                };
+                if current {
+                    Self::retire(&mut active).await;
+                }
+            }
+        });
+    }
+
+    async fn started(&self, ctx: &DialContext) -> io::Result<Arc<RunningDevice>> {
         let mut active = self.runtime.lock().await;
-        if let Some(Generation::Ready(runtime)) = &*active {
+        #[cfg(feature = "embed")]
+        if let Some(Generation::Started(runtime)) = &*active
+            && Self::terminal(&runtime.device().device_state())
+        {
+            Self::retire(&mut active).await;
+        }
+        if let Some(Generation::Started(runtime)) = &*active {
             runtime.underlay.refresh(ctx);
             return Ok(runtime.clone());
         }
@@ -224,9 +303,15 @@ impl Tailscale {
                 profile.preference,
             );
             let has_upstream_proxy = ctx.has_upstream_proxy();
+            #[cfg(feature = "embed")]
+            let slot = Arc::downgrade(&self.runtime);
             // A DNS or dial timeout can end its caller before registration completes.
             *active = Some(Generation::Starting(Starting(tokio::spawn(async move {
-                RunningDevice::start(&profile, &state, underlay, has_upstream_proxy).await
+                let runtime =
+                    RunningDevice::start(&profile, &state, underlay, has_upstream_proxy).await?;
+                #[cfg(feature = "embed")]
+                Self::retire_on_failure(slot, &runtime);
+                Ok(runtime)
             }))));
         }
         let Some(Generation::Starting(starting)) = active.as_mut() else {
@@ -235,8 +320,25 @@ impl Tailscale {
         let result = (&mut starting.0).await.map_err(io::Error::other);
         *active = None;
         let runtime = result??;
-        *active = Some(Generation::Ready(runtime.clone()));
+        *active = Some(Generation::Started(runtime.clone()));
         Ok(runtime)
+    }
+}
+
+fn registration_error(error: tailscale::RegistrationError) -> io::Error {
+    use tailscale::RegistrationError;
+
+    match error {
+        RegistrationError::NeedsLogin(_) => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Tailscale requires interactive login",
+        ),
+        RegistrationError::Timeout => io::ErrorKind::TimedOut.into(),
+        RegistrationError::NetworkUnreachable => io::ErrorKind::NetworkUnreachable.into(),
+        _ => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Tailscale registration failed",
+        ),
     }
 }
 
@@ -247,6 +349,8 @@ struct RunningDevice {
     peer_dns: Arc<mahoro_dns::WireCache>,
     preference: DirectIpPreference,
     ports: Arc<Mutex<Ports>>,
+    #[cfg(feature = "embed")]
+    exit_ready: tokio::sync::OnceCell<()>,
     exit_watcher: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -334,11 +438,29 @@ impl RunningDevice {
         options.enable_ipv6 = true;
         options.net_underlay = underlay.net_underlay();
         options.udp_binder = Some(underlay.udp_binder());
+        #[cfg(feature = "embed")]
+        crate::tailscale_network::configure(&mut options)?;
 
         let device = Device::new(&options, profile.auth_key.clone())
             .await
-            .map_err(io::Error::other)?;
-        let mut runtime = Self {
+            .map_err(|error| match error {
+                #[cfg(feature = "embed")]
+                tailscale::Error::Internal(tailscale::InternalErrorKind::NetworkMonitorStart(
+                    kind,
+                )) => io::Error::new(kind, "cannot start Tailscale network monitor"),
+                tailscale::Error::UnstableEnvVar => io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Tailscale requires explicit TS_RS_EXPERIMENT opt-in",
+                ),
+                _ => io::Error::other("cannot start Tailscale device"),
+            })?;
+        #[cfg(not(feature = "embed"))]
+        if let Err(error) = device.wait_until_running(Some(START_TIMEOUT)).await {
+            // Complete the failed generation before exposing the directory to another owner.
+            let _ = tokio::spawn(Self::stop(device, directory_lock)).await;
+            return Err(registration_error(error));
+        }
+        let runtime = Arc::new(Self {
             node: Some((device, directory_lock)),
             underlay,
             doh: doh::Clients::default(),
@@ -348,31 +470,26 @@ impl RunningDevice {
                 next: FIRST_EPHEMERAL_PORT,
                 active: HashSet::new(),
             })),
+            #[cfg(feature = "embed")]
+            exit_ready: tokio::sync::OnceCell::new(),
             exit_watcher: Mutex::new(None),
-        };
-        if let Err(error) = runtime
-            .device()
-            .wait_until_running(Some(START_TIMEOUT))
-            .await
-        {
-            // Complete the failed generation before exposing the directory to another owner.
-            if let Some((device, directory_lock)) = runtime.node.take() {
-                let _ = tokio::spawn(Self::stop(device, directory_lock)).await;
-            }
-            return Err(io::Error::other(error));
-        }
-        let runtime = Arc::new(runtime);
+        });
+        #[cfg(not(feature = "embed"))]
+        runtime.configure_exit(profile).await;
+        Ok(runtime)
+    }
+
+    async fn configure_exit(self: &Arc<Self>, profile: &Profile) {
         match &profile.exit_node {
             Some(ExitNodeChoice::Selector(selector)) => {
-                runtime.wait_for_selected_exit_node(selector).await;
+                self.wait_for_selected_exit_node(selector).await;
             }
             Some(ExitNodeChoice::Auto) => {
-                runtime.resolve_initial_auto_exit_node().await;
-                runtime.spawn_auto_exit_watcher();
+                self.resolve_initial_auto_exit_node().await;
+                self.spawn_auto_exit_watcher();
             }
             None => {}
         }
-        Ok(runtime)
     }
 
     async fn wait_for_selected_exit_node(&self, selector: &ExitNodeSelector) {
@@ -738,6 +855,23 @@ impl ProxyAdapter for Tailscale {
 
     fn is_l3_protocol(&self, _metadata: &Metadata) -> bool {
         true
+    }
+
+    #[cfg(feature = "embed")]
+    fn watch_tailscale_login<'a>(
+        &'a self,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<crate::adapter::TailscaleLoginStream>> {
+        Box::pin(async move {
+            let runtime = self.started(ctx).await?;
+            let device = runtime.device();
+            Ok(login::watch(
+                device.watch_state(),
+                device.watch_browser_url(),
+                self.profile.control_url.clone(),
+                self.profile.auth_key.is_some(),
+            ))
+        })
     }
 
     fn exchange_dns<'a>(
@@ -1189,6 +1323,14 @@ mod tests {
         for (key, value) in [
             ("control-url", DynValue::String("ftp://example.com".into())),
             ("control-url", DynValue::String("not-a-url".into())),
+            (
+                "control-url",
+                DynValue::String("https://u:p@control.test".into()),
+            ),
+            (
+                "control-url",
+                DynValue::String("https://bad\nhost.test".into()),
+            ),
             ("routing-mark", DynValue::Int(-1)),
         ] {
             let mut invalid = minimal.clone();

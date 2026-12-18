@@ -4122,6 +4122,18 @@ impl ProxyAdapter for ConfiguredProxy {
         self.upstream.as_deref()
     }
 
+    #[cfg(feature = "embed")]
+    fn watch_tailscale_login<'a>(
+        &'a self,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<crate::adapter::TailscaleLoginStream>> {
+        Box::pin(async move {
+            self.adapter
+                .watch_tailscale_login(&self.dial_context(ctx))
+                .await
+        })
+    }
+
     fn exchange_dns<'a>(
         &'a self,
         request: &'a Message,

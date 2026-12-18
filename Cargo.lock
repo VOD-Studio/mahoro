@@ -2619,6 +2619,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "geiserx_ts_netmon"
+version = "0.63.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ed4cbfc4249926290f3cfd17ae485c3b5f2adca2ccfa17154b85d1c45459fbd"
+dependencies = [
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "geiserx_ts_netstack_smoltcp"
 version = "0.63.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2757,6 +2767,7 @@ dependencies = [
  "geiserx_ts_keys",
  "geiserx_ts_magicsock",
  "geiserx_ts_netcheck",
+ "geiserx_ts_netmon",
  "geiserx_ts_netstack_smoltcp",
  "geiserx_ts_overlay_router",
  "geiserx_ts_packet",
@@ -4674,6 +4685,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "socket2",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tower-service",

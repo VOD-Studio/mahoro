@@ -4,6 +4,8 @@ pub mod adapter;
 pub mod group;
 pub mod outbound;
 pub mod provider;
+#[cfg(all(feature = "embed", native_tailscale))]
+pub mod tailscale_network;
 
 /// Whether named native Tailscale adapters can be built on this platform.
 pub const TAILSCALE_ENABLED: bool = cfg!(native_tailscale);

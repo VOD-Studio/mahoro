@@ -183,6 +183,14 @@ impl ProxyAdapter for SingMuxAdapter {
         self.adapter.rematch_target()
     }
 
+    #[cfg(feature = "embed")]
+    fn watch_tailscale_login<'a>(
+        &'a self,
+        ctx: &'a DialContext,
+    ) -> BoxFuture<'a, io::Result<crate::adapter::TailscaleLoginStream>> {
+        self.adapter.watch_tailscale_login(ctx)
+    }
+
     fn exchange_dns<'a>(
         &'a self,
         request: &'a Message,
