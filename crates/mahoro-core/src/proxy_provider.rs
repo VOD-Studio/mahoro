@@ -349,6 +349,12 @@ impl ProxyProvider {
             .map_or(Duration::ZERO, HttpResource::interval)
     }
 
+    /// 节点快照替换后唤醒；连续更新可以合并，订阅者从 snapshot 读取最新节点。
+    #[cfg(feature = "embed")]
+    pub fn content_updates(&self) -> watch::Receiver<()> {
+        self.health_updates()
+    }
+
     /// 仅在订阅用量变化时唤醒，订阅后通过 snapshot 读取最新值。
     #[cfg(feature = "embed")]
     pub fn subscription_updates(&self) -> watch::Receiver<()> {

@@ -56,6 +56,7 @@ rule-providers:
     );
     let path = home.path().join("nodes.yaml");
     assert!(proxies.replace_from_bytes(NODES.into()).await.unwrap());
+    let mut contents = proxies.content_updates();
     let node = proxies.snapshot().proxies[0].clone();
     assert_eq!(node.name(), "new-a");
     assert!(
@@ -69,9 +70,15 @@ rule-providers:
     assert!(!proxies.replace_from_bytes(NODES.into()).await.unwrap());
     assert!(!proxies.update_with_changed(&tunnel).await.unwrap());
     assert_eq!(proxies.snapshot().proxies[0].id(), node.id());
+    assert!(!contents.has_changed().unwrap());
     fs::write(&path, NODES.replace("name: a", "name: b")).unwrap();
     assert!(proxies.update_with_changed(&tunnel).await.unwrap());
+    assert!(contents.has_changed().unwrap());
+    contents.borrow_and_update();
     assert_eq!(proxies.snapshot().proxies[0].name(), "new-b");
+    assert!(proxies.replace_from_bytes(NODES.into()).await.unwrap());
+    assert!(contents.has_changed().unwrap());
+    assert_eq!(proxies.snapshot().proxies[0].name(), "new-a");
 
     let mut changed = tunnel.rule_provider_updates();
     let data = b"+.one.test\n";
@@ -152,6 +159,7 @@ proxy-providers:
         let feed = &tunnel.proxy_providers()["feed"];
         assert_eq!(feed.interval(), Duration::from_secs(3600));
         let mut updates = feed.subscription_updates();
+        let mut content = feed.content_updates();
         let (result, request) = tokio::join!(
             feed.update_with_changed(&tunnel),
             reply(
@@ -165,6 +173,8 @@ proxy-providers:
         assert!(request.contains("user-agent: agent-one"));
         assert!(updates.has_changed().unwrap());
         updates.borrow_and_update();
+        assert!(content.has_changed().unwrap());
+        content.borrow_and_update();
         let first = feed.snapshot().proxies[0].id();
         for (status, usage, body, notified, total) in [
             ("200 OK", "total=11; total=-4; upload=2", NODES, true, 11),
@@ -187,6 +197,7 @@ proxy-providers:
             assert!(request.contains("if-none-match: \"one\""));
             assert!(!result.unwrap());
             assert_eq!(updates.has_changed().unwrap(), notified);
+            assert!(!content.has_changed().unwrap());
             updates.borrow_and_update();
             let snapshot = feed.snapshot();
             assert_eq!(snapshot.subscription_info.unwrap().total, total);
