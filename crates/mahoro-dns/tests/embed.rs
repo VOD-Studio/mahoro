@@ -20,7 +20,7 @@ async fn nameserver(ip: Ipv4Addr) -> SocketAddr {
     tokio::spawn(async move {
         let mut buf = [0; 1024];
         while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
-            let request = Message::from_bytes(&buf[..n]).unwrap();
+            let request = Message::from_vec(&buf[..n]).unwrap();
             let question = &request.queries[0];
             let mut response = Message::response(request.metadata.id, OpCode::Query);
             response.add_query(question.clone());
@@ -30,7 +30,7 @@ async fn nameserver(ip: Ipv4Addr) -> SocketAddr {
                 RData::A(ip.into()),
             ));
             socket
-                .send_to(&response.to_bytes().unwrap(), peer)
+                .send_to(&response.to_vec().unwrap(), peer)
                 .await
                 .unwrap();
         }
