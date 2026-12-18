@@ -588,7 +588,7 @@ async fn connect_standard_tls(
         let h2 = negotiated_h2(stream.alpn_protocol())?;
         return Ok((Box::new(stream), h2));
     }
-    let stream = TlsClient::new(&options)
+    let stream = TlsClient::cached(&options)
         .map_err(io::Error::other)?
         .connect(stream, server)
         .await

@@ -892,13 +892,72 @@ impl DnsResolver {
             })
     }
 
+    /// Fast synchronous path for direct Hosts hits (IP records or empty opposite-family replies).
+    /// Returns `Ok(None)` when the query requires async resolution (CNAME alias or upstream/FakeIP).
+    pub(crate) fn try_exchange_hosts_sync(
+        &self,
+        req: &Message,
+    ) -> Result<Option<Message>, DnsError> {
+        if !self.config.use_hosts {
+            return Ok(None);
+        }
+        let Some(question) = req.queries.first() else {
+            return Err(DnsError::Proto("empty DNS query".to_string()));
+        };
+        let qtype = question.query_type();
+        if question.query_class() != DNSClass::IN
+            || !matches!(qtype, RecordType::A | RecordType::AAAA | RecordType::CNAME)
+        {
+            return Ok(None);
+        }
+        let raw_name = question.name().to_utf8();
+        let trimmed = raw_name.trim_end_matches('.');
+        let domain = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        };
+        let Some(hosts) = dns_hosts(&self.config.hosts, &domain, qtype)? else {
+            return Ok(None);
+        };
+        let ips: Vec<_> = hosts
+            .iter()
+            .filter_map(HostValue::ip)
+            .filter(|ip| {
+                matches!(
+                    (qtype, ip),
+                    (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_))
+                )
+            })
+            .collect();
+        if !ips.is_empty() {
+            self.remember_host(trimmed, ips.iter().copied());
+            return Ok(Some(build_ip_response(req, question, &ips, 10)));
+        }
+        if hosts
+            .iter()
+            .any(|host| matches!(host, HostValue::Domain(_)))
+        {
+            return Ok(None);
+        }
+        if matches!(qtype, RecordType::A | RecordType::AAAA) {
+            return Ok(Some(build_ip_response(req, question, &[], 0)));
+        }
+        Ok(None)
+    }
+
     /// Serves a DNS query with the configured Hosts and FakeIP overlays.
     pub async fn exchange(&self, req: &Message) -> Result<Message, DnsError> {
         let Some(question) = req.queries.first() else {
             return Err(DnsError::Proto("empty DNS query".to_string()));
         };
-        let domain = question.name().to_utf8();
-        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+        let raw_name = question.name().to_utf8();
+        let trimmed = raw_name.trim_end_matches('.');
+        let domain = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        };
         let qtype = question.query_type();
         let is_in = question.query_class() == DNSClass::IN;
 
@@ -918,8 +977,7 @@ impl DnsResolver {
                 })
                 .collect();
             if !ips.is_empty() {
-                let name = question.name().to_utf8();
-                self.remember_host(name.trim_end_matches('.'), ips.iter().copied());
+                self.remember_host(trimmed, ips.iter().copied());
                 return Ok(build_ip_response(req, question, &ips, 10));
             }
             if let Some(target) = hosts.into_iter().find_map(|host| match host {

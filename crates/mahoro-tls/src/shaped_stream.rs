@@ -19,7 +19,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> ShapedStream<IO> {
         carrier: IO,
         mut connection: ClientConnection,
     ) -> Result<Self, (io::Error, IO)> {
-        connection.set_buffer_limit(Some(64 * 1024));
+        connection.set_buffer_limit(Some(128 * 1024));
         let mut stream = Self {
             carrier,
             connection,
@@ -158,6 +158,10 @@ impl<IO: AsyncRead + Unpin> io::Read for PollIo<'_, '_, IO> {
 impl<IO: AsyncWrite + Unpin> io::Write for PollIo<'_, '_, IO> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         synchronous(Pin::new(&mut self.carrier).poll_write(self.cx, data))
+    }
+
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        synchronous(Pin::new(&mut self.carrier).poll_write_vectored(self.cx, bufs))
     }
 
     fn flush(&mut self) -> io::Result<()> {

@@ -223,7 +223,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> RecordTlsStream<IO> {
     }
 
     async fn handshake(io: IO, mut session: Session) -> io::Result<Self> {
-        session.set_buffer_limit(Some(64 * 1024));
+        session.set_buffer_limit(Some(128 * 1024));
         let mut stream = Self {
             io,
             session,
@@ -627,6 +627,13 @@ impl<IO: AsyncRead + Unpin> io::Read for PollIo<'_, '_, IO> {
 impl<IO: AsyncWrite + Unpin> io::Write for PollIo<'_, '_, IO> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match Pin::new(&mut *self.io).poll_write(self.cx, buf) {
+            Poll::Ready(result) => result,
+            Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+        }
+    }
+
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        match Pin::new(&mut *self.io).poll_write_vectored(self.cx, bufs) {
             Poll::Ready(result) => result,
             Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
         }

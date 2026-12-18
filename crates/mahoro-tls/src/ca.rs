@@ -290,7 +290,23 @@ pub fn default_crypto_provider() -> Arc<CryptoProvider> {
         deprecated,
         reason = "ring backend keeps cross-compilation portable without CMake; PQ/uTLS handled by optional features"
     )]
-    Arc::new(rustls::crypto::ring::default_provider())
+    let mut provider = rustls::crypto::ring::default_provider();
+    // Prefer TLS_AES_128_GCM_SHA256 over TLS_AES_256_GCM_SHA384 to match Go crypto/tls (Mihomo)
+    // and modern browsers (10 vs 14 AES-NI rounds per block).
+    if let (Some(i128), Some(i256)) = (
+        provider
+            .cipher_suites
+            .iter()
+            .position(|s| s.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256),
+        provider
+            .cipher_suites
+            .iter()
+            .position(|s| s.suite() == rustls::CipherSuite::TLS13_AES_256_GCM_SHA384),
+    ) && i256 < i128
+    {
+        provider.cipher_suites.swap(i128, i256);
+    }
+    Arc::new(provider)
 }
 
 /// Builds a `rustls::ServerConfig` from PEM certificate chain, private key, and ALPN list.

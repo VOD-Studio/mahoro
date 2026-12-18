@@ -141,6 +141,33 @@ impl AsyncWrite for TcpConnection {
         Pin::new(&mut self.stream).poll_write(cx, data)
     }
 
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if self.deferred {
+            let first = bufs
+                .iter()
+                .find(|slice| !slice.is_empty())
+                .map_or(&[][..], |slice| &**slice);
+            if first.is_empty() {
+                self.start_without_data()?;
+            } else {
+                match self.send_first(first) {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    result => return Poll::Ready(result),
+                }
+            }
+        }
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_flush(cx)
     }
@@ -151,5 +178,37 @@ impl AsyncWrite for TcpConnection {
             self.start_without_data()?;
         }
         Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::IoSlice;
+
+    use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::TcpConnection;
+
+    #[tokio::test]
+    async fn tcp_connection_forwards_vectored_writes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (c, s) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut conn = TcpConnection::new(c.unwrap(), addr, false);
+        let (mut server, _) = s.unwrap();
+        assert!(conn.is_write_vectored());
+
+        let slices = [IoSlice::new(b"hello "), IoSlice::new(b"vectored")];
+        let written = conn.write_vectored(&slices).await.unwrap();
+        assert!(written > 0);
+        if written < 14 {
+            conn.write_all(&b"hello vectored"[written..]).await.unwrap();
+        }
+        conn.shutdown().await.unwrap();
+
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"hello vectored");
     }
 }
