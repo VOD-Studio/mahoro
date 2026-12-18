@@ -114,11 +114,12 @@ impl EtagWithHash {
     }
 }
 
-/// Persistent local KV cache store (`mahoro-cache.redb`).
+/// 本地 redb 缓存，默认使用磁盘文件 `mahoro-cache.redb`。
 pub struct CacheStore {
     db: Database,
-    path: PathBuf,
-    store_selected: AtomicBool,
+    path: Option<PathBuf>,
+    // None 表示由宿主管理选择，配置热切换也不能启用全局 selected 表。
+    store_selected: Option<AtomicBool>,
     active_fakeip_ranges: RwLock<ActiveFakeIpRanges>,
 }
 
@@ -128,10 +129,7 @@ impl fmt::Debug for CacheStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CacheStore")
             .field("path", &self.path)
-            .field(
-                "store_selected",
-                &self.store_selected.load(Ordering::Relaxed),
-            )
+            .field("store_selected", &self.store_selected())
             .finish()
     }
 }
@@ -142,34 +140,59 @@ impl CacheStore {
     /// Matches mihomo's `initCache()` recovery behavior: if an existing file is corrupt
     /// or has an incompatible format/version, it is removed and recreated cleanly.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CacheError> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_disk(path.as_ref(), Some(AtomicBool::new(true)))
+    }
+
+    /// 打开磁盘缓存，但始终不读写全局节点选择。打开失败时保留原文件。
+    #[cfg(feature = "embed")]
+    pub fn open_without_selections(path: impl AsRef<Path>) -> Result<Self, CacheError> {
+        Self::open_disk(path.as_ref(), None)
+    }
+
+    /// 创建独立的纯内存缓存，不使用临时文件，也不保存全局节点选择。
+    #[cfg(feature = "embed")]
+    pub fn in_memory() -> Result<Self, CacheError> {
+        let db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        Self::initialize(db, None, None)
+    }
+
+    fn open_disk(path: &Path, store_selected: Option<AtomicBool>) -> Result<Self, CacheError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
 
-        let db = match Database::create(&path) {
+        let db = match Database::create(path) {
             Ok(db) => db,
-            Err(first_err) => {
-                if path.exists() {
-                    let _ = std::fs::remove_file(&path);
-                    Database::create(&path)
-                        .map_err(|err| CacheError::Db(format!("{first_err}; recreate: {err}")))?
-                } else {
-                    return Err(CacheError::Db(first_err.to_string()));
-                }
+            // 只有普通缓存可以删除并重建文件，否则文件占用等错误也会抹掉已有选择。
+            Err(first_err) if store_selected.is_some() && path.exists() => {
+                let _ = std::fs::remove_file(path);
+                Database::create(path)
+                    .map_err(|err| CacheError::Db(format!("{first_err}; recreate: {err}")))?
             }
+            Err(err) => return Err(CacheError::Db(err.to_string())),
         };
+        Self::initialize(db, Some(path.to_path_buf()), store_selected)
+    }
 
-        // Ensure all tables exist upfront so read transactions never fail with TableDoesNotExist.
+    fn initialize(
+        db: Database,
+        path: Option<PathBuf>,
+        store_selected: Option<AtomicBool>,
+    ) -> Result<Self, CacheError> {
+        // 只预建允许访问的表，保证后续只读事务可以直接打开。
         let write_txn = db
             .begin_write()
             .map_err(|e| CacheError::Db(e.to_string()))?;
         {
-            let _ = write_txn
-                .open_table(TABLE_SELECTED)
-                .map_err(|e| CacheError::Db(e.to_string()))?;
+            if store_selected.is_some() {
+                let _ = write_txn
+                    .open_table(TABLE_SELECTED)
+                    .map_err(|e| CacheError::Db(e.to_string()))?;
+            }
             let _ = write_txn
                 .open_table(TABLE_FAKEIP_HOST)
                 .map_err(|e| CacheError::Db(e.to_string()))?;
@@ -205,24 +228,37 @@ impl CacheStore {
         Ok(Self {
             db,
             path,
-            store_selected: AtomicBool::new(true),
+            store_selected,
             active_fakeip_ranges: RwLock::new(None),
         })
     }
 
     /// Returns the filesystem path of the cache database.
+    #[cfg(not(feature = "embed"))]
     pub fn path(&self) -> &Path {
-        &self.path
+        self.path
+            .as_deref()
+            .expect("non-embed cache is disk-backed")
     }
 
-    /// Mirrors `component/profile.StoreSelected` toggle (`profile.store-selected`).
+    /// 返回磁盘缓存的文件路径；纯内存缓存没有路径。
+    #[cfg(feature = "embed")]
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// 按配置更新节点选择开关。宿主禁用全局选择时忽略此设置。
     pub fn set_store_selected(&self, enabled: bool) {
-        self.store_selected.store(enabled, Ordering::Relaxed);
+        if let Some(toggle) = &self.store_selected {
+            toggle.store(enabled, Ordering::Relaxed);
+        }
     }
 
     /// Returns whether `profile.store-selected` is currently enabled.
     pub fn store_selected(&self) -> bool {
-        self.store_selected.load(Ordering::Relaxed)
+        self.store_selected
+            .as_ref()
+            .is_some_and(|toggle| toggle.load(Ordering::Relaxed))
     }
 
     // -------------------------------------------------------------------------
@@ -262,7 +298,7 @@ impl CacheStore {
         &self,
         store_selected: bool,
     ) -> Result<HashMap<String, String>, CacheError> {
-        if !store_selected {
+        if !store_selected || self.store_selected.is_none() {
             return Ok(HashMap::new());
         }
         let read_txn = self
