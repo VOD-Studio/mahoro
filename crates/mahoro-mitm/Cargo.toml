@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 brotli-decompressor = "5"
 bytes = "1"
+fancy-regex = "0.21"
 flate2 = "1"
 getrandom = "0.4"
 hex = "0.4"
@@ -26,6 +27,7 @@ lru.workspace = true
 mahoro-tls.workspace = true
 mahoro-zstd.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring", "x509-parser"] }
+regex = "1"
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 tempfile = "3"
 time = "0.3"

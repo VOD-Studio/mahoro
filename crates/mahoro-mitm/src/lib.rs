@@ -11,6 +11,7 @@ pub mod http_engine;
 pub mod interceptor;
 pub mod matcher;
 pub mod pinning;
+pub mod rewrite;
 pub mod upstream;
 
 use std::fmt;
