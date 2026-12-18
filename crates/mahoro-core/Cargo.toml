@@ -14,7 +14,7 @@ workspace = true
 [features]
 default = ["tun-userspace"]
 tun-userspace = ["mahoro-tun/tun-userspace"]
-embed = ["mahoro-common/embed", "mahoro-net/embed", "mahoro-dns/embed", "mahoro-outbound/embed"]
+embed = ["mahoro-common/embed", "mahoro-net/embed", "mahoro-dns/embed", "mahoro-outbound/embed", "dep:tokio-util"]
 low-memory = ["mahoro-common/low-memory", "mahoro-rules/low-memory", "mahoro-outbound/low-memory"]
 android-cmfa = ["mahoro-tun/android-cmfa", "mahoro-net/android-cmfa", "mahoro-dns/android-cmfa"]
 
@@ -56,6 +56,7 @@ sha2 = "0.11"
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"], optional = true }
 uuid = { version = "1.29", features = ["v4", "serde"] }
 url = "2"
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }

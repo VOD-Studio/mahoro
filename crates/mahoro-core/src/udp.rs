@@ -173,6 +173,22 @@ impl Tunnel {
     /// Routes the first datagram and uses the selected outbound for the rest of the session.
     pub async fn handle_udp<R: Clone + Send, F: Future<Output = io::Result<()>> + Send>(
         &self,
+        metadata: Metadata,
+        first: UdpPacket<R>,
+        packets: &mut mpsc::Receiver<UdpPacket<R>>,
+        lifetime: UdpSessionLifetime,
+        on_upload: fn(&R),
+        write_back: impl Fn(R, SocketAddr, Vec<u8>) -> F + Send,
+    ) -> io::Result<()> {
+        self.forward_inbound(
+            metadata.inbound_type,
+            self.relay_udp(metadata, first, packets, lifetime, on_upload, write_back),
+        )
+        .await
+    }
+
+    async fn relay_udp<R: Clone + Send, F: Future<Output = io::Result<()>> + Send>(
+        &self,
         mut metadata: Metadata,
         first: UdpPacket<R>,
         packets: &mut mpsc::Receiver<UdpPacket<R>>,

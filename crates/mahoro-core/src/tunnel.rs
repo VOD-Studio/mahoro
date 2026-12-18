@@ -7,11 +7,14 @@
 mod config_test;
 #[cfg(feature = "embed")]
 mod dry_run;
+mod forwarding;
 mod registry;
 
 pub use config_test::{ConfigTest, TestProgress};
 #[cfg(feature = "embed")]
 pub use dry_run::DryRunMatch;
+pub(crate) use forwarding::ForwardingStatus;
+pub use forwarding::{ForwardingGeneration, ForwardingPause};
 use registry::ProxyRegistry;
 
 use std::cell::RefCell;
@@ -149,45 +152,6 @@ fn find_proxy_in_chain(
             return Some(adapter);
         }
         adapter = adapter.unwrap_member(metadata)?;
-    }
-}
-
-#[repr(u8)]
-enum ForwardingPhase {
-    Running,
-    Suspended,
-    InnerOnly,
-}
-
-pub(crate) struct ForwardingStatus {
-    phase: AtomicU8,
-}
-
-impl ForwardingStatus {
-    fn set_phase(&self, phase: ForwardingPhase) {
-        self.phase.store(phase as u8, Ordering::Release);
-    }
-
-    pub(crate) fn allows(&self, inbound: InboundType) -> bool {
-        let phase = self.phase.load(Ordering::Acquire);
-        phase == ForwardingPhase::Running as u8
-            || (phase == ForwardingPhase::InnerOnly as u8 && inbound == InboundType::Inner)
-    }
-}
-
-/// Restores forwarding when a configuration apply succeeds, fails, or is cancelled.
-#[must_use]
-pub struct ForwardingPause<'a>(&'a ForwardingStatus);
-
-impl ForwardingPause<'_> {
-    pub fn allow_internal(&self) {
-        self.0.set_phase(ForwardingPhase::InnerOnly);
-    }
-}
-
-impl Drop for ForwardingPause<'_> {
-    fn drop(&mut self) {
-        self.0.set_phase(ForwardingPhase::Running);
     }
 }
 
@@ -659,35 +623,6 @@ impl Tunnel {
 
     pub fn udp_dispatcher(&self) -> &Arc<UdpDispatcher> {
         self.udp_dispatcher.get_or_init(Arc::default)
-    }
-
-    fn forwarding_status(&self) -> &Arc<ForwardingStatus> {
-        self.forwarding.get_or_init(|| {
-            Arc::new(ForwardingStatus {
-                phase: AtomicU8::new(ForwardingPhase::Running as u8),
-            })
-        })
-    }
-
-    pub(crate) fn shared_forwarding_status(&self) -> Arc<ForwardingStatus> {
-        self.forwarding_status().clone()
-    }
-
-    pub fn inherit_forwarding_status(&self, previous: &Self) {
-        let _ = self.forwarding.set(previous.shared_forwarding_status());
-    }
-
-    pub fn suspend_forwarding(&self) -> ForwardingPause<'_> {
-        let status = self.forwarding_status();
-        status.set_phase(ForwardingPhase::Suspended);
-        ForwardingPause(status)
-    }
-
-    #[must_use]
-    pub fn allows_inbound(&self, inbound: InboundType) -> bool {
-        self.forwarding
-            .get()
-            .is_none_or(|status| status.allows(inbound))
     }
 
     /// Returns the timestamp of the first existing database in Geo update order.
@@ -1685,8 +1620,11 @@ impl Tunnel {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        self.handle_tcp_inner(InboundStream::Dyn(&mut inbound), metadata)
-            .await
+        self.forward_inbound(metadata.inbound_type, async move {
+            self.handle_tcp_inner(InboundStream::Dyn(&mut inbound), metadata)
+                .await
+        })
+        .await
     }
 
     /// Handles an accepted raw [`TcpStream`], enabling zero-copy kernel `splice(2)` when
@@ -1696,8 +1634,11 @@ impl Tunnel {
         inbound: TcpStream,
         metadata: Metadata,
     ) -> io::Result<()> {
-        self.handle_tcp_inner(InboundStream::Tcp(inbound), metadata)
-            .await
+        self.forward_inbound(
+            metadata.inbound_type,
+            self.handle_tcp_inner(InboundStream::Tcp(inbound), metadata),
+        )
+        .await
     }
 
     async fn handle_tcp_inner(
@@ -1713,6 +1654,7 @@ impl Tunnel {
         {
             return enrollment::serve(inbound, enrollment::Registry::shared(), *key).await;
         }
+        #[cfg(not(feature = "embed"))]
         if !self.allows_inbound(metadata.inbound_type) {
             return Ok(());
         }

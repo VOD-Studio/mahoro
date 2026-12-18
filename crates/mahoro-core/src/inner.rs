@@ -123,8 +123,16 @@ pub fn relay_tcp(tunnel: &Arc<Tunnel>, metadata: Metadata) -> DuplexStream {
 
 fn tcp_relay(tunnel: Arc<Tunnel>, metadata: Metadata) -> (DuplexStream, impl Future<Output = ()>) {
     let (client, inbound) = tokio::io::duplex(32 * 1024);
+    #[cfg(feature = "embed")]
+    let generation = tunnel.admit_forwarding(metadata.inbound_type);
     let relay = async move {
-        let _ = tunnel.handle_tcp(inbound, metadata).await;
+        let work = tunnel.handle_tcp(inbound, metadata);
+        #[cfg(feature = "embed")]
+        if let Some(generation) = generation {
+            let _ = generation.run(work).await;
+        }
+        #[cfg(not(feature = "embed"))]
+        let _ = work.await;
     };
     (client, relay)
 }
