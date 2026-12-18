@@ -53,12 +53,16 @@ pub use diagnostic::{format_without_arguments as format_diagnostic, quote as quo
 pub use global_shadowsocks::GlobalShadowsocksConfig;
 pub use global_vmess::GlobalVmessConfig;
 pub use mitm::{
-    DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE, HTTP_ENGINE_DISABLED_ERROR, MAP_LOCAL_DISABLED_ERROR,
-    MITM_DISABLED_ERROR, MITM_ENABLED, REWRITE_DISABLED_ERROR, RawHttpEngine, RawMapLocalRule,
-    RawMitm, RawRewriteRule,
+    CAPTURE_DISABLED_ERROR, DEFAULT_CONFIG_CAPTURE_MAX_BODY_SIZE,
+    DEFAULT_CONFIG_CAPTURE_MAX_ENTRIES, DEFAULT_CONFIG_CAPTURE_MAX_MEMORY,
+    DEFAULT_CONFIG_CAPTURE_MAX_WS_FRAMES, DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE,
+    HTTP_ENGINE_DISABLED_ERROR, MAP_LOCAL_DISABLED_ERROR, MITM_DISABLED_ERROR, MITM_ENABLED,
+    REWRITE_DISABLED_ERROR, RawCapture, RawHttpEngine, RawMapLocalRule, RawMitm, RawRewriteRule,
 };
 #[cfg(feature = "mitm")]
-pub use mitm::{ValidatedHttpEngine, ValidatedMitm, compile_mitm_rules};
+pub use mitm::{
+    ValidatedCapture, ValidatedHttpEngine, ValidatedMitm, compile_mitm_rules, validate_capture,
+};
 pub use named_hysteria2::{Hysteria2Masquerade, Hysteria2RealmOptions, NamedHysteria2};
 pub use named_mieru::NamedMieru;
 pub use named_proxy::{
@@ -260,6 +264,8 @@ pub struct RawConfig {
     pub rewrite: Vec<RawRewriteRule>,
     #[serde(deserialize_with = "null_default")]
     pub map_local: Vec<RawMapLocalRule>,
+    #[serde(deserialize_with = "null_default")]
+    pub capture: RawCapture,
     pub clash_for_android: RawClashForAndroid,
 }
 
@@ -335,6 +341,7 @@ impl Default for RawConfig {
             http_engine: RawHttpEngine::default(),
             rewrite: Vec::new(),
             map_local: Vec::new(),
+            capture: RawCapture::default(),
             clash_for_android: RawClashForAndroid::default(),
         }
     }
@@ -1008,6 +1015,9 @@ pub struct ValidatedConfig {
     /// Compiled `rewrite:` and `map-local:` interceptors when any rules are configured.
     #[cfg(feature = "mitm")]
     pub mitm_rules: Option<Arc<crate::mitm::MitmRules>>,
+    /// Validated `capture:` policy when `capture.enable` is true.
+    #[cfg(feature = "mitm")]
+    pub capture: Option<ValidatedCapture>,
 }
 
 impl ValidatedConfig {
@@ -1317,7 +1327,7 @@ pub(crate) fn parse_with_home(
     }
 
     #[cfg(feature = "mitm")]
-    let (mitm, http_engine, mitm_rules) = {
+    let (mitm, http_engine, mitm_rules, capture) = {
         let mitm = mitm::validate_mitm(&raw.mitm, home)?;
         let http_engine = mitm::validate_http_engine(&raw.http_engine)?;
         let default_max_body = http_engine
@@ -1325,10 +1335,17 @@ pub(crate) fn parse_with_home(
             .map_or(DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE, |he| he.max_body_size);
         let mitm_rules =
             mitm::compile_mitm_rules(&raw.rewrite, &raw.map_local, default_max_body, home)?;
-        (mitm, http_engine, mitm_rules)
+        let capture = mitm::validate_capture(&raw.capture)?;
+        (mitm, http_engine, mitm_rules, capture)
     };
     #[cfg(not(feature = "mitm"))]
-    mitm::validate_mitm_without_feature(&raw.mitm, &raw.http_engine, &raw.rewrite, &raw.map_local)?;
+    mitm::validate_mitm_without_feature(
+        &raw.mitm,
+        &raw.http_engine,
+        &raw.rewrite,
+        &raw.map_local,
+        &raw.capture,
+    )?;
 
     Ok(ValidatedConfig {
         raw,
@@ -1346,6 +1363,8 @@ pub(crate) fn parse_with_home(
         http_engine,
         #[cfg(feature = "mitm")]
         mitm_rules,
+        #[cfg(feature = "mitm")]
+        capture,
     })
 }
 

@@ -6,6 +6,7 @@
 pub use http;
 
 pub mod ca;
+pub mod capture;
 pub mod cert;
 pub mod codec;
 pub mod engine;

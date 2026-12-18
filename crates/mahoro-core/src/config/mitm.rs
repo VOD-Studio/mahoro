@@ -13,6 +13,8 @@ use indexmap::IndexMap;
 #[cfg(feature = "mitm")]
 use mahoro_mitm::ca::{PemSource, RootCa};
 #[cfg(feature = "mitm")]
+use mahoro_mitm::capture::CaptureConfig;
+#[cfg(feature = "mitm")]
 use mahoro_mitm::map_local::{MapLocalInterceptor, MapLocalRuleSpec, MapLocalSource};
 #[cfg(feature = "mitm")]
 use mahoro_mitm::matcher::HostPortMatcher;
@@ -50,6 +52,19 @@ pub const REWRITE_DISABLED_ERROR: &str =
 /// Error message returned when `map-local:` rules are loaded without the `mitm` feature.
 pub const MAP_LOCAL_DISABLED_ERROR: &str =
     "map-local is disabled in this build (compile with the `mitm` Cargo feature enabled)";
+
+/// Error message returned when `capture.enable: true` is loaded without the `mitm` feature.
+pub const CAPTURE_DISABLED_ERROR: &str =
+    "capture is disabled in this build (compile with the `mitm` Cargo feature enabled)";
+
+/// Default `capture.max-entries` (1000 entries).
+pub const DEFAULT_CONFIG_CAPTURE_MAX_ENTRIES: usize = 1000;
+/// Default `capture.max-memory` (64 MiB).
+pub const DEFAULT_CONFIG_CAPTURE_MAX_MEMORY: usize = 64 * 1024 * 1024;
+/// Default `capture.max-body-size` (256 KiB).
+pub const DEFAULT_CONFIG_CAPTURE_MAX_BODY_SIZE: usize = 256 * 1024;
+/// Default `capture.max-ws-frames` (256 frames per WebSocket connection).
+pub const DEFAULT_CONFIG_CAPTURE_MAX_WS_FRAMES: usize = 256;
 
 /// Top-level `mitm:` YAML configuration block.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -216,6 +231,81 @@ impl Default for RawMapLocalRule {
             url_prefix: None,
         }
     }
+}
+
+/// Top-level `capture:` YAML configuration block for bounded in-memory traffic capture.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct RawCapture {
+    pub enable: bool,
+    #[serde(default = "default_true")]
+    pub recording: bool,
+    #[serde(default = "default_capture_max_entries")]
+    pub max_entries: usize,
+    #[serde(
+        default = "default_capture_max_memory",
+        deserialize_with = "deserialize_capture_max_memory"
+    )]
+    pub max_memory: usize,
+    #[serde(
+        default = "default_capture_max_body_size",
+        deserialize_with = "deserialize_capture_max_body_size"
+    )]
+    pub max_body_size: usize,
+    #[serde(default = "default_capture_max_ws_frames")]
+    pub max_ws_frames: usize,
+    #[serde(deserialize_with = "null_default")]
+    pub hostname: Vec<String>,
+    #[serde(default = "default_true")]
+    pub include_plaintext: bool,
+    #[serde(deserialize_with = "null_default")]
+    pub redact_headers: Vec<String>,
+}
+
+impl Default for RawCapture {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            recording: true,
+            max_entries: DEFAULT_CONFIG_CAPTURE_MAX_ENTRIES,
+            max_memory: DEFAULT_CONFIG_CAPTURE_MAX_MEMORY,
+            max_body_size: DEFAULT_CONFIG_CAPTURE_MAX_BODY_SIZE,
+            max_ws_frames: DEFAULT_CONFIG_CAPTURE_MAX_WS_FRAMES,
+            hostname: Vec::new(),
+            include_plaintext: true,
+            redact_headers: Vec::new(),
+        }
+    }
+}
+
+fn default_capture_max_entries() -> usize {
+    DEFAULT_CONFIG_CAPTURE_MAX_ENTRIES
+}
+
+fn default_capture_max_memory() -> usize {
+    DEFAULT_CONFIG_CAPTURE_MAX_MEMORY
+}
+
+fn default_capture_max_body_size() -> usize {
+    DEFAULT_CONFIG_CAPTURE_MAX_BODY_SIZE
+}
+
+fn default_capture_max_ws_frames() -> usize {
+    DEFAULT_CONFIG_CAPTURE_MAX_WS_FRAMES
+}
+
+fn deserialize_capture_max_memory<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_byte_size_with_default(deserializer, DEFAULT_CONFIG_CAPTURE_MAX_MEMORY)
+}
+
+fn deserialize_capture_max_body_size<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_byte_size_with_default(deserializer, DEFAULT_CONFIG_CAPTURE_MAX_BODY_SIZE)
 }
 
 fn default_true() -> bool {
@@ -440,7 +530,17 @@ fn deserialize_byte_size<'de, D>(deserializer: D) -> Result<usize, D::Error>
 where
     D: Deserializer<'de>,
 {
-    struct ByteSizeVisitor;
+    deserialize_byte_size_with_default(deserializer, DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE)
+}
+
+fn deserialize_byte_size_with_default<'de, D>(
+    deserializer: D,
+    default_value: usize,
+) -> Result<usize, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct ByteSizeVisitor(usize);
 
     impl Visitor<'_> for ByteSizeVisitor {
         type Value = usize;
@@ -450,11 +550,11 @@ where
         }
 
         fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE)
+            Ok(self.0)
         }
 
         fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE)
+            Ok(self.0)
         }
 
         fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
@@ -473,7 +573,7 @@ where
         }
     }
 
-    deserializer.deserialize_any(ByteSizeVisitor)
+    deserializer.deserialize_any(ByteSizeVisitor(default_value))
 }
 
 fn deserialize_opt_byte_size<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
@@ -543,6 +643,73 @@ pub struct ValidatedHttpEngine {
     pub matcher: Arc<HostPortMatcher>,
     /// Configured default maximum body buffering size in bytes.
     pub max_body_size: usize,
+}
+
+/// Validated, compiled `capture:` configuration ready for runtime attachment.
+#[cfg(feature = "mitm")]
+#[derive(Debug, Clone)]
+pub struct ValidatedCapture {
+    /// Compiled [`CaptureConfig`] for constructing [`mahoro_mitm::capture::CaptureStore`].
+    pub config: CaptureConfig,
+}
+
+/// Validates `capture:` read-only (zero disk writes).
+#[cfg(feature = "mitm")]
+pub fn validate_capture(raw: &RawCapture) -> Result<Option<ValidatedCapture>, ConfigError> {
+    if !raw.enable {
+        return Ok(None);
+    }
+    if raw.max_entries == 0 {
+        return Err(ConfigError::Validation(
+            "capture: max-entries must be greater than 0".to_owned(),
+        ));
+    }
+    if raw.max_memory == 0 {
+        return Err(ConfigError::Validation(
+            "capture: max-memory must be greater than 0".to_owned(),
+        ));
+    }
+    if raw.max_body_size == 0 {
+        return Err(ConfigError::Validation(
+            "capture: max-body-size must be greater than 0".to_owned(),
+        ));
+    }
+    let hostname_matcher = if raw.hostname.is_empty() {
+        None
+    } else {
+        let matcher = HostPortMatcher::new(&raw.hostname, &["*".to_owned()])
+            .map_err(|error| ConfigError::Validation(format!("capture: hostname: {error}")))?;
+        Some(Arc::new(matcher))
+    };
+    let mut redact_headers = Vec::with_capacity(raw.redact_headers.len());
+    for header in &raw.redact_headers {
+        let trimmed = header.trim();
+        if trimmed.is_empty() || trimmed.starts_with(':') {
+            return Err(ConfigError::Validation(format!(
+                "capture: invalid redact-headers entry {header:?}"
+            )));
+        }
+        mahoro_mitm::http::header::HeaderName::from_bytes(trimmed.to_ascii_lowercase().as_bytes())
+            .map_err(|error| {
+                ConfigError::Validation(format!(
+                    "capture: invalid redact-headers entry {header:?}: {error}"
+                ))
+            })?;
+        redact_headers.push(trimmed.to_ascii_lowercase());
+    }
+    Ok(Some(ValidatedCapture {
+        config: CaptureConfig {
+            recording: raw.recording,
+            max_entries: raw.max_entries,
+            max_memory: raw.max_memory,
+            max_body_size: raw.max_body_size,
+            max_ws_frames: raw.max_ws_frames,
+            include_plaintext: raw.include_plaintext,
+            hostname_matcher,
+            redact_headers,
+            ..CaptureConfig::default()
+        },
+    }))
 }
 
 /// Validates `mitm:` without creating or modifying any files on disk.
@@ -915,14 +1082,15 @@ fn compile_map_local_spec(
     })
 }
 
-/// Rejects `mitm.enable`, `http-engine.enable`, `rewrite`, and `map-local` when
-/// compiled without the `mitm` feature (`low-memory` builds).
+/// Rejects `mitm.enable`, `http-engine.enable`, `rewrite`, `map-local`, and `capture.enable`
+/// when compiled without the `mitm` feature (`low-memory` builds).
 #[cfg(not(feature = "mitm"))]
 pub(crate) fn validate_mitm_without_feature(
     mitm: &RawMitm,
     http_engine: &RawHttpEngine,
     rewrite: &[RawRewriteRule],
     map_local: &[RawMapLocalRule],
+    capture: &RawCapture,
 ) -> Result<(), ConfigError> {
     if mitm.enable {
         return Err(ConfigError::Validation(MITM_DISABLED_ERROR.to_owned()));
@@ -937,6 +1105,9 @@ pub(crate) fn validate_mitm_without_feature(
     }
     if !map_local.is_empty() {
         return Err(ConfigError::Validation(MAP_LOCAL_DISABLED_ERROR.to_owned()));
+    }
+    if capture.enable {
+        return Err(ConfigError::Validation(CAPTURE_DISABLED_ERROR.to_owned()));
     }
     Ok(())
 }

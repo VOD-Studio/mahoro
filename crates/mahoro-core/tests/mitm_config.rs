@@ -202,6 +202,9 @@ fn m2_blocks_are_rejected_without_mitm_feature() {
     )
     .unwrap_err();
     assert!(err.to_string().contains("map-local is disabled"), "{err}");
+
+    let err = parse_and_validate(b"capture:\n  enable: true\n").unwrap_err();
+    assert!(err.to_string().contains("capture is disabled"), "{err}");
 }
 
 #[cfg(feature = "mitm")]
@@ -313,5 +316,53 @@ map-local:
             home.path()
         )
         .is_err()
+    );
+}
+
+#[cfg(feature = "mitm")]
+#[test]
+fn capture_config_validates_human_sizes_and_rejects_invalid_values() {
+    let home = tempfile::tempdir().unwrap();
+    let yaml = br#"
+capture:
+  enable: true
+  recording: false
+  max-entries: 500
+  max-memory: "64MB"
+  max-body-size: "128KB"
+  max-ws-frames: 64
+  hostname:
+    - "*.example.com"
+    - "-secret.example.com"
+  include-plaintext: false
+  redact-headers:
+    - Authorization
+    - X-Secret
+"#;
+    let validated = parse_and_validate_at(yaml, home.path()).expect("valid capture config");
+    let cap = validated.capture.expect("validated capture");
+    assert!(!cap.config.recording);
+    assert_eq!(cap.config.max_entries, 500);
+    assert_eq!(cap.config.max_memory, 64 * 1024 * 1024);
+    assert_eq!(cap.config.max_body_size, 128 * 1024);
+    assert_eq!(cap.config.max_ws_frames, 64);
+    assert!(!cap.config.include_plaintext);
+    assert_eq!(cap.config.redact_headers, vec!["authorization", "x-secret"]);
+    let matcher = cap.config.hostname_matcher.expect("hostname matcher");
+    assert!(matcher.matches("api.example.com", 443));
+    assert!(!matcher.matches("secret.example.com", 443));
+    assert_eq!(
+        std::fs::read_dir(home.path()).unwrap().count(),
+        0,
+        "validation must have zero disk side effects"
+    );
+
+    // Zero limits and invalid header names are rejected.
+    assert!(parse_and_validate(b"capture:\n  enable: true\n  max-entries: 0\n").is_err());
+    assert!(parse_and_validate(b"capture:\n  enable: true\n  max-memory: 0\n").is_err());
+    assert!(parse_and_validate(b"capture:\n  enable: true\n  max-body-size: 0\n").is_err());
+    assert!(
+        parse_and_validate(b"capture:\n  enable: true\n  redact-headers: [\":authority\"]\n")
+            .is_err()
     );
 }
