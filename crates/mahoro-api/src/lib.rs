@@ -840,7 +840,14 @@ mod tests {
             .unwrap();
         let parsed: Value = serde_json::from_slice(&body).unwrap();
         let obj = parsed.as_object().unwrap();
-        for key in ["mitm", "http-engine", "rewrite", "map-local", "capture"] {
+        for key in [
+            "mitm",
+            "http-engine",
+            "rewrite",
+            "map-local",
+            "capture",
+            "scripts",
+        ] {
             assert!(obj.get(key).is_none(), "unexpected {key} in /configs");
         }
     }

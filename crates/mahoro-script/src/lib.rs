@@ -5,6 +5,7 @@
 //! network worker threads with hard wall-clock timeouts, heap memory caps, concurrency
 //! bounds, and Surge/Loon/Stash/QX-compatible host primitives.
 
+pub mod interceptor;
 pub mod quickjs;
 
 use std::collections::BTreeMap;

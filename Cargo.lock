@@ -4661,9 +4661,16 @@ name = "mahoro-script"
 version = "1.19.35"
 dependencies = [
  "bytes",
+ "flate2",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "mahoro-mitm",
  "rquickjs",
  "serde",
+ "serde_json",
  "tokio",
 ]
 

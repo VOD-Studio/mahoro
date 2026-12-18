@@ -58,11 +58,14 @@ pub use mitm::{
     DEFAULT_CONFIG_CAPTURE_MAX_WS_FRAMES, DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE,
     HTTP_ENGINE_DISABLED_ERROR, MAP_LOCAL_DISABLED_ERROR, MITM_DISABLED_ERROR, MITM_ENABLED,
     REWRITE_DISABLED_ERROR, RawCapture, RawHttpEngine, RawMapLocalRule, RawMitm, RawRewriteRule,
+    RawScriptRule, SCRIPTS_DISABLED_ERROR,
 };
 #[cfg(feature = "mitm")]
 pub use mitm::{
     ValidatedCapture, ValidatedHttpEngine, ValidatedMitm, compile_mitm_rules, validate_capture,
 };
+#[cfg(feature = "mitm-script")]
+pub use mitm::{ValidatedScriptRule, ValidatedScriptSource, validate_scripts};
 pub use named_hysteria2::{Hysteria2Masquerade, Hysteria2RealmOptions, NamedHysteria2};
 pub use named_mieru::NamedMieru;
 pub use named_proxy::{
@@ -266,6 +269,8 @@ pub struct RawConfig {
     pub map_local: Vec<RawMapLocalRule>,
     #[serde(deserialize_with = "null_default")]
     pub capture: RawCapture,
+    #[serde(deserialize_with = "null_default")]
+    pub scripts: Vec<RawScriptRule>,
     pub clash_for_android: RawClashForAndroid,
 }
 
@@ -342,6 +347,7 @@ impl Default for RawConfig {
             rewrite: Vec::new(),
             map_local: Vec::new(),
             capture: RawCapture::default(),
+            scripts: Vec::new(),
             clash_for_android: RawClashForAndroid::default(),
         }
     }
@@ -1018,6 +1024,9 @@ pub struct ValidatedConfig {
     /// Validated `capture:` policy when `capture.enable` is true.
     #[cfg(feature = "mitm")]
     pub capture: Option<ValidatedCapture>,
+    /// Validated `scripts:` definitions when configured.
+    #[cfg(feature = "mitm-script")]
+    pub scripts: Vec<ValidatedScriptRule>,
 }
 
 impl ValidatedConfig {
@@ -1347,6 +1356,11 @@ pub(crate) fn parse_with_home(
         &raw.capture,
     )?;
 
+    #[cfg(feature = "mitm-script")]
+    let scripts = mitm::validate_scripts(&raw.scripts, home)?;
+    #[cfg(not(feature = "mitm-script"))]
+    mitm::validate_scripts_without_feature(&raw.scripts)?;
+
     Ok(ValidatedConfig {
         raw,
         proxy_groups,
@@ -1365,6 +1379,8 @@ pub(crate) fn parse_with_home(
         mitm_rules,
         #[cfg(feature = "mitm")]
         capture,
+        #[cfg(feature = "mitm-script")]
+        scripts,
     })
 }
 

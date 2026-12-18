@@ -57,6 +57,10 @@ pub const MAP_LOCAL_DISABLED_ERROR: &str =
 pub const CAPTURE_DISABLED_ERROR: &str =
     "capture is disabled in this build (compile with the `mitm` Cargo feature enabled)";
 
+/// Error message returned when `scripts:` rules are loaded without the `mitm-script` feature.
+pub const SCRIPTS_DISABLED_ERROR: &str =
+    "scripts are disabled in this build (compile with the `mitm-script` Cargo feature enabled)";
+
 /// Default `capture.max-entries` (1000 entries).
 pub const DEFAULT_CONFIG_CAPTURE_MAX_ENTRIES: usize = 1000;
 /// Default `capture.max-memory` (64 MiB).
@@ -274,6 +278,55 @@ impl Default for RawCapture {
             hostname: Vec::new(),
             include_plaintext: true,
             redact_headers: Vec::new(),
+        }
+    }
+}
+
+/// Single entry inside top-level `scripts:` YAML list (M4).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct RawScriptRule {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub script_type: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(rename = "match")]
+    pub url_match: String,
+    pub cron: Option<String>,
+    pub event: Option<String>,
+    pub script_path: Option<String>,
+    pub code: Option<String>,
+    pub sha256: Option<String>,
+    pub compat: Option<String>,
+    pub argument: String,
+    pub timeout_ms: Option<u64>,
+    pub timeout: Option<f64>,
+    pub requires_body: bool,
+    #[serde(default, deserialize_with = "deserialize_opt_byte_size")]
+    pub max_size: Option<usize>,
+    pub binary_body_mode: bool,
+}
+
+impl Default for RawScriptRule {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            script_type: String::new(),
+            enabled: true,
+            url_match: String::new(),
+            cron: None,
+            event: None,
+            script_path: None,
+            code: None,
+            sha256: None,
+            compat: None,
+            argument: String::new(),
+            timeout_ms: None,
+            timeout: None,
+            requires_body: false,
+            max_size: None,
+            binary_body_mode: false,
         }
     }
 }
@@ -1080,6 +1133,289 @@ fn compile_map_local_spec(
             .collect(),
         source,
     })
+}
+
+/// Validated script source after read-only `-t` validation (never fetches remote URLs).
+#[cfg(feature = "mitm-script")]
+#[derive(Debug, Clone)]
+pub enum ValidatedScriptSource {
+    /// Inline or local-file JavaScript source already read and validated.
+    Ready { source_label: String, code: String },
+    /// Remote HTTP(S) script URL validated offline; fetched only during live startup/reload.
+    Remote { url: String, sha256: Option<String> },
+}
+
+/// Validated `scripts:` entry ready for runtime attachment.
+#[cfg(feature = "mitm-script")]
+#[derive(Debug, Clone)]
+pub struct ValidatedScriptRule {
+    pub name: String,
+    pub kind: mahoro_script::interceptor::ScriptKind,
+    pub enabled: bool,
+    pub url_pattern: String,
+    pub cron_expr: Option<String>,
+    pub event_name: Option<String>,
+    pub source: ValidatedScriptSource,
+    pub compat: mahoro_script::ScriptCompat,
+    pub argument: String,
+    pub timeout: std::time::Duration,
+    pub requires_body: bool,
+    pub max_size: usize,
+    pub binary_body_mode: bool,
+}
+
+/// Validates `scripts:` read-only without network fetches or disk writes (`mahoro -t` safe).
+#[cfg(feature = "mitm-script")]
+pub fn validate_scripts(
+    raw_scripts: &[RawScriptRule],
+    home: Option<&Path>,
+) -> Result<Vec<ValidatedScriptRule>, ConfigError> {
+    use std::time::Duration;
+
+    use mahoro_mitm::rewrite::CompiledRegex;
+    use mahoro_script::interceptor::{DEFAULT_SCRIPT_MAX_BODY_SIZE, ScriptKind};
+    use mahoro_script::{
+        DEFAULT_CRON_SCRIPT_TIMEOUT_MS, DEFAULT_HTTP_SCRIPT_TIMEOUT_MS, MAX_SCRIPT_TIMEOUT_MS,
+        ScriptCompat,
+    };
+
+    if raw_scripts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let base = home.unwrap_or_else(|| Path::new("."));
+    let mut seen_names = HashSet::with_capacity(raw_scripts.len());
+    let mut out = Vec::with_capacity(raw_scripts.len());
+
+    for (idx, raw) in raw_scripts.iter().enumerate() {
+        let label = format!("scripts[{idx}]");
+        let name = raw.name.trim();
+        if name.is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "{label}: missing required `name`"
+            )));
+        }
+        if !seen_names.insert(name.to_owned()) {
+            return Err(ConfigError::Validation(format!(
+                "{label}: duplicate script name {name:?}"
+            )));
+        }
+
+        let kind = match raw.script_type.trim().to_ascii_lowercase().as_str() {
+            "http-request" => ScriptKind::HttpRequest,
+            "http-response" => ScriptKind::HttpResponse,
+            "cron" => ScriptKind::Cron,
+            "event" => ScriptKind::Event,
+            "" => {
+                return Err(ConfigError::Validation(format!(
+                    "{label} ({name}): missing required `type`"
+                )));
+            }
+            other => {
+                return Err(ConfigError::Validation(format!(
+                    "{label} ({name}): unsupported script type {other:?} (expected http-request, http-response, cron, or event)"
+                )));
+            }
+        };
+
+        let url_pattern = raw.url_match.trim().to_owned();
+        if matches!(kind, ScriptKind::HttpRequest | ScriptKind::HttpResponse) {
+            if url_pattern.is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "{label} ({name}): HTTP script requires `match` URL regex"
+                )));
+            }
+            CompiledRegex::compile(&url_pattern)
+                .map_err(|e| ConfigError::Validation(format!("{label} ({name}): {e}")))?;
+        }
+
+        let cron_expr = if kind == ScriptKind::Cron {
+            let expr = raw
+                .cron
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ConfigError::Validation(format!(
+                        "{label} ({name}): cron script requires `cron` expression"
+                    ))
+                })?;
+            Some(expr.to_owned())
+        } else {
+            None
+        };
+
+        let event_name = if kind == ScriptKind::Event {
+            let ev = raw
+                .event
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ConfigError::Validation(format!(
+                        "{label} ({name}): event script requires `event` (startup, config-reloaded, or network-changed)"
+                    ))
+                })?
+                .to_ascii_lowercase();
+            if !matches!(
+                ev.as_str(),
+                "startup" | "config-reloaded" | "network-changed"
+            ) {
+                return Err(ConfigError::Validation(format!(
+                    "{label} ({name}): unsupported event {ev:?}"
+                )));
+            }
+            Some(ev)
+        } else {
+            None
+        };
+
+        let compat = match raw
+            .compat
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => ScriptCompat::Standard,
+            Some(v) if v.eq_ignore_ascii_case("standard") || v.eq_ignore_ascii_case("surge") => {
+                ScriptCompat::Standard
+            }
+            Some(v) if v.eq_ignore_ascii_case("qx") || v.eq_ignore_ascii_case("quantumult-x") => {
+                ScriptCompat::Qx
+            }
+            Some(other) => {
+                return Err(ConfigError::Validation(format!(
+                    "{label} ({name}): unsupported compat mode {other:?}"
+                )));
+            }
+        };
+
+        let sha256 = match raw
+            .sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => None,
+            Some(hex_str) => {
+                let normalized = hex_str.to_ascii_lowercase();
+                if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(ConfigError::Validation(format!(
+                        "{label} ({name}): invalid sha256 pin {hex_str:?}: expected 64 hex characters"
+                    )));
+                }
+                Some(normalized)
+            }
+        };
+
+        let has_code = raw.code.is_some();
+        let has_path = raw
+            .script_path
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_code == has_path {
+            return Err(ConfigError::Validation(format!(
+                "{label} ({name}): must specify exactly one of `code` or `script-path`"
+            )));
+        }
+
+        let source = if let Some(code) = &raw.code {
+            ValidatedScriptSource::Ready {
+                source_label: "inline".to_owned(),
+                code: code.clone(),
+            }
+        } else {
+            let path_str = raw.script_path.as_deref().unwrap().trim();
+            if path_str.starts_with("http://") || path_str.starts_with("https://") {
+                url::Url::parse(path_str).map_err(|e| {
+                    ConfigError::Validation(format!(
+                        "{label} ({name}): invalid remote script-path URL {path_str:?}: {e}"
+                    ))
+                })?;
+                ValidatedScriptSource::Remote {
+                    url: path_str.to_owned(),
+                    sha256,
+                }
+            } else {
+                let p = Path::new(path_str);
+                let resolved = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    base.join(p)
+                };
+                let code = std::fs::read_to_string(&resolved).map_err(|e| {
+                    ConfigError::Validation(format!(
+                        "{label} ({name}): failed to read script-path {}: {e}",
+                        resolved.display()
+                    ))
+                })?;
+                ValidatedScriptSource::Ready {
+                    source_label: resolved.display().to_string(),
+                    code,
+                }
+            }
+        };
+
+        let default_ms = match kind {
+            ScriptKind::HttpRequest | ScriptKind::HttpResponse => DEFAULT_HTTP_SCRIPT_TIMEOUT_MS,
+            ScriptKind::Cron | ScriptKind::Event => DEFAULT_CRON_SCRIPT_TIMEOUT_MS,
+        };
+        let timeout_ms = if let Some(ms) = raw.timeout_ms {
+            if ms == 0 {
+                return Err(ConfigError::Validation(format!(
+                    "{label} ({name}): timeout-ms must be greater than 0"
+                )));
+            }
+            ms.min(MAX_SCRIPT_TIMEOUT_MS)
+        } else if let Some(secs) = raw.timeout {
+            if !secs.is_finite() || secs <= 0.0 {
+                return Err(ConfigError::Validation(format!(
+                    "{label} ({name}): timeout must be a positive number of seconds"
+                )));
+            }
+            ((secs * 1000.0) as u64).clamp(1, MAX_SCRIPT_TIMEOUT_MS)
+        } else {
+            default_ms
+        };
+
+        let max_size = match raw.max_size {
+            Some(0) => {
+                return Err(ConfigError::Validation(format!(
+                    "{label} ({name}): max-size must be greater than 0"
+                )));
+            }
+            Some(n) => n,
+            None => DEFAULT_SCRIPT_MAX_BODY_SIZE,
+        };
+
+        out.push(ValidatedScriptRule {
+            name: name.to_owned(),
+            kind,
+            enabled: raw.enabled,
+            url_pattern,
+            cron_expr,
+            event_name,
+            source,
+            compat,
+            argument: raw.argument.clone(),
+            timeout: Duration::from_millis(timeout_ms),
+            requires_body: raw.requires_body,
+            max_size,
+            binary_body_mode: raw.binary_body_mode,
+        });
+    }
+
+    Ok(out)
+}
+
+/// Rejects `scripts:` when compiled without the `mitm-script` feature.
+#[cfg(not(feature = "mitm-script"))]
+pub(crate) fn validate_scripts_without_feature(
+    raw_scripts: &[RawScriptRule],
+) -> Result<(), ConfigError> {
+    if !raw_scripts.is_empty() {
+        return Err(ConfigError::Validation(SCRIPTS_DISABLED_ERROR.to_owned()));
+    }
+    Ok(())
 }
 
 /// Rejects `mitm.enable`, `http-engine.enable`, `rewrite`, `map-local`, and `capture.enable`

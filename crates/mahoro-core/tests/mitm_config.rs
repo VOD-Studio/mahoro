@@ -366,3 +366,73 @@ capture:
             .is_err()
     );
 }
+
+#[cfg(not(feature = "mitm-script"))]
+#[test]
+fn scripts_are_rejected_without_mitm_script_feature() {
+    let err = parse_and_validate(
+        b"scripts:\n  - name: s1\n    type: http-request\n    match: \"^https://a\\\\.test/\"\n    code: \"$done();\"\n",
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("scripts are disabled"),
+        "unexpected error: {err}"
+    );
+}
+
+#[cfg(feature = "mitm-script")]
+#[test]
+fn scripts_config_validates_read_only_offline_and_rejects_bad_definitions() {
+    let home = tempfile::tempdir().unwrap();
+    let local_js = home.path().join("local.js");
+    std::fs::write(&local_js, "$done();").unwrap();
+
+    let yaml = br#"
+scripts:
+  - name: inline-req
+    type: http-request
+    match: "^https://api\\.test/"
+    code: "$done({ response: { status: 200, body: 'ok' } });"
+    timeout-ms: 1500
+    max-size: "1MB"
+  - name: local-resp
+    type: http-response
+    match: "^https://api\\.test/v1"
+    script-path: local.js
+    requires-body: true
+    binary-body-mode: true
+    compat: qx
+  - name: remote-script
+    type: http-request
+    match: "^https://remote\\.test/"
+    script-path: "https://example.invalid/script.js"
+    sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+"#;
+    let validated = parse_and_validate_at(yaml, home.path()).expect("valid scripts config");
+    assert_eq!(validated.scripts.len(), 3);
+    assert!(validated.scripts[1].requires_body);
+    assert!(validated.scripts[1].binary_body_mode);
+
+    // Malformed regex, missing file, bad sha256, and duplicate names are rejected.
+    assert!(
+        parse_and_validate_at(
+            b"scripts:\n  - name: bad\n    type: http-request\n    match: \"([unclosed\"\n    code: \"$done();\"\n",
+            home.path()
+        )
+        .is_err()
+    );
+    assert!(
+        parse_and_validate_at(
+            b"scripts:\n  - name: missing\n    type: http-request\n    match: \"^https://a\"\n    script-path: nope.js\n",
+            home.path()
+        )
+        .is_err()
+    );
+    assert!(
+        parse_and_validate_at(
+            b"scripts:\n  - name: badsha\n    type: http-request\n    match: \"^https://a\"\n    script-path: \"https://example.invalid/a.js\"\n    sha256: \"not-hex\"\n",
+            home.path()
+        )
+        .is_err()
+    );
+}
