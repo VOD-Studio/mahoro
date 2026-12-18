@@ -203,6 +203,8 @@ pub struct Tunnel {
     enrollment_routes: HashMap<String, (String, [u8; 32])>,
     #[cfg(feature = "mitm")]
     mitm: RwLock<Option<Arc<crate::mitm::MitmRuntime>>>,
+    #[cfg(feature = "mitm")]
+    http_engine: RwLock<Option<Arc<crate::mitm::HttpEngineRuntime>>>,
 }
 
 enum TunnelContinuity<'a> {
@@ -309,6 +311,8 @@ impl Tunnel {
             enrollment_routes: HashMap::new(),
             #[cfg(feature = "mitm")]
             mitm: RwLock::new(None),
+            #[cfg(feature = "mitm")]
+            http_engine: RwLock::new(None),
         }
     }
 
@@ -1665,6 +1669,15 @@ impl Tunnel {
             && metadata
                 .dst_ip
                 .is_some_and(|ip| self.resolver.is_fakeip(ip));
+        #[cfg(feature = "mitm")]
+        let (mut sniffed_prefix, sniffed) = if self.sniffer_enabled.load(Ordering::Acquire) {
+            self.sniffer
+                .sniff_tcp(&mut inbound, &mut metadata, self.geo.as_deref())
+                .await
+        } else {
+            (None, false)
+        };
+        #[cfg(not(feature = "mitm"))]
         let (sniffed_prefix, sniffed) = if self.sniffer_enabled.load(Ordering::Acquire) {
             self.sniffer
                 .sniff_tcp(&mut inbound, &mut metadata, self.geo.as_deref())
@@ -1693,6 +1706,23 @@ impl Tunnel {
                 sniffed_prefix.unwrap_or_default(),
             )
             .await;
+        }
+
+        #[cfg(feature = "mitm")]
+        if !metadata.skip_mitm
+            && let Some(http_rt) = self.http_engine_runtime()
+            && http_rt.should_intercept(metadata.rule_host(), metadata.dst_ip, metadata.dst_port)
+        {
+            match peek_plaintext_http1(&mut inbound, sniffed_prefix.take().unwrap_or_default())
+                .await
+            {
+                PlaintextPeek::Http1(prefix) => {
+                    return handle_tcp_http_engine(http_rt, inbound, metadata, prefix).await;
+                }
+                PlaintextPeek::Passthrough(prefix) => {
+                    sniffed_prefix = (!prefix.is_empty()).then_some(prefix);
+                }
+            }
         }
 
         let (send_payload, mut prefetched) = oneshot::channel::<Vec<u8>>();
@@ -1877,6 +1907,25 @@ impl Tunnel {
             .clone()
     }
 
+    /// Attaches or clears the active plaintext HTTP Engine runtime (`http-engine:`) on this tunnel.
+    #[cfg(feature = "mitm")]
+    pub fn set_http_engine_runtime(&self, runtime: Option<Arc<crate::mitm::HttpEngineRuntime>>) {
+        *self
+            .http_engine
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = runtime;
+    }
+
+    /// Returns a cloned handle to the active plaintext HTTP Engine runtime, if enabled.
+    #[cfg(feature = "mitm")]
+    #[must_use]
+    pub fn http_engine_runtime(&self) -> Option<Arc<crate::mitm::HttpEngineRuntime>> {
+        self.http_engine
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Routes and dials an upstream TCP connection on behalf of the MITM HTTP Engine.
     ///
     /// Always tags `metadata.skip_mitm = true` so the upstream connection never recursively
@@ -1999,6 +2048,113 @@ async fn handle_tcp_mitm(
             };
             tokio::select! {
                 res = mitm_and_drain => res,
+                () = async {
+                    let _ = tokio::io::copy(&mut in_read, &mut br_write).await;
+                    let _ = br_write.shutdown().await;
+                    std::future::pending::<()>().await;
+                } => unreachable!(),
+            }
+        }
+    };
+    result.map_err(io::Error::other)
+}
+
+#[cfg(feature = "mitm")]
+enum PlaintextPeek {
+    Http1(Vec<u8>),
+    Passthrough(Vec<u8>),
+}
+
+#[cfg(feature = "mitm")]
+async fn peek_plaintext_http1(
+    inbound: &mut InboundStream<'_>,
+    mut prefix: Vec<u8>,
+) -> PlaintextPeek {
+    use mahoro_mitm::engine::{
+        Http1PrefixMatch, MAX_HTTP1_METHOD_PREFIX_LEN, classify_http1_prefix,
+    };
+
+    let mut scratch = [0u8; 64];
+    loop {
+        match classify_http1_prefix(&prefix) {
+            Http1PrefixMatch::Match => return PlaintextPeek::Http1(prefix),
+            Http1PrefixMatch::NotHttp1 => return PlaintextPeek::Passthrough(prefix),
+            Http1PrefixMatch::NeedMore => {
+                if prefix.len() >= MAX_HTTP1_METHOD_PREFIX_LEN {
+                    return PlaintextPeek::Passthrough(prefix);
+                }
+                match tokio::time::timeout(FIRST_PAYLOAD_TIMEOUT, inbound.read(&mut scratch)).await
+                {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return PlaintextPeek::Passthrough(prefix),
+                    Ok(Ok(n)) => prefix.extend_from_slice(&scratch[..n]),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "mitm")]
+async fn handle_tcp_http_engine(
+    runtime: Arc<crate::mitm::HttpEngineRuntime>,
+    inbound: InboundStream<'_>,
+    metadata: Metadata,
+    prefix: Vec<u8>,
+) -> io::Result<()> {
+    let target_host = if !metadata.host.is_empty() {
+        metadata.host.clone()
+    } else {
+        metadata.sniff_host.clone()
+    };
+    let ctx = mahoro_mitm::http_engine::ConnectionContext {
+        connection_id: runtime.next_connection_id(),
+        client_addr: metadata
+            .src_ip
+            .map(|ip| SocketAddr::new(ip, metadata.src_port)),
+        target_host,
+        dst_ip: metadata.dst_ip,
+        target_port: metadata.dst_port,
+        is_tls: false,
+        sni: None,
+    };
+    let result = match inbound {
+        InboundStream::Tcp(tcp) => {
+            if prefix.is_empty() {
+                runtime.http_engine.serve_http1(tcp, ctx).await
+            } else {
+                runtime
+                    .http_engine
+                    .serve_http1(mahoro_mitm::engine::PrefixedStream::new(prefix, tcp), ctx)
+                    .await
+            }
+        }
+        InboundStream::Dyn(stream) => {
+            let (http_io, bridge_io) = tokio::io::duplex(64 * 1024);
+            let (mut in_read, mut in_write) = tokio::io::split(stream);
+            let (mut br_read, mut br_write) = tokio::io::split(bridge_io);
+            let serve_and_drain = async {
+                let (res, ()) = tokio::join!(
+                    async move {
+                        if prefix.is_empty() {
+                            runtime.http_engine.serve_http1(http_io, ctx).await
+                        } else {
+                            runtime
+                                .http_engine
+                                .serve_http1(
+                                    mahoro_mitm::engine::PrefixedStream::new(prefix, http_io),
+                                    ctx,
+                                )
+                                .await
+                        }
+                    },
+                    async {
+                        let _ = tokio::io::copy(&mut br_read, &mut in_write).await;
+                        let _ = in_write.shutdown().await;
+                    },
+                );
+                res
+            };
+            tokio::select! {
+                res = serve_and_drain => res,
                 () = async {
                     let _ = tokio::io::copy(&mut in_read, &mut br_write).await;
                     let _ = br_write.shutdown().await;

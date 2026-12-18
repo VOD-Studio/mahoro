@@ -23,6 +23,10 @@ use crate::upstream::UpstreamTarget;
 
 const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
+/// Maximum number of leading bytes needed to classify any standard HTTP/1.x request
+/// method prefix (`"PROPPATCH "`).
+pub const MAX_HTTP1_METHOD_PREFIX_LEN: usize = 10;
+
 /// Standard HTTP/1.x (RFC 9110, RFC 5789, RFC 4918) request method prefixes.
 const HTTP1_METHODS: &[&[u8]] = &[
     b"GET ",
@@ -42,6 +46,36 @@ const HTTP1_METHODS: &[&[u8]] = &[
     b"LOCK ",
     b"UNLOCK ",
 ];
+
+/// Classification of initial plaintext TCP bytes against standard HTTP/1.x request methods.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Http1PrefixMatch {
+    /// Leading bytes begin with a recognized HTTP/1.x method token followed by SP (`0x20`).
+    Match,
+    /// Leading bytes are a valid prefix of at least one HTTP/1.x method; more bytes are needed.
+    NeedMore,
+    /// Leading bytes cannot start a valid HTTP/1.x request (for example raw TLS or binary TCP).
+    NotHttp1,
+}
+
+/// Classifies `prefix` against standard HTTP/1.x request method prefixes.
+#[must_use]
+pub fn classify_http1_prefix(prefix: &[u8]) -> Http1PrefixMatch {
+    let mut need_more = false;
+    for method in HTTP1_METHODS {
+        if prefix.starts_with(method) {
+            return Http1PrefixMatch::Match;
+        }
+        if method.starts_with(prefix) {
+            need_more = true;
+        }
+    }
+    if need_more {
+        Http1PrefixMatch::NeedMore
+    } else {
+        Http1PrefixMatch::NotHttp1
+    }
+}
 
 /// Configuration for [`MitmEngine`].
 #[derive(Clone, Debug, Default)]

@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use mahoro_common::metadata::{InboundType, Metadata, Network};
@@ -84,20 +85,7 @@ impl MitmRuntime {
         interceptor: Arc<dyn Interceptor>,
         pinning_config: PinningConfig,
     ) -> Result<Self, MitmError> {
-        let client_fingerprint = (!raw.mitm.client_fingerprint.trim().is_empty())
-            .then(|| raw.mitm.client_fingerprint.clone());
-        let global_client_fingerprint = (!raw.global_client_fingerprint.trim().is_empty())
-            .then(|| raw.global_client_fingerprint.clone());
-        let upstream_tls = UpstreamTlsConnector::new(
-            UpstreamTlsConfig {
-                skip_cert_verify: raw.mitm.skip_cert_verify,
-                client_fingerprint,
-                global_client_fingerprint,
-                custom_ca_pems: raw.tls.custom_certificates.clone(),
-                ..UpstreamTlsConfig::default()
-            }
-            .with_h2(raw.mitm.h2),
-        )?;
+        let upstream_tls = build_upstream_tls_connector(raw)?;
         let dialer = Arc::new(TunnelUpstreamDialer::new(Arc::downgrade(tunnel)));
         let http_engine = Arc::new(HttpEngine::new(
             dialer,
@@ -173,6 +161,99 @@ impl MitmRuntime {
         self.matcher.matches_target(host, dst_ip, port)
             && !self.is_pinning_bypassed(client_ip, host, dst_ip)
     }
+}
+
+/// Runtime state for opt-in plaintext HTTP Engine interception (`http-engine:`) attached to a [`Tunnel`].
+///
+/// Operates independently of TLS MITM Interception (requiring zero Root CA files on disk when
+/// `mitm.enable` is `false`), while sharing the same [`HttpEngine`], [`Interceptor`], and
+/// [`TunnelUpstreamDialer`] (`skip_mitm = true`) when both are active.
+pub struct HttpEngineRuntime {
+    /// Compiled hostname and port inclusion/exclusion matcher (default port `80`).
+    pub matcher: Arc<HostPortMatcher>,
+    /// Shared decoupled HTTP Engine serving matched plaintext HTTP/1.x streams.
+    pub http_engine: Arc<HttpEngine>,
+    /// Configured default maximum body buffering size in bytes.
+    pub max_body_size: usize,
+    next_conn_id: AtomicU64,
+}
+
+impl fmt::Debug for HttpEngineRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpEngineRuntime")
+            .field("matcher", &self.matcher)
+            .field("http_engine", &self.http_engine)
+            .field("max_body_size", &self.max_body_size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HttpEngineRuntime {
+    /// Builds a standalone [`HttpEngineRuntime`] backed by `tunnel` and `interceptor`,
+    /// requiring no Root CA files on disk.
+    pub fn from_config(
+        raw: &RawConfig,
+        matcher: Arc<HostPortMatcher>,
+        tunnel: &Arc<Tunnel>,
+        interceptor: Arc<dyn Interceptor>,
+        max_body_size: usize,
+    ) -> Result<Self, MitmError> {
+        let upstream_tls = build_upstream_tls_connector(raw)?;
+        let dialer = Arc::new(TunnelUpstreamDialer::new(Arc::downgrade(tunnel)));
+        let http_engine = Arc::new(HttpEngine::new(dialer, Arc::new(upstream_tls), interceptor));
+        Ok(Self::with_shared_engine(
+            matcher,
+            http_engine,
+            max_body_size,
+        ))
+    }
+
+    /// Builds an [`HttpEngineRuntime`] reusing an existing [`HttpEngine`] (for example,
+    /// the instance owned by [`MitmRuntime`] when both TLS MITM and `http-engine` are active).
+    #[must_use]
+    pub fn with_shared_engine(
+        matcher: Arc<HostPortMatcher>,
+        http_engine: Arc<HttpEngine>,
+        max_body_size: usize,
+    ) -> Self {
+        Self {
+            matcher,
+            http_engine,
+            max_body_size,
+            next_conn_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Returns `true` when `(host, dst_ip, port)` matches the plaintext `http-engine:` policy.
+    #[must_use]
+    pub fn should_intercept(&self, host: &str, dst_ip: Option<IpAddr>, port: u16) -> bool {
+        self.matcher.matches_target(host, dst_ip, port)
+    }
+
+    /// Allocates a fresh monotonic connection identifier for a plaintext HTTP Engine stream.
+    #[must_use]
+    pub fn next_connection_id(&self) -> u64 {
+        self.next_conn_id.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+/// Builds the shared [`UpstreamTlsConnector`] from `raw` so both TLS MITM and plaintext
+/// HTTP Engine (`http://` -> `https://` rewrites) honor Mahoro's trust roots and fingerprint policy.
+pub fn build_upstream_tls_connector(raw: &RawConfig) -> Result<UpstreamTlsConnector, MitmError> {
+    let client_fingerprint = (!raw.mitm.client_fingerprint.trim().is_empty())
+        .then(|| raw.mitm.client_fingerprint.clone());
+    let global_client_fingerprint = (!raw.global_client_fingerprint.trim().is_empty())
+        .then(|| raw.global_client_fingerprint.clone());
+    UpstreamTlsConnector::new(
+        UpstreamTlsConfig {
+            skip_cert_verify: raw.mitm.skip_cert_verify,
+            client_fingerprint,
+            global_client_fingerprint,
+            custom_ca_pems: raw.tls.custom_certificates.clone(),
+            ..UpstreamTlsConfig::default()
+        }
+        .with_h2(raw.mitm.h2),
+    )
 }
 
 fn format_pinning_warning(event: &PinningEvent) -> String {
