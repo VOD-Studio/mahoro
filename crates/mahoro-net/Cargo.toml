@@ -12,11 +12,13 @@ authors.workspace = true
 workspace = true
 
 [features]
-android-cmfa = []
+embed = []
+android-cmfa = ["embed"]
 
 [dependencies]
 aes = "0.9"
 aes-gcm = "0.11"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getifs = "0.8"
 hkdf = "0.13"
 httlib-huffman = "0.3.4"

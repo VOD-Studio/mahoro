@@ -323,8 +323,7 @@ impl Overlay {
         }
         let resolved = self
             .resolver
-            .proxy_server()
-            .resolve_real_ip_family(host, IpFamily::V4)
+            .resolve_proxy_host(host, Some(IpFamily::V4))
             .await
             .map_err(io::Error::other)?;
         resolved

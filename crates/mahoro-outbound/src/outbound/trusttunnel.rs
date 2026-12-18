@@ -18,7 +18,7 @@ use mahoro_transport::trusttunnel::quic::Client as QuicClient;
 use mahoro_transport::trusttunnel::{Client, Datagrams, HealthConnector};
 
 use super::{
-    ClientKeyFiles, StreamTls, ech, metadata_to_socks_addr, resolve_target_addrs, wrap_server_tls,
+    ClientKeyFiles, StreamTls, ech, metadata_to_socks_addr, resolve_proxy_addrs, wrap_server_tls,
 };
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
@@ -175,19 +175,13 @@ impl ServerEndpoint {
         let tcp = if let Some(stream) = ctx.dial_via_proxy(&self.server, self.port).await? {
             stream
         } else {
-            let resolver = ctx.resolver.proxy_server();
-            let targets = if let Some(family) = self.preference.only() {
-                resolver
-                    .resolve_real_ip_family(&self.server, family)
-                    .await
-                    .map_err(io::Error::other)?
-                    .ips
-                    .into_iter()
-                    .map(|address| SocketAddr::new(address.to_canonical(), self.port))
-                    .collect()
-            } else {
-                resolve_target_addrs(&self.server, None, self.port, resolver).await?
-            };
+            let targets = resolve_proxy_addrs(
+                &self.server,
+                self.port,
+                self.preference.only(),
+                &ctx.resolver,
+            )
+            .await?;
             let mut options = ctx.dialer.default_options().clone();
             options.interface_name = self.interface.clone().or(options.interface_name);
             options.routing_mark = self.routing_mark.or(options.routing_mark);

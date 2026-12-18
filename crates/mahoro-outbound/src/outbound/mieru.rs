@@ -249,12 +249,11 @@ impl Mieru {
         {
             return Ok(Connection::Stream(stream));
         }
-        let resolver = ctx.resolver.proxy_server();
-        let resolved = match self.preference.only() {
-            Some(family) => resolver.resolve_real_ip_family(&self.server, family).await,
-            None => resolver.resolve_real_ip(&self.server).await,
-        }
-        .map_err(io::Error::other)?;
+        let resolved = ctx
+            .resolver
+            .resolve_proxy_host(&self.server, self.preference.only())
+            .await
+            .map_err(io::Error::other)?;
         let mut options = ctx.dialer.default_options().clone();
         options.interface_name = self.interface.clone().or(options.interface_name);
         options.routing_mark = self.routing_mark.or(options.routing_mark);

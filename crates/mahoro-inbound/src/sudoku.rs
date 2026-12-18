@@ -221,9 +221,12 @@ impl SudokuService {
             let tunnel = current_tunnel();
             let mux = self.mux;
             let child_connection = ProxyConnection::new(connection.peer, connection.local, None);
-            tokio::spawn(async move {
-                let _ = relay_sing_tcp(&mut stream, metadata, mux, child_connection, tunnel).await;
-            });
+            if let Some(permit) = tunnel.admit_forwarding(metadata.inbound_type) {
+                crate::listener::spawn(permit, async move {
+                    let _ =
+                        relay_sing_tcp(&mut stream, metadata, mux, child_connection, tunnel).await;
+                });
+            }
         };
         session.close();
         Err(error)

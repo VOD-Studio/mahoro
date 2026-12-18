@@ -7,6 +7,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use mahoro_common::metadata::InboundType;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_net::auth::AuthStore;
 use mahoro_transport::{socks4, socks5};
@@ -53,6 +54,12 @@ impl MixedListener {
         self.local_addr
     }
 
+    /// 同时接管已经绑定到同一端口的 TCP 和 UDP。
+    #[cfg(feature = "embed")]
+    pub fn start(self) -> crate::ListenerHandle {
+        crate::ListenerHandle::start(self.serve())
+    }
+
     /// Runs the accept loop, peeking byte 0 to route `0x04` -> SOCKS4, `0x05` -> SOCKS5, else HTTP.
     pub async fn serve(self) -> io::Result<()> {
         let tcp = async {
@@ -65,7 +72,7 @@ impl MixedListener {
                 let auth = self.auth.clone();
                 let local_addr = self.local_addr;
                 let name = self.name.clone();
-                tokio::spawn(async move {
+                crate::listener::spawn_connection(&self.tunnel, InboundType::Http, async move {
                     let _ =
                         handle_mixed_conn(stream, peer, local_addr, &name, auth.as_deref(), tunnel)
                             .await;
@@ -73,7 +80,7 @@ impl MixedListener {
             }
         };
         let udp = serve_socks_udp(self.udp, |_| Some((self.name.clone(), self.tunnel.clone())));
-        tokio::try_join!(tcp, udp).map(|_| ())
+        crate::listener::serve(async { tokio::try_join!(tcp, udp).map(|_| ()) }).await
     }
 }
 

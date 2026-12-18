@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::quic_socket::Endpoint;
 use h3::client::SendRequest;
 use h3::error::StreamError;
 use hickory_proto::op::Message;
@@ -15,7 +16,7 @@ use hyper::http::uri::Authority;
 use hyper::{StatusCode, Version, header};
 use mahoro_tls::client::TlsClientOptions;
 use mahoro_transport::{Http3Connection, Http3OpenStreams};
-use quinn_jls::{ClientConfig, Connection, Endpoint};
+use quinn_jls::{ClientConfig, Connection};
 use tokio::task::JoinSet;
 
 use crate::doh::{DohRequest, DohResponse, decode_doh_response, redirect_location};
@@ -43,6 +44,10 @@ impl Doh3Pool {
         tls: &TlsClientOptions,
         prefer_h3: bool,
     ) -> Result<Arc<Doh3Client>, DnsError> {
+        #[cfg(feature = "embed")]
+        if crate::resolver::request::isolated() {
+            return Doh3Client::new(&target, tls).map(Arc::new);
+        }
         let mut clients = self.0.lock().expect("DoH3 client pool lock");
         let key = (target, prefer_h3);
         if let Some(client) = clients.get(&key) {
@@ -187,6 +192,7 @@ impl Doh3Client {
         // redirect changes HTTP authority.
         let (endpoint, addr) = open().await?;
         let connection = endpoint
+            .inner
             .connect_with(self.config.clone(), addr, &self.server_name)
             .map_err(doh3_error)?
             .await

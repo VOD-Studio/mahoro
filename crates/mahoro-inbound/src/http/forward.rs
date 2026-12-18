@@ -6,17 +6,21 @@ use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use http_body_util::combinators::UnsyncBoxBody;
 use hyper::Uri;
 use hyper::body::Bytes;
+use hyper::rt::Executor as _;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{Connected, Connection};
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use mahoro_common::metadata::Metadata;
 use mahoro_core::inner;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_tls::ca::default_crypto_provider;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
@@ -25,14 +29,37 @@ use tower_service::Service;
 pub(super) type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 pub(super) type ForwardClient = Client<TunnelConnector, Body>;
 
-pub(super) fn client(tunnel: Arc<Tunnel>, inbound: Metadata) -> ForwardClient {
-    Client::builder(TokioExecutor::new())
+// 连接池、Hyper 驱动和路由管道都由下游连接轮询，断开时一起释放。
+#[derive(Clone)]
+pub(super) struct Executor(mpsc::UnboundedSender<BoxFuture<'static, ()>>);
+
+impl<F: Future<Output = ()> + Send + 'static> hyper::rt::Executor<F> for Executor {
+    fn execute(&self, task: F) {
+        let _ = self.0.send(Box::pin(task));
+    }
+}
+
+pub(super) fn executor() -> (Executor, impl Future<Output = std::convert::Infallible>) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    (Executor(tx), async move {
+        let mut tasks = FuturesUnordered::new();
+        loop {
+            tokio::select! {
+                Some(task) = rx.recv() => tasks.push(task),
+                _ = tasks.next(), if !tasks.is_empty() => {},
+            }
+        }
+    })
+}
+
+pub(super) fn client(tunnel: Arc<Tunnel>, inbound: Metadata, executor: Executor) -> ForwardClient {
+    Client::builder(executor.clone())
         .pool_timer(TokioTimer::new())
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(2)
         .build(TunnelConnector {
             tunnel,
-            inbound: Some(inbound),
+            inbound: Some((inbound, executor)),
             upstream: None,
         })
 }
@@ -40,7 +67,7 @@ pub(super) fn client(tunnel: Arc<Tunnel>, inbound: Metadata) -> ForwardClient {
 #[derive(Clone)]
 pub(crate) struct TunnelConnector {
     tunnel: Arc<Tunnel>,
-    inbound: Option<Metadata>,
+    inbound: Option<(Metadata, Executor)>,
     upstream: Option<(Uri, TlsConnector)>,
 }
 
@@ -78,9 +105,13 @@ impl Service<Uri> for TunnelConnector {
                 })?
                 .trim_matches(['[', ']']);
             let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
-            let client = if let Some(mut metadata) = inbound {
+            let client = if let Some((mut metadata, executor)) = inbound {
                 set_destination(&mut metadata, host, port);
-                inner::relay_tcp(&tunnel, metadata)
+                let (client, relay) = tokio::io::duplex(32 * 1024);
+                executor.execute(async move {
+                    let _ = tunnel.handle_tcp(relay, metadata).await;
+                });
+                client
             } else {
                 inner::connect_tcp(&tunnel, host, port, "")
             };

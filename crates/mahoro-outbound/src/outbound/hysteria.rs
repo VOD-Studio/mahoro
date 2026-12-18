@@ -30,7 +30,7 @@ use super::{ClientKeyFiles, ech};
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
     DirectIpPreference, PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram,
-    resolve_direct_udp_target, resolve_udp_target, with_pending_handshake, with_remote_ip,
+    resolve_udp_target, with_pending_handshake, with_remote_ip,
 };
 
 #[derive(Clone, Copy)]
@@ -250,15 +250,11 @@ impl Hysteria {
         options.interface_name = self.interface.clone().or(options.interface_name);
         options.routing_mark = self.mark.or(options.routing_mark);
         timeout(options.connect_timeout, async {
-            let peer = resolve_direct_udp_target(
-                context.resolver.proxy_server(),
-                &Metadata {
-                    host: self.server.clone(),
-                    dst_ip: self.server.parse().ok(),
-                    dst_port: self.port,
-                    ..Default::default()
-                },
+            let peer = super::resolve_proxy_peer(
+                &self.server,
+                self.port,
                 self.preference,
+                &context.resolver,
             )
             .await?;
             let tls = ech::resolve(&self.tls, &self.server, context).await?;

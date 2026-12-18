@@ -5,9 +5,16 @@
 //! Ported from `reference/mihomo/tunnel/tunnel.go`.
 
 mod config_test;
+#[cfg(feature = "embed")]
+mod dry_run;
+mod forwarding;
 mod registry;
 
 pub use config_test::{ConfigTest, TestProgress};
+#[cfg(feature = "embed")]
+pub use dry_run::DryRunMatch;
+pub(crate) use forwarding::ForwardingStatus;
+pub use forwarding::{ForwardingGeneration, ForwardingPause};
 use registry::ProxyRegistry;
 
 use std::cell::RefCell;
@@ -27,11 +34,13 @@ use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_common::structure::DynValue;
 use mahoro_dns::fakeip::FakeIpPool;
 use mahoro_dns::hosts::HostValue;
-use mahoro_dns::resolver::{CacheAlgorithm, DnsResolver, IpFamily, ResolverConfig};
+use mahoro_dns::resolver::{
+    CacheAlgorithm, DnsResolver, IpFamily, QueryInitiator, ResolverConfig, with_query_initiator,
+};
 use mahoro_dns::upstream::{DnsDatagram, DnsIo, DnsStream, RESPECT_RULES_TAG, UpstreamRouter};
 use mahoro_net::dialer::{DialOptions, Dialer};
 use mahoro_outbound::adapter::{
-    BoxFuture, DatagramSocket, DialContext, ProxyAdapter, ProxyDialer, ProxyInfo, ProxyType,
+    BoxFuture, DatagramSocket, DialContext, ProxyAdapter, ProxyInfo, ProxyType,
 };
 use mahoro_outbound::outbound::DirectAdapter;
 use mahoro_rules::rule::logic::SubRulesMap;
@@ -47,7 +56,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::cache::CacheStore;
 use crate::config::{ConfigError, RawConfig, ValidatedConfig};
-use crate::dial_proxy::RuntimeProxyDialer;
+use crate::dial_proxy::{RuntimeProxyDialer, runtime_log};
 use crate::dial_retry::DialRetry;
 use crate::dns_config::Geodata;
 use crate::geo_rules::GeoRuleLists;
@@ -120,6 +129,13 @@ pub struct MatchOutcome {
     pub rule_payload: String,
 }
 
+// 试匹配在实际胜出的分支记录位置，不能按规则正文反查：禁用项和相同规则仍占序号。
+struct RuleProbe {
+    mode: TunnelMode,
+    index: usize,
+    total: Option<usize>,
+}
+
 #[derive(Clone, Copy)]
 enum RuleLookup {
     Destination,
@@ -136,45 +152,6 @@ fn find_proxy_in_chain(
             return Some(adapter);
         }
         adapter = adapter.unwrap_member(metadata)?;
-    }
-}
-
-#[repr(u8)]
-enum ForwardingPhase {
-    Running,
-    Suspended,
-    InnerOnly,
-}
-
-pub(crate) struct ForwardingStatus {
-    phase: AtomicU8,
-}
-
-impl ForwardingStatus {
-    fn set_phase(&self, phase: ForwardingPhase) {
-        self.phase.store(phase as u8, Ordering::Release);
-    }
-
-    pub(crate) fn allows(&self, inbound: InboundType) -> bool {
-        let phase = self.phase.load(Ordering::Acquire);
-        phase == ForwardingPhase::Running as u8
-            || (phase == ForwardingPhase::InnerOnly as u8 && inbound == InboundType::Inner)
-    }
-}
-
-/// Restores forwarding when a configuration apply succeeds, fails, or is cancelled.
-#[must_use]
-pub struct ForwardingPause<'a>(&'a ForwardingStatus);
-
-impl ForwardingPause<'_> {
-    pub fn allow_internal(&self) {
-        self.0.set_phase(ForwardingPhase::InnerOnly);
-    }
-}
-
-impl Drop for ForwardingPause<'_> {
-    fn drop(&mut self) {
-        self.0.set_phase(ForwardingPhase::Running);
     }
 }
 
@@ -672,35 +649,6 @@ impl Tunnel {
         self.udp_dispatcher.get_or_init(Arc::default)
     }
 
-    fn forwarding_status(&self) -> &Arc<ForwardingStatus> {
-        self.forwarding.get_or_init(|| {
-            Arc::new(ForwardingStatus {
-                phase: AtomicU8::new(ForwardingPhase::Running as u8),
-            })
-        })
-    }
-
-    pub(crate) fn shared_forwarding_status(&self) -> Arc<ForwardingStatus> {
-        self.forwarding_status().clone()
-    }
-
-    pub fn inherit_forwarding_status(&self, previous: &Self) {
-        let _ = self.forwarding.set(previous.shared_forwarding_status());
-    }
-
-    pub fn suspend_forwarding(&self) -> ForwardingPause<'_> {
-        let status = self.forwarding_status();
-        status.set_phase(ForwardingPhase::Suspended);
-        ForwardingPause(status)
-    }
-
-    #[must_use]
-    pub fn allows_inbound(&self, inbound: InboundType) -> bool {
-        self.forwarding
-            .get()
-            .is_none_or(|status| status.allows(inbound))
-    }
-
     /// Returns the timestamp of the first existing database in Geo update order.
     pub fn geodata_modified_at(home: &Path) -> io::Result<SystemTime> {
         let mut last_error = io::Error::from(io::ErrorKind::NotFound);
@@ -966,9 +914,10 @@ impl Tunnel {
                     };
                     let force = std::mem::take(&mut stale_cache);
                     if force {
-                        tunnel.proxy_dialer.log(
+                        runtime_log!(
+                            tunnel.proxy_dialer,
                             LogLevel::Warning,
-                            format!("[Provider] {name} not updated for a long time, force refresh"),
+                            "[Provider] {name} not updated for a long time, force refresh",
                         );
                     }
                     let result = update(&tunnel, &provider).await;
@@ -1171,7 +1120,11 @@ impl Tunnel {
 
     #[cfg(feature = "mitm")]
     pub(crate) fn log_warning(&self, message: String) {
-        self.proxy_dialer.log(LogLevel::Warning, message);
+        mahoro_outbound::adapter::ProxyDialer::log(
+            self.proxy_dialer.as_ref(),
+            LogLevel::Warning,
+            message,
+        );
     }
 
     /// Supplies the current DNS service to outbound sessions that can outlive a reload.
@@ -1212,21 +1165,29 @@ impl Tunnel {
         metadata: &Metadata,
         error: &io::Error,
     ) {
-        let network = metadata.network.as_str().to_ascii_uppercase();
-        let proxy = route.adapter.name();
-        let rule = if route.rule_name.is_empty() {
-            String::new()
-        } else {
-            format!(" (match {}/{})", route.rule_name, route.rule_payload)
-        };
-        self.proxy_dialer.log(
-            LogLevel::Warning,
-            format!(
-                "[{network}] dial {proxy}{rule} {} --> {} error: {error}",
+        if route.rule_name.is_empty() {
+            runtime_log!(
+                self.proxy_dialer,
+                LogLevel::Warning,
+                "[{}] dial {} {} --> {} error: {error}",
+                metadata.network.as_str().to_ascii_uppercase(),
+                route.adapter.name(),
                 metadata.source_detail(),
-                metadata.remote_address(),
-            ),
-        );
+                metadata.remote_address()
+            );
+        } else {
+            runtime_log!(
+                self.proxy_dialer,
+                LogLevel::Warning,
+                "[{}] dial {} (match {}/{}) {} --> {} error: {error}",
+                metadata.network.as_str().to_ascii_uppercase(),
+                route.adapter.name(),
+                route.rule_name,
+                route.rule_payload,
+                metadata.source_detail(),
+                metadata.remote_address()
+            );
+        }
     }
 
     /// Dials a daemon-owned UDP service, optionally through a tracked named outbound.
@@ -1257,16 +1218,24 @@ impl Tunnel {
         }
         let dial = proxy.dial_datagram(&metadata, &context).await?;
         let target = dial.destination;
-        Ok((self.proxy_dialer.track_datagram(dial, metadata), target))
+        Ok((self.stats().track_datagram(dial, metadata, None), target))
     }
 
     /// Evaluates routing mode & rules against `metadata` and resolves the target [`ProxyAdapter`].
     pub async fn match_proxy(&self, metadata: &mut Metadata) -> MatchOutcome {
         Self::apply_dns_mapping(&self.resolver, metadata);
-        self.match_proxy_for_destination(metadata).await
+        self.match_proxy_for_destination(metadata, None).await
     }
 
     pub(crate) async fn match_inbound(&self, metadata: &mut Metadata) -> io::Result<MatchOutcome> {
+        self.route_inbound(metadata, None).await
+    }
+
+    async fn route_inbound(
+        &self,
+        metadata: &mut Metadata,
+        probe: Option<&mut RuleProbe>,
+    ) -> io::Result<MatchOutcome> {
         if !metadata.special_proxy.is_empty() {
             let adapter = self.get_proxy(&metadata.special_proxy).ok_or_else(|| {
                 io::Error::other(format!("proxy {} not found", metadata.special_proxy))
@@ -1277,15 +1246,22 @@ impl Tunnel {
                 rule_payload: String::new(),
             });
         }
-        Ok(self.match_proxy_for_destination(metadata).await)
+        Ok(self.match_proxy_for_destination(metadata, probe).await)
     }
 
-    async fn match_proxy_for_destination(&self, metadata: &mut Metadata) -> MatchOutcome {
+    async fn match_proxy_for_destination(
+        &self,
+        metadata: &mut Metadata,
+        mut probe: Option<&mut RuleProbe>,
+    ) -> MatchOutcome {
         if !metadata.host.is_empty()
             && let Some(destination) = self.resolver.host_override(&metadata.host)
             && destination.ip().is_some()
         {
             set_hosts_destination(metadata, destination);
+            if probe.is_some() {
+                metadata.dns_mode = DnsMode::Hosts;
+            }
         }
         let process_mode = self.find_process_mode.load(Ordering::Acquire);
         let mut process_pending = (mahoro_net::process::SUPPORTED
@@ -1300,7 +1276,10 @@ impl Tunnel {
             .get_proxy("DIRECT")
             .unwrap_or_else(|| Arc::new(DirectAdapter::new()));
 
-        match self.mode() {
+        match probe
+            .as_ref()
+            .map_or_else(|| self.mode(), |probe| probe.mode)
+        {
             TunnelMode::Direct => MatchOutcome {
                 adapter: direct,
                 rule_name: String::new(),
@@ -1317,11 +1296,20 @@ impl Tunnel {
             TunnelMode::Rule => {
                 let mut rematched = HashSet::new();
                 loop {
-                    let matched = if let Some(rules) = self.sub_rules.get(&metadata.special_rules) {
+                    let sub_rules = self.sub_rules.get(&metadata.special_rules);
+                    if let Some(probe) = probe.as_deref_mut() {
+                        probe.index = 0;
+                        probe.total = sub_rules.map(Vec::len);
+                    }
+                    let matched = if let Some(rules) = sub_rules {
                         self.match_rule_list(
                             metadata,
-                            rules.iter().map(|rule| (rule, None)),
+                            rules
+                                .iter()
+                                .enumerate()
+                                .map(|(index, rule)| (index, rule, None)),
                             &mut process_pending,
+                            probe.as_deref_mut(),
                         )
                         .await
                     } else {
@@ -1330,8 +1318,13 @@ impl Tunnel {
                             .read()
                             .map(|rules| Arc::clone(&rules))
                             .unwrap_or_default();
-                        self.match_compiled_rules(metadata, &table, &mut process_pending)
-                            .await
+                        self.match_compiled_rules(
+                            metadata,
+                            &table,
+                            &mut process_pending,
+                            probe.as_deref_mut(),
+                        )
+                        .await
                     };
                     let Some(matched) = matched else {
                         return MatchOutcome {
@@ -1357,30 +1350,43 @@ impl Tunnel {
         }
     }
 
+    async fn resolve_rule_host(&self, host: &str) -> Option<IpAddr> {
+        with_query_initiator(QueryInitiator::Rule, self.resolver.resolve_real_ip(host))
+            .await
+            .ok()
+            .and_then(|result| result.choose_ip(IpFamily::V4))
+    }
+
     async fn match_compiled_rules(
         &self,
         metadata: &mut Metadata,
         table: &CompiledRuleTable,
         process_pending: &mut bool,
+        mut probe: Option<&mut RuleProbe>,
     ) -> Option<MatchOutcome> {
         let rules = table.rules();
+        if let Some(probe) = probe.as_deref_mut() {
+            probe.total = Some(rules.len());
+        }
         if rules.is_empty() {
             return None;
         }
-        let now = now_unix_secs();
         if !table.is_indexed() {
             return self
                 .match_rule_list(
                     metadata,
                     rules
                         .iter()
-                        .filter(|rule| !rule.is_disabled())
-                        .map(|rule| (rule.unwrap_inner(), Some(rule.as_ref()))),
+                        .enumerate()
+                        .filter(|(_, rule)| !rule.is_disabled())
+                        .map(|(index, rule)| (index, rule.unwrap_inner(), Some(rule.as_ref()))),
                     process_pending,
+                    probe,
                 )
                 .await;
         }
 
+        let now = probe.is_none().then(now_unix_secs);
         let fallback = table.fallback();
         let mut resolution = None;
         let mut start_idx = 0usize;
@@ -1388,6 +1394,7 @@ impl Tunnel {
         let mut used_direct_misses = false;
 
         let record_misses = |from: usize, to: usize, direct: bool| {
+            let Some(now) = now else { return };
             if !direct && from == 0 {
                 table.record_prefix_misses(to, now);
             } else {
@@ -1425,13 +1432,7 @@ impl Tunnel {
                     );
                     match lookup {
                         Some(RuleLookup::Destination) => {
-                            let ip = self
-                                .resolver
-                                .resolve_real_ip(&metadata.host)
-                                .await
-                                .ok()
-                                .and_then(|result| result.choose_ip(IpFamily::V4));
-                            resolution = Some(ip);
+                            resolution = Some(self.resolve_rule_host(&metadata.host).await);
                         }
                         Some(RuleLookup::Process) => {
                             *process_pending = false;
@@ -1464,7 +1465,9 @@ impl Tunnel {
             };
 
             record_misses(start_idx, win_idx, used_direct_misses);
-            rules[win_idx].record_hit_at(now);
+            if let Some(now) = now {
+                rules[win_idx].record_hit_at(now);
+            }
 
             if let Some(adapter) = self.get_proxy(&adapter_name) {
                 let adapter = match find_proxy_in_chain(
@@ -1485,6 +1488,9 @@ impl Tunnel {
                     }
                     None => adapter,
                 };
+                if let Some(probe) = probe {
+                    probe.index = win_idx + 1;
+                }
                 let rule = rules[win_idx].unwrap_inner();
                 return Some(MatchOutcome {
                     adapter,
@@ -1502,24 +1508,19 @@ impl Tunnel {
     async fn match_rule_list<'a>(
         &self,
         metadata: &mut Metadata,
-        rules: impl Iterator<Item = (&'a RuleRef, Option<&'a RuleWrapper>)>,
+        rules: impl Iterator<Item = (usize, &'a RuleRef, Option<&'a RuleWrapper>)>,
         process_pending: &mut bool,
+        probe: Option<&mut RuleProbe>,
     ) -> Option<MatchOutcome> {
-        let now = now_unix_secs();
+        let now = probe.is_none().then(now_unix_secs);
         let mut resolution = None;
-        for (rule, wrapper) in rules {
+        for (index, rule, wrapper) in rules {
             let (matched, adapter_name) = loop {
                 let (matched, adapter, lookup) =
                     self.evaluate_rule(rule, metadata, resolution, *process_pending);
                 match lookup {
                     Some(RuleLookup::Destination) => {
-                        let ip = self
-                            .resolver
-                            .resolve_real_ip(&metadata.host)
-                            .await
-                            .ok()
-                            .and_then(|result| result.choose_ip(IpFamily::V4));
-                        resolution = Some(ip);
+                        resolution = Some(self.resolve_rule_host(&metadata.host).await);
                     }
                     Some(RuleLookup::Process) => {
                         *process_pending = false;
@@ -1528,7 +1529,7 @@ impl Tunnel {
                     None => break (matched, adapter),
                 }
             };
-            if let Some(wrapper) = wrapper {
+            if let (Some(wrapper), Some(now)) = (wrapper, now) {
                 wrapper.record_match_at(matched, now);
             }
             if matched && let Some(adapter) = self.get_proxy(&adapter_name) {
@@ -1542,6 +1543,9 @@ impl Tunnel {
                     None if metadata.network == Network::Udp && !adapter.support_udp() => continue,
                     None => adapter,
                 };
+                if let Some(probe) = probe {
+                    probe.index = index + 1;
+                }
                 return Some(MatchOutcome {
                     adapter,
                     rule_name: rule.rule_type().as_str().to_string(),
@@ -1643,14 +1647,30 @@ impl Tunnel {
         (matched, adapter, lookup)
     }
 
+    pub(crate) fn hosts_dial_target(&self, metadata: &mut Metadata) -> Option<Metadata> {
+        if !metadata.host.is_empty()
+            && let Some(destination) = self.resolver.host_override(&metadata.host)
+            && let Some(ip) = destination.ip()
+            && !self.resolver.is_fakeip(ip)
+        {
+            metadata.dns_mode = DnsMode::Hosts;
+            set_hosts_destination(metadata, destination);
+            return Some(metadata.pure());
+        }
+        None
+    }
+
     /// Handles an accepted inbound TCP connection: optional SNI sniffing, rule matching,
     /// outbound dialing, live statistics registration, and cancellable bidirectional relay.
     pub async fn handle_tcp<S>(&self, mut inbound: S, metadata: Metadata) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        self.handle_tcp_inner(InboundStream::Dyn(&mut inbound), metadata)
-            .await
+        self.forward_inbound(metadata.inbound_type, async move {
+            self.handle_tcp_inner(InboundStream::Dyn(&mut inbound), metadata)
+                .await
+        })
+        .await
     }
 
     /// Handles an accepted raw [`TcpStream`], enabling zero-copy kernel `splice(2)` when
@@ -1660,8 +1680,11 @@ impl Tunnel {
         inbound: TcpStream,
         metadata: Metadata,
     ) -> io::Result<()> {
-        self.handle_tcp_inner(InboundStream::Tcp(inbound), metadata)
-            .await
+        self.forward_inbound(
+            metadata.inbound_type,
+            self.handle_tcp_inner(InboundStream::Tcp(inbound), metadata),
+        )
+        .await
     }
 
     async fn handle_tcp_inner(
@@ -1677,6 +1700,7 @@ impl Tunnel {
         {
             return enrollment::serve(inbound, enrollment::Registry::shared(), *key).await;
         }
+        #[cfg(not(feature = "embed"))]
         if !self.allows_inbound(metadata.inbound_type) {
             return Ok(());
         }
@@ -1773,12 +1797,18 @@ impl Tunnel {
                         }
                         Ok(dial)
                     };
-                    if let Some(dial) = retry
+                    let attempt = retry
                         .attempt(establish, |error| {
                             self.log_dial_error(&matched, &metadata, error)
                         })
-                        .await?
+                        .await;
+                    #[cfg(feature = "embed")]
+                    if let Err(error) = &attempt
+                        && self.allows_inbound(metadata.inbound_type)
                     {
+                        self.stats().notify_dial_failure(&matched, &metadata, error);
+                    }
+                    if let Some(dial) = attempt? {
                         break dial;
                     }
                 };
@@ -1888,20 +1918,6 @@ impl Tunnel {
         }
 
         relay_bidirectional(inbound, outbound, relay_prefix, &tracker, &cancel).await
-    }
-
-    fn hosts_dial_target(&self, metadata: &mut Metadata) -> Option<Metadata> {
-        if !metadata.host.is_empty()
-            && let Some(destination) = self.resolver.host_override(&metadata.host)
-            && let Some(ip) = destination.ip()
-            && !self.resolver.is_fakeip(ip)
-        {
-            metadata.dns_mode = DnsMode::Hosts;
-            set_hosts_destination(metadata, destination);
-            Some(metadata.pure())
-        } else {
-            None
-        }
     }
 
     /// Attaches or clears the active pre-dial MITM Interception runtime on this tunnel.
@@ -2068,30 +2084,32 @@ impl Tunnel {
         if missing_fakeip {
             return Err(io::Error::other("fake DNS record missing"));
         }
-        let (adapter, rule_name, rule_payload) =
-            if let Some(name) = proxy_override.map(str::trim).filter(|s| !s.is_empty()) {
-                let adapter = self.proxies_snapshot().get(name).cloned().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("unknown proxy adapter: {name}"),
-                    )
-                })?;
-                (adapter, "ReplayProxy".to_owned(), name.to_owned())
-            } else {
-                let matched = self.match_inbound(&mut metadata).await?;
-                (matched.adapter, matched.rule_name, matched.rule_payload)
-            };
+        let matched = if let Some(name) = proxy_override.map(str::trim).filter(|s| !s.is_empty()) {
+            let adapter = self.proxies_snapshot().get(name).cloned().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("unknown proxy adapter: {name}"),
+                )
+            })?;
+            MatchOutcome {
+                adapter,
+                rule_name: "ReplayProxy".to_owned(),
+                rule_payload: name.to_owned(),
+            }
+        } else {
+            self.match_inbound(&mut metadata).await?
+        };
         let ctx = self.dial_context();
         let hosts_target = self.hosts_dial_target(&mut metadata);
         let mut retry = DialRetry::new();
         let dial = loop {
             let target = hosts_target.as_ref().unwrap_or(&metadata);
-            let establish = adapter.dial_tracked(target, &ctx);
+            let establish = matched.adapter.dial_tracked(target, &ctx);
             if let Some(dial) = retry
                 .attempt(establish, |error| {
                     self.log_warning(format!(
                         "[MITM] dial {} ({}) failed: {error}",
-                        adapter.name(),
+                        matched.adapter.name(),
                         metadata.remote_address()
                     ));
                 })
@@ -2103,12 +2121,10 @@ impl Tunnel {
         if dial.stream.as_ref().is_terminal() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("connection rejected by {}", adapter.name()),
+                format!("connection rejected by {}", matched.adapter.name()),
             ));
         }
-        Ok(self
-            .proxy_dialer
-            .track_matched(dial, metadata, rule_name, rule_payload, true))
+        Ok(self.stats().track_stream(dial, metadata, Some(matched)))
     }
 }
 
@@ -2378,7 +2394,7 @@ impl DnsRoute {
     ) -> (Option<Arc<dyn ProxyAdapter>>, DialContext) {
         let mut context = tunnel.dial_context();
         if route == RESPECT_RULES_TAG {
-            let matched = tunnel.match_proxy_for_destination(metadata).await;
+            let matched = tunnel.match_proxy_for_destination(metadata, None).await;
             return (Some(matched.adapter), context);
         }
         if let Some(proxy) = tunnel.get_proxy(route) {
@@ -2435,7 +2451,7 @@ impl DnsRoute {
         }
         let datagram = proxy.dial_datagram(&metadata, context).await?;
         let peer = datagram.destination;
-        let socket = tunnel.proxy_dialer.track_datagram(datagram, metadata);
+        let socket = tunnel.stats().track_datagram(datagram, metadata, None);
         Ok(DnsRouteDatagram { socket, peer })
     }
     fn exchange_overlay<'a>(
@@ -2507,7 +2523,7 @@ impl UpstreamRouter for DnsRoute {
                 metadata.host.clear();
             }
             let stream = proxy.dial_tracked(&metadata, &context).await?;
-            Ok(Box::new(tunnel.proxy_dialer.track(stream, metadata)) as Box<dyn DnsStream>)
+            Ok(Box::new(tunnel.stats().track_stream(stream, metadata, None)) as Box<dyn DnsStream>)
         })
     }
 

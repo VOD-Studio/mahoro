@@ -22,6 +22,7 @@ use tokio::task::JoinSet;
 
 use crate::proxy_provider::ProxyProviders;
 use crate::stats::{ConnectionManager, ConnectionTracker, NewTrackerParams};
+use crate::tunnel::MatchOutcome;
 
 pub(crate) struct RuntimeProxyDialer {
     pub(crate) proxies: RwLock<IndexMap<String, Arc<dyn ProxyAdapter>>>,
@@ -77,13 +78,11 @@ impl ProxyDialer for RuntimeProxyDialer {
     }
 
     fn log(&self, level: LogLevel, message: String) {
-        if let Some(logs) = self.logs.get() {
-            let _ = logs.try_send((level, message));
-        }
+        self.log_formatted(level, "{}", || message);
     }
 
     fn track_tcp(&self, dial: TrackedStream, metadata: Metadata) -> BoxedStream {
-        self.track(dial, metadata)
+        self.stats.track_stream(dial, metadata, None)
     }
 
     fn custom_trust_certificates(&self) -> &[String] {
@@ -101,7 +100,7 @@ impl ProxyDialer for RuntimeProxyDialer {
         Box::pin(async move {
             let adapter = self.proxy(name)?;
             let dial = adapter.dial_tracked(&metadata, context).await?;
-            Ok(self.track(dial, metadata))
+            Ok(self.stats.track_stream(dial, metadata, None))
         })
     }
 
@@ -121,7 +120,7 @@ impl ProxyDialer for RuntimeProxyDialer {
                 ..Default::default()
             };
             let dial = adapter.dial_datagram(&metadata, context).await?;
-            Ok(self.track_datagram(dial, metadata))
+            Ok(self.stats.track_datagram(dial, metadata, None))
         })
     }
 
@@ -145,7 +144,41 @@ impl ProxyDialer for RuntimeProxyDialer {
     }
 }
 
+// 模板和格式化参数在同一处定义。未安装日志出口时不构造字符串。
+macro_rules! runtime_log {
+    ($runtime:expr, $level:expr, $template:literal $(, $arg:expr)* $(,)?) => {
+        $runtime.log_formatted($level, $template, || format!($template $(, $arg)*))
+    };
+}
+
+pub(crate) use runtime_log;
+
 impl RuntimeProxyDialer {
+    pub(crate) fn log_formatted(
+        &self,
+        level: LogLevel,
+        template: &'static str,
+        render: impl FnOnce() -> String,
+    ) {
+        #[cfg(not(feature = "embed"))]
+        let _ = template;
+        if let Some(logs) = self.logs.get() {
+            let message = render();
+            #[cfg(feature = "embed")]
+            crate::logging::emit_log(level, template, &message);
+            let _ = logs.try_send((level, message));
+        } else {
+            #[cfg(feature = "embed")]
+            crate::logging::with_observer(level, |callback| {
+                callback(crate::logging::LogRecord {
+                    level,
+                    template,
+                    message: &render(),
+                });
+            });
+        }
+    }
+
     fn proxy(&self, name: &str) -> io::Result<Arc<dyn ProxyAdapter>> {
         self.proxies
             .read()
@@ -159,34 +192,45 @@ impl RuntimeProxyDialer {
                 )
             })
     }
+}
 
-    pub(crate) fn track(&self, dial: TrackedStream, metadata: Metadata) -> BoxedStream {
-        self.track_matched(dial, metadata, String::new(), String::new(), false)
+impl ConnectionManager {
+    // 显式规则拨号是顶层连接；dialer-proxy 和 DNS 的传输层连接不能重复累计流量。
+    fn register_outbound(
+        self: &Arc<Self>,
+        metadata: Metadata,
+        chains: Vec<String>,
+        provider_chains: Vec<String>,
+        route: Option<MatchOutcome>,
+    ) -> Arc<ConnectionTracker> {
+        let push_to_manager = route.is_some();
+        let (rule, rule_payload) = route
+            .map(|m| (m.rule_name, m.rule_payload))
+            .unwrap_or_default();
+        self.track(NewTrackerParams {
+            metadata,
+            chains,
+            provider_chains,
+            rule,
+            rule_payload,
+            initial_upload: 0,
+            initial_download: 0,
+            push_to_manager,
+        })
     }
 
-    pub(crate) fn track_matched(
-        &self,
+    pub(crate) fn track_stream(
+        self: &Arc<Self>,
         dial: TrackedStream,
         mut metadata: Metadata,
-        rule: String,
-        rule_payload: String,
-        push_to_manager: bool,
+        route: Option<MatchOutcome>,
     ) -> BoxedStream {
         let peer = dial.stream.as_ref().remote_ip();
         let pending_handshake = dial.stream.as_ref().needs_handshake();
         if let Some(ip) = peer {
             metadata.remote_dst = ip.to_string();
         }
-        let tracker = self.stats.track(NewTrackerParams {
-            metadata,
-            chains: dial.chain,
-            provider_chains: dial.provider_chain,
-            rule,
-            rule_payload,
-            initial_upload: 0,
-            initial_download: 0,
-            push_to_manager,
-        });
+        let tracker = self.register_outbound(metadata, dial.chain, dial.provider_chain, route);
         let close = Arc::new(Notify::new());
         let read_close = Box::pin(close.clone().notified_owned());
         let write_close = Box::pin(close.clone().notified_owned());
@@ -205,21 +249,13 @@ impl RuntimeProxyDialer {
     }
 
     pub(crate) fn track_datagram(
-        &self,
+        self: &Arc<Self>,
         dial: TrackedDatagram,
         mut metadata: Metadata,
+        route: Option<MatchOutcome>,
     ) -> Box<dyn DatagramSocket> {
         metadata.remote_dst = dial.remote_destination;
-        let tracker = self.stats.track(NewTrackerParams {
-            metadata,
-            chains: dial.chain,
-            provider_chains: dial.provider_chain,
-            rule: String::new(),
-            rule_payload: String::new(),
-            initial_upload: 0,
-            initial_download: 0,
-            push_to_manager: false,
-        });
+        let tracker = self.register_outbound(metadata, dial.chain, dial.provider_chain, route);
         let close = Arc::new(Notify::new());
         let signal = close.clone();
         tracker.set_on_close(move || signal.notify_waiters());
@@ -397,13 +433,14 @@ mod tests {
             dns_service: OnceLock::new(),
             logs: OnceLock::new(),
         };
-        let mut stream = runtime.track(
+        let mut stream = runtime.stats.track_stream(
             TrackedStream {
                 stream: Box::new(client),
                 chain: vec!["upstream".into()],
                 provider_chain: Vec::new(),
             },
             Metadata::default(),
+            None,
         );
         assert!(stream.is_write_vectored());
         let parts = [IoSlice::new(b"first"), IoSlice::new(b"second")];

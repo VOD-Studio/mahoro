@@ -177,11 +177,11 @@ impl WireGuard {
                     dst_port: config.port,
                     ..Default::default()
                 };
-                resolve_direct_udp_target(
+                super::proxy_query(resolve_direct_udp_target(
                     context.resolver.proxy_server(),
                     &metadata,
                     self.preference,
-                )
+                ))
                 .await?
             };
             endpoints.push((address, config.reserved));

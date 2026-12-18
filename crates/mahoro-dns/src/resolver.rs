@@ -4,6 +4,17 @@
 //! Ported from `reference/mihomo/dns/` and `component/resolver/`.
 
 mod nameserver;
+#[cfg(feature = "embed")]
+mod observation;
+
+#[cfg(feature = "embed")]
+use observation::QueryTrace;
+#[cfg(feature = "embed")]
+pub use observation::{QueryObserver, QueryRecord};
+#[cfg(feature = "embed")]
+pub(crate) mod request;
+#[cfg(feature = "embed")]
+pub use request::{forwarding_request, isolated_request};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -47,7 +58,37 @@ use crate::policy::DnsPolicy;
 use crate::quic_socket::{QuicSecurity, TlsUpstream, direct_endpoint, routed_endpoint};
 use crate::system::SystemDns;
 use crate::upstream::{DnsStream, FramedDnsQuery, RESPECT_RULES_TAG, UpstreamRouter};
-use crate::wire_cache::WireCache;
+#[cfg(feature = "embed")]
+use crate::wire_cache::AnswerSource;
+use crate::wire_cache::{WireAnswer, WireCache};
+
+/// 标记一次查询的发起方；引导解析不继承触发它的业务请求。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryInitiator {
+    App,
+    Rule,
+    Direct,
+    Proxy,
+    Other,
+}
+
+/// 只在轮询该 future 时设置发起方；新建的 Tokio 任务不会继承这个值。
+pub fn with_query_initiator<F: Future>(
+    _initiator: QueryInitiator,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    #[cfg(feature = "embed")]
+    return observation::INITIATOR.scope(_initiator, future);
+    #[cfg(not(feature = "embed"))]
+    future
+}
+
+#[derive(Default)]
+struct Exchange {
+    cached: bool,
+    #[cfg(feature = "embed")]
+    trace: Option<QueryTrace>,
+}
 
 /// Default per-upstream DNS query timeout.
 pub const DEFAULT_DNS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -431,6 +472,8 @@ impl ResolverConfig {
 #[derive(Debug)]
 pub struct DnsResolver {
     config: ResolverConfig,
+    #[cfg(feature = "embed")]
+    initiator: QueryInitiator,
     implicit_system: bool,
     ipv6: AtomicBool,
     follow_global_ipv6: bool,
@@ -451,15 +494,28 @@ impl DnsResolver {
     pub fn new(mut config: ResolverConfig) -> Self {
         let global_ipv6 = Arc::new(AtomicBool::new(config.bootstrap_ipv6));
         let dial_options = Arc::new(RwLock::new(std::mem::take(&mut config.dial_options)));
-        Self::with_global_options(config, global_ipv6, dial_options)
+        Self::with_global_options(
+            config,
+            global_ipv6,
+            dial_options,
+            #[cfg(feature = "embed")]
+            Arc::default(),
+        )
     }
 
     fn with_global_options(
         mut config: ResolverConfig,
         global_ipv6: Arc<AtomicBool>,
         dial_options: Arc<RwLock<DialOptions>>,
+        #[cfg(feature = "embed")] observer: Arc<
+            mahoro_common::observer::ObserverSlot<QueryObserver>,
+        >,
     ) -> Self {
         let bootstrap = Arc::new(BootstrapResolver {
+            #[cfg(feature = "embed")]
+            observer,
+            #[cfg(feature = "embed")]
+            fake_ipv6: AtomicBool::new(true),
             servers: std::mem::take(&mut config.default_nameservers),
             ipv6: global_ipv6,
             prefer_h3: config.prefer_h3,
@@ -481,6 +537,8 @@ impl DnsResolver {
     fn with_bootstrap(config: ResolverConfig, bootstrap: Arc<BootstrapResolver>) -> Self {
         let upstream_router = Arc::new(OnceLock::new());
         Self {
+            #[cfg(feature = "embed")]
+            initiator: QueryInitiator::Other,
             implicit_system: false,
             ipv6: AtomicBool::new(config.ipv6),
             follow_global_ipv6: false,
@@ -573,14 +631,15 @@ impl DnsResolver {
         } else {
             Arc::default()
         };
-        self.direct = self.upstream_resolver(nameservers, policy);
+        self.direct = self.upstream_resolver(nameservers, policy, QueryInitiator::Direct);
         self
     }
 
     /// Adds a dedicated upstream and response cache for resolving proxy server addresses.
     #[must_use]
     pub fn with_proxy_server(mut self, nameservers: Vec<NameServer>, policy: DnsPolicy) -> Self {
-        self.proxy_server = self.upstream_resolver(nameservers, Arc::new(policy));
+        self.proxy_server =
+            self.upstream_resolver(nameservers, Arc::new(policy), QueryInitiator::Proxy);
         self
     }
 
@@ -588,6 +647,7 @@ impl DnsResolver {
         &self,
         nameservers: Vec<NameServer>,
         policy: Arc<DnsPolicy>,
+        _initiator: QueryInitiator,
     ) -> Option<Box<Self>> {
         if nameservers.is_empty() {
             return None;
@@ -609,6 +669,10 @@ impl DnsResolver {
             self.bootstrap.clone(),
         );
         resolver.system_dns = self.system_dns.clone();
+        #[cfg(feature = "embed")]
+        {
+            resolver.initiator = _initiator;
+        }
         Some(Box::new(resolver))
     }
 
@@ -640,7 +704,13 @@ impl DnsResolver {
             },
             self.bootstrap.ipv6.clone(),
             self.bootstrap.dial_options.clone(),
+            #[cfg(feature = "embed")]
+            self.bootstrap.observer.clone(),
         );
+        #[cfg(feature = "embed")]
+        {
+            resolver.initiator = QueryInitiator::Proxy;
+        }
         resolver.follow_global_ipv6 = true;
         resolver.host_router = self.host_router.clone();
         resolver.set_upstream_router(router);
@@ -697,6 +767,14 @@ impl DnsResolver {
             && (!self.follow_global_ipv6 || self.bootstrap.ipv6.load(Ordering::Relaxed))
     }
 
+    fn fake_ipv6_enabled(&self) -> bool {
+        #[cfg(feature = "embed")]
+        if !self.bootstrap.fake_ipv6.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.ipv6_enabled()
+    }
+
     pub fn set_tcp_concurrent(&self, enabled: bool) {
         self.tcp_concurrent.store(enabled, Ordering::Relaxed);
         for resolver in self.outbound_resolvers() {
@@ -712,6 +790,19 @@ impl DnsResolver {
     /// Resolves the destination for IP rules, bypassing synthetic FakeIP allocation.
     pub async fn resolve_real_ip(&self, host: &str) -> Result<ResolveResult, DnsError> {
         self.resolve_ip_inner(host, 0, false, None).await
+    }
+
+    /// 使用代理服务器专用解析器，未配置时沿用主解析器并保留查询来源。
+    pub async fn resolve_proxy_host(
+        &self,
+        host: &str,
+        family: Option<IpFamily>,
+    ) -> Result<ResolveResult, DnsError> {
+        with_query_initiator(
+            QueryInitiator::Proxy,
+            self.proxy_server().resolve_ip_inner(host, 0, false, family),
+        )
+        .await
     }
 
     /// Resolves a single address family with the same host aliases and cache as normal dialing.
@@ -804,7 +895,7 @@ impl DnsResolver {
             if let Some(pool4) = &self.config.fakeip_v4 {
                 ips.push(Self::fakeip_address(pool4, &lowered).await?);
             }
-            if self.ipv6_enabled()
+            if self.fake_ipv6_enabled()
                 && let Some(pool6) = &self.config.fakeip_v6
             {
                 ips.push(Self::fakeip_address(pool6, &lowered).await?);
@@ -898,6 +989,21 @@ impl DnsResolver {
         &self,
         req: &Message,
     ) -> Result<Option<Message>, DnsError> {
+        #[cfg(feature = "embed")]
+        let trace = QueryTrace::begin(&self.bootstrap.observer, || QueryInitiator::App);
+        let result = self.exchange_hosts_sync(req);
+        #[cfg(feature = "embed")]
+        if let Some(trace) = trace {
+            match &result {
+                Ok(Some(message)) => trace.finish(req, Ok(message), false),
+                Err(error) => trace.finish(req, Err(error), false),
+                Ok(None) => {}
+            }
+        }
+        result
+    }
+
+    fn exchange_hosts_sync(&self, req: &Message) -> Result<Option<Message>, DnsError> {
         if !self.config.use_hosts {
             return Ok(None);
         }
@@ -948,6 +1054,38 @@ impl DnsResolver {
 
     /// Serves a DNS query with the configured Hosts and FakeIP overlays.
     pub async fn exchange(&self, req: &Message) -> Result<Message, DnsError> {
+        self.exchange_service(req, false).await
+    }
+
+    pub(crate) async fn exchange_service(
+        &self,
+        req: &Message,
+        relay: bool,
+    ) -> Result<Message, DnsError> {
+        let mut state = Exchange::default();
+        #[cfg(feature = "embed")]
+        {
+            state.trace = QueryTrace::begin(&self.bootstrap.observer, || QueryInitiator::App);
+        }
+        let result = if relay {
+            tokio::time::timeout(DEFAULT_DNS_TIMEOUT, self.exchange_inner(req, &mut state))
+                .await
+                .unwrap_or_else(|_| Err(DnsError::Io(io::ErrorKind::TimedOut.into())))
+        } else {
+            self.exchange_inner(req, &mut state).await
+        };
+        #[cfg(feature = "embed")]
+        if let Some(trace) = state.trace {
+            trace.finish(req, result.as_ref(), state.cached);
+        }
+        result
+    }
+
+    async fn exchange_inner(
+        &self,
+        req: &Message,
+        state: &mut Exchange,
+    ) -> Result<Message, DnsError> {
         let Some(question) = req.queries.first() else {
             return Err(DnsError::Proto("empty DNS query".to_string()));
         };
@@ -999,7 +1137,7 @@ impl DnsResolver {
                 } else {
                     let mut aliased = req.clone();
                     aliased.queries[0].set_name(target.clone());
-                    self.exchange_without_hosts(&aliased, &aliased.queries[0])
+                    self.exchange_without_hosts(&aliased, &aliased.queries[0], state)
                         .await?
                 };
                 response.queries.clone_from(&req.queries);
@@ -1014,26 +1152,26 @@ impl DnsResolver {
             }
         }
 
-        self.exchange_without_hosts(req, question).await
+        self.exchange_without_hosts(req, question, state).await
     }
 
     async fn exchange_without_hosts(
         &self,
         req: &Message,
         question: &Query,
+        state: &mut Exchange,
     ) -> Result<Message, DnsError> {
         let domain = question.name().to_utf8();
         let domain = domain.trim_end_matches('.').to_ascii_lowercase();
         let qtype = question.query_type();
-        let ipv6 = self.ipv6_enabled();
         if self.config.mode == DnsMode::FakeIp && !self.config.fakeip_filter.should_skip(&domain) {
             let pool = match qtype {
                 RecordType::A => self.config.fakeip_v4.as_ref(),
-                RecordType::AAAA if ipv6 => self.config.fakeip_v6.as_ref(),
+                RecordType::AAAA if self.fake_ipv6_enabled() => self.config.fakeip_v6.as_ref(),
                 RecordType::AAAA | RecordType::HTTPS | RecordType::SVCB => {
                     return Ok(build_ip_response(req, question, &[], 0));
                 }
-                _ => return self.exchange_for_service(req).await,
+                _ => return self.exchange_for_service(req, state).await,
             };
             let ip = match pool {
                 Some(pool) => Some(Self::fakeip_address(pool, &domain).await?),
@@ -1046,14 +1184,18 @@ impl DnsResolver {
                 self.config.fakeip_ttl,
             ));
         }
-        if qtype == RecordType::AAAA && !ipv6 {
+        if qtype == RecordType::AAAA && !self.ipv6_enabled() {
             return Ok(build_ip_response(req, question, &[], 0));
         }
-        self.exchange_for_service(req).await
+        self.exchange_for_service(req, state).await
     }
 
-    async fn exchange_for_service(&self, req: &Message) -> Result<Message, DnsError> {
-        let mut response = self.exchange_upstream(req).await?;
+    async fn exchange_for_service(
+        &self,
+        req: &Message,
+        state: &mut Exchange,
+    ) -> Result<Message, DnsError> {
+        let mut response = self.exchange_cached_inner(req, state).await?;
         let disable_mapping =
             self.config.mode == DnsMode::FakeIp && self.config.fakeip_disable_mapping;
         if !disable_mapping
@@ -1102,6 +1244,28 @@ impl DnsResolver {
     }
 
     async fn exchange_cached(&self, req: &Message) -> Result<(Message, bool), DnsError> {
+        let mut state = Exchange::default();
+        #[cfg(feature = "embed")]
+        {
+            state.trace = QueryTrace::begin(&self.bootstrap.observer, || {
+                observation::INITIATOR
+                    .try_with(|value| *value)
+                    .unwrap_or(self.initiator)
+            });
+        }
+        let result = self.exchange_cached_inner(req, &mut state).await;
+        #[cfg(feature = "embed")]
+        if let Some(trace) = state.trace {
+            trace.finish(req, result.as_ref(), state.cached);
+        }
+        result.map(|message| (message, state.cached))
+    }
+
+    async fn exchange_cached_inner(
+        &self,
+        req: &Message,
+        state: &mut Exchange,
+    ) -> Result<Message, DnsError> {
         let question = req
             .queries
             .first()
@@ -1126,8 +1290,12 @@ impl DnsResolver {
             &self.config.nameservers
         };
         let compare_fallback = may_fallback && !fallback_only;
-        if !compare_fallback && let Some(response) = synthetic_response(servers, req) {
-            return Ok((response, false));
+        if !compare_fallback && let Some(answer) = synthetic_response(servers, req) {
+            #[cfg(feature = "embed")]
+            if let Some(trace) = &mut state.trace {
+                trace.answered(answer.source, servers, &[]);
+            }
+            return Ok(answer.message);
         }
         let prepare = || {
             let primary = Arc::new(UpstreamRace::new(servers, req, self.upstream_options()));
@@ -1153,14 +1321,20 @@ impl DnsResolver {
                 }
             }
         };
-        let (mut response, cached) = if req.signature.is_some() {
+        let (answer, cached) = if req.signature.is_some() {
             (prepare()().await?, false)
         } else {
-            self.cache.exchange_retrying(question, prepare).await?
+            self.cache.exchange_answer(question, prepare).await?
         };
+        state.cached = cached;
+        #[cfg(feature = "embed")]
+        if let Some(trace) = &mut state.trace {
+            trace.answered(answer.source, servers, &fallback.nameservers);
+        }
+        let mut response = answer.message;
         response.metadata.id = req.metadata.id;
         response.queries.clone_from(&req.queries);
-        Ok((response, cached))
+        Ok(response)
     }
 
     /// Reverse-looks up a FakeIP address in either the IPv4 or IPv6 pool.
@@ -1315,7 +1489,7 @@ impl DnsResolver {
 /// concurrent resolver tasks and the optional single background retry.
 struct UpstreamRace {
     servers: Vec<NameServer>,
-    synthetic: Option<Message>,
+    synthetic: Option<WireAnswer>,
     wire: Result<Vec<u8>, String>,
     options: UpstreamOptions,
 }
@@ -1330,7 +1504,7 @@ impl UpstreamRace {
         }
     }
 
-    async fn run(self: Arc<Self>) -> Result<Message, DnsError> {
+    async fn run(self: Arc<Self>) -> Result<WireAnswer, DnsError> {
         if let Some(response) = self.synthetic.as_ref() {
             return Ok(response.clone());
         }
@@ -1344,26 +1518,23 @@ impl UpstreamRace {
             let bytes = wire.clone();
             set.spawn(async move {
                 let (server, options) = (&race.servers[index], &race.options);
-                let message = exchange_with_options(server, bytes, |wire| async move {
-                    exchange_upstream(server, &wire, options).await
-                })
-                .await?;
-                acceptable_upstream_answer(message)
+                let answer = exchange_with_options(server, index, bytes, options, None).await?;
+                acceptable_upstream_answer(answer)
             });
         }
         first_upstream_answer(set).await
     }
 }
 
-fn acceptable_upstream_answer(message: Message) -> Result<Message, DnsError> {
-    match message.metadata.response_code {
+fn acceptable_upstream_answer(answer: WireAnswer) -> Result<WireAnswer, DnsError> {
+    match answer.message.metadata.response_code {
         ResponseCode::ServFail => Err(DnsError::UpstreamFailure("SERVFAIL")),
         ResponseCode::Refused => Err(DnsError::UpstreamFailure("REFUSED")),
-        _ => Ok(message),
+        _ => Ok(answer),
     }
 }
 
-async fn first_upstream_answer(set: Picker<Message, DnsError>) -> Result<Message, DnsError> {
+async fn first_upstream_answer(set: Picker<WireAnswer, DnsError>) -> Result<WireAnswer, DnsError> {
     set.wait(
         |error| DnsError::ResolveFailed(error.to_string()),
         || DnsError::ResolveFailed("context deadline exceeded".into()),
@@ -1377,9 +1548,9 @@ async fn first_upstream_answer(set: Picker<Message, DnsError>) -> Result<Message
 
 async fn choose_fallback(
     filter: &DnsFallback,
-    primary: impl Future<Output = Result<Message, DnsError>>,
-    secondary: impl Future<Output = Result<Message, DnsError>>,
-) -> Result<Message, DnsError> {
+    primary: impl Future<Output = Result<WireAnswer, DnsError>>,
+    secondary: impl Future<Output = Result<WireAnswer, DnsError>>,
+) -> Result<WireAnswer, DnsError> {
     tokio::pin!(primary, secondary);
     let mut backup = None;
     let answer = if filter.lazy {
@@ -1395,24 +1566,36 @@ async fn choose_fallback(
         }
     };
     match answer {
-        Ok(answer) if filter.accepts(&answer) => Ok(answer),
-        _ => match backup {
-            Some(result) => result,
-            None => secondary.await,
-        },
+        Ok(answer) if filter.accepts(&answer.message) => Ok(answer),
+        _ => {
+            let result = match backup {
+                Some(result) => result,
+                None => secondary.await,
+            };
+            #[cfg(feature = "embed")]
+            let result = result.map(|mut answer| {
+                if let AnswerSource::Primary(index) = answer.source {
+                    answer.source = AnswerSource::Fallback(index);
+                }
+                answer
+            });
+            result
+        }
     }
 }
 
-fn synthetic_response(servers: &[NameServer], req: &Message) -> Option<Message> {
-    let code = servers.iter().find_map(|server| match server.protocol {
-        NameServerProtocol::Rcode(code)
-            if server.disabled_types.is_empty() && server.ecs.is_none() =>
-        {
-            Some(code)
-        }
-        _ => None,
-    })?;
-    Some(rcode_response(req.clone(), code))
+fn synthetic_response(servers: &[NameServer], req: &Message) -> Option<WireAnswer> {
+    servers
+        .iter()
+        .enumerate()
+        .find_map(|(index, server)| match server.protocol {
+            NameServerProtocol::Rcode(code)
+                if server.disabled_types.is_empty() && server.ecs.is_none() =>
+            {
+                Some(WireAnswer::new(rcode_response(req.clone(), code), index))
+            }
+            _ => None,
+        })
 }
 
 fn rcode_response(mut response: Message, code: ResponseCode) -> Message {
@@ -1421,14 +1604,37 @@ fn rcode_response(mut response: Message, code: ResponseCode) -> Message {
     response
 }
 
-async fn exchange_with_options<F>(
+async fn exchange_with_options(
     server: &NameServer,
+    index: usize,
     mut query: Vec<u8>,
-    exchange: impl FnOnce(Vec<u8>) -> F,
-) -> Result<Message, DnsError>
-where
-    F: Future<Output = Result<Message, DnsError>>,
-{
+    options: &UpstreamOptions,
+    bootstrap_addr: Option<SocketAddr>,
+) -> Result<WireAnswer, DnsError> {
+    let exchange = |query: Vec<u8>| async move {
+        let timeout = options.timeout;
+        let message = match server.protocol {
+            NameServerProtocol::System => {
+                let servers = options.system_dns.servers().await?;
+                return exchange_udp_addresses(&servers, &query, timeout, options, None).await;
+            }
+            NameServerProtocol::Dhcp => {
+                let discover_and_query = async {
+                    let servers = options.bootstrap.dhcp.servers(&server.host).await?;
+                    exchange_udp_addresses(&servers, &query, timeout, options, Some(&server.host))
+                        .await
+                };
+                return tokio::time::timeout(timeout, discover_and_query)
+                    .await
+                    .map_err(|_| DnsError::ResolveFailed("DHCP DNS query timed out".into()))?;
+            }
+            _ if options.bootstrap_query => {
+                exchange_upstream_at(server, &query, options, bootstrap_addr.as_slice()).await?
+            }
+            _ => exchange_upstream(server, &query, options).await?,
+        };
+        Ok(WireAnswer::new(message, index))
+    };
     let disabled = &server.disabled_types;
     if disabled.is_empty() && server.ecs.is_none() {
         return exchange(query).await;
@@ -1444,7 +1650,7 @@ where
     {
         let mut response = build_ip_response(&request, question, &[], 0);
         response.metadata.checking_disabled = request.metadata.checking_disabled;
-        return Ok(response);
+        return Ok(WireAnswer::new(response, index));
     }
 
     if let Some(ecs) = server.ecs
@@ -1455,10 +1661,11 @@ where
             .map_err(|error| DnsError::Proto(error.to_string()))?;
     }
 
-    let mut response = match server.protocol {
-        NameServerProtocol::Rcode(code) => rcode_response(request, code),
+    let mut answer = match server.protocol {
+        NameServerProtocol::Rcode(code) => WireAnswer::new(rcode_response(request, code), index),
         _ => exchange(query).await?,
     };
+    let response = &mut answer.message;
     for section in [
         &mut response.answers,
         &mut response.authorities,
@@ -1472,7 +1679,7 @@ where
     if disabled.contains(&RecordType::TSIG) {
         response.signature = None;
     }
-    Ok(response)
+    Ok(answer)
 }
 
 fn upstream_mappable(ip: IpAddr) -> bool {
@@ -1516,6 +1723,42 @@ fn literal_endpoint(host: &str, port: u16) -> Option<SocketAddr> {
         .or_else(|| scoped_socket_address(host, port))
 }
 
+/// 在 Tunnel 就绪前或引导上游重定向时解析域名，不回到待解析的上游。
+pub async fn lookup_system_host(host: &str, port: u16, ipv6: bool) -> io::Result<Vec<SocketAddr>> {
+    #[cfg(feature = "embed")]
+    if cfg!(target_env = "ohos")
+        || request::scoped()
+        || crate::system_dns_provider().is_some()
+        || mahoro_net::dialer::underlay_hooks_active()
+    {
+        // getaddrinfo 自行创建的 socket 不经过 VPN 保护器。只向物理网络上的数字地址发包。
+        static RESOLVER: std::sync::LazyLock<DnsResolver> = std::sync::LazyLock::new(|| {
+            DnsResolver::new_system_default(ResolverConfig {
+                ipv6: true,
+                ..Default::default()
+            })
+        });
+        let result = if ipv6 {
+            RESOLVER.resolve_real_ip(host).await
+        } else {
+            RESOLVER.resolve_real_ip_family(host, IpFamily::V4).await
+        }
+        .map_err(io::Error::other)?;
+        return Ok(result.socket_addrs(port).collect());
+    }
+    Ok(tokio::net::lookup_host((host, port))
+        .await?
+        .filter(|address| ipv6 || address.is_ipv4())
+        .collect())
+}
+
+pub(crate) fn scoped_request() -> bool {
+    #[cfg(feature = "embed")]
+    return request::scoped();
+    #[cfg(not(feature = "embed"))]
+    false
+}
+
 async fn resolve_bootstrap_addrs(
     host: &str,
     port: u16,
@@ -1543,23 +1786,33 @@ async fn resolve_bootstrap_addrs(
     }
 
     if options.bootstrap_query || options.bootstrap.servers.is_empty() {
-        // Bootstrap redirects use system resolution to avoid querying the same upstream recursively.
-        return Ok(tokio::net::lookup_host((host, port))
-            .await?
-            .filter(|addr| !options.bootstrap_query || ipv6 || addr.is_ipv4())
-            .collect());
+        return Ok(lookup_system_host(host, port, !options.bootstrap_query || ipv6).await?);
     }
 
     // Start the AAAA lookup alongside A and give it a bounded window to finish after A.
-    let ipv6_lookup = ipv6.then(|| {
+    let mut ipv4 = bootstrap_lookup(host, RecordType::A, options);
+    let (ipv4, ipv6) = if !ipv6 {
+        (ipv4.await, None)
+    } else if scoped_request() {
+        // 引导查询也由当前请求轮询，不能在取消或等待超时后继续解析。
+        let mut ipv6 = bootstrap_lookup(host, RecordType::AAAA, options);
+        tokio::select! {
+            v6 = &mut ipv6 => (ipv4.await, v6.ok()),
+            v4 = &mut ipv4 => {
+                let v6 = tokio::time::timeout(BOOTSTRAP_IPV6_WAIT, ipv6).await;
+                (v4, v6.ok().and_then(Result::ok))
+            }
+        }
+    } else {
         let host = host.to_owned();
         let options = options.clone();
-        tokio::spawn(async move { bootstrap_lookup(&host, RecordType::AAAA, &options).await })
-    });
-    let ipv4 = bootstrap_lookup(host, RecordType::A, options).await;
-    let ips = if let Some(lookup) = ipv6_lookup
-        && let Ok(Ok(Ok(ipv6))) = tokio::time::timeout(BOOTSTRAP_IPV6_WAIT, lookup).await
-    {
+        let lookup =
+            tokio::spawn(async move { bootstrap_lookup(&host, RecordType::AAAA, &options).await });
+        let v4 = ipv4.await;
+        let v6 = tokio::time::timeout(BOOTSTRAP_IPV6_WAIT, lookup).await;
+        (v4, v6.ok().and_then(Result::ok).and_then(Result::ok))
+    };
+    let ips = if let Some(ipv6) = ipv6 {
         let mut ips = ipv4.unwrap_or_default();
         ips.extend(ipv6);
         ips
@@ -1591,10 +1844,12 @@ async fn bootstrap_lookup_inner(
     let wire = request
         .to_bytes()
         .map_err(|e| DnsError::Proto(e.to_string()))?;
-    let (response, _) = options
+    #[cfg(feature = "embed")]
+    let trace = QueryTrace::begin(&options.bootstrap.observer, || QueryInitiator::Other);
+    let result = options
         .bootstrap
         .cache
-        .exchange_retrying(query, || {
+        .exchange_answer(query, || {
             let mut options = options.clone();
             options.bootstrap_query = true;
             move || {
@@ -1602,7 +1857,7 @@ async fn bootstrap_lookup_inner(
                 let wire = wire.clone();
                 async move {
                     let mut set = Picker::with_timeout(options.timeout);
-                    for server in &options.bootstrap.servers {
+                    for (index, server) in options.bootstrap.servers.iter().enumerate() {
                         let addr = server.socket_addr();
                         if addr.is_none() && server.protocol != NameServerProtocol::System {
                             continue;
@@ -1611,20 +1866,28 @@ async fn bootstrap_lookup_inner(
                         let wire = wire.clone();
                         let options = options.clone();
                         set.spawn(async move {
-                            let (server, options) = (&server, &options);
-                            let message = exchange_with_options(server, wire, |wire| async move {
-                                exchange_upstream_at(server, &wire, options, addr.as_slice()).await
-                            })
-                            .await?;
-                            acceptable_upstream_answer(message)
+                            let answer =
+                                exchange_with_options(&server, index, wire, &options, addr).await?;
+                            acceptable_upstream_answer(answer)
                         });
                     }
                     first_upstream_answer(set).await
                 }
             }
         })
-        .await?;
-    let (ips, _) = extract_ips_and_ttl(&response, record_type);
+        .await;
+    #[cfg(feature = "embed")]
+    if let Some(mut trace) = trace {
+        match &result {
+            Ok((answer, cached)) => {
+                trace.answered(answer.source, &options.bootstrap.servers, &[]);
+                trace.finish(&request, Ok(&answer.message), *cached);
+            }
+            Err(error) => trace.finish(&request, Err(error), false),
+        }
+    }
+    let (answer, _) = result?;
+    let (ips, _) = extract_ips_and_ttl(&answer.message, record_type);
     if ips.is_empty() {
         return Err(DnsError::ResolveFailed(format!(
             "no bootstrap {record_type} address for {host}"
@@ -1635,6 +1898,10 @@ async fn bootstrap_lookup_inner(
 
 #[derive(Debug)]
 struct BootstrapResolver {
+    #[cfg(feature = "embed")]
+    observer: Arc<mahoro_common::observer::ObserverSlot<QueryObserver>>,
+    #[cfg(feature = "embed")]
+    fake_ipv6: AtomicBool,
     servers: Vec<NameServer>,
     ipv6: Arc<AtomicBool>,
     prefer_h3: bool,
@@ -1747,10 +2014,7 @@ fn exchange_upstream_boxed<'a>(
     Box::pin(async move {
         if matches!(
             server.protocol,
-            NameServerProtocol::System
-                | NameServerProtocol::Dhcp
-                | NameServerProtocol::EasyTier
-                | NameServerProtocol::Tailscale
+            NameServerProtocol::EasyTier | NameServerProtocol::Tailscale
         ) {
             return exchange_upstream_at(server, query, options, &[]).await;
         }
@@ -1796,45 +2060,32 @@ async fn exchange_upstream_at(
     addrs: &[SocketAddr],
 ) -> Result<Message, DnsError> {
     let timeout = options.timeout;
-    match server.protocol {
-        NameServerProtocol::System => {
-            let servers = options.system_dns.servers().await?;
-            return exchange_udp_addresses(&servers, query, timeout, options, None).await;
-        }
-        NameServerProtocol::Dhcp => {
-            let discover_and_query = async {
-                let servers = options.bootstrap.dhcp.servers(&server.host).await?;
-                exchange_udp_addresses(&servers, query, timeout, options, Some(&server.host)).await
-            };
-            return tokio::time::timeout(timeout, discover_and_query)
-                .await
-                .map_err(|_| DnsError::ResolveFailed("DHCP DNS query timed out".into()))?;
-        }
-        NameServerProtocol::EasyTier | NameServerProtocol::Tailscale => {
-            let is_tailscale = server.protocol == NameServerProtocol::Tailscale;
-            let overlay = if is_tailscale {
-                "Tailscale"
-            } else {
-                "EasyTier"
-            };
-            let unavailable = || format!("proxy {:?} does not provide {overlay} DNS", server.host);
-            let router = options
-                .host_router
-                .as_ref()
-                .ok_or_else(|| DnsError::ProxyDnsFailed(unavailable()))?;
-            let request =
-                Message::from_bytes(query).map_err(|error| DnsError::Proto(error.to_string()))?;
-            let exchange = if is_tailscale {
-                router.exchange_tailscale(&server.host, &request)
-            } else {
-                router.exchange_easytier(&server.host, &request)
-            };
-            return tokio::time::timeout(timeout, exchange)
-                .await
-                .map_err(|_| DnsError::ProxyDnsFailed("context deadline exceeded".into()))?
-                .map_err(|error| DnsError::ProxyDnsFailed(error.to_string()));
-        }
-        _ => {}
+    if matches!(
+        server.protocol,
+        NameServerProtocol::EasyTier | NameServerProtocol::Tailscale
+    ) {
+        let is_tailscale = server.protocol == NameServerProtocol::Tailscale;
+        let overlay = if is_tailscale {
+            "Tailscale"
+        } else {
+            "EasyTier"
+        };
+        let unavailable = || format!("proxy {:?} does not provide {overlay} DNS", server.host);
+        let router = options
+            .host_router
+            .as_ref()
+            .ok_or_else(|| DnsError::ProxyDnsFailed(unavailable()))?;
+        let request =
+            Message::from_bytes(query).map_err(|error| DnsError::Proto(error.to_string()))?;
+        let exchange = if is_tailscale {
+            router.exchange_tailscale(&server.host, &request)
+        } else {
+            router.exchange_easytier(&server.host, &request)
+        };
+        return tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| DnsError::ProxyDnsFailed("context deadline exceeded".into()))?
+            .map_err(|error| DnsError::ProxyDnsFailed(error.to_string()));
     }
 
     if server.tag.is_none()
@@ -1967,7 +2218,7 @@ async fn open_quic_dns(
     server: &NameServer,
     options: &UpstreamOptions,
     addr: SocketAddr,
-) -> Result<(quinn_jls::Endpoint, SocketAddr), DnsError> {
+) -> Result<(crate::quic_socket::Endpoint, SocketAddr), DnsError> {
     if addr.ip().to_canonical().is_ipv6() && !options.bootstrap.ipv6.load(Ordering::Relaxed) {
         return Err(DnsError::ResolveFailed(
             "QUIC DNS upstream requires IPv6".into(),
@@ -2053,7 +2304,9 @@ async fn exchange_udp_addresses(
     timeout: Duration,
     options: &UpstreamOptions,
     interface: Option<&str>,
-) -> Result<Message, DnsError> {
+) -> Result<WireAnswer, DnsError> {
+    #[cfg(feature = "embed")]
+    let dhcp = interface.is_some();
     let route = options
         .host_router
         .clone()
@@ -2082,7 +2335,15 @@ async fn exchange_udp_addresses(
                     .as_ref()
                     .map(|(router, name)| (router.as_ref(), name.as_str())),
             };
-            acceptable_upstream_answer(exchange_udp(&upstream, &query, timeout).await?)
+            acceptable_upstream_answer(WireAnswer {
+                message: exchange_udp(&upstream, &query, timeout).await?,
+                #[cfg(feature = "embed")]
+                source: if dhcp {
+                    AnswerSource::Dhcp(addr)
+                } else {
+                    AnswerSource::System(addr)
+                },
+            })
         });
     }
     first_upstream_answer(pending).await

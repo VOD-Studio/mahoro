@@ -105,15 +105,14 @@ impl TailscaleUnderlay {
             return Ok((Box::new(proxy), peer));
         }
 
-        let resolver = context.resolver.proxy_server();
         let scoped = scoped_socket_address(host, port);
         let plain = scoped.map(|s| s.ip().to_string());
         let lookup_host = plain.as_deref().unwrap_or(host);
-        let resolved = match self.preference.only() {
-            Some(family) => resolver.resolve_real_ip_family(lookup_host, family).await,
-            None => resolver.resolve_real_ip(lookup_host).await,
-        }
-        .map_err(lookup_error)?;
+        let resolved = context
+            .resolver
+            .resolve_proxy_host(lookup_host, self.preference.only())
+            .await
+            .map_err(lookup_error)?;
         let addresses: Vec<_> = match scoped {
             Some(socket) => vec![socket],
             None => resolved
@@ -459,6 +458,31 @@ saj3XuR/9zPJMlvlFXiQBoPGSgL8EwV4CA==
         assert_eq!(with_custom.len(), baseline.len() + 1);
     }
 
+    #[tokio::test]
+    async fn tailnet_lock_bootstrap_never_dials_around_a_missing_proxy() {
+        let control = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let context = DialContext::new(
+            Arc::new(Dialer::default()),
+            Arc::new(DnsResolver::new(ResolverConfig::default())),
+        )
+        .via_proxy(&Arc::from("missing"));
+        let config = ts_control::Config {
+            server_url: format!("http://{}/", control.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+            allow_http_key_fetch: true,
+            underlay: TailscaleUnderlay::new(&context, None, None, DirectIpPreference::DualStack)
+                .net_underlay(),
+            ..Default::default()
+        };
+        let keys = tailscale::keys::NodeState::generate();
+        tokio::select! {
+            result = ts_control::tka_bootstrap(&config, &keys, String::new()) => {
+                assert!(matches!(result, Err(ts_control::TkaSyncError::NetworkError)));
+            }
+            _ = control.accept() => panic!("Tailnet Lock connected directly"),
+        }
+    }
     #[tokio::test]
     async fn tcp_and_udp_underlay_route_through_dialer_proxy_and_direct_hosts() {
         let udp_server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();

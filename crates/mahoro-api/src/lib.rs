@@ -175,7 +175,10 @@ impl Controller {
             runtime,
             logs: Arc::new(Observable::new(1024)),
             local_socket: false,
-            embed_mode: cfg!(all(target_os = "android", feature = "android-cmfa")),
+            embed_mode: cfg!(any(
+                feature = "embed",
+                all(target_os = "android", feature = "android-cmfa")
+            )),
             restart: None,
         }
     }
@@ -196,8 +199,23 @@ impl Controller {
     }
 
     pub fn log(&self, level: LogLevel, message: impl Into<String>) {
-        let message = message.into();
-        if level != LogLevel::Silent && level as u8 >= self.runtime.current().raw.log_level as u8 {
+        self.log_formatted(level, "{}", message.into());
+    }
+
+    fn log_formatted(&self, level: LogLevel, template: &'static str, message: String) {
+        #[cfg(feature = "embed")]
+        mahoro_core::logging::emit_log(level, template, &message);
+        #[cfg(not(feature = "embed"))]
+        let _ = template;
+        self.forward_log(level, message);
+    }
+
+    /// 转发已在源头观察的出站日志，避免二次上报。嵌入式宿主自行处理私密正文。
+    pub fn forward_log(&self, level: LogLevel, message: String) {
+        if !self.embed_mode
+            && level != LogLevel::Silent
+            && level as u8 >= self.runtime.current().raw.log_level as u8
+        {
             print_log(level.as_str(), &message);
         }
         self.logs.publish(LogEvent { level, message });
@@ -491,7 +509,7 @@ async fn upgrade_core(
             ));
         }
         let path = executable_path()?;
-        state.log(LogLevel::Info, "start update");
+        state.log_formatted(LogLevel::Info, "start update", "start update".into());
         state
             .runtime
             .upgrade_core(path.clone(), channel, force)
@@ -516,8 +534,9 @@ async fn update_ui(State(state): State<Controller>) -> Result<Json<Value>, ApiEr
 
 async fn update_geodata(State(state): State<Controller>) -> Result<StatusCode, ApiError> {
     state.runtime.update_geodata().await.map_err(|error| {
-        state.log(
+        state.log_formatted(
             LogLevel::Error,
+            "[GEO] update GEO databases failed: {error}",
             format!("[GEO] update GEO databases failed: {error}"),
         );
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error)
@@ -798,7 +817,11 @@ async fn put_storage(
         && let Some(cache) = state.tunnel().cache()
         && let Err(error) = cache.set_storage(&key, &body)
     {
-        state.log(LogLevel::Warning, format!("storage write failed: {error}"));
+        state.log_formatted(
+            LogLevel::Warning,
+            "storage write failed: {error}",
+            format!("storage write failed: {error}"),
+        );
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -824,6 +847,68 @@ mod tests {
 
         fn apply(&self, _change: ConfigChange) -> BoxFuture<'_, Result<(), String>> {
             Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[cfg(feature = "embed")]
+    #[tokio::test]
+    async fn embedded_log_threshold_does_not_duplicate_forwarded_messages() {
+        use mahoro_core::logging::set_log_observer;
+
+        let raw = RawConfig::default();
+        let tunnel = Tunnel::from_raw_config(&raw, None).unwrap();
+        let controller = Controller::new(Arc::new(TestRuntime(RunningConfig {
+            raw: Arc::new(raw),
+            tunnel,
+        })));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        set_log_observer(
+            LogLevel::Warning,
+            Some(Arc::new(move |event| {
+                tx.send((event.level, event.template, event.message.to_owned()))
+                    .unwrap();
+            })),
+        );
+        controller.log(LogLevel::Info, "below threshold");
+        controller.log(LogLevel::Silent, "disabled");
+        controller.log(LogLevel::Warning, "new event");
+        controller.forward_log(LogLevel::Error, "outbound event".to_owned());
+        set_log_observer(LogLevel::Silent, None);
+        controller.log(LogLevel::Error, "after detach");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            (LogLevel::Warning, "{}", "new event".to_owned())
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(feature = "embed")]
+    #[tokio::test]
+    async fn embedded_controller_does_not_expose_daemon_operations_by_default() {
+        let raw = RawConfig::default();
+        let tunnel = Tunnel::from_raw_config(&raw, None).unwrap();
+        let (restart, _requests) = mpsc::channel(1);
+        let router = Controller::new(Arc::new(TestRuntime(RunningConfig {
+            raw: Arc::new(raw),
+            tunnel,
+        })))
+        .with_restart(restart)
+        .router();
+        for (method, path, expected) in [
+            (Method::PUT, "/configs", StatusCode::METHOD_NOT_ALLOWED),
+            (Method::PATCH, "/configs", StatusCode::METHOD_NOT_ALLOWED),
+            (Method::POST, "/restart", StatusCode::NOT_FOUND),
+            (Method::POST, "/upgrade", StatusCode::NOT_FOUND),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            assert_eq!(
+                router.clone().oneshot(request).await.unwrap().status(),
+                expected
+            );
         }
     }
 

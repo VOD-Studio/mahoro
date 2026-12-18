@@ -98,8 +98,7 @@ impl Dialer for PhysicalDialer {
             // Literal lookup checks both explicit ip-version and global IPv6.
             context
                 .resolver
-                .proxy_server()
-                .resolve_real_ip_family(&remote.ip().to_string(), family)
+                .resolve_proxy_host(&remote.ip().to_string(), Some(family))
                 .await
                 .map_err(lookup_error)?;
         }
@@ -116,15 +115,14 @@ impl Dialer for PhysicalDialer {
         if let Some(proxy) = context.dial_via_proxy(host, port).await? {
             return Ok(Box::new(proxy));
         }
-        let resolver = context.resolver.proxy_server();
         let scoped = scoped_socket_address(host, port);
         let plain = scoped.map(|s| s.ip().to_string());
         let host = plain.as_deref().unwrap_or(host);
-        let resolved = match self.preference.only() {
-            Some(family) => resolver.resolve_real_ip_family(host, family).await,
-            None => resolver.resolve_real_ip(host).await,
-        }
-        .map_err(lookup_error)?;
+        let resolved = context
+            .resolver
+            .resolve_proxy_host(host, self.preference.only())
+            .await
+            .map_err(lookup_error)?;
         let addresses: Vec<_> = match scoped {
             Some(socket) => vec![socket],
             None => resolved

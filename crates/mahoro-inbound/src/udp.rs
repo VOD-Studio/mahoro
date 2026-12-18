@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use dashmap::{DashMap, mapref::entry::Entry};
 use mahoro_common::buffer_pool::{PooledBuffer, UDP_RECEIVE_BUFFER_SIZE};
 use mahoro_common::metadata::{InboundType, Metadata, Network};
-use mahoro_core::tunnel::Tunnel;
+use mahoro_core::tunnel::{ForwardingGeneration, Tunnel};
 use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
 use mahoro_core::udp_dispatch::{UdpAssociationId, UdpDispatchKey};
 use mahoro_net::transparent;
@@ -19,7 +19,7 @@ use mahoro_transport::shadowsocks::{Ss2022UdpReply, SsCipherKind, encrypt_udp_pa
 use mahoro_transport::socks5::{self, SocksAddr};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 use crate::socks::socks_addr_to_metadata;
 use crate::trojan::set_target;
@@ -54,7 +54,34 @@ pub(crate) struct UdpIngress<'a> {
 
 type UdpResponse = (SocketAddr, Vec<u8>, oneshot::Sender<io::Result<()>>);
 type FramedResponse = (SocketAddr, Vec<u8>);
-type PacketSender = mpsc::Sender<UdpPacket<Reply>>;
+
+struct PacketSender {
+    sender: mpsc::Sender<UdpPacket<Reply>>,
+    generation: ForwardingGeneration,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SessionKey {
+    #[cfg(feature = "embed")]
+    owner: Option<UdpAssociationId>,
+    dispatch: UdpDispatchKey,
+}
+
+// 转发任务可能在首次轮询前就被取消，队列的释放不能依赖正常返回。
+struct SessionQueue {
+    key: SessionKey,
+    sessions: std::sync::Weak<DashMap<SessionKey, PacketSender>>,
+    packets: mpsc::Receiver<UdpPacket<Reply>>,
+}
+
+impl Drop for SessionQueue {
+    fn drop(&mut self) {
+        self.packets.close();
+        if let Some(sessions) = self.sessions.upgrade() {
+            sessions.remove_if(&self.key, |_, entry| entry.sender.is_closed());
+        }
+    }
+}
 
 struct Incoming<'a> {
     inbound_type: InboundType,
@@ -139,7 +166,8 @@ impl RoamingReplies {
 /// Reuses the chosen outbound across UDP listeners receiving the same ingress session.
 #[derive(Clone, Default)]
 pub struct UdpSessions {
-    senders: Arc<DashMap<UdpDispatchKey, PacketSender>>,
+    senders: Arc<DashMap<SessionKey, PacketSender>>,
+    #[cfg(not(feature = "embed"))]
     roaming: Arc<Mutex<RoamingReplies>>,
 }
 
@@ -170,42 +198,53 @@ impl UdpSessions {
         };
         let mut buffer = PooledBuffer::new(socket_capacity);
         let (replies, mut outgoing) = mpsc::channel::<UdpResponse>(128);
+        #[cfg(feature = "embed")]
+        let mut roaming = RoamingReplies::default();
 
-        loop {
-            let (size, peer) = tokio::select! {
-                packet = socket.recv_from(&mut buffer) => match packet {
-                    Ok(received) => received,
-                    // Windows reports ICMP port-unreachable on a previous send_to as WSAECONNRESET.
-                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
-                    Err(error) => return Err(error),
-                },
-                Some((peer, payload, result)) = outgoing.recv() => {
-                    let _ = result.send(socket.send_to(&payload, peer).await.map(|_| ()));
+        crate::listener::serve(async move {
+            loop {
+                let (size, peer) = tokio::select! {
+                    packet = socket.recv_from(&mut buffer) => match packet {
+                        Ok(received) => received,
+                        // Windows reports ICMP port-unreachable on a previous send_to as WSAECONNRESET.
+                        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
+                        Err(error) => return Err(error),
+                    },
+                    Some((peer, payload, mut result)) = outgoing.recv() => {
+                        tokio::select! {
+                            biased;
+                            _ = result.closed() => {}
+                            sent = socket.send_to(&payload, peer) => {
+                                let _ = result.send(sent.map(|_| ()));
+                            }
+                        }
+                        continue;
+                    }
+                };
+                if size > UDP_RECEIVE_BUFFER_SIZE {
                     continue;
                 }
-            };
-            if size > UDP_RECEIVE_BUFFER_SIZE {
-                continue;
+                if let Some((ingress, format)) = inbound(peer, &mut buffer[..size])
+                    && ingress.tunnel.allows_inbound(ingress.inbound_type)
+                {
+                    let reply = match format {
+                        UdpReplyFormat::Shadowsocks2022(codec) => {
+                            #[cfg(not(feature = "embed"))]
+                            let mut roaming =
+                                self.roaming.lock().expect("Shadowsocks 2022 reply routes");
+                            Reply::Roaming(roaming.update(codec, peer, local, &replies))
+                        }
+                        format => Reply::Listener {
+                            peer,
+                            sender: replies.clone(),
+                            format,
+                        },
+                    };
+                    self.forward(peer, Some(local), ingress, reply, 0);
+                }
             }
-            if let Some((ingress, format)) = inbound(peer, &mut buffer[..size])
-                && ingress.tunnel.allows_inbound(ingress.inbound_type)
-            {
-                let reply = match format {
-                    UdpReplyFormat::Shadowsocks2022(codec) => Reply::Roaming(
-                        self.roaming
-                            .lock()
-                            .expect("Shadowsocks 2022 reply routes")
-                            .update(codec, peer, local, &replies),
-                    ),
-                    format => Reply::Listener {
-                        peer,
-                        sender: replies.clone(),
-                        format,
-                    },
-                };
-                self.forward(peer, Some(local), ingress, reply, 0);
-            }
-        }
+        })
+        .await
     }
 
     pub(crate) async fn serve_transparent(
@@ -217,26 +256,31 @@ impl UdpSessions {
         let local = socket.local_addr()?;
         let mut buffer = PooledBuffer::new(UDP_RECEIVE_BUFFER_SIZE);
         let mut control = PooledBuffer::new(1024);
-        loop {
-            if let Some(packet) = transparent::recv_udp(&socket, &mut buffer, &mut control).await? {
-                self.forward(
-                    packet.peer,
-                    Some(local),
-                    UdpIngress {
-                        target: SocksAddr::from_socket_addr(packet.target),
-                        payload: Cow::Borrowed(&buffer[..packet.size]),
-                        inbound_type: InboundType::TProxy,
-                        name: route.name.clone().unwrap_or_default(),
-                        user: String::new(),
-                        proxy: route.proxy.clone(),
-                        rule: route.rule.clone(),
-                        tunnel: current_tunnel(),
-                    },
-                    Reply::Transparent,
-                    packet.dscp,
-                );
+        crate::listener::serve(async move {
+            loop {
+                if let Some(packet) =
+                    transparent::recv_udp(&socket, &mut buffer, &mut control).await?
+                {
+                    self.forward(
+                        packet.peer,
+                        Some(local),
+                        UdpIngress {
+                            target: SocksAddr::from_socket_addr(packet.target),
+                            payload: Cow::Borrowed(&buffer[..packet.size]),
+                            inbound_type: InboundType::TProxy,
+                            name: route.name.clone().unwrap_or_default(),
+                            user: String::new(),
+                            proxy: route.proxy.clone(),
+                            rule: route.rule.clone(),
+                            tunnel: current_tunnel(),
+                        },
+                        Reply::Transparent,
+                        packet.dscp,
+                    );
+                }
             }
-        }
+        })
+        .await
     }
 
     /// Routes a datagram the host sent through a TUN interface. Answers go back into the
@@ -313,10 +357,12 @@ impl UdpSessions {
         lifetime: UdpSessionLifetime,
         metadata: impl FnOnce(&SocksAddr) -> Metadata + Send + 'static,
     ) {
+        let Some(permit) = tunnel.admit_forwarding(incoming.inbound_type) else {
+            return;
+        };
         tunnel.udp_dispatcher().dispatch(key, || {
             let sessions = self.clone();
             let tunnel = tunnel.clone();
-            let inbound_type = incoming.inbound_type;
             let packet = UdpPacket {
                 target: incoming
                     .target
@@ -327,11 +373,11 @@ impl UdpSessions {
                 resolver: tunnel.resolver().clone(),
                 reply: incoming.reply,
             };
-            move || {
-                if tunnel.allows_inbound(inbound_type) {
-                    sessions.admit(key, tunnel, packet, lifetime, metadata);
+            crate::listener::queued(move || {
+                if !permit.is_cancelled() {
+                    sessions.admit(key, tunnel, permit, packet, lifetime, metadata);
                 }
-            }
+            })
         });
     }
 
@@ -339,6 +385,7 @@ impl UdpSessions {
         &self,
         key: UdpDispatchKey,
         tunnel: Arc<Tunnel>,
+        permit: ForwardingGeneration,
         packet: UdpPacket<Reply>,
         lifetime: UdpSessionLifetime,
         metadata: impl FnOnce(&SocksAddr) -> Metadata,
@@ -346,9 +393,17 @@ impl UdpSessions {
         if !tunnel.accepts_udp_target(&packet.target) {
             return;
         }
-        let entry = self.senders.entry(key);
-        let packet = if let Entry::Occupied(existing) = &entry {
-            match existing.get().try_send(packet) {
+        let session_key = SessionKey {
+            #[cfg(feature = "embed")]
+            owner: crate::listener::owner_id(),
+            dispatch: key,
+        };
+        let entry = self.senders.entry(session_key);
+        // 暂停后立即恢复时，旧队列可能尚未被调度退出。
+        let packet = if let Entry::Occupied(existing) = &entry
+            && !existing.get().generation.is_cancelled()
+        {
+            match existing.get().sender.try_send(packet) {
                 Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => return,
                 Err(mpsc::error::TrySendError::Closed(packet)) => packet,
             }
@@ -356,16 +411,23 @@ impl UdpSessions {
             packet
         };
         let metadata = metadata(&packet.target);
-        let (sender, mut packets) = mpsc::channel(UDP_QUEUE_CAPACITY);
+        let (sender, packets) = mpsc::channel(UDP_QUEUE_CAPACITY);
         let write_back = WriteBack {
             packets: sender.downgrade(),
             tunnel: tunnel.clone(),
             sockets: Mutex::new(TransparentSockets::default()),
         };
-        drop(entry.insert(sender));
+        drop(entry.insert(PacketSender {
+            sender,
+            generation: permit.clone(),
+        }));
 
-        let sessions = Arc::downgrade(&self.senders);
-        tokio::spawn(async move {
+        let mut queue = SessionQueue {
+            sessions: Arc::downgrade(&self.senders),
+            key: session_key,
+            packets,
+        };
+        crate::listener::spawn(permit, async move {
             // The Shadowsocks NAT session replies through the key and socket
             // selected by its first authenticated packet.
             let pinned_reply = matches!(
@@ -383,7 +445,7 @@ impl UdpSessions {
                 .handle_udp(
                     metadata,
                     packet,
-                    &mut packets,
+                    &mut queue.packets,
                     lifetime,
                     |_| {},
                     |reply, origin, payload| {
@@ -391,10 +453,6 @@ impl UdpSessions {
                     },
                 )
                 .await;
-            drop(packets);
-            if let Some(sessions) = sessions.upgrade() {
-                sessions.remove_if(&key, |_, sender| sender.is_closed());
-            }
         });
     }
 }
@@ -414,6 +472,7 @@ impl FramedIngress {
     ) -> Self {
         let sessions = UdpSessions {
             senders: Arc::new(DashMap::with_shard_amount(2)),
+            #[cfg(not(feature = "embed"))]
             roaming: Arc::default(),
         };
         Self::with_key(
@@ -492,7 +551,13 @@ struct WriteBack {
 #[derive(Default)]
 struct TransparentSockets {
     sockets: HashMap<SocketAddr, Arc<UdpSocket>>,
-    readers: JoinSet<()>,
+    stop: CancellationToken,
+}
+
+impl Drop for TransparentSockets {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
 }
 
 impl WriteBack {
@@ -581,10 +646,19 @@ impl WriteBack {
         let target = SocksAddr::from_socket_addr(origin);
         // This connected socket can receive subsequent datagrams for the same endpoints.
         // Its reader stays with the NAT session, including after the listener is replaced.
-        state.readers.spawn(async move {
+        let stop = state.stop.clone();
+        let permit = tunnel
+            .admit_forwarding(InboundType::TProxy)
+            .ok_or(io::ErrorKind::Interrupted)?;
+        crate::listener::spawn(permit, async move {
             let mut buf = PooledBuffer::new(UDP_RECEIVE_BUFFER_SIZE);
             loop {
-                let size = match reader.recv(&mut buf).await {
+                let received = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    received = reader.recv(&mut buf) => received,
+                };
+                let size = match received {
                     Ok(size) => size,
                     Err(error)
                         if matches!(
@@ -602,6 +676,9 @@ impl WriteBack {
                 if sender.is_closed() {
                     break;
                 }
+                let Some(permit) = tunnel.admit_forwarding(InboundType::TProxy) else {
+                    break;
+                };
                 tunnel
                     .udp_dispatcher()
                     .dispatch(UdpDispatchKey::Source(peer), || {
@@ -612,11 +689,11 @@ impl WriteBack {
                             resolver: tunnel.resolver().clone(),
                             reply: Reply::Transparent,
                         };
-                        move || {
-                            if tunnel.allows_inbound(InboundType::TProxy) {
+                        crate::listener::queued(move || {
+                            if !permit.is_cancelled() {
                                 let _ = sender.try_send(packet);
                             }
-                        }
+                        })
                     });
             }
         });
@@ -656,4 +733,52 @@ async fn send_datagram(
         .await
         .map_err(io::Error::other)?;
     sent.await.map_err(io::Error::other)?
+}
+
+#[cfg(all(test, feature = "embed"))]
+mod tests {
+    use super::*;
+    use mahoro_core::config::RawConfig;
+
+    #[tokio::test]
+    async fn queued_packet_cannot_restart_a_retired_route() {
+        let tunnel = Tunnel::from_raw_config(
+            &RawConfig {
+                rules: vec!["MATCH,DIRECT".into()],
+                ..RawConfig::default()
+            },
+            None,
+        )
+        .unwrap();
+        let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = SocksAddr::from_socket_addr(backend.local_addr().unwrap());
+        let (tx, _rx) = mpsc::channel(1);
+        let ingress = FramedIngress::new(
+            Metadata {
+                network: Network::Udp,
+                inbound_type: InboundType::Socks5,
+                ..Metadata::default()
+            },
+            tx,
+            true,
+        );
+
+        // 单线程运行时尚未轮询分派任务。立即恢复，首包也不能借新代次放行。
+        ingress.forward(&tunnel, target.clone(), vec![1]);
+        drop(tunnel.suspend_forwarding());
+        ingress.forward(&tunnel, target, vec![2]);
+        let mut bytes = [0; 1];
+        tokio::time::timeout(Duration::from_secs(3), backend.recv(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, [2]);
+
+        let pause = tunnel.suspend_forwarding();
+        tokio::time::timeout(Duration::from_secs(3), pause.wait())
+            .await
+            .unwrap();
+        assert!(ingress.sessions.senders.is_empty());
+        assert!(tunnel.stats().is_empty());
+    }
 }

@@ -17,17 +17,21 @@ tun-userspace = ["device"]
 android-cmfa = []
 ip-stack = ["dep:bytes", "dep:futures-util", "dep:getrandom", "dep:ipnet", "dep:tcpip", "dep:tokio", "dep:tokio-smoltcp", "dep:tokio-util"]
 # A host TUN interface whose packets a userspace stack turns into connections and datagrams.
-device = ["dep:bytes", "dep:getrandom", "dep:ipnet", "dep:tcpip", "tcpip/xtun", "dep:tokio", "dep:xtun"]
+device = ["dep:bytes", "dep:getrandom", "dep:ipnet", "dep:rustix", "dep:smallvec", "dep:tcpip", "tcpip/xtun", "dep:tokio", "tokio/net", "tokio/time", "dep:xtun"]
 [dependencies]
 bytes = { version = "1", optional = true }
 futures-util = { version = "0.3", features = ["sink"], optional = true }
 getrandom = { version = "0.4", optional = true }
 ipnet = { version = "2", optional = true }
 tcpip = { version = "0.2", optional = true }
-tokio = { version = "1", features = ["macros", "rt", "sync"], optional = true }
+tokio = { version = "1.54", features = ["macros", "rt", "sync"], optional = true }
 tokio-smoltcp = { version = "=0.5.2", default-features = false, features = ["proto-ipv4", "proto-ipv6"], optional = true }
 tokio-util = { version = "0.7", optional = true }
 xtun = { version = "0.2.1", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"], optional = true }
+smallvec = { version = "1", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 md-5 = "0.11"
@@ -48,7 +52,7 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 md-5 = "0.11"
-tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "test-util", "time"] }
 
 [target.'cfg(not(target_has_atomic = "64"))'.dependencies]
 portable-atomic = { version = "1", features = ["fallback"] }

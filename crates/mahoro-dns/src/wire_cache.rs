@@ -7,6 +7,11 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "embed")]
+use futures_util::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
 use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::{Record, RecordType};
 use lru::LruCache;
@@ -15,7 +20,40 @@ use tokio::sync::watch;
 
 use crate::resolver::{CacheAlgorithm, DnsError};
 
-type PendingResult = Result<Arc<Message>, Arc<DnsError>>;
+// 胜出的上游随答案一起参与合并、过期刷新和淘汰。缓存不持有解析器、凭证或观察者。
+#[derive(Debug, Clone)]
+pub(crate) struct WireAnswer {
+    pub message: Message,
+    #[cfg(feature = "embed")]
+    pub source: AnswerSource,
+}
+
+#[cfg(feature = "embed")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AnswerSource {
+    Primary(usize),
+    Fallback(usize),
+    System(std::net::SocketAddr),
+    Dhcp(std::net::SocketAddr),
+}
+
+impl WireAnswer {
+    pub(crate) fn new(message: Message, _index: usize) -> Self {
+        Self {
+            message,
+            #[cfg(feature = "embed")]
+            source: AnswerSource::Primary(_index),
+        }
+    }
+}
+
+impl From<Message> for WireAnswer {
+    fn from(message: Message) -> Self {
+        Self::new(message, 0)
+    }
+}
+
+type PendingResult = Result<Arc<WireAnswer>, Arc<DnsError>>;
 type PendingQuery = watch::Receiver<Option<PendingResult>>;
 type PendingSender = watch::Sender<Option<PendingResult>>;
 
@@ -27,12 +65,13 @@ struct InFlight {
 
 #[derive(Debug)]
 struct Entry {
-    response: Message,
+    response: WireAnswer,
     expires: Instant,
 }
 
 impl Entry {
-    fn new(query: &Query, response: &Message, round_expiration: bool) -> Option<Self> {
+    fn new(query: &Query, answer: &WireAnswer, round_expiration: bool) -> Option<Self> {
+        let response = &answer.message;
         if response.metadata.truncation
             || response.signature.is_some()
             || (query.query_type() == RecordType::TXT
@@ -54,9 +93,9 @@ impl Entry {
         if ttl == 0 {
             return None;
         }
-        let mut response = response.clone();
+        let mut response = answer.clone();
         // The DNS service adds an OPT record for the current client when needed.
-        response.edns = None;
+        response.message.edns = None;
         let mut expires = Instant::now() + Duration::from_secs(u64::from(ttl));
         if round_expiration {
             // The reference ARC stores Unix-second deadlines.
@@ -68,8 +107,9 @@ impl Entry {
         Some(Self { response, expires })
     }
 
-    fn answer(&self, now: Instant) -> (Message, bool) {
-        let mut response = self.response.clone();
+    fn answer(&self, now: Instant) -> (WireAnswer, bool) {
+        let mut answer = self.response.clone();
+        let response = &mut answer.message;
         let stale = now >= self.expires;
         let remaining = self.expires.saturating_duration_since(now).as_secs() as u32;
         for records in [
@@ -85,7 +125,7 @@ impl Entry {
                 age_section(records, remaining);
             }
         }
-        (response, stale)
+        (answer, stale)
     }
 }
 
@@ -112,7 +152,7 @@ impl Entries {
         }
     }
 
-    fn put(&mut self, query: Query, response: &Message) {
+    fn put(&mut self, query: Query, response: &WireAnswer) {
         if let Some(entry) = Entry::new(&query, response, matches!(self, Self::Arc(_))) {
             match self {
                 Self::Lru(cache) => {
@@ -135,6 +175,40 @@ impl Entries {
 struct State {
     entries: Entries,
     pending: HashMap<Query, InFlight>,
+    #[cfg(feature = "embed")]
+    forwarding: HashMap<Query, std::sync::Weak<ForwardingFlight>>,
+}
+
+#[cfg(feature = "embed")]
+enum ScopedQuery<F> {
+    Isolated(std::pin::Pin<Box<F>>),
+    Forwarding(Arc<ForwardingFlight>),
+}
+
+// 只由业务等待者持有。最后一个等待者退出时同步释放未完成的上游请求；
+// 普通 singleflight 的后台重试、过期刷新与该生命周期无关。
+#[cfg(feature = "embed")]
+#[derive(Debug)]
+struct ForwardingFlight {
+    cache: Arc<WireCache>,
+    key: Query,
+    result: Shared<BoxFuture<'static, PendingResult>>,
+}
+
+#[cfg(feature = "embed")]
+impl Drop for ForwardingFlight {
+    fn drop(&mut self) {
+        let mut state = self.cache.0.lock().expect("DNS cache lock");
+        if state
+            .forwarding
+            .get(&self.key)
+            .is_some_and(|current| std::ptr::eq(current.as_ptr(), self))
+            && let Some((key, _)) = state.forwarding.remove_entry(&self.key)
+            && let Some(Ok(answer)) = self.result.peek()
+        {
+            state.entries.put(key, answer);
+        }
+    }
 }
 
 /// DNS responses and in-flight requests for one resolver instance.
@@ -156,6 +230,8 @@ impl WireCache {
                 CacheAlgorithm::Arc => Entries::Arc(Box::new(ArcCache::new(capacity))),
             },
             pending: HashMap::new(),
+            #[cfg(feature = "embed")]
+            forwarding: HashMap::new(),
         }))
     }
 
@@ -163,10 +239,15 @@ impl WireCache {
         let mut state = self.0.lock().expect("DNS cache lock");
         state.entries.clear();
         state.pending.clear();
+        #[cfg(feature = "embed")]
+        state.forwarding.clear();
     }
 
     pub(crate) fn reset_pending(&self) {
-        self.0.lock().expect("DNS cache lock").pending.clear();
+        let mut state = self.0.lock().expect("DNS cache lock");
+        state.pending.clear();
+        #[cfg(feature = "embed")]
+        state.forwarding.clear();
     }
 
     /// Return the response and whether it came from cache. Expired responses
@@ -181,6 +262,7 @@ impl WireCache {
     {
         self.exchange_inner(query, || (fetch(), None::<fn() -> F>))
             .await
+            .map(|(answer, cached)| (answer.message, cached))
     }
 
     /// A single failed request gets one background retry in the reference
@@ -195,6 +277,21 @@ impl WireCache {
         F: Future<Output = Result<Message, DnsError>> + Send + 'static,
         R: Fn() -> F + Send + 'static,
     {
+        self.exchange_answer(query, prepare)
+            .await
+            .map(|(answer, cached)| (answer.message, cached))
+    }
+
+    pub(crate) async fn exchange_answer<F, R, T>(
+        self: &Arc<Self>,
+        query: &Query,
+        prepare: impl FnOnce() -> R,
+    ) -> Result<(WireAnswer, bool), DnsError>
+    where
+        F: Future<Output = Result<T, DnsError>> + Send + 'static,
+        R: Fn() -> F + Send + 'static,
+        T: Into<WireAnswer>,
+    {
         self.exchange_inner(query, || {
             let fetch = prepare();
             (fetch(), Some(fetch))
@@ -202,15 +299,67 @@ impl WireCache {
         .await
     }
 
-    async fn exchange_inner<F, R>(
+    async fn exchange_inner<F, R, T>(
         self: &Arc<Self>,
         query: &Query,
         prepare: impl FnOnce() -> (F, Option<R>),
-    ) -> Result<(Message, bool), DnsError>
+    ) -> Result<(WireAnswer, bool), DnsError>
     where
-        F: Future<Output = Result<Message, DnsError>> + Send + 'static,
+        F: Future<Output = Result<T, DnsError>> + Send + 'static,
         R: FnOnce() -> F + Send + 'static,
+        T: Into<WireAnswer>,
     {
+        #[cfg(feature = "embed")]
+        if crate::resolver::scoped_request() {
+            let request = {
+                let mut state = self.0.lock().expect("DNS cache lock");
+                let now = Instant::now();
+                if let Some(entry) = state.entries.get(query)
+                    && now < entry.expires
+                {
+                    return Ok((entry.answer(now).0, true));
+                }
+                if crate::resolver::request::isolated() {
+                    ScopedQuery::Isolated(Box::pin(prepare().0))
+                } else if let Some(active) = state
+                    .forwarding
+                    .get(query)
+                    .and_then(std::sync::Weak::upgrade)
+                {
+                    ScopedQuery::Forwarding(active)
+                } else {
+                    let (upstream, _) = prepare();
+                    let result = async move {
+                        upstream
+                            .await
+                            .map(|value| Arc::new(value.into()))
+                            .map_err(Arc::new)
+                    }
+                    .boxed()
+                    .shared();
+                    let flight = Arc::new(ForwardingFlight {
+                        cache: self.clone(),
+                        key: query.clone(),
+                        result,
+                    });
+                    state
+                        .forwarding
+                        .insert(query.clone(), Arc::downgrade(&flight));
+                    ScopedQuery::Forwarding(flight)
+                }
+            };
+            return match request {
+                ScopedQuery::Isolated(upstream) => {
+                    upstream.await.map(|answer| (answer.into(), false))
+                }
+                ScopedQuery::Forwarding(flight) => flight
+                    .result
+                    .clone()
+                    .await
+                    .map(|answer| ((*answer).clone(), false))
+                    .map_err(DnsError::Shared),
+            };
+        }
         let (answer, mut pending) = {
             let mut state = self.0.lock().expect("DNS cache lock");
             let answer = match state
@@ -241,11 +390,17 @@ impl WireCache {
                     let (upstream, retry) = prepare();
                     let request = pending.clone();
                     tokio::spawn(async move {
-                        let answer = upstream.await.map(Arc::new).map_err(Arc::new);
+                        let answer = upstream
+                            .await
+                            .map(|value| Arc::new(value.into()))
+                            .map_err(Arc::new);
                         let next = cache.finish(&key, &request, &answer, retry.is_some());
                         result.send_replace(Some(answer));
                         if let (Some(fetch), Some((result, request))) = (retry, next) {
-                            let answer = fetch().await.map(Arc::new).map_err(Arc::new);
+                            let answer = fetch()
+                                .await
+                                .map(|value| Arc::new(value.into()))
+                                .map_err(Arc::new);
                             cache.finish(&key, &request, &answer, false);
                             result.send_replace(Some(answer));
                         }

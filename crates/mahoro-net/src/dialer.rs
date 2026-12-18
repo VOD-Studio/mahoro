@@ -18,18 +18,18 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpSocket, UdpSocket};
-use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout};
 
 pub use crate::tcp::TcpConnection;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(all(unix, feature = "android-cmfa"))]
+#[cfg(all(unix, feature = "embed"))]
 mod protect;
-#[cfg(all(unix, feature = "android-cmfa"))]
+#[cfg(all(unix, feature = "embed"))]
 pub use protect::{SocketProtector, set_socket_protector};
 
 /// Whether adapters opening their own sockets would bypass an active TUN
@@ -49,9 +49,9 @@ pub fn underlay_hooks_active() -> bool {
         windows
     )))]
     let routing = false;
-    #[cfg(all(unix, feature = "android-cmfa"))]
+    #[cfg(all(unix, feature = "embed"))]
     let protected = protect::is_active();
-    #[cfg(not(all(unix, feature = "android-cmfa")))]
+    #[cfg(not(all(unix, feature = "embed")))]
     let protected = false;
     routing || protected
 }
@@ -194,11 +194,8 @@ impl Dialer {
         opts: Option<&DialOptions>,
     ) -> io::Result<TcpConnection> {
         let opts = opts.unwrap_or(&self.default_options);
-        self.dial_tcp_addresses(addrs, &|addr| {
-            let options = opts.clone();
-            async move { dial_tcp_addr(addr, &options).await }
-        })
-        .await
+        self.dial_tcp_addresses(addrs, &|addr| dial_tcp_addr(addr, opts))
+            .await
     }
 
     async fn dial_tcp_addresses<T, F, Fut>(
@@ -207,9 +204,8 @@ impl Dialer {
         connect: &F,
     ) -> io::Result<T>
     where
-        T: Send + 'static,
         F: Fn(SocketAddr) -> Fut,
-        Fut: Future<Output = io::Result<T>> + Send + 'static,
+        Fut: Future<Output = io::Result<T>>,
     {
         if addrs.is_empty() {
             return Err(io::Error::new(
@@ -232,22 +228,13 @@ impl Dialer {
             return Err(error);
         }
 
-        let mut set = JoinSet::new();
-        for &addr in addrs {
-            set.spawn(connect(addr));
-        }
-
-        let mut last_err = io::Error::new(io::ErrorKind::NotConnected, "all dial attempts failed");
-        while let Some(res) = set.join_next().await {
-            match res {
-                Ok(Ok(stream)) => {
-                    set.abort_all();
-                    return Ok(stream);
-                }
-                Ok(Err(e)) => last_err = e,
-                Err(join_err) => {
-                    last_err = io::Error::other(join_err.to_string());
-                }
+        // 竞速分支归拨号 Future 所有。返回胜者或取消时先释放其余 socket，不留待调度的任务。
+        let mut pending: FuturesUnordered<_> = addrs.iter().copied().map(connect).collect();
+        let mut last_err = io::Error::from(io::ErrorKind::NotConnected);
+        while let Some(result) = pending.next().await {
+            match result {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last_err = error,
             }
         }
         Err(last_err)
@@ -261,11 +248,8 @@ impl Dialer {
         opts: Option<&DialOptions>,
     ) -> io::Result<TcpConnection> {
         let opts = opts.unwrap_or(&self.default_options);
-        self.dial_tcp_with(addrs, None, |addr| {
-            let options = opts.clone();
-            async move { dial_tcp_addr(addr, &options).await }
-        })
-        .await
+        self.dial_tcp_with(addrs, None, |addr| dial_tcp_addr(addr, opts))
+            .await
     }
 
     /// Races both families while allowing the preferred family to win before fallback.
@@ -276,11 +260,8 @@ impl Dialer {
         opts: Option<&DialOptions>,
     ) -> io::Result<TcpConnection> {
         let opts = opts.unwrap_or(&self.default_options);
-        self.dial_tcp_with(addrs, Some(prefer_v6), |addr| {
-            let options = opts.clone();
-            async move { dial_tcp_addr(addr, &options).await }
-        })
-        .await
+        self.dial_tcp_with(addrs, Some(prefer_v6), |addr| dial_tcp_addr(addr, opts))
+            .await
     }
 
     /// Applies the configured TCP race policy to a caller-provided socket connector.
@@ -291,9 +272,8 @@ impl Dialer {
         connect: F,
     ) -> io::Result<T>
     where
-        T: Send + 'static,
         F: Fn(SocketAddr) -> Fut,
-        Fut: Future<Output = io::Result<T>> + Send + 'static,
+        Fut: Future<Output = io::Result<T>>,
     {
         if prefer_v6.is_none() && self.tcp_concurrent {
             return self.dial_tcp_addresses(addrs, &connect).await;
@@ -531,7 +511,7 @@ async fn connect_tcp(
     let fast_open = opts.fast_open
         && cfg!(all(
             any(target_os = "linux", target_os = "android"),
-            not(feature = "android-cmfa")
+            not(feature = "embed")
         ));
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if fast_open {
@@ -577,6 +557,17 @@ pub fn apply_connect_socket_options(
     apply_platform_options(socket, options, Some(peer), global_unicast, global_unicast)
 }
 
+/// 仅供必须自行选择接口的协议在 bind/connect 之前调用；普通出站使用 Dialer。
+pub fn apply_socket_protection(socket: &Socket) -> io::Result<()> {
+    #[cfg(all(unix, feature = "embed"))]
+    if let Some(result) = protect::apply(socket) {
+        return result;
+    }
+    #[cfg(not(all(unix, feature = "embed")))]
+    let _ = socket;
+    Ok(())
+}
+
 fn apply_platform_options(
     sock: &Socket,
     opts: &DialOptions,
@@ -584,7 +575,7 @@ fn apply_platform_options(
     bind_interface: bool,
     apply_mark: bool,
 ) -> io::Result<()> {
-    #[cfg(all(unix, feature = "android-cmfa"))]
+    #[cfg(all(unix, feature = "embed"))]
     if let Some(protected) = protect::apply(sock) {
         return protected;
     }
@@ -691,6 +682,29 @@ mod tests {
                 };
                 assert_eq!(selected.unwrap().unwrap().get(), index);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_address_race_releases_every_socket_before_returning() {
+        let addresses = [
+            "127.0.0.1:1".parse().unwrap(),
+            "127.0.0.1:2".parse().unwrap(),
+        ];
+        let (bound, mut sockets) = tokio::sync::mpsc::unbounded_channel();
+        let dialer = Dialer::new(DialOptions::default());
+        let endpoints = tokio::select! {
+            biased;
+            _ = dialer.dial_tcp_with(&addresses, None, |_| async {
+                let pending = TcpListener::bind("127.0.0.1:0").await?;
+                bound.send(pending.local_addr()?).unwrap();
+                std::future::pending::<()>().await;
+                Ok(pending)
+            }) => panic!("unexpected dial completion"),
+            endpoints = async { [sockets.recv().await.unwrap(), sockets.recv().await.unwrap()] } => endpoints,
+        };
+        for addr in endpoints {
+            std::net::TcpListener::bind(addr).unwrap();
         }
     }
 

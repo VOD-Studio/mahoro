@@ -13,12 +13,14 @@ use mahoro_tls::client::TlsClientOptions;
 use quinn_jls::crypto::rustls::{QuicClientConfig, mihomo_quic_provider};
 use quinn_jls::udp::{RecvMeta, Transmit};
 use quinn_jls::{
-    AsyncUdpSocket, ClientConfig, ConnectionError, Endpoint, EndpointConfig, TokioRuntime,
+    AsyncUdpSocket, ClientConfig, ConnectionError, EndpointConfig, Runtime, TokioRuntime,
     TransportConfig, UdpSender,
 };
 use tokio_util::sync::PollSender;
 
 use crate::resolver::DnsError;
+#[cfg(feature = "embed")]
+use crate::resolver::request::{DriverExecutor, Drivers};
 use crate::upstream::DnsDatagram;
 
 pub(crate) fn retry_connection(error: ConnectionError) -> bool {
@@ -81,25 +83,70 @@ impl TlsUpstream {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct Endpoint {
+    pub(crate) inner: quinn_jls::Endpoint,
+    #[cfg(feature = "embed")]
+    _drivers: Option<Drivers>,
+}
+
+impl Endpoint {
+    fn open(
+        create: impl FnOnce(Arc<dyn Runtime>) -> io::Result<quinn_jls::Endpoint>,
+    ) -> io::Result<Self> {
+        #[cfg(feature = "embed")]
+        if crate::resolver::scoped_request() {
+            let drivers = Drivers::default();
+            return Ok(Self {
+                inner: create(Arc::new(DriverExecutor::new(&drivers)))?,
+                _drivers: Some(drivers),
+            });
+        }
+        Ok(Self {
+            inner: create(Arc::new(TokioRuntime))?,
+            #[cfg(feature = "embed")]
+            _drivers: None,
+        })
+    }
+}
+
+#[cfg(feature = "embed")]
+impl Runtime for DriverExecutor {
+    fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
+        self.run(future);
+    }
+
+    fn new_timer(&self, at: std::time::Instant) -> Pin<Box<dyn quinn_jls::AsyncTimer>> {
+        TokioRuntime.new_timer(at)
+    }
+
+    fn wrap_udp_socket(&self, socket: std::net::UdpSocket) -> io::Result<Box<dyn AsyncUdpSocket>> {
+        TokioRuntime.wrap_udp_socket(socket)
+    }
+
+    fn now(&self) -> std::time::Instant {
+        TokioRuntime.now()
+    }
+}
+
 pub(crate) fn direct_endpoint(dialer: &Dialer, peer: SocketAddr) -> io::Result<Endpoint> {
     let socket = dialer
         .bind_udp_for(wildcard_addr(peer), peer, None)?
         .into_std()?;
-    Endpoint::new(
-        EndpointConfig::default(),
-        None,
-        socket,
-        Arc::new(TokioRuntime),
-    )
+    Endpoint::open(|runtime| {
+        quinn_jls::Endpoint::new(EndpointConfig::default(), None, socket, runtime)
+    })
 }
 
 pub(crate) fn routed_endpoint(socket: Box<dyn DnsDatagram>) -> io::Result<Endpoint> {
-    Endpoint::new_with_abstract_socket(
-        EndpointConfig::default(),
-        None,
-        Box::new(RoutedUdpSocket(DatagramQueue::new(socket))),
-        Arc::new(TokioRuntime),
-    )
+    Endpoint::open(|runtime| {
+        quinn_jls::Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            None,
+            Box::new(RoutedUdpSocket(DatagramQueue::new(socket))),
+            runtime,
+        )
+    })
 }
 
 #[derive(Debug)]

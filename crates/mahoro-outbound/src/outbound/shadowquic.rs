@@ -227,12 +227,11 @@ impl ShadowQuic {
             }
             active.session = None;
         }
-        let resolver = context.resolver.proxy_server();
-        let resolved = match self.preference.only() {
-            Some(family) => resolver.resolve_real_ip_family(&self.server, family).await,
-            None => resolver.resolve_real_ip(&self.server).await,
-        }
-        .map_err(io::Error::other)?;
+        let resolved = context
+            .resolver
+            .resolve_proxy_host(&self.server, self.preference.only())
+            .await
+            .map_err(io::Error::other)?;
         let addresses: Vec<_> = resolved
             .socket_addrs(self.port)
             .map(canonical_socket_address)

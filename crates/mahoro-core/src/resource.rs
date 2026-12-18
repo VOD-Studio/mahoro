@@ -5,7 +5,7 @@ pub(crate) mod http;
 
 use mahoro_common::constant::LogLevel;
 use mahoro_common::safe_path::SafePath;
-use mahoro_outbound::adapter::{BoxFuture, ProxyDialer};
+use mahoro_outbound::adapter::BoxFuture;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::fs::{DirBuilder, OpenOptions};
@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::dial_proxy::RuntimeProxyDialer;
+use crate::dial_proxy::{RuntimeProxyDialer, runtime_log};
 
 pub(crate) const PROVIDER_LOAD_CONCURRENCY: usize = if cfg!(any(
     target_arch = "x86",
@@ -172,21 +172,19 @@ pub(crate) trait WatchedProvider: Send + Sync + 'static {
 }
 
 pub(crate) fn report_update(logger: &RuntimeProxyDialer, name: &str, result: Result<bool, String>) {
-    let (level, message) = match result {
-        Ok(true) => (
-            LogLevel::Info,
-            format!("[Provider] {name}'s content update"),
-        ),
-        Ok(false) => (
+    match result {
+        Ok(true) => runtime_log!(logger, LogLevel::Info, "[Provider] {name}'s content update"),
+        Ok(false) => runtime_log!(
+            logger,
             LogLevel::Debug,
-            format!("[Provider] {name}'s content doesn't change"),
+            "[Provider] {name}'s content doesn't change"
         ),
-        Err(error) => (
+        Err(error) => runtime_log!(
+            logger,
             LogLevel::Error,
-            format!("[Provider] {name} pull error: {error}"),
+            "[Provider] {name} pull error: {error}"
         ),
-    };
-    logger.log(level, message);
+    }
 }
 
 pub(crate) struct ProviderFileWatcher {

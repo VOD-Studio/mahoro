@@ -11,6 +11,9 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[features]
+embed = ["mahoro-core/embed", "mahoro-dns/embed"]
+
 [dependencies]
 base64 = "0.22"
 bytes = "1"
@@ -41,6 +44,7 @@ serde_json = "1"
 sha2 = "0.11"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 tower-service = "0.3"
 tower-http = { version = "0.6", features = ["fs"] }
 url = "2"

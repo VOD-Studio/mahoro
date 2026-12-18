@@ -252,13 +252,11 @@ impl Client {
         port: u16,
         context: &DialContext,
     ) -> io::Result<(Arc<ClientSession>, IpAddr)> {
-        let resolver = context.resolver.proxy_server();
-        let resolved = if let Some(family) = self.preference.only() {
-            resolver.resolve_real_ip_family(host, family).await
-        } else {
-            resolver.resolve_real_ip(host).await
-        }
-        .map_err(io::Error::other)?;
+        let resolved = context
+            .resolver
+            .resolve_proxy_host(host, self.preference.only())
+            .await
+            .map_err(io::Error::other)?;
         let ip = resolved
             .choose_ip(self.preference.preferred().unwrap_or(IpFamily::V4))
             .ok_or_else(|| io::Error::other("Shadowsocks kcptun relay server did not resolve"))?

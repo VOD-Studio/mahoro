@@ -197,10 +197,7 @@ pub async fn relay_dns_message(
 ) -> Result<Vec<u8>, String> {
     let query = decode_relay(wire)?;
     let result = if resolver.has_dns_service() {
-        timeout(DEFAULT_DNS_TIMEOUT, resolver.exchange(&query))
-            .await
-            .ok()
-            .and_then(Result::ok)
+        resolver.exchange_service(&query, true).await.ok()
     } else {
         None
     };

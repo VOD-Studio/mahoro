@@ -42,7 +42,7 @@ use crate::adapter::{
     resolve_udp_target, with_remote_ip,
 };
 
-use super::resolve_target_addrs;
+use super::resolve_proxy_addrs;
 
 pub(super) struct SudokuAdapter {
     name: String,
@@ -301,7 +301,6 @@ impl Endpoint {
         if let Some(upstream) = context.dial_via_proxy(host, port).await? {
             return Ok(upstream);
         }
-        let resolver = context.resolver.proxy_server();
         let targets = if let Some(address) = scoped_socket_address(host, port) {
             if self
                 .ip_preference
@@ -314,17 +313,8 @@ impl Endpoint {
                 ));
             }
             vec![address]
-        } else if let Some(family) = self.ip_preference.only() {
-            resolver
-                .resolve_real_ip_family(host, family)
-                .await
-                .map_err(io::Error::other)?
-                .ips
-                .into_iter()
-                .map(|address| SocketAddr::new(address.to_canonical(), port))
-                .collect()
         } else {
-            resolve_target_addrs(host, None, port, resolver).await?
+            resolve_proxy_addrs(host, port, self.ip_preference.only(), &context.resolver).await?
         };
         let mut options = context.dialer.default_options().clone();
         options.interface_name = self.interface.clone().or(options.interface_name);

@@ -1,5 +1,5 @@
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ use crate::adapter::{
 
 use super::{
     ClientKeyFiles, StreamTls, TlsLayer, ech, metadata_to_socks_addr, parse_proxy_jls,
-    parse_restls, parse_shadow_tls, parse_tls_opts, resolve_target_addrs, wrap_server_tls,
+    parse_restls, parse_shadow_tls, parse_tls_opts, resolve_proxy_addrs, wrap_server_tls,
 };
 
 pub(super) struct AnyTlsAdapter {
@@ -136,19 +136,13 @@ impl AnyTlsAdapter {
             if let Some(stream) = ctx.dial_via_proxy(&self.server, self.port).await? {
                 stream
             } else {
-                let resolver = ctx.resolver.proxy_server();
-                let targets = if let Some(family) = self.preference.only() {
-                    resolver
-                        .resolve_real_ip_family(&self.server, family)
-                        .await
-                        .map_err(io::Error::other)?
-                        .ips
-                        .into_iter()
-                        .map(|address| SocketAddr::new(address.to_canonical(), self.port))
-                        .collect()
-                } else {
-                    resolve_target_addrs(&self.server, None, self.port, resolver).await?
-                };
+                let targets = resolve_proxy_addrs(
+                    &self.server,
+                    self.port,
+                    self.preference.only(),
+                    &ctx.resolver,
+                )
+                .await?;
                 let mut options = ctx.dialer.default_options().clone();
                 options.interface_name = self.interface.clone().or(options.interface_name);
                 options.routing_mark = self.routing_mark.or(options.routing_mark);

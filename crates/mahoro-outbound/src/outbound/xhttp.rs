@@ -7,7 +7,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
-use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_net::dialer::DEFAULT_TCP_TIMEOUT;
 use mahoro_tls::client::TlsClientOptions;
@@ -24,8 +23,7 @@ use super::{
     parse_restls, parse_shadow_tls_options, parse_v2ray_jls, parse_v2ray_tls_opts, quic_socket,
 };
 use crate::adapter::{
-    BoxedStream, DialContext, DirectIpPreference, PooledDialContext, ProxyType,
-    resolve_direct_udp_target, with_remote_ip,
+    BoxedStream, DialContext, DirectIpPreference, PooledDialContext, ProxyType, with_remote_ip,
 };
 
 /// Proxy keys that `download-settings` can override for the download connection.
@@ -357,15 +355,11 @@ async fn dial_quic(route: &Route, ctx: &DialContext) -> io::Result<QuicDialed> {
     config.transport_config(Arc::new(xhttp::quic_transport_config(
         route.keep_alive_secs,
     )));
-    let peer = resolve_direct_udp_target(
-        ctx.resolver.proxy_server(),
-        &Metadata {
-            host: route.server.clone(),
-            dst_ip: route.server.parse().ok(),
-            dst_port: route.port,
-            ..Default::default()
-        },
+    let peer = super::resolve_proxy_peer(
+        &route.server,
+        route.port,
         route.ip_preference,
+        &ctx.resolver,
     )
     .await?;
     let dial_options = ctx.dialer.default_options().clone();

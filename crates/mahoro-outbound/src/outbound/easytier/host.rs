@@ -208,21 +208,16 @@ impl DnsResolver for Host {
             return Ok(vec![ip.to_canonical()]);
         }
         let context = self.context.context();
-        let resolver = context.resolver.proxy_server();
-        let result = match query.context.ip_version {
-            IpVersion::V4 => {
-                resolver
-                    .resolve_real_ip_family(&query.host, IpFamily::V4)
-                    .await
-            }
-            IpVersion::V6 => {
-                resolver
-                    .resolve_real_ip_family(&query.host, IpFamily::V6)
-                    .await
-            }
-            IpVersion::Both => resolver.resolve_real_ip(&query.host).await,
-        }
-        .map_err(|error| anyhow!("{error}"))?;
+        let family = match query.context.ip_version {
+            IpVersion::V4 => Some(IpFamily::V4),
+            IpVersion::V6 => Some(IpFamily::V6),
+            IpVersion::Both => None,
+        };
+        let result = context
+            .resolver
+            .resolve_proxy_host(&query.host, family)
+            .await
+            .map_err(|error| anyhow!("{error}"))?;
         Ok(result.ips.iter().map(IpAddr::to_canonical).collect())
     }
 }
@@ -287,12 +282,11 @@ impl Host {
         request.metadata.recursion_desired = true;
         request.add_query(Query::query(Name::from_utf8(&fqdn)?, record_type));
         let context = self.context.context();
-        let reply = context
-            .resolver
-            .proxy_server()
-            .exchange_upstream(&request)
-            .await
-            .map_err(|error| anyhow!("{error}"))?;
+        let reply = crate::outbound::proxy_query(
+            context.resolver.proxy_server().exchange_upstream(&request),
+        )
+        .await
+        .map_err(|error| anyhow!("{error}"))?;
         let code = reply.metadata.response_code;
         if code != ResponseCode::NoError {
             bail!(

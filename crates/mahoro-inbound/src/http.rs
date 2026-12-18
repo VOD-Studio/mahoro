@@ -11,6 +11,7 @@ use std::task::{Context, Poll};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use futures_util::future::BoxFuture;
 use http_body_util::{BodyExt, Empty};
 use hyper::body::{Body as _, Incoming};
 use hyper::ext::ReasonPhrase;
@@ -64,6 +65,7 @@ pub async fn handle_http_route<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let (executor, driver) = forward::executor();
     let proxy = Proxy {
         inbound: Metadata {
             network: Network::Tcp,
@@ -82,18 +84,31 @@ where
         tunnel,
         auth: auth.filter(|store| !store.is_empty()),
         session: Mutex::default(),
+        executor,
     };
-    http1::Builder::new()
-        .auto_date_header(false)
-        .title_case_headers(true)
-        .max_buf_size(16 * 1024)
-        .serve_connection(
-            TokioIo::new(stream),
-            service_fn(|request| async { Ok::<_, Infallible>(proxy.handle(request).await) }),
-        )
-        .with_upgrades()
-        .await
-        .map_err(io::Error::other)
+    let connection = async {
+        http1::Builder::new()
+            .auto_date_header(false)
+            .title_case_headers(true)
+            .max_buf_size(16 * 1024)
+            .serve_connection(
+                TokioIo::new(stream),
+                service_fn(|request| async { Ok::<_, Infallible>(proxy.handle(request).await) }),
+            )
+            .with_upgrades()
+            .await
+            .map_err(io::Error::other)?;
+        // Hyper 交出底层流后，原连接任务继续持有升级后的双向转发。
+        let upgrade = proxy.session.lock().expect("session lock").upgrade.take();
+        if let Some(upgrade) = upgrade {
+            upgrade.await;
+        }
+        Ok(())
+    };
+    tokio::select! {
+        result = connection => result,
+        never = driver => match never {},
+    }
 }
 
 struct Proxy<'a> {
@@ -101,12 +116,14 @@ struct Proxy<'a> {
     tunnel: Arc<Tunnel>,
     auth: Option<&'a AuthStore>,
     session: Mutex<Session>,
+    executor: forward::Executor,
 }
 
 #[derive(Default)]
 struct Session {
     authenticated: bool,
     forward_client: Option<(String, ForwardClient)>,
+    upgrade: Option<BoxFuture<'static, ()>>,
 }
 
 impl Proxy<'_> {
@@ -149,7 +166,7 @@ impl Proxy<'_> {
                 {
                     let upstream = hyper::upgrade::on(&mut response);
                     strip_proxy_headers(response.headers_mut());
-                    tokio::spawn(async move {
+                    self.upgrade(async move {
                         if let Ok((client, server)) = tokio::try_join!(downstream, upstream) {
                             let _ = copy_bidirectional(
                                 &mut TokioIo::new(client),
@@ -178,6 +195,10 @@ impl Proxy<'_> {
             }
             Err(_) => error_response(version, StatusCode::BAD_GATEWAY, keep_alive),
         }
+    }
+
+    fn upgrade(&self, relay: impl Future<Output = ()> + Send + 'static) {
+        self.session.lock().expect("session lock").upgrade = Some(Box::pin(relay));
     }
 
     fn authenticate(&self, headers: &HeaderMap) -> Result<String, StatusCode> {
@@ -213,7 +234,7 @@ impl Proxy<'_> {
         // An upstream pool belongs to one identity so changing users reruns routing.
         let mut metadata = self.inbound.clone();
         metadata.in_user.clone_from(&user);
-        let client = forward::client(self.tunnel.clone(), metadata);
+        let client = forward::client(self.tunnel.clone(), metadata, self.executor.clone());
         session.forward_client = Some((user, client.clone()));
         client
     }
@@ -229,7 +250,7 @@ impl Proxy<'_> {
         set_destination(&mut metadata, host, authority.port_u16().unwrap_or(80));
         let tunnel = self.tunnel.clone();
         let upgrade = hyper::upgrade::on(&mut request);
-        tokio::spawn(async move {
+        self.upgrade(async move {
             if let Ok(stream) = upgrade.await {
                 match stream.downcast::<TokioIo<TcpStream>>() {
                     Ok(parts) if parts.read_buf.is_empty() => {
@@ -438,18 +459,28 @@ impl HttpListener {
         self.local_addr
     }
 
+    /// 启动监听，返回可等待关闭的句柄。
+    #[cfg(feature = "embed")]
+    pub fn start(self) -> crate::ListenerHandle {
+        crate::ListenerHandle::start(self.serve())
+    }
+
     /// Runs the accept loop until the listener is dropped or cancelled.
     pub async fn serve(self) -> io::Result<()> {
-        loop {
-            let (stream, peer) = self.listener.accept().await?;
-            let tunnel = Arc::clone(&self.tunnel);
-            let auth = self.auth.clone();
-            let local_addr = self.local_addr;
-            let name = self.name.clone();
-            tokio::spawn(async move {
-                let _ = handle_http_conn(stream, peer, local_addr, &name, auth.as_deref(), tunnel)
-                    .await;
-            });
-        }
+        crate::listener::serve(async {
+            loop {
+                let (stream, peer) = self.listener.accept().await?;
+                let tunnel = Arc::clone(&self.tunnel);
+                let auth = self.auth.clone();
+                let local_addr = self.local_addr;
+                let name = self.name.clone();
+                crate::listener::spawn_connection(&self.tunnel, InboundType::Http, async move {
+                    let _ =
+                        handle_http_conn(stream, peer, local_addr, &name, auth.as_deref(), tunnel)
+                            .await;
+                });
+            }
+        })
+        .await
     }
 }

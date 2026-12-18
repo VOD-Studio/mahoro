@@ -285,36 +285,21 @@ impl TkaControl for Control<'_> {
         &self,
         head: String,
     ) -> impl Future<Output = Result<TkaBootstrapResponse, TkaSyncError>> + Send {
-        tka_bootstrap(
-            &self.config.server_url,
-            self.keys,
-            head,
-            self.config.allow_http_key_fetch,
-        )
+        tka_bootstrap(self.config, self.keys, head)
     }
 
     fn offer(
         &self,
         offer: TkaSyncOfferRequest,
     ) -> impl Future<Output = Result<TkaSyncOfferResponse, TkaSyncError>> + Send {
-        tka_sync_offer(
-            &self.config.server_url,
-            self.keys,
-            offer,
-            self.config.allow_http_key_fetch,
-        )
+        tka_sync_offer(self.config, self.keys, offer)
     }
 
     fn send(
         &self,
         send: TkaSyncSendRequest,
     ) -> impl Future<Output = Result<TkaSyncSendResponse, TkaSyncError>> + Send {
-        tka_sync_send(
-            &self.config.server_url,
-            self.keys,
-            send,
-            self.config.allow_http_key_fetch,
-        )
+        tka_sync_send(self.config, self.keys, send)
     }
 }
 
@@ -458,13 +443,7 @@ pub(crate) async fn check_disablement(
     keys: &ts_keys::NodeState,
     current: &SyncedTka,
 ) -> Result<(), TkaSyncDriverError> {
-    let resp = tka_bootstrap(
-        &config.server_url,
-        keys,
-        current.authority.head().to_base32(),
-        config.allow_http_key_fetch,
-    )
-    .await?;
+    let resp = tka_bootstrap(config, keys, current.authority.head().to_base32()).await?;
     verify_disablement(current, &resp.disablement_secret)
 }
 

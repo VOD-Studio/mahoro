@@ -227,13 +227,7 @@ impl AsyncControlClient {
     ) -> Result<(), Error> {
         let control_url = &config.server_url;
 
-        let h2_client = crate::tokio::connect_with(
-            control_url,
-            &node_keys.machine_keys,
-            config.allow_http_key_fetch,
-            &config.underlay,
-        )
-        .await?;
+        let h2_client = crate::tokio::connect(config, &node_keys.machine_keys).await?;
 
         crate::tokio::register(
             config,
@@ -269,13 +263,7 @@ impl AsyncControlClient {
         login_gen: LoginGen,
     ) -> Result<(Self, StatusReceiver, Sideband), Error> {
         let control_url = &config.server_url;
-        let h2_client = crate::tokio::connect_with(
-            control_url,
-            &node_keys.machine_keys,
-            config.allow_http_key_fetch,
-            &config.underlay,
-        )
-        .await?;
+        let h2_client = crate::tokio::connect(config, &node_keys.machine_keys).await?;
         tracing::info!("connected to control, registering");
         crate::tokio::register(
             config,

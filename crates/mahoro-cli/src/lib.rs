@@ -682,7 +682,7 @@ async fn serve_controlled(
     let log_controller = controller.clone();
     background_tasks.spawn(async move {
         while let Some((level, message)) = outbound_events.recv().await {
-            log_controller.log(level, message);
+            log_controller.forward_log(level, message);
         }
     });
     let ticker_stats = stats.clone();

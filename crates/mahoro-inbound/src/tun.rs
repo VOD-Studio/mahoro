@@ -31,11 +31,13 @@ pub use mahoro_tun::device::WindowsNetwork;
 use mahoro_tun::device::{
     Datagram, DeviceConfig, Ping, Pings, TcpListener, TcpStream, TunDevice, UdpSocket,
 };
+#[cfg(target_os = "linux")]
+pub use mahoro_tun::device::{TunFdOptions, TunHealthCounters};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::canonical_socket_addr;
+use crate::listener::{ListenerHandle, spawn};
 use crate::tunnel::TunnelRoute;
 use crate::udp::UdpIngress;
 pub use crate::udp::UdpSessions;
@@ -72,7 +74,7 @@ pub struct TunOptions {
 pub struct TunListener {
     system_dns_blacklist: SystemDnsBlacklist,
     device: TunDevice,
-    tasks: JoinSet<()>,
+    tasks: ListenerHandle,
     name: String,
 }
 
@@ -140,6 +142,28 @@ impl TunListener {
         )
     }
 
+    /// 接管宿主交付的独立描述符。关闭监听器不会关闭宿主保留的原件。
+    #[cfg(target_os = "linux")]
+    pub fn start_from_fd_with_options(
+        options: &TunOptions,
+        tunnel: CurrentTunnel,
+        fd: OwnedFd,
+        fd_options: TunFdOptions,
+        sessions: UdpSessions,
+    ) -> Result<Self, String> {
+        Self::serve(
+            options,
+            tunnel,
+            TunDevice::from_fd_with_options(
+                fd,
+                options.mtu,
+                &options.loopback_addresses,
+                fd_options,
+            ),
+            sessions,
+        )
+    }
+
     fn serve(
         options: &TunOptions,
         tunnel: CurrentTunnel,
@@ -168,10 +192,14 @@ impl TunListener {
             tunnel,
             route: options.route.clone(),
         };
-        let mut tasks = JoinSet::new();
-        tasks.spawn(serve_tcp(tcp, handler.clone()));
-        tasks.spawn(serve_udp(udp, handler.clone(), sessions));
-        tasks.spawn(serve_pings(pings, handler));
+        let tasks = ListenerHandle::start(async move {
+            tokio::join!(
+                serve_tcp(tcp, handler.clone()),
+                serve_udp(udp, handler.clone(), sessions),
+                serve_pings(pings, handler),
+            );
+            Ok(())
+        });
         Ok(Self {
             system_dns_blacklist,
             device,
@@ -204,9 +232,9 @@ impl TunListener {
     }
 
     /// Stops routing, ends the connections it accepted and closes its device handle.
-    pub async fn close(mut self) {
+    pub async fn close(self) {
+        let _ = self.tasks.close().await;
         drop(self.system_dns_blacklist);
-        self.tasks.shutdown().await;
         self.device.close().await;
     }
 }
@@ -289,20 +317,19 @@ impl Handler {
 }
 
 async fn serve_tcp(listener: TcpListener, handler: Handler) {
-    let mut connections = JoinSet::new();
     loop {
-        let incoming = tokio::select! {
-            incoming = listener.accept() => incoming,
-            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
-        };
-        let Ok(incoming) = incoming else {
+        tokio::task::coop::consume_budget().await;
+        let Ok(incoming) = listener.accept().await else {
             return;
+        };
+        let tunnel = (handler.tunnel)();
+        let Some(permit) = tunnel.admit_forwarding(InboundType::Tun) else {
+            continue;
         };
         let peer = canonical_socket_addr(incoming.peer_addr());
         let local = canonical_socket_addr(incoming.local_addr());
-        let tunnel = (handler.tunnel)();
         let metadata = (!handler.hijacks_dns(local)).then(|| handler.tcp_metadata(peer, local));
-        connections.spawn(async move {
+        spawn(permit, async move {
             let Ok(stream) = incoming.accept().await else {
                 return;
             };
@@ -350,6 +377,7 @@ async fn relay_dns_stream(mut stream: TcpStream, tunnel: &Tunnel) {
 
 async fn serve_udp(socket: UdpSocket, handler: Handler, sessions: UdpSessions) {
     loop {
+        tokio::task::coop::consume_budget().await;
         let Ok(datagram) = socket.recv().await else {
             return;
         };
@@ -366,11 +394,14 @@ async fn serve_udp(socket: UdpSocket, handler: Handler, sessions: UdpSessions) {
         let first = segments.next().unwrap_or_default();
         for payload in std::iter::once(first).chain(segments) {
             if handler.hijacks_dns(dst) {
+                let Some(permit) = tunnel.admit_forwarding(InboundType::Tun) else {
+                    continue;
+                };
                 let socket = socket.clone();
                 let tunnel = tunnel.clone();
                 let query = payload.to_vec();
                 let (from, to) = (datagram.dst, datagram.src);
-                tokio::spawn(async move {
+                spawn(permit, async move {
                     let answer = timeout(
                         DNS_RELAY_TIMEOUT,
                         relay_dns_message(tunnel.resolver(), &query, true),
@@ -402,10 +433,14 @@ async fn serve_udp(socket: UdpSocket, handler: Handler, sessions: UdpSessions) {
 
 async fn serve_pings(pings: Pings, handler: Handler) {
     loop {
+        tokio::task::coop::consume_budget().await;
         let Ok(ping) = pings.recv().await else {
             return;
         };
         let tunnel = (handler.tunnel)();
+        let Some(permit) = tunnel.admit_forwarding(InboundType::Tun) else {
+            continue;
+        };
         let destination = ping.dst.to_canonical();
         if handler.fakes_ping(&tunnel, destination) {
             let _ = pings.reply(&ping);
@@ -413,7 +448,7 @@ async fn serve_pings(pings: Pings, handler: Handler) {
         }
         let pings = pings.clone();
         let wait = handler.icmp_timeout;
-        tokio::spawn(async move {
+        spawn(permit, async move {
             let Ok(socket) = tunnel.dial_context().dialer.connect_icmp(destination, None) else {
                 return;
             };

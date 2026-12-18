@@ -22,7 +22,7 @@ use mahoro_common::metadata::{InboundType, Metadata};
 use mahoro_common::safe_path::SafePath;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_common::trojan_ss::TrojanSsOptions;
-use mahoro_dns::resolver::{DnsResolver, IpFamily};
+use mahoro_dns::resolver::{DnsResolver, IpFamily, QueryInitiator, with_query_initiator};
 use mahoro_net::dialer::{DEFAULT_TCP_TIMEOUT, DialOptions, TcpConnection};
 use mahoro_net::interfaces::{canonical_socket_address, scoped_ipv6_socket};
 use mahoro_net::loopback::{LoopbackDetector, LoopbackRegistration, LoopbackRejection};
@@ -153,6 +153,53 @@ async fn resolve_target_addrs(
         .into_iter()
         .map(|addr| SocketAddr::new(addr, port))
         .collect())
+}
+
+// 未配置 proxy-server-nameserver 时，代理与业务复用同一个 resolver，不能按对象推断发起方。
+async fn proxy_query<T>(lookup: impl Future<Output = T>) -> T {
+    with_query_initiator(QueryInitiator::Proxy, lookup).await
+}
+
+async fn resolve_proxy_addrs(
+    host: &str,
+    port: u16,
+    family: Option<IpFamily>,
+    resolver: &DnsResolver,
+) -> io::Result<Vec<SocketAddr>> {
+    let Some(family) = family else {
+        return proxy_query(resolve_target_addrs(
+            host,
+            None,
+            port,
+            resolver.proxy_server(),
+        ))
+        .await;
+    };
+    Ok(resolver
+        .resolve_proxy_host(host, Some(family))
+        .await
+        .map_err(io::Error::other)?
+        .ips
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip.to_canonical(), port))
+        .collect())
+}
+
+async fn resolve_proxy_peer(
+    host: &str,
+    port: u16,
+    preference: DirectIpPreference,
+    resolver: &DnsResolver,
+) -> io::Result<SocketAddr> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(SocketAddr::new(ip.to_canonical(), port));
+    }
+    resolver
+        .resolve_proxy_host(host, preference.only())
+        .await
+        .map_err(io::Error::other)?
+        .choose_socket_addr(preference.preferred().unwrap_or(IpFamily::V4), port)
+        .ok_or_else(|| io::Error::other("UDP destination did not resolve"))
 }
 
 fn metadata_to_socks_addr(metadata: &Metadata) -> io::Result<SocksAddr> {
@@ -373,7 +420,7 @@ async fn dial_server_with_alpn(
     let tcp = if let Some(stream) = ctx.dial_via_proxy(server, port).await? {
         stream
     } else {
-        let addrs = resolve_target_addrs(server, None, port, ctx.resolver.proxy_server()).await?;
+        let addrs = resolve_proxy_addrs(server, port, None, &ctx.resolver).await?;
         let tcp = ctx.dialer.dial_tcp_concurrent(&addrs, None).await?;
         ctx.capture_brutal_socket(&tcp);
         Box::new(tcp)
@@ -960,7 +1007,9 @@ impl ProxyAdapter for DirectAdapter {
             {
                 return Err(reject_loopback(metadata));
             }
-            let addrs = self.tcp_targets(metadata, ctx).await?;
+            let addrs =
+                with_query_initiator(QueryInitiator::Direct, self.tcp_targets(metadata, ctx))
+                    .await?;
             let preference = self.config.ip_preference;
             let pending = self
                 .loopback
@@ -1004,10 +1053,13 @@ impl ProxyAdapter for DirectAdapter {
             {
                 return Err(reject_loopback(metadata));
             }
-            let target = resolve_direct_udp_target(
-                ctx.resolver.direct().unwrap_or(&ctx.resolver),
-                metadata,
-                self.config.ip_preference,
+            let target = with_query_initiator(
+                QueryInitiator::Direct,
+                resolve_direct_udp_target(
+                    ctx.resolver.direct().unwrap_or(&ctx.resolver),
+                    metadata,
+                    self.config.ip_preference,
+                ),
             )
             .await?;
             let options = self.socket_options(ctx, target.ip().is_loopback());
@@ -1435,8 +1487,7 @@ impl Socks5Adapter {
                 Ok(ip) => ip,
                 Err(_) => ctx
                     .resolver
-                    .proxy_server()
-                    .resolve_real_ip(&self.server)
+                    .resolve_proxy_host(&self.server, None)
                     .await
                     .map_err(io::Error::other)?
                     .choose_ip(IpFamily::V4)
@@ -2142,8 +2193,7 @@ impl ProxyAdapter for ShadowsocksAdapter {
                 ShadowsocksUdpTransport::Datagram => {
                     let ip = ctx
                         .resolver
-                        .proxy_server()
-                        .resolve_real_ip(&self.server)
+                        .resolve_proxy_host(&self.server, None)
                         .await
                         .map_err(io::Error::other)?
                         .choose_ip(IpFamily::V4)
@@ -2571,9 +2621,7 @@ impl VlessAdapter {
         let tcp = if let Some(stream) = ctx.dial_via_proxy(&self.server, self.port).await? {
             stream
         } else {
-            let addrs =
-                resolve_target_addrs(&self.server, None, self.port, ctx.resolver.proxy_server())
-                    .await?;
+            let addrs = resolve_proxy_addrs(&self.server, self.port, None, &ctx.resolver).await?;
             let tcp = ctx.dialer.dial_tcp_concurrent(&addrs, None).await?;
             ctx.capture_brutal_socket(&tcp);
             Box::new(tcp)
@@ -3082,12 +3130,11 @@ async fn dial_mkcp(
         Proxy(DatagramRelay),
     }
 
-    let resolver = ctx.resolver.proxy_server();
-    let resolved = match preference.only() {
-        Some(family) => resolver.resolve_real_ip_family(server, family).await,
-        None => resolver.resolve_real_ip(server).await,
-    }
-    .map_err(io::Error::other)?;
+    let resolved = ctx
+        .resolver
+        .resolve_proxy_host(server, preference.only())
+        .await
+        .map_err(io::Error::other)?;
     let addresses: Vec<_> = resolved
         .socket_addrs(port)
         .map(canonical_socket_address)

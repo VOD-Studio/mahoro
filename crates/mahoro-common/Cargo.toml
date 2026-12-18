@@ -12,9 +12,11 @@ authors.workspace = true
 workspace = true
 
 [features]
+embed = ["dep:arc-swap"]
 low-memory = []
 
 [dependencies]
+arc-swap = { version = "1.9", optional = true }
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 fancy-regex = "0.21"

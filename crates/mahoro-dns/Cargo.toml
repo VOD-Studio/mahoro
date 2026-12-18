@@ -12,10 +12,12 @@ authors.workspace = true
 workspace = true
 
 [features]
+embed = ["mahoro-common/embed", "mahoro-net/embed", "dep:futures-util"]
 android-cmfa = []
 
 [dependencies]
 base64 = "0.22"
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 getrandom = "0.4"
 h3 = "0.0.8"
 hickory-proto.workspace = true
@@ -43,5 +45,6 @@ ipconfig = { version = "0.3.4", default-features = false }
 
 [dev-dependencies]
 rcgen = "0.14"
+tokio = { version = "1", features = ["test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
 

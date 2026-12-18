@@ -1101,14 +1101,9 @@ mod msg_impl {
                         node_key: keys.node_keys.public,
                         signature: nks.serialize(),
                     };
-                    let result = tka_submit_signature(
-                        &config.server_url,
-                        &keys,
-                        req,
-                        config.allow_http_key_fetch,
-                    )
-                    .await
-                    .map(|_response| ());
+                    let result = tka_submit_signature(&config, &keys, req)
+                        .await
+                        .map(|_response| ());
                     replier.send(result);
                 });
             }
@@ -1152,7 +1147,7 @@ mod msg_impl {
                                 head,
                                 disablement_secret,
                             };
-                            tka_disable(&config.server_url, &keys, req, config.allow_http_key_fetch)
+                            tka_disable(&config, &keys, req)
                                 .await
                                 .map(|_response| ())
                         }
@@ -1511,13 +1506,7 @@ async fn tka_init_run(
         node_key: keys.node_keys.public,
         genesis_aum: genesis.serialize(),
     };
-    let begin_resp = tka_init_begin(
-        &config.server_url,
-        keys,
-        begin_req,
-        config.allow_http_key_fetch,
-    )
-    .await?;
+    let begin_resp = tka_init_begin(config, keys, begin_req).await?;
 
     // Single-node case only: control must need no further node signatures. A non-empty
     // NeedSignatures means other nodes must be re-signed under the new lock — deferred.
@@ -1538,14 +1527,9 @@ async fn tka_init_run(
         signatures: std::collections::BTreeMap::new(),
         support_disablement: disablement_secret,
     };
-    tka_init_finish(
-        &config.server_url,
-        keys,
-        finish_req,
-        config.allow_http_key_fetch,
-    )
-    .await
-    .map(|_response| ())
+    tka_init_finish(config, keys, finish_req)
+        .await
+        .map(|_response| ())
 }
 
 /// Load or generate the ACME account key, then issue a cert for `name` via set-dns DNS-01,

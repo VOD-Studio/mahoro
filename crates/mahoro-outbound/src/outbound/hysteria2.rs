@@ -23,7 +23,7 @@ use super::{ClientKeyFiles, ech, quic_socket};
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
     DirectIpPreference, PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram,
-    resolve_direct_udp_target, resolve_udp_target, with_pending_handshake,
+    resolve_udp_target, with_pending_handshake,
 };
 
 mod hopping;
@@ -304,15 +304,11 @@ impl CarrierConfig {
                 .await?;
             (endpoint, peer, None)
         } else {
-            let peer = resolve_direct_udp_target(
-                context.resolver.proxy_server(),
-                &Metadata {
-                    host: self.server.clone(),
-                    dst_ip: self.server.parse().ok(),
-                    dst_port: self.port,
-                    ..Default::default()
-                },
+            let peer = super::resolve_proxy_peer(
+                &self.server,
+                self.port,
                 self.preference,
+                &context.resolver,
             )
             .await?;
             if let Some(hopping) = &self.hopping {

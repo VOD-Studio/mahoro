@@ -5,6 +5,8 @@ mod doh;
 mod doh3;
 mod doq;
 mod dot;
+#[cfg(feature = "embed")]
+mod embed;
 pub mod fakeip;
 pub mod fallback;
 pub mod hosts;
@@ -15,6 +17,8 @@ pub mod resolver;
 pub mod server;
 mod system;
 
+#[cfg(feature = "embed")]
+pub use embed::{SystemDnsProvider, set_system_dns_provider, system_dns_provider};
 pub use system::SystemDnsBlacklist;
 #[cfg(all(target_os = "android", feature = "android-cmfa"))]
 pub use system::update_system_dns;
