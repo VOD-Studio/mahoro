@@ -478,6 +478,7 @@ impl ReplayEngine {
             } else {
                 vec!["http/1.1".to_owned()]
             },
+            routing_context: None,
         };
 
         let dial_start = Instant::now();

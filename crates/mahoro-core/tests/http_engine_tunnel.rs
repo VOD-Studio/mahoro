@@ -474,3 +474,110 @@ async fn plaintext_http_rewritten_to_https_dials_upstream_tls_with_trust_roots()
     assert_eq!(dials.load(Ordering::SeqCst), 1);
     assert_eq!(seen_skip_mitm.lock().unwrap().as_slice(), &[true]);
 }
+
+#[tokio::test]
+async fn intercepted_upstream_dial_preserves_routing_metadata_and_shares_connection_ids() {
+    use mahoro_core::mitm::MitmRuntime;
+    use mahoro_mitm::ca::{RootCa, RootCaStore};
+    use mahoro_mitm::interceptor::NoopInterceptor;
+    use mahoro_rules::rule::RuleWrapper;
+    use mahoro_rules::rule::parser::parse_rule_line;
+
+    let (forced_addr, _forced_srv) = spawn_plain_http_origin("via-forced").await;
+    let (src_addr, _src_srv) = spawn_plain_http_origin("via-src-rule").await;
+    let (direct_addr, _direct_srv) = spawn_plain_http_origin("via-direct").await;
+
+    let (forced_proxy, forced_dials, _) =
+        RecordingProxy::new("FORCED", forced_addr, HashMap::new());
+    let (src_proxy, src_dials, _) = RecordingProxy::new("BY_SRC", src_addr, HashMap::new());
+    let (direct_proxy, direct_dials, _) =
+        RecordingProxy::new("DIRECT", direct_addr, HashMap::new());
+
+    let dialer = Arc::new(Dialer::new(DialOptions::default()));
+    let resolver = Arc::new(DnsResolver::new(ResolverConfig::default()));
+    let tunnel = Arc::new(Tunnel::new(
+        TunnelMode::Rule,
+        resolver,
+        dialer,
+        ConnectionManager::new(),
+        None,
+    ));
+    tunnel.insert_proxy(Arc::new(forced_proxy));
+    tunnel.insert_proxy(Arc::new(src_proxy));
+    tunnel.insert_proxy(Arc::new(direct_proxy));
+    tunnel.update_rules(vec![
+        Arc::new(RuleWrapper::new(
+            parse_rule_line("SRC-IP-CIDR,198.51.100.42/32,BY_SRC", None).unwrap(),
+        )),
+        Arc::new(RuleWrapper::new(
+            parse_rule_line("MATCH,DIRECT", None).unwrap(),
+        )),
+    ]);
+
+    let raw = RawConfig::default();
+    let ca_store = Arc::new(RootCaStore::new(Arc::new(RootCa::generate().unwrap())));
+    let mitm_matcher =
+        Arc::new(HostPortMatcher::new(&["tls.test".to_owned()], &["443".to_owned()]).unwrap());
+    let mitm_rt = Arc::new(
+        MitmRuntime::from_config(
+            &raw,
+            mitm_matcher,
+            ca_store,
+            &tunnel,
+            Arc::new(NoopInterceptor),
+        )
+        .unwrap(),
+    );
+    let plain_matcher =
+        Arc::new(HostPortMatcher::new(&["plain.test".to_owned()], &["80".to_owned()]).unwrap());
+    let http_rt = Arc::new(HttpEngineRuntime::with_shared_engine(
+        plain_matcher,
+        Arc::clone(mitm_rt.engine.http_engine()),
+        DEFAULT_MAX_BODY_SIZE,
+    ));
+
+    // Shared HttpEngine allocates strictly disjoint monotonic connection IDs across TLS and plaintext.
+    let id1 = mitm_rt.engine.next_connection_id();
+    let id2 = http_rt.next_connection_id();
+    let id3 = mitm_rt.engine.next_connection_id();
+    assert_eq!((id1, id2, id3), (1, 2, 3));
+
+    tunnel.set_mitm_runtime(Some(mitm_rt));
+    tunnel.set_http_engine_runtime(Some(http_rt));
+
+    // 1. Forced listener proxy (`special_proxy`) survives plaintext HTTP Engine interception.
+    let mut forced_meta = tcp_metadata("plain.test", 80);
+    forced_meta.inbound_type = InboundType::Http;
+    forced_meta.special_proxy = "FORCED".to_owned();
+    let forced_resp = run_raw_exchange(
+        &tunnel,
+        forced_meta,
+        &[b"GET /forced HTTP/1.1\r\nHost: plain.test\r\nConnection: close\r\n\r\n"],
+    )
+    .await;
+    assert!(
+        String::from_utf8_lossy(&forced_resp).contains("via-forced"),
+        "expected forced proxy, got: {}",
+        String::from_utf8_lossy(&forced_resp)
+    );
+    assert_eq!(forced_dials.load(Ordering::SeqCst), 1);
+    assert_eq!(direct_dials.load(Ordering::SeqCst), 0);
+
+    // 2. Source-dependent routing (`SRC-IP-CIDR`) and `inbound_type` survive interception.
+    let mut src_meta = tcp_metadata("plain.test", 80);
+    src_meta.inbound_type = InboundType::Socks5;
+    src_meta.src_ip = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)));
+    let src_resp = run_raw_exchange(
+        &tunnel,
+        src_meta,
+        &[b"GET /by-src HTTP/1.1\r\nHost: plain.test\r\nConnection: close\r\n\r\n"],
+    )
+    .await;
+    assert!(
+        String::from_utf8_lossy(&src_resp).contains("via-src-rule"),
+        "expected SRC-IP-CIDR route, got: {}",
+        String::from_utf8_lossy(&src_resp)
+    );
+    assert_eq!(src_dials.load(Ordering::SeqCst), 1);
+    assert_eq!(direct_dials.load(Ordering::SeqCst), 0);
+}

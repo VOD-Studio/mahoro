@@ -316,6 +316,7 @@ async fn header_rewrites_work_over_h1_and_h2_preserving_multivalue_set_cookie() 
         target_port: 443,
         is_tls: true,
         sni: Some("hdr.test".to_owned()),
+        routing_context: None,
     };
 
     // Exercise both HTTP/1.1 and HTTP/2 downstream.
@@ -534,6 +535,7 @@ async fn body_rewrites_decompress_chain_and_respect_filters_and_fail_open() {
         target_port: 443,
         is_tls: true,
         sni: Some("body.test".to_owned()),
+        routing_context: None,
     };
 
     // 1. Compressed request body rewrite (`gzip` POST form payload).

@@ -405,6 +405,7 @@ async fn interceptor_chain_orders_mutations_halts_on_short_circuit_and_notifies_
         target_port: 80,
         is_tls: false,
         sni: None,
+        routing_context: None,
     };
 
     // 1. Short-circuit request: stops `second`, makes 0 upstream dials, notifies observer.
@@ -497,6 +498,7 @@ async fn streaming_without_buffer_body_forwards_chunks_incrementally() {
         target_port: 80,
         is_tls: false,
         sni: None,
+        routing_context: None,
     };
 
     let req = Request::builder()
@@ -643,6 +645,7 @@ async fn bounded_buffer_body_mutates_within_limit_and_fails_open_on_overflow() {
         target_port: 80,
         is_tls: false,
         sni: None,
+        routing_context: None,
     };
 
     // 1. Small body within 128 bytes: both request and response bodies mutate and Content-Length updates.
@@ -829,6 +832,7 @@ async fn compressed_bodies_decode_mutate_normalize_and_bombs_fail_open() {
         target_port: 80,
         is_tls: false,
         sni: None,
+        routing_context: None,
     };
 
     for path in ["/gzip", "/deflate", "/br", "/zstd"] {
@@ -982,6 +986,7 @@ async fn uri_rewrite_reresolves_host_port_scheme_sni_and_preserves_explicit_host
         target_port: 443,
         is_tls: true,
         sni: Some("origin-a.test".to_owned()),
+        routing_context: None,
     };
 
     // 1. HTTPS origin-a -> HTTPS origin-b:8443 (SNI & Host synced).
@@ -1049,6 +1054,7 @@ async fn uri_rewrite_reresolves_host_port_scheme_sni_and_preserves_explicit_host
         target_port: 8080,
         is_tls: false,
         sni: None,
+        routing_context: None,
     };
     let req = Request::builder()
         .uri("/plain-to-tls")
@@ -1122,6 +1128,7 @@ async fn request_action_drop_aborts_h1_and_resets_h2_stream_with_zero_dials() {
         target_port: 80,
         is_tls: false,
         sni: None,
+        routing_context: None,
     };
 
     // 1. HTTP/1.1 drop closes connection without HTTP response and returns Ok(()) on server.

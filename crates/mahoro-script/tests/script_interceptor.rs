@@ -289,6 +289,7 @@ async fn script_interceptor_short_circuits_rewrites_gzip_binary_fails_open_and_s
         target_port: 80,
         is_tls: false,
         sni: None,
+        routing_context: None,
     };
 
     // 1. Pre-dial short-circuit makes exact 0 upstream dials.

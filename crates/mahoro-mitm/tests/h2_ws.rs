@@ -121,6 +121,7 @@ async fn spawn_mitm_listener(
                 target_port,
                 is_tls: true,
                 sni: None,
+                routing_context: None,
             };
             tokio::spawn(async move {
                 let _ = engine.handle_tls(tcp, ctx).await;

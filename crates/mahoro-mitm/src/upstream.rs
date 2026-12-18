@@ -1,5 +1,6 @@
 //! Upstream dialing seam and browser-fingerprinted upstream TLS connector (ADR-018).
 
+use std::any::Any;
 use std::fmt;
 use std::io;
 use std::net::IpAddr;
@@ -31,6 +32,40 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 /// Type-erased async stream returned by [`UpstreamDialer`].
 pub type BoxedStream = Box<dyn AsyncStream>;
 
+/// Opaque, type-erased inbound routing context carried from accepted connections
+/// into [`UpstreamDialer::dial`] so proxy rules (such as `SRC-IP-CIDR`, `IN-TYPE`,
+/// `PROCESS-NAME`, and forced listener proxies) remain intact across interception.
+#[derive(Clone)]
+pub struct RoutingContext(Arc<dyn Any + Send + Sync>);
+
+impl RoutingContext {
+    /// Wraps `value` in a clonable opaque routing context.
+    #[must_use]
+    pub fn new<T: Send + Sync + 'static>(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+
+    /// Downcasts the stored context to `T`, if the types match.
+    #[must_use]
+    pub fn downcast_ref<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.0.downcast_ref::<T>()
+    }
+}
+
+impl fmt::Debug for RoutingContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RoutingContext(..)")
+    }
+}
+
+impl PartialEq for RoutingContext {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for RoutingContext {}
+
 /// Destination metadata passed to [`UpstreamDialer::dial`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpstreamTarget {
@@ -46,6 +81,8 @@ pub struct UpstreamTarget {
     pub sni: Option<String>,
     /// ALPN protocols the HTTP Engine intends to advertise.
     pub alpn: Vec<String>,
+    /// Optional caller-defined inbound routing metadata preserved across interception.
+    pub routing_context: Option<RoutingContext>,
 }
 
 /// Dyn-compatible seam for dialing upstream transport connections.

@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use mahoro_common::metadata::ScopedIpv6;
@@ -52,6 +52,7 @@ impl HostValue {
 #[derive(Debug)]
 pub struct HostsTable {
     trie: DomainTrie<Vec<HostValue>>,
+    overlay: RwLock<Option<DomainTrie<Vec<HostValue>>>>,
     use_system_hosts: bool,
     system_hosts: Mutex<SystemHostsCache>,
 }
@@ -68,6 +69,7 @@ impl HostsTable {
     pub fn new(use_system_hosts: bool) -> Self {
         Self {
             trie: DomainTrie::new(),
+            overlay: RwLock::new(None),
             use_system_hosts,
             system_hosts: Mutex::new(SystemHostsCache::new(default_system_hosts_path())),
         }
@@ -78,9 +80,32 @@ impl HostsTable {
     pub fn with_system_hosts_path(path: impl Into<PathBuf>, use_system_hosts: bool) -> Self {
         Self {
             trie: DomainTrie::new(),
+            overlay: RwLock::new(None),
             use_system_hosts,
             system_hosts: Mutex::new(SystemHostsCache::new(path.into())),
         }
+    }
+
+    /// Atomically replaces the dynamic host override overlay (used by third-party MITM modules).
+    ///
+    /// Passing an empty iterator clears any previously installed overlay entries.
+    pub fn set_overlay(&self, entries: impl IntoIterator<Item = (String, Vec<HostValue>)>) {
+        let mut trie = DomainTrie::new();
+        let mut count = 0usize;
+        for (pattern, values) in entries {
+            let trimmed = pattern.trim().trim_end_matches('.');
+            if trimmed.is_empty() || values.is_empty() {
+                continue;
+            }
+            if trie.insert(trimmed, values).is_ok() {
+                count += 1;
+            }
+        }
+        let next = (count > 0).then_some(trie);
+        *self
+            .overlay
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
     }
 
     /// Inserts a custom host mapping pattern (exact, `*.`, `.`, `+.`) into the trie.
@@ -121,15 +146,39 @@ impl HostsTable {
     }
 
     pub(crate) fn lookup_configured(&self, host: &str) -> Option<Vec<HostValue>> {
+        if let Some(overlay) = self
+            .overlay
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            && let Some(values) = overlay.search(host)
+        {
+            return Some(values.clone());
+        }
         self.trie.search(host).cloned()
     }
 
-    /// Returns the immediate alias in the configured hosts table, if present.
+    /// Returns the immediate alias in the static configured hosts table, if present.
     pub fn configured_alias(&self, host: &str) -> Option<&str> {
         match self.trie.search(host)?.as_slice() {
             [HostValue::Domain(alias)] => Some(alias),
             _ => None,
         }
+    }
+
+    /// Returns the immediate alias from the dynamic overlay or static hosts table.
+    #[must_use]
+    pub fn configured_alias_owned(&self, host: &str) -> Option<String> {
+        if let Some(overlay) = self
+            .overlay
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            && let Some([HostValue::Domain(alias)]) = overlay.search(host).map(Vec::as_slice)
+        {
+            return Some(alias.clone());
+        }
+        self.configured_alias(host).map(str::to_owned)
     }
 
     /// Reverse-looks up hostnames associated with `ip` in the system hosts file.

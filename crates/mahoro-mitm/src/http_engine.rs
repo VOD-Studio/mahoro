@@ -36,7 +36,7 @@ use crate::interceptor::{
     ResponseAction, ResponseBodyAction, WsStreamObserver, canonical_request_url, empty_body,
     full_body,
 };
-use crate::upstream::{UpstreamDialer, UpstreamTarget, UpstreamTlsConnector};
+use crate::upstream::{RoutingContext, UpstreamDialer, UpstreamTarget, UpstreamTlsConnector};
 
 const MAX_IDLE_H1_PER_HOST: usize = 32;
 
@@ -82,6 +82,8 @@ pub struct ConnectionContext {
     pub is_tls: bool,
     /// Client SNI hostname, when known.
     pub sni: Option<String>,
+    /// Optional opaque inbound routing metadata propagated into [`UpstreamTarget`].
+    pub routing_context: Option<RoutingContext>,
 }
 
 /// Decoupled HTTP Engine that forwards HTTP/1.1 and HTTP/2 streams through
@@ -90,6 +92,7 @@ pub struct HttpEngine {
     dialer: Arc<dyn UpstreamDialer>,
     upstream_tls: Arc<UpstreamTlsConnector>,
     interceptor: Arc<dyn Interceptor>,
+    next_conn_id: AtomicU64,
 }
 
 impl fmt::Debug for HttpEngine {
@@ -112,7 +115,15 @@ impl HttpEngine {
             dialer,
             upstream_tls,
             interceptor,
+            next_conn_id: AtomicU64::new(1),
         }
+    }
+
+    /// Allocates a fresh monotonic connection identifier shared across all TLS MITM
+    /// and plaintext HTTP Engine callers backed by this [`HttpEngine`].
+    #[must_use]
+    pub fn next_connection_id(&self) -> u64 {
+        self.next_conn_id.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Returns the configured [`UpstreamDialer`].
@@ -1445,6 +1456,7 @@ fn resolve_upstream_target(
         is_tls,
         sni: sni.clone(),
         alpn: target_alpn,
+        routing_context: ctx.routing_context.clone(),
     };
     let key = UpstreamKey {
         host,

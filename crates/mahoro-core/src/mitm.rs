@@ -2,9 +2,9 @@
 
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
+use mahoro_common::constant::DnsMode;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_mitm::ca::RootCaStore;
 pub use mahoro_mitm::capture::{
@@ -187,7 +187,6 @@ pub struct HttpEngineRuntime {
     pub http_engine: Arc<HttpEngine>,
     /// Configured default maximum body buffering size in bytes.
     pub max_body_size: usize,
-    next_conn_id: AtomicU64,
 }
 
 impl fmt::Debug for HttpEngineRuntime {
@@ -232,7 +231,6 @@ impl HttpEngineRuntime {
             matcher,
             http_engine,
             max_body_size,
-            next_conn_id: AtomicU64::new(1),
         }
     }
 
@@ -242,10 +240,11 @@ impl HttpEngineRuntime {
         self.matcher.matches_target(host, dst_ip, port)
     }
 
-    /// Allocates a fresh monotonic connection identifier for a plaintext HTTP Engine stream.
+    /// Allocates a fresh monotonic connection identifier from the shared [`HttpEngine`],
+    /// guaranteeing disjoint IDs across concurrent TLS MITM and plaintext HTTP streams.
     #[must_use]
     pub fn next_connection_id(&self) -> u64 {
-        self.next_conn_id.fetch_add(1, Ordering::Relaxed)
+        self.http_engine.next_connection_id()
     }
 }
 
@@ -492,13 +491,33 @@ fn target_to_metadata(target: &UpstreamTarget) -> Metadata {
         unbracketed.trim_end_matches('.').to_owned()
     };
     let dst_ip = literal_ip.or_else(|| target.dst_ip.map(|ip| ip.to_canonical()));
-    Metadata {
-        network: Network::Tcp,
-        inbound_type: InboundType::Inner,
-        host,
-        dst_ip,
-        dst_port: target.port,
-        skip_mitm: true,
-        ..Metadata::default()
+    if let Some(orig) = target
+        .routing_context
+        .as_ref()
+        .and_then(|ctx| ctx.downcast_ref::<Metadata>())
+    {
+        // Preserve inbound routing context (`special_proxy`, `special_rules`, `inbound_type`,
+        // `inbound_name`, `src_ip`/`src_port`, process fields, etc.) while updating the
+        // effective destination and marking `skip_mitm = true` to prevent recursion.
+        let mut metadata = orig.clone();
+        metadata.network = Network::Tcp;
+        metadata.host = host;
+        metadata.dst_ip = dst_ip;
+        metadata.dst_port = target.port;
+        metadata.sniff_host.clear();
+        metadata.dns_mode = DnsMode::Normal;
+        metadata.remote_dst.clear();
+        metadata.skip_mitm = true;
+        metadata
+    } else {
+        Metadata {
+            network: Network::Tcp,
+            inbound_type: InboundType::Inner,
+            host,
+            dst_ip,
+            dst_port: target.port,
+            skip_mitm: true,
+            ..Metadata::default()
+        }
     }
 }

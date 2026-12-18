@@ -4,7 +4,6 @@ use std::fmt;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use mahoro_tls::ca::default_crypto_provider;
@@ -117,7 +116,6 @@ pub struct MitmEngine {
     http_engine: Arc<HttpEngine>,
     interceptor: Arc<dyn Interceptor>,
     config: MitmEngineConfig,
-    next_conn_id: AtomicU64,
 }
 
 impl fmt::Debug for MitmEngine {
@@ -142,14 +140,13 @@ impl MitmEngine {
             http_engine,
             interceptor,
             config,
-            next_conn_id: AtomicU64::new(1),
         }
     }
 
-    /// Allocates a fresh monotonic connection identifier.
+    /// Allocates a fresh monotonic connection identifier from the shared [`HttpEngine`].
     #[must_use]
     pub fn next_connection_id(&self) -> u64 {
-        self.next_conn_id.fetch_add(1, Ordering::Relaxed)
+        self.http_engine.next_connection_id()
     }
 
     /// Returns the configured [`CertIssuer`].
@@ -347,6 +344,7 @@ impl MitmEngine {
             is_tls: true,
             sni: ctx.sni.clone(),
             alpn: alpn_list.clone(),
+            routing_context: ctx.routing_context.clone(),
         };
         let upstream_stream = self.http_engine.dialer().dial(&target).await?;
         let server_name = ctx.sni.as_deref().unwrap_or(&ctx.target_host);

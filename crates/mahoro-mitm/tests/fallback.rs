@@ -221,6 +221,7 @@ fn conn_ctx(host: &str, port: u16) -> ConnectionContext {
         target_port: port,
         is_tls: true,
         sni: None,
+        routing_context: None,
     }
 }
 

@@ -567,7 +567,7 @@ impl MitmSlot {
         };
 
         #[cfg(feature = "mitm-script")]
-        let (script_manager, module_registry, module_rules_to_prepend) = {
+        let (script_manager, module_registry, module_rules_to_install, module_hosts_to_install) = {
             let scripts = resolved_bundle
                 .as_ref()
                 .map_or_else(Vec::new, |b| b.scripts.clone());
@@ -577,12 +577,15 @@ impl MitmSlot {
             let mod_rules = resolved_bundle
                 .as_ref()
                 .map_or_else(Vec::new, |b| b.rules.clone());
+            let mod_hosts = resolved_bundle
+                .as_ref()
+                .map_or_else(std::collections::BTreeMap::new, |b| b.hosts.clone());
             let mgr = if scripts.is_empty() && cache.is_none() {
                 None
             } else {
                 Some(Arc::new(ScriptManager::new(raw, tunnel, cache, scripts)?))
             };
-            (mgr, mod_reg, mod_rules)
+            (mgr, mod_reg, mod_rules, mod_hosts)
         };
         #[cfg(not(feature = "mitm-script"))]
         let _ = (&cache, is_reload);
@@ -705,9 +708,8 @@ impl MitmSlot {
 
         #[cfg(feature = "mitm-script")]
         {
-            if !module_rules_to_prepend.is_empty() {
-                tunnel.prepend_rule_lines(&module_rules_to_prepend);
-            }
+            tunnel.replace_module_rule_lines(&module_rules_to_install);
+            tunnel.replace_module_hosts(&module_hosts_to_install);
             tunnel.set_module_registry(module_registry);
             if let Some(prev) = self.script_manager.take() {
                 prev.shutdown();
@@ -1051,5 +1053,75 @@ scripts:
         .expect("remote module startup script executed");
 
         server.abort();
+    }
+
+    #[cfg(feature = "mitm-script")]
+    #[tokio::test]
+    async fn module_rules_and_hosts_replace_on_refresh_and_clear_on_disable() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = Arc::new(CacheStore::open(home.path().join("mahoro-cache.redb")).unwrap());
+        let mod_path = home.path().join("net.sgmodule");
+        std::fs::write(
+            &mod_path,
+            "#!name=NetMod\n[Rule]\nDOMAIN,mod-v1.test,REJECT\n[Host]\nmod-host.test = 198.51.100.77\n",
+        )
+        .unwrap();
+
+        let enabled_yaml =
+            b"rules:\n  - MATCH,DIRECT\nmodules:\n  - name: net-mod\n    path: net.sgmodule\n";
+        let cfg1 = mahoro_core::config::parse_and_validate_at(enabled_yaml, home.path()).unwrap();
+        let tunnel = Tunnel::from_raw_config(&cfg1.raw, Some(Arc::clone(&cache))).unwrap();
+        let mut slot = MitmSlot::default();
+        slot.configure_tunnel(home.path(), &cfg1, Some(Arc::clone(&cache)), &tunnel, false)
+            .await
+            .unwrap();
+
+        assert_eq!(tunnel.rules_info().len(), 2);
+        assert_eq!(tunnel.rules_info()[0].payload, "mod-v1.test");
+        assert_eq!(
+            tunnel
+                .resolver()
+                .host_override("mod-host.test")
+                .and_then(|v| v.ip()),
+            Some("198.51.100.77".parse().unwrap())
+        );
+
+        // Update module file and re-configure on the SAME tunnel -> rules & hosts replace (no duplicates!).
+        std::fs::write(
+            &mod_path,
+            "#!name=NetMod\n[Rule]\nDOMAIN,mod-v2.test,REJECT\n[Host]\nmod-host-v2.test = 198.51.100.88\n",
+        )
+        .unwrap();
+        let cfg2 = mahoro_core::config::parse_and_validate_at(enabled_yaml, home.path()).unwrap();
+        slot.configure_tunnel(home.path(), &cfg2, Some(Arc::clone(&cache)), &tunnel, true)
+            .await
+            .unwrap();
+
+        assert_eq!(tunnel.rules_info().len(), 2);
+        assert_eq!(tunnel.rules_info()[0].payload, "mod-v2.test");
+        assert!(tunnel.resolver().host_override("mod-host.test").is_none());
+        assert_eq!(
+            tunnel
+                .resolver()
+                .host_override("mod-host-v2.test")
+                .and_then(|v| v.ip()),
+            Some("198.51.100.88".parse().unwrap())
+        );
+
+        // Disabling module removes BOTH its routing rules AND host overrides cleanly.
+        let disabled_yaml = b"rules:\n  - MATCH,DIRECT\nmodules:\n  - name: net-mod\n    path: net.sgmodule\n    enabled: false\n";
+        let cfg3 = mahoro_core::config::parse_and_validate_at(disabled_yaml, home.path()).unwrap();
+        slot.configure_tunnel(home.path(), &cfg3, Some(Arc::clone(&cache)), &tunnel, true)
+            .await
+            .unwrap();
+
+        assert_eq!(tunnel.rules_info().len(), 1);
+        assert_eq!(tunnel.rules_info()[0].rule_type, "Match");
+        assert!(
+            tunnel
+                .resolver()
+                .host_override("mod-host-v2.test")
+                .is_none()
+        );
     }
 }

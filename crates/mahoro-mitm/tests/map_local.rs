@@ -148,6 +148,7 @@ async fn inline_text_and_base64_mocks_respond_locally_with_zero_dials() {
         target_port: 443,
         is_tls: true,
         sni: Some("api.mock.test".to_owned()),
+        routing_context: None,
     };
 
     // 1. Inline UTF-8 mock with custom status, content-type, and CORS header.
@@ -322,6 +323,7 @@ async fn streaming_file_and_directory_mocks_enforce_mime_and_traversal_protectio
         target_port: 443,
         is_tls: true,
         sni: Some("cdn.test".to_owned()),
+        routing_context: None,
     };
 
     // 1. Single-file streaming mock beats later RewriteInterceptor, streams 100 KB accurately.

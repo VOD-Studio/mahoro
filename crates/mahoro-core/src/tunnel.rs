@@ -190,6 +190,8 @@ pub struct Tunnel {
     script_manager: RwLock<Option<Arc<crate::script::ScriptManager>>>,
     #[cfg(feature = "mitm-script")]
     module_registry: RwLock<Option<Arc<crate::script::ModuleRegistry>>>,
+    #[cfg(feature = "mitm-script")]
+    module_rules_prefix_len: std::sync::Mutex<usize>,
 }
 
 enum TunnelContinuity<'a> {
@@ -306,6 +308,8 @@ impl Tunnel {
             script_manager: RwLock::new(None),
             #[cfg(feature = "mitm-script")]
             module_registry: RwLock::new(None),
+            #[cfg(feature = "mitm-script")]
+            module_rules_prefix_len: std::sync::Mutex::new(0),
         }
     }
 
@@ -984,6 +988,13 @@ impl Tunnel {
     /// Replaces the active rule table atomically.
     pub fn update_rules(&self, rules: Vec<Arc<RuleWrapper>>) {
         let compiled = Arc::new(CompiledRuleTable::new(rules));
+        #[cfg(feature = "mitm-script")]
+        {
+            *self
+                .module_rules_prefix_len
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
+        }
         if let Ok(mut guard) = self.rules.write() {
             *guard = compiled;
         }
@@ -2041,24 +2052,56 @@ impl Tunnel {
             .clone()
     }
 
-    /// Parses and prepends additional routing rule lines ahead of existing rules on this tunnel.
+    /// Replaces the previously installed module routing-rule prefix ahead of the base rule table.
+    ///
+    /// Passing an empty slice removes any previously installed module rules without touching
+    /// native config rules, preventing accumulation or stale rules on module toggles/refreshes.
     #[cfg(feature = "mitm-script")]
-    pub fn prepend_rule_lines(&self, lines: &[String]) {
-        if lines.is_empty() {
-            return;
-        }
-        let mut extra = Vec::with_capacity(lines.len());
+    pub fn replace_module_rule_lines(&self, lines: &[String]) {
+        let mut prefix_len = self
+            .module_rules_prefix_len
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next_rules = Vec::with_capacity(lines.len());
         for line in lines {
             if let Ok(rule) = parse_rule_line(line, None) {
-                extra.push(Arc::new(RuleWrapper::new(rule)));
+                next_rules.push(Arc::new(RuleWrapper::new(rule)));
             }
         }
-        if extra.is_empty() {
+        let new_prefix_len = next_rules.len();
+        if *prefix_len == 0 && new_prefix_len == 0 {
             return;
         }
-        let existing = self.rules.read().unwrap().clone();
-        extra.extend(existing.rules().iter().cloned());
-        self.update_rules(extra);
+        let existing = self
+            .rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let all_existing = existing.rules();
+        let strip = (*prefix_len).min(all_existing.len());
+        next_rules.extend(all_existing[strip..].iter().cloned());
+        let compiled = Arc::new(CompiledRuleTable::new(next_rules));
+        if let Ok(mut guard) = self.rules.write() {
+            *guard = compiled;
+        }
+        *prefix_len = new_prefix_len;
+    }
+
+    /// Replaces the dynamic module host override overlay on the live [`DnsResolver`].
+    ///
+    /// Passing an empty map clears any previously installed module host mappings.
+    #[cfg(feature = "mitm-script")]
+    pub fn replace_module_hosts(&self, hosts: &std::collections::BTreeMap<String, String>) {
+        let entries = hosts.iter().filter_map(|(pattern, raw_val)| {
+            let values: Vec<mahoro_dns::hosts::HostValue> = raw_val
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(mahoro_dns::hosts::HostValue::parse)
+                .collect();
+            (!values.is_empty()).then(|| (pattern.clone(), values))
+        });
+        self.resolver.set_module_hosts(entries);
     }
 
     /// Routes and dials an upstream TCP connection with `skip_mitm = true`, optionally
@@ -2141,6 +2184,7 @@ async fn handle_tcp_mitm(
         metadata.sniff_host.clone()
     };
     let sni = (!metadata.sniff_host.is_empty()).then(|| metadata.sniff_host.clone());
+    let routing_context = Some(mahoro_mitm::upstream::RoutingContext::new(metadata.clone()));
     let ctx = mahoro_mitm::http_engine::ConnectionContext {
         connection_id: runtime.engine.next_connection_id(),
         client_addr: metadata
@@ -2151,6 +2195,7 @@ async fn handle_tcp_mitm(
         target_port: metadata.dst_port,
         is_tls: true,
         sni,
+        routing_context,
     };
     let result = match inbound {
         InboundStream::Tcp(tcp) => {
@@ -2251,6 +2296,7 @@ async fn handle_tcp_http_engine(
     } else {
         metadata.sniff_host.clone()
     };
+    let routing_context = Some(mahoro_mitm::upstream::RoutingContext::new(metadata.clone()));
     let ctx = mahoro_mitm::http_engine::ConnectionContext {
         connection_id: runtime.next_connection_id(),
         client_addr: metadata
@@ -2261,6 +2307,7 @@ async fn handle_tcp_http_engine(
         target_port: metadata.dst_port,
         is_tls: false,
         sni: None,
+        routing_context,
     };
     let result = match inbound {
         InboundStream::Tcp(tcp) => {

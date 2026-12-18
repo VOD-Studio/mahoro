@@ -1447,7 +1447,12 @@ impl DnsResolver {
     /// Looks up the configured alias before the destination is matched against domain rules.
     #[must_use]
     pub fn host_alias(&self, host: &str) -> Option<String> {
-        self.config.hosts.configured_alias(host).map(str::to_owned)
+        self.config.hosts.configured_alias_owned(host)
+    }
+
+    /// Atomically replaces the dynamic host override overlay (e.g. from imported MITM modules).
+    pub fn set_module_hosts(&self, entries: impl IntoIterator<Item = (String, Vec<HostValue>)>) {
+        self.config.hosts.set_overlay(entries);
     }
 
     /// Returns the active persistent allocation range for IPv4 and IPv6, respectively.

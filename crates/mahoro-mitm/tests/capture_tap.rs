@@ -235,6 +235,7 @@ async fn streaming_multi_megabyte_tap_does_not_buffer_and_truncates_at_max_body_
         target_port: 80,
         is_tls: false,
         sni: None,
+        routing_context: None,
     };
 
     let resp = send_h1(
@@ -388,6 +389,7 @@ async fn captures_short_circuits_rewrites_h2_plaintext_filters_and_upstream_erro
         target_port: 443,
         is_tls: true,
         sni: Some("api.cap.test".to_owned()),
+        routing_context: None,
     };
 
     // Drive multiplexed HTTP/2 requests across one connection.
@@ -438,6 +440,7 @@ async fn captures_short_circuits_rewrites_h2_plaintext_filters_and_upstream_erro
         target_port: 443,
         is_tls: true,
         sni: Some("skip.cap.test".to_owned()),
+        routing_context: None,
     };
     let resp = send_h1(
         Arc::clone(&engine),
@@ -467,6 +470,7 @@ async fn captures_short_circuits_rewrites_h2_plaintext_filters_and_upstream_erro
         target_port: 80,
         is_tls: false,
         sni: None,
+        routing_context: None,
     };
     let fail_resp = send_h1(
         fail_engine,
@@ -627,6 +631,7 @@ async fn captures_websocket_upgrade_and_directional_frames_with_byte_identical_r
         target_port: 80,
         is_tls: false,
         sni: None,
+        routing_context: None,
     };
     tokio::spawn(async move {
         let _ = engine.serve_http1(server_io, ctx).await;
@@ -744,6 +749,7 @@ async fn lagging_broadcast_subscriber_never_blocks_http_forwarding() {
         target_port: 80,
         is_tls: false,
         sni: None,
+        routing_context: None,
     };
     tokio::spawn(async move {
         let _ = engine.serve_http1(server_io, ctx).await;

@@ -199,6 +199,7 @@ async fn redirects_expand_captures_with_zero_upstream_dials() {
         target_port: 443,
         is_tls: true,
         sni: Some("old.test".to_owned()),
+        routing_context: None,
     };
 
     let cases = [
@@ -324,6 +325,7 @@ async fn reject_actions_return_canonical_responses_with_zero_upstream_dials() {
         target_port: 443,
         is_tls: true,
         sni: Some("ads.test".to_owned()),
+        routing_context: None,
     };
 
     // reject -> 403 empty
@@ -569,6 +571,7 @@ async fn header_url_rewrite_proxies_cross_host_and_respects_enabled_and_method_f
         target_port: 443,
         is_tls: true,
         sni: Some("origin-a.test".to_owned()),
+        routing_context: None,
     };
 
     // 1. Matching GET proxies transparently to origin-b:8443 without issuing a client redirect.
