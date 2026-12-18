@@ -138,6 +138,8 @@ pub(crate) fn derive_key(psk: &[u8], salt: &[u8]) -> io::Result<[u8; 32]> {
     Ok(key)
 }
 
+pub const MAX_CLIENT_ID_LENGTH: usize = u8::MAX as usize;
+
 pub struct SnellClient<IO> {
     stream: Records<IO>,
     reply: Option<Vec<u8>>,
@@ -148,10 +150,17 @@ impl<IO: AsyncWrite + Unpin> SnellClient<IO> {
         io: IO,
         version: SnellVersion,
         psk: Vec<u8>,
+        client_id: &[u8],
         host: &str,
         port: u16,
     ) -> io::Result<Self> {
-        let request = connect_request(matches!(version, SnellVersion::V2), host, port)?;
+        let request = connect_request(
+            version,
+            matches!(version, SnellVersion::V2),
+            client_id,
+            host,
+            port,
+        )?;
         Self::start(io, version, psk, &request).await
     }
 
@@ -174,7 +183,26 @@ impl<IO: AsyncWrite + Unpin> SnellClient<IO> {
     }
 }
 
-fn connect_request(reuse: bool, host: &str, port: u16) -> io::Result<Vec<u8>> {
+fn validate_client_id(version: SnellVersion, client_id: &[u8]) -> io::Result<u8> {
+    let length = u8::try_from(client_id.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "snell client ID too long"))?;
+    if !client_id.is_empty() && !matches!(version, SnellVersion::V6(_)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "snell client ID is only supported on version 6",
+        ));
+    }
+    Ok(length)
+}
+
+fn connect_request(
+    version: SnellVersion,
+    reuse: bool,
+    client_id: &[u8],
+    host: &str,
+    port: u16,
+) -> io::Result<Vec<u8>> {
+    let client_id_length = validate_client_id(version, client_id)?;
     let host_length = u8::try_from(host.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Snell host exceeds 255 bytes"))?;
     let command = if reuse {
@@ -182,8 +210,10 @@ fn connect_request(reuse: bool, host: &str, port: u16) -> io::Result<Vec<u8>> {
     } else {
         COMMAND_CONNECT
     };
-    let mut request = Vec::with_capacity(host.len() + 6);
-    request.extend_from_slice(&[PROTOCOL_VERSION, command, 0, host_length]);
+    let mut request = Vec::with_capacity(client_id.len() + host.len() + 6);
+    request.extend_from_slice(&[PROTOCOL_VERSION, command, client_id_length]);
+    request.extend_from_slice(client_id);
+    request.push(host_length);
     request.extend_from_slice(host.as_bytes());
     request.extend_from_slice(&port.to_be_bytes());
     Ok(request)
@@ -278,8 +308,16 @@ struct DatagramReader<IO> {
 }
 
 impl<IO: AsyncRead + AsyncWrite + Unpin> SnellDatagrams<IO> {
-    pub async fn open(io: IO, version: SnellVersion, psk: Vec<u8>) -> io::Result<Self> {
-        let request = [PROTOCOL_VERSION, COMMAND_UDP, 0];
+    pub async fn open(
+        io: IO,
+        version: SnellVersion,
+        psk: Vec<u8>,
+        client_id: &[u8],
+    ) -> io::Result<Self> {
+        let client_id_length = validate_client_id(version, client_id)?;
+        let mut request = Vec::with_capacity(3 + client_id.len());
+        request.extend_from_slice(&[PROTOCOL_VERSION, COMMAND_UDP, client_id_length]);
+        request.extend_from_slice(client_id);
         let mut stream = SnellClient::start(io, version, psk, &request).await?;
         if matches!(version, SnellVersion::V4 | SnellVersion::V6(_)) {
             if !poll_fn(|cx| stream.poll_reply(cx)).await? {
@@ -378,10 +416,16 @@ mod tests {
             stream.flush().await.unwrap();
         };
         let client = async {
-            let mut stream =
-                SnellClient::connect(client, SnellVersion::V3, b"test".to_vec(), "localhost", 443)
-                    .await
-                    .unwrap();
+            let mut stream = SnellClient::connect(
+                client,
+                SnellVersion::V3,
+                b"test".to_vec(),
+                &[],
+                "localhost",
+                443,
+            )
+            .await
+            .unwrap();
             let error = stream.read_u8().await.unwrap_err();
             assert_eq!(
                 error.to_string(),
@@ -396,7 +440,7 @@ mod tests {
     async fn datagram_reads_keep_coalesced_records_separate() {
         let (client, server) = duplex(4096);
         let mut server = SsStream::snell(server, SsCipherKind::Aes128Gcm, b"test".to_vec());
-        let client = SnellDatagrams::open(client, SnellVersion::V3, b"test".to_vec())
+        let client = SnellDatagrams::open(client, SnellVersion::V3, b"test".to_vec(), &[])
             .await
             .unwrap();
         let mut request = [0; 3];
@@ -431,5 +475,93 @@ mod tests {
         let mut full = [0; 4];
         assert_eq!(client.recv_from(&mut full).await.unwrap(), (4, target));
         assert_eq!(&full, b"next");
+    }
+
+    #[tokio::test]
+    async fn snell_v6_client_id_roundtrips_for_tcp_and_udp_and_validates_limits() {
+        let max_id = vec![b'k'; MAX_CLIENT_ID_LENGTH];
+        let header = connect_request(
+            SnellVersion::V6(V6Mode::Default),
+            false,
+            &max_id,
+            "example.com",
+            443,
+        )
+        .unwrap();
+        assert_eq!(header[2], 0xff);
+        assert_eq!(&header[3..3 + MAX_CLIENT_ID_LENGTH], max_id.as_slice());
+
+        let oversized = vec![b'x'; MAX_CLIENT_ID_LENGTH + 1];
+        assert!(
+            connect_request(
+                SnellVersion::V6(V6Mode::Default),
+                false,
+                &oversized,
+                "example.com",
+                443,
+            )
+            .is_err()
+        );
+        assert!(connect_request(SnellVersion::V4, false, b"alice", "example.com", 443).is_err());
+
+        let psk = b"0123456789ab".to_vec();
+        let (client_io, server_io) = duplex(8192);
+        let psk_server = psk.clone();
+        let server_task = tokio::spawn(async move {
+            let mut server =
+                SnellServer::new(server_io, SnellVersion::V6(V6Mode::Default), psk_server);
+            let req = server.read_request().await.unwrap();
+            match req {
+                Some(SnellRequest::Tcp {
+                    target,
+                    reuse,
+                    client_id,
+                }) => {
+                    assert_eq!(target, SocksAddr::Domain("example.com".to_owned(), 443));
+                    assert!(!reuse);
+                    assert_eq!(client_id, "alice-key");
+                }
+                other => panic!("expected TCP request, got {}", other.is_some()),
+            }
+            let mut reply = server.tcp_reply(false);
+            reply.write_all(b"pong").await.unwrap();
+            reply.flush().await.unwrap();
+        });
+        let mut client = SnellClient::connect(
+            client_io,
+            SnellVersion::V6(V6Mode::Default),
+            psk.clone(),
+            b"alice-key",
+            "example.com",
+            443,
+        )
+        .await
+        .unwrap();
+        let mut buf = [0u8; 4];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+        server_task.await.unwrap();
+
+        let (udp_client_io, udp_server_io) = duplex(8192);
+        let psk_udp = psk.clone();
+        let udp_server_task = tokio::spawn(async move {
+            let mut server =
+                SnellServer::new(udp_server_io, SnellVersion::V6(V6Mode::Default), psk_udp);
+            let req = server.read_request().await.unwrap();
+            match req {
+                Some(SnellRequest::Udp { client_id }) => assert_eq!(client_id, "bob-key"),
+                other => panic!("expected UDP request, got {}", other.is_some()),
+            }
+            let _ = server.start_udp().await.unwrap();
+        });
+        let _udp_client = SnellDatagrams::open(
+            udp_client_io,
+            SnellVersion::V6(V6Mode::Default),
+            psk,
+            b"bob-key",
+        )
+        .await
+        .unwrap();
+        udp_server_task.await.unwrap();
     }
 }

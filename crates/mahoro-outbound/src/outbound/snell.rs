@@ -6,7 +6,8 @@ use std::sync::Arc;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_transport::snell::{
-    SnellClient, SnellDatagrams, SnellPool, SnellVersion, V6Mode, validate_v6_psk,
+    MAX_CLIENT_ID_LENGTH, SnellClient, SnellDatagrams, SnellPool, SnellVersion, V6Mode,
+    validate_v6_psk,
 };
 
 use crate::adapter::{
@@ -26,6 +27,7 @@ pub(super) struct SnellAdapter {
     version: SnellVersion,
     udp: bool,
     psk: Vec<u8>,
+    user_key: Vec<u8>,
     obfs: Option<SnellObfs>,
     pool: Option<Arc<SnellPool<BoxedStream>>>,
     delays: DelayStore,
@@ -106,6 +108,24 @@ impl SnellAdapter {
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("snell proxy `{name}` missing `psk`"))?
             .into_bytes();
+        let user_key = fields
+            .get_string_opt("userkey")
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default()
+            .into_bytes();
+        let addr = if server.contains(':') {
+            format!("[{server}]:{port}")
+        } else {
+            format!("{server}:{port}")
+        };
+        if user_key.len() > MAX_CLIENT_ID_LENGTH {
+            return Err(format!("snell {addr} userkey must be at most 255 bytes"));
+        }
+        if !user_key.is_empty() && requested_version != 6 {
+            return Err(format!(
+                "snell {addr} userkey is only supported on version 6"
+            ));
+        }
         let obfs = SnellObfs::parse(fields, home)?;
         if requested_version == 6 {
             validate_v6_psk(&psk)?;
@@ -131,6 +151,7 @@ impl SnellAdapter {
             version,
             udp,
             psk,
+            user_key,
             obfs,
             pool,
             delays: DelayStore::new(),
@@ -179,6 +200,7 @@ impl ProxyAdapter for SnellAdapter {
                 let (stream, peer) = pool
                     .connect(
                         &self.psk,
+                        &self.user_key,
                         &host,
                         metadata.dst_port,
                         self.connect_transport(ctx),
@@ -191,6 +213,7 @@ impl ProxyAdapter for SnellAdapter {
                 stream,
                 self.version,
                 self.psk.clone(),
+                &self.user_key,
                 &host,
                 metadata.dst_port,
             )
@@ -213,7 +236,9 @@ impl ProxyAdapter for SnellAdapter {
             }
             let destination = resolve_udp_target(&ctx.resolver, metadata).await?;
             let (stream, _) = self.connect_transport(ctx).await?;
-            let socket = SnellDatagrams::open(stream, self.version, self.psk.clone()).await?;
+            let socket =
+                SnellDatagrams::open(stream, self.version, self.psk.clone(), &self.user_key)
+                    .await?;
             Ok(TrackedDatagram {
                 socket: Box::new(socket),
                 destination,
