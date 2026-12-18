@@ -830,7 +830,7 @@ async fn h2_receive_window_emits_initial_window_size_setting() {
             let mut payload = vec![0u8; length];
             stream.read_exact(&mut payload).await.unwrap();
             let mut initial_window = None;
-            for entry in payload.chunks_exact(6) {
+            for entry in payload.as_chunks::<6>().0 {
                 let id = u16::from_be_bytes([entry[0], entry[1]]);
                 let value = u32::from_be_bytes([entry[2], entry[3], entry[4], entry[5]]);
                 if id == 0x04 {

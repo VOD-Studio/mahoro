@@ -607,7 +607,9 @@ mod tests {
 
     fn tls_sniffer() -> Sniffer {
         Sniffer {
-            protocols: vec![Protocol::new("TLS", vec![443..=443], true).unwrap()],
+            protocols: vec![
+                Protocol::new("TLS", std::iter::once(443..=443).collect(), true).unwrap(),
+            ],
             ..Default::default()
         }
     }
