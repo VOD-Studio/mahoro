@@ -61,6 +61,13 @@ pub const CAPTURE_DISABLED_ERROR: &str =
 pub const SCRIPTS_DISABLED_ERROR: &str =
     "scripts are disabled in this build (compile with the `mitm-script` Cargo feature enabled)";
 
+/// Error message returned when `modules:` entries are loaded without the `mitm-script` feature.
+pub const MODULES_DISABLED_ERROR: &str =
+    "modules are disabled in this build (compile with the `mitm-script` Cargo feature enabled)";
+
+/// Default refresh interval for remote modules (24 hours).
+pub const DEFAULT_MODULE_INTERVAL_SECS: u64 = 86_400;
+
 /// Default `capture.max-entries` (1000 entries).
 pub const DEFAULT_CONFIG_CAPTURE_MAX_ENTRIES: usize = 1000;
 /// Default `capture.max-memory` (64 MiB).
@@ -329,6 +336,66 @@ impl Default for RawScriptRule {
             binary_body_mode: false,
         }
     }
+}
+
+/// Single entry inside top-level `modules:` YAML list (M4.5).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct RawModule {
+    pub name: String,
+    pub path: Option<String>,
+    pub url: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub interval: Option<u64>,
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub arguments: std::collections::BTreeMap<String, String>,
+    pub format: Option<String>,
+}
+
+impl Default for RawModule {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            path: None,
+            url: None,
+            enabled: true,
+            interval: None,
+            sha256: None,
+            arguments: std::collections::BTreeMap::new(),
+            format: None,
+        }
+    }
+}
+
+/// Validated source for a [`ValidatedModule`].
+#[cfg(feature = "mitm-script")]
+#[derive(Debug, Clone)]
+pub enum ValidatedModuleSource {
+    /// Local module already compiled read-only during validation.
+    Local {
+        path: std::path::PathBuf,
+        compiled: Box<mahoro_script::module::CompiledModule>,
+        sha256: String,
+    },
+    /// Remote module validated offline (fetched only on live startup / update).
+    Remote {
+        url: String,
+        format: Option<mahoro_script::module::ModuleFormat>,
+        sha256: Option<String>,
+    },
+}
+
+/// Validated `modules:` entry ready for live merge or remote fetching.
+#[cfg(feature = "mitm-script")]
+#[derive(Debug, Clone)]
+pub struct ValidatedModule {
+    pub name: String,
+    pub enabled: bool,
+    pub interval: u64,
+    pub arguments: std::collections::BTreeMap<String, String>,
+    pub source: ValidatedModuleSource,
 }
 
 fn default_capture_max_entries() -> usize {
@@ -1403,13 +1470,266 @@ pub fn validate_scripts(
     Ok(out)
 }
 
-/// Rejects `scripts:` when compiled without the `mitm-script` feature.
+/// Converts compiled module rewrite entries into native [`RawRewriteRule`] definitions.
+#[cfg(feature = "mitm-script")]
+#[must_use]
+pub fn compiled_module_to_raw_rewrites(
+    compiled: &mahoro_script::module::CompiledModule,
+) -> Vec<RawRewriteRule> {
+    compiled
+        .rewrites
+        .iter()
+        .map(|r| RawRewriteRule {
+            id: Some(r.id.clone()),
+            name: r.name.clone(),
+            tag: r.tag.clone().unwrap_or_default(),
+            enabled: true,
+            url_match: r.pattern.clone(),
+            action: r.action.clone(),
+            target: r.target.clone(),
+            header: r.header.clone(),
+            op: r.header_op.clone(),
+            value: r.value.clone(),
+            pattern: r.body_pattern.clone(),
+            replacement: r.replacement.clone(),
+            ..RawRewriteRule::default()
+        })
+        .collect()
+}
+
+/// Converts compiled module Map Local entries into native [`RawMapLocalRule`] definitions.
+///
+/// Entries with `data_url` (remote payloads) are resolved during live startup and skipped
+/// here unless `body` / `body_base64` is already populated.
+#[cfg(feature = "mitm-script")]
+#[must_use]
+pub fn compiled_module_to_raw_map_locals(
+    compiled: &mahoro_script::module::CompiledModule,
+) -> Vec<RawMapLocalRule> {
+    compiled
+        .map_locals
+        .iter()
+        .filter(|m| m.body.is_some() || m.body_base64.is_some())
+        .map(|m| RawMapLocalRule {
+            id: Some(m.id.clone()),
+            name: m.name.clone(),
+            tag: m.tag.clone().unwrap_or_default(),
+            enabled: true,
+            url_match: m.pattern.clone(),
+            status: m.status,
+            content_type: m.content_type.clone(),
+            headers: m
+                .headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            body: m.body.clone(),
+            body_base64: m.body_base64.clone(),
+            ..RawMapLocalRule::default()
+        })
+        .collect()
+}
+
+/// Converts compiled module script entries into native [`RawScriptRule`] definitions.
+#[cfg(feature = "mitm-script")]
+#[must_use]
+pub fn compiled_module_to_raw_scripts(
+    compiled: &mahoro_script::module::CompiledModule,
+) -> Vec<RawScriptRule> {
+    compiled
+        .scripts
+        .iter()
+        .map(|s| RawScriptRule {
+            name: s.name.clone(),
+            script_type: s.script_type.clone(),
+            enabled: s.enabled,
+            url_match: s.url_match.clone(),
+            cron: s.cron.clone(),
+            event: s.event.clone(),
+            script_path: s.script_path.clone(),
+            code: s.code.clone(),
+            sha256: None,
+            compat: s.compat.clone(),
+            argument: s.argument.clone(),
+            timeout: s.timeout_secs,
+            timeout_ms: None,
+            requires_body: s.requires_body,
+            max_size: s.max_size,
+            binary_body_mode: s.binary_body_mode,
+        })
+        .collect()
+}
+
+/// Validates `modules:` read-only with zero disk writes and zero network calls.
+///
+/// Local modules are compiled and all emitted rewrite/map-local/script rules are
+/// validated offline; remote `url:` modules validate URL, format, and `sha256` pin syntax only.
+#[cfg(feature = "mitm-script")]
+pub fn validate_modules(
+    raw_modules: &[RawModule],
+    home: Option<&Path>,
+) -> Result<Vec<ValidatedModule>, ConfigError> {
+    use mahoro_script::module::{ModuleFormat, compile_module};
+    use sha2::{Digest, Sha256};
+
+    if raw_modules.is_empty() {
+        return Ok(Vec::new());
+    }
+    let base = home.unwrap_or_else(|| Path::new("."));
+    let mut seen = HashSet::with_capacity(raw_modules.len());
+    let mut out = Vec::with_capacity(raw_modules.len());
+
+    for (idx, raw) in raw_modules.iter().enumerate() {
+        let label = format!("modules[{idx}]");
+        let name = raw.name.trim();
+        if name.is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "{label}: module `name` must not be empty"
+            )));
+        }
+        if !seen.insert(name.to_owned()) {
+            return Err(ConfigError::Validation(format!(
+                "{label}: duplicate module name {name:?}"
+            )));
+        }
+        let format = raw
+            .format
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ModuleFormat::parse)
+            .transpose()
+            .map_err(|e| ConfigError::Validation(format!("{label} ({name}): {e}")))?;
+
+        let sha256_pin = match raw
+            .sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => None,
+            Some(hex_str) => {
+                let normalized = hex_str.to_ascii_lowercase();
+                if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(ConfigError::Validation(format!(
+                        "{label} ({name}): invalid sha256 pin {hex_str:?}: expected 64 hex characters"
+                    )));
+                }
+                Some(normalized)
+            }
+        };
+
+        let has_path = raw.path.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_url = raw.url.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if has_path == has_url {
+            return Err(ConfigError::Validation(format!(
+                "{label} ({name}): must specify exactly one of `path` or `url`"
+            )));
+        }
+
+        let source = if has_path {
+            let path_str = raw.path.as_deref().unwrap().trim();
+            let p = Path::new(path_str);
+            let resolved = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                base.join(p)
+            };
+            let bytes = std::fs::read(&resolved).map_err(|e| {
+                ConfigError::Validation(format!(
+                    "{label} ({name}): failed to read module path {}: {e}",
+                    resolved.display()
+                ))
+            })?;
+            let actual_sha = hex::encode(Sha256::digest(&bytes));
+            if let Some(pin) = &sha256_pin
+                && !actual_sha.eq_ignore_ascii_case(pin)
+            {
+                return Err(ConfigError::Validation(format!(
+                    "{label} ({name}): sha256 mismatch for {}: expected {pin}, got {actual_sha}",
+                    resolved.display()
+                )));
+            }
+            let content = String::from_utf8(bytes).map_err(|e| {
+                ConfigError::Validation(format!(
+                    "{label} ({name}): module {} is not valid UTF-8: {e}",
+                    resolved.display()
+                ))
+            })?;
+            let compiled =
+                compile_module(name, resolved.to_str(), &content, format, &raw.arguments)
+                    .map_err(|e| ConfigError::Validation(format!("{label} ({name}): {e}")))?;
+
+            // Validate compiled rewrites, map-locals, scripts, and hostnames offline.
+            if raw.enabled {
+                if !compiled.mitm_hostnames.is_empty() || !compiled.mitm_hostname_insert.is_empty()
+                {
+                    let combined: Vec<String> = compiled
+                        .mitm_hostname_insert
+                        .iter()
+                        .chain(compiled.mitm_hostnames.iter())
+                        .cloned()
+                        .collect();
+                    HostPortMatcher::new(&combined, &["443".to_owned()])
+                        .map_err(|e| ConfigError::Validation(format!("{label} ({name}): {e}")))?;
+                }
+                let raw_rw = compiled_module_to_raw_rewrites(&compiled);
+                let raw_ml = compiled_module_to_raw_map_locals(&compiled);
+                let _ =
+                    compile_mitm_rules(&raw_rw, &raw_ml, DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE, home)
+                        .map_err(|e| ConfigError::Validation(format!("{label} ({name}): {e}")))?;
+                let raw_scripts = compiled_module_to_raw_scripts(&compiled);
+                let _ = validate_scripts(&raw_scripts, home)
+                    .map_err(|e| ConfigError::Validation(format!("{label} ({name}): {e}")))?;
+            }
+
+            ValidatedModuleSource::Local {
+                path: resolved,
+                compiled: Box::new(compiled),
+                sha256: actual_sha,
+            }
+        } else {
+            let url_str = raw.url.as_deref().unwrap().trim();
+            let parsed = url::Url::parse(url_str).map_err(|e| {
+                ConfigError::Validation(format!(
+                    "{label} ({name}): invalid module url {url_str:?}: {e}"
+                ))
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err(ConfigError::Validation(format!(
+                    "{label} ({name}): module url must use http or https"
+                )));
+            }
+            ValidatedModuleSource::Remote {
+                url: url_str.to_owned(),
+                format,
+                sha256: sha256_pin,
+            }
+        };
+
+        out.push(ValidatedModule {
+            name: name.to_owned(),
+            enabled: raw.enabled,
+            interval: raw.interval.unwrap_or(DEFAULT_MODULE_INTERVAL_SECS),
+            arguments: raw.arguments.clone(),
+            source,
+        });
+    }
+
+    Ok(out)
+}
+
+/// Rejects `scripts:` and `modules:` when compiled without the `mitm-script` feature.
 #[cfg(not(feature = "mitm-script"))]
 pub(crate) fn validate_scripts_without_feature(
     raw_scripts: &[RawScriptRule],
+    raw_modules: &[RawModule],
 ) -> Result<(), ConfigError> {
     if !raw_scripts.is_empty() {
         return Err(ConfigError::Validation(SCRIPTS_DISABLED_ERROR.to_owned()));
+    }
+    if !raw_modules.is_empty() {
+        return Err(ConfigError::Validation(MODULES_DISABLED_ERROR.to_owned()));
     }
     Ok(())
 }

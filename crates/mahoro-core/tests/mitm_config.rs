@@ -449,4 +449,36 @@ scripts:
         )
         .is_ok()
     );
+
+    // Local module compiles and validates offline with zero disk writes; remote module performs zero network/disk I/O.
+    let mod_file = home.path().join("local.sgmodule");
+    std::fs::write(
+        &mod_file,
+        "#!name=LocalMod\n[MITM]\nhostname = %APPEND% api.example.com, -skip.example.com\n[URL Rewrite]\n^https://ad\\.example\\.com _ reject-tinygif\n",
+    )
+    .unwrap();
+    let before_count = std::fs::read_dir(home.path()).unwrap().count();
+    let cfg = parse_and_validate_at(
+        b"modules:\n  - name: local-mod\n    path: local.sgmodule\n  - name: remote-mod\n    url: https://127.0.0.1:1/never-fetched.sgmodule\n",
+        home.path(),
+    )
+    .expect("local and remote module validation succeeds offline");
+    assert_eq!(cfg.modules.len(), 2);
+    assert_eq!(
+        std::fs::read_dir(home.path()).unwrap().count(),
+        before_count,
+        "offline validation must create zero files"
+    );
+    assert!(!home.path().join("modules").exists());
+
+    // Local module with invalid regex fails offline validation cleanly.
+    let bad_mod = home.path().join("bad.sgmodule");
+    std::fs::write(&bad_mod, "[URL Rewrite]\n([unclosed _ reject\n").unwrap();
+    assert!(
+        parse_and_validate_at(
+            b"modules:\n  - name: bad-mod\n    path: bad.sgmodule\n",
+            home.path()
+        )
+        .is_err()
+    );
 }

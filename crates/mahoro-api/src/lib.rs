@@ -847,6 +847,7 @@ mod tests {
             "map-local",
             "capture",
             "scripts",
+            "modules",
         ] {
             assert!(obj.get(key).is_none(), "unexpected {key} in /configs");
         }

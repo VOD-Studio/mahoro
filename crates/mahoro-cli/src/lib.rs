@@ -141,7 +141,7 @@ pub fn run_convert_ruleset(args: &[impl AsRef<OsStr>]) -> ExitCode {
 
 fn run_command(args: &[impl AsRef<OsStr>]) -> Result<(), (u8, String)> {
     if let Some((command, args)) = args.split_first()
-        && let Some(command @ ("age" | "generate")) = command.as_ref().to_str()
+        && let Some(command @ ("age" | "generate" | "module")) = command.as_ref().to_str()
     {
         let args: Vec<_> = args
             .iter()
@@ -149,6 +149,15 @@ fn run_command(args: &[impl AsRef<OsStr>]) -> Result<(), (u8, String)> {
             .collect();
         return if command == "age" {
             age::run_cli(&args).map_err(|error| (2, error.to_string()))
+        } else if command == "module" {
+            #[cfg(feature = "mitm-script")]
+            {
+                mitm::run_module_cli(&args)
+            }
+            #[cfg(not(feature = "mitm-script"))]
+            {
+                Err((2, mahoro_core::config::MODULES_DISABLED_ERROR.to_owned()))
+            }
         } else if args.first().map(String::as_str) == Some("mitm-ca") {
             #[cfg(feature = "mitm")]
             {

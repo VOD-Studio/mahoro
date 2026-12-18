@@ -2213,6 +2213,14 @@ fn non_mitm_build_rejects_mitm_enable_and_generate() {
             "mixed-port: 0\ncapture:\n  enable: true\n",
             "capture is disabled",
         ),
+        (
+            "mixed-port: 0\nscripts:\n  - name: s1\n    type: http-request\n    match: \"^https://a\"\n    code: \"$done();\"\n",
+            "scripts are disabled",
+        ),
+        (
+            "mixed-port: 0\nmodules:\n  - name: m1\n    url: https://example.invalid/a.sgmodule\n",
+            "modules are disabled",
+        ),
     ] {
         std::fs::write(&cfg, yaml).unwrap();
         let out = Command::new(bin())
@@ -2230,4 +2238,48 @@ fn non_mitm_build_rejects_mitm_enable_and_generate() {
         );
         assert!(combined.contains(expected), "{combined}");
     }
+}
+
+#[cfg(feature = "mitm-script")]
+#[test]
+fn module_inspect_cli_prints_native_yaml_warnings_and_exits_nonzero_on_malformed() {
+    let dir = tempfile::tempdir().unwrap();
+    let valid_path = dir.path().join("demo.sgmodule");
+    std::fs::write(
+        &valid_path,
+        "#!name=InspectDemo\n#!arguments=env:dev\n[MITM]\nhostname = %APPEND% api.example.com, -skip.example.com\n[URL Rewrite]\n^https://ads\\.example\\.com _ reject-tinygif\n[Header Rewrite]\nhttp-request ^https://api\\.example\\.com header-replace X-Env {{{env}}}\n[Panel]\nstatus = title=Panel\n",
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .args([
+            "module",
+            "inspect",
+            valid_path.to_str().unwrap(),
+            "--arg",
+            "env=prod",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("# module: InspectDemo"), "{stdout}");
+    assert!(stdout.contains("\"-skip.example.com\""), "{stdout}");
+    assert!(stdout.contains("\"reject-tinygif\""), "{stdout}");
+    assert!(stdout.contains("\"prod\""), "{stdout}");
+    assert!(stdout.contains("warnings:"), "{stdout}");
+    assert!(stdout.contains("[Panel]"), "{stdout}");
+
+    // Malformed regex exits non-zero cleanly.
+    let bad_path = dir.path().join("bad.sgmodule");
+    std::fs::write(&bad_path, "[URL Rewrite]\n([unclosed _ reject\n").unwrap();
+    let bad_out = Command::new(bin())
+        .args(["module", "inspect", bad_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
 }

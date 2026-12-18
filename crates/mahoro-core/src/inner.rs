@@ -29,6 +29,7 @@ fn metadata(network: Network, host: &str, port: u16, proxy: &str) -> Metadata {
         dst_port: port,
         process: "mihomo".to_owned(),
         special_proxy: proxy.to_owned(),
+        skip_mitm: true,
         ..Default::default()
     }
 }

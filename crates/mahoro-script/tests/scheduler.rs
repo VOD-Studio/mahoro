@@ -164,12 +164,17 @@ async fn scheduler_fires_cron_cancels_cleanly_debounces_events_and_runs_manually
     scheduler.start();
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {
-            if store
+            let ticked = store
                 .read("ticks")
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(0)
-                >= 1
-            {
+                >= 1;
+            let recorded = scheduler
+                .summaries()
+                .iter()
+                .find(|s| s.name == "tick-counter")
+                .is_some_and(|s| s.run_count >= 1);
+            if ticked && recorded {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;

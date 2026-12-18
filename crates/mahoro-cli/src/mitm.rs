@@ -13,7 +13,9 @@ use mahoro_core::mitm::{
     CaptureInterceptor, CaptureStore, HttpEngineRuntime, MitmRules, MitmRuntime,
 };
 #[cfg(feature = "mitm-script")]
-use mahoro_core::script::{LifecycleEvent, ResolvedScript, ScriptManager};
+use mahoro_core::script::{
+    LifecycleEvent, ModuleFormat, ScriptManager, compile_module, resolve_modules_and_scripts,
+};
 use mahoro_core::tunnel::Tunnel;
 use mahoro_mitm::ca::{
     DEFAULT_CA_CERT_FILENAME, DEFAULT_CA_KEY_FILENAME, PemSource, RootCa, RootCaStore,
@@ -26,6 +28,114 @@ use crate::tls_files::{CertificateReload, watched_path};
 
 const GENERATE_USAGE: &str =
     "Using: generate mitm-ca [-d <dir>] [--cert <path>] [--key <path>] [--force]";
+
+/// Usage string for `mahoro module inspect`.
+#[cfg(feature = "mitm-script")]
+const MODULE_INSPECT_USAGE: &str =
+    "Usage: mahoro module inspect <path> [--format sgmodule|plugin|stash] [--arg key=value]";
+
+/// Runs `mahoro module inspect <path> [--format ...] [--arg k=v]` completely offline.
+#[cfg(feature = "mitm-script")]
+pub(crate) fn run_module_cli(args: &[String]) -> Result<(), (u8, String)> {
+    let Some((sub, rest)) = args.split_first() else {
+        return Err((2, MODULE_INSPECT_USAGE.to_owned()));
+    };
+    if sub == "-h" || sub == "--help" {
+        println!("{MODULE_INSPECT_USAGE}");
+        return Ok(());
+    }
+    if sub != "inspect" {
+        return Err((
+            2,
+            format!("unknown `module` subcommand {sub:?}\n{MODULE_INSPECT_USAGE}"),
+        ));
+    }
+
+    let mut path: Option<PathBuf> = None;
+    let mut format: Option<ModuleFormat> = None;
+    let mut user_args = std::collections::BTreeMap::new();
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((left, right)) if left.starts_with('-') => (left, Some(right)),
+            _ => (arg.as_str(), None),
+        };
+        let mut take_str = |name: &str| -> Result<String, (u8, String)> {
+            inline
+                .map(str::to_owned)
+                .or_else(|| iter.next().cloned())
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    (
+                        2,
+                        format!("flag needs an argument: {name}\n{MODULE_INSPECT_USAGE}"),
+                    )
+                })
+        };
+        match flag {
+            "-h" | "--help" => {
+                println!("{MODULE_INSPECT_USAGE}");
+                return Ok(());
+            }
+            "--format" | "-f" => {
+                let raw = take_str(flag)?;
+                let parsed = ModuleFormat::parse(&raw).map_err(|e| (2, e))?;
+                format = Some(parsed);
+            }
+            "--arg" | "-a" => {
+                let pair = take_str(flag)?;
+                let Some((k, v)) = pair.split_once('=') else {
+                    return Err((2, format!("invalid --arg {pair:?}: expected key=value")));
+                };
+                user_args.insert(k.trim().to_owned(), v.to_owned());
+            }
+            other if other.starts_with('-') => {
+                return Err((
+                    2,
+                    format!("unknown option `{other}`\n{MODULE_INSPECT_USAGE}"),
+                ));
+            }
+            positional => {
+                if path.is_some() {
+                    return Err((
+                        2,
+                        format!("unexpected extra argument `{positional}`\n{MODULE_INSPECT_USAGE}"),
+                    ));
+                }
+                path = Some(PathBuf::from(positional));
+            }
+        }
+    }
+
+    let Some(file_path) = path else {
+        return Err((2, MODULE_INSPECT_USAGE.to_owned()));
+    };
+    let content = std::fs::read_to_string(&file_path)
+        .map_err(|e| (2, format!("failed to read {}: {e}", file_path.display())))?;
+    let name_hint = file_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("module");
+    let compiled = compile_module(name_hint, file_path.to_str(), &content, format, &user_args)
+        .map_err(|e| (2, format!("module compile error: {e}")))?;
+
+    // Validate compiled rewrite/map-local/script syntax offline so malformed rules exit non-zero.
+    let raw_rw = mahoro_core::config::compiled_module_to_raw_rewrites(&compiled);
+    let raw_ml = mahoro_core::config::compiled_module_to_raw_map_locals(&compiled);
+    let _ = compile_mitm_rules(
+        &raw_rw,
+        &raw_ml,
+        DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE,
+        file_path.parent(),
+    )
+    .map_err(|e| (2, format!("module validation error: {e}")))?;
+    let raw_scripts = mahoro_core::config::compiled_module_to_raw_scripts(&compiled);
+    let _ = mahoro_core::config::validate_scripts(&raw_scripts, file_path.parent())
+        .map_err(|e| (2, format!("module script validation error: {e}")))?;
+
+    print!("{}", compiled.render_native_yaml());
+    Ok(())
+}
 
 /// Runs `mahoro generate mitm-ca`.
 pub(crate) fn run_generate_cli(args: &[String]) -> Result<(), (u8, String)> {
@@ -289,6 +399,53 @@ impl MitmSlot {
         let default_max_body = validated_http_engine
             .map_or(raw.http_engine.max_body_size, |he| he.max_body_size)
             .max(1);
+
+        #[cfg(feature = "mitm-script")]
+        let resolved_bundle = if !config.modules.is_empty() || !config.scripts.is_empty() {
+            Some(
+                resolve_modules_and_scripts(
+                    home,
+                    raw,
+                    &config.modules,
+                    &config.scripts,
+                    tunnel,
+                    cache.as_ref(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        #[cfg(feature = "mitm-script")]
+        let rules: Option<Arc<MitmRules>> = match &resolved_bundle {
+            Some(bundle) if !config.modules.is_empty() => compile_mitm_rules(
+                &bundle.rewrites,
+                &bundle.map_locals,
+                if raw.http_engine.enable || bundle.has_module_http_engine_hosts {
+                    default_max_body
+                } else {
+                    DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE
+                },
+                Some(home),
+            )
+            .map_err(|error| error.to_string())?,
+            _ => match validated_rules {
+                Some(existing) => Some(Arc::clone(existing)),
+                None => compile_mitm_rules(
+                    &raw.rewrite,
+                    &raw.map_local,
+                    if raw.http_engine.enable {
+                        default_max_body
+                    } else {
+                        DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE
+                    },
+                    Some(home),
+                )
+                .map_err(|error| error.to_string())?,
+            },
+        };
+        #[cfg(not(feature = "mitm-script"))]
         let rules: Option<Arc<MitmRules>> = match validated_rules {
             Some(existing) => Some(Arc::clone(existing)),
             None => compile_mitm_rules(
@@ -303,6 +460,7 @@ impl MitmSlot {
             )
             .map_err(|error| error.to_string())?,
         };
+
         let capture_store: Option<Arc<CaptureStore>> = if raw.capture.enable {
             let cap_cfg = match validated_capture {
                 Some(validated) => validated.config.clone(),
@@ -317,13 +475,22 @@ impl MitmSlot {
         };
 
         #[cfg(feature = "mitm-script")]
-        let script_manager: Option<Arc<ScriptManager>> = {
-            let resolved = ResolvedScript::from_local_validated(&config.scripts);
-            if resolved.is_empty() && cache.is_none() {
+        let (script_manager, module_registry, module_rules_to_prepend) = {
+            let scripts = resolved_bundle
+                .as_ref()
+                .map_or_else(Vec::new, |b| b.scripts.clone());
+            let mod_reg = resolved_bundle
+                .as_ref()
+                .map(|b| Arc::clone(&b.module_registry));
+            let mod_rules = resolved_bundle
+                .as_ref()
+                .map_or_else(Vec::new, |b| b.rules.clone());
+            let mgr = if scripts.is_empty() && cache.is_none() {
                 None
             } else {
-                Some(Arc::new(ScriptManager::new(raw, tunnel, cache, resolved)?))
-            }
+                Some(Arc::new(ScriptManager::new(raw, tunnel, cache, scripts)?))
+            };
+            (mgr, mod_reg, mod_rules)
         };
         #[cfg(not(feature = "mitm-script"))]
         let _ = (&cache, is_reload);
@@ -355,6 +522,21 @@ impl MitmSlot {
             let store = self
                 .store()
                 .ok_or_else(|| "mitm: Root CA store unavailable".to_owned())?;
+            #[cfg(feature = "mitm-script")]
+            let matcher = match &resolved_bundle {
+                Some(bundle) if !config.modules.is_empty() => Arc::new(
+                    HostPortMatcher::new(&bundle.mitm_hostnames, &raw.mitm.ports)
+                        .map_err(|error| format!("mitm: {error}"))?,
+                ),
+                _ => match validated_mitm {
+                    Some(validated) => Arc::clone(&validated.matcher),
+                    None => Arc::new(
+                        HostPortMatcher::new(&raw.mitm.hostname, &raw.mitm.ports)
+                            .map_err(|error| format!("mitm: {error}"))?,
+                    ),
+                },
+            };
+            #[cfg(not(feature = "mitm-script"))]
             let matcher = match validated_mitm {
                 Some(validated) => Arc::clone(&validated.matcher),
                 None => Arc::new(
@@ -373,7 +555,34 @@ impl MitmSlot {
             None
         };
 
-        if raw.http_engine.enable {
+        #[cfg(feature = "mitm-script")]
+        let http_engine_enabled = raw.http_engine.enable
+            || resolved_bundle
+                .as_ref()
+                .is_some_and(|b| b.has_module_http_engine_hosts);
+        #[cfg(not(feature = "mitm-script"))]
+        let http_engine_enabled = raw.http_engine.enable;
+
+        if http_engine_enabled {
+            #[cfg(feature = "mitm-script")]
+            let (matcher, max_body_size) = match &resolved_bundle {
+                Some(bundle) if bundle.has_module_http_engine_hosts => {
+                    let matcher =
+                        HostPortMatcher::new(&bundle.http_engine_hostnames, &raw.http_engine.ports)
+                            .map_err(|error| format!("http-engine: {error}"))?;
+                    (Arc::new(matcher), default_max_body)
+                }
+                _ => match validated_http_engine {
+                    Some(validated) => (Arc::clone(&validated.matcher), validated.max_body_size),
+                    None => {
+                        let matcher =
+                            HostPortMatcher::new(&raw.http_engine.hostname, &raw.http_engine.ports)
+                                .map_err(|error| format!("http-engine: {error}"))?;
+                        (Arc::new(matcher), raw.http_engine.max_body_size)
+                    }
+                },
+            };
+            #[cfg(not(feature = "mitm-script"))]
             let (matcher, max_body_size) = match validated_http_engine {
                 Some(validated) => (Arc::clone(&validated.matcher), validated.max_body_size),
                 None => {
@@ -404,6 +613,10 @@ impl MitmSlot {
 
         #[cfg(feature = "mitm-script")]
         {
+            if !module_rules_to_prepend.is_empty() {
+                tunnel.prepend_rule_lines(&module_rules_to_prepend);
+            }
+            tunnel.set_module_registry(module_registry);
             if let Some(prev) = self.script_manager.take() {
                 prev.shutdown();
             }
@@ -607,5 +820,144 @@ scripts:
             count_after_reload, count_later,
             "old cron task must be canceled upon reload"
         );
+    }
+
+    #[cfg(feature = "mitm-script")]
+    #[tokio::test]
+    async fn live_remote_module_and_script_fetch_caches_atomically_and_rejects_sha256_mismatch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let script_body = r#"$persistentStore.write("from-remote-mod", "mod_key"); $done();"#;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let module_body = format!(
+            "#!name=RemoteMod\n[MITM]\nhostname = %APPEND% remote.example.com, -pin.example.com\n[URL Rewrite]\n^https://remote\\.example\\.com/ad _ reject-tinygif\n[Script]\nboot-remote = type=event, event-name=startup, script-path=http://{addr}/boot.js\n"
+        );
+        let module_sha = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(module_body.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let mod_for_srv = module_body.clone();
+        let script_for_srv = script_body.to_owned();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mod_body = mod_for_srv.clone();
+                let scr_body = script_for_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (body, etag) = if first_line.contains("/boot.js") {
+                        (scr_body.as_bytes(), "\"js-v1\"")
+                    } else {
+                        (mod_body.as_bytes(), "\"mod-v1\"")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: {etag}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+
+        let home = tempfile::tempdir().unwrap();
+        let cache = Arc::new(CacheStore::open(home.path().join("mahoro-cache.redb")).unwrap());
+
+        // 1. Mismatched sha256 pin is rejected cleanly and NEVER writes a cached file.
+        let bad_cfg_yaml = format!(
+            "modules:\n  - name: remote-bad\n    url: http://{addr}/demo.sgmodule\n    sha256: {}\n",
+            "0".repeat(64)
+        );
+        let bad_cfg =
+            mahoro_core::config::parse_and_validate_at(bad_cfg_yaml.as_bytes(), home.path())
+                .unwrap();
+        // Offline validation performed zero cache writes!
+        assert!(!home.path().join("modules").exists());
+        let bad_tunnel = Tunnel::from_raw_config(&bad_cfg.raw, Some(Arc::clone(&cache))).unwrap();
+        let mut slot = MitmSlot::default();
+        let err = slot
+            .configure_tunnel(
+                home.path(),
+                &bad_cfg,
+                Some(Arc::clone(&cache)),
+                &bad_tunnel,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("integrity mismatch"),
+            "expected sha256 integrity error, got: {err}"
+        );
+        assert!(
+            !home
+                .path()
+                .join("modules")
+                .join("remote-bad.sgmodule")
+                .exists()
+        );
+
+        // 2. Correct sha256 pin fetches module + remote script, caches atomically under -d,
+        //    merges MITM rules/scripts, and executes the remote startup script.
+        let good_cfg_yaml = format!(
+            "modules:\n  - name: remote-good\n    url: http://{addr}/demo.sgmodule\n    sha256: {module_sha}\n"
+        );
+        let good_cfg =
+            mahoro_core::config::parse_and_validate_at(good_cfg_yaml.as_bytes(), home.path())
+                .unwrap();
+        let good_tunnel = Tunnel::from_raw_config(&good_cfg.raw, Some(Arc::clone(&cache))).unwrap();
+        slot.configure_tunnel(
+            home.path(),
+            &good_cfg,
+            Some(Arc::clone(&cache)),
+            &good_tunnel,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            home.path()
+                .join("modules")
+                .join("remote-good.sgmodule")
+                .exists()
+        );
+        let scripts_dir_entries: Vec<_> = std::fs::read_dir(home.path().join("scripts"))
+            .unwrap()
+            .collect();
+        assert_eq!(scripts_dir_entries.len(), 1);
+        let reg = good_tunnel.module_registry().unwrap();
+        let mods = reg.summaries();
+        assert_eq!(mods.len(), 1);
+        assert_eq!(mods[0].name, "remote-good");
+        assert_eq!(mods[0].rewrites, 1);
+        assert_eq!(mods[0].scripts, 1);
+        assert_eq!(mods[0].sha256.as_deref(), Some(module_sha.as_str()));
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if cache.get_script_store("mod_key").unwrap().as_deref() == Some("from-remote-mod")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("remote module startup script executed");
+
+        server.abort();
     }
 }

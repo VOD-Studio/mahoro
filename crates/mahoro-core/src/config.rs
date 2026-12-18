@@ -56,16 +56,21 @@ pub use mitm::{
     CAPTURE_DISABLED_ERROR, DEFAULT_CONFIG_CAPTURE_MAX_BODY_SIZE,
     DEFAULT_CONFIG_CAPTURE_MAX_ENTRIES, DEFAULT_CONFIG_CAPTURE_MAX_MEMORY,
     DEFAULT_CONFIG_CAPTURE_MAX_WS_FRAMES, DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE,
-    HTTP_ENGINE_DISABLED_ERROR, MAP_LOCAL_DISABLED_ERROR, MITM_DISABLED_ERROR, MITM_ENABLED,
-    REWRITE_DISABLED_ERROR, RawCapture, RawHttpEngine, RawMapLocalRule, RawMitm, RawRewriteRule,
-    RawScriptRule, SCRIPTS_DISABLED_ERROR,
+    DEFAULT_MODULE_INTERVAL_SECS, HTTP_ENGINE_DISABLED_ERROR, MAP_LOCAL_DISABLED_ERROR,
+    MITM_DISABLED_ERROR, MITM_ENABLED, MODULES_DISABLED_ERROR, REWRITE_DISABLED_ERROR, RawCapture,
+    RawHttpEngine, RawMapLocalRule, RawMitm, RawModule, RawRewriteRule, RawScriptRule,
+    SCRIPTS_DISABLED_ERROR,
 };
 #[cfg(feature = "mitm")]
 pub use mitm::{
     ValidatedCapture, ValidatedHttpEngine, ValidatedMitm, compile_mitm_rules, validate_capture,
 };
 #[cfg(feature = "mitm-script")]
-pub use mitm::{ValidatedScriptRule, ValidatedScriptSource, validate_scripts};
+pub use mitm::{
+    ValidatedModule, ValidatedModuleSource, ValidatedScriptRule, ValidatedScriptSource,
+    compiled_module_to_raw_map_locals, compiled_module_to_raw_rewrites,
+    compiled_module_to_raw_scripts, validate_modules, validate_scripts,
+};
 pub use named_hysteria2::{Hysteria2Masquerade, Hysteria2RealmOptions, NamedHysteria2};
 pub use named_mieru::NamedMieru;
 pub use named_proxy::{
@@ -271,6 +276,8 @@ pub struct RawConfig {
     pub capture: RawCapture,
     #[serde(deserialize_with = "null_default")]
     pub scripts: Vec<RawScriptRule>,
+    #[serde(deserialize_with = "null_default")]
+    pub modules: Vec<RawModule>,
     pub clash_for_android: RawClashForAndroid,
 }
 
@@ -348,6 +355,7 @@ impl Default for RawConfig {
             map_local: Vec::new(),
             capture: RawCapture::default(),
             scripts: Vec::new(),
+            modules: Vec::new(),
             clash_for_android: RawClashForAndroid::default(),
         }
     }
@@ -1027,6 +1035,8 @@ pub struct ValidatedConfig {
     /// Validated `scripts:` definitions when configured.
     #[cfg(feature = "mitm-script")]
     pub scripts: Vec<ValidatedScriptRule>,
+    #[cfg(feature = "mitm-script")]
+    pub modules: Vec<ValidatedModule>,
 }
 
 impl ValidatedConfig {
@@ -1358,8 +1368,10 @@ pub(crate) fn parse_with_home(
 
     #[cfg(feature = "mitm-script")]
     let scripts = mitm::validate_scripts(&raw.scripts, home)?;
+    #[cfg(feature = "mitm-script")]
+    let modules = mitm::validate_modules(&raw.modules, home)?;
     #[cfg(not(feature = "mitm-script"))]
-    mitm::validate_scripts_without_feature(&raw.scripts)?;
+    mitm::validate_scripts_without_feature(&raw.scripts, &raw.modules)?;
 
     Ok(ValidatedConfig {
         raw,
@@ -1381,6 +1393,8 @@ pub(crate) fn parse_with_home(
         capture,
         #[cfg(feature = "mitm-script")]
         scripts,
+        #[cfg(feature = "mitm-script")]
+        modules,
     })
 }
 

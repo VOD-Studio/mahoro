@@ -211,6 +211,8 @@ pub struct Tunnel {
     capture: RwLock<Option<Arc<crate::mitm::CaptureStore>>>,
     #[cfg(feature = "mitm-script")]
     script_manager: RwLock<Option<Arc<crate::script::ScriptManager>>>,
+    #[cfg(feature = "mitm-script")]
+    module_registry: RwLock<Option<Arc<crate::script::ModuleRegistry>>>,
 }
 
 enum TunnelContinuity<'a> {
@@ -325,6 +327,8 @@ impl Tunnel {
             capture: RwLock::new(None),
             #[cfg(feature = "mitm-script")]
             script_manager: RwLock::new(None),
+            #[cfg(feature = "mitm-script")]
+            module_registry: RwLock::new(None),
         }
     }
 
@@ -2000,6 +2004,45 @@ impl Tunnel {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Attaches or clears the active [`ModuleRegistry`] on this tunnel.
+    #[cfg(feature = "mitm-script")]
+    pub fn set_module_registry(&self, registry: Option<Arc<crate::script::ModuleRegistry>>) {
+        *self
+            .module_registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = registry;
+    }
+
+    /// Returns a cloned handle to the active [`ModuleRegistry`], if configured.
+    #[cfg(feature = "mitm-script")]
+    #[must_use]
+    pub fn module_registry(&self) -> Option<Arc<crate::script::ModuleRegistry>> {
+        self.module_registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Parses and prepends additional routing rule lines ahead of existing rules on this tunnel.
+    #[cfg(feature = "mitm-script")]
+    pub fn prepend_rule_lines(&self, lines: &[String]) {
+        if lines.is_empty() {
+            return;
+        }
+        let mut extra = Vec::with_capacity(lines.len());
+        for line in lines {
+            if let Ok(rule) = parse_rule_line(line, None) {
+                extra.push(Arc::new(RuleWrapper::new(rule)));
+            }
+        }
+        if extra.is_empty() {
+            return;
+        }
+        let existing = self.rules.read().unwrap().clone();
+        extra.extend(existing.rules().iter().cloned());
+        self.update_rules(extra);
     }
 
     /// Routes and dials an upstream TCP connection with `skip_mitm = true`, optionally

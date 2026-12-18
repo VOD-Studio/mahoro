@@ -398,6 +398,153 @@ pub(crate) async fn download_for_updater(
     }
 }
 
+/// Fetches a remote MITM module or script asset through Mahoro's provider HTTP client
+/// with ETag (`If-None-Match`), mandatory `sha256` verification when pinned, and atomic
+/// replacement at `cache_path`.
+///
+/// Returns `(bytes, sha256_hex)` on success. Rejects and NEVER writes to disk if
+/// `expected_sha256` does not match the fetched payload.
+#[cfg(feature = "mitm-script")]
+pub(crate) async fn fetch_cached_mitm_asset(
+    source_url: &str,
+    tunnel: &Arc<Tunnel>,
+    raw: &RawConfig,
+    cache: Option<&Arc<crate::cache::CacheStore>>,
+    cache_path: &Path,
+    expected_sha256: Option<&str>,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, String), String> {
+    let url =
+        Url::parse(source_url).map_err(|error| format!("invalid URL {source_url:?}: {error}"))?;
+    if !supported(&url) {
+        return Err(format!(
+            "unsupported protocol scheme {:?} for {source_url:?}",
+            url.scheme()
+        ));
+    }
+
+    let settings = HttpSettings::from(raw);
+    let cached_on_disk = std::fs::read(cache_path).ok();
+    let etag = if settings.use_etag && cached_on_disk.is_some() {
+        cache
+            .and_then(|c| c.get_etag_with_hash(source_url).ok().flatten())
+            .map(|entry| entry.etag)
+            .filter(|e| !e.is_empty())
+    } else {
+        None
+    };
+
+    let request = HttpRequest {
+        url,
+        proxy: String::new(),
+        headers: HeaderMap::new(),
+        limit: Some(max_bytes),
+        kind: RequestKind::Resource,
+    };
+
+    let fetched = tokio::time::timeout(
+        HTTP_TIMEOUT,
+        request.fetch(
+            Some(tunnel),
+            &settings.agent,
+            &settings.tls_certificates,
+            etag.as_deref(),
+            &|_| {},
+        ),
+    )
+    .await
+    .map_err(|_| format!("fetch {source_url:?}: timed out"));
+
+    match fetched {
+        Ok(Ok(Fetch::Unchanged)) => {
+            let bytes = cached_on_disk.ok_or_else(|| {
+                format!("fetch {source_url:?}: 304 Not Modified without local cache")
+            })?;
+            let actual = sha256_hex(&bytes);
+            verify_sha256(source_url, &actual, expected_sha256)?;
+            Ok((bytes, actual))
+        }
+        Ok(Ok(Fetch::Content {
+            bytes,
+            etag: new_etag,
+        })) => {
+            let actual = sha256_hex(&bytes);
+            // Verify integrity pin BEFORE touching the cache file on disk.
+            verify_sha256(source_url, &actual, expected_sha256)?;
+            atomic_write_file(cache_path, &bytes)?;
+            if let Some(c) = cache
+                && !new_etag.is_empty()
+            {
+                let mut hash = [0u8; 32];
+                hash.copy_from_slice(&Sha256::digest(&bytes));
+                let now = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
+                let _ = c.set_etag_with_hash(
+                    source_url,
+                    &EtagWithHash {
+                        etag: new_etag,
+                        hash,
+                        updated_unix_secs: now,
+                    },
+                );
+            }
+            Ok((bytes, actual))
+        }
+        Ok(Err(err)) | Err(err) => {
+            // Fall back to existing cached copy ONLY if present and passes sha256 pin.
+            if let Some(bytes) = cached_on_disk {
+                let actual = sha256_hex(&bytes);
+                if verify_sha256(source_url, &actual, expected_sha256).is_ok() {
+                    return Ok((bytes, actual));
+                }
+            }
+            Err(format!("fetch {source_url:?}: {err}"))
+        }
+    }
+}
+
+#[cfg(feature = "mitm-script")]
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+#[cfg(feature = "mitm-script")]
+fn verify_sha256(source_url: &str, actual: &str, expected: Option<&str>) -> Result<(), String> {
+    if let Some(pin) = expected
+        && !actual.eq_ignore_ascii_case(pin)
+    {
+        return Err(format!(
+            "integrity mismatch for {source_url:?}: expected sha256 {pin}, got {actual}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "mitm-script")]
+fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create cache dir {}: {e}", parent.display()))?;
+    }
+    let file_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("asset");
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = dest.with_file_name(format!(".{file_name}.{pid}.{nanos}.tmp"));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    if let Err(err) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "rename {} -> {}: {err}",
+            tmp.display(),
+            dest.display()
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn download_core_release_file(
     url: Url,
     tunnel: &Arc<Tunnel>,

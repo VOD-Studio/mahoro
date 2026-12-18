@@ -83,6 +83,7 @@ libloading = "0.8.9"
 
 [dev-dependencies]
 flate2 = "1"
+sha2 = "0.11"
 trycmd = "1"
 tempfile = "3"
 x509-parser = "0.18"

@@ -6,6 +6,7 @@
 //! bounds, and Surge/Loon/Stash/QX-compatible host primitives.
 
 pub mod interceptor;
+pub mod module;
 pub mod quickjs;
 pub mod scheduler;
 
