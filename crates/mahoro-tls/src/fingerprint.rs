@@ -411,10 +411,9 @@ impl BrowserProfile {
     fn random() -> Self {
         static PROFILE: OnceLock<BrowserProfile> = OnceLock::new();
         // Mihomo keeps this choice for the life of the process.
-        *PROFILE.get_or_init(|| match rand::random_range(0..12) {
+        *PROFILE.get_or_init(|| match rand::random_range(0..10) {
             0..=5 => Self::Chrome133,
             6..=8 => Self::Safari26,
-            9..=10 => Self::Ios14,
             _ => Self::Firefox148,
         })
     }
