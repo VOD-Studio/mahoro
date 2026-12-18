@@ -273,13 +273,13 @@ fn reassemble(partial: &mut Option<Assembly>, fragment: Fragment) -> Option<Pack
     if fragment.count <= 1 {
         return Some((fragment.data, fragment.address));
     }
-    if fragment.message == 0 || fragment.index >= fragment.count {
+    if fragment.index >= fragment.count {
         return None;
     }
     let count = usize::from(fragment.count);
     if partial
         .as_ref()
-        .is_none_or(|pending| pending.message != fragment.message)
+        .is_none_or(|pending| pending.message != fragment.message || pending.pieces.len() != count)
     {
         *partial = Some(Assembly {
             address: fragment.address.clone(),
@@ -290,7 +290,7 @@ fn reassemble(partial: &mut Option<Assembly>, fragment: Fragment) -> Option<Pack
         });
     }
     let pending = partial.as_mut()?;
-    if pending.pieces.len() != count || pending.address != fragment.address {
+    if pending.address != fragment.address {
         return None;
     }
     let piece = &mut pending.pieces[usize::from(fragment.index)];
