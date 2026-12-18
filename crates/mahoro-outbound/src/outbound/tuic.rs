@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::StructureDecoder;
-use mahoro_tls::client::TlsClientOptions;
+use mahoro_tls::client::{EchSource, TlsClientOptions};
 use mahoro_transport::hysteria::PATH_MTU_DISCOVERY_AVAILABLE;
 use mahoro_transport::shadowquic::{CongestionOptions, configure_receive_windows};
 use mahoro_transport::socks5::SocksAddr;
@@ -126,6 +126,7 @@ impl Tuic {
                 .unwrap_or_else(|| vec!["h3".to_owned()]),
             skip_cert_verify: flag("skip-cert-verify")?,
             fingerprint: nonempty("fingerprint")?,
+            ech: ech::parse(fields.get("ech-opts"))?,
             ..Default::default()
         };
         let client_files = ClientKeyFiles::configure(
@@ -138,8 +139,12 @@ impl Tuic {
         if let Some(fingerprint) = &tls.fingerprint {
             mahoro_tls::ca::parse_fingerprint(fingerprint).map_err(|error| error.to_string())?;
         }
-        if tls.client_cert_pem.is_some() {
-            mahoro_tls::quic::client_config(&tls, mihomo_quic_provider())
+        if matches!(tls.ech, Some(EchSource::Config(_))) || tls.client_cert_pem.is_some() {
+            let mut static_tls = tls.clone();
+            if matches!(static_tls.ech, Some(EchSource::Dns(_))) {
+                static_tls.ech = None;
+            }
+            mahoro_tls::quic::client_config(&static_tls, mihomo_quic_provider())
                 .map_err(|error| error.to_string())?;
         }
         let disable_sni = flag("disable-sni")?;
@@ -147,8 +152,6 @@ impl Tuic {
             // Go needs InsecureSkipVerify without a server name; pins and name checks still apply.
             tls.skip_cert_verify = true;
         }
-        // The reference parses ECH options but never applies them to TUIC.
-        ech::parse(fields.get("ech-opts"))?;
 
         let heartbeat = Some(integer("heartbeat-interval")?)
             .filter(|interval| *interval > 0)
@@ -345,7 +348,8 @@ impl DialConfig {
         options.routing_mark = self.mark.or(options.routing_mark);
         let deadline = options.connect_timeout;
         timeout(deadline, async {
-            let mut tls = ClientKeyFiles::tls_options(&self.tls, self.client_files.as_ref())
+            let tls = ech::resolve(&self.tls, &self.server_name, context).await?;
+            let mut tls = ClientKeyFiles::tls_options(&tls, self.client_files.as_ref())
                 .await?
                 .into_owned();
             tls.custom_ca_pems.extend_from_slice(roots);
