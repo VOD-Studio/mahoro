@@ -42,10 +42,42 @@ use crate::executor::{ConfigSource, Executor, ensure_supported_inbounds};
 pub use crate::flags::Flags;
 pub use mahoro_api::print_log as log_line;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn tune_allocator() {
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        #[expect(
+            unsafe_code,
+            reason = "glibc mallopt bounds per-thread malloc arenas before Tokio worker threads start"
+        )]
+        let _ = unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn tune_allocator() {}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn trim_allocator() {
+    #[expect(
+        unsafe_code,
+        reason = "glibc malloc_trim returns freed heap pages to the OS after config reloads"
+    )]
+    let _ = unsafe { libc::malloc_trim(0) };
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub(crate) fn trim_allocator() {}
+
 pub fn run(args: &[impl AsRef<OsStr>]) -> ExitCode {
+    let args: Vec<&OsStr> = args.iter().map(AsRef::as_ref).collect();
+    run_os(&args)
+}
+
+fn run_os(args: &[&OsStr]) -> ExitCode {
+    tune_allocator();
     mahoro_common::local_time::initialize();
     if let Some((command, rest)) = args.split_first()
-        && command.as_ref() == "convert-ruleset"
+        && *command == "convert-ruleset"
     {
         return run_convert_ruleset(rest);
     }
@@ -62,6 +94,7 @@ pub fn run(args: &[impl AsRef<OsStr>]) -> ExitCode {
 
 /// Runs the offline rule converter with the original argument and diagnostic conventions.
 pub fn run_convert_ruleset(args: &[impl AsRef<OsStr>]) -> ExitCode {
+    tune_allocator();
     mahoro_common::local_time::initialize();
     use mahoro_rules::{
         cidr::CidrError,

@@ -919,6 +919,10 @@ impl Executor {
                         .clone_from(&old.raw.lan_disallowed_ips);
                 }
                 self.reload(&mut listeners, config, &old, force).await?;
+                drop(bytes);
+                drop(old);
+                drop(listeners);
+                crate::trim_allocator();
                 Ok(())
             }
         }
@@ -934,8 +938,13 @@ impl Executor {
         let mut config = parse_and_validate(&bytes).map_err(|error| error.to_string())?;
         flags.overrides(&mut config.raw);
         crate::check_controller(&config.raw)?;
-        self.reload(&mut listeners, config, &self.current(), true)
-            .await
+        let old = self.current();
+        let raw = self.reload(&mut listeners, config, &old, true).await?;
+        drop(bytes);
+        drop(old);
+        drop(listeners);
+        crate::trim_allocator();
+        Ok(raw)
     }
 
     async fn reload(
