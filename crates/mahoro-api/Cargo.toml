@@ -13,6 +13,7 @@ workspace = true
 
 [features]
 mitm = ["mahoro-core/mitm"]
+mitm-script = ["mitm", "mahoro-core/mitm-script"]
 android-cmfa = []
 
 [dependencies]

@@ -14,6 +14,7 @@ workspace = true
 [features]
 default = ["tun-userspace"]
 mitm = ["dep:mahoro-mitm"]
+mitm-script = ["mitm", "dep:mahoro-script"]
 tun-userspace = ["mahoro-tun/tun-userspace"]
 low-memory = ["mahoro-common/low-memory", "mahoro-rules/low-memory", "mahoro-outbound/low-memory"]
 android-cmfa = ["mahoro-tun/android-cmfa", "mahoro-net/android-cmfa", "mahoro-dns/android-cmfa"]
@@ -37,6 +38,7 @@ mahoro-common.workspace = true
 mahoro-crypto.workspace = true
 mahoro-dns.workspace = true
 mahoro-mitm = { workspace = true, optional = true }
+mahoro-script = { workspace = true, optional = true }
 mahoro-net.workspace = true
 mahoro-outbound.workspace = true
 mahoro-rules.workspace = true
