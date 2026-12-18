@@ -138,13 +138,7 @@ pub async fn set_dns(
 ) -> Result<(), SetDnsError> {
     let control_url = &config.server_url;
     let rpc = async {
-        let http2_conn = crate::tokio::connect_with(
-            control_url,
-            &node_keystate.machine_keys,
-            config.allow_http_key_fetch,
-            &config.underlay,
-        )
-        .await?;
+        let http2_conn = crate::tokio::connect(config, &node_keystate.machine_keys).await?;
         set_dns_with(
             control_url,
             node_keystate,

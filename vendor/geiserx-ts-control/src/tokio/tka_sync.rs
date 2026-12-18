@@ -137,18 +137,13 @@ impl From<ConnectionError> for TkaSyncError {
 /// Send a TKA `sync/offer` to control: our chain `offer`, returning control's response (its own
 /// offer + the AUMs we are missing). Opens a fresh Noise channel, bounded by `TKA_SYNC_TIMEOUT`.
 pub async fn tka_sync_offer(
-    control_url: &Url,
+    config: &crate::Config,
     node_keystate: &ts_keys::NodeState,
     offer: TkaSyncOfferRequest,
-    allow_http_key_fetch: bool,
 ) -> Result<TkaSyncOfferResponse, TkaSyncError> {
     let run = async {
-        let http2_conn = crate::tokio::connect(
-            control_url,
-            &node_keystate.machine_keys,
-            allow_http_key_fetch,
-        )
-        .await?;
+        let control_url = &config.server_url;
+        let http2_conn = crate::tokio::connect(config, &node_keystate.machine_keys).await?;
         tka_sync_offer_with(control_url, node_keystate, offer, &http2_conn).await
     };
     match tokio::time::timeout(TKA_SYNC_TIMEOUT, run).await {
@@ -195,18 +190,13 @@ pub(crate) async fn tka_sync_offer_with(
 /// Send a TKA `sync/send` to control: our (post-Inform) `send` request with the AUMs control is
 /// missing, returning control's resulting head. Fresh Noise channel, bounded by `TKA_SYNC_TIMEOUT`.
 pub async fn tka_sync_send(
-    control_url: &Url,
+    config: &crate::Config,
     node_keystate: &ts_keys::NodeState,
     send: TkaSyncSendRequest,
-    allow_http_key_fetch: bool,
 ) -> Result<TkaSyncSendResponse, TkaSyncError> {
     let run = async {
-        let http2_conn = crate::tokio::connect(
-            control_url,
-            &node_keystate.machine_keys,
-            allow_http_key_fetch,
-        )
-        .await?;
+        let control_url = &config.server_url;
+        let http2_conn = crate::tokio::connect(config, &node_keystate.machine_keys).await?;
         tka_sync_send_with(control_url, node_keystate, send, &http2_conn).await
     };
     match tokio::time::timeout(TKA_SYNC_TIMEOUT, run).await {
@@ -252,18 +242,13 @@ pub(crate) async fn tka_sync_send_with(
 /// (Go `tkaFetchBootstrap`). `head` is the node's current known head (empty when it has none).
 /// Fresh Noise channel, bounded by `TKA_SYNC_TIMEOUT`.
 pub async fn tka_bootstrap(
-    control_url: &Url,
+    config: &crate::Config,
     node_keystate: &ts_keys::NodeState,
     head: alloc::string::String,
-    allow_http_key_fetch: bool,
 ) -> Result<TkaBootstrapResponse, TkaSyncError> {
     let run = async {
-        let http2_conn = crate::tokio::connect(
-            control_url,
-            &node_keystate.machine_keys,
-            allow_http_key_fetch,
-        )
-        .await?;
+        let control_url = &config.server_url;
+        let http2_conn = crate::tokio::connect(config, &node_keystate.machine_keys).await?;
         tka_bootstrap_with(control_url, node_keystate, head, &http2_conn).await
     };
     match tokio::time::timeout(TKA_SYNC_TIMEOUT, run).await {

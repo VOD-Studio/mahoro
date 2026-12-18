@@ -12,6 +12,7 @@ authors.workspace = true
 workspace = true
 
 [features]
+embed = ["mahoro-net/embed"]
 android-cmfa = []
 
 [dependencies]
@@ -43,5 +44,6 @@ ipconfig = { version = "0.3.4", default-features = false }
 
 [dev-dependencies]
 rcgen = "0.14"
+tokio = { version = "1", features = ["test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
 

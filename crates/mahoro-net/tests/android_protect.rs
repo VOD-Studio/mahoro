@@ -1,7 +1,4 @@
-#![cfg(all(
-    feature = "android-cmfa",
-    any(target_os = "linux", target_os = "android")
-))]
+#![cfg(all(feature = "embed", any(target_os = "linux", target_os = "android")))]
 
 use std::io;
 use std::net::SocketAddr;
@@ -15,6 +12,7 @@ use tokio::net::TcpListener;
 
 #[tokio::test]
 async fn protector_controls_udp_and_tcp_before_bind_or_connect() {
+    assert!(mahoro_net::loopback::LoopbackDetector::from_environment().is_none());
     assert!(!underlay_hooks_active());
     let mark = TunDialMark::claim(73.try_into().unwrap()).unwrap();
     assert!(underlay_hooks_active());

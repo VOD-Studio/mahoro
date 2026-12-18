@@ -31,18 +31,13 @@ use super::tka_sync::{
 /// must be (re)signed before `init/finish` (Go `tkaInitBegin`). Fresh Noise channel, bounded by
 /// `TKA_SYNC_TIMEOUT`.
 pub async fn tka_init_begin(
-    control_url: &Url,
+    config: &crate::Config,
     node_keystate: &ts_keys::NodeState,
     req: TkaInitBeginRequest,
-    allow_http_key_fetch: bool,
 ) -> Result<TkaInitBeginResponse, TkaSyncError> {
     let run = async {
-        let http2_conn = crate::tokio::connect(
-            control_url,
-            &node_keystate.machine_keys,
-            allow_http_key_fetch,
-        )
-        .await?;
+        let control_url = &config.server_url;
+        let http2_conn = crate::tokio::connect(config, &node_keystate.machine_keys).await?;
         tka_init_begin_with(control_url, node_keystate, req, &http2_conn).await
     };
     timeout(run, "init/begin").await
@@ -67,18 +62,13 @@ pub(crate) async fn tka_init_begin_with(
 /// Submit the `init/finish` per-node signatures to control, finalizing the lock (Go
 /// `tkaInitFinish`). Fresh Noise channel, bounded by `TKA_SYNC_TIMEOUT`.
 pub async fn tka_init_finish(
-    control_url: &Url,
+    config: &crate::Config,
     node_keystate: &ts_keys::NodeState,
     req: TkaInitFinishRequest,
-    allow_http_key_fetch: bool,
 ) -> Result<TkaInitFinishResponse, TkaSyncError> {
     let run = async {
-        let http2_conn = crate::tokio::connect(
-            control_url,
-            &node_keystate.machine_keys,
-            allow_http_key_fetch,
-        )
-        .await?;
+        let control_url = &config.server_url;
+        let http2_conn = crate::tokio::connect(config, &node_keystate.machine_keys).await?;
         tka_init_finish_with(control_url, node_keystate, req, &http2_conn).await
     };
     timeout(run, "init/finish").await
@@ -103,18 +93,13 @@ pub(crate) async fn tka_init_finish_with(
 /// Submit a node-key signature (a Direct/Rotation `NodeKeySignature`) to control (Go
 /// `tkaSubmitSignature`). Fresh Noise channel, bounded by `TKA_SYNC_TIMEOUT`.
 pub async fn tka_submit_signature(
-    control_url: &Url,
+    config: &crate::Config,
     node_keystate: &ts_keys::NodeState,
     req: TkaSubmitSignatureRequest,
-    allow_http_key_fetch: bool,
 ) -> Result<TkaSubmitSignatureResponse, TkaSyncError> {
     let run = async {
-        let http2_conn = crate::tokio::connect(
-            control_url,
-            &node_keystate.machine_keys,
-            allow_http_key_fetch,
-        )
-        .await?;
+        let control_url = &config.server_url;
+        let http2_conn = crate::tokio::connect(config, &node_keystate.machine_keys).await?;
         tka_submit_signature_with(control_url, node_keystate, req, &http2_conn).await
     };
     timeout(run, "sign").await
@@ -139,18 +124,13 @@ pub(crate) async fn tka_submit_signature_with(
 /// Submit the disablement secret to turn the lock off (Go `tkaDoDisablement`). Fresh Noise channel,
 /// bounded by `TKA_SYNC_TIMEOUT`.
 pub async fn tka_disable(
-    control_url: &Url,
+    config: &crate::Config,
     node_keystate: &ts_keys::NodeState,
     req: TkaDisableRequest,
-    allow_http_key_fetch: bool,
 ) -> Result<TkaDisableResponse, TkaSyncError> {
     let run = async {
-        let http2_conn = crate::tokio::connect(
-            control_url,
-            &node_keystate.machine_keys,
-            allow_http_key_fetch,
-        )
-        .await?;
+        let control_url = &config.server_url;
+        let http2_conn = crate::tokio::connect(config, &node_keystate.machine_keys).await?;
         tka_disable_with(control_url, node_keystate, req, &http2_conn).await
     };
     timeout(run, "disable").await

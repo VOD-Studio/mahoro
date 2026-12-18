@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
 
-const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+pub(crate) const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const DNS_PORT: u16 = 53;
 const SYSTEM_DNS_DELETE_TIMES: u8 = 12;
 
@@ -118,6 +118,34 @@ impl SystemDns {
     }
 
     pub(crate) async fn servers(&self) -> io::Result<Arc<[SocketAddr]>> {
+        #[cfg(feature = "embed")]
+        {
+            if let Some(provider) = crate::system_dns_provider() {
+                let addresses = provider.servers().await?;
+                // 宿主可能先读 DNS 再挂 TUN，不能等到下一次物理网络刷新才排除虚拟地址。
+                let blacklist = BLACKLIST
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if blacklist.is_empty() || !addresses.iter().any(|a| blacklist.contains_key(a)) {
+                    return Ok(addresses);
+                }
+                let usable: Arc<[_]> = addresses
+                    .iter()
+                    .copied()
+                    .filter(|a| !blacklist.contains_key(a))
+                    .collect();
+                if usable.is_empty() {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                return Ok(usable);
+            }
+            if cfg!(target_env = "ohos") {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "system DNS provider is not installed",
+                ));
+            }
+        }
         // CMFA receives network changes directly from the embedding host.
         // It bypasses the discovery timer and interface blacklist.
         if cfg!(all(target_os = "android", feature = "android-cmfa")) {

@@ -157,6 +157,7 @@ fn listen(address: IpAddr) -> io::Result<UdpSocket> {
     socket.set_reuse_port(true)?;
     socket.set_broadcast(true)?;
     socket.set_nonblocking(true)?;
+    mahoro_net::dialer::apply_socket_protection(&socket)?;
     socket.bind(&SocketAddr::from((listen_ip, 68)).into())?;
     UdpSocket::from_std(socket.into())
 }

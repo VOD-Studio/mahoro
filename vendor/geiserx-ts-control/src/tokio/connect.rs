@@ -150,32 +150,18 @@ impl fmt::Display for ControlPublicKeys {
     }
 }
 
-#[tracing::instrument(skip_all, fields(%control_url), err)]
+// 每个独立的 Noise 通道都必须沿用设备的拨号策略，包括后台 Tailnet Lock 同步。
+#[tracing::instrument(skip_all, fields(control_url = %config.server_url), err)]
 pub async fn connect(
-    control_url: &Url,
+    config: &crate::Config,
     machine_keys: &MachineKeyPair,
-    allow_http_key_fetch: bool,
 ) -> Result<Http2<BytesBody>, ConnectionError> {
-    connect_with(
-        control_url,
-        machine_keys,
-        allow_http_key_fetch,
-        &ts_tls_util::NetUnderlay::default(),
-    )
-    .await
-}
-
-#[tracing::instrument(skip_all, fields(%control_url), err)]
-pub async fn connect_with(
-    control_url: &Url,
-    machine_keys: &MachineKeyPair,
-    allow_http_key_fetch: bool,
-    underlay: &ts_tls_util::NetUnderlay,
-) -> Result<Http2<BytesBody>, ConnectionError> {
+    let control_url = &config.server_url;
+    let underlay = &config.underlay;
     let h1_client = connect_h1_with(control_url, underlay).await?;
 
     let control_public_key =
-        fetch_control_key_with(control_url, allow_http_key_fetch, underlay).await?;
+        fetch_control_key_with(control_url, config.allow_http_key_fetch, underlay).await?;
 
     let (handshake, init_msg) = ts_control_noise::Handshake::initialize(
         &CONTROL_PROTOCOL_VERSION,

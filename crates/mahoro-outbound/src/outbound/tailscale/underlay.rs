@@ -460,6 +460,31 @@ saj3XuR/9zPJMlvlFXiQBoPGSgL8EwV4CA==
     }
 
     #[tokio::test]
+    async fn tailnet_lock_bootstrap_never_dials_around_a_missing_proxy() {
+        let control = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let context = DialContext::new(
+            Arc::new(Dialer::default()),
+            Arc::new(DnsResolver::new(ResolverConfig::default())),
+        )
+        .via_proxy(&Arc::from("missing"));
+        let config = ts_control::Config {
+            server_url: format!("http://{}/", control.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+            allow_http_key_fetch: true,
+            underlay: TailscaleUnderlay::new(&context, None, None, DirectIpPreference::DualStack)
+                .net_underlay(),
+            ..Default::default()
+        };
+        let keys = tailscale::keys::NodeState::generate();
+        tokio::select! {
+            result = ts_control::tka_bootstrap(&config, &keys, String::new()) => {
+                assert!(matches!(result, Err(ts_control::TkaSyncError::NetworkError)));
+            }
+            _ = control.accept() => panic!("Tailnet Lock connected directly"),
+        }
+    }
+    #[tokio::test]
     async fn tcp_and_udp_underlay_route_through_dialer_proxy_and_direct_hosts() {
         let udp_server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let udp_addr = udp_server.local_addr().unwrap();

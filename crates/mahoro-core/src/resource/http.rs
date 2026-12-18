@@ -18,6 +18,8 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use mahoro_common::backoff::Backoff;
 use mahoro_common::structure::{DynValue, StructureDecoder};
+use mahoro_dns::resolver::lookup_system_host;
+use mahoro_net::dialer::Dialer;
 use mahoro_outbound::adapter::BoxedStream;
 use mahoro_tls::ca::{build_root_store, global_trust_roots};
 use mahoro_tls::client::TlsClient;
@@ -642,10 +644,17 @@ impl HttpRequest {
         let outbound: BoxedStream = if let Some(tunnel) = tunnel {
             Box::new(inner::connect_tcp(tunnel, host, port, &self.proxy))
         } else {
-            let stream = tokio::net::TcpStream::connect((host, port))
-                .await
-                .map_err(|error| error.to_string())?;
-            Box::new(stream)
+            // 首次加载 Geo 时还没有 Tunnel，每个候选地址和重定向仍须经过宿主保护。
+            let dialer = Dialer::default().with_tcp_concurrent(false);
+            let stream = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                dialer.dial_tcp((ip, port).into(), None).await
+            } else {
+                let addrs = lookup_system_host(host, port, true)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                dialer.dial_tcp_concurrent(&addrs, None).await
+            };
+            Box::new(stream.map_err(|error| error.to_string())?)
         };
         if url.scheme() == "https" {
             let client = match tls_client {

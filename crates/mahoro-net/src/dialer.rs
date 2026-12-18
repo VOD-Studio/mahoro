@@ -27,9 +27,9 @@ pub use crate::tcp::TcpConnection;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(all(unix, feature = "android-cmfa"))]
+#[cfg(all(unix, feature = "embed"))]
 mod protect;
-#[cfg(all(unix, feature = "android-cmfa"))]
+#[cfg(all(unix, feature = "embed"))]
 pub use protect::{SocketProtector, set_socket_protector};
 
 /// Whether adapters opening their own sockets would bypass an active TUN
@@ -49,9 +49,9 @@ pub fn underlay_hooks_active() -> bool {
         windows
     )))]
     let routing = false;
-    #[cfg(all(unix, feature = "android-cmfa"))]
+    #[cfg(all(unix, feature = "embed"))]
     let protected = protect::is_active();
-    #[cfg(not(all(unix, feature = "android-cmfa")))]
+    #[cfg(not(all(unix, feature = "embed")))]
     let protected = false;
     routing || protected
 }
@@ -531,7 +531,7 @@ async fn connect_tcp(
     let fast_open = opts.fast_open
         && cfg!(all(
             any(target_os = "linux", target_os = "android"),
-            not(feature = "android-cmfa")
+            not(feature = "embed")
         ));
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if fast_open {
@@ -577,6 +577,17 @@ pub fn apply_connect_socket_options(
     apply_platform_options(socket, options, Some(peer), global_unicast, global_unicast)
 }
 
+/// 仅供必须自行选择接口的协议在 bind/connect 之前调用；普通出站使用 Dialer。
+pub fn apply_socket_protection(socket: &Socket) -> io::Result<()> {
+    #[cfg(all(unix, feature = "embed"))]
+    if let Some(result) = protect::apply(socket) {
+        return result;
+    }
+    #[cfg(not(all(unix, feature = "embed")))]
+    let _ = socket;
+    Ok(())
+}
+
 fn apply_platform_options(
     sock: &Socket,
     opts: &DialOptions,
@@ -584,7 +595,7 @@ fn apply_platform_options(
     bind_interface: bool,
     apply_mark: bool,
 ) -> io::Result<()> {
-    #[cfg(all(unix, feature = "android-cmfa"))]
+    #[cfg(all(unix, feature = "embed"))]
     if let Some(protected) = protect::apply(sock) {
         return protected;
     }

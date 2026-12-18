@@ -101,15 +101,18 @@ impl Drop for PendingTcp<'_> {
 }
 
 impl LoopbackDetector {
-    /// Creates a detector unless disabled by the reference environment setting or CMFA.
+    /// 嵌入宿主通过保护 socket 防止回环，不能依赖 netlink 枚举网卡。
     #[must_use]
     pub fn from_environment() -> Option<Self> {
+        if cfg!(feature = "embed") {
+            return None;
+        }
         let disabled = std::env::var("DISABLE_LOOPBACK_DETECTOR")
             .ok()
             .is_some_and(|value| {
                 matches!(value.as_str(), "1" | "t" | "T" | "true" | "TRUE" | "True")
             });
-        (!cfg!(feature = "android-cmfa") && !disabled).then(|| Self {
+        (!disabled).then(|| Self {
             tcp: ActiveSockets::new(),
             udp: ActiveSockets::new(),
             pending_tcp: Mutex::default(),

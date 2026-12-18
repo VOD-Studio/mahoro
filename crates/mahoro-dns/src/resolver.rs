@@ -1516,6 +1516,34 @@ fn literal_endpoint(host: &str, port: u16) -> Option<SocketAddr> {
         .or_else(|| scoped_socket_address(host, port))
 }
 
+/// 在 Tunnel 就绪前或引导上游重定向时解析域名，不回到待解析的上游。
+pub async fn lookup_system_host(host: &str, port: u16, ipv6: bool) -> io::Result<Vec<SocketAddr>> {
+    #[cfg(feature = "embed")]
+    if cfg!(target_env = "ohos")
+        || crate::system_dns_provider().is_some()
+        || mahoro_net::dialer::underlay_hooks_active()
+    {
+        // getaddrinfo 自行创建的 socket 不经过 VPN 保护器。只向物理网络上的数字地址发包。
+        static RESOLVER: std::sync::LazyLock<DnsResolver> = std::sync::LazyLock::new(|| {
+            DnsResolver::new_system_default(ResolverConfig {
+                ipv6: true,
+                ..Default::default()
+            })
+        });
+        let result = if ipv6 {
+            RESOLVER.resolve_real_ip(host).await
+        } else {
+            RESOLVER.resolve_real_ip_family(host, IpFamily::V4).await
+        }
+        .map_err(io::Error::other)?;
+        return Ok(result.socket_addrs(port).collect());
+    }
+    Ok(tokio::net::lookup_host((host, port))
+        .await?
+        .filter(|address| ipv6 || address.is_ipv4())
+        .collect())
+}
+
 async fn resolve_bootstrap_addrs(
     host: &str,
     port: u16,
@@ -1543,11 +1571,7 @@ async fn resolve_bootstrap_addrs(
     }
 
     if options.bootstrap_query || options.bootstrap.servers.is_empty() {
-        // Bootstrap redirects use system resolution to avoid querying the same upstream recursively.
-        return Ok(tokio::net::lookup_host((host, port))
-            .await?
-            .filter(|addr| !options.bootstrap_query || ipv6 || addr.is_ipv4())
-            .collect());
+        return Ok(lookup_system_host(host, port, !options.bootstrap_query || ipv6).await?);
     }
 
     // Start the AAAA lookup alongside A and give it a bounded window to finish after A.

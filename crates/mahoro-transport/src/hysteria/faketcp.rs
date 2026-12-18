@@ -51,15 +51,17 @@ pub async fn dial(remote: SocketAddr, interface: Option<&str>) -> io::Result<Fak
         .filter(|name| !name.is_empty())
         .map(|name| interface_address(name, remote.ip()))
         .transpose()?;
-    let mut raw_peer = remote;
-    raw_peer.set_port(0);
-    let handle = Handle::open(remote.ip(), local, Some(raw_peer))?;
-
     let socket = if remote.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
         TcpSocket::new_v6()?
     };
+    // 握手与数据使用不同的 fd，必须各自保护，且都要早于 bind/connect。
+    mahoro_net::dialer::apply_socket_protection(&SockRef::from(&socket))?;
+    let mut raw_peer = remote;
+    raw_peer.set_port(0);
+    let handle = Handle::open(remote.ip(), local, Some(raw_peer))?;
+
     if let Some(local) = local {
         // The reference binds the interface address with the server's port as the local port.
         socket.bind(SocketAddr::new(local, remote.port()))?;
@@ -308,6 +310,9 @@ impl Handle {
         let domain = if ipv4 { Domain::IPV4 } else { Domain::IPV6 };
         let raw = Socket::new(domain, Type::RAW, Some(Protocol::TCP))?;
         raw.set_nonblocking(true)?;
+        if peer.is_some() {
+            mahoro_net::dialer::apply_socket_protection(&raw)?;
+        }
         if let Some(local) = local {
             raw.bind(&SocketAddr::new(local, 0).into())?;
         }

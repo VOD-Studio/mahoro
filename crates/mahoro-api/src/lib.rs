@@ -140,7 +140,10 @@ impl Controller {
             runtime,
             logs: Arc::new(Observable::new(1024)),
             local_socket: false,
-            embed_mode: cfg!(all(target_os = "android", feature = "android-cmfa")),
+            embed_mode: cfg!(any(
+                feature = "embed",
+                all(target_os = "android", feature = "android-cmfa")
+            )),
             restart: None,
         }
     }
@@ -730,6 +733,36 @@ mod tests {
 
         fn apply(&self, _change: ConfigChange) -> BoxFuture<'_, Result<(), String>> {
             Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[cfg(feature = "embed")]
+    #[tokio::test]
+    async fn embedded_controller_does_not_expose_daemon_operations_by_default() {
+        let raw = RawConfig::default();
+        let tunnel = Tunnel::from_raw_config(&raw, None).unwrap();
+        let (restart, _requests) = mpsc::channel(1);
+        let router = Controller::new(Arc::new(TestRuntime(RunningConfig {
+            raw: Arc::new(raw),
+            tunnel,
+        })))
+        .with_restart(restart)
+        .router();
+        for (method, path, expected) in [
+            (Method::PUT, "/configs", StatusCode::METHOD_NOT_ALLOWED),
+            (Method::PATCH, "/configs", StatusCode::METHOD_NOT_ALLOWED),
+            (Method::POST, "/restart", StatusCode::NOT_FOUND),
+            (Method::POST, "/upgrade", StatusCode::NOT_FOUND),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            assert_eq!(
+                router.clone().oneshot(request).await.unwrap().status(),
+                expected
+            );
         }
     }
 
