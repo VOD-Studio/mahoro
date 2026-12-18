@@ -9,6 +9,7 @@ pub mod codec;
 pub mod engine;
 pub mod http_engine;
 pub mod interceptor;
+pub mod map_local;
 pub mod matcher;
 pub mod pinning;
 pub mod rewrite;

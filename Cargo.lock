@@ -4486,6 +4486,7 @@ dependencies = [
 name = "mahoro-mitm"
 version = "1.19.35"
 dependencies = [
+ "base64 0.22.1",
  "brotli",
  "brotli-decompressor",
  "bytes",
@@ -4501,6 +4502,7 @@ dependencies = [
  "ipnet",
  "lru 0.18.5",
  "mahoro-tls",
+ "mime_guess",
  "rcgen",
  "regex",
  "rustls",
