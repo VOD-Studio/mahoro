@@ -321,7 +321,9 @@ impl Controller {
                 .route(
                     "/mitm/captures/{id}/response-body",
                     get(mitm::capture_response_body),
-                );
+                )
+                .route("/mitm/captures/{id}/replay", post(mitm::replay_capture))
+                .route("/mitm/replay", post(mitm::replay_standalone));
         }
         let secret = Arc::<str>::from(if self.local_socket { "" } else { &raw.secret });
         router = router.route_layer(middleware::from_fn_with_state(
@@ -859,6 +861,8 @@ mod tests {
             "/mitm/captures/1",
             "/mitm/captures/1/request-body",
             "/mitm/captures/1/response-body",
+            "/mitm/captures/1/replay",
+            "/mitm/replay",
         ] {
             let response = router
                 .clone()

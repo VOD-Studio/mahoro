@@ -36,5 +36,8 @@ url = "2"
 [dev-dependencies]
 flate2 = "1"
 mahoro-mitm.workspace = true
+mahoro-tls.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 rustls = { version = "0.23", default-features = false }
+tokio-rustls = { version = "0.26", default-features = false }
 tower = { version = "0.5", features = ["util"] }

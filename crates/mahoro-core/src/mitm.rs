@@ -19,6 +19,10 @@ use mahoro_mitm::interceptor::{Interceptor, InterceptorChain, NoopInterceptor};
 use mahoro_mitm::map_local::MapLocalInterceptor;
 use mahoro_mitm::matcher::HostPortMatcher;
 use mahoro_mitm::pinning::{PinningConfig, PinningEvent, PinningInterceptor, PinningTracker};
+pub use mahoro_mitm::replay::{
+    DEFAULT_REPLAY_MAX_BODY_SIZE, DEFAULT_REPLAY_TIMEOUT_MS, ReplayEngine, ReplayError,
+    ReplayRequest, ReplayResponse,
+};
 use mahoro_mitm::rewrite::RewriteInterceptor;
 pub use mahoro_mitm::rewrite::{RuleSummary, StatusFilter};
 use mahoro_mitm::upstream::{
@@ -370,13 +374,28 @@ fn format_pinning_warning(event: &PinningEvent) -> String {
 #[derive(Clone, Debug)]
 pub struct TunnelUpstreamDialer {
     tunnel: Weak<Tunnel>,
+    proxy_override: Option<String>,
 }
 
 impl TunnelUpstreamDialer {
-    /// Creates a dialer backed by a weak handle to `tunnel`.
+    /// Creates a dialer backed by a weak handle to `tunnel` using normal routing rules.
     #[must_use]
     pub fn new(tunnel: Weak<Tunnel>) -> Self {
-        Self { tunnel }
+        Self {
+            tunnel,
+            proxy_override: None,
+        }
+    }
+
+    /// Creates a dialer targeting an optional named outbound adapter/group (always with `skip_mitm = true`).
+    #[must_use]
+    pub fn with_proxy(tunnel: Weak<Tunnel>, proxy_override: Option<String>) -> Self {
+        Self {
+            tunnel,
+            proxy_override: proxy_override
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+        }
     }
 }
 
@@ -392,12 +411,55 @@ impl UpstreamDialer for TunnelUpstreamDialer {
                 .ok_or_else(|| MitmError::Upstream("MITM tunnel has retired".to_owned()))?;
             let metadata = target_to_metadata(target);
             let stream = tunnel
-                .dial_mitm_upstream(metadata)
+                .dial_mitm_upstream_via(metadata, self.proxy_override.as_deref())
                 .await
                 .map_err(|error| MitmError::Upstream(error.to_string()))?;
             Ok(Box::new(stream) as BoxedStream)
         })
     }
+}
+
+/// Executes an authenticated HTTP/HTTPS request replay through `tunnel` (`skip_mitm = true`),
+/// inheriting Mahoro's routing rules (or optional named `proxy` adapter), upstream TLS trust
+/// roots and browser fingerprint policy, optional M2 rewrites, and active capture recording.
+pub async fn execute_replay(
+    raw: &RawConfig,
+    tunnel: &Arc<Tunnel>,
+    req: ReplayRequest,
+    proxy: Option<String>,
+) -> Result<ReplayResponse, ReplayError> {
+    let proxy = proxy.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    if let Some(name) = &proxy
+        && !tunnel.proxies_snapshot().contains_key(name)
+    {
+        return Err(ReplayError::InvalidRequest(format!(
+            "unknown proxy adapter {name:?}"
+        )));
+    }
+
+    let upstream_tls = if let Some(rt) = tunnel.mitm_runtime() {
+        Arc::clone(rt.engine.http_engine().upstream_tls())
+    } else if let Some(rt) = tunnel.http_engine_runtime() {
+        Arc::clone(rt.http_engine.upstream_tls())
+    } else {
+        Arc::new(
+            build_upstream_tls_connector(raw)
+                .map_err(|error| ReplayError::Upstream(error.to_string()))?,
+        )
+    };
+
+    let dialer = Arc::new(TunnelUpstreamDialer::with_proxy(
+        Arc::downgrade(tunnel),
+        proxy,
+    ));
+    let capture_store = tunnel.capture_store();
+    let rewrites = (!req.skip_rewrites)
+        .then(|| tunnel.mitm_rules().map(|rules| rules.build_interceptor()))
+        .flatten();
+
+    ReplayEngine::new(dialer, upstream_tls, capture_store, rewrites)
+        .execute(req)
+        .await
 }
 
 fn target_to_metadata(target: &UpstreamTarget) -> Metadata {

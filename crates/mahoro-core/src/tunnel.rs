@@ -1972,14 +1972,13 @@ impl Tunnel {
             .clone()
     }
 
-    /// Routes and dials an upstream TCP connection on behalf of the MITM HTTP Engine.
-    ///
-    /// Always tags `metadata.skip_mitm = true` so the upstream connection never recursively
-    /// triggers MITM Interception, and fails immediately on terminal adapters (`REJECT`).
+    /// Routes and dials an upstream TCP connection with `skip_mitm = true`, optionally
+    /// targeting a specific named outbound adapter/group instead of normal rule matching.
     #[cfg(feature = "mitm")]
-    pub(crate) async fn dial_mitm_upstream(
+    pub(crate) async fn dial_mitm_upstream_via(
         &self,
         mut metadata: Metadata,
+        proxy_override: Option<&str>,
     ) -> io::Result<mahoro_outbound::adapter::BoxedStream> {
         metadata.skip_mitm = true;
         if !self.allows_inbound(metadata.inbound_type) {
@@ -1996,16 +1995,32 @@ impl Tunnel {
         if missing_fakeip {
             return Err(io::Error::other("fake DNS record missing"));
         }
-        let matched = self.match_inbound(&mut metadata).await?;
+        let (adapter, rule_name, rule_payload) =
+            if let Some(name) = proxy_override.map(str::trim).filter(|s| !s.is_empty()) {
+                let adapter = self.proxies_snapshot().get(name).cloned().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("unknown proxy adapter: {name}"),
+                    )
+                })?;
+                (adapter, "ReplayProxy".to_owned(), name.to_owned())
+            } else {
+                let matched = self.match_inbound(&mut metadata).await?;
+                (matched.adapter, matched.rule_name, matched.rule_payload)
+            };
         let ctx = self.dial_context();
         let hosts_target = self.hosts_dial_target(&mut metadata);
         let mut retry = DialRetry::new();
         let dial = loop {
             let target = hosts_target.as_ref().unwrap_or(&metadata);
-            let establish = matched.adapter.dial_tracked(target, &ctx);
+            let establish = adapter.dial_tracked(target, &ctx);
             if let Some(dial) = retry
                 .attempt(establish, |error| {
-                    self.log_dial_error(&matched, &metadata, error)
+                    self.log_warning(format!(
+                        "[MITM] dial {} ({}) failed: {error}",
+                        adapter.name(),
+                        metadata.remote_address()
+                    ));
                 })
                 .await?
             {
@@ -2015,16 +2030,12 @@ impl Tunnel {
         if dial.stream.as_ref().is_terminal() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("connection rejected by {}", matched.adapter.name()),
+                format!("connection rejected by {}", adapter.name()),
             ));
         }
-        Ok(self.proxy_dialer.track_matched(
-            dial,
-            metadata,
-            matched.rule_name,
-            matched.rule_payload,
-            true,
-        ))
+        Ok(self
+            .proxy_dialer
+            .track_matched(dial, metadata, rule_name, rule_payload, true))
     }
 }
 

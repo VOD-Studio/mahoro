@@ -15,6 +15,7 @@ pub mod interceptor;
 pub mod map_local;
 pub mod matcher;
 pub mod pinning;
+pub mod replay;
 pub mod rewrite;
 pub mod upstream;
 

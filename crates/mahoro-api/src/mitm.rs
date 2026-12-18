@@ -6,8 +6,13 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
+use std::collections::BTreeMap;
+use std::time::Duration;
+
 use mahoro_core::mitm::{
-    CaptureEntry, CaptureFilter, CaptureStore, CapturedBody, RuleSummary, StatusFilter, UrlFilter,
+    CaptureEntry, CaptureFilter, CaptureStore, CapturedBody, DEFAULT_REPLAY_MAX_BODY_SIZE,
+    DEFAULT_REPLAY_TIMEOUT_MS, ReplayError, ReplayRequest, ReplayResponse, RuleSummary,
+    StatusFilter, UrlFilter, execute_replay,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -661,6 +666,219 @@ fn serve_captured_body(
         headers.insert(header::CONTENT_ENCODING, enc);
     }
     Ok((headers, payload).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ReplayHeadersInput {
+    Pairs(Vec<(String, String)>),
+    Map(BTreeMap<String, String>),
+}
+
+impl ReplayHeadersInput {
+    fn into_pairs(self) -> Vec<(String, String)> {
+        match self {
+            Self::Pairs(pairs) => pairs,
+            Self::Map(map) => map.into_iter().collect(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ReplayOverridePayload {
+    method: Option<String>,
+    url: Option<String>,
+    headers: Option<ReplayHeadersInput>,
+    body: Option<String>,
+    body_base64: Option<String>,
+    timeout_ms: Option<u64>,
+    max_body_size: Option<usize>,
+    follow_redirects: Option<bool>,
+    max_redirects: Option<usize>,
+    skip_rewrites: Option<bool>,
+    proxy: Option<String>,
+}
+
+fn apply_replay_overrides(
+    req: &mut ReplayRequest,
+    overrides: ReplayOverridePayload,
+) -> Result<Option<String>, ApiError> {
+    if overrides.body.is_some() && overrides.body_base64.is_some() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "cannot specify both `body` and `body_base64`",
+        ));
+    }
+    if let Some(method_str) = overrides.method {
+        let trimmed = method_str.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "method must not be empty",
+            ));
+        }
+        req.method = axum::http::Method::from_bytes(trimmed.to_ascii_uppercase().as_bytes())
+            .map_err(|error| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid HTTP method {method_str:?}: {error}"),
+                )
+            })?;
+    }
+    if let Some(url) = overrides.url {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "url must not be empty",
+            ));
+        }
+        req.url = trimmed.to_owned();
+    }
+    if let Some(headers) = overrides.headers {
+        req.headers = headers.into_pairs();
+    }
+    if let Some(text) = overrides.body {
+        req.body = Bytes::from(text);
+    } else if let Some(b64) = overrides.body_base64 {
+        let compact: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&compact)
+            .map_err(|error| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid body_base64: {error}"),
+                )
+            })?;
+        req.body = Bytes::from(decoded);
+    }
+    if let Some(timeout_ms) = overrides.timeout_ms {
+        if timeout_ms == 0 {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "timeout_ms must be greater than 0",
+            ));
+        }
+        req.timeout = Duration::from_millis(timeout_ms);
+    }
+    if let Some(max_body_size) = overrides.max_body_size {
+        if max_body_size == 0 {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "max_body_size must be greater than 0",
+            ));
+        }
+        req.max_response_bytes = max_body_size;
+    }
+    if let Some(follow) = overrides.follow_redirects {
+        req.follow_redirects = follow;
+    }
+    if let Some(max_redirects) = overrides.max_redirects {
+        req.max_redirects = max_redirects;
+    }
+    if let Some(skip_rewrites) = overrides.skip_rewrites {
+        req.skip_rewrites = skip_rewrites;
+    }
+    Ok(overrides.proxy)
+}
+
+fn replay_response_json(resp: ReplayResponse) -> Value {
+    let (body_str, body_encoding) = match std::str::from_utf8(resp.body.as_ref()) {
+        Ok(text) => (text.to_owned(), "utf-8"),
+        Err(_) => (
+            base64::engine::general_purpose::STANDARD.encode(resp.body.as_ref()),
+            "base64",
+        ),
+    };
+    json!({
+        "capture_id": resp.capture_id,
+        "status": resp.status,
+        "reason": resp.reason,
+        "http_version": resp.http_version,
+        "effective_url": resp.effective_url,
+        "headers": resp.headers,
+        "timings": resp.timings,
+        "body_size": resp.body_size,
+        "truncated": resp.truncated,
+        "short_circuited": resp.short_circuited,
+        "rule_tags": resp.rule_tags,
+        "body": body_str,
+        "body_encoding": body_encoding,
+    })
+}
+
+fn map_replay_error(error: ReplayError) -> ApiError {
+    match error {
+        ReplayError::InvalidRequest(msg) => ApiError::new(StatusCode::BAD_REQUEST, msg),
+        ReplayError::Timeout(d) => ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            format!("replay timed out after {}ms", d.as_millis()),
+        ),
+        ReplayError::Upstream(msg) => ApiError::new(StatusCode::BAD_GATEWAY, msg),
+    }
+}
+
+/// Replays captured entry `{id}` through Mahoro's Tunnel (`skip_mitm = true`) with optional overrides.
+pub async fn replay_capture(
+    State(state): State<Controller>,
+    Path(id): Path<u64>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let running = state.runtime.current();
+    let store = running
+        .tunnel
+        .capture_store()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "traffic capture is disabled"))?;
+    let entry = store.get(id).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("capture entry {id} not found"),
+        )
+    })?;
+
+    let overrides: ReplayOverridePayload = if body.iter().all(u8::is_ascii_whitespace) {
+        ReplayOverridePayload::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|error| {
+            ApiError::new(StatusCode::BAD_REQUEST, format!("invalid JSON: {error}"))
+        })?
+    };
+
+    let mut req = ReplayRequest::from_capture(&entry).map_err(map_replay_error)?;
+    let proxy = apply_replay_overrides(&mut req, overrides)?;
+    let response = execute_replay(&running.raw, &running.tunnel, req, proxy)
+        .await
+        .map_err(map_replay_error)?;
+    Ok(Json(replay_response_json(response)))
+}
+
+/// Executes a standalone custom HTTP/HTTPS replay request through Mahoro's Tunnel (`skip_mitm = true`).
+pub async fn replay_standalone(
+    State(state): State<Controller>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let overrides: ReplayOverridePayload = serde_json::from_slice(&body).map_err(|error| {
+        ApiError::new(StatusCode::BAD_REQUEST, format!("invalid JSON: {error}"))
+    })?;
+    let url = overrides
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "missing required `url`"))?
+        .to_owned();
+
+    let mut req = ReplayRequest::standalone(axum::http::Method::GET, url);
+    req.timeout = Duration::from_millis(DEFAULT_REPLAY_TIMEOUT_MS);
+    req.max_response_bytes = DEFAULT_REPLAY_MAX_BODY_SIZE;
+    let proxy = apply_replay_overrides(&mut req, overrides)?;
+
+    let running = state.runtime.current();
+    let response = execute_replay(&running.raw, &running.tunnel, req, proxy)
+        .await
+        .map_err(map_replay_error)?;
+    Ok(Json(replay_response_json(response)))
 }
 
 #[cfg(test)]
@@ -1398,5 +1616,294 @@ mod tests {
         assert_eq!(msg["entry"]["host"], "api.live.test");
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn replay_endpoints_enforce_auth_routing_overrides_timeout_and_size_caps() {
+        use std::io;
+        use std::net::SocketAddr;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use mahoro_common::metadata::Metadata;
+        use mahoro_core::mitm::{CaptureConfig, CaptureEntry, CaptureStatus, CaptureStore};
+        use mahoro_outbound::adapter::{
+            BoxedStream, DelayHistory, DialContext, ProxyAdapter, ProxyType,
+        };
+        use mahoro_tls::ca::build_server_config;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_rustls::TlsAcceptor;
+
+        struct RecordingReplayProxy {
+            name: String,
+            target: SocketAddr,
+            dials: Arc<AtomicUsize>,
+            all_skip_mitm: Arc<AtomicBool>,
+        }
+
+        impl ProxyAdapter for RecordingReplayProxy {
+            fn name(&self) -> &str {
+                &self.name
+            }
+
+            fn proxy_type(&self) -> ProxyType {
+                ProxyType::Direct
+            }
+
+            fn support_udp(&self) -> bool {
+                false
+            }
+
+            fn record_delay(&self, _: u16) {}
+
+            fn delay_history(&self) -> Vec<DelayHistory> {
+                Vec::new()
+            }
+
+            fn dial_tcp<'a>(
+                &'a self,
+                metadata: &'a Metadata,
+                _ctx: &'a DialContext,
+            ) -> BoxFuture<'a, io::Result<BoxedStream>> {
+                self.dials.fetch_add(1, Ordering::SeqCst);
+                if !metadata.skip_mitm {
+                    self.all_skip_mitm.store(false, Ordering::SeqCst);
+                }
+                let addr = self.target;
+                Box::pin(async move {
+                    let s = TcpStream::connect(addr).await?;
+                    Ok(Box::new(s) as BoxedStream)
+                })
+            }
+        }
+
+        // Spawn loopback HTTPS origin supporting normal echo, oversized body, and stalled timeout.
+        let cert = rcgen::generate_simple_self_signed(vec!["replay.test".to_owned()]).unwrap();
+        let cert_pem = cert.cert.pem();
+        let server_cfg = build_server_config(
+            cert_pem.as_bytes(),
+            cert.signing_key.serialize_pem().as_bytes(),
+            vec![b"http/1.1".to_vec()],
+        )
+        .unwrap();
+        let acceptor = TlsAcceptor::from(server_cfg);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let origin_addr = listener.local_addr().unwrap();
+        let origin_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = tls.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let text = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = text.lines().next().unwrap_or("");
+                    if first_line.contains("/slow") {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        return;
+                    }
+                    if first_line.contains("/huge") {
+                        let payload = vec![b'H'; 4096];
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = tls.write_all(head.as_bytes()).await;
+                        let _ = tls.write_all(&payload).await;
+                        let _ = tls.shutdown().await;
+                        return;
+                    }
+                    let hdr_tag = text
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("x-replay-tag").then(|| v.trim())
+                        })
+                        .unwrap_or("");
+                    let body_part = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                    let out = format!("{first_line}|tag={hdr_tag}|body={body_part}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        out.len(),
+                        out
+                    );
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+
+        let mut raw = RawConfig {
+            secret: "replay-secret".to_owned(),
+            mitm: RawMitm {
+                client_fingerprint: "none".to_owned(),
+                ..RawMitm::default()
+            },
+            ..Default::default()
+        };
+        raw.tls.custom_certificates.push(cert_pem);
+        let tunnel = Tunnel::from_raw_config(&raw, None).unwrap();
+
+        let direct_dials = Arc::new(AtomicUsize::new(0));
+        let all_skip = Arc::new(AtomicBool::new(true));
+        let custom_dials = Arc::new(AtomicUsize::new(0));
+        tunnel.insert_proxy(Arc::new(RecordingReplayProxy {
+            name: "DIRECT".to_owned(),
+            target: origin_addr,
+            dials: Arc::clone(&direct_dials),
+            all_skip_mitm: Arc::clone(&all_skip),
+        }));
+        tunnel.insert_proxy(Arc::new(RecordingReplayProxy {
+            name: "CUSTOM_OUT".to_owned(),
+            target: origin_addr,
+            dials: Arc::clone(&custom_dials),
+            all_skip_mitm: Arc::clone(&all_skip),
+        }));
+
+        let store = Arc::new(CaptureStore::new(CaptureConfig::default()));
+        let orig_id = store
+            .insert(CaptureEntry {
+                host: "replay.test".to_owned(),
+                port: origin_addr.port(),
+                is_tls: true,
+                method: "GET".to_owned(),
+                original_url: format!("https://replay.test:{}/orig", origin_addr.port()),
+                effective_url: format!("https://replay.test:{}/orig", origin_addr.port()),
+                request_headers: vec![("x-replay-tag".to_owned(), "initial".to_owned())],
+                status: CaptureStatus::Completed,
+                ..CaptureEntry::default()
+            })
+            .unwrap();
+        tunnel.set_capture_store(Some(Arc::clone(&store)));
+
+        let runtime = Arc::new(SwappableRuntime(RwLock::new(RunningConfig {
+            raw: Arc::new(raw),
+            tunnel,
+        })));
+        let router = Controller::new(runtime).router();
+        let auth = Some("Bearer replay-secret");
+
+        async fn post_json(
+            router: &axum::Router,
+            uri: &str,
+            auth: Option<&str>,
+            body: Value,
+        ) -> (StatusCode, Vec<u8>) {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(tok) = auth {
+                req = req.header(header::AUTHORIZATION, tok);
+            }
+            let resp = router
+                .clone()
+                .oneshot(req.body(Body::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec();
+            (status, bytes)
+        }
+
+        // 1. Auth required on both replay routes.
+        for path in [
+            format!("/mitm/captures/{orig_id}/replay"),
+            "/mitm/replay".to_owned(),
+        ] {
+            let (status, _) = post_json(&router, &path, None, json!({})).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "missing auth on {path}");
+        }
+
+        // 2. Replay captured entry with overrides (`method`, `headers`, `body`, explicit `proxy`).
+        let (status, body) = post_json(
+            &router,
+            &format!("/mitm/captures/{orig_id}/replay"),
+            auth,
+            json!({
+                "method": "POST",
+                "headers": { "X-Replay-Tag": "edited" },
+                "body": "hello-replay",
+                "proxy": "CUSTOM_OUT"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["status"], 200);
+        assert_eq!(
+            parsed["body"],
+            "POST /orig HTTP/1.1|tag=edited|body=hello-replay"
+        );
+        let new_capture_id = parsed["capture_id"].as_u64().expect("recorded replay");
+        assert_ne!(new_capture_id, orig_id);
+        assert_eq!(
+            store.get(new_capture_id).unwrap().replayed_from,
+            Some(orig_id)
+        );
+        assert_eq!(custom_dials.load(Ordering::SeqCst), 1);
+        assert!(all_skip.load(Ordering::SeqCst));
+
+        // 3. Standalone replay enforces `max_body_size` truncation cleanly.
+        let (status, body) = post_json(
+            &router,
+            "/mitm/replay",
+            auth,
+            json!({
+                "method": "GET",
+                "url": format!("https://replay.test:{}/huge", origin_addr.port()),
+                "max_body_size": 128,
+                "proxy": "DIRECT"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["truncated"], true);
+        assert_eq!(parsed["body"].as_str().unwrap().len(), 128);
+        assert_eq!(direct_dials.load(Ordering::SeqCst), 1);
+
+        // 4. Stalled origin triggers 504 Gateway Timeout promptly under `timeout_ms`.
+        let (status, _) = post_json(
+            &router,
+            "/mitm/replay",
+            auth,
+            json!({
+                "method": "GET",
+                "url": format!("https://replay.test:{}/slow", origin_addr.port()),
+                "timeout_ms": 150,
+                "proxy": "DIRECT"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+
+        // 5. Missing capture ID returns 404; unknown proxy returns 400.
+        let (status, _) = post_json(&router, "/mitm/captures/999999/replay", auth, json!({})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = post_json(
+            &router,
+            "/mitm/replay",
+            auth,
+            json!({
+                "url": format!("https://replay.test:{}/orig", origin_addr.port()),
+                "proxy": "NO_SUCH_PROXY"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        origin_task.abort();
     }
 }
