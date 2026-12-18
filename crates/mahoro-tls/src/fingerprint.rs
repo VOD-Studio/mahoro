@@ -684,7 +684,8 @@ impl ClientHelloCustomizer for Fingerprint {
         let http1_only = matches!(
             self.encoding,
             HelloEncoding::ShadowTlsV2 | HelloEncoding::Standard | HelloEncoding::Websocket
-        ) && context.alpn_protocols == [b"http/1.1"];
+        ) && context.alpn_protocols == [b"http/1.1"]
+            && !self.real_ech;
         let mut order = wire.extension_order.to_vec();
         if jls_without_h2 {
             order.retain(|kind| ![ALPS, ALPS_NEW].contains(kind));
