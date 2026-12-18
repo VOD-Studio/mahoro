@@ -398,6 +398,15 @@ impl ScriptManager {
         }
         self.scheduler.set_enabled(name, enabled)
     }
+
+    /// Toggles enabled state for every script contributed by `module`.
+    pub fn set_enabled_by_module(&self, module: &str, enabled: bool) {
+        for snap in self.summaries() {
+            if snap.module.as_deref() == Some(module) {
+                let _ = self.set_enabled(&snap.name, enabled);
+            }
+        }
+    }
 }
 
 /// Maximum size for a remotely fetched module or script file (8 MiB).
@@ -455,6 +464,17 @@ impl ModuleRegistry {
             return true;
         }
         false
+    }
+
+    /// Toggles the enabled flag of the registered module named `name`.
+    pub fn set_enabled(&self, name: &str, enabled: bool) -> Option<ModuleSummary> {
+        let mut guard = self
+            .entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = guard.iter_mut().find(|m| m.name == name)?;
+        slot.enabled = enabled;
+        Some(slot.clone())
     }
 }
 

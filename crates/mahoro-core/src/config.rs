@@ -64,6 +64,7 @@ pub use mitm::{
 #[cfg(feature = "mitm")]
 pub use mitm::{
     ValidatedCapture, ValidatedHttpEngine, ValidatedMitm, compile_mitm_rules, validate_capture,
+    validate_http_engine, validate_mitm,
 };
 #[cfg(feature = "mitm-script")]
 pub use mitm::{

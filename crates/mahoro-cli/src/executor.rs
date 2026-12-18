@@ -960,6 +960,86 @@ impl Executor {
         Ok(raw)
     }
 
+    #[cfg(feature = "mitm-script")]
+    async fn update_mitm_module(
+        &self,
+        name: &str,
+        enabled: Option<bool>,
+        refresh: bool,
+    ) -> Result<mahoro_core::script::ModuleSummary, (u16, String)> {
+        let _listeners = self.listeners.lock().await;
+        let current = self.current();
+        let mut raw = (*current.raw).clone();
+        let Some(entry) = raw.modules.iter_mut().find(|m| m.name == name) else {
+            return Err((404, format!("module {name:?} not found")));
+        };
+        if let Some(en) = enabled {
+            entry.enabled = en;
+        }
+        // On explicit refresh, drop the cached ETag so the remote origin is re-checked cleanly.
+        if refresh && let Some(url) = entry.url.as_deref() {
+            let _ = self.cache.set_etag_with_hash(
+                url,
+                &mahoro_core::cache::EtagWithHash {
+                    etag: String::new(),
+                    hash: [0u8; 32],
+                    updated_unix_secs: 0,
+                },
+            );
+        }
+
+        let home = self.home.as_ref().as_path();
+        let validated_mitm = mahoro_core::config::validate_mitm(&raw.mitm, Some(home))
+            .map_err(|e| (400, e.to_string()))?;
+        let validated_http_engine = mahoro_core::config::validate_http_engine(&raw.http_engine)
+            .map_err(|e| (400, e.to_string()))?;
+        let default_max_body = validated_http_engine.as_ref().map_or(
+            mahoro_core::config::DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE,
+            |h| h.max_body_size,
+        );
+        let validated_rules = mahoro_core::config::compile_mitm_rules(
+            &raw.rewrite,
+            &raw.map_local,
+            default_max_body,
+            Some(home),
+        )
+        .map_err(|e| (400, e.to_string()))?;
+        let validated_capture = mahoro_core::config::validate_capture(&raw.capture)
+            .map_err(|e| (400, e.to_string()))?;
+        let validated_scripts = mahoro_core::config::validate_scripts(&raw.scripts, Some(home))
+            .map_err(|e| (400, e.to_string()))?;
+        let validated_modules = mahoro_core::config::validate_modules(&raw.modules, Some(home))
+            .map_err(|e| (400, e.to_string()))?;
+
+        self.mitm
+            .lock()
+            .await
+            .configure_tunnel_parts(
+                home,
+                &raw,
+                validated_mitm.as_ref(),
+                validated_http_engine.as_ref(),
+                validated_rules.as_ref(),
+                validated_capture.as_ref(),
+                &validated_scripts,
+                &validated_modules,
+                Some(self.cache.clone()),
+                &current.tunnel,
+                true,
+            )
+            .await
+            .map_err(|e| (502, e))?;
+
+        let live = Live::new(raw, current.tunnel.clone()).map_err(|e| (500, e))?;
+        self.live.send_replace(Arc::new(live));
+
+        current
+            .tunnel
+            .module_registry()
+            .and_then(|reg| reg.summaries().into_iter().find(|m| m.name == name))
+            .ok_or_else(|| (404, format!("module {name:?} not found")))
+    }
+
     async fn reload(
         &self,
         listeners: &mut ListenerTasks,
@@ -1315,6 +1395,21 @@ impl ConfigRuntime for Executor {
             tokio::spawn(async move { executor.sync_geodata().await })
                 .await
                 .map_err(|error| error.to_string())?
+        })
+    }
+
+    #[cfg(feature = "mitm-script")]
+    fn update_module(
+        &self,
+        name: String,
+        enabled: Option<bool>,
+        refresh: bool,
+    ) -> BoxFuture<'_, Result<mahoro_core::script::ModuleSummary, (u16, String)>> {
+        let executor = self.clone();
+        Box::pin(async move {
+            tokio::spawn(async move { executor.update_mitm_module(&name, enabled, refresh).await })
+                .await
+                .map_err(|e| (500, e.to_string()))?
         })
     }
 

@@ -36,6 +36,7 @@ url = "2"
 
 [dev-dependencies]
 flate2 = "1"
+tempfile = "3"
 mahoro-mitm.workspace = true
 mahoro-tls.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }

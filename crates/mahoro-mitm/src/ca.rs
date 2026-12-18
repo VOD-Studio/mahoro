@@ -6,7 +6,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use mahoro_tls::ca::{calculate_fingerprint, parse_pem_keypair};
+use p12_keystore::{
+    Certificate as P12Certificate, KeyStore, KeyStoreEntry, Pkcs12Archive, PrivateKey as P12Key,
+    PrivateKeyChain,
+};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyIdMethod,
     KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PublicKeyData, SerialNumber,
@@ -58,6 +63,72 @@ impl PemSource {
         match self {
             Self::Inline(pem) => Ok(pem.clone()),
             Self::File(path) => fs::read_to_string(path)
+                .map_err(|error| MitmError::Io(format!("read {}: {error}", path.display()))),
+        }
+    }
+
+    /// Returns the filesystem path when this source is file-backed.
+    #[must_use]
+    pub fn file_path(&self) -> Option<&Path> {
+        match self {
+            Self::Inline(_) => None,
+            Self::File(path) => Some(path.as_path()),
+        }
+    }
+}
+
+/// Source of a PKCS#12 (`.p12` / `.pfx`) Root CA archive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum P12Source {
+    /// Inline base64-decoded PKCS#12 archive bytes embedded directly in configuration.
+    Inline(Vec<u8>),
+    /// Path to a `.p12`/`.pfx` file on disk.
+    File(PathBuf),
+}
+
+impl P12Source {
+    /// Classifies `value` as inline base64 or a file path resolved relative to `home`.
+    ///
+    /// Accepts explicit `base64:<data>` values, raw inline base64 strings decoding to an
+    /// ASN.1 SEQUENCE (`0x30`, standard PFX header) when not pointing to an existing path,
+    /// or filesystem paths resolved relative to `home`.
+    pub fn from_config(home: &Path, value: &str) -> Result<Self, MitmError> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(MitmError::InvalidConfig(
+                "ca-p12 path or base64 data is empty".to_owned(),
+            ));
+        }
+        if let Some(b64) = trimmed.strip_prefix("base64:") {
+            let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+            let bytes = BASE64_STANDARD
+                .decode(&cleaned)
+                .map_err(|e| MitmError::Certificate(format!("decode inline ca-p12 base64: {e}")))?;
+            return Ok(Self::Inline(bytes));
+        }
+
+        let candidate = std::path::absolute(home.join(trimmed))
+            .map_err(|error| MitmError::Io(format!("resolve ca-p12 path {trimmed:?}: {error}")))?;
+        let lower = trimmed.to_ascii_lowercase();
+        let explicit_file =
+            lower.ends_with(".p12") || lower.ends_with(".pfx") || candidate.exists();
+        if !explicit_file {
+            let cleaned: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+            if cleaned.len() >= 32
+                && let Ok(bytes) = BASE64_STANDARD.decode(&cleaned)
+                && bytes.first() == Some(&0x30)
+            {
+                return Ok(Self::Inline(bytes));
+            }
+        }
+        Ok(Self::File(candidate))
+    }
+
+    /// Reads the raw PKCS#12 DER bytes from memory or disk.
+    pub fn read_bytes(&self) -> Result<Vec<u8>, MitmError> {
+        match self {
+            Self::Inline(bytes) => Ok(bytes.clone()),
+            Self::File(path) => fs::read(path)
                 .map_err(|error| MitmError::Io(format!("read {}: {error}", path.display()))),
         }
     }
@@ -194,6 +265,82 @@ impl RootCa {
         Self::from_pem(&cert_pem, &key_pem)
     }
 
+    /// Parses and validates a Root CA from a PKCS#12 (`.p12`/`.pfx`) archive using pure-Rust
+    /// decryption, rejecting wrong passphrases, non-CA certificates, and mismatched keys.
+    pub fn from_p12(der_bytes: &[u8], passphrase: &str) -> Result<Self, MitmError> {
+        let archive = Pkcs12Archive::from_pkcs12(der_bytes, passphrase).map_err(|error| {
+            MitmError::Certificate(format!("parse PKCS#12 Root CA (check passphrase): {error}"))
+        })?;
+        if archive.keys.is_empty() {
+            return Err(MitmError::Certificate(
+                "PKCS#12 archive contains no private key".to_owned(),
+            ));
+        }
+        if archive.certs.is_empty() {
+            return Err(MitmError::Certificate(
+                "PKCS#12 archive contains no certificates".to_owned(),
+            ));
+        }
+
+        // First try pairs with matching `localKeyId`, then fall back to scanning all pairs
+        // so exports omitting `localKeyId` still load cleanly.
+        let mut last_err = None;
+        for key_bag in &archive.keys {
+            let key_pem = encode_pem("PRIVATE KEY", key_bag.key.as_der());
+            let key_id = key_bag.local_key_id.as_ref().map(AsRef::as_ref);
+            let matched_certs = archive
+                .certs
+                .iter()
+                .filter(|c| key_id.is_some() && c.local_key_id.as_deref() == key_id);
+            let remaining_certs = archive
+                .certs
+                .iter()
+                .filter(|c| !(key_id.is_some() && c.local_key_id.as_deref() == key_id));
+            for cert_bag in matched_certs.chain(remaining_certs) {
+                let cert_pem = encode_pem("CERTIFICATE", cert_bag.cert.as_der());
+                match Self::from_pem(&cert_pem, &key_pem) {
+                    Ok(ca) => return Ok(ca),
+                    Err(err) => last_err = Some(err),
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            MitmError::Certificate(
+                "PKCS#12 archive does not contain a matching CA certificate and private key"
+                    .to_owned(),
+            )
+        }))
+    }
+
+    /// Loads and validates a Root CA from an inline base64 or file-backed [`P12Source`].
+    pub fn from_p12_source(source: &P12Source, passphrase: &str) -> Result<Self, MitmError> {
+        let bytes = source.read_bytes()?;
+        Self::from_p12(&bytes, passphrase)
+    }
+
+    /// Exports this Root CA certificate and private key as a password-encrypted PKCS#12 archive.
+    pub fn export_p12(&self, passphrase: &str) -> Result<Vec<u8>, MitmError> {
+        let key_pair = KeyPair::from_pem(&self.key_pem)
+            .map_err(|error| MitmError::Certificate(format!("parse private key: {error}")))?;
+        let key_der = key_pair.serialize_der();
+        let p12_key = P12Key::from_der(&key_der)
+            .map_err(|error| MitmError::Crypto(format!("encode PKCS#8 private key: {error}")))?;
+        let p12_cert = P12Certificate::from_der(&self.cert_der)
+            .map_err(|error| MitmError::Certificate(format!("encode X.509 cert: {error}")))?;
+        let chain = PrivateKeyChain::new(self.fingerprint_sha256.as_bytes(), p12_key, [p12_cert]);
+        let mut store = KeyStore::new();
+        let alias = if self.common_name.is_empty() {
+            "mahoro-mitm-ca"
+        } else {
+            &self.common_name
+        };
+        store.add_entry(alias, KeyStoreEntry::PrivateKeyChain(chain));
+        store
+            .writer(passphrase)
+            .write()
+            .map_err(|error| MitmError::Crypto(format!("encode PKCS#12 archive: {error}")))
+    }
+
     /// Loads an existing Root CA when both files exist, or generates and persists a new one
     /// when neither exists. Returns `(ca, generated)`.
     pub fn load_or_generate(cert_path: &Path, key_path: &Path) -> Result<(Self, bool), MitmError> {
@@ -297,6 +444,24 @@ impl RootCa {
     fn same_identity(&self, other: &Self) -> bool {
         self.cert_der == other.cert_der && self.key_pem == other.key_pem
     }
+}
+
+fn encode_pem(label: &str, der: &[u8]) -> String {
+    let b64 = BASE64_STANDARD.encode(der);
+    let mut pem = String::with_capacity(b64.len() + 80);
+    pem.push_str("-----BEGIN ");
+    pem.push_str(label);
+    pem.push_str("-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        if let Ok(s) = std::str::from_utf8(chunk) {
+            pem.push_str(s);
+            pem.push('\n');
+        }
+    }
+    pem.push_str("-----END ");
+    pem.push_str(label);
+    pem.push_str("-----\n");
+    pem
 }
 
 /// Generates a random, strictly positive, non-zero 128-bit X.509 serial number.

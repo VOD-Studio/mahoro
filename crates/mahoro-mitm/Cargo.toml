@@ -28,6 +28,7 @@ lru.workspace = true
 mahoro-tls.workspace = true
 mahoro-zstd.workspace = true
 mime_guess = "2"
+p12-keystore = "0.4"
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring", "x509-parser"] }
 regex = "1"
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }

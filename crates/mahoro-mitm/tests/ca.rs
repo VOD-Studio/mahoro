@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use mahoro_mitm::ca::{PemSource, RootCa, RootCaStore};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use mahoro_mitm::ca::{P12Source, PemSource, RootCa, RootCaStore};
 use mahoro_tls::ca::calculate_fingerprint;
 use rcgen::{CertificateParams, KeyPair};
 use x509_parser::prelude::{BasicConstraints, ParsedExtension, X509Version};
@@ -213,4 +214,38 @@ fn store_tracks_generation_and_notifies_only_on_change() {
     assert_eq!(snap.ca.fingerprint_sha256(), ca2.fingerprint_sha256());
     assert!(rx.has_changed().unwrap());
     assert_eq!(rx.borrow_and_update().generation, 2);
+}
+
+#[test]
+fn p12_root_ca_loads_from_file_and_inline_base64_and_rejects_bad_passphrase() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = RootCa::generate().unwrap();
+    let p12_bytes = ca.export_p12("s3cr3t-p12").unwrap();
+    let p12_path = dir.path().join("ca.p12");
+    std::fs::write(&p12_path, &p12_bytes).unwrap();
+
+    // 1. File-backed .p12 loads cleanly with matching fingerprint.
+    let file_src = P12Source::from_config(dir.path(), "ca.p12").unwrap();
+    assert!(matches!(file_src, P12Source::File(_)));
+    let loaded_file = RootCa::from_p12_source(&file_src, "s3cr3t-p12").unwrap();
+    assert_eq!(loaded_file.fingerprint_sha256(), ca.fingerprint_sha256());
+
+    // 2. Inline base64 (both raw and base64:-prefixed) loads cleanly.
+    let b64 = BASE64_STANDARD.encode(&p12_bytes);
+    let inline_src = P12Source::from_config(dir.path(), &b64).unwrap();
+    assert!(matches!(inline_src, P12Source::Inline(_)));
+    let loaded_inline = RootCa::from_p12_source(&inline_src, "s3cr3t-p12").unwrap();
+    assert_eq!(loaded_inline.fingerprint_sha256(), ca.fingerprint_sha256());
+
+    let prefixed = format!("base64:{b64}");
+    let prefixed_src = P12Source::from_config(dir.path(), &prefixed).unwrap();
+    let loaded_prefixed = RootCa::from_p12_source(&prefixed_src, "s3cr3t-p12").unwrap();
+    assert_eq!(
+        loaded_prefixed.fingerprint_sha256(),
+        ca.fingerprint_sha256()
+    );
+
+    // 3. Wrong passphrase is rejected cleanly.
+    let err = RootCa::from_p12(&p12_bytes, "wrong-pass").unwrap_err();
+    assert!(err.to_string().contains("PKCS#12"), "unexpected err: {err}");
 }

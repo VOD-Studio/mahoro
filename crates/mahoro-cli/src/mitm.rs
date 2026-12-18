@@ -18,7 +18,7 @@ use mahoro_core::script::{
 };
 use mahoro_core::tunnel::Tunnel;
 use mahoro_mitm::ca::{
-    DEFAULT_CA_CERT_FILENAME, DEFAULT_CA_KEY_FILENAME, PemSource, RootCa, RootCaStore,
+    DEFAULT_CA_CERT_FILENAME, DEFAULT_CA_KEY_FILENAME, P12Source, PemSource, RootCa, RootCaStore,
 };
 use mahoro_mitm::interceptor::{Interceptor, InterceptorChain, NoopInterceptor};
 use mahoro_mitm::matcher::HostPortMatcher;
@@ -203,15 +203,88 @@ pub(crate) fn run_generate_cli(args: &[String]) -> Result<(), (u8, String)> {
     Ok(())
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum CaIdentitySource {
+    Pem {
+        cert: PemSource,
+        key: PemSource,
+    },
+    P12 {
+        source: P12Source,
+        passphrase: String,
+    },
+}
+
+impl CaIdentitySource {
+    fn load_ca(&self) -> Result<RootCa, mahoro_mitm::MitmError> {
+        match self {
+            Self::Pem { cert, key } => RootCa::from_sources(cert, key),
+            Self::P12 { source, passphrase } => RootCa::from_p12_source(source, passphrase),
+        }
+    }
+
+    fn watched_paths(&self) -> BTreeSet<PathBuf> {
+        match self {
+            Self::Pem { cert, key } => [cert.file_path(), key.file_path()]
+                .into_iter()
+                .flatten()
+                .filter_map(watched_path)
+                .collect(),
+            Self::P12 { source, .. } => source
+                .file_path()
+                .into_iter()
+                .filter_map(watched_path)
+                .collect(),
+        }
+    }
+
+    fn display_primary(&self) -> String {
+        match self {
+            Self::Pem { cert, .. } => display_source(cert),
+            Self::P12 {
+                source: P12Source::Inline(_),
+                ..
+            } => "<inline p12>".to_owned(),
+            Self::P12 {
+                source: P12Source::File(path),
+                ..
+            } => path.display().to_string(),
+        }
+    }
+
+    fn display_key(&self) -> String {
+        match self {
+            Self::Pem { key, .. } => display_source(key),
+            Self::P12 { .. } => "<p12>".to_owned(),
+        }
+    }
+}
+
 struct LoadedIdentity {
-    cert: PemSource,
-    key: PemSource,
+    source: CaIdentitySource,
     ca: RootCa,
     generated: bool,
 }
 
 impl LoadedIdentity {
     fn load(home: &Path, raw: &RawMitm) -> Result<Self, String> {
+        if !raw.ca_p12.trim().is_empty() {
+            if !raw.ca_cert.is_empty() || !raw.ca_key.is_empty() {
+                return Err("mitm: ca-p12 cannot be combined with ca-cert or ca-key".to_owned());
+            }
+            let p12 = P12Source::from_config(home, &raw.ca_p12)
+                .map_err(|error| format!("mitm: ca-p12: {error}"))?;
+            let ca = RootCa::from_p12_source(&p12, &raw.ca_passphrase)
+                .map_err(|error| format!("mitm: ca-p12: {error}"))?;
+            return Ok(Self {
+                source: CaIdentitySource::P12 {
+                    source: p12,
+                    passphrase: raw.ca_passphrase.clone(),
+                },
+                ca,
+                generated: false,
+            });
+        }
         if raw.ca_cert.is_empty() && raw.ca_key.is_empty() {
             let cert_path = std::path::absolute(home.join(DEFAULT_CA_CERT_FILENAME))
                 .unwrap_or_else(|_| home.join(DEFAULT_CA_CERT_FILENAME));
@@ -220,8 +293,10 @@ impl LoadedIdentity {
             let (ca, generated) = RootCa::load_or_generate(&cert_path, &key_path)
                 .map_err(|error| format!("mitm: {error}"))?;
             return Ok(Self {
-                cert: PemSource::File(cert_path),
-                key: PemSource::File(key_path),
+                source: CaIdentitySource::Pem {
+                    cert: PemSource::File(cert_path),
+                    key: PemSource::File(key_path),
+                },
                 ca,
                 generated,
             });
@@ -232,19 +307,14 @@ impl LoadedIdentity {
             .map_err(|error| format!("mitm: ca-key: {error}"))?;
         let ca = RootCa::from_sources(&cert, &key).map_err(|error| format!("mitm: {error}"))?;
         Ok(Self {
-            cert,
-            key,
+            source: CaIdentitySource::Pem { cert, key },
             ca,
             generated: false,
         })
     }
 
     fn watched_paths(&self) -> BTreeSet<PathBuf> {
-        [self.cert.file_path(), self.key.file_path()]
-            .into_iter()
-            .flatten()
-            .filter_map(watched_path)
-            .collect()
+        self.source.watched_paths()
     }
 }
 
@@ -257,8 +327,7 @@ fn display_source(source: &PemSource) -> String {
 
 struct ActiveMitm {
     store: Arc<RootCaStore>,
-    cert: PemSource,
-    key: PemSource,
+    source: CaIdentitySource,
     _reload: Option<CertificateReload>,
 }
 
@@ -294,15 +363,13 @@ impl MitmSlot {
 
         let paths = loaded.watched_paths();
         let LoadedIdentity {
-            cert,
-            key,
+            source,
             ca,
             generated,
         } = loaded;
         let ca = Arc::new(ca);
         if let Some(active) = &self.active
-            && active.cert == cert
-            && active.key == key
+            && active.source == source
         {
             if let Some(snapshot) = active.store.replace(ca) {
                 log_line(
@@ -322,8 +389,8 @@ impl MitmSlot {
                 "info",
                 &format!(
                     "MITM Root CA generated: cert={} key={} sha256={}",
-                    display_source(&cert),
-                    display_source(&key),
+                    source.display_primary(),
+                    source.display_key(),
                     ca.fingerprint_sha256()
                 ),
             );
@@ -332,7 +399,7 @@ impl MitmSlot {
                 "info",
                 &format!(
                     "MITM Root CA loaded: cert={} sha256={}",
-                    display_source(&cert),
+                    source.display_primary(),
                     ca.fingerprint_sha256()
                 ),
             );
@@ -340,25 +407,22 @@ impl MitmSlot {
 
         let store = Arc::new(RootCaStore::new(ca));
         let watch_store = store.clone();
-        let watch_cert = cert.clone();
-        let watch_key = key.clone();
-        let reload = match CertificateReload::watch(paths, move || {
-            match RootCa::from_sources(&watch_cert, &watch_key) {
-                Ok(candidate) => {
-                    if let Some(snapshot) = watch_store.replace(Arc::new(candidate)) {
-                        log_line(
-                            "info",
-                            &format!(
-                                "MITM Root CA reloaded: sha256={} generation={}",
-                                snapshot.ca.fingerprint_sha256(),
-                                snapshot.generation
-                            ),
-                        );
-                    }
+        let watch_source = source.clone();
+        let reload = match CertificateReload::watch(paths, move || match watch_source.load_ca() {
+            Ok(candidate) => {
+                if let Some(snapshot) = watch_store.replace(Arc::new(candidate)) {
+                    log_line(
+                        "info",
+                        &format!(
+                            "MITM Root CA reloaded: sha256={} generation={}",
+                            snapshot.ca.fingerprint_sha256(),
+                            snapshot.generation
+                        ),
+                    );
                 }
-                Err(error) => {
-                    log_line("warning", &format!("MITM Root CA reload skipped: {error}"));
-                }
+            }
+            Err(error) => {
+                log_line("warning", &format!("MITM Root CA reload skipped: {error}"));
             }
         }) {
             Ok(reload) => reload,
@@ -373,8 +437,7 @@ impl MitmSlot {
 
         self.active = Some(ActiveMitm {
             store,
-            cert,
-            key,
+            source,
             _reload: reload,
         });
         Ok(())
@@ -390,24 +453,53 @@ impl MitmSlot {
         tunnel: &Arc<Tunnel>,
         is_reload: bool,
     ) -> Result<Option<Arc<MitmRuntime>>, String> {
-        let raw = &config.raw;
-        let validated_mitm = config.mitm.as_ref();
-        let validated_http_engine = config.http_engine.as_ref();
-        let validated_rules = config.mitm_rules.as_ref();
-        let validated_capture = config.capture.as_ref();
+        self.configure_tunnel_parts(
+            home,
+            &config.raw,
+            config.mitm.as_ref(),
+            config.http_engine.as_ref(),
+            config.mitm_rules.as_ref(),
+            config.capture.as_ref(),
+            #[cfg(feature = "mitm-script")]
+            &config.scripts,
+            #[cfg(feature = "mitm-script")]
+            &config.modules,
+            cache,
+            tunnel,
+            is_reload,
+        )
+        .await
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn configure_tunnel_parts(
+        &mut self,
+        home: &Path,
+        raw: &mahoro_core::config::RawConfig,
+        validated_mitm: Option<&mahoro_core::config::ValidatedMitm>,
+        validated_http_engine: Option<&mahoro_core::config::ValidatedHttpEngine>,
+        validated_rules: Option<&Arc<MitmRules>>,
+        validated_capture: Option<&mahoro_core::config::ValidatedCapture>,
+        #[cfg(feature = "mitm-script")]
+        validated_scripts: &[mahoro_core::config::ValidatedScriptRule],
+        #[cfg(feature = "mitm-script")]
+        validated_modules: &[mahoro_core::config::ValidatedModule],
+        cache: Option<Arc<CacheStore>>,
+        tunnel: &Arc<Tunnel>,
+        is_reload: bool,
+    ) -> Result<Option<Arc<MitmRuntime>>, String> {
         let default_max_body = validated_http_engine
             .map_or(raw.http_engine.max_body_size, |he| he.max_body_size)
             .max(1);
 
         #[cfg(feature = "mitm-script")]
-        let resolved_bundle = if !config.modules.is_empty() || !config.scripts.is_empty() {
+        let resolved_bundle = if !validated_modules.is_empty() || !validated_scripts.is_empty() {
             Some(
                 resolve_modules_and_scripts(
                     home,
                     raw,
-                    &config.modules,
-                    &config.scripts,
+                    validated_modules,
+                    validated_scripts,
                     tunnel,
                     cache.as_ref(),
                 )
@@ -419,7 +511,7 @@ impl MitmSlot {
 
         #[cfg(feature = "mitm-script")]
         let rules: Option<Arc<MitmRules>> = match &resolved_bundle {
-            Some(bundle) if !config.modules.is_empty() => compile_mitm_rules(
+            Some(bundle) if !validated_modules.is_empty() => compile_mitm_rules(
                 &bundle.rewrites,
                 &bundle.map_locals,
                 if raw.http_engine.enable || bundle.has_module_http_engine_hosts {
@@ -524,7 +616,7 @@ impl MitmSlot {
                 .ok_or_else(|| "mitm: Root CA store unavailable".to_owned())?;
             #[cfg(feature = "mitm-script")]
             let matcher = match &resolved_bundle {
-                Some(bundle) if !config.modules.is_empty() => Arc::new(
+                Some(bundle) if !validated_modules.is_empty() => Arc::new(
                     HostPortMatcher::new(&bundle.mitm_hostnames, &raw.mitm.ports)
                         .map_err(|error| format!("mitm: {error}"))?,
                 ),

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 #[cfg(feature = "mitm")]
-use mahoro_mitm::ca::{PemSource, RootCa};
+use mahoro_mitm::ca::{P12Source, PemSource, RootCa};
 #[cfg(feature = "mitm")]
 use mahoro_mitm::capture::CaptureConfig;
 #[cfg(feature = "mitm")]
@@ -84,6 +84,8 @@ pub struct RawMitm {
     pub enable: bool,
     pub ca_cert: String,
     pub ca_key: String,
+    pub ca_p12: String,
+    pub ca_passphrase: String,
     #[serde(deserialize_with = "null_default")]
     pub hostname: Vec<String>,
     #[serde(
@@ -104,6 +106,8 @@ impl Default for RawMitm {
             enable: false,
             ca_cert: String::new(),
             ca_key: String::new(),
+            ca_p12: String::new(),
+            ca_passphrase: String::new(),
             hostname: Vec::new(),
             ports: default_mitm_ports(),
             h2: true,
@@ -834,7 +838,7 @@ pub fn validate_capture(raw: &RawCapture) -> Result<Option<ValidatedCapture>, Co
 
 /// Validates `mitm:` without creating or modifying any files on disk.
 #[cfg(feature = "mitm")]
-pub(crate) fn validate_mitm(
+pub fn validate_mitm(
     raw: &RawMitm,
     home: Option<&Path>,
 ) -> Result<Option<ValidatedMitm>, ConfigError> {
@@ -844,24 +848,40 @@ pub(crate) fn validate_mitm(
     let matcher = HostPortMatcher::new(&raw.hostname, &raw.ports)
         .map_err(|error| ConfigError::Validation(format!("mitm: {error}")))?;
 
-    match (raw.ca_cert.is_empty(), raw.ca_key.is_empty()) {
-        (true, true) => {
-            // Live startup loads or generates default Root CA files under `-d`;
-            // config validation remains strictly side-effect-free.
-        }
-        (true, false) | (false, true) => {
-            return Err(ConfigError::Validation(
-                "mitm: ca-cert and ca-key must both be set or both omitted".to_owned(),
-            ));
-        }
-        (false, false) => {
-            let base = home.unwrap_or_else(|| Path::new("."));
-            let cert = PemSource::from_config(base, &raw.ca_cert)
-                .map_err(|error| ConfigError::Validation(format!("mitm: ca-cert: {error}")))?;
-            let key = PemSource::from_config(base, &raw.ca_key)
-                .map_err(|error| ConfigError::Validation(format!("mitm: ca-key: {error}")))?;
-            RootCa::from_sources(&cert, &key)
-                .map_err(|error| ConfigError::Validation(format!("mitm: {error}")))?;
+    let has_pem = !raw.ca_cert.is_empty() || !raw.ca_key.is_empty();
+    let has_p12 = !raw.ca_p12.trim().is_empty();
+    if has_pem && has_p12 {
+        return Err(ConfigError::Validation(
+            "mitm: ca-p12 cannot be combined with ca-cert or ca-key".to_owned(),
+        ));
+    }
+
+    if has_p12 {
+        let base = home.unwrap_or_else(|| Path::new("."));
+        let p12 = P12Source::from_config(base, &raw.ca_p12)
+            .map_err(|error| ConfigError::Validation(format!("mitm: ca-p12: {error}")))?;
+        RootCa::from_p12_source(&p12, &raw.ca_passphrase)
+            .map_err(|error| ConfigError::Validation(format!("mitm: ca-p12: {error}")))?;
+    } else {
+        match (raw.ca_cert.is_empty(), raw.ca_key.is_empty()) {
+            (true, true) => {
+                // Live startup loads or generates default Root CA files under `-d`;
+                // config validation remains strictly side-effect-free.
+            }
+            (true, false) | (false, true) => {
+                return Err(ConfigError::Validation(
+                    "mitm: ca-cert and ca-key must both be set or both omitted".to_owned(),
+                ));
+            }
+            (false, false) => {
+                let base = home.unwrap_or_else(|| Path::new("."));
+                let cert = PemSource::from_config(base, &raw.ca_cert)
+                    .map_err(|error| ConfigError::Validation(format!("mitm: ca-cert: {error}")))?;
+                let key = PemSource::from_config(base, &raw.ca_key)
+                    .map_err(|error| ConfigError::Validation(format!("mitm: ca-key: {error}")))?;
+                RootCa::from_sources(&cert, &key)
+                    .map_err(|error| ConfigError::Validation(format!("mitm: {error}")))?;
+            }
         }
     }
 
@@ -872,7 +892,7 @@ pub(crate) fn validate_mitm(
 
 /// Validates `http-engine:` read-only.
 #[cfg(feature = "mitm")]
-pub(crate) fn validate_http_engine(
+pub fn validate_http_engine(
     raw: &RawHttpEngine,
 ) -> Result<Option<ValidatedHttpEngine>, ConfigError> {
     if !raw.enable {

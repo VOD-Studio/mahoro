@@ -165,6 +165,39 @@ mitm:
         )
         .is_err()
     );
+
+    // PKCS#12 Root CA validation: file path, inline base64, wrong passphrase, and mutual exclusion with ca-cert/ca-key.
+    let p12_bytes = ca.export_p12("topsecret").unwrap();
+    let p12_path = home.path().join("root.p12");
+    std::fs::write(&p12_path, &p12_bytes).unwrap();
+    let p12_file_yaml = "mitm:\n  enable: true\n  ca-p12: root.p12\n  ca-passphrase: topsecret\n";
+    assert!(
+        parse_and_validate_at(p12_file_yaml.as_bytes(), home.path()).is_ok(),
+        "valid file ca-p12 must pass -t"
+    );
+
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let p12_inline_yaml = format!(
+        "mitm:\n  enable: true\n  ca-p12: \"{}\"\n  ca-passphrase: topsecret\n",
+        STANDARD.encode(&p12_bytes)
+    );
+    assert!(
+        parse_and_validate_at(p12_inline_yaml.as_bytes(), home.path()).is_ok(),
+        "valid inline base64 ca-p12 must pass -t"
+    );
+
+    let bad_pass_yaml = "mitm:\n  enable: true\n  ca-p12: root.p12\n  ca-passphrase: wrong\n";
+    assert!(
+        parse_and_validate_at(bad_pass_yaml.as_bytes(), home.path()).is_err(),
+        "wrong ca-passphrase must fail -t"
+    );
+
+    let mixed_yaml = "mitm:\n  enable: true\n  ca-p12: root.p12\n  ca-passphrase: topsecret\n  ca-cert: ca.crt\n  ca-key: ca.key\n";
+    let mixed_err = parse_and_validate_at(mixed_yaml.as_bytes(), home.path()).unwrap_err();
+    assert!(
+        mixed_err.to_string().contains("cannot be combined"),
+        "unexpected error: {mixed_err}"
+    );
 }
 
 #[test]
