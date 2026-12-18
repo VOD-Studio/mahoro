@@ -347,7 +347,10 @@ impl CompiledRuleTable {
             let host = metadata.rule_host();
             let mut stack_buf = [0u8; 256];
             let owned;
-            let lower: &str = if host.bytes().all(|b| !b.is_ascii_uppercase()) {
+            let lower: &str = if !host.is_ascii() {
+                owned = crate::case::go_to_lower(host);
+                &owned
+            } else if host.bytes().all(|b| !b.is_ascii_uppercase()) {
                 host
             } else if host.len() <= stack_buf.len() {
                 for (dst, &src) in stack_buf[..host.len()].iter_mut().zip(host.as_bytes()) {

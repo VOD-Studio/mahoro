@@ -189,11 +189,8 @@ fn check_status(payload: &[u8]) -> io::Result<()> {
 fn process_executable(owner: SocketOwner) -> io::Result<PathBuf> {
     let socket = format!("socket:[{}]", owner.inode);
     for process in processes()? {
-        let info = match process.metadata() {
-            Ok(info) => info,
-            // /proc can lose a PID between the directory read and this stat.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+        let Ok(info) = process.metadata() else {
+            continue;
         };
         if info.uid() != owner.uid {
             continue;
@@ -223,13 +220,15 @@ fn process_executable(owner: SocketOwner) -> io::Result<PathBuf> {
 pub(super) fn processes() -> io::Result<Vec<fs::DirEntry>> {
     let mut processes = Vec::new();
     for entry in fs::read_dir("/proc")? {
-        let entry = entry?;
+        let Ok(entry) = entry else {
+            continue;
+        };
         if entry
             .file_name()
             .as_encoded_bytes()
             .iter()
             .all(u8::is_ascii_digit)
-            && entry.file_type()?.is_dir()
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
         {
             processes.push(entry);
         }
