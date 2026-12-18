@@ -12,6 +12,7 @@ use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::{DNSClass, Name, RData, RecordType};
 use indexmap::IndexMap;
 use mahoro_common::buffer_pool::UDP_RECEIVE_BUFFER_SIZE;
+use mahoro_common::constant::DnsMode;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::safe_path::SafePath;
 use mahoro_common::structure::{DynValue, StructureDecoder};
@@ -575,10 +576,9 @@ impl RunningDevice {
     }
 
     async fn target(self: &Arc<Self>, metadata: &Metadata) -> io::Result<SocketAddr> {
-        let address = if metadata.host.is_empty() {
-            metadata.dst_ip.map(|address| address.to_canonical())
-        } else if let Ok(address) = metadata.host.parse::<IpAddr>() {
-            Some(address.to_canonical())
+        let numeric = numeric_target(metadata);
+        let address = if numeric.is_some() || metadata.host.is_empty() {
+            numeric
         } else if !metadata.host.trim_end_matches('.').contains('.') {
             let mut resolved = self
                 .device()
@@ -947,6 +947,20 @@ fn unsupported(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, message)
 }
 
+fn numeric_target(metadata: &Metadata) -> Option<IpAddr> {
+    // 切换 tailnet 后反查名称可能属于上一张网络，映射模式以连接原始地址为准。
+    if metadata.host.is_empty()
+        || (metadata.dns_mode == DnsMode::Mapping && metadata.dst_ip.is_some())
+    {
+        return metadata.dst_ip.map(|ip| ip.to_canonical());
+    }
+    metadata
+        .host
+        .parse::<IpAddr>()
+        .ok()
+        .map(|ip| ip.to_canonical())
+}
+
 fn allows(preference: DirectIpPreference, address: IpAddr) -> bool {
     !matches!(
         (preference, address),
@@ -1013,6 +1027,36 @@ mod tests {
         drop(lock_state_directory(&state).await.unwrap());
         drop(other);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn mapping_prefers_the_original_ip_over_a_stale_tailnet_name() {
+        for (ip, expected) in [
+            ("100.64.0.12", "100.64.0.12"),
+            ("::ffff:100.64.0.13", "100.64.0.13"),
+            ("fd7a:115c:a1e0::7", "fd7a:115c:a1e0::7"),
+        ] {
+            let mut target = Metadata {
+                host: "old.example.test".into(),
+                dst_ip: Some(ip.parse().unwrap()),
+                dns_mode: DnsMode::Mapping,
+                ..Metadata::default()
+            };
+            assert_eq!(numeric_target(&target), Some(expected.parse().unwrap()));
+            target.host = "100.100.100.100".into();
+            assert_eq!(numeric_target(&target), Some(expected.parse().unwrap()));
+            target.dst_ip = None;
+            assert_eq!(numeric_target(&target), Some(SERVICE_IPV4.into()));
+            target.host = "peer".into();
+            assert_eq!(numeric_target(&target), None);
+            target.dst_ip = Some(ip.parse().unwrap());
+            for mode in [DnsMode::Normal, DnsMode::Hosts, DnsMode::FakeIp] {
+                target.dns_mode = mode;
+                assert_eq!(numeric_target(&target), None);
+            }
+            target.host.clear();
+            assert_eq!(numeric_target(&target), Some(expected.parse().unwrap()));
+        }
     }
 
     #[test]
