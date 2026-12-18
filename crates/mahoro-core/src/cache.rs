@@ -27,6 +27,13 @@ pub const STORAGE_KEY_SIZE_LIMIT: usize = 64;
 /// Maximum number of entries in the `/storage` table (matches mihomo).
 pub const MAX_STORAGE_ENTRIES: usize = STORAGE_SIZE_LIMIT / STORAGE_KEY_SIZE_LIMIT;
 
+/// Maximum byte length of a `$persistentStore` key in `script_store` (256 bytes).
+pub const SCRIPT_STORE_KEY_SIZE_LIMIT: usize = 256;
+/// Maximum byte length of a single `$persistentStore` value in `script_store` (256 KiB).
+pub const SCRIPT_STORE_VALUE_SIZE_LIMIT: usize = 256 * 1024;
+/// Maximum total byte budget across all entries in `script_store` (16 MiB).
+pub const SCRIPT_STORE_TOTAL_SIZE_LIMIT: usize = 16 * 1024 * 1024;
+
 const TABLE_SELECTED: TableDefinition<&str, &str> = TableDefinition::new("selected");
 const TABLE_FAKEIP_HOST: TableDefinition<&str, &[u8]> = TableDefinition::new("fakeip_host");
 const TABLE_FAKEIP_IP: TableDefinition<&[u8], &str> = TableDefinition::new("fakeip_ip");
@@ -37,6 +44,7 @@ const TABLE_STORAGE: TableDefinition<&str, &[u8]> = TableDefinition::new("storag
 const TABLE_ETAG: TableDefinition<&str, &[u8]> = TableDefinition::new("etag");
 const TABLE_SUBSCRIPTION_INFO: TableDefinition<&str, &str> =
     TableDefinition::new("subscriptioninfo");
+const TABLE_SCRIPT_STORE: TableDefinition<&str, &str> = TableDefinition::new("script_store");
 
 /// Error returned by [`CacheStore`] operations.
 #[derive(Debug)]
@@ -186,6 +194,9 @@ impl CacheStore {
             let _ = write_txn
                 .open_table(TABLE_SUBSCRIPTION_INFO)
                 .map_err(|e| CacheError::Db(e.to_string()))?;
+            let _ = write_txn
+                .open_table(TABLE_SCRIPT_STORE)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
         }
         write_txn
             .commit()
@@ -306,6 +317,128 @@ impl CacheStore {
             .active_fakeip_ranges
             .write()
             .expect("FakeIP ranges lock") = Some(ranges);
+    }
+
+    // -------------------------------------------------------------------------
+    // `script_store` table (isolated `$persistentStore` KV with 16 MiB cap)
+    // -------------------------------------------------------------------------
+
+    /// Reads the stored string value for `key` from the isolated `script_store` table.
+    pub fn get_script_store(&self, key: &str) -> Result<Option<String>, CacheError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        let table = read_txn
+            .open_table(TABLE_SCRIPT_STORE)
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        Ok(table
+            .get(key)
+            .map_err(|e| CacheError::Db(e.to_string()))?
+            .map(|guard| guard.value().to_owned()))
+    }
+
+    /// Writes `value` under `key` into the isolated `script_store` table, enforcing
+    /// [`SCRIPT_STORE_KEY_SIZE_LIMIT`], [`SCRIPT_STORE_VALUE_SIZE_LIMIT`], and
+    /// [`SCRIPT_STORE_TOTAL_SIZE_LIMIT`].
+    pub fn set_script_store(&self, key: &str, value: &str) -> Result<(), CacheError> {
+        self.set_script_store_with_limit(key, value, SCRIPT_STORE_TOTAL_SIZE_LIMIT)
+    }
+
+    /// Writes `value` under `key` into `script_store` with an explicit total table byte budget.
+    pub fn set_script_store_with_limit(
+        &self,
+        key: &str,
+        value: &str,
+        total_limit: usize,
+    ) -> Result<(), CacheError> {
+        if key.is_empty() {
+            return Err(CacheError::LimitExceeded(
+                "script_store key must not be empty",
+            ));
+        }
+        if key.len() > SCRIPT_STORE_KEY_SIZE_LIMIT {
+            return Err(CacheError::LimitExceeded(
+                "script_store key exceeds 256-byte limit",
+            ));
+        }
+        if value.len() > SCRIPT_STORE_VALUE_SIZE_LIMIT {
+            return Err(CacheError::LimitExceeded(
+                "script_store value exceeds 256 KiB limit",
+            ));
+        }
+
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        {
+            let mut table = write_txn
+                .open_table(TABLE_SCRIPT_STORE)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            let mut used_bytes: usize = 0;
+            for item in table.iter().map_err(|e| CacheError::Db(e.to_string()))? {
+                let (k, v) = item.map_err(|e| CacheError::Db(e.to_string()))?;
+                if k.value() != key {
+                    used_bytes = used_bytes
+                        .saturating_add(k.value().len())
+                        .saturating_add(v.value().len());
+                }
+            }
+            let next_total = used_bytes
+                .saturating_add(key.len())
+                .saturating_add(value.len());
+            if next_total > total_limit {
+                return Err(CacheError::LimitExceeded(
+                    "script_store total byte budget exceeded",
+                ));
+            }
+            table
+                .insert(key, value)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+        }
+        write_txn
+            .commit()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Removes `key` from `script_store`, returning `true` if it existed.
+    pub fn delete_script_store(&self, key: &str) -> Result<bool, CacheError> {
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        let existed = {
+            let mut table = write_txn
+                .open_table(TABLE_SCRIPT_STORE)
+                .map_err(|e| CacheError::Db(e.to_string()))?;
+            table
+                .remove(key)
+                .map_err(|e| CacheError::Db(e.to_string()))?
+                .is_some()
+        };
+        write_txn
+            .commit()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        Ok(existed)
+    }
+
+    /// Lists all `(key, value)` entries in `script_store` in sorted key order.
+    pub fn list_script_store(&self) -> Result<Vec<(String, String)>, CacheError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        let table = read_txn
+            .open_table(TABLE_SCRIPT_STORE)
+            .map_err(|e| CacheError::Db(e.to_string()))?;
+        let mut out = Vec::new();
+        for item in table.iter().map_err(|e| CacheError::Db(e.to_string()))? {
+            let (k, v) = item.map_err(|e| CacheError::Db(e.to_string()))?;
+            out.push((k.value().to_owned(), v.value().to_owned()));
+        }
+        Ok(out)
     }
 
     // -------------------------------------------------------------------------
