@@ -25,6 +25,15 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+// 宿主自行记录脱敏的启动结果；守护进程的原始诊断可能含配置名称和路径。
+macro_rules! daemon_error {
+    ($($args:tt)*) => {
+        if !crate::listener::managed() { eprintln!($($args)*); }
+    };
+}
+
+#[cfg(feature = "embed")]
+pub mod embed;
 pub mod listeners;
 pub mod named_proxy;
 #[cfg(any(windows, test))]
@@ -70,14 +79,38 @@ impl Inbound {
     }
 }
 
+#[derive(Clone, Copy)]
+struct KeepAlive {
+    disable_keep_alive: bool,
+    keep_alive_idle: i32,
+    keep_alive_interval: i32,
+}
+
+impl KeepAlive {
+    fn new(raw: &RawConfig) -> Self {
+        Self {
+            disable_keep_alive: raw.disable_keep_alive,
+            keep_alive_idle: raw.keep_alive_idle,
+            keep_alive_interval: raw.keep_alive_interval,
+        }
+    }
+
+    fn configure(&self, stream: &tokio::net::TcpStream) {
+        mahoro_net::listener::configure_accepted_tcp(
+            stream,
+            self.disable_keep_alive,
+            self.keep_alive_idle,
+            self.keep_alive_interval,
+        );
+    }
+}
+
 pub struct Access {
     auth: Option<AuthStore>,
     allowed: Vec<IpRange>,
     denied: Vec<IpRange>,
     skip_auth: Vec<IpRange>,
-    disable_keep_alive: bool,
-    keep_alive_idle: i32,
-    keep_alive_interval: i32,
+    keep_alive: KeepAlive,
     options: TcpListenOptions,
     debug: bool,
 }
@@ -93,21 +126,10 @@ impl Access {
             allowed,
             denied,
             skip_auth,
-            disable_keep_alive: raw.disable_keep_alive,
-            keep_alive_idle: raw.keep_alive_idle,
-            keep_alive_interval: raw.keep_alive_interval,
+            keep_alive: KeepAlive::new(raw),
             options: raw.tcp_listen_options(),
             debug: raw.log_level == LogLevel::Debug,
         })
-    }
-
-    fn configure(&self, stream: &tokio::net::TcpStream) {
-        mahoro_net::listener::configure_accepted_tcp(
-            stream,
-            self.disable_keep_alive,
-            self.keep_alive_idle,
-            self.keep_alive_interval,
-        );
     }
 
     fn auth(&self, ip: IpAddr) -> Option<&AuthStore> {
@@ -194,7 +216,7 @@ enum BoundListener {
 // Preserve the initial exclusive bind, then allow compatible peers to share it.
 fn share_udp_port(socket: &UdpSocket) {
     if let Err(error) = mahoro_net::listener::configure_udp_listener_reuse(socket) {
-        eprintln!("Failed to Reuse UDP Address: {error}");
+        daemon_error!("Failed to Reuse UDP Address: {error}");
     }
 }
 
@@ -284,18 +306,18 @@ impl BoundListener {
             Self::Tcp(listener) => listener_task(listener, key.address, kind, live),
             Self::Udp(socket) => {
                 let udp_sessions = udp_sessions.clone();
-                tokio::spawn(async move {
+                crate::listener::start_service(async move {
                     let result = udp_sessions
                         .serve(socket, |peer| {
                             let live = live();
                             // The standard mixed port shares the SOCKS UDP inbound name.
                             live.access
                                 .accepts(peer.ip())
-                                .then(|| (Inbound::Socks.name().to_string(), live.tunnel.clone()))
+                                .then(|| (Inbound::Socks.name().to_string(), live.tunnel))
                         })
                         .await;
                     if let Err(error) = result {
-                        eprintln!("listener {key}: {error}");
+                        daemon_error!("listener {key}: {error}");
                     }
                 })
             }
@@ -310,13 +332,13 @@ impl BoundListener {
         label: String,
     ) -> JoinHandle<()> {
         let udp_sessions = udp_sessions.clone();
-        tokio::spawn(async move {
+        crate::listener::start_service(async move {
             let result = match self {
                 BoundListener::Tcp(listener) => {
                     tunnel_inbound::serve_tcp_with(listener, target, |stream, transparent| {
                         let live = live();
                         if transparent {
-                            live.access.configure(stream);
+                            live.access.keep_alive.configure(stream);
                         }
                         live.tunnel
                     })
@@ -327,7 +349,7 @@ impl BoundListener {
                 }
             };
             if let Err(error) = result {
-                eprintln!("forwarding listener {label}: {error}");
+                daemon_error!("forwarding listener {label}: {error}");
             }
         })
     }
@@ -339,13 +361,13 @@ fn listener_task(
     kind: Inbound,
     live: Live,
 ) -> JoinHandle<()> {
-    let listener_config = live().access;
-    tokio::spawn(async move {
+    let listener_config = live().access.keep_alive;
+    crate::listener::start_service(async move {
         loop {
             let (stream, peer) = match listener.accept().await {
                 Ok(connection) => connection,
                 Err(err) => {
-                    eprintln!("listener {address}: {err}");
+                    daemon_error!("listener {address}: {err}");
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     continue;
                 }
@@ -358,28 +380,32 @@ fn listener_task(
             if matches!(kind, Inbound::Socks | Inbound::Mixed) {
                 listener_config.configure(&stream);
             }
-            tokio::spawn(async move {
-                let auth = live.access.auth(ip);
-                let tunnel = live.tunnel.clone();
-                let local = stream.local_addr().unwrap_or(address);
-                let result = match kind {
-                    Inbound::Http => {
-                        handle_http_conn(stream, peer, local, kind.name(), auth, tunnel).await
+            let tunnel = live.tunnel.clone();
+            crate::listener::accept(
+                &live.tunnel,
+                mahoro_common::metadata::InboundType::Http,
+                async move {
+                    let auth = live.access.auth(ip);
+                    let local = stream.local_addr().unwrap_or(address);
+                    let result = match kind {
+                        Inbound::Http => {
+                            handle_http_conn(stream, peer, local, kind.name(), auth, tunnel).await
+                        }
+                        Inbound::Socks => {
+                            handle_socks_conn(stream, peer, local, kind.name(), auth, tunnel).await
+                        }
+                        Inbound::Mixed => {
+                            handle_mixed_conn(stream, peer, local, kind.name(), auth, tunnel).await
+                        }
+                        Inbound::Redir | Inbound::TProxy => Ok(()),
+                    };
+                    if let Err(error) = result
+                        && live.access.debug
+                    {
+                        daemon_error!("{} {peer}: {error}", kind.name());
                     }
-                    Inbound::Socks => {
-                        handle_socks_conn(stream, peer, local, kind.name(), auth, tunnel).await
-                    }
-                    Inbound::Mixed => {
-                        handle_mixed_conn(stream, peer, local, kind.name(), auth, tunnel).await
-                    }
-                    Inbound::Redir | Inbound::TProxy => Ok(()),
-                };
-                if let Err(error) = result
-                    && live.access.debug
-                {
-                    eprintln!("{} {peer}: {error}", kind.name());
-                }
-            });
+                },
+            );
         }
     })
 }
@@ -417,6 +443,13 @@ impl TunnelBinding {
             TunnelDestination::TProxy => ListenerSocket::TProxy,
         };
         BoundListener::open(key, self.routing_mark, options).await
+    }
+
+    async fn open(&self, options: TcpListenOptions) -> io::Result<(BoundListener, ForwardTarget)> {
+        let target = self
+            .forward_target()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid tunnel target"))?;
+        Ok((self.bind(options).await?, target))
     }
 
     fn forward_target(&self) -> Option<ForwardTarget> {
@@ -530,6 +563,11 @@ impl TunnelListeners {
         udp_sessions: &SocksUdpSessions,
     ) {
         let options = live().access.options;
+        self.apply(Self::bindings(tunnels), options, live, udp_sessions)
+            .await;
+    }
+
+    fn bindings(tunnels: Vec<TunnelConfig>) -> Vec<TunnelBinding> {
         let mut ordered = Vec::new();
         for tunnel in tunnels {
             for network in tunnel.network {
@@ -550,7 +588,7 @@ impl TunnelListeners {
                 ordered.push(binding);
             }
         }
-        self.apply(ordered, options, live, udp_sessions).await;
+        ordered
     }
 
     async fn retire(&mut self, desired: &HashSet<&TunnelBinding>) {
@@ -591,24 +629,15 @@ impl TunnelListeners {
                 continue;
             }
             let name = binding.route.name.as_ref();
-            let opened = async {
-                let target = binding.forward_target().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid target address {}", binding.target_label()),
-                    )
-                })?;
-                Ok::<_, io::Error>((binding.bind(options).await?, target))
-            }
-            .await;
+            let opened = binding.open(options).await;
             let (listener, target) = match opened {
                 Ok(opened) => opened,
                 Err(error) => {
                     if let Some(name) = name {
-                        eprintln!("Listener {name} listen err: {error}");
+                        daemon_error!("Listener {name} listen err: {error}");
                         return false;
                     } else {
-                        eprintln!("Start tunnel {} error: {error}", binding.target_label());
+                        daemon_error!("Start tunnel {} error: {error}", binding.target_label());
                     }
                     continue;
                 }
@@ -658,7 +687,7 @@ impl DnsListeners {
             return;
         }
         let Some((_, port)) = split_tunnel_address(address) else {
-            eprintln!("Start DNS server error: invalid network address: {address}");
+            daemon_error!("Start DNS server error: invalid network address: {address}");
             return;
         };
         if matches!(port, "" | "0") {
@@ -682,7 +711,7 @@ impl DnsListeners {
                         ListenerTransport::Tcp => "TCP",
                         ListenerTransport::Udp => "UDP",
                     };
-                    eprintln!("Start DNS server({network}) error: {address}: {error}");
+                    daemon_error!("Start DNS server({network}) error: {address}: {error}");
                     continue;
                 }
             };
@@ -698,7 +727,7 @@ impl DnsListeners {
                     BoundListener::Udp(socket) => server::serve_udp(socket, resolver).await,
                 };
                 if let Err(error) = result {
-                    eprintln!("DNS listener {address}: {error}");
+                    daemon_error!("DNS listener {address}: {error}");
                 }
             }));
         }

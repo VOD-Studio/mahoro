@@ -61,7 +61,7 @@ pub(super) fn spawn(
         },
     )?;
     let (stop, stopping) = oneshot::channel();
-    let task = tokio::spawn(serve(
+    let task = crate::listener::start_service(serve(
         listener, no_comp, smux, service, config, live, stopping,
     ));
     Ok((task, stop))
@@ -85,7 +85,7 @@ async fn serve(
                 let (stream, peer) = match accepted {
                     Ok(accepted) => accepted,
                     Err(error) => {
-                        eprintln!("Listener {} receive err: {error}", config.listener.name);
+                        daemon_error!("Listener {} receive err: {error}", config.listener.name);
                         break;
                     }
                 };

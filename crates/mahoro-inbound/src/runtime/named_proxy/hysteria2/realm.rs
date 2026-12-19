@@ -63,7 +63,7 @@ pub(super) fn control(
 }
 
 pub(super) struct Listener {
-    name: String,
+    name: Option<String>,
     socket: RealmSocket,
     local: SocketAddr,
     control: ControlClient,
@@ -89,7 +89,7 @@ impl Listener {
         live: Live,
     ) -> Self {
         Self {
-            name,
+            name: (!crate::listener::managed()).then_some(name),
             socket,
             local,
             control,
@@ -283,6 +283,8 @@ impl Listener {
     }
 
     fn warn(&self, action: &str, error: impl std::fmt::Display) {
-        eprintln!("Hysteria2[{}] Realm {action}: {error}", self.name);
+        if let Some(name) = &self.name {
+            eprintln!("Hysteria2[{name}] Realm {action}: {error}");
+        }
     }
 }

@@ -53,6 +53,83 @@ tokio::task_local! {
     static CURRENT: Arc<Owner>;
 }
 
+/// 一组监听器共享关闭边界；各服务先停止接收，再等待已接收及排队中的任务。
+#[cfg(feature = "embed")]
+#[derive(Default)]
+pub(crate) struct Group(Arc<Owner>);
+
+#[cfg(feature = "embed")]
+impl Group {
+    pub(crate) async fn scope<F: Future>(&self, future: F) -> F::Output {
+        CURRENT.scope(self.0.clone(), future).await
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.0.stop.cancel();
+    }
+
+    pub(crate) async fn wait(&self) -> io::Result<()> {
+        self.0.drain().await
+    }
+}
+
+#[cfg(feature = "embed")]
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+impl Owner {
+    async fn drain(&self) -> io::Result<()> {
+        self.tasks.close();
+        self.tasks.wait().await;
+        if self.failed.load(Ordering::Acquire) {
+            return Err(io::Error::other("listener worker panicked"));
+        }
+        Ok(())
+    }
+}
+
+// Tokio 不把 task_local 传给新任务。只有受管理的服务才继承宿主的所有权。
+pub(crate) fn managed() -> bool {
+    CURRENT.try_with(|_| ()).is_ok()
+}
+
+pub(crate) fn owned<F: Future<Output = ()>>(service: F) -> impl Future<Output = ()> {
+    let owner = CURRENT.try_with(Arc::clone).ok();
+    async move {
+        if let Some(owner) = owner {
+            if AssertUnwindSafe(CURRENT.scope(owner.clone(), service))
+                .catch_unwind()
+                .await
+                .is_err()
+            {
+                owner.failed.store(true, Ordering::Release);
+                owner.stop.cancel();
+            }
+        } else {
+            service.await;
+        }
+    }
+}
+
+pub(crate) fn start_service(service: impl Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
+    tokio::spawn(owned(service))
+}
+
+pub(crate) fn accept(
+    tunnel: &Tunnel,
+    inbound: InboundType,
+    work: impl Future<Output = ()> + Send + 'static,
+) {
+    if managed() {
+        spawn_connection(tunnel, inbound, work);
+    } else {
+        tokio::spawn(work);
+    }
+}
+
 async fn supervise(
     stop: CancellationToken,
     service: impl Future<Output = io::Result<()>>,
@@ -71,13 +148,8 @@ async fn supervise(
     };
     // 此时监听循环已销毁；分派队列持有的票据必须等子任务登记后才可释放。
     drop(guard);
-    owner.tasks.close();
-    owner.tasks.wait().await;
-    result?;
-    if owner.failed.load(Ordering::Acquire) {
-        return Err(io::Error::other("listener worker panicked"));
-    }
-    Ok(())
+    let drained = owner.drain().await;
+    result.and(drained)
 }
 
 pub(crate) async fn serve(service: impl Future<Output = io::Result<()>>) -> io::Result<()> {

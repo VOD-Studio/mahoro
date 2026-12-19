@@ -74,7 +74,7 @@ pub(super) fn spawn(
     let server = Server::bind(socket, tls, server_options)?;
     let route = RouteSpec::from_named(&config);
     let (stop, closing) = oneshot::channel();
-    let task = tokio::spawn(async move {
+    let task = crate::listener::start_service(async move {
         let _reload = reload;
         serve(server, local, route, live, closing).await;
     });
@@ -110,17 +110,17 @@ impl GlobalTuic {
             }
             Err(error) => {
                 self.stop_all().await;
-                eprintln!("Start Tuic server error: {error}");
+                daemon_error!("Start Tuic server error: {error}");
             }
         }
     }
 
-    async fn start(
+    pub(super) async fn start(
         &mut self,
         config: &RawTuicServer,
         live: Live,
         home: &Path,
-    ) -> Result<(), String> {
+    ) -> io::Result<()> {
         let raw_tls = RawTls {
             certificate: config.certificate.clone(),
             private_key: config.private_key.clone(),
@@ -129,7 +129,8 @@ impl GlobalTuic {
             ech_key: config.ech_key.clone(),
             ..RawTls::default()
         };
-        let (tls, reload) = tls::load_quic(home, &raw_tls, &server_alpn(&config.alpn), true)?;
+        let (tls, reload) = tls::load_quic(home, &raw_tls, &server_alpn(&config.alpn), true)
+            .map_err(io::Error::other)?;
         let reload = Arc::new(reload);
         let server_options: ServerOptions = tuic_server_options(
             &config.token,
@@ -150,9 +151,7 @@ impl GlobalTuic {
         for address in config.listen.split(',') {
             let endpoint = if address.is_empty() { ":0" } else { address };
             let BoundListener::Udp(socket) =
-                bind_endpoint(endpoint, ListenerTransport::Udp, 0, listen_options)
-                    .await
-                    .map_err(|error| error.to_string())?
+                bind_endpoint(endpoint, ListenerTransport::Udp, 0, listen_options).await?
             else {
                 unreachable!("UDP bind returned TCP")
             };
@@ -162,9 +161,8 @@ impl GlobalTuic {
 
         let mut servers = Vec::with_capacity(sockets.len());
         for socket in sockets {
-            let local = socket.local_addr().map_err(|error| error.to_string())?;
-            let server = Server::bind(socket, tls.clone(), server_options.clone())
-                .map_err(|error| error.to_string())?;
+            let local = socket.local_addr()?;
+            let server = Server::bind(socket, tls.clone(), server_options.clone())?;
             servers.push((server, local));
         }
 
@@ -172,7 +170,7 @@ impl GlobalTuic {
             let live = live.clone();
             let reload = reload.clone();
             let (stop, closing) = oneshot::channel();
-            let task = tokio::spawn(async move {
+            let task = crate::listener::start_service(async move {
                 let _reload = reload;
                 serve(server, local, RouteSpec::global(), live, closing).await;
             });
@@ -181,7 +179,12 @@ impl GlobalTuic {
         Ok(())
     }
 
-    async fn stop_all(&mut self) {
+    #[cfg(feature = "embed")]
+    pub(super) fn is_open(&self) -> bool {
+        self.tasks.iter().any(|(task, _)| !task.is_finished())
+    }
+
+    pub(super) async fn stop_all(&mut self) {
         let tasks = std::mem::take(&mut self.tasks);
         for (task, stop) in tasks {
             let _ = stop.send(());

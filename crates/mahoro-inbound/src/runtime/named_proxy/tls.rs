@@ -414,7 +414,7 @@ fn watch(
     match CertificateReload::watch(paths, reload) {
         Ok(reload) => reload,
         Err(error) => {
-            eprintln!("watch named proxy TLS files: {error}");
+            daemon_error!("watch named proxy TLS files: {error}");
             None
         }
     }

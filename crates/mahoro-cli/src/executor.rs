@@ -11,9 +11,11 @@ use mahoro_core::config::{RawConfig, RawTuicServer, ValidatedConfig, parse_and_v
 use mahoro_core::core_update::CoreUpdate;
 use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
-use mahoro_inbound::runtime::{self, Access, DnsListeners, ListenerTasks, NamedInbounds, TunnelListeners, listeners, named_proxy};
 #[cfg(windows)]
 use mahoro_inbound::runtime::rebind;
+use mahoro_inbound::runtime::{
+    self, Access, DnsListeners, ListenerTasks, NamedInbounds, TunnelListeners, listeners, named_proxy,
+};
 use mahoro_inbound::socks::SocksUdpSessions;
 pub(crate) use mahoro_inbound::tls_files::read_reload_path;
 use mahoro_outbound::adapter::BoxFuture;
@@ -59,7 +61,10 @@ impl Live {
 }
 
 fn logs(sender: &mpsc::Sender<(LogLevel, String)>) -> runtime::Logs<'_> {
-    runtime::Logs { sender, fallback: crate::log_line }
+    runtime::Logs {
+        sender,
+        fallback: crate::log_line,
+    }
 }
 
 #[derive(Clone)]
@@ -127,7 +132,10 @@ impl Executor {
             let rx = rx.clone();
             Arc::new(move || {
                 let live = rx.borrow();
-                runtime::Snapshot { tunnel: live.running.tunnel.clone(), access: live.access.clone() }
+                runtime::Snapshot {
+                    tunnel: live.running.tunnel.clone(),
+                    access: live.access.clone(),
+                }
             })
         };
         let mut dns = DnsListeners::default();
@@ -150,7 +158,8 @@ impl Executor {
             .await;
         let mut listeners = ListenerTasks::new();
         let pending =
-            listeners::ListenerChanges::prepare(&mut listeners, &mut raw, logs(&outbound_logs)).await;
+            listeners::ListenerChanges::prepare(&mut listeners, &mut raw, logs(&outbound_logs))
+                .await;
         if !Arc::ptr_eq(&raw, &sender.borrow().running.raw) {
             let running = sender.borrow().running.clone();
             if running.raw.effective_routing_mark() != raw.effective_routing_mark() {
@@ -454,7 +463,11 @@ impl Executor {
         };
         self.replace_listeners(listeners, live, true, reload_global_proxies)
             .await?;
-        self.dns.lock().await.update(&self.current().raw, self.service.clone()).await;
+        self.dns
+            .lock()
+            .await
+            .update(&self.current().raw, self.service.clone())
+            .await;
         if let Some(named) = named {
             self.update_named_proxies(named, &self.current().raw).await;
         }
@@ -657,8 +670,12 @@ impl Executor {
     ) -> Result<(), String> {
         let initial_routing_mark = live.running.raw.effective_routing_mark();
         let pending = if replace_ports {
-            listeners::ListenerChanges::prepare(tasks, &mut live.running.raw, logs(&self.outbound_logs))
-                .await
+            listeners::ListenerChanges::prepare(
+                tasks,
+                &mut live.running.raw,
+                logs(&self.outbound_logs),
+            )
+            .await
         } else {
             listeners::ListenerChanges::default()
         };

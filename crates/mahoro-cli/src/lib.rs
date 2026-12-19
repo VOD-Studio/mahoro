@@ -15,9 +15,6 @@ mod flags;
 #[cfg(feature = "mitm")]
 mod mitm;
 mod ntp;
-use mahoro_inbound::tls_files::config_path_error;
-pub use mahoro_inbound::tls_files::read_config_file;
-use mahoro_inbound::{tls_ech, tls_files};
 
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
@@ -37,6 +34,9 @@ use mahoro_core::config::{ConfigError, RawConfig, ValidatedConfig, parse_and_val
 use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
 use mahoro_crypto::{age, generator};
+use mahoro_inbound::tls_files::config_path_error;
+pub use mahoro_inbound::tls_files::read_config_file;
+use mahoro_inbound::{tls_ech, tls_files};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 

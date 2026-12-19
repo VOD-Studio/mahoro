@@ -59,7 +59,9 @@ impl ForwardListener {
     }
 }
 
-fn named_tunnel_bindings(listener: &NamedTunnelConfig) -> impl Iterator<Item = TunnelBinding> {
+pub(in crate::runtime) fn named_tunnel_bindings(
+    listener: &NamedTunnelConfig,
+) -> impl Iterator<Item = TunnelBinding> {
     let types: Vec<_> = listener
         .network
         .iter()
@@ -67,7 +69,7 @@ fn named_tunnel_bindings(listener: &NamedTunnelConfig) -> impl Iterator<Item = T
             "tcp" => Some(ListenerTransport::Tcp),
             "udp" => Some(ListenerTransport::Udp),
             network => {
-                eprintln!("unknown network type: {network}, passed");
+                daemon_error!("unknown network type: {network}, passed");
                 None
             }
         })
@@ -97,7 +99,7 @@ fn named_tunnel_bindings(listener: &NamedTunnelConfig) -> impl Iterator<Item = T
         })
 }
 
-fn named_transparent_bindings(
+pub(in crate::runtime) fn named_transparent_bindings(
     config: &NamedTransparentConfig,
 ) -> impl Iterator<Item = TunnelBinding> {
     let listener = &config.listener;

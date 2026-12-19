@@ -163,7 +163,7 @@ impl SocksUdpSessions {
         .await
     }
 
-    async fn serve_routed(
+    pub(crate) async fn serve_routed(
         self,
         socket: UdpSocket,
         inbound: impl Fn(SocketAddr) -> Option<(String, Arc<Tunnel>)>,

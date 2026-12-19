@@ -10,7 +10,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 impl Inbound {
-    const ORDER: [Self; 5] = [
+    pub(super) const ORDER: [Self; 5] = [
         Self::Http,
         Self::Socks,
         Self::Redir,
@@ -28,7 +28,7 @@ impl Inbound {
         }
     }
 
-    fn port(self, raw: &RawConfig) -> isize {
+    pub(super) fn port(self, raw: &RawConfig) -> isize {
         match self {
             Self::Http => raw.port,
             Self::Socks => raw.socks_port,
@@ -57,7 +57,7 @@ impl Inbound {
     }
 }
 
-async fn bind_host(raw: &RawConfig) -> io::Result<SocketAddr> {
+pub(super) async fn bind_host(raw: &RawConfig) -> io::Result<SocketAddr> {
     if !raw.allow_lan {
         return Ok((Ipv4Addr::LOCALHOST, 0).into());
     }

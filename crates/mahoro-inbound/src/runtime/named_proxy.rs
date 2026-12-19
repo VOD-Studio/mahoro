@@ -1,4 +1,4 @@
-mod forwarding;
+pub(super) mod forwarding;
 mod hysteria2;
 mod kcptun;
 mod realm;
@@ -34,6 +34,7 @@ use crate::vmess::VmessService;
 use crate::{CurrentTunnel, PrefixedStream, ProxyConnection, ProxyHttpOptions, ProxyRoute};
 use axum_server::accept::Accept;
 use mahoro_common::constant::LogLevel;
+use mahoro_common::metadata::InboundType;
 use mahoro_core::config::{
     GlobalShadowsocksConfig, GlobalVmessConfig, NamedProxyConfig, NamedProxyProtocol,
     NamedShadowQuic, RawConfig, ShadowTls,
@@ -90,6 +91,88 @@ async fn stop_listeners(mut listeners: Vec<ListenerTask>) {
     }
 }
 
+#[cfg(feature = "embed")]
+#[derive(Default)]
+pub(super) struct Protocols {
+    named: ProxyListeners,
+    shadowsocks: GlobalShadowsocks,
+    vmess: GlobalVmess,
+    tuic: GlobalTuic,
+}
+
+#[cfg(feature = "embed")]
+impl Protocols {
+    pub(super) async fn bind(
+        &mut self,
+        raw: &RawConfig,
+        proxies: Vec<NamedProxyConfig>,
+        home: &Path,
+        live: Live,
+        sessions: &SocksUdpSessions,
+    ) -> io::Result<()> {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid proxy listener configuration",
+            )
+        };
+        if !raw.ss_config.is_empty() {
+            let config = GlobalShadowsocksConfig::parse(&raw.ss_config).ok_or_else(invalid)?;
+            self.shadowsocks
+                .start(&config, live.clone(), sessions)
+                .await
+                .map_err(|error| io::Error::new(error.kind(), "Shadowsocks listener failed"))?;
+        }
+        if !raw.vmess_config.is_empty() {
+            let config = GlobalVmessConfig::parse(&raw.vmess_config).ok_or_else(invalid)?;
+            self.vmess.start(&config, live.clone()).await?;
+        }
+        if raw.tuic_server.enable {
+            self.tuic
+                .start(&raw.tuic_server, live.clone(), home)
+                .await
+                .map_err(|error| io::Error::new(error.kind(), "TUIC listener failed"))?;
+        }
+        if !proxies.is_empty() {
+            self.named
+                .apply(
+                    super::NamedInbounds {
+                        proxies,
+                        tunnels: Vec::new(),
+                        redirects: Vec::new(),
+                    },
+                    raw,
+                    live,
+                    home,
+                    sessions,
+                    None,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        !self.shadowsocks.listeners.is_empty()
+            || !self.vmess.listeners.is_empty()
+            || self.tuic.is_open()
+            || self
+                .named
+                .entries
+                .values()
+                .any(|active| active.tasks.values().any(|task| !task.task.is_finished()))
+    }
+
+    pub(super) async fn close(&mut self) {
+        self.shadowsocks.listeners.shutdown().await;
+        self.vmess.listeners.shutdown().await;
+        self.tuic.stop_all().await;
+        for (_, active) in self.named.entries.drain() {
+            active.close().await;
+        }
+    }
+}
+
 const GLOBAL_SS_NAME: &str = "DEFAULT-SHADOWSOCKS";
 const GLOBAL_VMESS_NAME: &str = "DEFAULT-VMESS";
 
@@ -116,7 +199,7 @@ impl GlobalShadowsocks {
         let Some(config) = desired else { return };
         match self.start(&config, live, shared_sessions).await {
             Ok(()) => self.config = Some(config),
-            Err(error) => eprintln!("Start ShadowSocks server error: {error}"),
+            Err(error) => daemon_error!("Start ShadowSocks server error: {error}"),
         }
     }
 
@@ -125,16 +208,17 @@ impl GlobalShadowsocks {
         config: &GlobalShadowsocksConfig,
         live: Live,
         shared_sessions: &SocksUdpSessions,
-    ) -> Result<(), String> {
-        let service = Arc::new(ShadowsocksService::new(&config.options)?);
+    ) -> io::Result<()> {
+        let service = Arc::new(
+            ShadowsocksService::new(&config.options)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
+        );
         let sessions = shadowsocks_sessions(&service, shared_sessions);
         let options = live().access.options;
         let mut listeners = Vec::new();
         for address in config.listen.split(',') {
             for transport in [ListenerTransport::Udp, ListenerTransport::Tcp] {
-                let bound = bind_endpoint(address, transport, 0, options)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let bound = bind_endpoint(address, transport, 0, options).await?;
                 if let BoundListener::Udp(socket) = &bound {
                     share_udp_port(socket);
                 }
@@ -147,19 +231,21 @@ impl GlobalShadowsocks {
             match listener {
                 BoundListener::Tcp(listener) => {
                     self.listeners
-                        .spawn(serve_global_shadowsocks_tcp(listener, service, live));
+                        .spawn(crate::listener::owned(serve_global_shadowsocks_tcp(
+                            listener, service, live,
+                        )));
                 }
                 BoundListener::Udp(socket) => {
                     let sessions = sessions.clone();
-                    self.listeners.spawn(async move {
+                    self.listeners.spawn(crate::listener::owned(async move {
                         let route = GLOBAL_SS_NAME.into();
                         let result = service
                             .serve_udp(socket, route, sessions, || live().tunnel)
                             .await;
                         if let Err(error) = result {
-                            eprintln!("Listener {GLOBAL_SS_NAME} receive err: {error}");
+                            daemon_error!("Listener {GLOBAL_SS_NAME} receive err: {error}");
                         }
-                    });
+                    }));
                 }
             }
         }
@@ -190,7 +276,7 @@ impl GlobalVmess {
         let Some(config) = desired else { return };
         match self.start(&config, live).await {
             Ok(()) => self.config = Some(config),
-            Err(error) => eprintln!("Start Vmess server error: {error}"),
+            Err(error) => daemon_error!("Start Vmess server error: {error}"),
         }
     }
 
@@ -212,7 +298,11 @@ impl GlobalVmess {
         ));
         for listener in listeners {
             self.listeners
-                .spawn(serve_global_vmess(listener, service.clone(), live.clone()));
+                .spawn(crate::listener::owned(serve_global_vmess(
+                    listener,
+                    service.clone(),
+                    live.clone(),
+                )));
         }
         Ok(())
     }
@@ -386,6 +476,30 @@ impl ProxyListeners {
         udp_sessions: &SocksUdpSessions,
         logs: super::Logs<'_>,
     ) {
+        self.apply(listeners, settings, live, home, udp_sessions, Some(logs))
+            .await
+            .expect("daemon listener errors are reported individually");
+    }
+
+    async fn apply(
+        &mut self,
+        listeners: super::NamedInbounds,
+        settings: &RawConfig,
+        live: Live,
+        home: &Path,
+        udp_sessions: &SocksUdpSessions,
+        logs: Option<super::Logs<'_>>,
+    ) -> io::Result<()> {
+        let report = |name: &str, error: &dyn std::fmt::Display| -> io::Result<()> {
+            if logs.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid listener configuration",
+                ));
+            }
+            daemon_error!("Listener {name} listen err: {error}");
+            Ok(())
+        };
         let mut desired = HashSet::with_capacity(
             listeners.proxies.len() + listeners.tunnels.len() + listeners.redirects.len(),
         );
@@ -421,6 +535,12 @@ impl ProxyListeners {
                     {
                         Ok(server) => server,
                         Err(error) => {
+                            let Some(logs) = logs else {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "invalid ShadowQUIC configuration",
+                                ));
+                            };
                             let message = format!("Listener {name} listen err: {error}");
                             if let Err(error) = logs.sender.try_send((LogLevel::Error, message))
                                 && settings.log_level != LogLevel::Silent
@@ -438,14 +558,14 @@ impl ProxyListeners {
                     ) {
                         Ok(auth) => auth,
                         Err(error) => {
-                            eprintln!("Listener {} listen err: {error}", config.listener.name);
+                            report(&config.listener.name, &error)?;
                             continue;
                         }
                     };
                     let tls = match load_tls(home, &config) {
                         Ok(tls) => tls,
                         Err(error) => {
-                            eprintln!("Listener {} listen err: {error}", config.listener.name);
+                            report(&config.listener.name, &error)?;
                             continue;
                         }
                     };
@@ -458,14 +578,14 @@ impl ProxyListeners {
                     {
                         Ok(security) => security,
                         Err(error) => {
-                            eprintln!("Listener {name} listen err: {error}");
+                            report(&config.listener.name, &error)?;
                             continue;
                         }
                     };
                     let realm = match config.realm.clone().map(realm::Service::new).transpose() {
                         Ok(realm) => realm,
                         Err(error) => {
-                            eprintln!("Listener {} listen err: {error}", config.listener.name);
+                            report(&config.listener.name, &error)?;
                             continue;
                         }
                     };
@@ -547,7 +667,10 @@ impl ProxyListeners {
                 let listener = match result {
                     Ok(listener) => listener,
                     Err(error) => {
-                        eprintln!("Listener {} listen err: {error}", base.name);
+                        if logs.is_none() {
+                            return Err(error);
+                        }
+                        daemon_error!("Listener {} listen err: {error}", base.name);
                         if active.config.mieru.is_some() {
                             let name = base.name.clone();
                             if let Some(active) = self.entries.remove(&name) {
@@ -593,13 +716,13 @@ impl ProxyListeners {
                         let server = match server {
                             Ok(server) => server,
                             Err(error) => {
-                                eprintln!("Listener {} listen err: {error}", base.name);
+                                report(&base.name, &error)?;
                                 continue;
                             }
                         };
                         let (close, closing) = oneshot::channel();
                         stop = Some(close);
-                        tokio::spawn(serve_mekya(
+                        crate::listener::start_service(serve_mekya(
                             listener,
                             server,
                             active.config.clone(),
@@ -612,8 +735,9 @@ impl ProxyListeners {
                     (BoundListener::Tcp(listener), _, None) if active.realm.is_some() => {
                         let (close, closing) = oneshot::channel();
                         stop = Some(close);
-                        tokio::spawn(realm::serve(
+                        crate::listener::start_service(realm::serve(
                             listener,
+                            live.clone(),
                             active.realm.as_ref().expect("Realm service").server.clone(),
                             base.name.clone(),
                             active.tls.as_ref().map(|tls| tls.acceptor.clone()),
@@ -629,9 +753,9 @@ impl ProxyListeners {
                             stop = Some(close);
                             closing
                         });
-                        tokio::spawn(serve(
+                        crate::listener::start_service(serve(
                             listener,
-                            live().access,
+                            super::KeepAlive::new(settings),
                             active.config.clone(),
                             auth.clone(),
                             live.clone(),
@@ -643,13 +767,13 @@ impl ProxyListeners {
                         let listener = match mkcp::Listener::bind(socket, options.clone()) {
                             Ok(listener) => listener,
                             Err(error) => {
-                                eprintln!("Listener {} listen err: {error}", base.name);
+                                report(&base.name, &error)?;
                                 continue;
                             }
                         };
                         let (close, closing) = oneshot::channel();
                         stop = Some(close);
-                        tokio::spawn(serve_mkcp(
+                        crate::listener::start_service(serve_mkcp(
                             listener,
                             active.config.clone(),
                             auth.clone(),
@@ -666,10 +790,10 @@ impl ProxyListeners {
                         let service = service.clone();
                         let live = live.clone();
                         let name = base.name.clone();
-                        tokio::spawn(async move {
+                        crate::listener::start_service(async move {
                             let tunnel = move || live().tunnel;
                             if let Err(error) = service.serve_udp(socket, tunnel, closing).await {
-                                eprintln!("Listener {name} receive err: {error}");
+                                daemon_error!("Listener {name} receive err: {error}");
                             }
                         })
                     }
@@ -682,7 +806,7 @@ impl ProxyListeners {
                                 task
                             }
                             Err(error) => {
-                                eprintln!("Listener {} listen err: {error}", base.name);
+                                report(&base.name, &error)?;
                                 continue;
                             }
                         }
@@ -700,7 +824,7 @@ impl ProxyListeners {
                                 task
                             }
                             Err(error) => {
-                                eprintln!("Listener {} listen err: {error}", base.name);
+                                report(&base.name, &error)?;
                                 continue;
                             }
                         }
@@ -712,7 +836,7 @@ impl ProxyListeners {
                                 task
                             }
                             Err(error) => {
-                                eprintln!("Listener {} listen err: {error}", base.name);
+                                report(&base.name, &error)?;
                                 continue;
                             }
                         }
@@ -733,7 +857,7 @@ impl ProxyListeners {
                                 task
                             }
                             Err(error) => {
-                                eprintln!("Listener {} listen err: {error}", base.name);
+                                report(&base.name, &error)?;
                                 continue;
                             }
                         }
@@ -758,7 +882,7 @@ impl ProxyListeners {
                                 task
                             }
                             Err(error) => {
-                                eprintln!("Listener {} listen err: {error}", base.name);
+                                report(&base.name, &error)?;
                                 continue;
                             }
                         }
@@ -768,17 +892,32 @@ impl ProxyListeners {
                         let udp_sessions = udp_sessions.clone();
                         let live = live.clone();
                         let auth = auth.clone();
-                        tokio::spawn(async move {
+                        crate::listener::start_service(async move {
                             let route = route(&config);
                             let tunnel = || live().tunnel;
                             let result = match auth {
                                 Authentication::Shadowsocks(service, sessions) => {
                                     service.serve_udp(socket, route, sessions, tunnel).await
                                 }
+                                Authentication::Global if crate::listener::managed() => {
+                                    udp_sessions
+                                        .serve_routed(
+                                            socket,
+                                            |peer| {
+                                                let current = live();
+                                                current.access.accepts(peer.ip()).then(|| {
+                                                    (route.name.to_owned(), current.tunnel)
+                                                })
+                                            },
+                                            route.rule,
+                                            route.proxy,
+                                        )
+                                        .await
+                                }
                                 _ => udp_sessions.serve_named(socket, route, tunnel).await,
                             };
                             if let Err(error) = result {
-                                eprintln!("Listener {} receive err: {error}", route.name);
+                                daemon_error!("Listener {} receive err: {error}", route.name);
                             }
                         })
                     }
@@ -786,6 +925,12 @@ impl ProxyListeners {
                 active
                     .tasks
                     .insert((port, transport), ListenerTask { task, stop });
+            }
+            if active.tasks.is_empty() && logs.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "listener has no active transport",
+                ));
             }
             if active.tasks.is_empty() && !transports.is_empty() {
                 let name = base.name.clone();
@@ -834,6 +979,7 @@ impl ProxyListeners {
         for (_, mut previous) in self.forwards.extract_if(|name, _| !desired.contains(name)) {
             previous.close().await;
         }
+        Ok(())
     }
 }
 
@@ -997,7 +1143,7 @@ async fn next_connection(
                 }
             }
             Err(error) => {
-                eprintln!("Listener {name} accept err: {error}");
+                daemon_error!("Listener {name} accept err: {error}");
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
@@ -1013,7 +1159,7 @@ async fn serve_global_shadowsocks_tcp(
         let (stream, peer, local) = next_connection(&listener, GLOBAL_SS_NAME).await;
         let service = service.clone();
         let tunnel = live().tunnel;
-        tokio::spawn(async move {
+        crate::listener::accept(&tunnel.clone(), InboundType::Shadowsocks, async move {
             let connection = ProxyConnection::new(peer, local, None);
             let _ = service
                 .handle_tcp(stream, connection, GLOBAL_SS_NAME.into(), tunnel, "")
@@ -1027,7 +1173,7 @@ async fn serve_global_vmess(listener: TcpListener, service: Arc<VmessService>, l
         let (stream, peer, local) = next_connection(&listener, GLOBAL_VMESS_NAME).await;
         let service = service.clone();
         let tunnel = live().tunnel;
-        tokio::spawn(async move {
+        crate::listener::accept(&tunnel.clone(), InboundType::Vmess, async move {
             let connection = ProxyConnection::new(peer, local, None);
             let _ = service
                 .handle_tcp(stream, connection, GLOBAL_VMESS_NAME.into(), tunnel)
@@ -1038,7 +1184,7 @@ async fn serve_global_vmess(listener: TcpListener, service: Arc<VmessService>, l
 
 async fn serve(
     listener: TcpListener,
-    listener_config: Arc<super::Access>,
+    listener_config: super::KeepAlive,
     config: Arc<NamedProxyConfig>,
     auth: Authentication,
     live: Live,
@@ -1072,7 +1218,7 @@ async fn serve(
                 }
                 if let Authentication::Sudoku(service) = &auth {
                     let (config, service, live) = (config.clone(), service.clone(), live.clone());
-                    tokio::spawn(async move {
+                    crate::listener::accept(&current.tunnel, InboundType::Sudoku, async move {
                         let socket = config
                             .mux
                             .brutal
@@ -1086,6 +1232,7 @@ async fn serve(
                 let (config, auth, tls) = (config.clone(), auth.clone(), tls.clone());
                 let live = live.clone();
                 let listener_shutdown = listener_shutdown.clone();
+                let admission = current.tunnel.clone();
                 let connection = async move {
                     let socket = config
                         .mux
@@ -1128,10 +1275,10 @@ async fn serve(
                         .await,
                     }
                 };
-                if managed {
+                if managed && !crate::listener::managed() {
                     connections.spawn(connection);
                 } else {
-                    tokio::spawn(connection);
+                    crate::listener::accept(&admission, InboundType::Http, connection);
                 }
             }
             _ = connections.join_next(), if !connections.is_empty() => {}

@@ -25,7 +25,8 @@ pub(super) fn spawn(
         config.users.as_deref().unwrap_or_default(),
     )?;
     let (stop, closing) = oneshot::channel();
-    let task = tokio::spawn(serve(server, fallback, local, config, live, closing));
+    let task =
+        crate::listener::start_service(serve(server, fallback, local, config, live, closing));
     Ok((task, stop))
 }
 

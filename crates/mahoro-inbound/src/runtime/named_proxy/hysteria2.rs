@@ -113,11 +113,11 @@ pub(super) fn spawn(
         (Server::bind(socket, tls, server_options, users)?, None)
     };
     let (stop, closing) = oneshot::channel();
-    let task = tokio::spawn(async move {
+    let task = crate::listener::start_service(async move {
         let _reload = reload;
         let realm = realm.map(|(listener, reload)| {
             let (stop, closing) = oneshot::channel();
-            let task = tokio::spawn(async move {
+            let task = crate::listener::start_service(async move {
                 let _reload = reload;
                 listener.run(closing).await;
             });

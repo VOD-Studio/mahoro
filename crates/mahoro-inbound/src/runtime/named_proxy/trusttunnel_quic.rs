@@ -48,7 +48,7 @@ pub(super) fn spawn(
     let local = socket.local_addr()?;
     let listener = QuicListener::bind(socket, security.config.clone(), congestion)?;
     let (stop, mut closing) = oneshot::channel();
-    let task = tokio::spawn(async move {
+    let task = crate::listener::start_service(async move {
         let _security = security;
         let mut sessions = JoinSet::new();
         loop {

@@ -16,6 +16,8 @@ pub mod reality;
 pub mod realm;
 pub mod restls;
 pub mod runtime;
+#[cfg(feature = "embed")]
+pub use runtime::embed;
 pub mod shadow_tls;
 pub mod shadowquic;
 pub mod shadowsocks;

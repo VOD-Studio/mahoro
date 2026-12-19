@@ -33,6 +33,7 @@ impl Drop for Service {
 
 pub(super) async fn serve(
     listener: TcpListener,
+    live: super::Live,
     realm: Arc<RealmServer>,
     name: String,
     acceptor: Option<Acceptor>,
@@ -44,7 +45,7 @@ pub(super) async fn serve(
             (stream, peer, _) = next_connection(&listener, &name) => {
                 let (realm, acceptor) = (realm.clone(), acceptor.clone());
                 // Accepted HTTP connections can continue using the previous service after rebind.
-                tokio::spawn(async move {
+                crate::listener::accept(&live().tunnel, mahoro_common::metadata::InboundType::Http, async move {
                     let handshake_timeout = Duration::from_secs(10);
                     match acceptor {
                         Some(Acceptor::Rustls(config)) => {
