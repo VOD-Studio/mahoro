@@ -1221,7 +1221,13 @@ pub trait ProxyAdapter: Send + Sync {
         None
     }
 
-    /// Selects a member by name (only supported by `Selector` groups).
+    /// 在转发前恢复配置保存的名称。允许提供方尚未加载，不触发测速或持久化。
+    #[cfg(feature = "embed")]
+    fn restore_selection(&self, _target: &str) -> Result<(), String> {
+        Err("proxy does not support restoring selections".to_owned())
+    }
+
+    /// 手动切换需校验当前成员；自动组用空名称解除固定。
     fn select(&self, _name: &str) -> Result<(), String> {
         Err(format!(
             "proxy `{}` ({}) does not support manual selection",

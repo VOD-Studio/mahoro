@@ -299,6 +299,14 @@ impl SelectorGroup {
         }
     }
 
+    fn set_name(&self, target: &str) -> Result<(), String> {
+        *self
+            .selected
+            .write()
+            .map_err(|_| "selection lock poisoned")? = target.to_owned();
+        Ok(())
+    }
+
     fn current(&self) -> Arc<dyn ProxyAdapter> {
         let members = self.proxies.members();
         let selected = self
@@ -403,11 +411,11 @@ impl ProxyAdapter for SelectorGroup {
                 self.name
             ));
         }
-        *self
-            .selected
-            .write()
-            .map_err(|_| "selection lock poisoned")? = target.to_owned();
-        Ok(())
+        self.set_name(target)
+    }
+    #[cfg(feature = "embed")]
+    fn restore_selection(&self, target: &str) -> Result<(), String> {
+        self.set_name(target)
     }
     fn info(&self) -> ProxyInfo {
         let mut info = ProxyInfo {
@@ -524,6 +532,16 @@ impl UrlTestGroup {
             .cached_at = None;
         self.current();
         results
+    }
+
+    fn set_name(&self, target: &str) -> Result<(), String> {
+        let mut selection = self
+            .selection
+            .lock()
+            .map_err(|_| "selection lock poisoned")?;
+        selection.fixed = (!target.is_empty()).then(|| target.to_owned());
+        selection.cached_at = None;
+        Ok(())
     }
 
     fn current(&self) -> Arc<dyn ProxyAdapter> {
@@ -683,13 +701,12 @@ impl ProxyAdapter for UrlTestGroup {
         {
             return Err("proxy not exist".to_owned());
         }
-        let mut selection = self
-            .selection
-            .lock()
-            .map_err(|_| "selection lock poisoned")?;
-        selection.fixed = (!target.is_empty()).then(|| target.to_owned());
-        selection.cached_at = None;
-        Ok(())
+        self.set_name(target)
+    }
+
+    #[cfg(feature = "embed")]
+    fn restore_selection(&self, target: &str) -> Result<(), String> {
+        self.set_name(target)
     }
 
     fn fixed(&self) -> Option<String> {
@@ -791,6 +808,12 @@ impl FallbackGroup {
         members[0].clone()
     }
 
+    fn set_name(&self, target: &str) -> Result<(), String> {
+        *self.fixed.write().map_err(|_| "selection lock poisoned")? =
+            (!target.is_empty()).then(|| target.to_owned());
+        Ok(())
+    }
+
     fn set_selection(&self, target: &str) -> Result<Option<Arc<dyn ProxyAdapter>>, String> {
         let selected = if target.is_empty() {
             None
@@ -804,8 +827,7 @@ impl FallbackGroup {
                     .ok_or_else(|| "proxy not exist".to_owned())?,
             )
         };
-        *self.fixed.write().map_err(|_| "selection lock poisoned")? =
-            selected.as_ref().map(|proxy| proxy.name().to_owned());
+        self.set_name(target)?;
         Ok(selected)
     }
 }
@@ -890,6 +912,11 @@ impl ProxyAdapter for FallbackGroup {
     }
     fn select(&self, target: &str) -> Result<(), String> {
         self.set_selection(target).map(|_| ())
+    }
+
+    #[cfg(feature = "embed")]
+    fn restore_selection(&self, target: &str) -> Result<(), String> {
+        self.set_name(target)
     }
 
     fn select_with_probe(
@@ -1331,6 +1358,9 @@ impl PlannedGroup {
         })
     }
 }
+
+#[cfg(all(test, feature = "embed"))]
+mod embed_tests;
 
 #[cfg(test)]
 mod tests {
