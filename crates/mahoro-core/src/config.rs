@@ -1000,6 +1000,16 @@ pub struct RawClashForAndroid {
     pub append_system_dns: bool,
 }
 
+/// 只解析入口配置，供宿主在不重建出站、规则和 DNS 的情况下重开监听器。
+#[derive(Debug)]
+pub struct ListenerConfig {
+    pub tunnels: Vec<TunnelConfig>,
+    pub named_tunnels: Vec<NamedTunnelConfig>,
+    pub named_tun: Vec<NamedTunConfig>,
+    pub named_transparent: Vec<NamedTransparentConfig>,
+    pub named_proxy: Vec<NamedProxyConfig>,
+}
+
 /// Parsed and validated configuration artifact produced by [`parse_and_validate`].
 #[derive(Debug)]
 pub struct ValidatedConfig {
@@ -1193,6 +1203,91 @@ fn validate_proxies(
     Ok((adapters, groups))
 }
 
+impl RawConfig {
+    pub fn parse_listeners(&self) -> Result<ListenerConfig, ConfigError> {
+        let tunnels = self
+            .tunnels
+            .iter()
+            .map(RawTunnel::parse)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut named_tunnels = Vec::new();
+        let mut named_tun = Vec::new();
+        let mut named_transparent = Vec::new();
+        let mut named_proxy = Vec::new();
+        let mut listener_names = HashSet::new();
+        for (index, map) in self.listeners.iter().enumerate() {
+            let name = match map.get("type") {
+                Some(DynValue::String(kind)) if kind == "tunnel" => {
+                    named_tunnels.push(NamedTunnelConfig::parse(index, map)?);
+                    &named_tunnels.last().expect("appended named tunnel").name
+                }
+                Some(DynValue::String(kind)) if kind == "tun" => {
+                    named_tun.push(NamedTunConfig::parse(index, map)?);
+                    &named_tun.last().expect("appended named TUN").listener.name
+                }
+                Some(DynValue::String(kind)) if matches!(kind.as_str(), "redir" | "tproxy") => {
+                    named_transparent.push(NamedTransparentConfig::parse(index, map, kind)?);
+                    &named_transparent
+                        .last()
+                        .expect("appended named transparent listener")
+                        .listener
+                        .name
+                }
+                Some(DynValue::String(kind))
+                    if matches!(
+                        kind.as_str(),
+                        "http"
+                            | "socks"
+                            | "mixed"
+                            | "trojan"
+                            | "anytls"
+                            | "shadowsocks"
+                            | "snell"
+                            | "mieru"
+                            | "sudoku"
+                            | "shadowquic"
+                            | "hysteria2"
+                            | "hysteria2-realm"
+                            | "tuic"
+                            | "trusttunnel"
+                            | "vless"
+                            | "vmess"
+                    ) =>
+                {
+                    named_proxy.push(NamedProxyConfig::parse(index, map, kind)?);
+                    &named_proxy
+                        .last()
+                        .expect("appended named proxy listener")
+                        .listener
+                        .name
+                }
+                Some(DynValue::String(kind)) => {
+                    return Err(ConfigError::ReferenceDiagnostic(format!(
+                        "listener {index}: unsupport proxy type: {kind}"
+                    )));
+                }
+                _ => {
+                    return Err(ConfigError::ReferenceDiagnostic(format!(
+                        "listener {index}: missing type"
+                    )));
+                }
+            };
+            if !listener_names.insert(name.clone()) {
+                return Err(ConfigError::ReferenceDiagnostic(format!(
+                    "listener {name} is the duplicate name"
+                )));
+            }
+        }
+        Ok(ListenerConfig {
+            tunnels,
+            named_tunnels,
+            named_tun,
+            named_transparent,
+            named_proxy,
+        })
+    }
+}
+
 pub(crate) enum ParseStage<'a> {
     Start,
     Proxies(&'a RawConfig, &'a GroupPlan),
@@ -1208,79 +1303,13 @@ pub(crate) fn parse_with_home(
     stage(ParseStage::Start)?;
     let (adapters, proxy_groups) = validate_proxies(&mut raw, home)?;
     stage(ParseStage::Proxies(&raw, &proxy_groups))?;
-    let tunnels = raw
-        .tunnels
-        .iter()
-        .map(RawTunnel::parse)
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut named_tunnels = Vec::new();
-    let mut named_tun = Vec::new();
-    let mut named_transparent = Vec::new();
-    let mut named_proxy = Vec::new();
-    let mut listener_names = HashSet::new();
-    for (index, map) in raw.listeners.iter().enumerate() {
-        let name = match map.get("type") {
-            Some(DynValue::String(kind)) if kind == "tunnel" => {
-                named_tunnels.push(NamedTunnelConfig::parse(index, map)?);
-                &named_tunnels.last().expect("appended named tunnel").name
-            }
-            Some(DynValue::String(kind)) if kind == "tun" => {
-                named_tun.push(NamedTunConfig::parse(index, map)?);
-                &named_tun.last().expect("appended named TUN").listener.name
-            }
-            Some(DynValue::String(kind)) if matches!(kind.as_str(), "redir" | "tproxy") => {
-                named_transparent.push(NamedTransparentConfig::parse(index, map, kind)?);
-                &named_transparent
-                    .last()
-                    .expect("appended named transparent listener")
-                    .listener
-                    .name
-            }
-            Some(DynValue::String(kind))
-                if matches!(
-                    kind.as_str(),
-                    "http"
-                        | "socks"
-                        | "mixed"
-                        | "trojan"
-                        | "anytls"
-                        | "shadowsocks"
-                        | "snell"
-                        | "mieru"
-                        | "sudoku"
-                        | "shadowquic"
-                        | "hysteria2"
-                        | "hysteria2-realm"
-                        | "tuic"
-                        | "trusttunnel"
-                        | "vless"
-                        | "vmess"
-                ) =>
-            {
-                named_proxy.push(NamedProxyConfig::parse(index, map, kind)?);
-                &named_proxy
-                    .last()
-                    .expect("appended named proxy listener")
-                    .listener
-                    .name
-            }
-            Some(DynValue::String(kind)) => {
-                return Err(ConfigError::ReferenceDiagnostic(format!(
-                    "listener {index}: unsupport proxy type: {kind}"
-                )));
-            }
-            _ => {
-                return Err(ConfigError::ReferenceDiagnostic(format!(
-                    "listener {index}: missing type"
-                )));
-            }
-        };
-        if !listener_names.insert(name.clone()) {
-            return Err(ConfigError::ReferenceDiagnostic(format!(
-                "listener {name} is the duplicate name"
-            )));
-        }
-    }
+    let ListenerConfig {
+        tunnels,
+        named_tunnels,
+        named_tun,
+        named_transparent,
+        named_proxy,
+    } = raw.parse_listeners()?;
 
     stage(ParseStage::Rules(&raw))?;
     provider_fields::rules(&raw).map_err(ConfigError::ReferenceDiagnostic)?;
