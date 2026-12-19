@@ -170,6 +170,8 @@ pub struct Tunnel {
     previous_providers: Weak<ProviderRuntime>,
     #[cfg(feature = "embed")]
     rule_load_order: Vec<usize>,
+    #[cfg(feature = "embed")]
+    dns_rule_providers: std::collections::HashSet<String>,
     pub(crate) provider_http: HttpSettings,
     proxy_providers: Arc<ProxyProviders>,
     proxy_dialer: Arc<RuntimeProxyDialer>,
@@ -282,6 +284,8 @@ impl Tunnel {
             previous_providers: Weak::new(),
             #[cfg(feature = "embed")]
             rule_load_order: Vec::new(),
+            #[cfg(feature = "embed")]
+            dns_rule_providers: Default::default(),
             provider_http: HttpSettings::default(),
             proxy_providers: providers.clone(),
             proxy_dialer: Arc::new(RuntimeProxyDialer {
@@ -627,8 +631,12 @@ impl Tunnel {
             if let Some((previous, _)) = previous {
                 tunnel.previous_providers = Arc::downgrade(&previous.provider_tasks);
             }
-            tunnel.rule_load_order =
-                providers::rule_load_order(raw, &tunnel.rule_providers, &rules);
+            tunnel.dns_rule_providers = crate::dns_config::dns_rule_providers(&raw.dns);
+            tunnel.rule_load_order = providers::rule_load_order(
+                &tunnel.dns_rule_providers,
+                &tunnel.rule_providers,
+                &rules,
+            );
         }
         tunnel.sub_rules = sub_rules.cloned().unwrap_or_default();
         tunnel.enrollment_routes = validated

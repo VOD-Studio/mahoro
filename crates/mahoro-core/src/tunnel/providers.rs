@@ -13,7 +13,7 @@ const REMOTE_LIMIT: usize = if cfg!(feature = "embed") && PROVIDER_LOAD_CONCURRE
 
 #[cfg(feature = "embed")]
 pub(super) fn rule_load_order(
-    raw: &crate::config::RawConfig,
+    dns: &std::collections::HashSet<String>,
     providers: &crate::rule_provider::RuleProviders,
     rules: &[mahoro_rules::rule::RuleRef],
 ) -> Vec<usize> {
@@ -27,10 +27,9 @@ pub(super) fn rule_load_order(
     if pending.len() < 2 {
         return pending;
     }
-    let dns = crate::dns_config::dns_rule_providers(&raw.dns);
     let mut order = vec![usize::MAX; providers.len()];
     for name in dns {
-        if let Some(index) = providers.get_index_of(&name) {
+        if let Some(index) = providers.get_index_of(name) {
             order[index] = 0;
         }
     }
@@ -96,7 +95,13 @@ impl Tunnel {
             async move {
                 let (name, provider) = tunnel.rule_providers.get_index(index).unwrap();
                 #[cfg(feature = "embed")]
-                provider.bind_updates(&tunnel.rule_provider_updates);
+                provider.bind_updates(
+                    &tunnel.rule_provider_updates,
+                    tunnel
+                        .dns_rule_providers
+                        .contains(name)
+                        .then_some(&tunnel.resolver),
+                );
                 if let Err(error) = provider.initialize_local().await {
                     eprintln!("initialize rule provider {name}: {error}");
                 }

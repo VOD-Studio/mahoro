@@ -38,7 +38,13 @@ pub struct RuleProvider {
     payload: Vec<String>,
     geo: Option<Arc<GeoRuntime>>,
     state: RwLock<ProviderState>,
-    updates: RwLock<watch::Sender<()>>,
+    updates: RwLock<Updates>,
+}
+
+struct Updates {
+    sender: watch::Sender<()>,
+    #[cfg(feature = "embed")]
+    resolver: std::sync::Weak<mahoro_dns::resolver::DnsResolver>,
 }
 
 enum Source {
@@ -127,7 +133,11 @@ impl RuleProvider {
             bundle,
             payload,
             geo: (behavior == RuleBehavior::Classical).then_some(geo),
-            updates: RwLock::new(updates),
+            updates: RwLock::new(Updates {
+                sender: updates,
+                #[cfg(feature = "embed")]
+                resolver: std::sync::Weak::new(),
+            }),
             update_lock: tokio::sync::Mutex::new(()),
             state: RwLock::new(ProviderState {
                 rules: Arc::new(rules),
@@ -278,14 +288,19 @@ impl RuleProvider {
     }
 
     #[cfg(feature = "embed")]
-    pub(crate) fn bind_updates(&self, updates: &watch::Sender<()>) {
+    pub(crate) fn bind_updates(
+        &self,
+        updates: &watch::Sender<()>,
+        resolver: Option<&Arc<mahoro_dns::resolver::DnsResolver>>,
+    ) {
         let mut current = self
             .updates
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !current.same_channel(updates) {
-            *current = updates.clone();
+        if !current.sender.same_channel(updates) {
+            current.sender = updates.clone();
         }
+        current.resolver = resolver.map(Arc::downgrade).unwrap_or_default();
     }
 
     async fn update_local(&self) -> Result<bool, String> {
@@ -408,10 +423,16 @@ impl RuleProvider {
             hash: Some(hash),
             updated_at: modified.unwrap_or_else(|| Local::now().fixed_offset()),
         };
-        self.updates
+        let updates = self
+            .updates
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .send_replace(());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // 复用的规则集在激活时换绑；新内容可见后、通知订阅者前清回答，不回收 FakeIP 租约。
+        #[cfg(feature = "embed")]
+        if let Some(resolver) = updates.resolver.upgrade() {
+            resolver.flush_cache();
+        }
+        updates.sender.send_replace(());
         Ok(())
     }
 

@@ -96,6 +96,67 @@ rules: ['RULE-SET,domains,REJECT', 'RULE-SET,ips,REJECT,no-resolve', 'MATCH,DIRE
     next.shutdown_providers().await;
 }
 
+#[tokio::test]
+async fn only_changed_dns_dependencies_invalidate_answers() {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = dns.local_addr().unwrap();
+        let yaml = format!(
+            "find-process-mode: 'off'
+dns:
+  enable: true
+  ipv6: false
+  nameserver: ['{addr}']
+  nameserver-policy: {{'rule-set:policy': '{addr}'}}
+rule-providers:
+  policy: {{type: file, path: policy, behavior: domain, format: text}}
+  unrelated: {{type: file, path: unrelated, behavior: domain, format: text}}
+rules: ['MATCH,DIRECT']"
+        );
+        for name in ["policy", "unrelated"] {
+            fs::write(home.join(name), "+.one.test\n").unwrap();
+        }
+        let profile = parse_and_validate_at(yaml.as_bytes(), home).unwrap();
+        let tunnel =
+            Tunnel::from_validated_config_at(&profile, None, ConnectionManager::new(), home)
+                .unwrap();
+        tunnel.initialize_providers().await;
+        let server = tokio::spawn(async move {
+            let mut bytes = [0; 1024];
+            for answer in [1, 2] {
+                let (_, peer) = dns.recv_from(&mut bytes).await.unwrap();
+                let end = 12 + bytes[12..].iter().position(|&b| b == 0).unwrap() + 5;
+                bytes[2..12].copy_from_slice(&[129, 128, 0, 1, 0, 1, 0, 0, 0, 0]);
+                bytes[end..end + 16]
+                    .copy_from_slice(&[192, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, answer]);
+                dns.send_to(&bytes[..end + 16], peer).await.unwrap();
+            }
+        });
+        let resolve = || tunnel.resolver().resolve_real_ip("one.test");
+        let first = resolve().await.unwrap().ips;
+        assert!(
+            tunnel.rule_providers()["unrelated"]
+                .replace_from_bytes(b"+.two.test\n".to_vec())
+                .await
+                .unwrap()
+        );
+        assert_eq!(resolve().await.unwrap().ips, first);
+        assert!(
+            tunnel.rule_providers()["policy"]
+                .replace_from_bytes(b"+.two.test\n".to_vec())
+                .await
+                .unwrap()
+        );
+        assert_ne!(resolve().await.unwrap().ips, first);
+        server.await.unwrap();
+        tunnel.shutdown_providers().await;
+    })
+    .await
+    .unwrap();
+}
+
 async fn request(listener: &TcpListener) -> (String, TcpStream) {
     let mut stream = BufReader::new(listener.accept().await.unwrap().0);
     let mut headers = String::new();
