@@ -146,7 +146,7 @@ fn nullable<T: serde::Serialize>(items: &[T]) -> Option<&[T]> {
 }
 
 pub async fn get(State(state): State<Controller>) -> Json<Value> {
-    let cfg = state.runtime.current().raw;
+    let (cfg, ports) = state.runtime.listener_snapshot();
     let ss_config = state.runtime.shadowsocks_listener_config().await;
     let vmess_config = state.runtime.vmess_listener_config().await;
     let tuic_server = state
@@ -171,8 +171,8 @@ pub async fn get(State(state): State<Controller>) -> Json<Value> {
         |active| active.controller_json(),
     );
     Json(json!({
-        "port": cfg.port, "socks-port": cfg.socks_port, "mixed-port": cfg.mixed_port,
-        "redir-port": cfg.redir_port, "tproxy-port": cfg.tproxy_port,
+        "port": ports.http, "socks-port": ports.socks, "mixed-port": ports.mixed,
+        "redir-port": ports.redir, "tproxy-port": ports.tproxy,
         "tun": tun_config,
         "tuic-server": tuic_server,
         "ss-config": ss_config, "vmess-config": vmess_config,

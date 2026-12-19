@@ -47,6 +47,28 @@ pub struct RunningConfig {
     pub tunnel: Arc<Tunnel>,
 }
 
+/// `/configs` 的入站端口；宿主可保留配置而暂不监听，未开放的端口为零。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ListenerPorts {
+    pub http: isize,
+    pub socks: isize,
+    pub mixed: isize,
+    pub redir: isize,
+    pub tproxy: isize,
+}
+
+impl From<&RawConfig> for ListenerPorts {
+    fn from(raw: &RawConfig) -> Self {
+        Self {
+            http: raw.port,
+            socks: raw.socks_port,
+            mixed: raw.mixed_port,
+            redir: raw.redir_port,
+            tproxy: raw.tproxy_port,
+        }
+    }
+}
+
 /// The configuration and addresses installed for the running TUN listener.
 pub struct RunningTunConfig {
     pub raw: RawTun,
@@ -65,6 +87,12 @@ impl RunningTunConfig {
 pub trait ConfigRuntime: Send + Sync {
     fn current(&self) -> RunningConfig;
     fn apply(&self, change: ConfigChange) -> BoxFuture<'_, Result<(), String>>;
+    /// 从同一代次读取配置和实际端口，避免热切换时拼出不存在的监听组合。
+    fn listener_snapshot(&self) -> (Arc<RawConfig>, ListenerPorts) {
+        let raw = self.current().raw;
+        let ports = ListenerPorts::from(raw.as_ref());
+        (raw, ports)
+    }
     fn shadowsocks_listener_config(&self) -> BoxFuture<'_, String> {
         Box::pin(async { self.current().raw.ss_config.clone() })
     }
@@ -989,6 +1017,44 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), status);
         }
+    }
+
+    #[tokio::test]
+    async fn configs_reports_bound_ports_without_rewriting_the_profile() {
+        struct Host(RunningConfig);
+        impl ConfigRuntime for Host {
+            fn current(&self) -> RunningConfig {
+                self.0.clone()
+            }
+
+            fn apply(&self, _: ConfigChange) -> BoxFuture<'_, Result<(), String>> {
+                unreachable!()
+            }
+
+            fn listener_snapshot(&self) -> (Arc<RawConfig>, ListenerPorts) {
+                let mut ports = ListenerPorts::from(self.0.raw.as_ref());
+                ports.mixed = 0;
+                (self.0.raw.clone(), ports)
+            }
+        }
+        let raw = RawConfig {
+            mixed_port: 7890,
+            port: 7891,
+            ..RawConfig::default()
+        };
+        let tunnel = Tunnel::from_raw_config(&raw, None).unwrap();
+        let running = RunningConfig {
+            raw: Arc::new(raw),
+            tunnel,
+        };
+        let default = TestRuntime(running.clone());
+        assert_eq!(default.listener_snapshot().1.mixed, 7890);
+        let host = Arc::new(Host(running));
+        let controller = Controller::new(host.clone());
+        let Json(response) = configs::get(State(controller)).await;
+        assert_eq!(response["mixed-port"], 0);
+        assert_eq!(response["port"], 7891);
+        assert_eq!(host.current().raw.mixed_port, 7890);
     }
 
     #[tokio::test]
