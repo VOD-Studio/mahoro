@@ -31,11 +31,13 @@ impl WindowsNetwork {
     /// Keep route ownership until the listener shuts down. If any later
     /// option fails the installed routes are removed before closing Wintun.
     pub fn install(self, tun: &TunDevice) -> io::Result<InstalledRoutes> {
+        let device = tun.device.as_ref().ok_or(io::ErrorKind::Unsupported)?;
+        let index = device.index();
         let luid = NET_LUID_LH {
-            Value: tun.device.luid(),
+            Value: device.luid(),
         };
         if self.ipv4 || self.ipv6 {
-            dns::configure(&luid, tun.device.index(), self.ipv4, self.ipv6, &self.dns)?;
+            dns::configure(&luid, index, self.ipv4, self.ipv6, &self.dns)?;
         }
         let mut installed = tun.install_routes(self.routes)?;
         if self.auto_route {
@@ -52,7 +54,7 @@ impl WindowsNetwork {
         }
         if self.auto_route && self.strict_route {
             installed.strict = Some(super::strict::StrictRoutes::install(
-                tun.device.index(),
+                index,
                 self.ipv4,
                 self.ipv6,
                 self.hijack_dns,
