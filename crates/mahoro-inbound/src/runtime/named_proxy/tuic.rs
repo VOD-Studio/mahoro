@@ -3,12 +3,12 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::{CurrentTunnel, ProxyRoute};
 use mahoro_core::config::{NamedProxyConfig, RawTls, RawTuicServer, tuic_server_options};
-use mahoro_inbound::{CurrentTunnel, ProxyRoute};
 use mahoro_transport::sing_mux::MuxOptions;
 use mahoro_transport::tuic::server::{Server, ServerOptions};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::super::{BoundListener, ListenerTransport, bind_endpoint, share_udp_port};
@@ -63,7 +63,7 @@ fn server_alpn(configured: &[String]) -> std::borrow::Cow<'_, [String]> {
 pub(super) fn spawn(
     socket: UdpSocket,
     config: Arc<NamedProxyConfig>,
-    live: watch::Receiver<Arc<Live>>,
+    live: Live,
     home: &Path,
 ) -> io::Result<(JoinHandle<()>, oneshot::Sender<()>)> {
     let options = config.tuic.as_ref().expect("TUIC listener options");
@@ -82,23 +82,18 @@ pub(super) fn spawn(
 }
 
 #[derive(Default)]
-pub(in crate::executor) struct GlobalTuic {
+pub struct GlobalTuic {
     desired: Option<RawTuicServer>,
     active: Option<RawTuicServer>,
     tasks: Vec<(JoinHandle<()>, oneshot::Sender<()>)>,
 }
 
 impl GlobalTuic {
-    pub(in crate::executor) fn controller_config(&self) -> Option<RawTuicServer> {
+    pub fn controller_config(&self) -> Option<RawTuicServer> {
         self.active.clone()
     }
 
-    pub(in crate::executor) async fn update(
-        &mut self,
-        config: &RawTuicServer,
-        live: watch::Receiver<Arc<Live>>,
-        home: &Path,
-    ) {
+    pub async fn update(&mut self, config: &RawTuicServer, live: Live, home: &Path) {
         if self.active.is_some() && self.desired.as_ref() == Some(config) {
             return;
         }
@@ -123,7 +118,7 @@ impl GlobalTuic {
     async fn start(
         &mut self,
         config: &RawTuicServer,
-        live: watch::Receiver<Arc<Live>>,
+        live: Live,
         home: &Path,
     ) -> Result<(), String> {
         let raw_tls = RawTls {
@@ -150,7 +145,7 @@ impl GlobalTuic {
             i64::from(config.max_udp_relay_packet_size),
         );
 
-        let listen_options = live.borrow().running.raw.tcp_listen_options();
+        let listen_options = live().access.options;
         let mut sockets = Vec::new();
         for address in config.listen.split(',') {
             let endpoint = if address.is_empty() { ":0" } else { address };
@@ -208,12 +203,12 @@ async fn serve(
     server: Server,
     local: SocketAddr,
     route: RouteSpec,
-    live: watch::Receiver<Arc<Live>>,
+    live: Live,
     mut closing: oneshot::Receiver<()>,
 ) {
     let mut tasks = JoinSet::new();
     let (sender, mut requests) = mpsc::channel(64);
-    let current_tunnel: CurrentTunnel = Arc::new(move || live.borrow().running.tunnel.clone());
+    let current_tunnel: CurrentTunnel = Arc::new(move || live().tunnel);
     loop {
         tokio::select! {
             biased;
@@ -229,7 +224,7 @@ async fn serve(
                 let tunnel = current_tunnel();
                 let current_tunnel = current_tunnel.clone();
                 tasks.spawn(async move {
-                    let _ = mahoro_inbound::tuic::handle_request(
+                    let _ = crate::tuic::handle_request(
                         request,
                         local,
                         route.as_route(),

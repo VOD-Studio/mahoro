@@ -4,9 +4,9 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::ProxyConnection;
+use crate::shadowsocks::ShadowsocksService;
 use mahoro_core::config::{KcptunServerOptions, NamedProxyConfig};
-use mahoro_inbound::ProxyConnection;
-use mahoro_inbound::shadowsocks::ShadowsocksService;
 use mahoro_kcptun::carrier::PacketSession;
 use mahoro_kcptun::packet::PacketEnvelope;
 use mahoro_kcptun::udp::{KcpListener, UdpStreamOptions};
@@ -27,7 +27,7 @@ pub(super) fn spawn(
     options: KcptunServerOptions,
     service: Arc<ShadowsocksService>,
     config: Arc<NamedProxyConfig>,
-    live: watch::Receiver<Arc<Live>>,
+    live: Live,
 ) -> io::Result<(JoinHandle<()>, oneshot::Sender<()>)> {
     let KcptunServerOptions {
         key,
@@ -73,7 +73,7 @@ async fn serve(
     smux: KcptunOptions,
     service: Arc<ShadowsocksService>,
     config: Arc<NamedProxyConfig>,
-    live: watch::Receiver<Arc<Live>>,
+    live: Live,
     mut stop: oneshot::Receiver<()>,
 ) {
     let mut connections = JoinSet::new();
@@ -116,7 +116,7 @@ async fn serve_carrier(
     connection: ProxyConnection,
     service: Arc<ShadowsocksService>,
     config: Arc<NamedProxyConfig>,
-    live: watch::Receiver<Arc<Live>>,
+    live: Live,
 ) {
     let (_stop_children, stopping) = watch::channel(());
     let _ = smux::serve_with_options(stream, options, move |child| {
@@ -124,7 +124,7 @@ async fn serve_carrier(
         let connection = connection.clone();
         let service = service.clone();
         let config = config.clone();
-        let tunnel = live.borrow().running.tunnel.clone();
+        let tunnel = live().tunnel;
         async move {
             tokio::select! {
                 _ = stopping.changed() => {},

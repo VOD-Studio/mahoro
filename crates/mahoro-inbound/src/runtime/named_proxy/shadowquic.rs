@@ -2,12 +2,12 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use crate::{CurrentTunnel, ProxyConnection, shadowquic};
 use mahoro_core::config::{NamedProxyConfig, split_tunnel_address};
-use mahoro_inbound::{CurrentTunnel, ProxyConnection, shadowquic};
 use mahoro_transport::shadowquic::{FallbackFlow, Server, ServerOptions};
 use mahoro_transport::socks5::SocksAddr;
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::{Live, route};
@@ -16,7 +16,7 @@ pub(super) fn spawn(
     socket: UdpSocket,
     options: &ServerOptions,
     config: Arc<NamedProxyConfig>,
-    live: watch::Receiver<Arc<Live>>,
+    live: Live,
 ) -> io::Result<(JoinHandle<()>, oneshot::Sender<()>)> {
     let local = socket.local_addr()?;
     let (server, fallback) = Server::bind(
@@ -34,7 +34,7 @@ async fn serve(
     mut fallback: mpsc::Receiver<FallbackFlow>,
     local: SocketAddr,
     config: Arc<NamedProxyConfig>,
-    live: watch::Receiver<Arc<Live>>,
+    live: Live,
     mut closing: oneshot::Receiver<()>,
 ) {
     let options = config
@@ -56,7 +56,7 @@ async fn serve(
                 let Some(incoming) = incoming else { break };
                 let config = config.clone();
                 let live = live.clone();
-                let current_tunnel: CurrentTunnel = Arc::new(move || live.borrow().running.tunnel.clone());
+                let current_tunnel: CurrentTunnel = Arc::new(move || live().tunnel);
                 tasks.spawn(async move {
                     let Some((session, user)) = incoming.authenticate().await else { return };
                     let mut streams = JoinSet::new();
@@ -89,7 +89,7 @@ async fn serve(
                 if let Some(target) = &target {
                     let config = config.clone();
                     let target = target.clone();
-                    let tunnel = live.borrow().running.tunnel.clone();
+                    let tunnel = live().tunnel;
                     tasks.spawn(async move {
                         let options = config.shadowquic.as_ref().expect("ShadowQUIC listener options");
                         let _ = shadowquic::forward_fallback(flow, target, &options.proxy, tunnel).await;

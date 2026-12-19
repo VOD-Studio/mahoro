@@ -5,13 +5,13 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use crate::jls::JlsService;
+use crate::reality::RealityService;
+use crate::restls::RestlsService;
 use axum_server::tls_rustls::RustlsConfig;
 use mahoro_core::config::{
     Hysteria2RealmOptions, JlsListener, RawTls, RealityListener, RestlsListener, TlsMirrorListener,
 };
-use mahoro_inbound::jls::JlsService;
-use mahoro_inbound::reality::RealityService;
-use mahoro_inbound::restls::RestlsService;
 use mahoro_tls::ca::{ClientAuthMode, build_server_config_with_auth};
 use mahoro_tls::client::{TlsClient, TlsClientOptions};
 use mahoro_tls::quic;
@@ -19,7 +19,7 @@ use mahoro_transport::hysteria2::realm::enable_http_alpn;
 use quinn_jls::crypto::ServerConfig as QuicCryptoConfig;
 use quinn_jls::crypto::rustls::QuicServerConfig;
 
-use crate::executor::read_reload_path;
+use crate::tls_files::read_reload_path;
 use crate::tls_files::{CertificateReload, watched_path};
 
 type QuicTls = (Arc<dyn QuicCryptoConfig>, Option<CertificateReload>);
@@ -128,7 +128,7 @@ fn realm_identity(certificate: &Pem, key: &Pem, home: &Path) -> Result<(String, 
             } else {
                 "open"
             };
-            crate::config_path_error(operation, &resolved, &error).to_string()
+            crate::tls_files::config_path_error(operation, &resolved, &error).to_string()
         })
     };
     let invalid = |error: &str| {

@@ -15,8 +15,9 @@ mod flags;
 #[cfg(feature = "mitm")]
 mod mitm;
 mod ntp;
-mod tls_ech;
-mod tls_files;
+use mahoro_inbound::tls_files::config_path_error;
+pub use mahoro_inbound::tls_files::read_config_file;
+use mahoro_inbound::{tls_ech, tls_files};
 
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
@@ -337,25 +338,6 @@ pub fn resolve_config_path(cwd: &Path, path: &Path) -> PathBuf {
     mahoro_common::safe_path::clean_absolute(&path).unwrap_or(path)
 }
 
-/// Reads a configured YAML file, reporting its path when it contains no bytes.
-pub fn read_config_file(path: &Path) -> io::Result<Vec<u8>> {
-    let bytes = std::fs::read(path).map_err(|error| {
-        let operation = match error.kind() {
-            io::ErrorKind::NotFound => "stat",
-            io::ErrorKind::IsADirectory => "read",
-            _ => "open",
-        };
-        config_path_error(operation, path, &error)
-    })?;
-    if bytes.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            format!("configuration file {} is empty", path.display()),
-        ));
-    }
-    Ok(bytes)
-}
-
 /// Creates the data directory and the reference starter config if the file is absent.
 pub fn initialize_config_file(home: &Path, path: &Path) -> io::Result<()> {
     if home
@@ -406,24 +388,6 @@ pub fn initialize_config_file(home: &Path, path: &Path) -> io::Result<()> {
         )
     })?;
     file.write_all(b"mixed-port: 7890")
-}
-
-fn config_path_error(operation: &str, path: &Path, error: &io::Error) -> io::Error {
-    let rendered = error.to_string();
-    let mut description = rendered
-        .split(" (os error ")
-        .next()
-        .unwrap_or(&rendered)
-        .to_owned();
-    if cfg!(unix)
-        && let Some(initial) = description.get_mut(..1)
-    {
-        initial.make_ascii_lowercase();
-    }
-    io::Error::new(
-        error.kind(),
-        format!("{operation} {}: {description}", path.display()),
-    )
 }
 
 /// Emits the startup diagnostic for a config file or directory that could not be initialized.

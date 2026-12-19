@@ -12,11 +12,15 @@ authors.workspace = true
 workspace = true
 
 [features]
+android-cmfa = []
+controller-ech = ["mahoro-tls/openssl-ech", "dep:chrono", "dep:openssl", "dep:tokio-openssl"]
 embed = ["mahoro-core/embed", "mahoro-dns/embed"]
 
 [dependencies]
+axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
 base64 = "0.22"
 bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
 dashmap.workspace = true
 futures-util = "0.3"
 getrandom = "0.4"
@@ -31,25 +35,32 @@ ipnet = "2"
 mahoro-common.workspace = true
 mahoro-core.workspace = true
 mahoro-dns.workspace = true
+mahoro-kcptun-snappy.workspace = true
+mahoro-kcptun.workspace = true
+mahoro-mieru.workspace = true
 mahoro-net.workspace = true
+mahoro-rules.workspace = true
 mahoro-tls.workspace = true
 mahoro-transport.workspace = true
 mahoro-tun = { workspace = true, features = ["device"] }
-mahoro-mieru.workspace = true
+notify = "8.2"
+openssl = { version = "0.10.82", optional = true }
 percent-encoding = "2"
+quinn-jls.workspace = true
 regex = "1"
 rustls-native-certs = "0.8"
 serde = "1"
 serde_json = "1"
 sha2 = "0.11"
+socket2.workspace = true
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-openssl = { version = "0.6.5", optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-tower-service = "0.3"
 tower-http = { version = "0.6", features = ["fs"] }
+tower-service = "0.3"
 url = "2"
 
 [dev-dependencies]
-mahoro-rules.workspace = true
 tokio = { version = "1", features = ["test-util"] }
 

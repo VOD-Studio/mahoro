@@ -7,7 +7,7 @@ mod tls;
 mod trusttunnel_quic;
 mod tuic;
 
-pub(super) use tuic::GlobalTuic;
+pub use tuic::GlobalTuic;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -16,29 +16,27 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::anytls::AnyTlsService;
+use crate::http::handle_http_route;
+use crate::mieru::{MieruService, ServerReplay};
+use crate::mixed::{handle_mixed_route, handle_mixed_tcp_route};
+use crate::shadow_tls::{relay_shadow_tls_v1, relay_shadow_tls_v2, relay_shadow_tls_v3};
+use crate::shadowsocks::ShadowsocksService;
+use crate::snell::SnellService;
+use crate::socks::{SocksUdpSessions, handle_socks_route, handle_socks_tcp_route};
+use crate::sudoku::SudokuService;
+use crate::trojan::{
+    TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route_current,
+};
+use crate::trusttunnel;
+use crate::vless::VlessService;
+use crate::vmess::VmessService;
+use crate::{CurrentTunnel, PrefixedStream, ProxyConnection, ProxyHttpOptions, ProxyRoute};
 use axum_server::accept::Accept;
 use mahoro_common::constant::LogLevel;
 use mahoro_core::config::{
     GlobalShadowsocksConfig, GlobalVmessConfig, NamedProxyConfig, NamedProxyProtocol,
     NamedShadowQuic, RawConfig, ShadowTls,
-};
-use mahoro_inbound::anytls::AnyTlsService;
-use mahoro_inbound::http::handle_http_route;
-use mahoro_inbound::mieru::{MieruService, ServerReplay};
-use mahoro_inbound::mixed::{handle_mixed_route, handle_mixed_tcp_route};
-use mahoro_inbound::shadow_tls::{relay_shadow_tls_v1, relay_shadow_tls_v2, relay_shadow_tls_v3};
-use mahoro_inbound::shadowsocks::ShadowsocksService;
-use mahoro_inbound::snell::SnellService;
-use mahoro_inbound::socks::{SocksUdpSessions, handle_socks_route, handle_socks_tcp_route};
-use mahoro_inbound::sudoku::SudokuService;
-use mahoro_inbound::trojan::{
-    TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route_current,
-};
-use mahoro_inbound::trusttunnel;
-use mahoro_inbound::vless::VlessService;
-use mahoro_inbound::vmess::VmessService;
-use mahoro_inbound::{
-    CurrentTunnel, PrefixedStream, ProxyConnection, ProxyHttpOptions, ProxyRoute,
 };
 use mahoro_net::auth::AuthStore;
 use mahoro_net::tcp_brutal::{self, BrutalSocket};
@@ -48,7 +46,7 @@ use mahoro_transport::sing_mux::MuxStream;
 use mahoro_transport::{mekya, mkcp};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::{
@@ -56,7 +54,7 @@ use super::{
 };
 
 #[derive(Default)]
-pub(super) struct ProxyListeners {
+pub struct ProxyListeners {
     entries: HashMap<String, ActiveProxyListener>,
     forwards: HashMap<String, forwarding::ForwardListener>,
     // Mihomo retains a closed listener's config when its replacement cannot start.
@@ -96,24 +94,19 @@ const GLOBAL_SS_NAME: &str = "DEFAULT-SHADOWSOCKS";
 const GLOBAL_VMESS_NAME: &str = "DEFAULT-VMESS";
 
 #[derive(Default)]
-pub(super) struct GlobalShadowsocks {
+pub struct GlobalShadowsocks {
     config: Option<GlobalShadowsocksConfig>,
     listeners: JoinSet<()>,
 }
 
 impl GlobalShadowsocks {
-    pub(super) fn controller_config(&self) -> String {
+    pub fn controller_config(&self) -> String {
         self.config
             .as_ref()
             .map_or_else(String::new, GlobalShadowsocksConfig::controller_config)
     }
 
-    pub(super) async fn update(
-        &mut self,
-        value: &str,
-        live: watch::Receiver<Arc<Live>>,
-        shared_sessions: &SocksUdpSessions,
-    ) {
+    pub async fn update(&mut self, value: &str, live: Live, shared_sessions: &SocksUdpSessions) {
         let desired = GlobalShadowsocksConfig::parse(value);
         if desired == self.config {
             return;
@@ -130,12 +123,12 @@ impl GlobalShadowsocks {
     async fn start(
         &mut self,
         config: &GlobalShadowsocksConfig,
-        live: watch::Receiver<Arc<Live>>,
+        live: Live,
         shared_sessions: &SocksUdpSessions,
     ) -> Result<(), String> {
         let service = Arc::new(ShadowsocksService::new(&config.options)?);
         let sessions = shadowsocks_sessions(&service, shared_sessions);
-        let options = live.borrow().running.raw.tcp_listen_options();
+        let options = live().access.options;
         let mut listeners = Vec::new();
         for address in config.listen.split(',') {
             for transport in [ListenerTransport::Udp, ListenerTransport::Tcp] {
@@ -161,9 +154,7 @@ impl GlobalShadowsocks {
                     self.listeners.spawn(async move {
                         let route = GLOBAL_SS_NAME.into();
                         let result = service
-                            .serve_udp(socket, route, sessions, || {
-                                live.borrow().running.tunnel.clone()
-                            })
+                            .serve_udp(socket, route, sessions, || live().tunnel)
                             .await;
                         if let Err(error) = result {
                             eprintln!("Listener {GLOBAL_SS_NAME} receive err: {error}");
@@ -177,19 +168,19 @@ impl GlobalShadowsocks {
 }
 
 #[derive(Default)]
-pub(super) struct GlobalVmess {
+pub struct GlobalVmess {
     config: Option<GlobalVmessConfig>,
     listeners: JoinSet<()>,
 }
 
 impl GlobalVmess {
-    pub(super) fn controller_config(&self) -> String {
+    pub fn controller_config(&self) -> String {
         self.config
             .as_ref()
             .map_or_else(String::new, GlobalVmessConfig::controller_config)
     }
 
-    pub(super) async fn update(&mut self, value: &str, live: watch::Receiver<Arc<Live>>) {
+    pub async fn update(&mut self, value: &str, live: Live) {
         let desired = GlobalVmessConfig::parse(value);
         if desired == self.config {
             return;
@@ -203,12 +194,8 @@ impl GlobalVmess {
         }
     }
 
-    async fn start(
-        &mut self,
-        config: &GlobalVmessConfig,
-        live: watch::Receiver<Arc<Live>>,
-    ) -> io::Result<()> {
-        let options = live.borrow().running.raw.tcp_listen_options();
+    async fn start(&mut self, config: &GlobalVmessConfig, live: Live) -> io::Result<()> {
+        let options = live().access.options;
         let mut listeners = Vec::new();
         for address in config.listen.split(',') {
             let endpoint = if address.is_empty() { ":0" } else { address };
@@ -274,14 +261,14 @@ impl Authentication {
         config: &NamedProxyConfig,
         udp_sessions: &SocksUdpSessions,
         mieru_replay: &ServerReplay,
-        live: &watch::Receiver<Arc<Live>>,
+        live: &Live,
     ) -> Result<Self, String> {
         if config.mux.brutal.is_some() && !tcp_brutal::AVAILABLE {
             return Err("TCP Brutal is only supported on Linux".to_owned());
         }
         let current_tunnel = || -> CurrentTunnel {
             let live = live.clone();
-            Arc::new(move || live.borrow().running.tunnel.clone())
+            Arc::new(move || live().tunnel)
         };
         if let Some(options) = &config.shadowsocks {
             let service = ShadowsocksService::new(options)?
@@ -390,14 +377,14 @@ impl ProxyListeners {
         }
     }
 
-    pub(super) async fn update(
+    pub async fn update(
         &mut self,
         listeners: super::NamedInbounds,
-        settings: &Arc<RawConfig>,
-        live: watch::Receiver<Arc<Live>>,
+        settings: &RawConfig,
+        live: Live,
         home: &Path,
         udp_sessions: &SocksUdpSessions,
-        logs: &mpsc::Sender<(LogLevel, String)>,
+        logs: super::Logs<'_>,
     ) {
         let mut desired = HashSet::with_capacity(
             listeners.proxies.len() + listeners.tunnels.len() + listeners.redirects.len(),
@@ -435,10 +422,10 @@ impl ProxyListeners {
                         Ok(server) => server,
                         Err(error) => {
                             let message = format!("Listener {name} listen err: {error}");
-                            if let Err(error) = logs.try_send((LogLevel::Error, message))
+                            if let Err(error) = logs.sender.try_send((LogLevel::Error, message))
                                 && settings.log_level != LogLevel::Silent
                             {
-                                crate::log_line("error", &error.into_inner().1);
+                                (logs.fallback)("error", &error.into_inner().1);
                             }
                             continue;
                         }
@@ -644,7 +631,7 @@ impl ProxyListeners {
                         });
                         tokio::spawn(serve(
                             listener,
-                            settings.clone(),
+                            live().access,
                             active.config.clone(),
                             auth.clone(),
                             live.clone(),
@@ -680,7 +667,7 @@ impl ProxyListeners {
                         let live = live.clone();
                         let name = base.name.clone();
                         tokio::spawn(async move {
-                            let tunnel = move || live.borrow().running.tunnel.clone();
+                            let tunnel = move || live().tunnel;
                             if let Err(error) = service.serve_udp(socket, tunnel, closing).await {
                                 eprintln!("Listener {name} receive err: {error}");
                             }
@@ -783,7 +770,7 @@ impl ProxyListeners {
                         let auth = auth.clone();
                         tokio::spawn(async move {
                             let route = route(&config);
-                            let tunnel = || live.borrow().running.tunnel.clone();
+                            let tunnel = || live().tunnel;
                             let result = match auth {
                                 Authentication::Shadowsocks(service, sessions) => {
                                     service.serve_udp(socket, route, sessions, tunnel).await
@@ -1020,12 +1007,12 @@ async fn next_connection(
 async fn serve_global_shadowsocks_tcp(
     listener: TcpListener,
     service: Arc<ShadowsocksService>,
-    live: watch::Receiver<Arc<Live>>,
+    live: Live,
 ) {
     loop {
         let (stream, peer, local) = next_connection(&listener, GLOBAL_SS_NAME).await;
         let service = service.clone();
-        let tunnel = live.borrow().running.tunnel.clone();
+        let tunnel = live().tunnel;
         tokio::spawn(async move {
             let connection = ProxyConnection::new(peer, local, None);
             let _ = service
@@ -1035,15 +1022,11 @@ async fn serve_global_shadowsocks_tcp(
     }
 }
 
-async fn serve_global_vmess(
-    listener: TcpListener,
-    service: Arc<VmessService>,
-    live: watch::Receiver<Arc<Live>>,
-) {
+async fn serve_global_vmess(listener: TcpListener, service: Arc<VmessService>, live: Live) {
     loop {
         let (stream, peer, local) = next_connection(&listener, GLOBAL_VMESS_NAME).await;
         let service = service.clone();
-        let tunnel = live.borrow().running.tunnel.clone();
+        let tunnel = live().tunnel;
         tokio::spawn(async move {
             let connection = ProxyConnection::new(peer, local, None);
             let _ = service
@@ -1055,10 +1038,10 @@ async fn serve_global_vmess(
 
 async fn serve(
     listener: TcpListener,
-    listener_config: Arc<RawConfig>,
+    listener_config: Arc<super::Access>,
     config: Arc<NamedProxyConfig>,
     auth: Authentication,
-    live: watch::Receiver<Arc<Live>>,
+    live: Live,
     tls: Option<tls::Acceptor>,
     mut stop: Option<oneshot::Receiver<()>>,
 ) {
@@ -1080,17 +1063,12 @@ async fn serve(
                 }
             }, if managed => break,
             (stream, peer, local) = next_connection(&listener, &config.listener.name) => {
-                let current = live.borrow().clone();
-                if matches!(auth, Authentication::Global) && !current.accepts(peer.ip()) {
+                let current = live();
+                if matches!(auth, Authentication::Global) && !current.access.accepts(peer.ip()) {
                     continue;
                 }
                 if matches!(config.protocol, NamedProxyProtocol::Socks { .. } | NamedProxyProtocol::Mixed { .. } | NamedProxyProtocol::Mieru) {
-                    mahoro_net::listener::configure_accepted_tcp(
-                        &stream,
-                        listener_config.disable_keep_alive,
-                        listener_config.keep_alive_idle,
-                        listener_config.keep_alive_interval,
-                    );
+                    listener_config.configure(&stream);
                 }
                 if let Authentication::Sudoku(service) = &auth {
                     let (config, service, live) = (config.clone(), service.clone(), live.clone());
@@ -1100,7 +1078,7 @@ async fn serve(
                             .brutal
                             .map(|_| BrutalSocket::capture(&stream).map(Arc::new));
                         let connection = ProxyConnection::new(peer, local, socket.as_ref());
-                        let current_tunnel = || live.borrow().running.tunnel.clone();
+                        let current_tunnel = || live().tunnel;
                         let _ = service.handle_tcp(stream, connection, route(&config), current_tunnel).await;
                     });
                     continue;
@@ -1116,7 +1094,7 @@ async fn serve(
                     let connection = ProxyConnection::new(peer, local, socket.as_ref());
                     match auth {
                         Authentication::Mieru(service) => {
-                            let current_tunnel = move || live.borrow().running.tunnel.clone();
+                            let current_tunnel = move || live().tunnel;
                             let _ = service.serve(stream, connection, current_tunnel).await;
                         }
                         Authentication::TrustTunnel(users) => {
@@ -1175,7 +1153,7 @@ async fn serve_trusttunnel(
     connection: ProxyConnection,
     config: &NamedProxyConfig,
     users: Arc<AuthStore>,
-    live: watch::Receiver<Arc<Live>>,
+    live: Live,
     tls: Option<tls::Acceptor>,
     mut closing: watch::Receiver<()>,
 ) {
@@ -1185,7 +1163,7 @@ async fn serve_trusttunnel(
         users,
         move || connection.clone(),
         route(config),
-        move || live.borrow().running.tunnel.clone(),
+        move || live().tunnel,
     );
     let shutdown = async move {
         let _ = closing.changed().await;
@@ -1210,7 +1188,7 @@ async fn serve_mkcp(
     mut listener: mkcp::Listener,
     config: Arc<NamedProxyConfig>,
     auth: Authentication,
-    live: watch::Receiver<Arc<Live>>,
+    live: Live,
     tls: Option<tls::Acceptor>,
     mut stop: oneshot::Receiver<()>,
 ) {
@@ -1220,7 +1198,7 @@ async fn serve_mkcp(
             _ = &mut stop => break,
             incoming = listener.accept() => {
                 let Ok(stream) = incoming else { break };
-                let current = live.borrow().clone();
+                let current = live();
                 let connection = ProxyConnection::new(stream.peer_addr(), stream.local_addr(), None);
                 let (config, auth, tls) = (config.clone(), auth.clone(), tls.clone());
                 connections.spawn(async move {
@@ -1249,7 +1227,7 @@ async fn serve_mekya(
     mut server: mekya::Server,
     config: Arc<NamedProxyConfig>,
     auth: Authentication,
-    live: watch::Receiver<Arc<Live>>,
+    live: Live,
     tls: Option<tls::Acceptor>,
     mut stop: oneshot::Receiver<()>,
 ) {
@@ -1258,7 +1236,7 @@ async fn serve_mekya(
         tokio::select! {
             _ = &mut stop => break,
             (stream, peer, local) = next_connection(&listener, &config.listener.name) => {
-                let current = live.borrow().clone();
+                let current = live();
                 let connection = ProxyConnection::new(peer, local, None);
                 let (config, auth, tls) = (config.clone(), auth.clone(), tls.clone());
                 let sessions = server.sessions();
@@ -1278,7 +1256,7 @@ async fn serve_mekya(
             }
             incoming = server.accept() => {
                 let Ok(stream) = incoming else { break };
-                let current = live.borrow().clone();
+                let current = live();
                 let connection = ProxyConnection::new(stream.peer_addr(), stream.local_addr(), None);
                 let (config, auth) = (config.clone(), auth.clone());
                 connections.spawn(async move {
@@ -1328,7 +1306,7 @@ async fn serve_connection(
     connection: ProxyConnection,
     config: &NamedProxyConfig,
     auth: &Authentication,
-    current: &Live,
+    current: &super::Snapshot,
     tls: Option<tls::Acceptor>,
     sessions: Option<&mekya::Sessions>,
     listener_shutdown: Option<watch::Receiver<()>>,
@@ -1339,12 +1317,8 @@ async fn serve_connection(
         || sessions.is_some();
     match tls {
         Some(tls::Acceptor::TlsMirror(options)) => {
-            if let Ok(stream) = mahoro_inbound::tlsmirror::accept_routed(
-                stream,
-                &options,
-                current.running.tunnel.clone(),
-            )
-            .await
+            if let Ok(stream) =
+                crate::tlsmirror::accept_routed(stream, &options, current.tunnel.clone()).await
             {
                 let _ = handle_carrier(
                     Box::new(stream),
@@ -1360,7 +1334,7 @@ async fn serve_connection(
         }
         Some(tls::Acceptor::Restls(acceptor)) => {
             if let Ok(Some(stream)) = acceptor
-                .accept(stream, current.running.tunnel.clone(), listener_shutdown)
+                .accept(stream, current.tunnel.clone(), listener_shutdown)
                 .await
             {
                 let _ = handle_carrier(
@@ -1377,7 +1351,7 @@ async fn serve_connection(
         }
         Some(tls::Acceptor::Jls(service)) => {
             if let Ok(Some((stream, user))) = service
-                .accept(stream, current.running.tunnel.clone(), listener_shutdown)
+                .accept(stream, current.tunnel.clone(), listener_shutdown)
                 .await
             {
                 let _ = handle_carrier(
@@ -1393,10 +1367,7 @@ async fn serve_connection(
             }
         }
         Some(tls::Acceptor::Reality(acceptor)) => {
-            if let Ok(Some(stream)) = acceptor
-                .accept(stream, current.running.tunnel.clone())
-                .await
-            {
+            if let Ok(Some(stream)) = acceptor.accept(stream, current.tunnel.clone()).await {
                 // Go finishes the in-flight TLS handshake, but its listener
                 // can no longer accept a new authenticated connection. Existing
                 // streams and ordinary TLS forwarding outlive the listener.
@@ -1417,7 +1388,7 @@ async fn serve_connection(
                             stream,
                             connection,
                             route(config),
-                            current.running.tunnel.clone(),
+                            current.tunnel.clone(),
                             current_tunnel.clone(),
                         )
                         .await;
@@ -1453,7 +1424,7 @@ async fn serve_connection(
                             stream,
                             connection,
                             route(config),
-                            current.running.tunnel.clone(),
+                            current.tunnel.clone(),
                             current_tunnel.clone(),
                         )
                         .await;
@@ -1491,7 +1462,7 @@ async fn serve_connection(
                             stream,
                             connection,
                             route(config),
-                            current.running.tunnel.clone(),
+                            current.tunnel.clone(),
                             current_tunnel.clone(),
                         )
                         .await;
@@ -1519,7 +1490,7 @@ async fn serve_connection(
             // Invalid versions are rejected while preparing the listener.
             Some(ShadowTls::Unsupported(_)) => {}
             Some(ShadowTls::V1(handshake)) => {
-                if relay_shadow_tls_v1(&mut stream, handshake, current.running.tunnel.clone())
+                if relay_shadow_tls_v1(&mut stream, handshake, current.tunnel.clone())
                     .await
                     .is_ok()
                 {
@@ -1529,7 +1500,7 @@ async fn serve_connection(
             }
             Some(ShadowTls::V2(options)) => {
                 if let Ok(Some(stream)) =
-                    relay_shadow_tls_v2(stream, options, current.running.tunnel.clone()).await
+                    relay_shadow_tls_v2(stream, options, current.tunnel.clone()).await
                 {
                     let _ = handle_carrier(
                         Box::new(stream),
@@ -1544,13 +1515,9 @@ async fn serve_connection(
                 }
             }
             Some(ShadowTls::V3(options)) => {
-                if let Ok(Some((stream, user))) = relay_shadow_tls_v3(
-                    stream,
-                    options,
-                    current.running.tunnel.clone(),
-                    listener_shutdown,
-                )
-                .await
+                if let Ok(Some((stream, user))) =
+                    relay_shadow_tls_v3(stream, options, current.tunnel.clone(), listener_shutdown)
+                        .await
                 {
                     let _ = handle_carrier(
                         Box::new(stream),
@@ -1577,20 +1544,14 @@ async fn handle_plain_tcp_proxy(
     connection: ProxyConnection,
     config: &NamedProxyConfig,
     auth: &Authentication,
-    current: &Live,
+    current: &super::Snapshot,
 ) -> io::Result<()> {
     let (peer, local) = (connection.peer, connection.local);
     let route = route(config);
-    let tunnel = current.running.tunnel.clone();
+    let tunnel = current.tunnel.clone();
     let auth = match auth {
         Authentication::Local(users) => Some(users.as_ref()),
-        Authentication::Global => {
-            let ip = peer.ip().to_canonical();
-            current
-                .auth
-                .as_ref()
-                .filter(|_| !current.skip_auth.iter().any(|range| range.contains(ip)))
-        }
+        Authentication::Global => current.access.auth(peer.ip()),
         _ => unreachable!(),
     };
     match config.protocol {
@@ -1612,7 +1573,7 @@ async fn handle_carrier(
     connection: ProxyConnection,
     config: &NamedProxyConfig,
     auth: &Authentication,
-    current: &Live,
+    current: &super::Snapshot,
     transport_user: &str,
     sessions: Option<&mekya::Sessions>,
 ) -> io::Result<()> {
@@ -1640,12 +1601,12 @@ async fn handle_proxy(
     connection: ProxyConnection,
     config: &NamedProxyConfig,
     auth: &Authentication,
-    current: &Live,
+    current: &super::Snapshot,
     transport_user: &str,
 ) -> io::Result<()> {
     let (peer, local) = (connection.peer, connection.local);
     let route = route(config);
-    let tunnel = current.running.tunnel.clone();
+    let tunnel = current.tunnel.clone();
     let auth = match auth {
         Authentication::Shadowsocks(service, _) => {
             return service
@@ -1756,13 +1717,7 @@ async fn handle_proxy(
                 .await;
         }
         Authentication::Local(users) => Some(users.as_ref()),
-        Authentication::Global => {
-            let ip = peer.ip().to_canonical();
-            current
-                .auth
-                .as_ref()
-                .filter(|_| !current.skip_auth.iter().any(|range| range.contains(ip)))
-        }
+        Authentication::Global => current.access.auth(peer.ip()),
     };
     match config.protocol {
         NamedProxyProtocol::Http => {

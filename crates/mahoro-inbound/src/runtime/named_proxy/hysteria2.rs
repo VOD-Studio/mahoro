@@ -4,14 +4,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::CurrentTunnel;
 use mahoro_common::bandwidth::parse_bandwidth;
 use mahoro_core::config::{Hysteria2Masquerade, NamedProxyConfig};
-use mahoro_inbound::CurrentTunnel;
 use mahoro_transport::hysteria::PATH_MTU_DISCOVERY_AVAILABLE;
 use mahoro_transport::hysteria2::{Server, ServerOptions, UdpOptions};
 use quinn_jls::{TransportConfig, VarInt, congestion::BbrProfile};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::{Live, route, tls};
@@ -21,7 +21,7 @@ mod realm;
 pub(super) fn spawn(
     socket: UdpSocket,
     config: Arc<NamedProxyConfig>,
-    live: watch::Receiver<Arc<Live>>,
+    live: Live,
     home: &Path,
     roots: &[String],
 ) -> io::Result<(JoinHandle<()>, oneshot::Sender<()>)> {
@@ -66,15 +66,12 @@ pub(super) fn spawn(
         transport.mtu_discovery_config(None);
     }
     let masquerade = match options.masquerade().map_err(io::Error::other)? {
-        Some(Hysteria2Masquerade::Files(path)) => {
-            Some(mahoro_inbound::hysteria2::file_masquerade(path))
-        }
+        Some(Hysteria2Masquerade::Files(path)) => Some(crate::hysteria2::file_masquerade(path)),
         Some(Hysteria2Masquerade::Upstream(url)) => {
             let live = live.clone();
-            Some(mahoro_inbound::hysteria2::reverse_masquerade(
-                url,
-                move || live.borrow().running.tunnel.clone(),
-            )?)
+            Some(crate::hysteria2::reverse_masquerade(url, move || {
+                live().tunnel
+            })?)
         }
         None => None,
     };
@@ -139,12 +136,12 @@ async fn serve(
     server: Server,
     local: SocketAddr,
     config: Arc<NamedProxyConfig>,
-    live: watch::Receiver<Arc<Live>>,
+    live: Live,
     mut closing: oneshot::Receiver<()>,
 ) {
     let mut tasks = JoinSet::new();
     let (sender, mut requests) = mpsc::channel(64);
-    let current_tunnel: CurrentTunnel = Arc::new(move || live.borrow().running.tunnel.clone());
+    let current_tunnel: CurrentTunnel = Arc::new(move || live().tunnel);
     loop {
         tokio::select! {
             biased;
@@ -160,7 +157,7 @@ async fn serve(
                 let tunnel = current_tunnel();
                 let current_tunnel = current_tunnel.clone();
                 tasks.spawn(async move {
-                    let _ = mahoro_inbound::hysteria2::handle_request(
+                    let _ = crate::hysteria2::handle_request(
                         request, local, route(&config), config.mux, tunnel, current_tunnel,
                     ).await;
                 });

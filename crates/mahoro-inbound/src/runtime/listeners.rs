@@ -3,8 +3,7 @@
 //! the system firewall fails and the whole new configuration is rejected.
 use super::{
     BoundListener, Inbound, ListenerKey, ListenerTask, ListenerTasks, ListenerTransport, Live,
-    LogLevel, RawConfig, SocksUdpSessions, TcpListenOptions, mpsc, resolve_listener_endpoint,
-    watch,
+    LogLevel, RawConfig, SocksUdpSessions, TcpListenOptions, resolve_listener_endpoint,
 };
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -50,10 +49,10 @@ impl Inbound {
         }
     }
 
-    fn log_error(self, logs: &mpsc::Sender<(LogLevel, String)>, message: impl std::fmt::Display) {
+    fn log_error(self, logs: super::Logs<'_>, message: impl std::fmt::Display) {
         let message = format!("Start {} server error: {message}", self.label());
-        if let Err(error) = logs.try_send((LogLevel::Error, message)) {
-            crate::log_line("error", &error.into_inner().1);
+        if let Err(error) = logs.sender.try_send((LogLevel::Error, message)) {
+            (logs.fallback)("error", &error.into_inner().1);
         }
     }
 }
@@ -74,16 +73,16 @@ async fn bind_host(raw: &RawConfig) -> io::Result<SocketAddr> {
 }
 
 #[derive(Default)]
-pub(super) struct ListenerChanges {
+pub struct ListenerChanges {
     pending: Vec<(ListenerKey, Inbound, BoundListener)>,
     stopped: Vec<(ListenerKey, Inbound, TcpListenOptions)>,
 }
 
 impl ListenerChanges {
-    pub(super) async fn prepare(
+    pub async fn prepare(
         tasks: &mut ListenerTasks,
         raw: &mut Arc<RawConfig>,
-        logs: &mpsc::Sender<(LogLevel, String)>,
+        logs: super::Logs<'_>,
     ) -> Self {
         let mut changes = Self::default();
         let options = raw.tcp_listen_options();
@@ -174,13 +173,8 @@ impl ListenerChanges {
         changes
     }
 
-    pub(super) fn start(
-        self,
-        tasks: &mut ListenerTasks,
-        live: watch::Receiver<Arc<Live>>,
-        udp_sessions: &SocksUdpSessions,
-    ) {
-        let options = live.borrow().running.raw.tcp_listen_options();
+    pub fn start(self, tasks: &mut ListenerTasks, live: Live, udp_sessions: &SocksUdpSessions) {
+        let options = live().access.options;
         for (key, kind, listener) in self.pending {
             let task = listener.spawn(key, kind, live.clone(), udp_sessions);
             tasks.insert(
@@ -195,10 +189,10 @@ impl ListenerChanges {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn rollback(
+    pub fn rollback(
         self,
         tasks: &mut ListenerTasks,
-        live: watch::Receiver<Arc<Live>>,
+        live: Live,
         udp_sessions: &SocksUdpSessions,
     ) -> Result<(), String> {
         drop(self.pending);
@@ -222,6 +216,7 @@ impl ListenerChanges {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::mpsc;
 
     #[tokio::test]
     async fn bind_address_requires_brackets_for_ipv6_only_when_lan_is_enabled() {
@@ -268,7 +263,15 @@ mod tests {
         let (logs, mut messages) = mpsc::channel(5);
         let mut current = raw.clone();
         let mut tasks = ListenerTasks::new();
-        let changes = ListenerChanges::prepare(&mut tasks, &mut current, &logs).await;
+        let changes = ListenerChanges::prepare(
+            &mut tasks,
+            &mut current,
+            super::super::Logs {
+                sender: &logs,
+                fallback: |_, _| panic!("unexpected log overflow"),
+            },
+        )
+        .await;
         assert!(changes.pending.is_empty());
         for kind in Inbound::ORDER {
             let (_, text) = messages.try_recv().unwrap();

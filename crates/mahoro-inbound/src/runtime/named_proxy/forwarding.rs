@@ -5,8 +5,6 @@ use super::super::{
     SocksUdpSessions, TcpListenOptions, TunnelBinding, TunnelDestination, TunnelListeners,
     TunnelRoute, named_endpoint,
 };
-use std::sync::Arc;
-use tokio::sync::watch;
 
 #[derive(PartialEq, Eq)]
 pub(super) enum Config {
@@ -47,7 +45,7 @@ impl ForwardListener {
     pub(super) async fn start(
         &mut self,
         options: TcpListenOptions,
-        live: watch::Receiver<Arc<Live>>,
+        live: Live,
         udp_sessions: &SocksUdpSessions,
     ) -> bool {
         let Some(active) = self.active.as_mut() else {

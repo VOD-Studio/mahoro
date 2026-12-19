@@ -146,6 +146,26 @@ pub async fn serve_tcp(
     target: ForwardTarget,
     current: impl Fn() -> (Arc<Tunnel>, Arc<RawConfig>),
 ) -> io::Result<()> {
+    serve_tcp_with(listener, target, |stream, transparent| {
+        let (tunnel, raw) = current();
+        if transparent {
+            configure_accepted_tcp(
+                stream,
+                raw.disable_keep_alive,
+                raw.keep_alive_idle,
+                raw.keep_alive_interval,
+            );
+        }
+        tunnel
+    })
+    .await
+}
+
+pub(crate) async fn serve_tcp_with(
+    listener: TcpListener,
+    target: ForwardTarget,
+    current: impl Fn(&TcpStream, bool) -> Arc<Tunnel>,
+) -> io::Result<()> {
     let listen_address = listener.local_addr()?;
     crate::listener::serve(async {
         loop {
@@ -156,15 +176,7 @@ pub async fn serve_tcp(
             let Ok(metadata) = target.metadata(&stream, peer, local, listen_address) else {
                 continue;
             };
-            let (tunnel, raw) = current();
-            if !matches!(target.destination, Destination::Fixed(_)) {
-                configure_accepted_tcp(
-                    &stream,
-                    raw.disable_keep_alive,
-                    raw.keep_alive_idle,
-                    raw.keep_alive_interval,
-                );
-            }
+            let tunnel = current(&stream, !matches!(target.destination, Destination::Fixed(_)));
             if let Some(permit) = tunnel.admit_forwarding(metadata.inbound_type) {
                 crate::listener::spawn(permit, async move {
                     let _ = tunnel.handle_tcp(stream, metadata).await;

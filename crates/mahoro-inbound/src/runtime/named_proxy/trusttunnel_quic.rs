@@ -3,15 +3,15 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::{ProxyConnection, trusttunnel};
 use mahoro_core::config::{NamedProxyConfig, RawTls};
-use mahoro_inbound::{ProxyConnection, trusttunnel};
 use mahoro_net::auth::AuthStore;
 use mahoro_transport::shadowquic::CongestionOptions;
 use mahoro_transport::trusttunnel::quic::QuicListener;
 use mahoro_transport::trusttunnel::server::serve_h3;
 use quinn_jls::crypto::ServerConfig as QuicCrypto;
 use tokio::net::UdpSocket;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::{Live, route, tls};
@@ -36,7 +36,7 @@ pub(super) fn spawn(
     socket: UdpSocket,
     config: Arc<NamedProxyConfig>,
     users: Arc<AuthStore>,
-    live: watch::Receiver<Arc<Live>>,
+    live: Live,
     security: Arc<Security>,
 ) -> io::Result<(JoinHandle<()>, oneshot::Sender<()>)> {
     let options = config.trusttunnel.as_ref().expect("TrustTunnel options");
@@ -69,7 +69,7 @@ pub(super) fn spawn(
                             ProxyConnection::new(
                                 peer.remote_address(), SocketAddr::new(local_ip, local.port()), None,
                             )
-                        }, route(&config), move || live.borrow().running.tunnel.clone());
+                        }, route(&config), move || live().tunnel);
                         serve_h3(connection, handler).await
                     });
                 }

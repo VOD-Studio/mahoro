@@ -12,7 +12,7 @@ tokio::task_local! {
     static RELEASED: RefCell<HashSet<SocketAddr>>;
 }
 
-pub(super) async fn track<F: Future>(change: F) -> F::Output {
+pub async fn track<F: Future>(change: F) -> F::Output {
     RELEASED.scope(RefCell::default(), change).await
 }
 

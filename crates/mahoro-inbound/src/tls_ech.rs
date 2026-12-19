@@ -10,14 +10,14 @@ use mahoro_transport::vless::vision::{ERR_NOT_TLS13, VisionCarrier};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 #[cfg(feature = "controller-ech")]
-pub(crate) use mahoro_tls::openssl_ech as backend;
+pub use mahoro_tls::openssl_ech as backend;
 #[cfg(not(feature = "controller-ech"))]
-pub(crate) use mahoro_tls::server_ech as backend;
+pub use mahoro_tls::server_ech as backend;
 
 #[cfg(feature = "controller-ech")]
-pub(crate) type EchContext = openssl::ssl::SslContext;
+pub type EchContext = openssl::ssl::SslContext;
 #[cfg(not(feature = "controller-ech"))]
-pub(crate) type EchContext = backend::ServerContext;
+pub type EchContext = backend::ServerContext;
 
 #[cfg(feature = "controller-ech")]
 type EchStream<IO> = tokio_openssl::SslStream<IO>;
@@ -58,20 +58,20 @@ async fn handshake<IO: AsyncRead + AsyncWrite + Unpin>(
 }
 
 #[derive(Clone)]
-pub(crate) struct EchAcceptor {
+pub struct EchAcceptor {
     context: Arc<RwLock<EchContext>>,
     handshake_timeout: Option<Duration>,
 }
 
 impl EchAcceptor {
-    pub(crate) fn new(context: EchContext, handshake_timeout: Option<Duration>) -> Self {
+    pub fn new(context: EchContext, handshake_timeout: Option<Duration>) -> Self {
         Self {
             context: Arc::new(RwLock::new(context)),
             handshake_timeout,
         }
     }
 
-    pub(crate) fn replace_context(&self, context: EchContext) {
+    pub fn replace_context(&self, context: EchContext) {
         *self
             .context
             .write()

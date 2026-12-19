@@ -22,7 +22,7 @@ const INITIAL_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(super) fn control(
     options: &Hysteria2RealmOptions,
-    live: watch::Receiver<Arc<Live>>,
+    live: Live,
     home: &Path,
     roots: &[String],
     obfuscation: Option<&mahoro_transport::hysteria2::Obfuscation>,
@@ -54,7 +54,7 @@ pub(super) fn control(
         &options.token,
         tls,
         move |host, port| {
-            let tunnel = live.borrow().running.tunnel.clone();
+            let tunnel = live().tunnel;
             let stream = inner::connect_tcp(&tunnel, &host, port, &proxy);
             std::future::ready(Ok(stream))
         },
@@ -69,7 +69,7 @@ pub(super) struct Listener {
     control: ControlClient,
     stun_servers: Vec<String>,
     discovery: Mutex<Discovery>,
-    live: watch::Receiver<Arc<Live>>,
+    live: Live,
 }
 
 #[derive(Default)]
@@ -86,7 +86,7 @@ impl Listener {
         local: SocketAddr,
         control: ControlClient,
         stun_servers: Vec<String>,
-        live: watch::Receiver<Arc<Live>>,
+        live: Live,
     ) -> Self {
         Self {
             name,
@@ -244,7 +244,7 @@ impl Listener {
             return Ok(discovery.mapped.clone());
         }
         if discovery.servers.is_none() {
-            let tunnel = self.live.borrow().running.tunnel.clone();
+            let tunnel = (self.live)().tunnel;
             let resolver = tunnel.resolver().proxy_server();
             let ipv4 = self.local.is_ipv4() || self.local.ip().is_unspecified();
             let ipv6 = self.local.is_ipv6();

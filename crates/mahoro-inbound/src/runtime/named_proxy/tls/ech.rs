@@ -2,7 +2,7 @@ use std::sync::Mutex;
 
 use crate::tls_ech::backend::{ServerEchKeys, ServerIdentity, proxy_server_context};
 
-use super::{Acceptor, IdentitySource, Pem, ProxyTls, watch};
+use super::{Acceptor, IdentitySource, Pem, ProxyTls};
 use crate::tls_ech::EchAcceptor;
 
 pub(super) fn load(source: IdentitySource, ech_key: &str) -> Result<ProxyTls, String> {
@@ -39,7 +39,7 @@ pub(super) fn load(source: IdentitySource, ech_key: &str) -> Result<ProxyTls, St
     let current = acceptor.clone();
     let paths = source.paths().chain(key_file.watched_path()).collect();
     let active = Mutex::new((identity, keys));
-    let reload = watch(paths, move || {
+    let reload = super::watch(paths, move || {
         let mut active = active.lock().unwrap_or_else(|error| error.into_inner());
         if let Ok(identity) = read_identity(&source)
             && let Ok(replacement) = context(&source, &identity, &active.1)
@@ -112,7 +112,7 @@ pub(super) fn load_quic(
     );
     let active = Mutex::new((identity, current_keys));
     let current = server.clone();
-    let reload = watch(paths, move || {
+    let reload = super::watch(paths, move || {
         let mut active = active.lock().unwrap_or_else(|error| error.into_inner());
         if has_identity
             && let Ok(identity) = read_identity(&files, &home)
