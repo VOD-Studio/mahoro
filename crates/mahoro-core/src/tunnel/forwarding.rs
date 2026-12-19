@@ -51,7 +51,7 @@ impl ForwardingStatus {
         self.phase.store(phase as u8, Ordering::Release);
     }
 
-    fn pause(&self) -> ForwardingPause<'_> {
+    fn pause(self: &Arc<Self>) -> ForwardingPause {
         let mut gate = self.gate.lock().expect("forwarding gate");
         gate.pauses += 1;
         gate.strict += 1;
@@ -65,7 +65,7 @@ impl ForwardingStatus {
             cancel.cancel();
         }
         ForwardingPause {
-            status: self,
+            status: self.clone(),
             internal: AtomicBool::new(false),
         }
     }
@@ -73,12 +73,13 @@ impl ForwardingStatus {
 
 /// 持有期间禁止新的业务转发。多次暂停必须全部释放后才恢复，旧代次永不复用。
 #[must_use]
-pub struct ForwardingPause<'a> {
-    status: &'a ForwardingStatus,
+pub struct ForwardingPause {
+    // 宿主在未连接期间可跨配置持有门禁，不能借用或阻止回收上一代 Tunnel。
+    status: Arc<ForwardingStatus>,
     internal: AtomicBool,
 }
 
-impl ForwardingPause<'_> {
+impl ForwardingPause {
     /// 嵌入模式下等待已准入的排队、握手、拨号和转发退出。调用方不能持有这些任务需要的锁。
     pub async fn wait(&self) {
         #[cfg(feature = "embed")]
@@ -94,7 +95,7 @@ impl ForwardingPause<'_> {
     }
 }
 
-impl Drop for ForwardingPause<'_> {
+impl Drop for ForwardingPause {
     fn drop(&mut self) {
         let mut gate = self.status.gate.lock().expect("forwarding gate");
         gate.pauses -= 1;
@@ -157,7 +158,7 @@ impl Tunnel {
     }
 
     /// 同步封住准入并通知业务任务取消。切换配置或销毁资源前应先等待返回值的 `wait()`。
-    pub fn suspend_forwarding(&self) -> ForwardingPause<'_> {
+    pub fn suspend_forwarding(&self) -> ForwardingPause {
         self.forwarding_status().pause()
     }
 

@@ -96,6 +96,23 @@ async fn cancelled_wait_and_nested_reload_never_readmit_an_old_queue_entry() {
 }
 
 #[tokio::test]
+async fn detached_host_holds_admission_without_retaining_retired_tunnel() {
+    let previous = tunnel("rules: ['MATCH,REJECT']");
+    let paused = previous.suspend_forwarding();
+    paused.allow_internal();
+    let next = tunnel("rules: ['MATCH,DIRECT']");
+    next.inherit_forwarding_status(&previous);
+    let retired = Arc::downgrade(&previous);
+    drop(previous);
+    assert!(retired.upgrade().is_none());
+    paused.wait().await;
+    assert!(next.admit_forwarding(InboundType::Tun).is_none());
+    assert!(next.admit_forwarding(InboundType::Inner).is_some());
+    drop(paused);
+    assert!(next.admit_forwarding(InboundType::Tun).is_some());
+}
+
+#[tokio::test]
 async fn suspension_releases_established_tcp_and_udp_before_resume() {
     timeout(LIMIT, async {
         let tunnel = tunnel("rules: ['MATCH,DIRECT']");
