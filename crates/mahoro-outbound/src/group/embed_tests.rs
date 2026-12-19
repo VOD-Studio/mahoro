@@ -21,8 +21,12 @@ impl Source {
 #[test]
 fn restore_before_provider_initialization_does_not_probe_or_require_membership() {
     let source = Arc::new(Source::default());
-    let selector =
-        SelectorGroup::with_members("manual".into(), source.members(), None, GroupMeta::default());
+    let selector = SelectorGroup::with_members(
+        "manual".into(),
+        source.members(),
+        None,
+        GroupMeta::default(),
+    );
     let fastest = UrlTestGroup::with_members(
         "auto".into(),
         source.members(),
@@ -107,13 +111,8 @@ async fn fallback_observes_real_changes_and_rebinds_health_across_same_name_repl
     *source.0.write().unwrap() = Arc::from([first.clone(), other.clone()]);
     let mut members = source.members();
     members.configured = ProxySnapshot::default();
-    let group = FallbackGroup::with_members(
-        "backup".into(),
-        members,
-        vec![],
-        None,
-        GroupMeta::default(),
-    );
+    let group =
+        FallbackGroup::with_members("backup".into(), members, vec![], None, GroupMeta::default());
     let mut updates = group.route_updates().unwrap();
     let mut drive = group.watch_route_health().unwrap();
     assert!(!updates.has_changed().unwrap());

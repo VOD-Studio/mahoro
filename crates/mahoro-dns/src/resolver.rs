@@ -576,7 +576,10 @@ impl DnsResolver {
                     .get_or_init(|| Arc::new(WireCache::new(4096, CacheAlgorithm::Lru)))
                     .clone()
             } else {
-                Arc::new(WireCache::new(config.cache_max_size, config.cache_algorithm))
+                Arc::new(WireCache::new(
+                    config.cache_max_size,
+                    config.cache_algorithm,
+                ))
             },
         };
         let fakeip_v6 = config

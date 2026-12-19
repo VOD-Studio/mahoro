@@ -48,13 +48,9 @@ rules: ['RULE-SET,inline,group', 'MATCH,DIRECT']
         dir.path(),
     )
     .unwrap();
-    let tunnel = Tunnel::from_validated_config_at(
-        &profile,
-        None,
-        ConnectionManager::new(),
-        dir.path(),
-    )
-    .unwrap();
+    let tunnel =
+        Tunnel::from_validated_config_at(&profile, None, ConnectionManager::new(), dir.path())
+            .unwrap();
     tunnel.select_proxy("group", "REJECT").unwrap();
     tunnel.set_mode(TunnelMode::Global);
     tunnel.set_rules_disabled(&[(0, true)].into());
@@ -154,7 +150,10 @@ async fn reply(socket: &UdpSocket, last: u8) {
         60,
         RData::A(Ipv4Addr::new(192, 0, 2, last).into()),
     ));
-    socket.send_to(&answer.to_vec().unwrap(), peer).await.unwrap();
+    socket
+        .send_to(&answer.to_vec().unwrap(), peer)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

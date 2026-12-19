@@ -14,7 +14,8 @@ use mahoro_core::tunnel::Tunnel;
 #[cfg(windows)]
 use mahoro_inbound::runtime::rebind;
 use mahoro_inbound::runtime::{
-    self, Access, DnsListeners, ListenerTasks, NamedInbounds, TunnelListeners, listeners, named_proxy,
+    self, Access, DnsListeners, ListenerTasks, NamedInbounds, TunnelListeners, listeners,
+    named_proxy,
 };
 use mahoro_inbound::socks::SocksUdpSessions;
 pub(crate) use mahoro_inbound::tls_files::read_reload_path;
@@ -179,7 +180,9 @@ impl Executor {
             .update(&raw.ss_config, service.clone(), &udp_sessions)
             .await;
         let mut global_vmess = named_proxy::GlobalVmess::default();
-        global_vmess.update(&raw.vmess_config, service.clone()).await;
+        global_vmess
+            .update(&raw.vmess_config, service.clone())
+            .await;
         let mut global_tuic = named_proxy::GlobalTuic::default();
         global_tuic
             .update(&raw.tuic_server, service.clone(), &home)
@@ -191,7 +194,9 @@ impl Executor {
         let mut tun = tun::TunSlot::default();
         tun.update(&raw, rx.clone(), &udp_sessions).await;
         let mut tunnels = TunnelListeners::default();
-        tunnels.update(config.tunnels, service.clone(), &udp_sessions).await;
+        tunnels
+            .update(config.tunnels, service.clone(), &udp_sessions)
+            .await;
         cache.set_store_selected(sender.borrow().running.raw.profile.store_selected);
         let executor = Self {
             live: sender,

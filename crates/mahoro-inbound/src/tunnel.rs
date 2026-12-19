@@ -176,7 +176,10 @@ pub(crate) async fn serve_tcp_with(
             let Ok(metadata) = target.metadata(&stream, peer, local, listen_address) else {
                 continue;
             };
-            let tunnel = current(&stream, !matches!(target.destination, Destination::Fixed(_)));
+            let tunnel = current(
+                &stream,
+                !matches!(target.destination, Destination::Fixed(_)),
+            );
             if let Some(permit) = tunnel.admit_forwarding(metadata.inbound_type) {
                 crate::listener::spawn(permit, async move {
                     let _ = tunnel.handle_tcp(stream, metadata).await;
