@@ -28,65 +28,99 @@ pub async fn serve_udp(
     socket: UdpSocket,
     resolver: impl Fn() -> Arc<DnsResolver>,
 ) -> io::Result<()> {
+    serve_udp_until(socket, resolver, std::future::pending()).await
+}
+
+/// 停止接收后等待全部在途请求释放套接字，返回时调用方可以立即重新绑定。
+pub async fn serve_udp_until(
+    socket: UdpSocket,
+    resolver: impl Fn() -> Arc<DnsResolver>,
+    stop: impl Future<Output = ()>,
+) -> io::Result<()> {
     let socket = Arc::new(socket);
     let mut buffer = PooledBuffer::new(u16::MAX as usize);
     let mut queries = JoinSet::new();
-    loop {
-        while queries.try_join_next().is_some() {}
-        tokio::select! {
-            biased;
-            result = socket.recv_from(&mut buffer) => {
-                let (size, peer) = match result {
-                    Ok(received) => received,
-                    // Windows reports ICMP port-unreachable on a previous send_to as WSAECONNRESET.
-                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
-                    Err(error) => return Err(error),
-                };
-                let resolver = resolver();
-                match try_answer_udp_sync(&resolver, &buffer[..size]) {
-                    UdpSyncOutcome::Drop => continue,
-                    UdpSyncOutcome::Reply(wire) => {
-                        match socket.try_send_to(&wire, peer) {
-                            Ok(_) => {}
-                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                                let _ = socket.send_to(&wire, peer).await;
+    let result = tokio::select! {
+        biased;
+        _ = stop => Ok(()),
+        result = async {
+            loop {
+                while queries.try_join_next().is_some() {}
+                tokio::select! {
+                    biased;
+                    result = socket.recv_from(&mut buffer) => {
+                        let (size, peer) = match result {
+                            Ok(received) => received,
+                            // Windows reports ICMP port-unreachable on a previous send_to as WSAECONNRESET.
+                            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
+                            Err(error) => return Err(error),
+                        };
+                        let resolver = resolver();
+                        match try_answer_udp_sync(&resolver, &buffer[..size]) {
+                            UdpSyncOutcome::Drop => continue,
+                            UdpSyncOutcome::Reply(wire) => {
+                                match socket.try_send_to(&wire, peer) {
+                                    Ok(_) => {}
+                                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                                        let _ = socket.send_to(&wire, peer).await;
+                                    }
+                                    Err(_) => {}
+                                }
+                                continue;
                             }
-                            Err(_) => {}
-                        }
-                        continue;
-                    }
-                    UdpSyncOutcome::Async(query) => {
-                        if queries.len() >= MAX_UDP_QUERIES {
-                            continue;
-                        }
-                        let sock = Arc::clone(&socket);
-                        queries.spawn(async move {
-                            if let Some(wire) = answer_query(&resolver, &query, true).await {
-                                let _ = sock.send_to(&wire, peer).await;
+                            UdpSyncOutcome::Async(query) => {
+                                if queries.len() >= MAX_UDP_QUERIES {
+                                    continue;
+                                }
+                                let sock = Arc::clone(&socket);
+                                queries.spawn(async move {
+                                    if let Some(wire) = answer_query(&resolver, &query, true).await {
+                                        let _ = sock.send_to(&wire, peer).await;
+                                    }
+                                });
                             }
-                        });
+                        }
                     }
+                    _ = queries.join_next(), if !queries.is_empty() => {}
                 }
             }
-            _ = queries.join_next(), if !queries.is_empty() => {}
-        }
-    }
+        } => result,
+    };
+    queries.shutdown().await;
+    result
 }
 
 pub async fn serve_tcp(
     listener: TcpListener,
     resolver: impl Fn() -> Arc<DnsResolver> + Clone + Send + 'static,
 ) -> io::Result<()> {
+    serve_tcp_until(listener, resolver, std::future::pending()).await
+}
+
+/// 停止接收后等待全部在途请求释放套接字，返回时调用方可以立即重新绑定。
+pub async fn serve_tcp_until(
+    listener: TcpListener,
+    resolver: impl Fn() -> Arc<DnsResolver> + Clone + Send + 'static,
+    stop: impl Future<Output = ()>,
+) -> io::Result<()> {
     let mut clients = JoinSet::new();
-    loop {
-        tokio::select! {
-            result = listener.accept(), if clients.len() < MAX_TCP_CLIENTS => {
-                let (stream, _) = result?;
-                clients.spawn(tcp_client(stream, resolver.clone()));
+    let result = tokio::select! {
+        biased;
+        _ = stop => Ok(()),
+        result = async {
+            loop {
+                tokio::select! {
+                    result = listener.accept(), if clients.len() < MAX_TCP_CLIENTS => {
+                        let (stream, _) = result?;
+                        clients.spawn(tcp_client(stream, resolver.clone()));
+                    }
+                    _ = clients.join_next(), if !clients.is_empty() => {}
+                }
             }
-            _ = clients.join_next(), if !clients.is_empty() => {}
-        }
-    }
+        } => result,
+    };
+    clients.shutdown().await;
+    result
 }
 
 async fn tcp_client(
