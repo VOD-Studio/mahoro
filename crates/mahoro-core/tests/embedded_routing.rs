@@ -49,7 +49,7 @@ rules:
         })));
     let (events, mut logs) = mpsc::unbounded_channel();
     set_log_observer(
-        LogLevel::Warning,
+        LogLevel::Info,
         Some(Arc::new(move |record| {
             events
                 .send((record.level, record.template, record.message.to_owned()))
@@ -93,6 +93,33 @@ rules:
     assert!(message.contains("dial DIRECT (match Match/") && message.contains("failed.test:443"));
     assert!(logs.try_recv().is_err());
     assert!(tunnel.stats().is_empty());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let (client, inbound) = tokio::io::duplex(64);
+    drop(client);
+    let (forwarded, _) = tokio::join!(
+        tunnel.handle_tcp(
+            inbound,
+            Metadata {
+                src_ip: Some(target.ip()),
+                src_port: 3000,
+                dst_ip: Some(target.ip()),
+                dst_port: target.port(),
+                inbound_type: InboundType::Tun,
+                ..Default::default()
+            }
+        ),
+        async { drop(listener.accept().await.unwrap()) }
+    );
+    forwarded.unwrap();
+    let (level, template, message) = logs.try_recv().unwrap();
+    assert_eq!(level, LogLevel::Info);
+    assert_eq!(template, "[{}] {} --> {} match {} using {}");
+    assert_eq!(
+        message,
+        format!("[TCP] 127.0.0.1:3000 --> {target} match Match using DIRECT")
+    );
+    assert!(logs.try_recv().is_err());
     set_log_observer(LogLevel::Silent, None);
     tunnel.resolver().set_query_observer(None);
 }

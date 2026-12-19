@@ -319,6 +319,10 @@ impl ConnectionManager {
     pub fn track(self: &Arc<Self>, params: NewTrackerParams) -> Arc<ConnectionTracker> {
         let id = Uuid::new_v4();
         if params.push_to_manager {
+            #[cfg(feature = "embed")]
+            if params.metadata.inbound_type != mahoro_common::metadata::InboundType::Inner {
+                crate::logging::route(&params);
+            }
             if params.initial_upload > 0 {
                 self.push_uploaded(params.initial_upload);
             }

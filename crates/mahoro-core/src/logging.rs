@@ -38,6 +38,46 @@ pub fn emit_log(level: LogLevel, template: &'static str, message: &str) {
     });
 }
 
+/// 只在成功建立业务连接且宿主订阅 Info 时格式化，使用实际拨号链而非重新选路。
+pub(crate) fn route(params: &crate::stats::NewTrackerParams) {
+    with_observer(LogLevel::Info, |callback| {
+        let Some(leaf) = params.chains.first() else {
+            return;
+        };
+        let metadata = &params.metadata;
+        let protocol = metadata.network.as_str().to_ascii_uppercase();
+        let source = metadata.source_detail();
+        let destination = metadata.remote_address();
+        let mut message = format!("[{protocol}] {source} --> {destination}");
+        let template = if params.rule.is_empty() {
+            "[{}] {} --> {} using {}"
+        } else {
+            message.push_str(" match ");
+            message.push_str(&params.rule);
+            if !params.rule_payload.is_empty() {
+                message.push('(');
+                message.push_str(&params.rule_payload);
+                message.push(')');
+            }
+            "[{}] {} --> {} match {} using {}"
+        };
+        message.push_str(" using ");
+        if let Some(group) = params.chains.last().filter(|group| *group != leaf) {
+            message.push_str(group);
+            message.push('[');
+            message.push_str(leaf);
+            message.push(']');
+        } else {
+            message.push_str(leaf);
+        }
+        callback(LogRecord {
+            level: LogLevel::Info,
+            template,
+            message: &message,
+        });
+    });
+}
+
 pub(crate) fn with_observer(level: LogLevel, deliver: impl FnOnce(&LogObserver)) {
     if level != LogLevel::Silent {
         LOGS.notify(|sink| {
