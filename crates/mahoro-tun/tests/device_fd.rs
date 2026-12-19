@@ -125,7 +125,10 @@ async fn raw_queue_forwards_ip_and_counts_both_borrowed_and_owned_frames() {
         u16::MAX
     );
     assert_eq!(&segment[udp::HEADER_LEN..], b"answer");
-    timeout(DEADLINE, device.close()).await.unwrap();
+    timeout(DEADLINE, device.close_checked())
+        .await
+        .unwrap()
+        .unwrap();
     peer.send(b"original").await.unwrap();
     assert_eq!(tun.recv(&mut packet).unwrap(), 8);
     assert_eq!(&packet[..8], b"original");
@@ -177,6 +180,31 @@ async fn adoption_rolls_back_the_copy_and_shared_status_flags() {
     let fd = file.as_fd().try_clone_to_owned().unwrap();
     assert!(TunDevice::from_fd_with_options(fd, 1500, &[], options).is_err());
     assert_eq!(fcntl_getfl(file).unwrap(), flags);
+}
+
+#[tokio::test]
+async fn checked_close_reports_a_driver_that_lost_its_queue() {
+    let (tun, peer) = UnixDatagram::pair().unwrap();
+    let device = attach(&tun, &[], None);
+    drop(tun);
+    peer.set_nonblocking(true).unwrap();
+    peer.send(&[]).unwrap();
+    timeout(DEADLINE, async {
+        loop {
+            if let Err(e) = peer.send(b"pending")
+                && e.kind() != std::io::ErrorKind::WouldBlock
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        device.close_checked().await.unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -278,9 +278,24 @@ impl TunDevice {
     }
 
     /// Stops the stack and releases the device after the packet queues stop.
-    pub async fn close(mut self) {
-        self.drivers.shutdown().await;
+    pub async fn close(self) {
+        let _ = self.close_checked().await;
+    }
+
+    /// 主动撤销不是错误。即使某条队列已提前失效，也必须等所有驱动归还描述符。
+    pub async fn close_checked(mut self) -> io::Result<()> {
+        self.drivers.abort_all();
+        let mut result = Ok(());
+        while let Some(exit) = self.drivers.join_next().await {
+            let status = match exit {
+                Ok(status) => status,
+                Err(error) if error.is_cancelled() => continue,
+                Err(error) => Err(io::Error::other(error)),
+            };
+            result = result.and(status);
+        }
         drop(self.device);
+        result
     }
 }
 

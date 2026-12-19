@@ -144,24 +144,44 @@ impl TunListener {
 
     /// 接管宿主交付的独立描述符。关闭监听器不会关闭宿主保留的原件。
     #[cfg(target_os = "linux")]
-    pub fn start_from_fd_with_options(
+    pub async fn start_from_fd_with_options(
         options: &TunOptions,
         tunnel: CurrentTunnel,
         fd: OwnedFd,
         fd_options: TunFdOptions,
         sessions: UdpSessions,
     ) -> Result<Self, String> {
-        Self::serve(
-            options,
-            tunnel,
-            TunDevice::from_fd_with_options(
-                fd,
-                options.mtu,
-                &options.loopback_addresses,
-                fd_options,
-            ),
-            sessions,
+        let device = TunDevice::from_fd_with_options(
+            fd,
+            options.mtu,
+            &options.loopback_addresses,
+            fd_options,
         )
+        .map_err(|error| format!("configure tun interface: {error}"))?;
+        let opened = match Self::open_stack(&device, options) {
+            Ok(opened) => opened,
+            Err(error) => {
+                device.close().await;
+                return Err(error);
+            }
+        };
+        Ok(Self::serve_opened(
+            options, tunnel, device, sessions, opened,
+        ))
+    }
+
+    fn open_stack(
+        device: &TunDevice,
+        options: &TunOptions,
+    ) -> Result<(TcpListener, UdpSocket, Pings), String> {
+        (|| {
+            Ok::<_, io::Error>((
+                device.listen_tcp(options.congestion)?,
+                device.bind_udp()?,
+                device.pings()?,
+            ))
+        })()
+        .map_err(|error| format!("start tun stack: {error}"))
     }
 
     fn serve(
@@ -171,18 +191,23 @@ impl TunListener {
         sessions: UdpSessions,
     ) -> Result<Self, String> {
         let device = device.map_err(|error| format!("configure tun interface: {error}"))?;
+        let opened = Self::open_stack(&device, options)?;
+        Ok(Self::serve_opened(
+            options, tunnel, device, sessions, opened,
+        ))
+    }
+
+    fn serve_opened(
+        options: &TunOptions,
+        tunnel: CurrentTunnel,
+        device: TunDevice,
+        sessions: UdpSessions,
+        (tcp, udp, pings): (TcpListener, UdpSocket, Pings),
+    ) -> Self {
         let addresses = options.inet4_address.iter().chain(&options.inet6_address);
         let dns = dns_hijack_addresses(&options.dns_hijack, addresses.clone());
         // The derived interface addresses follow the explicit DNS hijack entries.
         let system_dns_blacklist = SystemDnsBlacklist::register(&dns[options.dns_hijack.len()..]);
-        let opened = (|| {
-            Ok::<_, io::Error>((
-                device.listen_tcp(options.congestion)?,
-                device.bind_udp()?,
-                device.pings()?,
-            ))
-        })();
-        let (tcp, udp, pings) = opened.map_err(|error| format!("start tun stack: {error}"))?;
         let name = device.name().unwrap_or_else(|_| options.device.clone());
         let handler = Handler {
             dns: dns.into(),
@@ -200,12 +225,12 @@ impl TunListener {
             );
             Ok(())
         });
-        Ok(Self {
+        Self {
             system_dns_blacklist,
             device,
             tasks,
             name,
-        })
+        }
     }
 
     /// The name of the interface.
@@ -233,9 +258,14 @@ impl TunListener {
 
     /// Stops routing, ends the connections it accepted and closes its device handle.
     pub async fn close(self) {
-        let _ = self.tasks.close().await;
+        let _ = self.close_checked().await;
+    }
+
+    /// 先等所有转发退出，再收回队列。任一环节失败均通知宿主。
+    pub async fn close_checked(self) -> io::Result<()> {
+        let tasks = self.tasks.close().await;
         drop(self.system_dns_blacklist);
-        self.device.close().await;
+        tasks.and(self.device.close_checked().await)
     }
 }
 
