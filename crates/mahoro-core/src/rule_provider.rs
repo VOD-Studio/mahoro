@@ -377,7 +377,7 @@ impl RuleProvider {
         let update = http
             .refresh(
                 Some(tunnel),
-                &tunnel.provider_http,
+                &tunnel.provider_http.load_full(),
                 self.hash(),
                 move |bytes| parse_rules(bytes, behavior, format),
                 |_| {},

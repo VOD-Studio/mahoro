@@ -172,7 +172,7 @@ pub struct Tunnel {
     rule_load_order: Vec<usize>,
     #[cfg(feature = "embed")]
     dns_rule_providers: std::collections::HashSet<String>,
-    pub(crate) provider_http: HttpSettings,
+    pub(crate) provider_http: Arc<arc_swap::ArcSwap<HttpSettings>>,
     proxy_providers: Arc<ProxyProviders>,
     proxy_dialer: Arc<RuntimeProxyDialer>,
     resolver: Arc<DnsResolver>,
@@ -195,6 +195,85 @@ pub struct Tunnel {
     module_registry: RwLock<Option<Arc<crate::script::ModuleRegistry>>>,
     #[cfg(feature = "mitm-script")]
     module_rules_prefix_len: std::sync::Mutex<usize>,
+}
+
+/// 只在宿主持久化成功后提交；丢弃候选不会改变正在运行的隧道。
+#[cfg(feature = "embed")]
+#[must_use]
+pub struct RuntimeUpdate {
+    tunnel: Arc<Tunnel>,
+    dns: mahoro_dns::resolver::ResolverUpdate,
+    ipv6: bool,
+    bootstrap_ipv6: bool,
+    tcp_concurrent: bool,
+    unified_delay: bool,
+    dialer: Arc<Dialer>,
+    http: Option<Arc<HttpSettings>>,
+    loader: mahoro_rules::geodata::loader::LoaderKind,
+}
+
+#[cfg(feature = "embed")]
+impl RuntimeUpdate {
+    pub fn apply(self) {
+        let tunnel = self.tunnel;
+        tunnel.resolver.apply_runtime_update(self.dns);
+        tunnel.resolver.set_ipv6(self.ipv6);
+        tunnel.resolver.set_bootstrap_ipv6(self.bootstrap_ipv6);
+        tunnel.resolver.set_tcp_concurrent(self.tcp_concurrent);
+        tunnel
+            .proxy_dialer
+            .unified_delay
+            .store(self.unified_delay, Ordering::Release);
+        *tunnel
+            .dialer
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.dialer;
+        if let Some(http) = self.http {
+            tunnel.provider_http.store(http);
+        }
+        if let Some(geo) = &tunnel.geo {
+            geo.settings.loader.set(self.loader);
+        }
+    }
+}
+
+fn validate_fakeip_ranges(raw: &RawConfig) -> Result<(), String> {
+    if raw.dns.uses_fake_ip()
+        && raw.dns.fake_ip_range.is_empty()
+        && raw.dns.fake_ip_range6.is_empty()
+    {
+        return Err(
+            "disallow `fake-ip-range` and `fake-ip-range6` both empty with fake-ip mode".into(),
+        );
+    }
+    Ok(())
+}
+
+fn fakeip_pool(
+    raw: &RawConfig,
+    cache: Option<&Arc<CacheStore>>,
+    ipv6: bool,
+) -> Result<Option<Arc<FakeIpPool>>, String> {
+    let cidr = if ipv6 {
+        &raw.dns.fake_ip_range6
+    } else {
+        &raw.dns.fake_ip_range
+    };
+    if !raw.dns.uses_fake_ip() || cidr.is_empty() {
+        return Ok(None);
+    }
+    if !raw.dns.enable {
+        FakeIpPool::validate_range(cidr).map_err(|error| error.to_string())?;
+        return Ok(None);
+    }
+    let pool = match cache {
+        Some(cache) if raw.profile.store_fake_ip => {
+            FakeIpPool::persistent(cidr, cache.persistent_fakeip(ipv6))
+        }
+        _ => FakeIpPool::new(cidr, 1000),
+    };
+    pool.map(|pool| Some(Arc::new(pool)))
+        .map_err(|error| error.to_string())
 }
 
 enum TunnelContinuity<'a> {
@@ -257,6 +336,7 @@ impl Tunnel {
             stats,
             cache,
             ProxyRegistry::default(),
+            Arc::default(),
         )
     }
 
@@ -267,6 +347,7 @@ impl Tunnel {
         stats: Arc<ConnectionManager>,
         cache: Option<Arc<CacheStore>>,
         registry: ProxyRegistry,
+        provider_http: Arc<arc_swap::ArcSwap<HttpSettings>>,
     ) -> Self {
         let providers = Arc::new(registry.providers);
         Self {
@@ -286,7 +367,7 @@ impl Tunnel {
             rule_load_order: Vec::new(),
             #[cfg(feature = "embed")]
             dns_rule_providers: Default::default(),
-            provider_http: HttpSettings::default(),
+            provider_http,
             proxy_providers: providers.clone(),
             proxy_dialer: Arc::new(RuntimeProxyDialer {
                 proxies: RwLock::new(registry.proxies),
@@ -539,33 +620,9 @@ impl Tunnel {
         } else {
             DnsMode::Normal
         };
-        let fakeip_pool = |cidr: &str, ipv6| -> Result<_, String> {
-            if !raw.dns.uses_fake_ip() || cidr.is_empty() {
-                return Ok(None);
-            }
-            if !raw.dns.enable {
-                FakeIpPool::validate_range(cidr).map_err(|error| error.to_string())?;
-                return Ok(None);
-            }
-            let pool = match cache.as_ref() {
-                Some(cache) if raw.profile.store_fake_ip => {
-                    FakeIpPool::persistent(cidr, cache.persistent_fakeip(ipv6))
-                }
-                _ => FakeIpPool::new(cidr, 1000),
-            };
-            pool.map(|pool| Some(Arc::new(pool)))
-                .map_err(|error| error.to_string())
-        };
-        if raw.dns.uses_fake_ip()
-            && raw.dns.fake_ip_range.is_empty()
-            && raw.dns.fake_ip_range6.is_empty()
-        {
-            return Err(
-                "disallow `fake-ip-range` and `fake-ip-range6` both empty with fake-ip mode".into(),
-            );
-        }
-        let fakeip_v4 = fakeip_pool(&raw.dns.fake_ip_range, false)?;
-        let fakeip_v6 = fakeip_pool(&raw.dns.fake_ip_range6, true)?;
+        validate_fakeip_ranges(raw)?;
+        let fakeip_v4 = fakeip_pool(raw, cache.as_ref(), false)?;
+        let fakeip_v6 = fakeip_pool(raw, cache.as_ref(), true)?;
         // parseDNS validates fallback filters only after policy and FakeIP.
         let fallback =
             crate::dns_config::fallback(fallback_nameservers, raw, &geo.sites, &geo.ips)?;
@@ -609,7 +666,15 @@ impl Tunnel {
             DnsResolver::new_system_default(dns)
         };
         let resolver = Arc::new(resolver);
-        let mut tunnel = Self::with_registry(mode, resolver, dialer, stats, cache, registry);
+        let mut tunnel = Self::with_registry(
+            mode,
+            resolver,
+            dialer,
+            stats,
+            cache,
+            registry,
+            geo.settings.http.clone(),
+        );
         tunnel
             .proxy_dialer
             .unified_delay
@@ -618,7 +683,6 @@ impl Tunnel {
             .find_process_mode
             .store(raw.find_process_mode as u8, Ordering::Release);
         tunnel.geo = Some(geo.clone());
-        tunnel.provider_http = HttpSettings::from(raw);
         tunnel
             .proxy_dialer
             .custom_trust_certificates
@@ -730,6 +794,37 @@ impl Tunnel {
             ..Default::default()
         };
         Arc::new(Dialer::new(options).with_tcp_concurrent(raw.tcp_concurrent))
+    }
+
+    /// 只接受同一配置的 hosts、主上游、IPv6、并发拨号、统一延迟、UA 和 Geo 加载策略。
+    /// 宿主串行完成准备和提交；规则、策略、地址池范围或其他结构变化须完整重载。
+    #[cfg(feature = "embed")]
+    pub fn prepare_runtime_update(
+        self: &Arc<Self>,
+        raw: &RawConfig,
+    ) -> Result<RuntimeUpdate, String> {
+        let hosts = crate::hosts_config::parse_hosts(raw, |_| {})?;
+        let servers = crate::dns_config::primary_nameservers(&raw.dns)?;
+        raw.dns.validate_fake_ip_prefixes()?;
+        validate_fakeip_ranges(raw)?;
+        // 初次启动时 IPv6 可能关闭，首次打开才有 IPv6 地址段可供建池。
+        let pool = if self.resolver.has_fakeip_v6_pool() {
+            None
+        } else {
+            fakeip_pool(raw, self.cache.as_ref(), true)?
+        };
+        Ok(RuntimeUpdate {
+            tunnel: self.clone(),
+            dns: self.resolver.prepare_runtime_update(hosts, servers, pool),
+            ipv6: raw.ipv6 && (!raw.dns.enable || raw.dns.ipv6),
+            bootstrap_ipv6: raw.ipv6,
+            tcp_concurrent: raw.tcp_concurrent,
+            unified_delay: raw.unified_delay,
+            dialer: Self::dialer_for(raw),
+            http: (self.provider_http.load().agent != raw.global_ua)
+                .then(|| Arc::new(HttpSettings::from(raw))),
+            loader: mahoro_rules::geodata::loader::LoaderKind::parse(&raw.geodata_loader),
+        })
     }
 
     /// Applies hot settings without discarding the live rules, proxy selections, or DNS cache.

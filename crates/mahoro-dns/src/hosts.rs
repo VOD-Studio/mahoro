@@ -48,11 +48,18 @@ impl HostValue {
     }
 }
 
+#[derive(Debug, Default)]
+struct HostOverrides {
+    module: Option<DomainTrie<Vec<HostValue>>>,
+    #[cfg(feature = "embed")]
+    configured: Option<DomainTrie<Vec<HostValue>>>,
+}
+
 /// Combined custom YAML `hosts:` trie plus optional cached system `/etc/hosts` lookup.
 #[derive(Debug)]
 pub struct HostsTable {
     trie: DomainTrie<Vec<HostValue>>,
-    overlay: RwLock<Option<DomainTrie<Vec<HostValue>>>>,
+    overlay: RwLock<HostOverrides>,
     use_system_hosts: bool,
     system_hosts: Mutex<SystemHostsCache>,
 }
@@ -69,7 +76,7 @@ impl HostsTable {
     pub fn new(use_system_hosts: bool) -> Self {
         Self {
             trie: DomainTrie::new(),
-            overlay: RwLock::new(None),
+            overlay: RwLock::default(),
             use_system_hosts,
             system_hosts: Mutex::new(SystemHostsCache::new(default_system_hosts_path())),
         }
@@ -80,7 +87,7 @@ impl HostsTable {
     pub fn with_system_hosts_path(path: impl Into<PathBuf>, use_system_hosts: bool) -> Self {
         Self {
             trie: DomainTrie::new(),
-            overlay: RwLock::new(None),
+            overlay: RwLock::default(),
             use_system_hosts,
             system_hosts: Mutex::new(SystemHostsCache::new(path.into())),
         }
@@ -102,10 +109,30 @@ impl HostsTable {
             }
         }
         let next = (count > 0).then_some(trie);
-        *self
+        self.overlay
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .module = next;
+    }
+
+    /// 校验别名时可直接借用静态表。发布后把它移入动态槽，首次热更新也能释放旧表。
+    #[cfg(feature = "embed")]
+    pub(crate) fn enable_updates(&mut self) {
+        self.overlay
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .configured = Some(std::mem::take(&mut self.trie));
+    }
+
+    #[cfg(feature = "embed")]
+    pub(crate) fn replace_configured(&self, next: Self) {
+        let old = self
             .overlay
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .configured
+            .replace(next.trie);
+        drop(old);
     }
 
     /// Inserts a custom host mapping pattern (exact, `*.`, `.`, `+.`) into the trie.
@@ -146,16 +173,22 @@ impl HostsTable {
     }
 
     pub(crate) fn lookup_configured(&self, host: &str) -> Option<Vec<HostValue>> {
-        if let Some(overlay) = self
+        self.with_configured(host, |values| values.to_vec())
+    }
+
+    fn with_configured<T>(&self, host: &str, read: impl FnOnce(&[HostValue]) -> T) -> Option<T> {
+        let overrides = self
             .overlay
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            && let Some(values) = overlay.search(host)
-        {
-            return Some(values.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(values) = overrides.module.as_ref().and_then(|trie| trie.search(host)) {
+            return Some(read(values));
         }
-        self.trie.search(host).cloned()
+        #[cfg(feature = "embed")]
+        let trie = overrides.configured.as_ref().unwrap_or(&self.trie);
+        #[cfg(not(feature = "embed"))]
+        let trie = &self.trie;
+        trie.search(host).map(|values| read(values))
     }
 
     /// Returns the immediate alias in the static configured hosts table, if present.
@@ -172,19 +205,10 @@ impl HostsTable {
     /// overlay entry (such as an IP address) shadows any static alias and returns `None`.
     #[must_use]
     pub fn configured_alias_owned(&self, host: &str) -> Option<String> {
-        if let Some(overlay) = self
-            .overlay
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            && let Some(values) = overlay.search(host)
-        {
-            return match values.as_slice() {
-                [HostValue::Domain(alias)] => Some(alias.clone()),
-                _ => None,
-            };
-        }
-        self.configured_alias(host).map(str::to_owned)
+        self.with_configured(host, |values| match values {
+            [HostValue::Domain(alias)] => Some(alias.clone()),
+            _ => None,
+        })?
     }
 
     /// Reverse-looks up hostnames associated with `ip` in the system hosts file.

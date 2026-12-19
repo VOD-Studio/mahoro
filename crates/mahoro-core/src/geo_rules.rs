@@ -40,18 +40,42 @@ impl<T> Reader<T> {
     }
 }
 
+// 下载校验和两种 DAT 匹配器共享加载策略；命中缓存时不取锁。
+pub(crate) struct GeoLoader(RwLock<LoaderKind>);
+
+impl GeoLoader {
+    pub(crate) fn new(raw: &RawConfig) -> Self {
+        Self(RwLock::new(LoaderKind::parse(&raw.geodata_loader)))
+    }
+
+    pub(crate) fn get(&self) -> LoaderKind {
+        *self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(feature = "embed")]
+    pub(crate) fn set(&self, loader: LoaderKind) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = loader;
+    }
+}
+
 pub(crate) struct GeoSiteRules {
     pub(crate) path: PathBuf,
-    loader: LoaderKind,
+    loader: Arc<GeoLoader>,
     kind: SiteMatcherKind,
     matchers: Matchers<dyn DomainMatcher>,
 }
 
 impl GeoSiteRules {
-    pub(crate) fn new(raw: &RawConfig, home: &Path) -> Self {
+    pub(crate) fn new(raw: &RawConfig, home: &Path, loader: Arc<GeoLoader>) -> Self {
         Self {
             path: Geodata::GeoSite.path(home),
-            loader: LoaderKind::parse(&raw.geodata_loader),
+            loader,
             kind: SiteMatcherKind::parse(&raw.geosite_matcher),
             matchers: Matchers::default(),
         }
@@ -87,7 +111,7 @@ impl GeoSiteRules {
 
     fn matcher(&self, site: &str) -> Result<Arc<dyn DomainMatcher>, String> {
         get_matcher(&self.matchers, site, || {
-            build_geosite_matcher_from_path(&self.path, site, self.loader, self.kind)
+            build_geosite_matcher_from_path(&self.path, site, self.loader.get(), self.kind)
                 .map_err(|error| format!("load GeoSite data error, {site}: {error}"))
         })
     }
@@ -111,7 +135,7 @@ impl DomainMatcher for GeoSiteList {
 pub(crate) enum GeoIpRules {
     Dat {
         path: PathBuf,
-        loader: LoaderKind,
+        loader: Arc<GeoLoader>,
         matchers: Matchers<dyn IpMatcher>,
     },
     Mmdb {
@@ -121,11 +145,11 @@ pub(crate) enum GeoIpRules {
 }
 
 impl GeoIpRules {
-    pub(crate) fn new(raw: &RawConfig, home: &Path) -> Self {
+    pub(crate) fn new(raw: &RawConfig, home: &Path, loader: Arc<GeoLoader>) -> Self {
         if raw.geodata_mode {
             Self::Dat {
                 path: Geodata::GeoIp.path(home),
-                loader: LoaderKind::parse(&raw.geodata_loader),
+                loader,
                 matchers: Matchers::default(),
             }
         } else {
@@ -150,7 +174,7 @@ impl GeoIpRules {
                 loader,
                 matchers,
             } => {
-                dat_matcher(path, *loader, matchers, country)?;
+                dat_matcher(path, loader, matchers, country)?;
             }
             Self::Mmdb { path, reader } => {
                 open_reader(path, reader, |path| IpReader::open(path))?;
@@ -199,7 +223,7 @@ impl GeoIpRules {
                 path,
                 loader,
                 matchers,
-            } => dat_matcher(path, *loader, matchers, country)
+            } => dat_matcher(path, loader, matchers, country)
                 .ok()
                 .map(|matcher| matcher.match_ip(ip)),
             Self::Mmdb { path, reader } => open_reader(path, reader, |path| IpReader::open(path))
@@ -227,7 +251,7 @@ impl GeoIpRules {
                 loader,
                 matchers,
             } if country != "lan" => {
-                dat_matcher(path, *loader, matchers, country).map_or(0, |matcher| matcher.count())
+                dat_matcher(path, loader, matchers, country).map_or(0, |matcher| matcher.count())
             }
             _ => 0,
         }
@@ -279,12 +303,12 @@ impl AsnRules {
 
 fn dat_matcher(
     path: &Path,
-    loader: LoaderKind,
+    loader: &GeoLoader,
     matchers: &Matchers<dyn IpMatcher>,
     country: &str,
 ) -> Result<Arc<dyn IpMatcher>, String> {
     get_matcher(matchers, country, || {
-        build_geoip_matcher_from_path(path, country, loader)
+        build_geoip_matcher_from_path(path, country, loader.get())
             .map_err(|error| format!("[GeoIP] {country}: {error}"))
     })
 }

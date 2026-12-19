@@ -67,7 +67,7 @@ pub struct GeoRuntime {
     pub(crate) asns: AsnRules,
     ip_database: Geodata,
     pub(crate) home: PathBuf,
-    settings: GeodataSettings,
+    pub(crate) settings: GeodataSettings,
     used: AtomicU8,
     tunnel: OnceLock<Weak<Tunnel>>,
 }
@@ -78,8 +78,9 @@ impl GeoRuntime {
         home: &Path,
         rules: &GeoRuleLists<'_>,
     ) -> Result<Self, String> {
-        let sites = Arc::new(GeoSiteRules::new(raw, home));
-        let ips = Arc::new(GeoIpRules::new(raw, home));
+        let settings = GeodataSettings::from(raw);
+        let sites = Arc::new(GeoSiteRules::new(raw, home, settings.loader.clone()));
+        let ips = Arc::new(GeoIpRules::new(raw, home, settings.loader.clone()));
         let asns = AsnRules::new(home);
         sites.preload(&rules.sites)?;
         ips.preload(&rules.countries)?;
@@ -93,7 +94,7 @@ impl GeoRuntime {
             asns,
             ip_database: Geodata::for_ip(raw),
             home: home.to_owned(),
-            settings: GeodataSettings::from(raw),
+            settings,
             used: AtomicU8::new(usage),
             tunnel: OnceLock::new(),
         })

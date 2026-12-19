@@ -472,13 +472,17 @@ impl ResolverConfig {
 #[derive(Debug)]
 pub struct DnsResolver {
     config: ResolverConfig,
+    fakeip_v6: OnceLock<Arc<FakeIpPool>>,
     #[cfg(feature = "embed")]
     initiator: QueryInitiator,
     implicit_system: bool,
     ipv6: AtomicBool,
     follow_global_ipv6: bool,
     tcp_concurrent: AtomicBool,
-    cache: Arc<WireCache>,
+    #[cfg(feature = "embed")]
+    primary: RwLock<Arc<Primary>>,
+    #[cfg(not(feature = "embed"))]
+    primary: Primary,
     bootstrap: Arc<BootstrapResolver>,
     direct: Option<Box<DnsResolver>>,
     proxy_server: Option<Box<DnsResolver>>,
@@ -488,14 +492,38 @@ pub struct DnsResolver {
     reverse_mapping: Option<Mutex<LruCache<IpAddr, String>>>,
 }
 
+// 旧请求可能在提交后才发出，必须让上游列表与其缓存一起退休，不能只清空原缓存。
+#[derive(Debug)]
+struct Primary {
+    servers: Vec<NameServer>,
+    cache: Arc<WireCache>,
+}
+
+#[cfg(feature = "embed")]
+#[must_use]
+pub struct ResolverUpdate {
+    hosts: HostsTable,
+    primary: Option<Arc<Primary>>,
+    fakeip_v6: Option<Arc<FakeIpPool>>,
+}
+
 impl DnsResolver {
     /// Creates a new [`DnsResolver`] from `config`.
     #[must_use]
-    pub fn new(mut config: ResolverConfig) -> Self {
+    pub fn new(config: ResolverConfig) -> Self {
+        Self::build(config, false)
+    }
+
+    fn build(mut config: ResolverConfig, implicit_system: bool) -> Self {
+        #[cfg(feature = "embed")]
+        if let Some(hosts) = Arc::get_mut(&mut config.hosts) {
+            hosts.enable_updates();
+        }
         let global_ipv6 = Arc::new(AtomicBool::new(config.bootstrap_ipv6));
         let dial_options = Arc::new(RwLock::new(std::mem::take(&mut config.dial_options)));
         Self::with_global_options(
             config,
+            implicit_system,
             global_ipv6,
             dial_options,
             #[cfg(feature = "embed")]
@@ -505,6 +533,7 @@ impl DnsResolver {
 
     fn with_global_options(
         mut config: ResolverConfig,
+        implicit_system: bool,
         global_ipv6: Arc<AtomicBool>,
         dial_options: Arc<RwLock<DialOptions>>,
         #[cfg(feature = "embed")] observer: Arc<
@@ -531,31 +560,120 @@ impl DnsResolver {
                 config.cache_algorithm,
             )),
         });
-        Self::with_bootstrap(config, bootstrap)
+        Self::with_bootstrap(config, bootstrap, implicit_system)
     }
 
-    fn with_bootstrap(config: ResolverConfig, bootstrap: Arc<BootstrapResolver>) -> Self {
+    fn with_bootstrap(
+        mut config: ResolverConfig,
+        bootstrap: Arc<BootstrapResolver>,
+        implicit_system: bool,
+    ) -> Self {
         let upstream_router = Arc::new(OnceLock::new());
+        let primary = Primary {
+            servers: std::mem::take(&mut config.nameservers),
+            cache: if implicit_system {
+                SYSTEM_RESPONSE_CACHE
+                    .get_or_init(|| Arc::new(WireCache::new(4096, CacheAlgorithm::Lru)))
+                    .clone()
+            } else {
+                Arc::new(WireCache::new(config.cache_max_size, config.cache_algorithm))
+            },
+        };
+        let fakeip_v6 = config
+            .fakeip_v6
+            .take()
+            .map(OnceLock::from)
+            .unwrap_or_default();
         Self {
             #[cfg(feature = "embed")]
             initiator: QueryInitiator::Other,
-            implicit_system: false,
+            implicit_system,
             ipv6: AtomicBool::new(config.ipv6),
             follow_global_ipv6: false,
             tcp_concurrent: AtomicBool::new(config.tcp_concurrent),
-            cache: Arc::new(WireCache::new(
-                config.cache_max_size,
-                config.cache_algorithm,
-            )),
+            #[cfg(feature = "embed")]
+            primary: RwLock::new(Arc::new(primary)),
+            #[cfg(not(feature = "embed"))]
+            primary,
+            fakeip_v6,
             bootstrap,
             direct: None,
             proxy_server: None,
             host_router: upstream_router.clone(),
             upstream_router,
-            system_dns: Arc::default(),
+            system_dns: if implicit_system {
+                IMPLICIT_SYSTEM_DNS
+                    .get_or_init(|| Arc::new(SystemDns::with_defaults()))
+                    .clone()
+            } else {
+                Arc::default()
+            },
             reverse_mapping: matches!(config.mode, DnsMode::Mapping | DnsMode::FakeIp)
                 .then(|| Mutex::new(LruCache::new(REVERSE_MAPPING_CAPACITY))),
             config,
+        }
+    }
+
+    #[cfg(feature = "embed")]
+    fn primary(&self) -> Arc<Primary> {
+        self.primary
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(not(feature = "embed"))]
+    fn primary(&self) -> &Primary {
+        &self.primary
+    }
+
+    /// 关闭 IPv6 只暂停合成，不能释放仍被应用使用的地址或覆盖旧租约。
+    #[cfg(feature = "embed")]
+    pub fn has_fakeip_v6_pool(&self) -> bool {
+        self.fakeip_v6.get().is_some()
+    }
+
+    /// 只替换主上游，对已配置的策略、分流解析器及其缓存不做重建。
+    #[cfg(feature = "embed")]
+    pub fn prepare_runtime_update(
+        &self,
+        hosts: HostsTable,
+        servers: Vec<NameServer>,
+        fakeip_v6: Option<Arc<FakeIpPool>>,
+    ) -> ResolverUpdate {
+        let primary = (!self.implicit_system && self.primary().servers != servers).then(|| {
+            Arc::new(Primary {
+                servers,
+                cache: Arc::new(WireCache::new(
+                    self.config.cache_max_size,
+                    self.config.cache_algorithm,
+                )),
+            })
+        });
+        ResolverUpdate {
+            hosts,
+            primary,
+            fakeip_v6,
+        }
+    }
+
+    /// 由同一解析器串行准备、持久化、提交；不重置观察者、反查表或模块覆盖层。
+    #[cfg(feature = "embed")]
+    pub fn apply_runtime_update(&self, update: ResolverUpdate) {
+        self.config.hosts.replace_configured(update.hosts);
+        if let Some(pool) = update.fakeip_v6 {
+            let _ = self.fakeip_v6.set(pool);
+        }
+        if let Some(primary) = update.primary {
+            // 旧缓存可能很大，释放它时不要阻塞新请求。
+            let old = std::mem::replace(
+                &mut *self
+                    .primary
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                primary,
+            );
+            drop(old);
         }
     }
 
@@ -573,7 +691,7 @@ impl DnsResolver {
     }
 
     fn forget_inflight(&self) {
-        self.cache.reset_pending();
+        self.primary().cache.reset_pending();
         self.bootstrap.cache.reset_pending();
         for resolver in self.outbound_resolvers() {
             resolver.forget_inflight();
@@ -607,15 +725,7 @@ impl DnsResolver {
         config.nameservers = vec![NameServer::system()];
         config.fallback = Arc::default();
         config.policy = Arc::default();
-        let mut resolver = Self::new(config);
-        resolver.implicit_system = true;
-        resolver.system_dns = IMPLICIT_SYSTEM_DNS
-            .get_or_init(|| Arc::new(SystemDns::with_defaults()))
-            .clone();
-        resolver.cache = SYSTEM_RESPONSE_CACHE
-            .get_or_init(|| Arc::new(WireCache::new(4096, CacheAlgorithm::Lru)))
-            .clone();
-        resolver
+        Self::build(config, true)
     }
 
     /// Reports whether this resolver backs the configured DNS service.
@@ -667,6 +777,7 @@ impl DnsResolver {
                 ..Default::default()
             },
             self.bootstrap.clone(),
+            false,
         );
         resolver.system_dns = self.system_dns.clone();
         #[cfg(feature = "embed")]
@@ -702,6 +813,7 @@ impl DnsResolver {
                 tls_options: self.config.tls_options.clone(),
                 ..ResolverConfig::default()
             },
+            false,
             self.bootstrap.ipv6.clone(),
             self.bootstrap.dial_options.clone(),
             #[cfg(feature = "embed")]
@@ -896,7 +1008,7 @@ impl DnsResolver {
                 ips.push(Self::fakeip_address(pool4, &lowered).await?);
             }
             if self.fake_ipv6_enabled()
-                && let Some(pool6) = &self.config.fakeip_v6
+                && let Some(pool6) = self.fakeip_v6.get()
             {
                 ips.push(Self::fakeip_address(pool6, &lowered).await?);
             }
@@ -1167,7 +1279,7 @@ impl DnsResolver {
         if self.config.mode == DnsMode::FakeIp && !self.config.fakeip_filter.should_skip(&domain) {
             let pool = match qtype {
                 RecordType::A => self.config.fakeip_v4.as_ref(),
-                RecordType::AAAA if self.fake_ipv6_enabled() => self.config.fakeip_v6.as_ref(),
+                RecordType::AAAA if self.fake_ipv6_enabled() => self.fakeip_v6.get(),
                 RecordType::AAAA | RecordType::HTTPS | RecordType::SVCB => {
                     return Ok(build_ip_response(req, question, &[], 0));
                 }
@@ -1282,12 +1394,13 @@ impl DnsResolver {
                 RecordType::A | RecordType::AAAA | RecordType::CNAME
             );
         let fallback_only = may_fallback && fallback.matches_domain(domain);
+        let upstream = self.primary();
         let servers = if let Some(policy) = policy {
             policy
         } else if fallback_only {
             &fallback.nameservers
         } else {
-            &self.config.nameservers
+            &upstream.servers
         };
         let compare_fallback = may_fallback && !fallback_only;
         if !compare_fallback && let Some(answer) = synthetic_response(servers, req) {
@@ -1324,7 +1437,7 @@ impl DnsResolver {
         let (answer, cached) = if req.signature.is_some() {
             (prepare()().await?, false)
         } else {
-            self.cache.exchange_answer(question, prepare).await?
+            upstream.cache.exchange_answer(question, prepare).await?
         };
         state.cached = cached;
         #[cfg(feature = "embed")]
@@ -1358,19 +1471,20 @@ impl DnsResolver {
     fn fakeip_pool(&self, ip: IpAddr) -> Option<&FakeIpPool> {
         match ip {
             IpAddr::V4(_) => self.config.fakeip_v4.as_deref(),
-            IpAddr::V6(_) => self.config.fakeip_v6.as_deref(),
+            IpAddr::V6(_) => self.fakeip_v6.get().map(Arc::as_ref),
         }
     }
 
     /// Clears all cached DNS responses (`POST /cache/dns/flush`).
     pub fn flush_cache(&self) {
-        self.cache.clear();
+        let primary = self.primary();
+        primary.cache.clear();
         self.bootstrap.cache.clear();
         for resolver in self.outbound_resolvers() {
-            resolver.cache.clear();
+            resolver.primary().cache.clear();
         }
         if let Some(cache) = SYSTEM_RESPONSE_CACHE.get()
-            && !Arc::ptr_eq(cache, &self.cache)
+            && !Arc::ptr_eq(cache, &primary.cache)
         {
             cache.clear();
         }
@@ -1383,19 +1497,18 @@ impl DnsResolver {
             .fakeip_v4
             .as_ref()
             .map_or(Ok(()), |pool| pool.flush());
-        let v6 = self
-            .config
-            .fakeip_v6
-            .as_ref()
-            .map_or(Ok(()), |pool| pool.flush());
+        let v6 = self.fakeip_v6.get().map_or(Ok(()), |pool| pool.flush());
         v4.and(v6)
     }
 
     /// Retains learned addresses and FakeIP leases when the DNS configuration is replaced.
     pub fn inherit_address_mappings(&self, previous: &Self) {
         for (current, old) in [
-            (&self.config.fakeip_v4, &previous.config.fakeip_v4),
-            (&self.config.fakeip_v6, &previous.config.fakeip_v6),
+            (
+                self.config.fakeip_v4.as_ref(),
+                previous.config.fakeip_v4.as_ref(),
+            ),
+            (self.fakeip_v6.get(), previous.fakeip_v6.get()),
         ] {
             if let (Some(current), Some(old)) = (current, old) {
                 current.inherit_leases(old);
@@ -1459,11 +1572,7 @@ impl DnsResolver {
     /// Returns the active persistent allocation range for IPv4 and IPv6, respectively.
     #[must_use]
     pub fn persistent_fakeip_ranges(&self) -> [Option<Range<IpAddr>>; 2] {
-        [
-            self.config.fakeip_v4.as_ref(),
-            self.config.fakeip_v6.as_ref(),
-        ]
-        .map(|pool| {
+        [self.config.fakeip_v4.as_ref(), self.fakeip_v6.get()].map(|pool| {
             pool.filter(|pool| pool.is_persistent())
                 .map(|pool| pool.allocation_range())
         })

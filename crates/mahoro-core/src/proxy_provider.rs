@@ -414,7 +414,7 @@ impl ProxyProvider {
             Source::Http { resource, parser } => {
                 #[cfg(feature = "embed")]
                 if let Some(cache) = tunnel.cache() {
-                    let key = resource.source_key(&tunnel.provider_http);
+                    let key = resource.source_key(&tunnel.provider_http.load());
                     if let Ok(Some(header)) = cache.get_subscription_info(&key) {
                         let info = SubscriptionInfo::parse(&header);
                         if info != SubscriptionInfo::default() {
@@ -438,7 +438,7 @@ impl ProxyProvider {
     pub(crate) async fn initialize_http(
         &self,
         tunnel: &Arc<Tunnel>,
-        settings: &HttpSettings,
+        settings: &arc_swap::ArcSwap<HttpSettings>,
     ) -> Result<(), String> {
         let Source::Http { resource, parser } = &self.source else {
             return Ok(());
@@ -490,10 +490,12 @@ impl ProxyProvider {
         resource: &HttpResource,
         parser: &Arc<ProxyParser>,
         tunnel: &Arc<Tunnel>,
-        settings: &HttpSettings,
+        settings: &arc_swap::ArcSwap<HttpSettings>,
     ) -> Result<bool, String> {
         let name = self.name.clone();
         let parser = parser.clone();
+        // 下载、ETag 和订阅用量的来源键必须使用同一份请求头快照。
+        let settings = &settings.load_full();
         #[cfg(feature = "embed")]
         let subscription = std::sync::OnceLock::new();
         let content = resource

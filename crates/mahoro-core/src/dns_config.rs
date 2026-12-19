@@ -50,18 +50,18 @@ static DATABASE_LOCKS: LazyLock<DatabaseLocks> = LazyLock::new(Default::default)
 
 pub(crate) struct GeodataSettings {
     urls: RawGeoXUrl,
-    loader: LoaderKind,
+    pub(crate) loader: Arc<crate::geo_rules::GeoLoader>,
     matcher: SiteMatcherKind,
-    http: HttpSettings,
+    pub(crate) http: Arc<arc_swap::ArcSwap<HttpSettings>>,
 }
 
 impl From<&RawConfig> for GeodataSettings {
     fn from(raw: &RawConfig) -> Self {
         Self {
             urls: raw.geox_url.clone(),
-            loader: LoaderKind::parse(&raw.geodata_loader),
+            loader: Arc::new(crate::geo_rules::GeoLoader::new(raw)),
             matcher: SiteMatcherKind::parse(&raw.geosite_matcher),
-            http: HttpSettings::from(raw),
+            http: Arc::new(arc_swap::ArcSwap::from_pointee(HttpSettings::from(raw))),
         }
     }
 }
@@ -195,7 +195,7 @@ impl Geodata {
         let resource = HttpResource::for_geo_update(self.url(&settings.urls), file)
             .map_err(|error| format!("can't download {label} database file: {error}"))?;
         resource
-            .update_geodata(tunnel, &settings.http, label, move |bytes| {
+            .update_geodata(tunnel, &settings.http.load_full(), label, move |bytes| {
                 self.validate(bytes, LoaderKind::Standard, SiteMatcherKind::Succinct)
             })
             .await
@@ -210,7 +210,7 @@ impl Geodata {
     ) -> Result<Option<GeoContent>, String> {
         let path = self.path(home);
         let existing = path.clone();
-        let loader = settings.loader;
+        let loader = settings.loader.get();
         let available = tokio::task::spawn_blocking(move || self.available(&existing, loader))
             .await
             .map_err(|error| error.to_string())?;
@@ -229,7 +229,7 @@ impl Geodata {
         let Some(update) = resource
             .refresh(
                 tunnel,
-                &settings.http,
+                &settings.http.load_full(),
                 None,
                 move |bytes| self.validate(bytes, loader, matcher),
                 |_| {},
@@ -729,7 +729,11 @@ mod tests {
         let mut raw = RawConfig::default();
         raw.dns.enhanced_mode = DnsMode::FakeIp;
         raw.dns.fake_ip_filter.clear();
-        let sites = Arc::new(GeoSiteRules::new(&raw, Path::new(".")));
+        let sites = Arc::new(GeoSiteRules::new(
+            &raw,
+            Path::new("."),
+            Arc::new(crate::geo_rules::GeoLoader::new(&raw)),
+        ));
         let providers = RuleProviders::new();
         let (_, addresses) = parse_nameservers_with_addresses(
             [
