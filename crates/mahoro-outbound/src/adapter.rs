@@ -6,6 +6,8 @@
 mod callback_tests;
 mod delay;
 mod history;
+#[cfg(all(test, feature = "embed"))]
+mod route_tests;
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -402,6 +404,8 @@ pub struct DelayStore {
     id: uuid::Uuid,
     #[cfg(feature = "embed")]
     definition: std::sync::OnceLock<RawDefinition>,
+    #[cfg(feature = "embed")]
+    route_signals: Mutex<Vec<Weak<crate::group::RouteSignal>>>,
     history: HistoryQueue<DelayHistory>,
     urls: RwLock<BTreeMap<String, HistoryQueue<DelayHistory>>>,
 }
@@ -412,6 +416,8 @@ impl Default for DelayStore {
             id: uuid::Uuid::new_v4(),
             #[cfg(feature = "embed")]
             definition: std::sync::OnceLock::new(),
+            #[cfg(feature = "embed")]
+            route_signals: Mutex::default(),
             history: HistoryQueue::new(MAX_DELAY_HISTORY),
             urls: RwLock::default(),
         }
@@ -437,9 +443,17 @@ impl DelayStore {
             time: Utc::now(),
             delay: delay_ms,
         });
+        #[cfg(feature = "embed")]
+        self.notify_health();
     }
 
     fn push_probe(&self, url: &str, delay: u16, url_delay: u16) {
+        self.record_probe(url, delay, url_delay);
+        #[cfg(feature = "embed")]
+        self.notify_health();
+    }
+
+    fn record_probe(&self, url: &str, delay: u16, url_delay: u16) {
         let time = Utc::now();
         self.history.push(|| DelayHistory { time, delay });
         let sample = || DelayHistory {
@@ -986,6 +1000,36 @@ impl std::fmt::Debug for RawDefinition {
 
 #[cfg(feature = "embed")]
 impl DelayStore {
+    pub(crate) fn watch_health(&self, signal: &Arc<crate::group::RouteSignal>) {
+        let mut signals = self
+            .route_signals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        signals.retain(|weak| weak.strong_count() != 0);
+        signals.push(Arc::downgrade(signal));
+    }
+
+    pub(crate) fn unwatch_health(&self, signal: &Arc<crate::group::RouteSignal>) {
+        self.route_signals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|weak| weak.as_ptr() != Arc::as_ptr(signal));
+    }
+
+    fn notify_health(&self) {
+        self.route_signals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|weak| {
+                if let Some(signal) = weak.upgrade() {
+                    signal.mark();
+                    true
+                } else {
+                    false
+                }
+            });
+    }
+
     // 各层适配器共享节点 ID 和 DelayStore，定义也只随节点保存一份。
     pub(crate) fn capture_definition(
         &self,
@@ -1220,6 +1264,23 @@ pub trait ProxyAdapter: Send + Sync {
     fn all(&self) -> Option<Vec<String>> {
         None
     }
+
+    /// 建立自动组选路基线。后续按实例变化合并通知，收到后重新读取实际成员。
+    /// 不要在调用组方法时持有接收器的借用。
+    #[cfg(feature = "embed")]
+    fn route_updates(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        None
+    }
+
+    /// 每个自动组由宿主并行驱动一份，丢弃 future 即停止；只等健康事件和一次性缓存到期。
+    #[cfg(feature = "embed")]
+    fn watch_route_health(&self) -> Option<BoxFuture<'_, ()>> {
+        None
+    }
+
+    /// 提供方替换成员后调用，重新绑定健康通知，不强制清除选路缓存。
+    #[cfg(feature = "embed")]
+    fn refresh_route_members(&self) {}
 
     /// 在转发前恢复配置保存的名称。允许提供方尚未加载，不触发测速或持久化。
     #[cfg(feature = "embed")]

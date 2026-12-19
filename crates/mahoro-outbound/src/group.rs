@@ -5,12 +5,15 @@
 use std::collections::HashMap;
 use std::io;
 use std::ops::RangeInclusive;
+#[cfg(feature = "embed")]
+use std::sync::LazyLock;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use indexmap::IndexMap;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::DynValue;
+use tokio::time::Instant;
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, ProxyAdapter, ProxyInfo,
@@ -23,11 +26,17 @@ mod balance;
 mod failure;
 mod order;
 mod plan;
+#[cfg(feature = "embed")]
+mod routes;
 use balance::Balance;
 pub use balance::BalanceStrategy;
 use failure::DialFailures;
 pub use plan::GroupPlan;
 use plan::{Kind, PlannedGroup};
+#[cfg(feature = "embed")]
+pub(crate) use routes::RouteSignal;
+#[cfg(feature = "embed")]
+use routes::RouteWatch;
 
 #[derive(Default)]
 struct GroupSnapshot {
@@ -453,6 +462,8 @@ pub struct UrlTestGroup {
     tolerance: u16,
     timeout: Duration,
     selection: Mutex<UrlTestSelection>,
+    #[cfg(feature = "embed")]
+    routes: LazyLock<RouteWatch>,
     delays: DelayStore,
     meta: GroupMeta,
 }
@@ -510,12 +521,14 @@ impl UrlTestGroup {
                 fixed: fixed.map(str::to_owned),
                 ..UrlTestSelection::default()
             }),
+            #[cfg(feature = "embed")]
+            routes: LazyLock::new(RouteWatch::default),
             delays: DelayStore::new(),
             meta,
         }
     }
 
-    /// Concurrently tests all members and updates the fastest member respecting `tolerance`.
+    /// 嵌入模式下整组测速也沿用实际选路的缓存期限。
     pub async fn refresh(&self, ctx: &DialContext) -> Vec<(String, Option<u16>)> {
         let members = self.proxies.members();
         let results = futures_util::future::join_all(members.iter().map(|proxy| async move {
@@ -526,10 +539,13 @@ impl UrlTestGroup {
         }))
         .await;
 
-        self.selection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cached_at = None;
+        #[cfg(not(feature = "embed"))]
+        {
+            self.selection
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cached_at = None;
+        }
         self.current();
         results
     }
@@ -545,6 +561,10 @@ impl UrlTestGroup {
     }
 
     fn current(&self) -> Arc<dyn ProxyAdapter> {
+        self.current_route().0
+    }
+
+    fn current_route(&self) -> (Arc<dyn ProxyAdapter>, Option<Instant>) {
         let mut selection = self
             .selection
             .lock()
@@ -559,9 +579,13 @@ impl UrlTestGroup {
             && generation == health_generation
             && cached_at.elapsed() < URL_TEST_CACHE_TTL
         {
-            return previous.clone();
+            return (previous.clone(), Some(cached_at + URL_TEST_CACHE_TTL));
         }
 
+        #[cfg(feature = "embed")]
+        if let Some(routes) = LazyLock::get(&self.routes) {
+            routes.begin_selection();
+        }
         let members = self.proxies.members();
         let alive = |proxy: &dyn ProxyAdapter| proxy.alive_for_url(&self.test_url);
         let delay = |proxy: &dyn ProxyAdapter| {
@@ -587,7 +611,7 @@ impl UrlTestGroup {
                     previous_in_tail |= selection
                         .fastest
                         .as_ref()
-                        .is_some_and(|previous| previous.name() == proxy.name());
+                        .is_some_and(|previous| Arc::ptr_eq(previous, proxy));
                     if alive(&**proxy)
                         && let current_delay = delay(&**proxy)
                         && current_delay < min_delay
@@ -607,13 +631,41 @@ impl UrlTestGroup {
                 fastest
             })
             .clone();
+        #[cfg(feature = "embed")]
+        if let Some(routes) = LazyLock::get(&self.routes)
+            && let Some(previous) = &selection.fastest
+            && !Arc::ptr_eq(previous, &winner)
+        {
+            routes.changed();
+        }
         selection.fastest = Some(winner.clone());
         selection.cached_at = Some((Instant::now(), health_generation));
-        winner
+        (winner, None)
     }
 }
 
 impl ProxyAdapter for UrlTestGroup {
+    #[cfg(feature = "embed")]
+    fn route_updates(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.routes.bind(&self.proxies);
+        let updates = self.routes.subscribe();
+        self.current();
+        Some(updates)
+    }
+
+    #[cfg(feature = "embed")]
+    fn watch_route_health(&self) -> Option<BoxFuture<'_, ()>> {
+        self.routes.bind(&self.proxies);
+        Some(Box::pin(self.routes.drive(|| self.current_route().1)))
+    }
+
+    #[cfg(feature = "embed")]
+    fn refresh_route_members(&self) {
+        if let Some(routes) = LazyLock::get(&self.routes) {
+            routes.bind(&self.proxies);
+        }
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -749,8 +801,16 @@ pub struct FallbackGroup {
     proxies: GroupMembers,
     delays: DelayStore,
     meta: GroupMeta,
-    fixed: RwLock<Option<String>>,
+    selection: RwLock<FallbackSelection>,
+    #[cfg(feature = "embed")]
+    routes: LazyLock<RouteWatch>,
     expected_status: Vec<RangeInclusive<u16>>,
+}
+
+struct FallbackSelection {
+    fixed: Option<String>,
+    #[cfg(feature = "embed")]
+    previous: Option<Arc<dyn ProxyAdapter>>,
 }
 
 impl FallbackGroup {
@@ -782,18 +842,45 @@ impl FallbackGroup {
             name,
             proxies,
             delays: DelayStore::new(),
-            fixed: RwLock::new(selected.map(str::to_owned)),
+            selection: RwLock::new(FallbackSelection {
+                fixed: selected.map(str::to_owned),
+                #[cfg(feature = "embed")]
+                previous: None,
+            }),
+            #[cfg(feature = "embed")]
+            routes: LazyLock::new(RouteWatch::default),
             expected_status,
             meta,
         }
     }
 
     fn current(&self) -> Arc<dyn ProxyAdapter> {
-        let members = self.proxies.members();
-        let mut fixed = self
-            .fixed
+        let mut selection = self
+            .selection
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(feature = "embed")]
+        if let Some(routes) = LazyLock::get(&self.routes) {
+            routes.begin_selection();
+        }
+        let winner = self.pick(&mut selection.fixed);
+        #[cfg(feature = "embed")]
+        if let Some(routes) = LazyLock::get(&self.routes)
+            && selection
+                .previous
+                .as_ref()
+                .is_none_or(|previous| !Arc::ptr_eq(previous, &winner))
+        {
+            if selection.previous.is_some() {
+                routes.changed();
+            }
+            selection.previous = Some(winner.clone());
+        }
+        winner
+    }
+
+    fn pick(&self, fixed: &mut Option<String>) -> Arc<dyn ProxyAdapter> {
+        let members = self.proxies.members();
         for proxy in members.iter() {
             if fixed.as_deref().is_some_and(|name| proxy.name() != name) {
                 continue;
@@ -809,8 +896,10 @@ impl FallbackGroup {
     }
 
     fn set_name(&self, target: &str) -> Result<(), String> {
-        *self.fixed.write().map_err(|_| "selection lock poisoned")? =
-            (!target.is_empty()).then(|| target.to_owned());
+        self.selection
+            .write()
+            .map_err(|_| "selection lock poisoned")?
+            .fixed = (!target.is_empty()).then(|| target.to_owned());
         Ok(())
     }
 
@@ -833,6 +922,30 @@ impl FallbackGroup {
 }
 
 impl ProxyAdapter for FallbackGroup {
+    #[cfg(feature = "embed")]
+    fn route_updates(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.routes.bind(&self.proxies);
+        let updates = self.routes.subscribe();
+        self.current();
+        Some(updates)
+    }
+
+    #[cfg(feature = "embed")]
+    fn watch_route_health(&self) -> Option<BoxFuture<'_, ()>> {
+        self.routes.bind(&self.proxies);
+        Some(Box::pin(self.routes.drive(|| {
+            self.current();
+            None
+        })))
+    }
+
+    #[cfg(feature = "embed")]
+    fn refresh_route_members(&self) {
+        if let Some(routes) = LazyLock::get(&self.routes) {
+            routes.bind(&self.proxies);
+        }
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -947,10 +1060,10 @@ impl ProxyAdapter for FallbackGroup {
 
     fn fixed(&self) -> Option<String> {
         Some(
-            self.fixed
+            self.selection
                 .read()
                 .ok()
-                .and_then(|name| name.clone())
+                .and_then(|selection| selection.fixed.clone())
                 .unwrap_or_default(),
         )
     }
