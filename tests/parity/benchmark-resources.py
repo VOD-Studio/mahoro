@@ -38,7 +38,7 @@ def put(ctl, path, body):
 
 def measure(binary, nodes, upstream, load, quick, metrics, failures):
     ctl, mixed, dns = free_ports(3)
-    config = {"mode": "rule", "log-level": "silent", "mixed-port": mixed, "ipv6": False,
+    config = {"mode": "rule", "log-level": "silent", "mixed-port": mixed, "ipv6": True,
               "proxies": nodes, "proxy-groups": [{"name": "Route", "type": "select",
               "proxies": ["DIRECT", *(n["name"] for n in nodes)]}], "rules": RULES,
               "hosts": {"echo.bench.test": IP, "hosts.bench.test": "198.51.100.1"},
@@ -113,6 +113,11 @@ def main():
                      "uuid": proxy["UUID"]}
         listeners[-1] = {"type": "vless", "name": "VLESS", "listen": IP, "port": ports[-1],
                          "allow-insecure": True, "users": [{"username": "bench", "uuid": proxy["UUID"]}]}
+        # The relay's loop detector keys active TCP sockets by address and port,
+        # not the full TCP tuple. Keep its inbound (::1) and outbound (127.0.0.1)
+        # endpoints disjoint even when the kernel reuses an ephemeral port.
+        for node, listener in zip(nodes, listeners, strict=True):
+            node["server"] = listener["listen"] = "::1"
         relay = {"mixed-port": mixed, "mode": "direct", "log-level": "silent", "listeners": listeners}
         files = {"cert.pem": cert.read_bytes(), "key.pem": key.read_bytes()}
         with daemon(args.original, json.dumps(relay), ctl, mixed, files):
