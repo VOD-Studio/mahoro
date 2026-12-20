@@ -2,6 +2,7 @@
 //!
 //! Ported from `reference/mihomo/rules/common/base.go` and `reference/mihomo/rules/parser.go`.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use mahoro_common::constant::RuleType;
@@ -10,10 +11,104 @@ use crate::rule::common::{
     DomainKeywordRule, DomainRegexRule, DomainRule, DomainSuffixRule, DomainWildcardRule, DscpRule,
     GeoIpRule, GeoSiteRule, InNameRule, InTypeRule, InUserRule, IpAsnRule, IpCidrRule,
     IpSuffixRule, MatchRule, NetworkTypeRule, PortRule, ProcessRule, RematchNameRule,
-    RuleSetRefRule, UidRule, parse_params,
+    RuleSetRefRule, UidRule, parse_flags, parse_params,
 };
 use crate::rule::logic::{LogicRule, SubRulesMap};
 use crate::rule::{RuleError, RuleRef};
+
+/// Split a rule before validating its target. Most rules borrow every field.
+pub struct RuleFields<'a> {
+    kind: Cow<'a, str>,
+    payload: Cow<'a, str>,
+    target: &'a str,
+    params: Option<&'a str>,
+}
+
+fn field(input: &str) -> (&str, Option<&str>) {
+    let (value, tail) = match input.split_once(',') {
+        Some((value, tail)) => (value, Some(tail)),
+        None => (input, None),
+    };
+    (value.trim_matches(' '), tail)
+}
+
+// Logic and regex payloads can span several comma-separated fields. Mihomo
+// strips spaces from each field, but never tabs or spaces inside a field.
+fn joined_payload(input: &str) -> Cow<'_, str> {
+    let input = input.trim_matches(' ');
+    if !input
+        .as_bytes()
+        .windows(2)
+        .any(|p| matches!(p, b" ," | b", "))
+    {
+        return Cow::Borrowed(input);
+    }
+    let mut result = String::with_capacity(input.len());
+    for (i, part) in input.split(',').enumerate() {
+        if i != 0 {
+            result.push(',');
+        }
+        result.push_str(part.trim_matches(' '));
+    }
+    Cow::Owned(result)
+}
+
+impl<'a> RuleFields<'a> {
+    #[must_use]
+    pub fn parse(raw: &'a str, need_target: bool) -> Self {
+        let (kind, rest) = field(raw);
+        let kind = if kind.bytes().any(|b| b.is_ascii_lowercase()) {
+            Cow::Owned(kind.to_ascii_uppercase())
+        } else {
+            Cow::Borrowed(kind)
+        };
+        let rest = rest.unwrap_or_default();
+        let (payload, target, params) = match kind.as_ref() {
+            "MATCH" => (Cow::Borrowed(""), field(rest).0, None),
+            "NOT" | "OR" | "AND" | "SUB-RULE" | "DOMAIN-REGEX" | "PROCESS-NAME-REGEX"
+            | "PROCESS-PATH-REGEX" => {
+                let (payload, target) = if need_target {
+                    rest.rsplit_once(',').unwrap_or(("", rest))
+                } else {
+                    (rest, "")
+                };
+                (joined_payload(payload), target.trim_matches(' '), None)
+            }
+            _ => {
+                let (payload, tail) = field(rest);
+                let (target, params) = if need_target {
+                    tail.map_or(("", None), field)
+                } else {
+                    ("", tail)
+                };
+                (Cow::Borrowed(payload), target, params)
+            }
+        };
+        Self {
+            kind,
+            payload,
+            target,
+            params,
+        }
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    #[must_use]
+    pub fn target(&self) -> &'a str {
+        self.target
+    }
+
+    pub fn compile(&self, sub_rules: Option<&SubRulesMap>) -> Result<RuleRef, RuleError> {
+        let flags = self.params.map_or((false, false), |params| {
+            parse_flags(params.split(',').map(|p| p.trim_matches(' ')))
+        });
+        compile(&self.kind, &self.payload, self.target, flags, sub_rules)
+    }
+}
 
 /// Splits a raw rule string (`TP,PAYLOAD,TARGET[,PARAMS...]`) matching `common.ParseRulePayload`.
 #[must_use]
@@ -21,43 +116,19 @@ pub fn parse_rule_payload(
     rule_raw: &str,
     need_target: bool,
 ) -> (String, String, String, Vec<String>) {
-    let mut items: Vec<&str> = rule_raw.split(',').map(|s| s.trim_matches(' ')).collect();
-    let tp = items.first().copied().unwrap_or("").to_ascii_uppercase();
-    let mut payload = String::new();
-    let mut target = String::new();
-    let mut params = Vec::new();
-
-    if items.len() > 1 {
-        match tp.as_str() {
-            "MATCH" => {
-                target = items[1].to_owned();
-            }
-            "NOT" | "OR" | "AND" | "SUB-RULE" | "DOMAIN-REGEX" | "PROCESS-NAME-REGEX"
-            | "PROCESS-PATH-REGEX" => {
-                if need_target && let Some(last) = items.pop() {
-                    target = last.to_owned();
-                }
-                if items.len() > 1 {
-                    payload = items[1..].join(",");
-                }
-            }
-            _ => {
-                payload = items[1].to_owned();
-                if items.len() > 2 {
-                    if need_target {
-                        target = items[2].to_owned();
-                        if items.len() > 3 {
-                            params = items[3..].iter().map(|s| (*s).to_owned()).collect();
-                        }
-                    } else {
-                        params = items[2..].iter().map(|s| (*s).to_owned()).collect();
-                    }
-                }
-            }
-        }
-    }
-
-    (tp, payload, target, params)
+    let fields = RuleFields::parse(rule_raw, need_target);
+    let params = fields.params.map_or_else(Vec::new, |params| {
+        params
+            .split(',')
+            .map(|p| p.trim_matches(' ').to_owned())
+            .collect()
+    });
+    (
+        fields.kind.into_owned(),
+        fields.payload.into_owned(),
+        fields.target.to_owned(),
+        params,
+    )
 }
 
 /// Parses a single rule line from YAML `rules:` (with target) into a [`RuleRef`].
@@ -65,13 +136,13 @@ pub fn parse_rule_line(
     rule_raw: &str,
     sub_rules: Option<SubRulesMap>,
 ) -> Result<RuleRef, RuleError> {
-    let (tp, payload, target, params) = parse_rule_payload(rule_raw, true);
-    if target.is_empty() {
+    let fields = RuleFields::parse(rule_raw, true);
+    if fields.target.is_empty() {
         return Err(RuleError::InvalidPayload(format!(
             "missing target in rule: {rule_raw}"
         )));
     }
-    parse_rule_with_subrules(&tp, &payload, &target, &params, sub_rules)
+    fields.compile(sub_rules.as_ref())
 }
 
 /// Parses rule components into a concrete [`RuleRef`], mirroring `rules.ParseRule`.
@@ -81,6 +152,22 @@ pub fn parse_rule_with_subrules(
     target: &str,
     params: &[String],
     sub_rules: Option<SubRulesMap>,
+) -> Result<RuleRef, RuleError> {
+    compile(
+        tp,
+        payload,
+        target,
+        parse_params(params),
+        sub_rules.as_ref(),
+    )
+}
+
+fn compile(
+    tp: &str,
+    payload: &str,
+    target: &str,
+    (is_src, no_resolve): (bool, bool),
+    sub_rules: Option<&SubRulesMap>,
 ) -> Result<RuleRef, RuleError> {
     if tp != "MATCH" && payload.is_empty() {
         return Err(RuleError::MissingPayload(tp.to_owned()));
@@ -93,25 +180,13 @@ pub fn parse_rule_with_subrules(
         "DOMAIN-REGEX" => Arc::new(DomainRegexRule::new(payload, target)?),
         "DOMAIN-WILDCARD" => Arc::new(DomainWildcardRule::new(payload, target)),
         "GEOSITE" => Arc::new(GeoSiteRule::new(payload, target)?),
-        "GEOIP" => {
-            let (is_src, no_resolve) = parse_params(params);
-            Arc::new(GeoIpRule::new(payload, target, is_src, no_resolve))
-        }
+        "GEOIP" => Arc::new(GeoIpRule::new(payload, target, is_src, no_resolve)),
         "SRC-GEOIP" => Arc::new(GeoIpRule::new(payload, target, true, true)),
-        "IP-ASN" => {
-            let (is_src, no_resolve) = parse_params(params);
-            Arc::new(IpAsnRule::new(payload, target, is_src, no_resolve)?)
-        }
+        "IP-ASN" => Arc::new(IpAsnRule::new(payload, target, is_src, no_resolve)?),
         "SRC-IP-ASN" => Arc::new(IpAsnRule::new(payload, target, true, true)?),
-        "IP-CIDR" | "IP-CIDR6" => {
-            let (is_src, no_resolve) = parse_params(params);
-            Arc::new(IpCidrRule::new(payload, target, is_src, no_resolve)?)
-        }
+        "IP-CIDR" | "IP-CIDR6" => Arc::new(IpCidrRule::new(payload, target, is_src, no_resolve)?),
         "SRC-IP-CIDR" => Arc::new(IpCidrRule::new(payload, target, true, true)?),
-        "IP-SUFFIX" => {
-            let (is_src, no_resolve) = parse_params(params);
-            Arc::new(IpSuffixRule::new(payload, target, is_src, no_resolve)?)
-        }
+        "IP-SUFFIX" => Arc::new(IpSuffixRule::new(payload, target, is_src, no_resolve)?),
         "SRC-IP-SUFFIX" => Arc::new(IpSuffixRule::new(payload, target, true, true)?),
         "SRC-PORT" => Arc::new(PortRule::new(payload, target, RuleType::SrcPort)?),
         "DST-PORT" => Arc::new(PortRule::new(payload, target, RuleType::DstPort)?),
@@ -145,14 +220,15 @@ pub fn parse_rule_with_subrules(
         "IN-USER" => Arc::new(InUserRule::new(payload, target)?),
         "IN-NAME" => Arc::new(InNameRule::new(payload, target)?),
         "REMATCH-NAME" => Arc::new(RematchNameRule::new(payload, target)?),
-        "SUB-RULE" => Arc::new(LogicRule::new_sub_rule(payload, target, sub_rules)?),
+        "SUB-RULE" => Arc::new(LogicRule::new_sub_rule(
+            payload,
+            target,
+            sub_rules.cloned(),
+        )?),
         "AND" => Arc::new(LogicRule::new_and(payload, target)?),
         "OR" => Arc::new(LogicRule::new_or(payload, target)?),
         "NOT" => Arc::new(LogicRule::new_not(payload, target)?),
-        "RULE-SET" => {
-            let (is_src, no_resolve) = parse_params(params);
-            Arc::new(RuleSetRefRule::new(payload, target, is_src, no_resolve))
-        }
+        "RULE-SET" => Arc::new(RuleSetRefRule::new(payload, target, is_src, no_resolve)),
         "MATCH" => Arc::new(MatchRule::new(target)),
         other => return Err(RuleError::UnsupportedType(other.to_owned())),
     };
@@ -167,8 +243,77 @@ mod tests {
 
     use mahoro_common::metadata::{InboundType, Metadata, Network};
 
-    use super::parse_rule_line;
+    use super::{parse_rule_line, parse_rule_payload};
     use crate::rule::{Rule, RuleMatchHelper, RuleWrapper};
+
+    #[test]
+    fn field_boundaries_preserve_commas_spaces_and_empty_parameters() {
+        assert_eq!(
+            parse_rule_payload(" ip-cidr , 10.0.0.0/8 , src , ,\tno-resolve ,", false),
+            (
+                "IP-CIDR".into(),
+                "10.0.0.0/8".into(),
+                String::new(),
+                vec!["src".into(), "".into(), "\tno-resolve".into(), "".into()],
+            )
+        );
+        let rule = parse_rule_line(" domain-regex , ^foo bar{1 , 3}$ , P ", None).unwrap();
+        assert_eq!((rule.payload(), rule.adapter()), ("^foo bar{1,3}$", "P"));
+        let rule = parse_rule_line("AND,((PROCESS-PATH-REGEX,^a, ,b$)),P", None).unwrap();
+        assert_eq!(rule.children()[0].payload(), "^a,,b$");
+        let rule = parse_rule_line("MATCH, P ,ignored", None).unwrap();
+        assert_eq!(rule.adapter(), "P");
+    }
+
+    #[test]
+    fn normalized_payloads_keep_utf8_adapter_boundaries() {
+        let rule = parse_rule_line("DOMAIN-SUFFIX,İ.TEST,出口A", None).unwrap();
+        assert_eq!((rule.payload(), rule.adapter()), ("i.test", "出口A"));
+        let rule = parse_rule_line("REMATCH-NAME,甲 /　乙　/ 丙,出口B", None).unwrap();
+        let mut metadata = Metadata {
+            rematch_name: "乙".into(),
+            ..Metadata::default()
+        };
+        assert_eq!(rule.payload(), "甲 /　乙　/ 丙");
+        assert_eq!(
+            rule.matches(&mut metadata, &mut RuleMatchHelper::default()),
+            (true, "出口B".into())
+        );
+    }
+
+    #[test]
+    fn partial_ip_patterns_compare_the_correct_end_of_the_same_family() {
+        for (line, address, matched) in [
+            ("IP-CIDR,192.0.2.129/25,P", "192.0.2.128", true),
+            ("IP-CIDR,192.0.2.129/25,P", "192.0.2.127", false),
+            ("IP-SUFFIX,0.0.1.5/9,P", "192.0.3.5", true),
+            ("IP-SUFFIX,0.0.1.5/9,P", "192.0.2.5", false),
+            ("IP-CIDR6,::/0,P", "192.0.2.1", false),
+            ("IP-SUFFIX,::/0,P", "2001:db8::1", true),
+            ("IP-SUFFIX,::1/128,P", "2001:db8::1", false),
+            ("IP-CIDR6,::1/128,P", "::1", true),
+        ] {
+            let rule = parse_rule_line(line, None).unwrap();
+            let mut metadata = Metadata {
+                dst_ip: Some(address.parse().unwrap()),
+                ..Metadata::default()
+            };
+            assert_eq!(
+                rule.matches(&mut metadata, &mut RuleMatchHelper::default())
+                    .0,
+                matched,
+                "{line} {address}"
+            );
+        }
+    }
+
+    #[test]
+    fn logic_checks_balance_before_children_and_accepts_sibling_groups() {
+        let rule = parse_rule_line("OR,(DOMAIN,a),(DOMAIN,b),P", None).unwrap();
+        assert_eq!(rule.payload(), "((Domain,a) || (Domain,b))");
+        let err = parse_rule_line("OR,((INVALID,a),(DOMAIN,b),P", None).unwrap_err();
+        assert_eq!(err.to_string(), "format error is missing )");
+    }
 
     #[test]
     fn inbound_lists_preserve_display_payloads_and_trim_match_values() {

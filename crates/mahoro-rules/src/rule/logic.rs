@@ -3,12 +3,13 @@
 //! Ported from `reference/mihomo/rules/logic/logic.go`.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::sync::Arc;
 
 use mahoro_common::constant::RuleType;
 use mahoro_common::metadata::Metadata;
 
-use crate::rule::parser::{parse_rule_payload, parse_rule_with_subrules};
+use crate::rule::parser::RuleFields;
 use crate::rule::{Rule, RuleError, RuleMatchHelper, RuleRef};
 
 /// Map of named sub-rule chains (`sub-rules:` YAML block).
@@ -19,8 +20,8 @@ pub type SubRulesMap = Arc<HashMap<String, Vec<RuleRef>>>;
 pub struct LogicRule {
     rule_type: RuleType,
     adapter: String,
-    formatted_payload: String,
-    rules: Vec<RuleRef>,
+    formatted_payload: Box<str>,
+    rules: Box<[RuleRef]>,
     sub_rules: Option<SubRulesMap>,
 }
 
@@ -37,8 +38,8 @@ impl LogicRule {
         Ok(Self {
             rule_type: RuleType::Not,
             adapter: adapter.to_owned(),
-            formatted_payload,
-            rules,
+            formatted_payload: formatted_payload.into(),
+            rules: rules.into(),
             sub_rules: None,
         })
     }
@@ -50,8 +51,8 @@ impl LogicRule {
         Ok(Self {
             rule_type: RuleType::Or,
             adapter: adapter.to_owned(),
-            formatted_payload,
-            rules,
+            formatted_payload: formatted_payload.into(),
+            rules: rules.into(),
             sub_rules: None,
         })
     }
@@ -63,8 +64,8 @@ impl LogicRule {
         Ok(Self {
             rule_type: RuleType::And,
             adapter: adapter.to_owned(),
-            formatted_payload,
-            rules,
+            formatted_payload: formatted_payload.into(),
+            rules: rules.into(),
             sub_rules: None,
         })
     }
@@ -85,8 +86,8 @@ impl LogicRule {
         Ok(Self {
             rule_type: RuleType::SubRules,
             adapter: target.to_owned(),
-            formatted_payload: payload.to_owned(),
-            rules,
+            formatted_payload: payload.into(),
+            rules: rules.into(),
             sub_rules,
         })
     }
@@ -181,76 +182,84 @@ fn match_sub_rules(
 }
 
 fn format_joined(rules: &[RuleRef], sep: &str) -> String {
-    let parts: Vec<String> = rules
-        .iter()
-        .map(|r| format!("({},{})", r.rule_type(), r.payload()))
-        .collect();
-    format!("({})", parts.join(sep))
+    let mut result = String::from("(");
+    for (i, rule) in rules.iter().enumerate() {
+        if i != 0 {
+            result.push_str(sep);
+        }
+        write!(result, "({},{})", rule.rule_type(), rule.payload()).unwrap();
+    }
+    result.push(')');
+    result
 }
 
 fn parse_logic_children(payload: &str) -> Result<Vec<RuleRef>, RuleError> {
     if !payload.starts_with('(') || !payload.ends_with(')') {
         return Err(RuleError::InvalidPayload("payload format error".to_owned()));
     }
-    let all_ranges = find_paren_ranges(payload)?;
-    let top_children = extract_top_level_ranges(payload.len(), &all_ranges);
-    let mut rules = Vec::with_capacity(top_children.len());
-    for (start, end) in top_children {
-        let sub_payload = &payload[start + 1..end];
-        let (tp, inner_payload, target, params) = parse_rule_payload(sub_payload, false);
-        match tp.as_str() {
-            "MATCH" | "SUB-RULE" => {
-                return Err(RuleError::InvalidPayload(format!(
-                    "unsupported rule type [{tp}] on logic rule"
-                )));
+
+    // Check the entire expression before reporting any child errors. Only
+    // strip an enclosing pair if it spans the whole expression: (a),(b)
+    // and ((a),(b)) both have two immediate children.
+    let mut depth = 0usize;
+    let mut counts = [0usize; 2];
+    for byte in payload.bytes() {
+        match byte {
+            b'(' => {
+                if let Some(count) = counts.get_mut(depth) {
+                    *count += 1;
+                }
+                depth += 1;
             }
-            "" => {
-                return Err(RuleError::InvalidPayload(format!(
-                    "[{sub_payload}] format is error"
-                )));
+            b')' if depth == 0 => {
+                return Err(RuleError::InvalidPayload("missing '('".to_owned()));
             }
+            b')' => depth -= 1,
             _ => {}
         }
-        let rule = parse_rule_with_subrules(&tp, &inner_payload, &target, &params, None)?;
-        rules.push(rule);
     }
-    Ok(rules)
-}
-
-fn find_paren_ranges(payload: &str) -> Result<Vec<(usize, usize)>, RuleError> {
-    let mut stack = Vec::new();
-    let mut ranges = Vec::new();
-    for (idx, ch) in payload.char_indices() {
-        if ch == '(' {
-            stack.push(idx);
-        } else if ch == ')' {
-            let Some(start) = stack.pop() else {
-                return Err(RuleError::InvalidPayload("missing '('".to_owned()));
-            };
-            ranges.push((start, idx));
-        }
-    }
-    if !stack.is_empty() {
+    if depth != 0 {
         return Err(RuleError::InvalidPayload(
             "format error is missing )".to_owned(),
         ));
     }
-    ranges.sort_by_key(|&(start, _)| start);
-    Ok(ranges)
-}
 
-fn extract_top_level_ranges(total_len: usize, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut top = Vec::new();
-    for &(start, end) in ranges {
-        if start == 0 && end == total_len - 1 {
-            continue;
-        }
-        let contained = top
-            .iter()
-            .any(|&(prev_start, prev_end)| prev_start < start && prev_end > end);
-        if !contained {
-            top.push((start, end));
+    let (body, count) = if counts[0] == 1 {
+        (&payload[1..payload.len() - 1], counts[1])
+    } else {
+        (payload, counts[0])
+    };
+    let mut rules = Vec::with_capacity(count);
+    let mut start = 0;
+    for (i, byte) in body.bytes().enumerate() {
+        match byte {
+            b'(' => {
+                if depth == 0 {
+                    start = i + 1;
+                }
+                depth += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    rules.push(parse_child(&body[start..i])?);
+                }
+            }
+            _ => {}
         }
     }
-    top
+    Ok(rules)
+}
+
+fn parse_child(payload: &str) -> Result<RuleRef, RuleError> {
+    let fields = RuleFields::parse(payload, false);
+    match fields.kind() {
+        tp @ ("MATCH" | "SUB-RULE") => Err(RuleError::InvalidPayload(format!(
+            "unsupported rule type [{tp}] on logic rule"
+        ))),
+        "" => Err(RuleError::InvalidPayload(format!(
+            "[{payload}] format is error"
+        ))),
+        _ => fields.compile(None),
+    }
 }

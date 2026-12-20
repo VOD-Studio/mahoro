@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use mahoro_common::constant::{DnsMode, FindProcessMode, LogLevel, TunnelMode};
+use mahoro_common::constant::{DnsMode, FindProcessMode, LogLevel, RuleType, TunnelMode};
 use mahoro_common::diagnostic;
 use mahoro_common::ip_literal as listen_address;
 use mahoro_common::structure::{DynValue, StructureDecoder};
@@ -26,7 +26,7 @@ use mahoro_outbound::outbound::{
 use mahoro_rules::cidr::IpPrefix;
 use mahoro_rules::rule::RuleRef;
 use mahoro_rules::rule::logic::SubRulesMap;
-use mahoro_rules::rule::parser::{parse_rule_payload, parse_rule_with_subrules};
+use mahoro_rules::rule::parser::RuleFields;
 use mahoro_transport::hysteria2::GeckoPacketSize;
 use serde::{Deserialize, Deserializer};
 
@@ -1319,40 +1319,56 @@ pub(crate) fn parse_with_home(
         raw.tun.inet6_address.clear();
     }
 
+    fn missing_provider<'a>(rule: &'a RuleRef, raw: &RawConfig) -> Option<&'a str> {
+        match rule.rule_type() {
+            RuleType::RuleSet => {
+                let name = rule.payload();
+                (!raw.rule_providers.contains_key(name)).then_some(name)
+            }
+            RuleType::And | RuleType::Or | RuleType::Not | RuleType::SubRules => rule
+                .children()
+                .iter()
+                .find_map(|child| missing_provider(child, raw)),
+            _ => None,
+        }
+    }
+
     let compile = |lines: &[String], location: &str, chains: Option<&SubRulesMap>| {
         let mut rules = Vec::with_capacity(lines.len());
+        let mut last_adapter = "";
         for (index, line) in lines.iter().enumerate() {
             let diagnostic = |message: String| {
                 ConfigError::ReferenceDiagnostic(format!(
                     "{location}[{index}] [{line}] error: {message}"
                 ))
             };
-            let (kind, payload, target, params) = parse_rule_payload(line, true);
+            let fields = RuleFields::parse(line, true);
+            let target = fields.target();
             if target.is_empty() {
                 return Err(diagnostic("format invalid".into()));
             }
             // Mihomo checks the target before parsing the payload. A
             // SUB-RULE can reference a chain declared later in the file.
-            if !adapters.contains(&target) {
-                if kind != "SUB-RULE" {
+            if target != last_adapter {
+                if adapters.contains(target) {
+                    last_adapter = target;
+                } else if fields.kind() != "SUB-RULE" {
                     return Err(diagnostic(format!("proxy [{target}] not found")));
-                }
-                if !raw.sub_rules.contains_key(&target) {
+                } else if !raw.sub_rules.contains_key(target) {
                     return Err(diagnostic(format!("sub-rule [{target}] not found")));
                 }
             }
-            let rule = parse_rule_with_subrules(&kind, &payload, &target, &params, chains.cloned())
+            let rule = fields
+                .compile(chains)
                 .map_err(|e| diagnostic(e.to_string()))?;
-            for name in rule.provider_names() {
-                if !raw.rule_providers.contains_key(&name) {
-                    return Err(diagnostic(format!("rule set [{name}] not found")));
-                }
+            if let Some(name) = missing_provider(&rule, &raw) {
+                return Err(diagnostic(format!("rule set [{name}] not found")));
             }
             rules.push(rule);
         }
         Ok(rules)
     };
-    let mut sub_map = HashMap::new();
+    let mut sub_map = HashMap::with_capacity(raw.sub_rules.len());
     for (name, lines) in &raw.sub_rules {
         if name.is_empty() {
             return Err(ConfigError::ReferenceDiagnostic(
@@ -1447,7 +1463,7 @@ fn validate_sub_rule_references(chains: &HashMap<String, Vec<RuleRef>>) -> Resul
         }
         visiting.push(name);
         for (index, rule) in chains[name].iter().enumerate() {
-            if rule.rule_type() != mahoro_common::constant::RuleType::SubRules {
+            if rule.rule_type() != RuleType::SubRules {
                 continue;
             }
             let target = rule.adapter();
@@ -1488,6 +1504,14 @@ mod tests {
             ("UNKNOWN,broken,Missing", "proxy [Missing] not found"),
             ("UNKNOWN,broken,DIRECT", "unsupported rule type: UNKNOWN"),
             ("RULE-SET,Absent,GLOBAL", "rule set [Absent] not found"),
+            (
+                "OR,((RULE-SET,First),(NOT,((RULE-SET,Second)))),GLOBAL",
+                "rule set [First] not found",
+            ),
+            (
+                "AND,((RULE-SET,Absent),(NETWORK,icmp)),GLOBAL",
+                "unsupported network type, only TCP/UDP",
+            ),
             ("IN-USER,alice//bob,DIRECT", "in user couldn't be empty"),
             (
                 "NETWORK,icmp,REJECT",
