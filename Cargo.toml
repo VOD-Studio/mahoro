@@ -111,9 +111,10 @@ codegen-units = 1
 strip = "symbols"
 panic = "abort"
 
-# Keep hot data-plane, rule-matching, DNS, TLS, QUIC, and crypto crates at opt-level = 3,
-# handshake/setup crates at opt-level = "s", and cold control-plane, config, VPN, firewall,
-# and archive crates at the workspace default opt-level = "z".
+# Optimize data-plane code and the YAML scanner for throughput. Favor size
+# for handshake/setup code, and use the workspace default for cold paths.
+[profile.release.package.granit-parser]
+opt-level = 3
 [profile.release.package.mahoro-common]
 opt-level = 3
 [profile.release.package.mahoro-core]
@@ -125,7 +126,7 @@ opt-level = 3
 [profile.release.package.mahoro-inbound]
 opt-level = "s"
 [profile.release.package.mahoro-mitm]
-opt-level = 3
+opt-level = "s"
 [profile.release.package.mahoro-net]
 opt-level = 3
 [profile.release.package.mahoro-outbound]
@@ -183,7 +184,7 @@ opt-level = 3
 [profile.release.package.rustls-jls]
 opt-level = 3
 [profile.release.package.shaped-rustls]
-opt-level = 3
+opt-level = "s"
 [profile.release.package.tokio-rustls]
 opt-level = 3
 [profile.release.package.tokio-rustls-jls]
