@@ -1307,21 +1307,22 @@ impl Tunnel {
             find_process(metadata).await;
             process_pending = false;
         }
-        let direct = self
-            .get_proxy("DIRECT")
-            .unwrap_or_else(|| Arc::new(DirectAdapter::new()));
+        let direct = || {
+            self.get_proxy("DIRECT")
+                .unwrap_or_else(|| Arc::new(DirectAdapter::new()))
+        };
 
         match probe
             .as_ref()
             .map_or_else(|| self.mode(), |probe| probe.mode)
         {
             TunnelMode::Direct => MatchOutcome {
-                adapter: direct,
+                adapter: direct(),
                 rule_name: String::new(),
                 rule_payload: String::new(),
             },
             TunnelMode::Global => {
-                let global = self.get_proxy("GLOBAL").unwrap_or(direct);
+                let global = self.get_proxy("GLOBAL").unwrap_or_else(direct);
                 MatchOutcome {
                     adapter: global,
                     rule_name: String::new(),
@@ -1363,7 +1364,7 @@ impl Tunnel {
                     };
                     let Some(matched) = matched else {
                         return MatchOutcome {
-                            adapter: direct,
+                            adapter: direct(),
                             rule_name: String::new(),
                             rule_payload: String::new(),
                         };
@@ -1426,11 +1427,10 @@ impl Tunnel {
         let mut resolution = None;
         let mut start_idx = 0usize;
         let mut fb_pos = 0usize;
-        let mut used_direct_misses = false;
 
-        let record_misses = |from: usize, to: usize, direct: bool| {
+        let record_misses = |from: usize, to: usize| {
             let Some(now) = now else { return };
-            if !direct && from == 0 {
+            if from == 0 {
                 table.record_prefix_misses(to, now);
             } else {
                 for rule in &rules[from..to] {
@@ -1488,36 +1488,32 @@ impl Tunnel {
                 }
             }
 
-            if winner.is_none()
-                && let Some(idx) = best_indexed
-            {
-                winner = Some((idx, rules[idx].adapter().to_owned()));
-            }
-
-            let Some((win_idx, adapter_name)) = winner else {
-                record_misses(start_idx, rules.len(), used_direct_misses);
+            let (win_idx, adapter_name) = if let Some((idx, name)) = &winner {
+                (*idx, name.as_str())
+            } else if let Some(idx) = best_indexed {
+                (idx, rules[idx].adapter())
+            } else {
+                record_misses(start_idx, rules.len());
                 return None;
             };
 
-            record_misses(start_idx, win_idx, used_direct_misses);
+            record_misses(start_idx, win_idx);
             if let Some(now) = now {
                 rules[win_idx].record_hit_at(now);
             }
 
-            if let Some(adapter) = self.get_proxy(&adapter_name) {
+            if let Some(adapter) = self.get_proxy(adapter_name) {
                 let adapter = match find_proxy_in_chain(
                     Arc::clone(&adapter),
                     metadata,
                     &[ProxyType::Pass, ProxyType::Rematch],
                 ) {
                     Some(action) if action.proxy_type() == ProxyType::Pass => {
-                        used_direct_misses = true;
                         start_idx = win_idx + 1;
                         continue;
                     }
                     Some(action) => action,
                     None if metadata.network == Network::Udp && !adapter.support_udp() => {
-                        used_direct_misses = true;
                         start_idx = win_idx + 1;
                         continue;
                     }
@@ -1534,7 +1530,6 @@ impl Tunnel {
                 });
             }
 
-            used_direct_misses = true;
             start_idx = win_idx + 1;
         }
         None
