@@ -318,3 +318,63 @@ rules: ['MATCH,custom']
         );
     }
 }
+
+#[tokio::test]
+async fn initial_health_check_waits_for_local_rule_providers() {
+    timeout(LIMIT, async {
+        let dir = std::env::temp_dir().join(format!(
+            "mahoro-embed-health-order-{}",
+            std::process::id()
+        ));
+        let rules_dir = dir.join("rules");
+        std::fs::create_dir_all(&rules_dir).unwrap();
+        let mut payload = String::from("payload:\n");
+        for i in 0..500 {
+            payload.push_str(&format!("  - '+.host{i}.example.test'\n"));
+        }
+        std::fs::write(rules_dir.join("domains.yaml"), payload).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/health", listener.local_addr().unwrap());
+        let yaml = format!(
+            "find-process-mode: 'off'
+unified-delay: false
+proxy-providers:
+  local:
+    type: inline
+    payload: [{{name: direct-node, type: direct}}]
+    health-check: {{enable: true, interval: 3600, timeout: 3000, url: '{url}', expected-status: '204'}}
+rule-providers:
+  local_rules:
+    type: file
+    behavior: domain
+    format: yaml
+    path: rules/domains.yaml
+proxy-groups:
+  - {{name: manual, type: select, use: [local]}}
+rules: ['RULE-SET,local_rules,manual', 'MATCH,DIRECT']
+"
+        );
+        let config = parse_and_validate(yaml.as_bytes()).unwrap();
+        let tunnel =
+            Tunnel::from_validated_config_at(&config, None, ConnectionManager::new(), &dir)
+                .unwrap();
+        let observed_count = tokio::join!(tunnel.initialize_providers(), async {
+            let mut stream = request(&listener).await;
+            let count = tunnel
+                .rule_providers()
+                .get("local_rules")
+                .unwrap()
+                .info()
+                .rule_count;
+            stream.write_all(OK).await.unwrap();
+            count
+        })
+        .1;
+        assert_eq!(observed_count, 500);
+        tunnel.stop_provider_updates();
+        let _ = std::fs::remove_dir_all(&dir);
+    })
+    .await
+    .unwrap();
+}

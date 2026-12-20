@@ -80,11 +80,12 @@ impl Tunnel {
             eprintln!("watch proxy providers: {error}");
         }
         let mut pending = Vec::new();
+        let mut ready_proxies = Vec::new();
         for provider in self.proxy_providers.values() {
             if provider.pending_http() {
                 pending.push(provider.clone());
             } else {
-                self.schedule_proxy(provider);
+                ready_proxies.push(provider.clone());
             }
         }
         #[cfg(not(feature = "embed"))]
@@ -113,6 +114,10 @@ impl Tunnel {
             .watch(self.rule_providers.values(), self.proxy_dialer.clone())
         {
             eprintln!("watch rule providers: {error}");
+        }
+        // 等本地规则集解析与监听都就绪后再调度代理健康检查，避免首轮测速与启动解析争抢线程。
+        for provider in &ready_proxies {
+            self.schedule_proxy(provider);
         }
         #[cfg(feature = "embed")]
         let indices = self.rule_load_order.iter().copied();
