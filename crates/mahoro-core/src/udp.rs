@@ -23,10 +23,7 @@ use crate::tunnel::Tunnel;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-async fn receive_until_idle(
-    receive: impl Future<Output = io::Result<(usize, SocketAddr)>>,
-    activity: &Notify,
-) -> Option<io::Result<(usize, SocketAddr)>> {
+async fn receive_until_idle<T>(receive: impl Future<Output = T>, activity: &Notify) -> Option<T> {
     let idle = sleep(IDLE_TIMEOUT);
     tokio::pin!(receive, idle);
     loop {
@@ -303,21 +300,28 @@ impl Tunnel {
             Ok(())
         };
         let download = async {
-            let mut buffer = PooledBuffer::new(socket.recv_buffer_size());
+            let mut buffer = None;
             loop {
-                let Some(packet) =
-                    receive_until_idle(socket.recv_from(&mut buffer), &activity).await
-                else {
+                let receive = async {
+                    if let Some(read) = socket.recv_owned() {
+                        return read.await;
+                    }
+                    let buffer =
+                        buffer.get_or_insert_with(|| PooledBuffer::new(socket.recv_buffer_size()));
+                    let (size, from) = socket.recv_from(buffer).await?;
+                    Ok((buffer[..size].to_vec(), from))
+                };
+                let Some(packet) = receive_until_idle(receive, &activity).await else {
                     return Ok(());
                 };
-                let (size, from) = packet?;
+                let (payload, from) = packet?;
                 let source = destinations
                     .lock()
                     .expect("UDP destination map")
                     .restore(from);
-                tracker.0.record_download(size as i64);
+                tracker.0.record_download(payload.len() as i64);
                 let reply = reply.lock().expect("UDP reply target").clone();
-                write_back(reply, source, buffer[..size].to_vec()).await?;
+                write_back(reply, source, payload).await?;
             }
         };
         tokio::select! {

@@ -811,6 +811,9 @@ impl TrackedStream {
     }
 }
 
+/// A received packet's payload and source address.
+pub type OwnedDatagram = (Vec<u8>, SocketAddr);
+
 /// An outbound packet connection serving multiple destinations.
 pub trait DatagramSocket: Send + Sync {
     /// Resolves destinations through this socket's outbound-specific resolver, when configured.
@@ -826,6 +829,12 @@ pub trait DatagramSocket: Send + Sync {
         payload: &'a [u8],
         target: SocketAddr,
     ) -> BoxFuture<'a, io::Result<usize>>;
+
+    /// Optional owned receive for a relay with a single reader. Raw sockets can
+    /// borrow scratch space only during the read instead of across an idle wait.
+    fn recv_owned(&self) -> Option<BoxFuture<'_, io::Result<OwnedDatagram>>> {
+        None
+    }
 
     /// Buffer length needed by `recv_from`, including any framing it decodes
     /// in place. Stream-backed adapters can carry full-length datagrams.

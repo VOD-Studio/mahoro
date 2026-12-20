@@ -77,9 +77,9 @@ use uuid::Uuid;
 
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
-    DirectIpPreference, ProxyAdapter, ProxyType, RematchTarget, TrackedDatagram, discard_datagram,
-    resolve_direct_udp_target, resolve_udp_target, terminal_stream, with_pending_handshake,
-    with_remote_ip,
+    DirectIpPreference, OwnedDatagram, ProxyAdapter, ProxyType, RematchTarget, TrackedDatagram,
+    discard_datagram, resolve_direct_udp_target, resolve_udp_target, terminal_stream,
+    with_pending_handshake, with_remote_ip,
 };
 
 mod anytls;
@@ -855,6 +855,22 @@ struct DirectDatagram {
 }
 
 impl DatagramSocket for DirectDatagram {
+    fn recv_owned(&self) -> Option<BoxFuture<'_, io::Result<OwnedDatagram>>> {
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Vec<u8>> =
+                std::cell::RefCell::new(vec![0; UDP_RECEIVE_BUFFER_SIZE]);
+        }
+        Some(Box::pin(std::future::poll_fn(|cx| {
+            // Never hold the scratch borrow across Pending or expose a prior
+            // datagram's tail. The task can resume on another worker.
+            SCRATCH.with_borrow_mut(|storage| {
+                let mut buf = ReadBuf::new(storage);
+                let peer = std::task::ready!(self.socket.poll_recv_from(cx, &mut buf))?;
+                Poll::Ready(Ok((buf.filled().to_vec(), canonical_socket_address(peer))))
+            })
+        })))
+    }
+
     fn recv_buffer_size(&self) -> usize {
         UDP_RECEIVE_BUFFER_SIZE
     }
