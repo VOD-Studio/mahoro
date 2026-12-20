@@ -53,7 +53,7 @@ use mahoro_transport::tlsmirror::enrollment;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::cache::CacheStore;
 use crate::config::{ConfigError, RawConfig, ValidatedConfig};
@@ -1795,83 +1795,58 @@ impl Tunnel {
             }
         }
 
-        let (send_payload, mut prefetched) = oneshot::channel::<Vec<u8>>();
-        let mut early_payload = None;
+        let mut prefix = sniffed_prefix;
         let (dial, matched, initial_upload) = {
-            let dial = async {
-                let matched = self.match_inbound(&mut metadata).await?;
-                let ctx = self.dial_context();
-                let hosts_target = self.hosts_dial_target(&mut metadata);
-                let mut initial_upload = 0;
-                let mut retry = DialRetry::new();
-                let dial = loop {
-                    let establish = async {
-                        let mut dial = matched
-                            .adapter
-                            .dial_tracked(hosts_target.as_ref().unwrap_or(&metadata), &ctx)
-                            .await?;
-                        if dial.stream.as_ref().needs_handshake() {
-                            let payload = match early_payload {
-                                Some(ref mut payload) => payload,
-                                None => early_payload
-                                    .insert((&mut prefetched).await.unwrap_or_default()),
-                            };
-                            if payload.is_empty() {
-                                let _ = dial.stream.write(&[]).await?;
-                            } else {
-                                dial.stream.write_all(payload).await?;
-                            }
-                            dial.stream.flush().await?;
-                            initial_upload = payload.len() as i64;
-                            payload.clear();
+            // Drive a single bounded read alongside routing and each dial. Only an
+            // early handshake must wait for it; a normal dial cancels it on drop.
+            let mut read = std::pin::pin!(inbound.first_payload());
+            let matched =
+                prefetch_during(&mut read, &mut prefix, self.match_inbound(&mut metadata)).await?;
+            let ctx = self.dial_context();
+            let hosts_target = self.hosts_dial_target(&mut metadata);
+            let mut initial_upload = 0;
+            let mut retry = DialRetry::new();
+            loop {
+                let establish = async {
+                    let connect = matched
+                        .adapter
+                        .dial_tracked(hosts_target.as_ref().unwrap_or(&metadata), &ctx);
+                    let mut dial = prefetch_during(&mut read, &mut prefix, connect).await?;
+                    if dial.stream.as_ref().needs_handshake() {
+                        let payload = match prefix.as_deref() {
+                            Some(payload) => payload,
+                            None => prefix.insert(read.as_mut().await).as_slice(),
+                        };
+                        if payload.is_empty() {
+                            let _ = dial.stream.write(&[]).await?;
+                        } else {
+                            dial.stream.write_all(payload).await?;
                         }
-                        Ok(dial)
-                    };
-                    let attempt = retry
-                        .attempt(establish, |error| {
-                            self.log_dial_error(&matched, &metadata, error)
-                        })
-                        .await;
-                    #[cfg(feature = "embed")]
-                    if let Err(error) = &attempt
-                        && self.allows_inbound(metadata.inbound_type)
-                    {
-                        self.stats().notify_dial_failure(&matched, &metadata, error);
+                        dial.stream.flush().await?;
+                        initial_upload = payload.len() as i64;
+                        // Preserve the prefix across failed writes, but never replay
+                        // bytes already accepted by the winning handshake.
+                        prefix = None;
                     }
-                    if let Some(dial) = attempt? {
-                        break dial;
-                    }
+                    Ok(dial)
                 };
-                Ok::<_, io::Error>((dial, matched, initial_upload))
-            };
-            let prefetch = async {
-                let payload = match sniffed_prefix {
-                    Some(prefix) => prefix,
-                    None => {
-                        let mut prefix = Vec::with_capacity(FIRST_PAYLOAD_LIMIT);
-                        let mut reader = (&mut inbound).take(FIRST_PAYLOAD_LIMIT as u64);
-                        let _ = tokio::time::timeout(
-                            FIRST_PAYLOAD_TIMEOUT,
-                            reader.read_buf(&mut prefix),
-                        )
-                        .await;
-                        prefix
-                    }
-                };
-                let _ = send_payload.send(payload);
-            };
-            tokio::pin!(dial);
-            // A normal dial cancels a pending read. An early handshake can wait for
-            // the same bounded read, even after routing or a previous dial failed.
-            tokio::select! {
-                biased;
-                () = prefetch => dial.await,
-                result = &mut dial => result,
+                let attempt = retry
+                    .attempt(establish, |error| {
+                        self.log_dial_error(&matched, &metadata, error)
+                    })
+                    .await;
+                #[cfg(feature = "embed")]
+                if let Err(error) = &attempt
+                    && self.allows_inbound(metadata.inbound_type)
+                {
+                    self.stats().notify_dial_failure(&matched, &metadata, error);
+                }
+                if let Some(dial) = attempt? {
+                    break (dial, matched, initial_upload);
+                }
             }
-        }?;
-        let relay_prefix = early_payload
-            .or_else(|| prefetched.try_recv().ok())
-            .unwrap_or_default();
+        };
+        let relay_prefix = prefix.unwrap_or_default();
         let mut outbound = dial.stream;
         if let Some(ip) = outbound.as_ref().remote_ip() {
             metadata.remote_dst = ip.to_string();
@@ -2387,7 +2362,44 @@ enum InboundStream<'a> {
     Dyn(&'a mut dyn DynInboundStream),
 }
 
+async fn prefetch_during<T>(
+    read: &mut (impl Future<Output = Vec<u8>> + Unpin),
+    prefix: &mut Option<Vec<u8>>,
+    operation: impl Future<Output = T>,
+) -> T {
+    if prefix.is_some() {
+        return operation.await;
+    }
+    tokio::pin!(operation);
+    tokio::select! {
+        biased;
+        bytes = read => {
+            *prefix = Some(bytes);
+            operation.await
+        }
+        result = &mut operation => result,
+    }
+}
+
 impl InboundStream<'_> {
+    async fn first_payload(&mut self) -> Vec<u8> {
+        tokio::time::timeout(FIRST_PAYLOAD_TIMEOUT, async {
+            if let Self::Tcp(stream) = self
+                && stream.readable().await.is_err()
+            {
+                return Vec::new();
+            }
+            let mut prefix = Vec::with_capacity(FIRST_PAYLOAD_LIMIT);
+            let _ = self
+                .take(FIRST_PAYLOAD_LIMIT as u64)
+                .read_buf(&mut prefix)
+                .await;
+            prefix
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn as_tcp(&self) -> Option<&TcpStream> {
         match self {
@@ -2682,7 +2694,7 @@ struct CopyDir {
 impl CopyDir {
     fn new(prefix: Vec<u8>) -> Self {
         Self {
-            buf: PooledBuffer::new(RELAY_BUF_SIZE),
+            buf: PooledBuffer::new(FIRST_PAYLOAD_LIMIT),
             prefix,
             prefix_pos: 0,
             pos: 0,
@@ -2739,6 +2751,11 @@ impl CopyDir {
                 self.pos += n;
                 on_bytes(n);
                 self.need_flush = true;
+            }
+            // Don't reserve two full relay windows for idle or one-way streams.
+            // Grow only after forwarding a full initial read, never mid-write.
+            if self.cap == self.buf.len() && self.cap < RELAY_BUF_SIZE {
+                self.buf = PooledBuffer::new(RELAY_BUF_SIZE);
             }
             self.pos = 0;
             self.cap = 0;
