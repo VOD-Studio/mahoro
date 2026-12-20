@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use dashmap::{DashMap, mapref::entry::Entry};
@@ -54,6 +54,58 @@ pub(crate) struct UdpIngress<'a> {
 
 type UdpResponse = (SocketAddr, Vec<u8>, oneshot::Sender<io::Result<()>>);
 type FramedResponse = (SocketAddr, Vec<u8>);
+
+struct ReplySender {
+    socket: RwLock<Option<Arc<UdpSocket>>>,
+    blocked: mpsc::Sender<UdpResponse>,
+}
+
+struct BoundSocket {
+    socket: Arc<UdpSocket>,
+    replies: Arc<ReplySender>,
+}
+
+impl BoundSocket {
+    fn new(socket: UdpSocket) -> (Self, mpsc::Receiver<UdpResponse>) {
+        let (blocked, outgoing) = mpsc::channel(128);
+        let socket = Arc::new(socket);
+        let replies = Arc::new(ReplySender {
+            socket: RwLock::new(Some(socket.clone())),
+            blocked,
+        });
+        (Self { socket, replies }, outgoing)
+    }
+}
+
+impl Drop for BoundSocket {
+    fn drop(&mut self) {
+        // A session can outlive its listener. Revoke the socket and finish any
+        // synchronous sends before a replacement listener rebinds this port.
+        self.replies.socket.write().expect("UDP listener").take();
+    }
+}
+
+impl ReplySender {
+    async fn send(&self, peer: SocketAddr, payload: Vec<u8>) -> io::Result<()> {
+        {
+            let socket = self.socket.read().expect("UDP listener");
+            let socket = socket.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+            match socket.try_send_to(&payload, peer) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                result => return result.map(|_| ()),
+            }
+        }
+
+        // Only the listener waits for writable readiness. A blocked session
+        // must neither keep the port bound nor send after cancellation.
+        let (result, sent) = oneshot::channel();
+        self.blocked
+            .send((peer, payload, result))
+            .await
+            .map_err(io::Error::other)?;
+        sent.await.map_err(io::Error::other)?
+    }
+}
 
 async fn recv_datagram(
     socket: &UdpSocket,
@@ -124,7 +176,7 @@ struct Incoming<'a> {
 enum Reply {
     Listener {
         peer: SocketAddr,
-        sender: mpsc::Sender<UdpResponse>,
+        sender: Arc<ReplySender>,
         format: UdpReplyFormat,
     },
     Roaming(Arc<RoamingReply>),
@@ -142,7 +194,7 @@ struct RoamingReply {
     source: SocketAddr,
     local: SocketAddr,
     peer: Mutex<SocketAddr>,
-    sender: mpsc::Sender<UdpResponse>,
+    sender: Arc<ReplySender>,
     codec: Arc<Ss2022UdpReply>,
 }
 
@@ -159,7 +211,7 @@ impl RoamingReplies {
         codec: Arc<Ss2022UdpReply>,
         peer: SocketAddr,
         local: SocketAddr,
-        sender: &mpsc::Sender<UdpResponse>,
+        sender: &Arc<ReplySender>,
     ) -> Arc<RoamingReply> {
         const IDLE: Duration = Duration::from_secs(300);
         let now = Instant::now();
@@ -227,18 +279,19 @@ impl UdpSessions {
             UDP_RECEIVE_BUFFER_SIZE
         };
         let mut buffer = PooledBuffer::new(socket_capacity);
-        let (replies, mut outgoing) = mpsc::channel::<UdpResponse>(128);
+        let (bound, mut outgoing) = BoundSocket::new(socket);
         #[cfg(feature = "embed")]
         let mut roaming = RoamingReplies::default();
 
         crate::listener::serve(async move {
             loop {
-                let (size, peer) = match recv_datagram(&socket, &mut buffer, &mut outgoing).await {
-                    Ok(received) => received,
-                    // Windows reports ICMP port-unreachable on a previous send_to as WSAECONNRESET.
-                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
-                    Err(error) => return Err(error),
-                };
+                let (size, peer) =
+                    match recv_datagram(&bound.socket, &mut buffer, &mut outgoing).await {
+                        Ok(received) => received,
+                        // Windows reports ICMP port-unreachable on a previous send_to as WSAECONNRESET.
+                        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
+                        Err(error) => return Err(error),
+                    };
                 if size > UDP_RECEIVE_BUFFER_SIZE {
                     continue;
                 }
@@ -250,11 +303,11 @@ impl UdpSessions {
                             #[cfg(not(feature = "embed"))]
                             let mut roaming =
                                 self.roaming.lock().expect("Shadowsocks 2022 reply routes");
-                            Reply::Roaming(roaming.update(codec, peer, local, &replies))
+                            Reply::Roaming(roaming.update(codec, peer, local, &bound.replies))
                         }
                         format => Reply::Listener {
                             peer,
-                            sender: replies.clone(),
+                            sender: bound.replies.clone(),
                             format,
                         },
                     };
@@ -615,14 +668,14 @@ impl WriteBack {
                     }
                     UdpReplyFormat::Shadowsocks2022(_) => unreachable!("roaming UDP reply"),
                 };
-                send_datagram(peer, sender, payload).await
+                sender.send(peer, payload).await
             }
             Reply::Roaming(route) => {
                 let packet = route
                     .codec
                     .encrypt(&SocksAddr::from_socket_addr(origin), &payload)?;
                 let peer = *route.peer.lock().expect("Shadowsocks 2022 reply peer");
-                send_datagram(peer, route.sender.clone(), packet).await
+                route.sender.send(peer, packet).await
             }
             Reply::Framed { sender, can_reply } => {
                 if !can_reply {
@@ -741,24 +794,40 @@ impl TunSocket {
     }
 }
 
-async fn send_datagram(
-    peer: SocketAddr,
-    sender: mpsc::Sender<UdpResponse>,
-    payload: Vec<u8>,
-) -> io::Result<()> {
-    let (result, sent) = oneshot::channel();
-    sender
-        .send((peer, payload, result))
-        .await
-        .map_err(io::Error::other)?;
-    sent.await.map_err(io::Error::other)?
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(feature = "embed")]
     use mahoro_core::config::RawConfig;
+
+    #[tokio::test]
+    async fn old_session_cannot_hold_or_send_from_a_rebound_listener() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local = socket.local_addr().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = client.local_addr().unwrap();
+        let (bound, _outgoing) = BoundSocket::new(socket);
+        let reply = bound.replies.clone();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            bound.socket.writable().await.unwrap();
+            reply.send(peer, vec![1]).await.unwrap();
+            let mut buffer = [0; 1];
+            assert_eq!(client.recv_from(&mut buffer).await.unwrap(), (1, local));
+            assert_eq!(buffer, [1]);
+
+            drop(bound);
+            let replacement = UdpSocket::bind(local).await.unwrap();
+            assert_eq!(
+                reply.send(peer, vec![2]).await.unwrap_err().kind(),
+                io::ErrorKind::NotConnected
+            );
+            replacement.send_to(&[3], peer).await.unwrap();
+            assert_eq!(client.recv_from(&mut buffer).await.unwrap(), (1, local));
+            assert_eq!(buffer, [3]);
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn burst_keeps_empty_datagrams_and_services_replies_without_another_read() {
