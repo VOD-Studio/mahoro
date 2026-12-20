@@ -115,7 +115,7 @@ pub struct DialOptions {
     pub multipath: bool,
     /// Allow the first write to travel in the TCP SYN when supported.
     pub fast_open: bool,
-    /// Enable `SO_REUSEADDR` on bound sockets.
+    /// Enable `SO_REUSEADDR` when binding an explicit UDP port.
     pub reuse_addr: bool,
 }
 
@@ -389,7 +389,9 @@ impl Dialer {
             sock.set_only_v6(false)?;
         }
         sock.set_nonblocking(true)?;
-        if opts.reuse_addr {
+        // With SO_REUSEADDR, concurrent ephemeral binds can pick the same
+        // source port and deliver replies to the wrong DNS query or UDP relay.
+        if local_addr.port() != 0 && opts.reuse_addr {
             sock.set_reuse_address(true)?;
         }
         configure(&sock, opts)?;
@@ -833,6 +835,49 @@ mod tests {
             assert_eq!(actual, expected, "{local_address:?} via {peer}");
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ephemeral_udp_sockets_cannot_be_shadowed_by_a_second_bind() {
+        let dialer = Dialer::default();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let remote = peer.local_addr().unwrap();
+        let local = "127.0.0.1:0".parse().unwrap();
+        for socket in [
+            dialer.connect_udp(remote, None).await.unwrap(),
+            dialer.bind_udp_for(local, remote, None).unwrap(),
+        ] {
+            let address = socket.local_addr().unwrap();
+            let err = dialer.bind_udp(address, None).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+            socket.send_to(b"query", remote).await.unwrap();
+            let mut buf = [0; 5];
+            assert_eq!(peer.recv_from(&mut buf).await.unwrap(), (5, address));
+            assert_eq!(&buf, b"query");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn explicit_udp_port_can_still_be_shared() {
+        use socket2::{Domain, Socket, Type};
+
+        let first = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        first.set_reuse_address(true).unwrap();
+        let local: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        first.bind(&local.into()).unwrap();
+        let address = first.local_addr().unwrap().as_socket().unwrap();
+        let second = Dialer::default().bind_udp(address, None).unwrap();
+        assert_eq!(second.local_addr().unwrap(), address);
+        let exclusive = DialOptions {
+            reuse_addr: false,
+            ..DialOptions::default()
+        };
+        let err = Dialer::default()
+            .bind_udp(address, Some(&exclusive))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
     }
 
     #[tokio::test]
