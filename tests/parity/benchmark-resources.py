@@ -109,7 +109,11 @@ def main():
         ctl, mixed, *ports = free_ports(6)
         nodes, listeners = proxy["relay_config"](ports)
         nodes[2]["cipher"] = "aes-128-gcm"
-        relay = {"mixed-port": mixed, "mode": "direct", "log-level": "silent", "listeners": listeners[:-1]}
+        nodes[-1] = {"type": "vless", "name": "VLESS", "server": IP, "port": ports[-1],
+                     "uuid": proxy["UUID"]}
+        listeners[-1] = {"type": "vless", "name": "VLESS", "listen": IP, "port": ports[-1],
+                         "allow-insecure": True, "users": [{"username": "bench", "uuid": proxy["UUID"]}]}
+        relay = {"mixed-port": mixed, "mode": "direct", "log-level": "silent", "listeners": listeners}
         files = {"cert.pem": cert.read_bytes(), "key.pem": key.read_bytes()}
         with daemon(args.original, json.dumps(relay), ctl, mixed, files):
             for i in range(args.rounds):
@@ -117,7 +121,7 @@ def main():
                     row = {"round": i, "name": name, "metrics": {}, "failures": {}}
                     rows.append(row)
                     try:
-                        measure(binaries[name], nodes[:-1], upstream.port, load, args.quick,
+                        measure(binaries[name], nodes, upstream.port, load, args.quick,
                                 row["metrics"], row["failures"])
                     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                         row["failures"]["run"] = str(exc)
