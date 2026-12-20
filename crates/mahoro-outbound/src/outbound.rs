@@ -855,6 +855,10 @@ struct DirectDatagram {
 }
 
 impl DatagramSocket for DirectDatagram {
+    fn recv_buffer_size(&self) -> usize {
+        UDP_RECEIVE_BUFFER_SIZE
+    }
+
     fn send_to<'a>(
         &'a self,
         payload: &'a [u8],
@@ -874,7 +878,7 @@ impl DatagramSocket for DirectDatagram {
         buffer: &'a mut [u8],
     ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
         Box::pin(async move {
-            let limit = buffer.len().min(UDP_RECEIVE_BUFFER_SIZE);
+            let limit = buffer.len().min(self.recv_buffer_size());
             let (len, source) = self.socket.recv_from(&mut buffer[..limit]).await?;
             Ok((len, canonical_socket_address(source)))
         })
@@ -1504,6 +1508,10 @@ struct Socks5Datagram {
 }
 
 impl DatagramSocket for Socks5Datagram {
+    fn recv_buffer_size(&self) -> usize {
+        self.relay.socket.recv_buffer_size()
+    }
+
     fn send_to<'a>(
         &'a self,
         payload: &'a [u8],
@@ -2065,6 +2073,10 @@ impl DatagramSocket for UotClient<BoxedStream> {
 }
 
 impl DatagramSocket for ShadowsocksDatagram {
+    fn recv_buffer_size(&self) -> usize {
+        self.relay.socket.recv_buffer_size()
+    }
+
     fn send_to<'a>(
         &'a self,
         payload: &'a [u8],

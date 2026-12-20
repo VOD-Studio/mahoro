@@ -303,7 +303,7 @@ impl Tunnel {
             Ok(())
         };
         let download = async {
-            let mut buffer = PooledBuffer::new(u16::MAX as usize);
+            let mut buffer = PooledBuffer::new(socket.recv_buffer_size());
             loop {
                 let Some(packet) =
                     receive_until_idle(socket.recv_from(&mut buffer), &activity).await

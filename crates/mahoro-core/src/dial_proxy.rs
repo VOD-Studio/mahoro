@@ -284,6 +284,10 @@ impl TrackedProxyDatagram {
 }
 
 impl DatagramSocket for TrackedProxyDatagram {
+    fn recv_buffer_size(&self) -> usize {
+        self.socket.recv_buffer_size()
+    }
+
     fn send_to<'a>(
         &'a self,
         payload: &'a [u8],

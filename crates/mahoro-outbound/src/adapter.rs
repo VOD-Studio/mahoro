@@ -827,6 +827,12 @@ pub trait DatagramSocket: Send + Sync {
         target: SocketAddr,
     ) -> BoxFuture<'a, io::Result<usize>>;
 
+    /// Buffer length needed by `recv_from`, including any framing it decodes
+    /// in place. Stream-backed adapters can carry full-length datagrams.
+    fn recv_buffer_size(&self) -> usize {
+        u16::MAX as usize
+    }
+
     fn recv_from<'a>(
         &'a self,
         buffer: &'a mut [u8],
@@ -945,6 +951,10 @@ pub(crate) fn discard_datagram(
 struct DiscardDatagram;
 
 impl DatagramSocket for DiscardDatagram {
+    fn recv_buffer_size(&self) -> usize {
+        0
+    }
+
     fn send_to<'a>(
         &'a self,
         payload: &'a [u8],
