@@ -103,7 +103,7 @@ impl Ss2022TcpServer {
         if io.read(&mut request).await? != request.len() {
             return Err(invalid("incomplete Shadowsocks 2022 request header"));
         }
-        let (salt, preface) = request.split_at(salt_len);
+        let (salt, preface) = request.split_at_mut(salt_len);
         if !self
             .replay
             .lock()
@@ -113,7 +113,7 @@ impl Ss2022TcpServer {
             return Err(invalid("reused Shadowsocks 2022 request salt"));
         }
 
-        let (identity, header) = preface.split_at(identity_len);
+        let (identity, header) = preface.split_at_mut(identity_len);
         let (index, key) = if self.users.is_empty() {
             (None, &self.key)
         } else {
@@ -128,8 +128,7 @@ impl Ss2022TcpServer {
         };
         let aead = AeadInstance::new(self.kind, &self.kind.derive_subkey(key, salt));
         let mut nonce = [0; MAX_NONCE_SIZE];
-        let header = aead
-            .open(&nonce, header)
+        aead.open_in_place(&nonce, header)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let timestamp = u64::from_be_bytes(header[1..9].try_into().unwrap());
         if header[0] != 0 || timestamp.abs_diff(unix_timestamp()?) > SS2022_TIMESTAMP_TOLERANCE {
@@ -140,16 +139,18 @@ impl Ss2022TcpServer {
         let length = u16::from_be_bytes(header[9..11].try_into().unwrap());
         let mut body = vec![0; usize::from(length) + TAG_SIZE];
         io.read_exact(&mut body).await?;
-        let body = aead
-            .open(&nonce, &body)
+        let plain_len = aead
+            .open_in_place(&nonce, &mut body)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        let (target, end) = SocksAddr::decode_slice(&body)?;
-        let padding_len = body
+        let plain = &body[..plain_len];
+        let (target, end) = SocksAddr::decode_slice(plain)?;
+        let padding_len = plain
             .get(end..end + 2)
             .ok_or_else(|| invalid("missing Shadowsocks 2022 padding length"))?;
         let padding = usize::from(u16::from_be_bytes(padding_len.try_into().unwrap()));
-        let payload = body
-            .get(end + 2 + padding..)
+        let payload_start = end + 2 + padding;
+        let payload = plain
+            .get(payload_start..)
             .ok_or_else(|| invalid("invalid Shadowsocks 2022 padding"))?;
         if padding == 0 && payload.is_empty() {
             return Err(invalid("missing Shadowsocks 2022 padding and payload"));
@@ -157,8 +158,15 @@ impl Ss2022TcpServer {
 
         increment_nonce_le(&mut nonce);
         let mut stream = SsStream::new(io, self.kind, key.clone());
-        stream.read_state = ReadState::ChunkLen { aead, nonce };
-        stream.read_plain.extend(payload);
+        stream.read_state = ReadState::Records {
+            aead,
+            nonce,
+            payload_len: None,
+        };
+        if !payload.is_empty() {
+            stream.verified = payload_start..plain_len;
+            stream.read_raw = body;
+        }
         stream.response_request_salt = Some(salt.to_vec());
         Ok((stream, target, index))
     }
@@ -187,6 +195,43 @@ fn invalid(message: &'static str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn partial_request_payload_precedes_a_maximum_size_record() {
+        use base64::Engine as _;
+
+        let kind = SsCipherKind::Blake3Aes128Gcm;
+        let key = [0x33; 16];
+        let server =
+            Ss2022TcpServer::new(kind, PSK_BASE64.encode(key).as_bytes(), [].into_iter()).unwrap();
+        let target = SocksAddr::parse_host_port("127.0.0.1", 8080);
+        let mut request = target.to_bytes().unwrap();
+        request.extend_from_slice(b"\0\x01\xfffirst");
+        let mut header = [0; REQUEST_FIXED_LEN];
+        header[1..9].copy_from_slice(&unix_timestamp().unwrap().to_be_bytes());
+        header[9..].copy_from_slice(&(request.len() as u16).to_be_bytes());
+        let mut wire = vec![0x44; 16];
+        let cipher = AeadInstance::new(kind, &kind.derive_subkey(&key, &wire));
+        let mut nonce = [0; MAX_NONCE_SIZE];
+        let payload = vec![0x5a; usize::from(u16::MAX)];
+        for part in [
+            header.as_slice(),
+            &request,
+            &u16::MAX.to_be_bytes(),
+            &payload,
+        ] {
+            cipher.seal_into(&nonce, part, &mut wire);
+            increment_nonce_le(&mut nonce);
+        }
+
+        let (mut reader, address, _) = server.accept(wire.as_slice()).await.unwrap();
+        assert_eq!(address, target);
+        assert_eq!(reader.read_u8().await.unwrap(), b'f');
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(&rest[..4], b"irst");
+        assert_eq!(&rest[4..], &payload);
+    }
 
     #[test]
     fn rejected_duplicates_do_not_extend_the_salt_lifetime() {

@@ -478,14 +478,11 @@ enum ReadState {
     Response2022 {
         request_salt: Vec<u8>,
     },
-    ChunkLen {
+    Records {
         aead: AeadInstance,
         nonce: [u8; MAX_NONCE_SIZE],
-    },
-    ChunkBody {
-        aead: AeadInstance,
-        nonce: [u8; MAX_NONCE_SIZE],
-        payload_len: usize,
+        // None expects a length; even an empty Sing body has an authentication tag.
+        payload_len: Option<u16>,
     },
 }
 
@@ -499,8 +496,8 @@ pub struct SsStream<IO> {
     read_raw: Vec<u8>,
     read_raw_pos: usize,
     read_raw_end: usize,
-    read_plain: Vec<u8>,
-    read_plain_pos: usize,
+    // Authenticated bytes in read_raw; drain before compacting or reading more.
+    verified: std::ops::Range<usize>,
     read_error: Option<io::Error>,
     eof: bool,
     write_aead: Option<AeadInstance>,
@@ -539,8 +536,7 @@ impl<IO> SsStream<IO> {
             read_raw: Vec::new(),
             read_raw_pos: 0,
             read_raw_end: 0,
-            read_plain: Vec::new(),
-            read_plain_pos: 0,
+            verified: 0..0,
             read_error: None,
             eof: false,
             write_aead: None,
@@ -583,11 +579,10 @@ impl<IO> SsStream<IO> {
 
     fn init_writer(&mut self) -> io::Result<()> {
         if self.write_aead.is_none() {
-            let mut salt = vec![0u8; self.salt_len()];
-            rand::rng().fill(salt.as_mut_slice());
-            self.write_aead = Some(self.session_cipher(&salt)?);
-            self.write_buf.extend_from_slice(&salt);
-            self.write_nonce = [0; MAX_NONCE_SIZE];
+            let salt = &mut [0u8; 32][..self.salt_len()];
+            rand::rng().fill(salt);
+            self.write_aead = Some(self.session_cipher(salt)?);
+            self.write_buf.extend_from_slice(salt);
         }
         Ok(())
     }
@@ -604,8 +599,17 @@ impl<IO> SsStream<IO> {
         Ok(())
     }
 
-    fn process_read_buffer(&mut self) -> io::Result<()> {
+    fn process_read_buffer(&mut self, buf: &mut ReadBuf<'_>) -> io::Result<()> {
         loop {
+            if !self.verified.is_empty() {
+                let end = self.verified.start + buf.remaining().min(self.verified.len());
+                buf.put_slice(&self.read_raw[self.verified.start..end]);
+                self.verified.start = end;
+                // Snell uses one authenticated record per UDP datagram.
+                if buf.remaining() == 0 || matches!(self.format, StreamFormat::Snell) {
+                    return Ok(());
+                }
+            }
             let avail = self.read_raw_end - self.read_raw_pos;
             match &mut self.read_state {
                 ReadState::Salt => {
@@ -613,15 +617,13 @@ impl<IO> SsStream<IO> {
                     if avail < salt_len {
                         return Ok(());
                     }
-                    let mut salt = [0u8; 32];
-                    salt[..salt_len].copy_from_slice(
-                        &self.read_raw[self.read_raw_pos..self.read_raw_pos + salt_len],
-                    );
-                    self.read_raw_pos += salt_len;
-                    self.read_state = ReadState::ChunkLen {
-                        aead: self.session_cipher(&salt[..salt_len])?,
-                        nonce: [0u8; MAX_NONCE_SIZE],
+                    let end = self.read_raw_pos + salt_len;
+                    self.read_state = ReadState::Records {
+                        aead: self.session_cipher(&self.read_raw[self.read_raw_pos..end])?,
+                        nonce: [0; MAX_NONCE_SIZE],
+                        payload_len: None,
                     };
+                    self.read_raw_pos = end;
                 }
                 ReadState::Response2022 { request_salt } => {
                     let salt_len = request_salt.len();
@@ -629,14 +631,11 @@ impl<IO> SsStream<IO> {
                     if avail < header_len {
                         return Ok(());
                     }
-                    let mut salt = [0u8; 32];
-                    salt[..salt_len].copy_from_slice(
-                        &self.read_raw[self.read_raw_pos..self.read_raw_pos + salt_len],
-                    );
-                    let key = self.kind.derive_subkey(&self.master_key, &salt[..salt_len]);
+                    let hdr_start = self.read_raw_pos + salt_len;
+                    let salt = &self.read_raw[self.read_raw_pos..hdr_start];
+                    let key = self.kind.derive_subkey(&self.master_key, salt);
                     let aead = AeadInstance::new(self.kind, &key);
                     let mut nonce = [0; MAX_NONCE_SIZE];
-                    let hdr_start = self.read_raw_pos + salt_len;
                     let hdr_end = self.read_raw_pos + header_len;
                     let plain_len = aead
                         .open_in_place(&nonce, &mut self.read_raw[hdr_start..hdr_end])
@@ -653,58 +652,21 @@ impl<IO> SsStream<IO> {
                             "invalid Shadowsocks 2022 response header",
                         ));
                     }
-                    let payload_len =
-                        u16::from_be_bytes(header[9 + salt_len..].try_into().unwrap()) as usize;
+                    let length = u16::from_be_bytes(header[9 + salt_len..].try_into().unwrap());
                     self.read_raw_pos = hdr_end;
                     increment_nonce_le(&mut nonce);
-                    self.read_state = if payload_len == 0 {
-                        ReadState::ChunkLen { aead, nonce }
-                    } else {
-                        ReadState::ChunkBody {
-                            aead,
-                            nonce,
-                            payload_len,
-                        }
+                    self.read_state = ReadState::Records {
+                        aead,
+                        nonce,
+                        payload_len: (length != 0).then_some(length),
                     };
                 }
-                ReadState::ChunkLen { aead, nonce } => {
-                    let needed = 2 + TAG_SIZE;
-                    if avail < needed {
-                        return Ok(());
-                    }
-                    let start = self.read_raw_pos;
-                    let end = start + needed;
-                    self.read_raw_pos = end;
-                    aead.open_in_place(nonce, &mut self.read_raw[start..end])
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-                    increment_nonce_le(nonce);
-                    let size = u16::from_be_bytes([self.read_raw[start], self.read_raw[start + 1]])
-                        as usize;
-                    let payload_len = if self.kind.is_ss2022() {
-                        size
-                    } else {
-                        size & MAX_CHUNK_SIZE
-                    };
-                    if !matches!(self.format, StreamFormat::Sing) && payload_len == 0 {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, ZeroChunk));
-                    }
-                    let next_nonce = *nonce;
-                    // Transition state by swapping placeholder
-                    let prev = std::mem::replace(&mut self.read_state, ReadState::Salt);
-                    if let ReadState::ChunkLen { aead, .. } = prev {
-                        self.read_state = ReadState::ChunkBody {
-                            aead,
-                            nonce: next_nonce,
-                            payload_len,
-                        };
-                    }
-                }
-                ReadState::ChunkBody {
+                ReadState::Records {
                     aead,
                     nonce,
                     payload_len,
                 } => {
-                    let needed = *payload_len + TAG_SIZE;
+                    let needed = usize::from(payload_len.unwrap_or(2)) + TAG_SIZE;
                     if avail < needed {
                         return Ok(());
                     }
@@ -715,19 +677,18 @@ impl<IO> SsStream<IO> {
                         .open_in_place(nonce, &mut self.read_raw[start..end])
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                     increment_nonce_le(nonce);
-                    self.read_plain
-                        .extend_from_slice(&self.read_raw[start..start + plain_len]);
-                    let next_nonce = *nonce;
-                    let prev = std::mem::replace(&mut self.read_state, ReadState::Salt);
-                    if let ReadState::ChunkBody { aead, .. } = prev {
-                        self.read_state = ReadState::ChunkLen {
-                            aead,
-                            nonce: next_nonce,
-                        };
-                    }
-                    // Snell uses one authenticated record per UDP datagram.
-                    if matches!(self.format, StreamFormat::Snell) {
-                        return Ok(());
+                    if payload_len.take().is_some() {
+                        self.verified = start..start + plain_len;
+                    } else {
+                        let mut size =
+                            u16::from_be_bytes([self.read_raw[start], self.read_raw[start + 1]]);
+                        if !self.kind.is_ss2022() {
+                            size &= MAX_CHUNK_SIZE as u16;
+                        }
+                        if !matches!(self.format, StreamFormat::Sing) && size == 0 {
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, ZeroChunk));
+                        }
+                        *payload_len = Some(size);
                     }
                 }
             }
@@ -779,13 +740,13 @@ impl<IO: AsyncRead + Unpin> SsStream<IO> {
             .enumerate()
             .find_map(|(index, key)| {
                 let aead = AeadInstance::new(kind, &kind.derive_subkey(key.as_ref(), salt));
-                let length = aead.open(&nonce, encrypted_length).ok()?;
-                Some((index, aead, length))
+                let mut length: [u8; 2 + TAG_SIZE] = encrypted_length.try_into().unwrap();
+                aead.open_in_place(&nonce, &mut length).ok()?;
+                Some((index, aead, u16::from_be_bytes([length[0], length[1]])))
             })
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, SsError::DecryptFailed))?;
 
-        let payload_len = usize::from(u16::from_be_bytes([length[0], length[1]]));
-        if payload_len > MAX_CHUNK_SIZE {
+        if usize::from(length) > MAX_CHUNK_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid Shadowsocks request chunk length",
@@ -793,10 +754,10 @@ impl<IO: AsyncRead + Unpin> SsStream<IO> {
         }
         increment_nonce_le(&mut nonce);
         let mut stream = Self::new(io, kind, keys[index].as_ref().to_vec());
-        stream.read_state = ReadState::ChunkBody {
+        stream.read_state = ReadState::Records {
             aead,
             nonce,
-            payload_len,
+            payload_len: Some(length),
         };
         let target = SocksAddr::read_async(&mut stream).await?;
         Ok((stream, target, index))
@@ -830,7 +791,15 @@ impl<IO: AsyncWrite + Unpin> SsStream<IO> {
 
         let mut salt = vec![0; kind.key_len()];
         rand::rng().fill(salt.as_mut_slice());
-        let mut request = salt.clone();
+        let mut address = target.to_bytes()?;
+        let padding = rand::rng().random_range(1..=SS2022_MAX_PADDING);
+        address.reserve_exact(2 + padding);
+        address.extend_from_slice(&(padding as u16).to_be_bytes());
+        address.resize(address.len() + padding, 0);
+        let mut request = Vec::with_capacity(
+            salt.len() + identities.len() * 16 + 11 + address.len() + 2 * TAG_SIZE,
+        );
+        request.extend_from_slice(&salt);
         for (identity, next) in identities.iter().zip(
             identities
                 .iter()
@@ -845,19 +814,15 @@ impl<IO: AsyncWrite + Unpin> SsStream<IO> {
             request.extend_from_slice(&header);
         }
 
-        let mut address = target.to_bytes()?;
-        let padding = rand::rng().random_range(1..=SS2022_MAX_PADDING);
-        address.extend_from_slice(&(padding as u16).to_be_bytes());
-        address.resize(address.len() + padding, 0);
         let mut header = [0; 11];
         header[1..9].copy_from_slice(&unix_timestamp()?.to_be_bytes());
         header[9..].copy_from_slice(&(address.len() as u16).to_be_bytes());
         let key = kind.derive_subkey(&stream.master_key, &salt);
         let cipher = AeadInstance::new(kind, &key);
         let mut nonce = [0; MAX_NONCE_SIZE];
-        request.extend_from_slice(&cipher.seal(&nonce, &header));
+        cipher.seal_into(&nonce, &header, &mut request);
         increment_nonce_le(&mut nonce);
-        request.extend_from_slice(&cipher.seal(&nonce, &address));
+        cipher.seal_into(&nonce, &address, &mut request);
         increment_nonce_le(&mut nonce);
 
         stream.io.write_all(&request).await?;
@@ -876,51 +841,39 @@ impl<IO: AsyncRead + Unpin> AsyncRead for SsStream<IO> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if buf.remaining() == 0 {
+        if buf.remaining() == 0 || this.eof {
             return Poll::Ready(Ok(()));
         }
+        let filled = buf.filled().len();
         loop {
-            if this.read_plain_pos < this.read_plain.len() {
-                let avail = this.read_plain.len() - this.read_plain_pos;
-                let to_copy = buf.remaining().min(avail);
-                buf.put_slice(&this.read_plain[this.read_plain_pos..this.read_plain_pos + to_copy]);
-                this.read_plain_pos += to_copy;
-                if this.read_plain_pos == this.read_plain.len() {
-                    this.read_plain.clear();
-                    this.read_plain_pos = 0;
+            if this.read_error.is_none() {
+                this.read_error = this.process_read_buffer(buf).err();
+                // A later bad tag must not discard an already verified prefix.
+                if buf.filled().len() != filled {
+                    return Poll::Ready(Ok(()));
                 }
-                return Poll::Ready(Ok(()));
-            }
-            if this.eof {
-                return Poll::Ready(Ok(()));
             }
             if let Some(error) = this.read_error.take() {
                 this.eof = !matches!(this.format, StreamFormat::Snell)
                     || !error.get_ref().is_some_and(|cause| cause.is::<ZeroChunk>());
                 return Poll::Ready(Err(error));
             }
-            if this.read_raw_pos < this.read_raw_end {
-                this.read_error = this.process_read_buffer().err();
-                if this.read_plain_pos < this.read_plain.len() || this.read_error.is_some() {
-                    continue;
-                }
-            }
-            if this.read_raw.is_empty() {
-                this.read_raw.resize(64 * 1024, 0);
+            let window = if this.kind.is_ss2022() {
+                usize::from(u16::MAX) + TAG_SIZE
+            } else {
+                64 * 1024
+            };
+            if this.read_raw.len() < window {
+                this.read_raw = vec![0; window];
             }
             if this.read_raw_pos == this.read_raw_end {
                 this.read_raw_pos = 0;
                 this.read_raw_end = 0;
-            } else if this.read_raw.len() - this.read_raw_end < 16 * 1024 {
-                if this.read_raw_pos > 0 {
-                    this.read_raw
-                        .copy_within(this.read_raw_pos..this.read_raw_end, 0);
-                    this.read_raw_end -= this.read_raw_pos;
-                    this.read_raw_pos = 0;
-                }
-                if this.read_raw.len() - this.read_raw_end < 16 * 1024 {
-                    this.read_raw.resize(this.read_raw_end + 32 * 1024, 0);
-                }
+            } else if this.read_raw_pos > 0 && this.read_raw.len() - this.read_raw_end < 16 * 1024 {
+                this.read_raw
+                    .copy_within(this.read_raw_pos..this.read_raw_end, 0);
+                this.read_raw_end -= this.read_raw_pos;
+                this.read_raw_pos = 0;
             }
             let mut rbuf = ReadBuf::new(&mut this.read_raw[this.read_raw_end..]);
             match Pin::new(&mut this.io).poll_read(cx, &mut rbuf) {
@@ -930,7 +883,13 @@ impl<IO: AsyncRead + Unpin> AsyncRead for SsStream<IO> {
                     let n = rbuf.filled().len();
                     if n == 0 {
                         if this.read_raw_pos < this.read_raw_end
-                            || matches!(this.read_state, ReadState::ChunkBody { .. })
+                            || matches!(
+                                this.read_state,
+                                ReadState::Records {
+                                    payload_len: Some(_),
+                                    ..
+                                }
+                            )
                         {
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
@@ -952,6 +911,31 @@ impl<IO: AsyncWrite + Unpin> SsStream<IO> {
         self.init_writer()?;
         self.flush().await
     }
+
+    // Once a batch is accepted, Pending leaves its ciphertext queued for the next drain.
+    fn poll_drain(&mut self, cx: &mut Context<'_>, accepted: usize) -> Poll<io::Result<usize>> {
+        while self.write_pos < self.write_buf.len() {
+            match Pin::new(&mut self.io).poll_write(cx, &self.write_buf[self.write_pos..]) {
+                Poll::Pending if accepted != 0 => return Poll::Ready(Ok(accepted)),
+                Poll::Ready(Err(e)) if accepted != 0 => {
+                    self.write_buf.clear();
+                    self.write_pos = 0;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "underlying SS stream closed",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => self.write_pos += n,
+                other => return other,
+            }
+        }
+        self.write_buf.clear();
+        self.write_pos = 0;
+        Poll::Ready(Ok(accepted))
+    }
 }
 
 impl<IO: AsyncWrite + Unpin> AsyncWrite for SsStream<IO> {
@@ -961,27 +945,13 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SsStream<IO> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        while this.write_pos < this.write_buf.len() {
-            match Pin::new(&mut this.io).poll_write(cx, &this.write_buf[this.write_pos..]) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "underlying SS stream closed",
-                    )));
-                }
-                Poll::Ready(Ok(n)) => this.write_pos += n,
-            }
+        if !this.write_buf.is_empty() {
+            std::task::ready!(this.poll_drain(cx, 0))?;
         }
-        this.write_buf.clear();
-        this.write_pos = 0;
-
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
 
-        this.init_writer()?;
         let max_chunk = if this.kind.is_ss2022() {
             u16::MAX as usize
         } else {
@@ -993,15 +963,18 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SsStream<IO> {
             64 * 1024
         };
         let accepted = buf.len().min(max_batch);
-        let chunks_est = accepted.div_ceil(max_chunk);
-        this.write_buf
-            .reserve(accepted + chunks_est * (2 + 2 * TAG_SIZE) + 64);
-
+        let mut wire_len = accepted + accepted.div_ceil(max_chunk) * (2 + 2 * TAG_SIZE);
+        if this.write_aead.is_none() {
+            wire_len += this.salt_len();
+            if let Some(salt) = &this.response_request_salt {
+                wire_len += 9 + salt.len();
+            }
+        }
+        this.write_buf.reserve_exact(wire_len);
+        this.init_writer()?;
         let aead = this.write_aead.as_ref().expect("initialized above");
-        let mut offset = 0usize;
-        while offset < accepted {
-            let chunk_len = (accepted - offset).min(max_chunk);
-            let length = (chunk_len as u16).to_be_bytes();
+        for chunk in buf[..accepted].chunks(max_chunk) {
+            let length = (chunk.len() as u16).to_be_bytes();
             if let Some(request_salt) = this.response_request_salt.take() {
                 let mut header = [0u8; 11 + 32];
                 let hdr_len = 11 + request_salt.len();
@@ -1014,54 +987,15 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SsStream<IO> {
                 aead.seal_into(&this.write_nonce, &length, &mut this.write_buf);
             }
             increment_nonce_le(&mut this.write_nonce);
-            aead.seal_into(
-                &this.write_nonce,
-                &buf[offset..offset + chunk_len],
-                &mut this.write_buf,
-            );
+            aead.seal_into(&this.write_nonce, chunk, &mut this.write_buf);
             increment_nonce_le(&mut this.write_nonce);
-            offset += chunk_len;
         }
-
-        while this.write_pos < this.write_buf.len() {
-            match Pin::new(&mut this.io).poll_write(cx, &this.write_buf[this.write_pos..]) {
-                Poll::Pending => return Poll::Ready(Ok(accepted)),
-                Poll::Ready(Err(e)) => {
-                    this.write_buf.clear();
-                    this.write_pos = 0;
-                    return Poll::Ready(Err(e));
-                }
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "underlying SS stream closed",
-                    )));
-                }
-                Poll::Ready(Ok(n)) => this.write_pos += n,
-            }
-        }
-        this.write_buf.clear();
-        this.write_pos = 0;
-        Poll::Ready(Ok(accepted))
+        this.poll_drain(cx, accepted)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        while this.write_pos < this.write_buf.len() {
-            match Pin::new(&mut this.io).poll_write(cx, &this.write_buf[this.write_pos..]) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "underlying SS stream closed",
-                    )));
-                }
-                Poll::Ready(Ok(n)) => this.write_pos += n,
-            }
-        }
-        this.write_buf.clear();
-        this.write_pos = 0;
+        std::task::ready!(this.poll_drain(cx, 0))?;
         Pin::new(&mut this.io).poll_flush(cx)
     }
 
@@ -1362,6 +1296,30 @@ mod tests {
             assert_eq!(back, msg);
             srv.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn short_reads_return_only_the_verified_prefix_before_a_bad_tag() {
+        let kind = SsCipherKind::Aes128Gcm;
+        let key = vec![0x23; kind.key_len()];
+        let mut sender = SsStream::new(Vec::new(), kind, key.clone());
+        sender.write_all(b"prefix").await.unwrap();
+        sender.write_all(b"second").await.unwrap();
+        sender.write_all(b"invalid").await.unwrap();
+        sender.flush().await.unwrap();
+        *sender.io.last_mut().unwrap() ^= 1;
+
+        let mut receiver = SsStream::new(sender.io.as_slice(), kind, key);
+        let mut buf = [0; 32];
+        assert_eq!(receiver.read(&mut buf[..3]).await.unwrap(), 3);
+        assert_eq!(receiver.read(&mut buf[3..]).await.unwrap(), 9);
+        assert_eq!(&buf[..12], b"prefixsecond");
+        assert_eq!(
+            receiver.read(&mut buf[12..]).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(receiver.read(&mut buf[12..]).await.unwrap(), 0);
+        assert_eq!(&buf[12..], &[0; 20]);
     }
 
     #[tokio::test]
