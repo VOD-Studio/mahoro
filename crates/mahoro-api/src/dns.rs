@@ -231,6 +231,6 @@ pub async fn flush_fakeip(State(state): State<Controller>) -> Result<StatusCode,
 }
 
 pub async fn flush_dns(State(state): State<Controller>) -> StatusCode {
-    state.tunnel().resolver().flush_cache();
+    state.tunnel().resolver().flush_answer_caches();
     StatusCode::NO_CONTENT
 }

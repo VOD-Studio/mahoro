@@ -1466,11 +1466,17 @@ impl DnsResolver {
         }
     }
 
-    /// Clears all cached DNS responses (`POST /cache/dns/flush`).
+    /// Invalidates all answers, including the addresses used to dial upstreams.
     pub fn flush_cache(&self) {
+        self.flush_answer_caches();
+        self.bootstrap.cache.clear();
+    }
+
+    /// Mirrors Mihomo's controller flush: keep the independent bootstrap
+    /// resolver warm while clearing client, proxy, direct and system answers.
+    pub fn flush_answer_caches(&self) {
         let primary = self.primary();
         primary.cache.clear();
-        self.bootstrap.cache.clear();
         for resolver in self.outbound_resolvers() {
             resolver.primary().cache.clear();
         }
