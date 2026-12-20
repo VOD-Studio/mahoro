@@ -642,10 +642,184 @@ pub(crate) fn parse_rule_lines(buf: &[u8], format: RuleFormat) -> Result<Vec<Str
     }
 }
 
+#[derive(Clone, Copy)]
+enum HeaderField {
+    Payload,
+    Rules,
+}
+
+fn simple_header(line: &str) -> Option<(usize, HeaderField)> {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    let rest = &line[indent..];
+    let (field, tail) = if let Some(tail) = rest.strip_prefix("payload:") {
+        (HeaderField::Payload, tail)
+    } else {
+        let tail = rest.strip_prefix("rules:")?;
+        (HeaderField::Rules, tail)
+    };
+    let trimmed = tail.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty()
+        || (tail.len() > trimmed.len()
+            && trimmed.starts_with('#')
+            && is_printable_ascii_comment(trimmed))
+    {
+        Some((indent, field))
+    } else {
+        None
+    }
+}
+
+fn is_printable_ascii_comment(s: &str) -> bool {
+    s.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b))
+}
+
+fn is_valid_trailing(after: &str) -> bool {
+    let trail = after.trim_start_matches([' ', '\t']);
+    trail.is_empty()
+        || (after.len() > trail.len()
+            && trail.starts_with('#')
+            && is_printable_ascii_comment(trail))
+}
+
+fn parse_fast_single_quoted(value: &str) -> Option<&str> {
+    let bytes = value.as_bytes();
+    for (index, &byte) in bytes.iter().enumerate().skip(1) {
+        if byte == b'\'' {
+            if index == 1 {
+                return None;
+            }
+            let after = &value[index + 1..];
+            if after.starts_with('\'') || !is_valid_trailing(after) {
+                return None;
+            }
+            return Some(&value[1..index]);
+        }
+        if !(0x20..0x7f).contains(&byte) {
+            return None;
+        }
+    }
+    None
+}
+
+fn parse_fast_double_quoted(value: &str) -> Option<&str> {
+    let bytes = value.as_bytes();
+    for (index, &byte) in bytes.iter().enumerate().skip(1) {
+        if byte == b'"' {
+            if index == 1 {
+                return None;
+            }
+            let after = &value[index + 1..];
+            if !is_valid_trailing(after) {
+                return None;
+            }
+            return Some(&value[1..index]);
+        }
+        if byte == b'\\' || !(0x20..0x7f).contains(&byte) {
+            return None;
+        }
+    }
+    None
+}
+
+fn has_ascii_alpha_tld(scalar: &str) -> bool {
+    let Some(dot) = scalar.rfind('.') else {
+        return false;
+    };
+    let tld = &scalar[dot + 1..];
+    tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+fn parse_fast_plain(value: &str) -> Option<&str> {
+    let content = match value.as_bytes().iter().position(|&b| b == b'#') {
+        Some(pos) => {
+            if pos == 0 || !matches!(value.as_bytes()[pos - 1], b' ' | b'\t') {
+                return None;
+            }
+            if !is_printable_ascii_comment(&value[pos..]) {
+                return None;
+            }
+            &value[..pos]
+        }
+        None => value,
+    };
+    let scalar = content.trim_end_matches([' ', '\t']);
+    let bytes = scalar.as_bytes();
+    let &first = bytes.first()?;
+    if !matches!(first, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'+') {
+        return None;
+    }
+    if bytes.last() == Some(&b':') {
+        return None;
+    }
+    for (index, &byte) in bytes.iter().enumerate() {
+        if !(0x20..0x7f).contains(&byte)
+            || matches!(
+                byte,
+                b'[' | b']'
+                    | b'{'
+                    | b'}'
+                    | b'&'
+                    | b'*'
+                    | b'!'
+                    | b'|'
+                    | b'>'
+                    | b'\''
+                    | b'"'
+                    | b'%'
+                    | b'@'
+                    | b'`'
+                    | b'\\'
+            )
+        {
+            return None;
+        }
+        if byte == b':' && bytes.get(index + 1) == Some(&b' ') {
+            return None;
+        }
+    }
+    if scalar == "..."
+        || scalar.eq_ignore_ascii_case("null")
+        || scalar.eq_ignore_ascii_case("true")
+        || scalar.eq_ignore_ascii_case("false")
+        || scalar.eq_ignore_ascii_case(".inf")
+        || scalar.eq_ignore_ascii_case("+.inf")
+        || scalar.eq_ignore_ascii_case(".nan")
+        || scalar.eq_ignore_ascii_case("+.nan")
+    {
+        return None;
+    }
+    if matches!(first, b'0'..=b'9' | b'.' | b'+')
+        && !scalar.contains('/')
+        && !has_ascii_alpha_tld(scalar)
+    {
+        return None;
+    }
+    Some(scalar)
+}
+
+fn fast_yaml_seq_item(line: &str, header_indent: usize) -> Option<&str> {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    if indent < header_indent {
+        return None;
+    }
+    let rest = line[indent..].strip_prefix("- ")?;
+    let value = rest.trim_start_matches(' ');
+    match *value.as_bytes().first()? {
+        b'\'' => parse_fast_single_quoted(value),
+        b'"' => parse_fast_double_quoted(value),
+        _ => parse_fast_plain(value),
+    }
+}
+
 fn yaml_rule_lines(text: &str) -> Result<Vec<String>, MrsError> {
     // The reference scans for a standalone list header, then decodes each
     // physical rule line with that header and skips malformed entries.
     let mut header = None;
+    let mut fast_header = None;
     let mut document = String::new();
     let mut schema = RulePayload::default();
     let mut lines = Vec::new();
@@ -657,8 +831,20 @@ fn yaml_rule_lines(text: &str) -> Result<Vec<String>, MrsError> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        document.clear();
         if let Some(header) = header {
+            if let Some((indent, field)) = fast_header {
+                let payload_shadows_rules = matches!(field, HeaderField::Rules)
+                    && schema
+                        .payload
+                        .as_deref()
+                        .is_some_and(|items| !items.is_empty());
+                if !payload_shadows_rules && let Some(rule) = fast_yaml_seq_item(line, indent) {
+                    // 快路径覆盖单双引号与常见纯文本列表项，行为与逐行 YAML 解析等价。
+                    lines.push(rule.to_owned());
+                    continue;
+                }
+            }
+            document.clear();
             document.push_str(header);
             document.push_str(line);
             if let Ok(parsed) = mahoro_common::yaml::from_str(&document) {
@@ -668,12 +854,14 @@ fn yaml_rule_lines(text: &str) -> Result<Vec<String>, MrsError> {
                 }
             }
         } else {
+            document.clear();
             document.push_str(line);
             document.push_str("  - ''");
             if let Ok(parsed) = mahoro_common::yaml::from_str(&document) {
                 schema.update(parsed);
                 if schema.first_rule().is_some() {
                     header = Some(line);
+                    fast_header = simple_header(line);
                 }
             }
         }
@@ -683,7 +871,126 @@ fn yaml_rule_lines(text: &str) -> Result<Vec<String>, MrsError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MrsRuleset, RuleBehavior, RuleFormat, convert_to_mrs};
+    use super::{
+        MrsRuleset, RuleBehavior, RuleFormat, RulePayload, convert_to_mrs, yaml_rule_lines,
+    };
+
+    fn reference_yaml_rule_lines(text: &str) -> Result<Vec<String>, super::MrsError> {
+        let mut header = None;
+        let mut document = String::new();
+        let mut schema = RulePayload::default();
+        let mut lines = Vec::new();
+        for line in text.split_inclusive('\n') {
+            if header.is_none() && !line.ends_with('\n') {
+                return Err(super::MrsError::NoPayload);
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            document.clear();
+            if let Some(header) = header {
+                document.push_str(header);
+                document.push_str(line);
+                if let Ok(parsed) = mahoro_common::yaml::from_str(&document) {
+                    schema.update(parsed);
+                    if let Some(rule) = schema.first_rule().filter(|rule| !rule.is_empty()) {
+                        lines.push(rule.clone());
+                    }
+                }
+            } else {
+                document.push_str(line);
+                document.push_str("  - ''");
+                if let Ok(parsed) = mahoro_common::yaml::from_str(&document) {
+                    schema.update(parsed);
+                    if schema.first_rule().is_some() {
+                        header = Some(line);
+                    }
+                }
+            }
+        }
+        Ok(lines)
+    }
+
+    #[test]
+    fn yaml_rule_lines_fast_path_matches_reference_parser() {
+        let cases = [
+            // 标准单引号 / 双引号 / 纯文本 + 行尾注释 + CRLF
+            concat!(
+                "# leading comment\n",
+                "payload:\r\n",
+                "  - '+.google.com'\r\n",
+                "  - \"+.example.org\" # inline comment\n",
+                "  - +.plain.example.net\n",
+                "  - .dot.example.net\n",
+                "  - 123.example.com\n",
+                "  - 192.168.0.0/16\n",
+                "  - 2001:db8::/32\n",
+                "  - DOMAIN-SUFFIX,google.com\n",
+                "  - IP-CIDR6,2001:db8::/32,no-resolve\n",
+                "  - PROCESS-NAME,Google Chrome\n",
+                "  - 'it''s.example.com'\n",
+                "  - \"escaped\\nline\"\n",
+                "  - ''\n",
+                "  - \"\"\n",
+                "  - null\n",
+                "  - ~\n",
+                "  - true\n",
+                "  - false\n",
+                "  - yes\n",
+                "  - no\n",
+                "  - NO\n",
+                "  - on\n",
+                "  - off\n",
+                "  - 0755\n",
+                "  - 12345\n",
+                "  - .inf\n",
+                "  - +.inf\n",
+                "  - .nan\n",
+                "  - ...\n",
+                "  - ---\n",
+                "  - '*.wildcard.example.com'\n",
+                "  - *.unquoted-invalid.example.com\n",
+                "  - key: value\n",
+                "  - trailing-colon:\n",
+                "  - 'unclosed\n",
+                "  - 中文.example.com\n",
+                "  - '中文.example.com'\n",
+                "  - 'trailing'#bad\n",
+                "  - plain#nospace\n",
+                "  - plain # with comment\n",
+                "  - 'a.com'\n",
+                "foo: bar\n",
+                "  - 'b.com'",
+            ),
+            // rules: 头部及被后续 payload: 键覆盖后的行为
+            concat!(
+                "rules: # header comment\n",
+                "  - DOMAIN,first.example.com\n",
+                "payload: ['shadow.example.com']\n",
+                "  - DOMAIN,second.example.com\n",
+            ),
+            // 缩进头部与无缩进项
+            concat!(
+                "  payload:\n",
+                "  - 'same-indent.example.com'\n",
+                "    - 'deeper-indent.example.com'\n",
+                "- 'less-indent.example.com'\n",
+            ),
+            // 无尾部换行且无 header
+            "missing-payload",
+            // 仅空白和注释 + header
+            "# comment\n\npayload:\n",
+        ];
+
+        for case in cases {
+            assert_eq!(
+                yaml_rule_lines(case).ok(),
+                reference_yaml_rule_lines(case).ok(),
+                "mismatch on YAML case:\n{case}"
+            );
+        }
+    }
 
     #[test]
     fn roundtrip_domain_and_ipcidr_text_yaml_mrs() {

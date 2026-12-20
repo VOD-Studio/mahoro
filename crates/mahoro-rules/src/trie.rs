@@ -326,6 +326,20 @@ impl DomainSetBuilder {
 
     /// Validates and adds a domain pattern (same syntax as [`DomainTrie::insert`]).
     pub fn insert(&mut self, domain: &str) -> Result<(), DomainError> {
+        if domain.is_ascii() {
+            validate_ascii_domain(domain)?;
+            let bytes = domain.as_bytes();
+            if bytes.starts_with(b"+.") {
+                self.keys.push(reverse_ascii_lower(&bytes[2..], None));
+                self.keys.push(reverse_ascii_lower(bytes, None));
+            } else if bytes.starts_with(b".") {
+                self.keys
+                    .push(reverse_ascii_lower(bytes, Some(COMPLEX_WILDCARD_BYTE)));
+            } else {
+                self.keys.push(reverse_ascii_lower(bytes, None));
+            }
+            return Ok(());
+        }
         let mut parts = valid_and_split_domain(domain)?;
         if parts[0] == COMPLEX_WILDCARD {
             self.insert_parts(&parts[1..]);
@@ -644,11 +658,85 @@ fn check_node_layout(bitmap: &[u64], labels: usize) -> Result<(), DomainError> {
     Err(DomainError::InvalidStructure)
 }
 
+fn validate_ascii_domain(domain: &str) -> Result<(), DomainError> {
+    if domain.is_empty() {
+        return Err(invalid_domain(domain, "domain is empty"));
+    }
+    if domain.ends_with('.') {
+        return Err(invalid_domain(domain, "trailing dot is not allowed"));
+    }
+    if domain.chars().next().is_some_and(char::is_whitespace) {
+        return Err(invalid_domain(domain, "leading whitespace is not allowed"));
+    }
+    if domain.chars().next_back().is_some_and(char::is_whitespace) {
+        return Err(invalid_domain(domain, "trailing whitespace is not allowed"));
+    }
+
+    let mut parts = domain.split(DOMAIN_STEP);
+    let _first = parts.next();
+    let mut has_rest = false;
+    for (idx, part) in parts.enumerate() {
+        has_rest = true;
+        if part.is_empty() {
+            return Err(invalid_domain(
+                domain,
+                format!("label {} is empty", idx + 2),
+            ));
+        }
+    }
+
+    for (idx, part) in domain.split(DOMAIN_STEP).enumerate() {
+        if part.contains(COMPLEX_WILDCARD) {
+            if part != COMPLEX_WILDCARD {
+                return Err(invalid_domain(
+                    domain,
+                    format!(
+                        "{COMPLEX_WILDCARD:?} wildcard must occupy the entire label {}",
+                        idx + 1
+                    ),
+                ));
+            }
+            if idx != 0 {
+                return Err(invalid_domain(
+                    domain,
+                    format!("{COMPLEX_WILDCARD:?} wildcard is only allowed in the first label"),
+                ));
+            }
+            if !has_rest {
+                return Err(invalid_domain(
+                    domain,
+                    format!("{COMPLEX_WILDCARD:?} wildcard must be followed by another label"),
+                ));
+            }
+        }
+        if part.contains(WILDCARD) && part != WILDCARD {
+            return Err(invalid_domain(
+                domain,
+                format!(
+                    "{WILDCARD:?} wildcard must occupy the entire label {}",
+                    idx + 1
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn reverse_ascii_lower(bytes: &[u8], suffix: Option<u8>) -> String {
+    let mut out = Vec::with_capacity(bytes.len() + usize::from(suffix.is_some()));
+    out.extend(bytes.iter().rev().map(u8::to_ascii_lowercase));
+    if let Some(byte) = suffix {
+        out.push(byte);
+    }
+    String::from_utf8(out).expect("ASCII bytes are valid UTF-8")
+}
+
 fn build_domain_set(mut keys: Vec<String>) -> Option<DomainSet> {
     if keys.is_empty() {
         return None;
     }
-    keys.sort();
+    keys.sort_unstable();
     keys.dedup();
 
     let mut leaves: Vec<u64> = Vec::new();
@@ -892,5 +980,56 @@ mod tests {
         assert!(decoded.has("google.com"));
         assert!(decoded.has("mail.google.com"));
         assert!(!decoded.has("sub.example.com"));
+    }
+
+    #[test]
+    fn domain_set_builder_ascii_fast_path_matches_valid_and_split() {
+        let valid_inputs = [
+            "Example.COM",
+            "+.Google.COM",
+            ".Dot.Example.Org",
+            "*.Wild.Example.Net",
+            "a.*.b.com",
+            "localhost",
+            "123.example.com",
+        ];
+        let invalid_inputs = [
+            "",
+            "example.com.",
+            " example.com",
+            "example.com ",
+            "\texample.com",
+            "a..b",
+            "+",
+            "+.",
+            ".",
+            "..example.com",
+            "a.+.com",
+            "+a.com",
+            "a*.com",
+        ];
+
+        let mut fast = DomainSetBuilder::new();
+        let mut ref_builder = DomainSetBuilder::new();
+        for domain in valid_inputs {
+            fast.insert(domain).unwrap();
+            let mut parts = valid_and_split_domain(domain).unwrap();
+            if parts[0] == super::COMPLEX_WILDCARD {
+                ref_builder.insert_parts(&parts[1..]);
+                ref_builder.insert_parts(&parts);
+            } else {
+                if parts[0] == super::DOT_WILDCARD {
+                    parts[0] = super::COMPLEX_WILDCARD.to_owned();
+                }
+                ref_builder.insert_parts(&parts);
+            }
+        }
+        assert_eq!(fast.build().unwrap(), ref_builder.build().unwrap());
+
+        for domain in invalid_inputs {
+            let fast_err = fast.insert(domain).unwrap_err().to_string();
+            let ref_err = valid_and_split_domain(domain).unwrap_err().to_string();
+            assert_eq!(fast_err, ref_err, "error mismatch for {domain:?}");
+        }
     }
 }
