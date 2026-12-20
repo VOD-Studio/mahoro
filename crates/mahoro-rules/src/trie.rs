@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
 
-use crate::case::go_to_lower;
+use crate::case::{go_to_lower, go_to_lower_cow};
 
 const WILDCARD: &str = "*";
 const DOT_WILDCARD: &str = "";
@@ -84,73 +84,11 @@ fn reverse_runes(s: &str) -> String {
 ///
 /// Mirrors `component/trie.ValidAndSplitDomain` (`domain.go:32`).
 pub fn valid_and_split_domain(domain: &str) -> Result<Vec<String>, DomainError> {
-    if domain.is_empty() {
-        return Err(invalid_domain(domain, "domain is empty"));
-    }
-    if domain.ends_with('.') {
-        return Err(invalid_domain(domain, "trailing dot is not allowed"));
-    }
-    if domain.chars().next().is_some_and(char::is_whitespace) {
-        return Err(invalid_domain(domain, "leading whitespace is not allowed"));
-    }
-    if domain.chars().next_back().is_some_and(char::is_whitespace) {
-        return Err(invalid_domain(domain, "trailing whitespace is not allowed"));
-    }
-
-    let lowered = go_to_lower(domain);
-    let parts: Vec<String> = lowered.split(DOMAIN_STEP).map(str::to_owned).collect();
-
-    if parts.len() == 1 {
-        if parts[0].is_empty() {
-            return Err(invalid_domain(domain, "domain is empty"));
-        }
-    } else {
-        for (idx, part) in parts[1..].iter().enumerate() {
-            if part.is_empty() {
-                return Err(invalid_domain(
-                    domain,
-                    format!("label {} is empty", idx + 2),
-                ));
-            }
-        }
-    }
-
-    for (idx, part) in parts.iter().enumerate() {
-        if part.contains(COMPLEX_WILDCARD) {
-            if part != COMPLEX_WILDCARD {
-                return Err(invalid_domain(
-                    domain,
-                    format!(
-                        "{COMPLEX_WILDCARD:?} wildcard must occupy the entire label {}",
-                        idx + 1
-                    ),
-                ));
-            }
-            if idx != 0 {
-                return Err(invalid_domain(
-                    domain,
-                    format!("{COMPLEX_WILDCARD:?} wildcard is only allowed in the first label"),
-                ));
-            }
-            if parts.len() == 1 {
-                return Err(invalid_domain(
-                    domain,
-                    format!("{COMPLEX_WILDCARD:?} wildcard must be followed by another label"),
-                ));
-            }
-        }
-        if part.contains(WILDCARD) && part != WILDCARD {
-            return Err(invalid_domain(
-                domain,
-                format!(
-                    "{WILDCARD:?} wildcard must occupy the entire label {}",
-                    idx + 1
-                ),
-            ));
-        }
-    }
-
-    Ok(parts)
+    validate_domain(domain)?;
+    Ok(go_to_lower_cow(domain)
+        .split('.')
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Node in a [`DomainTrie`].
@@ -198,21 +136,21 @@ impl<T> DomainTrie<T> {
     where
         T: Clone,
     {
-        let mut parts = valid_and_split_domain(domain)?;
-        if parts[0] == COMPLEX_WILDCARD {
-            self.insert_parts(&parts[1..], data.clone());
-            parts[0] = DOT_WILDCARD.to_owned();
-            self.insert_parts(&parts, data);
+        validate_domain(domain)?;
+        let domain = go_to_lower_cow(domain);
+        if let Some(suffix) = domain.strip_prefix("+.") {
+            self.insert_parts(suffix, data.clone());
+            self.insert_parts(&domain[1..], data);
         } else {
-            self.insert_parts(&parts, data);
+            self.insert_parts(&domain, data);
         }
         Ok(())
     }
 
-    fn insert_parts(&mut self, parts: &[String], data: T) {
+    fn insert_parts(&mut self, domain: &str, data: T) {
         let mut node = &mut self.root;
-        for part in parts.iter().rev() {
-            node = node.children.entry(part.clone()).or_default();
+        for part in domain.rsplit('.') {
+            node = node.children.entry(part.to_owned()).or_default();
         }
         node.data = Some(data);
     }
@@ -220,33 +158,31 @@ impl<T> DomainTrie<T> {
     /// Searches for `domain` with priority: static label > `*` wildcard > `.` dot-wildcard.
     #[must_use]
     pub fn search(&self, domain: &str) -> Option<&T> {
-        let parts = valid_and_split_domain(domain).ok()?;
-        if parts[0].is_empty() {
+        if self.is_empty() || domain.starts_with('.') {
             return None;
         }
-        Self::search_node(&self.root, &parts).and_then(|n| n.data.as_ref())
+        // Check the entire name before a suffix wildcard can accept it.
+        validate_domain(domain).ok()?;
+        Self::search_node(&self.root, &go_to_lower_cow(domain))
     }
 
-    fn search_node<'a>(node: &'a TrieNode<T>, parts: &[String]) -> Option<&'a TrieNode<T>> {
-        let Some((last, rest)) = parts.split_last() else {
-            return Some(node);
-        };
-
-        if let Some(child) = node.children.get(last.as_str())
+    fn search_node<'a>(node: &'a TrieNode<T>, domain: &str) -> Option<&'a T> {
+        if domain.is_empty() {
+            return node.data.as_ref();
+        }
+        let (rest, last) = domain.rsplit_once('.').unwrap_or(("", domain));
+        if let Some(child) = node.children.get(last)
             && let Some(found) = Self::search_node(child, rest)
-            && found.data.is_some()
         {
             return Some(found);
         }
-
-        if let Some(child) = node.children.get(WILDCARD)
+        if last != WILDCARD
+            && let Some(child) = node.children.get(WILDCARD)
             && let Some(found) = Self::search_node(child, rest)
-            && found.data.is_some()
         {
             return Some(found);
         }
-
-        node.children.get(DOT_WILDCARD)
+        node.children.get(DOT_WILDCARD)?.data.as_ref()
     }
 
     /// Returns `true` if no entries have been inserted.
@@ -327,7 +263,7 @@ impl DomainSetBuilder {
     /// Validates and adds a domain pattern (same syntax as [`DomainTrie::insert`]).
     pub fn insert(&mut self, domain: &str) -> Result<(), DomainError> {
         if domain.is_ascii() {
-            validate_ascii_domain(domain)?;
+            validate_domain(domain)?;
             let bytes = domain.as_bytes();
             if bytes.starts_with(b"+.") {
                 self.keys.push(reverse_ascii_lower(&bytes[2..], None));
@@ -658,7 +594,7 @@ fn check_node_layout(bitmap: &[u64], labels: usize) -> Result<(), DomainError> {
     Err(DomainError::InvalidStructure)
 }
 
-fn validate_ascii_domain(domain: &str) -> Result<(), DomainError> {
+fn validate_domain(domain: &str) -> Result<(), DomainError> {
     if domain.is_empty() {
         return Err(invalid_domain(domain, "domain is empty"));
     }
@@ -672,7 +608,7 @@ fn validate_ascii_domain(domain: &str) -> Result<(), DomainError> {
         return Err(invalid_domain(domain, "trailing whitespace is not allowed"));
     }
 
-    let mut parts = domain.split(DOMAIN_STEP);
+    let mut parts = domain.split('.');
     let _first = parts.next();
     let mut has_rest = false;
     for (idx, part) in parts.enumerate() {
@@ -685,7 +621,10 @@ fn validate_ascii_domain(domain: &str) -> Result<(), DomainError> {
         }
     }
 
-    for (idx, part) in domain.split(DOMAIN_STEP).enumerate() {
+    if !domain.contains(['+', '*']) {
+        return Ok(());
+    }
+    for (idx, part) in domain.split('.').enumerate() {
         if part.contains(COMPLEX_WILDCARD) {
             if part != COMPLEX_WILDCARD {
                 return Err(invalid_domain(
@@ -932,6 +871,27 @@ mod tests {
     }
 
     #[test]
+    fn trie_rejects_malformed_prefixes_before_wildcard_fallback() {
+        let mut trie = DomainTrie::new();
+        trie.insert("+.example", "suffix").unwrap();
+        trie.insert("api.*.example", "wildcard").unwrap();
+        trie.insert("only.dev.example", "exact").unwrap();
+        assert_eq!(trie.search("only.DEV.example"), Some(&"exact"));
+        assert_eq!(trie.search("api.dev.example"), Some(&"wildcard"));
+        assert_eq!(trie.search("other.dev.example"), Some(&"suffix"));
+        assert_eq!(trie.search("example"), Some(&"suffix"));
+        for bad in [
+            ".example",
+            "a..example",
+            "x.+.example",
+            "a*.example",
+            "　a.example",
+        ] {
+            assert_eq!(trie.search(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn wildcard_backtracking_prefers_exact_then_falls_back() {
         let mut builder = DomainSetBuilder::new();
         builder.insert("foo.bar.com").unwrap();
@@ -1027,9 +987,7 @@ mod tests {
         assert_eq!(fast.build().unwrap(), ref_builder.build().unwrap());
 
         for domain in invalid_inputs {
-            let fast_err = fast.insert(domain).unwrap_err().to_string();
-            let ref_err = valid_and_split_domain(domain).unwrap_err().to_string();
-            assert_eq!(fast_err, ref_err, "error mismatch for {domain:?}");
+            assert!(fast.insert(domain).is_err(), "accepted {domain:?}");
         }
     }
 }

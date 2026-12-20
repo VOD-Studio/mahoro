@@ -1522,7 +1522,10 @@ impl DnsResolver {
         if let Some(mapping) = &self.reverse_mapping {
             let mut mapping = mapping.lock().expect("DNS mapping lock");
             for ip in ips {
-                mapping.put(ip.to_canonical(), domain.to_owned());
+                let name = mapping.get_or_insert_mut(ip.to_canonical(), String::new);
+                if name != domain {
+                    *name = domain.to_owned();
+                }
             }
         }
     }
