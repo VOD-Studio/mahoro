@@ -1,6 +1,7 @@
 //! DNS over UDP and TCP for the daemon's configured listener.
 
 use std::io;
+use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use crate::resolver::{DEFAULT_DNS_TIMEOUT, DnsResolver};
+use crate::resolver::{DEFAULT_DNS_TIMEOUT, DnsResolver, ServiceQuery};
 
 const MAX_UDP_QUERIES: usize = 256;
 const MAX_TCP_CLIENTS: usize = 256;
@@ -38,7 +39,7 @@ pub async fn serve_udp_until(
     stop: impl Future<Output = ()>,
 ) -> io::Result<()> {
     let socket = Arc::new(socket);
-    let mut buffer = PooledBuffer::new(u16::MAX as usize);
+    let mut buffer = Vec::with_capacity(u16::MAX as usize);
     let mut queries = JoinSet::new();
     let result = tokio::select! {
         biased;
@@ -46,39 +47,44 @@ pub async fn serve_udp_until(
         result = async {
             loop {
                 while queries.try_join_next().is_some() {}
+                buffer.clear();
                 tokio::select! {
                     biased;
-                    result = socket.recv_from(&mut buffer) => {
-                        let (size, peer) = match result {
+                    result = socket.recv_buf_from(&mut buffer) => {
+                        let (_, peer) = match result {
                             Ok(received) => received,
                             // Windows reports ICMP port-unreachable on a previous send_to as WSAECONNRESET.
                             Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
                             Err(error) => return Err(error),
                         };
                         let resolver = resolver();
-                        match try_answer_udp_sync(&resolver, &buffer[..size]) {
-                            UdpSyncOutcome::Drop => continue,
-                            UdpSyncOutcome::Reply(wire) => {
-                                match socket.try_send_to(&wire, peer) {
-                                    Ok(_) => {}
-                                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                                        let _ = socket.send_to(&wire, peer).await;
-                                    }
-                                    Err(_) => {}
-                                }
-                                continue;
-                            }
-                            UdpSyncOutcome::Async(query) => {
-                                if queries.len() >= MAX_UDP_QUERIES {
+                        let Some((query, step)) = prepare_answer(&resolver, &buffer) else {
+                            continue;
+                        };
+                        match step {
+                            Break(mut response) => {
+                                add_edns(&query, &mut response);
+                                buffer.clear();
+                                if encode_into(&response, Some(query.max_payload()), &mut buffer).is_err() {
                                     continue;
                                 }
+                                if let Err(err) = socket.try_send_to(&buffer, peer)
+                                    && err.kind() == io::ErrorKind::WouldBlock
+                                {
+                                    let _ = socket.send_to(&buffer, peer).await;
+                                }
+                            }
+                            Continue(pending) if queries.len() < MAX_UDP_QUERIES => {
                                 let sock = Arc::clone(&socket);
                                 queries.spawn(async move {
-                                    if let Some(wire) = answer_query(&resolver, &query, true).await {
+                                    let mut response = answer_query(&resolver, &query, pending).await;
+                                    add_edns(&query, &mut response);
+                                    if let Ok(wire) = encode(&response, Some(query.max_payload())) {
                                         let _ = sock.send_to(&wire, peer).await;
                                     }
                                 });
                             }
+                            Continue(_) => {}
                         }
                     }
                     _ = queries.join_next(), if !queries.is_empty() => {}
@@ -135,10 +141,19 @@ async fn tcp_client(
             Ok::<_, io::Error>(wire)
         })
         .await??;
-        let Some(response) = answer(&resolver(), &wire, false).await else {
+        let resolver = resolver();
+        let Some((query, step)) = prepare_answer(&resolver, &wire) else {
             return Ok(());
         };
         drop(wire);
+        let mut response = match step {
+            Break(response) => response,
+            Continue(pending) => answer_query(&resolver, &query, pending).await,
+        };
+        add_edns(&query, &mut response);
+        let Ok(response) = encode(&response, None) else {
+            return Ok(());
+        };
         let size = u16::try_from(response.len()).map_err(io::Error::other)?;
         timeout(DEFAULT_DNS_TIMEOUT, async {
             stream.write_u16(size).await?;
@@ -148,73 +163,31 @@ async fn tcp_client(
     }
 }
 
-enum UdpSyncOutcome {
-    Drop,
-    Reply(Vec<u8>),
-    Async(Message),
-}
-
-fn try_answer_udp_sync(resolver: &DnsResolver, wire: &[u8]) -> UdpSyncOutcome {
-    let Ok(query) = Message::from_bytes(wire) else {
-        return UdpSyncOutcome::Drop;
-    };
-    if query.metadata.message_type == MessageType::Response {
-        return UdpSyncOutcome::Drop;
-    }
-    let invalid = if query.metadata.op_code != OpCode::Query {
-        Some(ResponseCode::NotImp)
-    } else if query.queries.len() != 1 {
-        Some(ResponseCode::FormErr)
-    } else {
-        None
-    };
-    let mut response = if let Some(code) = invalid {
-        error_response(&query, code)
-    } else {
-        match resolver.try_exchange_hosts_sync(&query) {
-            Ok(Some(response)) => response,
-            Ok(None) => return UdpSyncOutcome::Async(query),
-            Err(_) => error_response(&query, ResponseCode::ServFail),
-        }
-    };
-    add_edns(&query, &mut response);
-    match encode(&response, Some(query.max_payload())) {
-        Ok(wire) => UdpSyncOutcome::Reply(wire),
-        Err(_) => UdpSyncOutcome::Drop,
-    }
-}
-
-async fn answer_query(resolver: &DnsResolver, query: &Message, udp: bool) -> Option<Vec<u8>> {
-    let mut response = match resolver.exchange(query).await {
-        Ok(response) => response,
-        Err(_) => error_response(query, ResponseCode::ServFail),
-    };
-    add_edns(query, &mut response);
-    encode(&response, udp.then(|| query.max_payload())).ok()
-}
-
-async fn answer(resolver: &DnsResolver, wire: &[u8], udp: bool) -> Option<Vec<u8>> {
+fn prepare_answer(
+    resolver: &DnsResolver,
+    wire: &[u8],
+) -> Option<(Message, ControlFlow<Message, ServiceQuery>)> {
     let query = Message::from_bytes(wire).ok()?;
     if query.metadata.message_type == MessageType::Response {
         return None;
     }
-    let invalid = if query.metadata.op_code != OpCode::Query {
-        Some(ResponseCode::NotImp)
+    let step = if query.metadata.op_code != OpCode::Query {
+        Break(error_response(&query, ResponseCode::NotImp))
     } else if query.queries.len() != 1 {
-        Some(ResponseCode::FormErr)
+        Break(error_response(&query, ResponseCode::FormErr))
     } else {
-        None
+        resolver.start_service(&query).map_break(|result| {
+            result.unwrap_or_else(|_| error_response(&query, ResponseCode::ServFail))
+        })
     };
-    let mut response = if let Some(code) = invalid {
-        error_response(&query, code)
-    } else {
-        match resolver.exchange(&query).await {
-            Ok(response) => response,
-            Err(_) => error_response(&query, ResponseCode::ServFail),
-        }
-    };
-    add_edns(&query, &mut response);
-    encode(&response, udp.then(|| query.max_payload())).ok()
+    Some((query, step))
+}
+
+async fn answer_query(resolver: &DnsResolver, query: &Message, pending: ServiceQuery) -> Message {
+    resolver
+        .finish_service(query, pending, None)
+        .await
+        .unwrap_or_else(|_| error_response(query, ResponseCode::ServFail))
 }
 
 /// Resolves a DNS packet received by a relay such as the controller's DoH endpoint.
@@ -251,7 +224,7 @@ pub async fn relay_dns_message(
         response.metadata.checking_disabled = query.checking_disabled;
     }
     response.queries.clear();
-    response.queries.extend(query.queries.first().cloned());
+    response.queries.extend(query.queries.into_iter().next());
     encode(&response, limit).map_err(|error| error.to_string())
 }
 
@@ -333,12 +306,20 @@ fn add_edns(query: &Message, response: &mut Message) {
 
 fn encode(response: &Message, max_size: Option<u16>) -> Result<Vec<u8>, hickory_proto::ProtoError> {
     let mut wire = Vec::with_capacity(512);
-    let mut encoder = BinEncoder::new(&mut wire);
+    encode_into(response, max_size, &mut wire)?;
+    Ok(wire)
+}
+
+fn encode_into(
+    response: &Message,
+    max_size: Option<u16>,
+    wire: &mut Vec<u8>,
+) -> Result<(), hickory_proto::ProtoError> {
+    let mut encoder = BinEncoder::new(wire);
     if let Some(max_size) = max_size {
         encoder.set_max_size(max_size);
     }
-    response.emit(&mut encoder)?;
-    Ok(wire)
+    response.emit(&mut encoder)
 }
 
 fn error_response(query: &Message, code: ResponseCode) -> Message {

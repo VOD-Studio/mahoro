@@ -372,45 +372,46 @@ impl WireCache {
             };
             // A dropped upstream task closes its channel without publishing a result.
             // A later request must start a new one, even when refreshing a stale answer.
-            if state
-                .pending
-                .get(query)
-                .is_some_and(|pending| pending.query.has_changed().is_err())
+            let pending = if let Some(pending) = state.pending.get_mut(query)
+                && pending.query.has_changed().is_ok()
             {
-                state.pending.remove(query);
-            }
-            let pending = state
-                .pending
-                .entry(query.clone())
-                .and_modify(|pending| pending.shared = true)
-                .or_insert_with(|| {
-                    let (result, pending) = watch::channel(None);
-                    let cache = self.clone();
-                    let key = query.clone();
-                    let (upstream, retry) = prepare();
-                    let request = pending.clone();
-                    tokio::spawn(async move {
-                        let answer = upstream
+                pending.shared = true;
+                pending.query.clone()
+            } else {
+                let (result, pending) = watch::channel(None);
+                let cache = self.clone();
+                let key = query.clone();
+                let (upstream, retry) = prepare();
+                let request = pending.clone();
+                tokio::spawn(async move {
+                    let answer = upstream
+                        .await
+                        .map(|value| Arc::new(value.into()))
+                        .map_err(Arc::new);
+                    let next = cache.finish(&key, &request, &answer, retry.is_some());
+                    drop(request);
+                    result.send_replace(Some(answer));
+                    drop(result);
+                    if let (Some(fetch), Some((result, request))) = (retry, next) {
+                        let answer = fetch()
                             .await
                             .map(|value| Arc::new(value.into()))
                             .map_err(Arc::new);
-                        let next = cache.finish(&key, &request, &answer, retry.is_some());
+                        cache.finish(&key, &request, &answer, false);
+                        drop(request);
                         result.send_replace(Some(answer));
-                        if let (Some(fetch), Some((result, request))) = (retry, next) {
-                            let answer = fetch()
-                                .await
-                                .map(|value| Arc::new(value.into()))
-                                .map_err(Arc::new);
-                            cache.finish(&key, &request, &answer, false);
-                            result.send_replace(Some(answer));
-                        }
-                    });
-                    InFlight {
-                        query: pending,
-                        shared: false,
                     }
                 });
-            (answer, pending.query.clone())
+                state.pending.insert(
+                    query.clone(),
+                    InFlight {
+                        query: pending.clone(),
+                        shared: false,
+                    },
+                );
+                pending
+            };
+            (answer, pending)
         };
         if let Some(answer) = answer {
             return Ok((answer, true));
@@ -418,13 +419,16 @@ impl WireCache {
         let response = pending
             .wait_for(Option::is_some)
             .await
-            .map_err(io::Error::other)?;
-        response
+            .map_err(io::Error::other)?
             .as_ref()
             .expect("DNS query finished")
-            .as_ref()
-            .map(|answer| ((**answer).clone(), false))
-            .map_err(|error| DnsError::Shared(error.clone()))
+            .clone();
+        // Once the watch channel is released, the last waiter can take the wire
+        // answer rather than deep-copying every DNS record.
+        drop(pending);
+        response
+            .map(|answer| (Arc::unwrap_or_clone(answer), false))
+            .map_err(DnsError::Shared)
     }
 
     fn finish(

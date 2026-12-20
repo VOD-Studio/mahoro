@@ -16,12 +16,14 @@ pub(crate) mod request;
 #[cfg(feature = "embed")]
 pub use request::{forwarding_request, isolated_request};
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
+use std::ops::ControlFlow::{self, Break, Continue};
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -88,6 +90,25 @@ struct Exchange {
     cached: bool,
     #[cfg(feature = "embed")]
     trace: Option<QueryTrace>,
+}
+
+/// The UDP listener can hand off a miss without looking up Hosts again.
+pub(crate) struct ServiceQuery {
+    state: Exchange,
+    target: ServiceTarget,
+}
+
+enum ServiceTarget {
+    Original(String),
+    Alias(String),
+}
+
+fn lowercase(domain: &str) -> Cow<'_, str> {
+    if domain.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(domain.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(domain)
+    }
 }
 
 /// Default per-upstream DNS query timeout.
@@ -495,7 +516,7 @@ pub struct DnsResolver {
 // 旧请求可能在提交后才发出，必须让上游列表与其缓存一起退休，不能只清空原缓存。
 #[derive(Debug)]
 struct Primary {
-    servers: Vec<NameServer>,
+    servers: Arc<[NameServer]>,
     cache: Arc<WireCache>,
 }
 
@@ -570,7 +591,7 @@ impl DnsResolver {
     ) -> Self {
         let upstream_router = Arc::new(OnceLock::new());
         let primary = Primary {
-            servers: std::mem::take(&mut config.nameservers),
+            servers: std::mem::take(&mut config.nameservers).into(),
             cache: if implicit_system {
                 SYSTEM_RESPONSE_CACHE
                     .get_or_init(|| Arc::new(WireCache::new(4096, CacheAlgorithm::Lru)))
@@ -644,15 +665,16 @@ impl DnsResolver {
         servers: Vec<NameServer>,
         fakeip_v6: Option<Arc<FakeIpPool>>,
     ) -> ResolverUpdate {
-        let primary = (!self.implicit_system && self.primary().servers != servers).then(|| {
-            Arc::new(Primary {
-                servers,
-                cache: Arc::new(WireCache::new(
-                    self.config.cache_max_size,
-                    self.config.cache_algorithm,
-                )),
-            })
-        });
+        let primary =
+            (!self.implicit_system && self.primary().servers.as_ref() != servers).then(|| {
+                Arc::new(Primary {
+                    servers: servers.into(),
+                    cache: Arc::new(WireCache::new(
+                        self.config.cache_max_size,
+                        self.config.cache_algorithm,
+                    )),
+                })
+            });
         ResolverUpdate {
             hosts,
             primary,
@@ -1098,73 +1120,67 @@ impl DnsResolver {
             })
     }
 
-    /// Fast synchronous path for direct Hosts hits (IP records or empty opposite-family replies).
-    /// Returns `Ok(None)` when the query requires async resolution (CNAME alias or upstream/FakeIP).
-    pub(crate) fn try_exchange_hosts_sync(
+    pub(crate) fn start_service(
         &self,
         req: &Message,
-    ) -> Result<Option<Message>, DnsError> {
+    ) -> ControlFlow<Result<Message, DnsError>, ServiceQuery> {
+        let state = Exchange {
+            cached: false,
+            #[cfg(feature = "embed")]
+            trace: QueryTrace::begin(&self.bootstrap.observer, || QueryInitiator::App),
+        };
+        let result = match self.exchange_hosts_sync(req) {
+            Ok(Continue(target)) => return Continue(ServiceQuery { state, target }),
+            Ok(Break(response)) => Ok(response),
+            Err(error) => Err(error),
+        };
         #[cfg(feature = "embed")]
-        let trace = QueryTrace::begin(&self.bootstrap.observer, || QueryInitiator::App);
-        let result = self.exchange_hosts_sync(req);
-        #[cfg(feature = "embed")]
-        if let Some(trace) = trace {
-            match &result {
-                Ok(Some(message)) => trace.finish(req, Ok(message), false),
-                Err(error) => trace.finish(req, Err(error), false),
-                Ok(None) => {}
-            }
+        if let Some(trace) = state.trace {
+            trace.finish(req, result.as_ref(), false);
         }
-        result
+        Break(result)
     }
 
-    fn exchange_hosts_sync(&self, req: &Message) -> Result<Option<Message>, DnsError> {
-        if !self.config.use_hosts {
-            return Ok(None);
-        }
+    fn exchange_hosts_sync(
+        &self,
+        req: &Message,
+    ) -> Result<ControlFlow<Message, ServiceTarget>, DnsError> {
         let Some(question) = req.queries.first() else {
             return Err(DnsError::Proto("empty DNS query".to_string()));
         };
+        let name = question.name().to_utf8();
+        let domain = name.trim_end_matches('.');
         let qtype = question.query_type();
-        if question.query_class() != DNSClass::IN
-            || !matches!(qtype, RecordType::A | RecordType::AAAA | RecordType::CNAME)
+        if self.config.use_hosts
+            && question.query_class() == DNSClass::IN
+            && matches!(qtype, RecordType::A | RecordType::AAAA | RecordType::CNAME)
+            && let Some(hosts) = dns_hosts(&self.config.hosts, &lowercase(domain), qtype)?
         {
-            return Ok(None);
+            let mut ips = hosts
+                .iter()
+                .filter_map(HostValue::ip)
+                .filter(|ip| {
+                    matches!(
+                        (qtype, ip),
+                        (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_))
+                    )
+                })
+                .peekable();
+            if ips.peek().is_some() {
+                self.remember_host(domain, ips.clone());
+                return Ok(Break(build_ip_response(req, question, ips, 10)));
+            }
+            if let Some(target) = hosts.into_iter().find_map(|host| match host {
+                HostValue::Domain(target) => Some(target),
+                _ => None,
+            }) {
+                return Ok(Continue(ServiceTarget::Alias(target)));
+            }
+            if matches!(qtype, RecordType::A | RecordType::AAAA) {
+                return Ok(Break(build_ip_response(req, question, [], 0)));
+            }
         }
-        let raw_name = question.name().to_utf8();
-        let trimmed = raw_name.trim_end_matches('.');
-        let domain = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-            std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
-        } else {
-            std::borrow::Cow::Borrowed(trimmed)
-        };
-        let Some(hosts) = dns_hosts(&self.config.hosts, &domain, qtype)? else {
-            return Ok(None);
-        };
-        let ips: Vec<_> = hosts
-            .iter()
-            .filter_map(HostValue::ip)
-            .filter(|ip| {
-                matches!(
-                    (qtype, ip),
-                    (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_))
-                )
-            })
-            .collect();
-        if !ips.is_empty() {
-            self.remember_host(trimmed, ips.iter().copied());
-            return Ok(Some(build_ip_response(req, question, &ips, 10)));
-        }
-        if hosts
-            .iter()
-            .any(|host| matches!(host, HostValue::Domain(_)))
-        {
-            return Ok(None);
-        }
-        if matches!(qtype, RecordType::A | RecordType::AAAA) {
-            return Ok(Some(build_ip_response(req, question, &[], 0)));
-        }
-        Ok(None)
+        Ok(Continue(ServiceTarget::Original(name)))
     }
 
     /// Serves a DNS query with the configured Hosts and FakeIP overlays.
@@ -1177,17 +1193,27 @@ impl DnsResolver {
         req: &Message,
         relay: bool,
     ) -> Result<Message, DnsError> {
-        let mut state = Exchange::default();
-        #[cfg(feature = "embed")]
-        {
-            state.trace = QueryTrace::begin(&self.bootstrap.observer, || QueryInitiator::App);
+        let deadline = relay.then(|| tokio::time::Instant::now() + DEFAULT_DNS_TIMEOUT);
+        match self.start_service(req) {
+            Break(result) => result,
+            Continue(query) => self.finish_service(req, query, deadline).await,
         }
-        let result = if relay {
-            tokio::time::timeout(DEFAULT_DNS_TIMEOUT, self.exchange_inner(req, &mut state))
+    }
+
+    pub(crate) async fn finish_service(
+        &self,
+        req: &Message,
+        query: ServiceQuery,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Message, DnsError> {
+        let ServiceQuery { mut state, target } = query;
+        let exchange = self.exchange_inner(req, target, &mut state);
+        let result = if let Some(deadline) = deadline {
+            tokio::time::timeout_at(deadline, exchange)
                 .await
                 .unwrap_or_else(|_| Err(DnsError::Io(io::ErrorKind::TimedOut.into())))
         } else {
-            self.exchange_inner(req, &mut state).await
+            exchange.await
         };
         #[cfg(feature = "embed")]
         if let Some(trace) = state.trace {
@@ -1199,46 +1225,17 @@ impl DnsResolver {
     async fn exchange_inner(
         &self,
         req: &Message,
+        target: ServiceTarget,
         state: &mut Exchange,
     ) -> Result<Message, DnsError> {
-        let Some(question) = req.queries.first() else {
-            return Err(DnsError::Proto("empty DNS query".to_string()));
-        };
-        let raw_name = question.name().to_utf8();
-        let trimmed = raw_name.trim_end_matches('.');
-        let domain = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-            std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
-        } else {
-            std::borrow::Cow::Borrowed(trimmed)
-        };
-        let qtype = question.query_type();
-        let is_in = question.query_class() == DNSClass::IN;
-
-        if self.config.use_hosts
-            && is_in
-            && matches!(qtype, RecordType::A | RecordType::AAAA | RecordType::CNAME)
-            && let Some(hosts) = dns_hosts(&self.config.hosts, &domain, qtype)?
-        {
-            let ips: Vec<_> = hosts
-                .iter()
-                .filter_map(HostValue::ip)
-                .filter(|ip| {
-                    matches!(
-                        (qtype, ip),
-                        (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_))
-                    )
-                })
-                .collect();
-            if !ips.is_empty() {
-                self.remember_host(trimmed, ips.iter().copied());
-                return Ok(build_ip_response(req, question, &ips, 10));
+        let question = &req.queries[0];
+        let name = match target {
+            ServiceTarget::Original(name) => {
+                return self.exchange_without_hosts(req, &name, state).await;
             }
-            if let Some(target) = hosts.into_iter().find_map(|host| match host {
-                HostValue::Domain(target) => Some(target),
-                _ => None,
-            }) {
+            ServiceTarget::Alias(target) => {
                 let target = target.trim_end_matches('.');
-                let target = if !target.contains('\\') {
+                if !target.contains('\\') {
                     // Configured host aliases preserve their DNS label bytes.
                     Name::from_labels(target.split('.').map(str::as_bytes))
                 } else if target.is_ascii() {
@@ -1246,71 +1243,65 @@ impl DnsResolver {
                 } else {
                     Name::from_utf8(format!("{target}."))
                 }
-                .map_err(|error| DnsError::InvalidDomain(error.to_string()))?;
-                let mut response = if qtype == RecordType::CNAME {
-                    build_ip_response(req, question, &[], 0)
-                } else {
-                    let mut aliased = req.clone();
-                    aliased.queries[0].set_name(target.clone());
-                    self.exchange_without_hosts(&aliased, &aliased.queries[0], state)
-                        .await?
-                };
-                response.queries.clone_from(&req.queries);
-                response.answers.insert(
-                    0,
-                    Record::from_rdata(question.name().clone(), 10, RData::CNAME(CNAME(target))),
-                );
-                return Ok(response);
+                .map_err(|error| DnsError::InvalidDomain(error.to_string()))?
             }
-            if matches!(qtype, RecordType::A | RecordType::AAAA) {
-                return Ok(build_ip_response(req, question, &[], 0));
-            }
-        }
-
-        self.exchange_without_hosts(req, question, state).await
+        };
+        let mut response = if question.query_type() == RecordType::CNAME {
+            build_ip_response(req, question, [], 0)
+        } else {
+            let mut aliased = req.clone();
+            aliased.queries[0].set_name(name.clone());
+            self.exchange_without_hosts(&aliased, &name.to_utf8(), state)
+                .await?
+        };
+        response.queries.clone_from(&req.queries);
+        response.answers.insert(
+            0,
+            Record::from_rdata(question.name().clone(), 10, RData::CNAME(CNAME(name))),
+        );
+        Ok(response)
     }
 
     async fn exchange_without_hosts(
         &self,
         req: &Message,
-        question: &Query,
+        name: &str,
         state: &mut Exchange,
     ) -> Result<Message, DnsError> {
-        let domain = question.name().to_utf8();
-        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+        let question = &req.queries[0];
+        let domain = name.trim_end_matches('.');
         let qtype = question.query_type();
-        if self.config.mode == DnsMode::FakeIp && !self.config.fakeip_filter.should_skip(&domain) {
+        if let Some(normalized) = (self.config.mode == DnsMode::FakeIp)
+            .then(|| lowercase(domain))
+            .filter(|domain| !self.config.fakeip_filter.should_skip(domain))
+        {
             let pool = match qtype {
                 RecordType::A => self.config.fakeip_v4.as_ref(),
                 RecordType::AAAA if self.fake_ipv6_enabled() => self.fakeip_v6.get(),
                 RecordType::AAAA | RecordType::HTTPS | RecordType::SVCB => {
-                    return Ok(build_ip_response(req, question, &[], 0));
+                    return Ok(build_ip_response(req, question, [], 0));
                 }
-                _ => return self.exchange_for_service(req, state).await,
+                _ => return self.exchange_for_service(req, domain, state).await,
             };
             let ip = match pool {
-                Some(pool) => Some(Self::fakeip_address(pool, &domain).await?),
+                Some(pool) => Some(Self::fakeip_address(pool, &normalized).await?),
                 None => None,
             };
-            return Ok(build_ip_response(
-                req,
-                question,
-                ip.as_slice(),
-                self.config.fakeip_ttl,
-            ));
+            return Ok(build_ip_response(req, question, ip, self.config.fakeip_ttl));
         }
         if qtype == RecordType::AAAA && !self.ipv6_enabled() {
-            return Ok(build_ip_response(req, question, &[], 0));
+            return Ok(build_ip_response(req, question, [], 0));
         }
-        self.exchange_for_service(req, state).await
+        self.exchange_for_service(req, domain, state).await
     }
 
     async fn exchange_for_service(
         &self,
         req: &Message,
+        domain: &str,
         state: &mut Exchange,
     ) -> Result<Message, DnsError> {
-        let mut response = self.exchange_cached_inner(req, state).await?;
+        let mut response = self.exchange_cached_inner(req, domain, state).await?;
         let disable_mapping =
             self.config.mode == DnsMode::FakeIp && self.config.fakeip_disable_mapping;
         if !disable_mapping
@@ -1321,7 +1312,6 @@ impl DnsResolver {
                 RecordType::A | RecordType::AAAA | RecordType::CNAME
             )
         {
-            let domain = q.name().to_utf8();
             let ips = response
                 .answers
                 .iter()
@@ -1330,10 +1320,7 @@ impl DnsResolver {
                     RData::AAAA(addr) => Some(IpAddr::V6(addr.0)),
                     _ => None,
                 });
-            self.remember_host(
-                domain.trim_end_matches('.'),
-                ips.filter(|addr| upstream_mappable(*addr)),
-            );
+            self.remember_host(domain, ips.filter(|addr| upstream_mappable(*addr)));
         }
         response.metadata.recursion_desired = req.metadata.recursion_desired;
         response.metadata.authoritative = true;
@@ -1368,7 +1355,14 @@ impl DnsResolver {
                     .unwrap_or(self.initiator)
             });
         }
-        let result = self.exchange_cached_inner(req, &mut state).await;
+        let question = req
+            .queries
+            .first()
+            .ok_or_else(|| DnsError::Proto("empty DNS query".to_owned()))?;
+        let name = question.name().to_utf8();
+        let result = self
+            .exchange_cached_inner(req, name.trim_end_matches('.'), &mut state)
+            .await;
         #[cfg(feature = "embed")]
         if let Some(trace) = state.trace {
             trace.finish(req, result.as_ref(), state.cached);
@@ -1379,14 +1373,10 @@ impl DnsResolver {
     async fn exchange_cached_inner(
         &self,
         req: &Message,
+        domain: &str,
         state: &mut Exchange,
     ) -> Result<Message, DnsError> {
-        let question = req
-            .queries
-            .first()
-            .ok_or_else(|| DnsError::Proto("empty DNS query".to_owned()))?;
-        let name = question.name().to_utf8();
-        let domain = name.trim_end_matches('.');
+        let question = &req.queries[0];
         let policy = self.config.policy.servers_for(question.name(), domain);
         let fallback = &self.config.fallback;
         let may_fallback = policy.is_none()
@@ -1401,9 +1391,9 @@ impl DnsResolver {
         let servers = if let Some(policy) = policy {
             policy
         } else if fallback_only {
-            &fallback.nameservers
+            fallback.nameservers.as_slice()
         } else {
-            &upstream.servers
+            upstream.servers.as_ref()
         };
         let compare_fallback = may_fallback && !fallback_only;
         if !compare_fallback && let Some(answer) = synthetic_response(servers, req) {
@@ -1414,28 +1404,26 @@ impl DnsResolver {
             return Ok(answer.message);
         }
         let prepare = || {
-            let primary = Arc::new(UpstreamRace::new(servers, req, self.upstream_options()));
-            let secondary = compare_fallback.then(|| {
-                Arc::new(UpstreamRace::new(
-                    &fallback.nameservers,
-                    req,
-                    self.upstream_options(),
-                ))
+            let list = if let Some(policy) = policy {
+                Upstreams::Configured(policy.into())
+            } else if fallback_only {
+                Upstreams::Fallback(fallback.clone())
+            } else {
+                Upstreams::Configured(upstream.servers.clone())
+            };
+            let race = Arc::new(UpstreamRace {
+                servers: list,
+                wire: req.to_bytes().map_err(|error| error.to_string()),
+                options: self.upstream_options(),
             });
-            let filter = fallback.clone();
-            move || {
-                let primary = primary.clone();
-                let secondary = secondary.clone();
-                let filter = filter.clone();
-                async move {
-                    match secondary {
-                        Some(secondary) => {
-                            choose_fallback(&filter, primary.run(), secondary.run()).await
-                        }
-                        None => primary.run().await,
-                    }
-                }
-            }
+            let comparison = compare_fallback.then(|| {
+                Arc::new(Comparison {
+                    filter: fallback.clone(),
+                    primary: synthetic_response(servers, req).map(Box::new),
+                    secondary: synthetic_response(&fallback.nameservers, req).map(Box::new),
+                })
+            });
+            move || race.clone().run(comparison.clone())
         };
         let (answer, cached) = if req.signature.is_some() {
             (prepare()().await?, false)
@@ -1606,41 +1594,88 @@ impl DnsResolver {
 /// The configured upstream list and the original wire query are shared by
 /// concurrent resolver tasks and the optional single background retry.
 struct UpstreamRace {
-    servers: Vec<NameServer>,
-    synthetic: Option<WireAnswer>,
+    servers: Upstreams,
     wire: Result<Vec<u8>, String>,
     options: UpstreamOptions,
 }
 
+#[derive(Clone)]
+enum Upstreams {
+    Configured(Arc<[NameServer]>),
+    Fallback(Arc<DnsFallback>),
+    Bootstrap,
+}
+
+struct Comparison {
+    filter: Arc<DnsFallback>,
+    primary: Option<Box<WireAnswer>>,
+    secondary: Option<Box<WireAnswer>>,
+}
+
 impl UpstreamRace {
-    fn new(servers: &[NameServer], query: &Message, options: UpstreamOptions) -> Self {
-        Self {
-            synthetic: synthetic_response(servers, query),
-            servers: servers.to_vec(),
-            wire: query.to_bytes().map_err(|error| error.to_string()),
-            options,
+    async fn run(
+        self: Arc<Self>,
+        comparison: Option<Arc<Comparison>>,
+    ) -> Result<WireAnswer, DnsError> {
+        match comparison {
+            Some(pair) => {
+                choose_fallback(
+                    &pair.filter,
+                    self.query(&self.servers, pair.primary.as_deref()),
+                    self.query(
+                        &Upstreams::Fallback(pair.filter.clone()),
+                        pair.secondary.as_deref(),
+                    ),
+                )
+                .await
+            }
+            None => self.query(&self.servers, None).await,
         }
     }
 
-    async fn run(self: Arc<Self>) -> Result<WireAnswer, DnsError> {
-        if let Some(response) = self.synthetic.as_ref() {
+    async fn query(
+        self: &Arc<Self>,
+        servers: &Upstreams,
+        synthetic: Option<&WireAnswer>,
+    ) -> Result<WireAnswer, DnsError> {
+        if let Some(response) = synthetic {
             return Ok(response.clone());
         }
-        let wire = self
-            .wire
-            .as_ref()
-            .map_err(|error| DnsError::Proto(error.clone()))?;
+        if let Err(error) = &self.wire {
+            return Err(DnsError::Proto(error.clone()));
+        }
         let mut set = Picker::with_timeout(self.options.timeout);
-        for index in 0..self.servers.len() {
+        for (index, server) in servers.list(&self.options).iter().enumerate() {
+            let addr = if self.options.bootstrap_query {
+                let addr = server.socket_addr();
+                if addr.is_none() && server.protocol != NameServerProtocol::System {
+                    continue;
+                }
+                addr
+            } else {
+                None
+            };
             let race = self.clone();
-            let bytes = wire.clone();
+            let servers = servers.clone();
             set.spawn(async move {
-                let (server, options) = (&race.servers[index], &race.options);
-                let answer = exchange_with_options(server, index, bytes, options, None).await?;
+                let server = &servers.list(&race.options)[index];
+                let wire = race.wire.as_ref().expect("encoded upstream query");
+                let answer =
+                    exchange_with_options(server, index, wire, &race.options, addr).await?;
                 acceptable_upstream_answer(answer)
             });
         }
         first_upstream_answer(set).await
+    }
+}
+
+impl Upstreams {
+    fn list<'a>(&'a self, options: &'a UpstreamOptions) -> &'a [NameServer] {
+        match self {
+            Self::Configured(servers) => servers,
+            Self::Fallback(filter) => &filter.nameservers,
+            Self::Bootstrap => &options.bootstrap.servers,
+        }
     }
 }
 
@@ -1725,21 +1760,21 @@ fn rcode_response(mut response: Message, code: ResponseCode) -> Message {
 async fn exchange_with_options(
     server: &NameServer,
     index: usize,
-    mut query: Vec<u8>,
+    query: &[u8],
     options: &UpstreamOptions,
     bootstrap_addr: Option<SocketAddr>,
 ) -> Result<WireAnswer, DnsError> {
-    let exchange = |query: Vec<u8>| async move {
+    let exchange = async |query: &[u8]| {
         let timeout = options.timeout;
         let message = match server.protocol {
             NameServerProtocol::System => {
                 let servers = options.system_dns.servers().await?;
-                return exchange_udp_addresses(&servers, &query, timeout, options, None).await;
+                return exchange_udp_addresses(&servers, query, timeout, options, None).await;
             }
             NameServerProtocol::Dhcp => {
                 let discover_and_query = async {
                     let servers = options.bootstrap.dhcp.servers(&server.host).await?;
-                    exchange_udp_addresses(&servers, &query, timeout, options, Some(&server.host))
+                    exchange_udp_addresses(&servers, query, timeout, options, Some(&server.host))
                         .await
                 };
                 return tokio::time::timeout(timeout, discover_and_query)
@@ -1747,9 +1782,9 @@ async fn exchange_with_options(
                     .map_err(|_| DnsError::ResolveFailed("DHCP DNS query timed out".into()))?;
             }
             _ if options.bootstrap_query => {
-                exchange_upstream_at(server, &query, options, bootstrap_addr.as_slice()).await?
+                exchange_upstream_at(server, query, options, bootstrap_addr.as_slice()).await?
             }
-            _ => exchange_upstream(server, &query, options).await?,
+            _ => exchange_upstream(server, query, options).await?,
         };
         Ok(WireAnswer::new(message, index))
     };
@@ -1759,25 +1794,29 @@ async fn exchange_with_options(
     }
 
     let mut request =
-        Message::from_bytes(&query).map_err(|error| DnsError::Proto(error.to_string()))?;
+        Message::from_bytes(query).map_err(|error| DnsError::Proto(error.to_string()))?;
     if let Some(question) = request.queries.first()
         && request
             .queries
             .iter()
             .any(|q| disabled.contains(&q.query_type()))
     {
-        let mut response = build_ip_response(&request, question, &[], 0);
+        let mut response = build_ip_response(&request, question, [], 0);
         response.metadata.checking_disabled = request.metadata.checking_disabled;
         return Ok(WireAnswer::new(response, index));
     }
 
-    if let Some(ecs) = server.ecs
+    let modified;
+    let query = if let Some(ecs) = server.ecs
         && ecs.apply(&mut request)
     {
-        query = request
+        modified = request
             .to_bytes()
             .map_err(|error| DnsError::Proto(error.to_string()))?;
-    }
+        modified.as_slice()
+    } else {
+        query
+    };
 
     let mut answer = match server.protocol {
         NameServerProtocol::Rcode(code) => WireAnswer::new(rcode_response(request, code), index),
@@ -1959,9 +1998,6 @@ async fn bootstrap_lookup_inner(
 ) -> Result<Vec<IpAddr>, DnsError> {
     let request = build_query_message(host, record_type)?;
     let query = &request.queries[0];
-    let wire = request
-        .to_bytes()
-        .map_err(|e| DnsError::Proto(e.to_string()))?;
     #[cfg(feature = "embed")]
     let trace = QueryTrace::begin(&options.bootstrap.observer, || QueryInitiator::Other);
     let result = options
@@ -1970,28 +2006,12 @@ async fn bootstrap_lookup_inner(
         .exchange_answer(query, || {
             let mut options = options.clone();
             options.bootstrap_query = true;
-            move || {
-                let options = options.clone();
-                let wire = wire.clone();
-                async move {
-                    let mut set = Picker::with_timeout(options.timeout);
-                    for (index, server) in options.bootstrap.servers.iter().enumerate() {
-                        let addr = server.socket_addr();
-                        if addr.is_none() && server.protocol != NameServerProtocol::System {
-                            continue;
-                        }
-                        let server = server.clone();
-                        let wire = wire.clone();
-                        let options = options.clone();
-                        set.spawn(async move {
-                            let answer =
-                                exchange_with_options(&server, index, wire, &options, addr).await?;
-                            acceptable_upstream_answer(answer)
-                        });
-                    }
-                    first_upstream_answer(set).await
-                }
-            }
+            let race = Arc::new(UpstreamRace {
+                servers: Upstreams::Bootstrap,
+                wire: request.to_bytes().map_err(|error| error.to_string()),
+                options,
+            });
+            move || race.clone().run(None)
         })
         .await;
     #[cfg(feature = "embed")]
@@ -2566,9 +2586,8 @@ async fn exchange_udp(
         } else {
             let sock = upstream.dialer.connect_udp(addr, None).await?;
             sock.send(query).await?;
-            let mut buf = vec![0u8; 4096];
-            let n = sock.recv(&mut buf).await?;
-            buf.truncate(n);
+            let mut buf = Vec::with_capacity(4096);
+            sock.recv_buf(&mut buf).await?;
             buf
         };
         // A truncated response may end in the middle of a record. Inspect its header first.
@@ -2625,7 +2644,12 @@ fn build_query_message(domain: &str, record_type: RecordType) -> Result<Message,
     Ok(msg)
 }
 
-fn build_ip_response(req: &Message, question: &Query, ips: &[IpAddr], ttl: u32) -> Message {
+fn build_ip_response(
+    req: &Message,
+    question: &Query,
+    ips: impl IntoIterator<Item = IpAddr>,
+    ttl: u32,
+) -> Message {
     let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
     resp.metadata.message_type = MessageType::Response;
     resp.metadata.authoritative = true;
@@ -2633,7 +2657,7 @@ fn build_ip_response(req: &Message, question: &Query, ips: &[IpAddr], ttl: u32) 
     resp.metadata.recursion_available = true;
     resp.metadata.response_code = ResponseCode::NoError;
     resp.add_query(question.clone());
-    for &ip in ips {
+    for ip in ips {
         let rdata = match ip {
             IpAddr::V4(v4) => RData::A(v4.into()),
             IpAddr::V6(v6) => RData::AAAA(v6.into()),
@@ -2932,6 +2956,39 @@ mod tests {
             }
         });
         addr
+    }
+
+    #[tokio::test]
+    async fn pending_alias_keeps_its_target_across_hosts_updates() {
+        let ip = Ipv4Addr::new(192, 0, 2, 17);
+        let upstream = spawn_mock_udp_dns(ip).await;
+        let mut hosts = HostsTable::new(false);
+        hosts.insert_str("alias.test", "target.test").unwrap();
+        let resolver = DnsResolver::new(ResolverConfig {
+            mode: DnsMode::Mapping,
+            hosts: Arc::new(hosts),
+            use_hosts: true,
+            nameservers: vec![NameServer::parse(&format!("udp://{upstream}")).unwrap()],
+            ..Default::default()
+        });
+        let req = super::build_query_message("alias.test", RecordType::A).unwrap();
+        let super::Continue(pending) = resolver.start_service(&req) else {
+            panic!("unresolved alias must continue upstream")
+        };
+        resolver.set_module_hosts([(
+            "alias.test".to_owned(),
+            vec![super::HostValue::Ip(Ipv4Addr::LOCALHOST.into())],
+        )]);
+        let reply = resolver.finish_service(&req, pending, None).await.unwrap();
+        assert_eq!(reply.queries, req.queries);
+        assert!(matches!(&reply.answers[0].data, RData::CNAME(_)));
+        assert_eq!(reply.answers[1].data, RData::A(ip.into()));
+        assert_eq!(
+            resolver.mapped_host(ip.into()).as_deref(),
+            Some("target.test")
+        );
+        let next = resolver.exchange(&req).await.unwrap();
+        assert_eq!(next.answers[0].data, RData::A(Ipv4Addr::LOCALHOST.into()));
     }
 
     #[tokio::test]
