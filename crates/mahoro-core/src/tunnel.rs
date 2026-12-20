@@ -451,6 +451,13 @@ impl Tunnel {
         Self::from_validated_config_with(config, cache, TunnelContinuity::New(stats), home)
     }
 
+    /// Validate a replacement against its own proxy and provider definitions,
+    /// reusing immutable rule patterns from the active generation where possible.
+    pub fn parse_reload_at(&self, buf: &[u8], home: &Path) -> Result<ValidatedConfig, ConfigError> {
+        let previous = self.rules.read().ok().map(|table| table.clone());
+        crate::config::parse_with_home(buf, Some(home), previous.as_deref(), &mut |_| Ok(()))
+    }
+
     /// Rebuilds the live tunnel and retains unchanged named Tailscale devices.
     pub fn reload_validated_config_at(
         config: &ValidatedConfig,
@@ -522,6 +529,12 @@ impl Tunnel {
             TunnelContinuity::ConfigTest { .. } => ConnectionManager::new(),
             TunnelContinuity::New(stats) => stats.clone(),
             TunnelContinuity::Reload { tunnel, .. } => tunnel.stats().clone(),
+        };
+        let previous_rules = match &continuity {
+            TunnelContinuity::Reload { tunnel, .. } => {
+                tunnel.rules.read().ok().map(|table| table.clone())
+            }
+            _ => None,
         };
         #[cfg(feature = "embed")]
         let previous = match &continuity {
@@ -716,12 +729,14 @@ impl Tunnel {
             .collect();
         tunnel.set_sniffer_enabled(raw.sniffer.enable);
 
-        tunnel.update_rules(
-            rules
-                .into_iter()
-                .map(|rule| Arc::new(RuleWrapper::new(rule)))
-                .collect(),
-        );
+        let wrapped = rules
+            .into_iter()
+            .map(|rule| Arc::new(RuleWrapper::new(rule)))
+            .collect();
+        tunnel.rules = RwLock::new(Arc::new(CompiledRuleTable::compile(
+            wrapped,
+            previous_rules.as_deref(),
+        )));
         let tunnel = Arc::new(tunnel);
         if raw.dns.enable {
             tunnel
@@ -2884,6 +2899,72 @@ mod tests {
 
     use crate::stats::ConnectionManager;
     use crate::tunnel::Tunnel;
+
+    #[tokio::test]
+    async fn reload_uses_current_targets_flags_and_counters_even_when_patterns_match() {
+        use crate::config::parse_and_validate_at;
+        use std::collections::HashMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut yaml = String::from("find-process-mode: 'off'\nrules:\n");
+        for i in 0..20 {
+            yaml.push_str(&format!("  - DOMAIN,d{i}.test,REJECT\n"));
+        }
+        yaml.push_str("  - IP-CIDR,192.0.2.0/24,REJECT,no-resolve\n  - MATCH,DIRECT\n");
+        let config = parse_and_validate_at(yaml.as_bytes(), home).unwrap();
+        let old = Tunnel::from_validated_config_at(&config, None, ConnectionManager::new(), home)
+            .unwrap();
+        let request = || Metadata {
+            host: "d7.test".to_owned(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(
+            old.match_proxy(&mut request()).await.adapter.name(),
+            "REJECT"
+        );
+        old.set_rules_disabled(&HashMap::from([(7, true)]));
+        let reload = |text: &str| {
+            let next = old.parse_reload_at(text.as_bytes(), home).unwrap();
+            Tunnel::reload_validated_config_at(&next, None, &old, &config.raw, home).unwrap()
+        };
+        let fresh = reload(&yaml);
+        assert_eq!(fresh.rules_info()[7].hit_count, 0);
+        assert_eq!(fresh.rules_info()[0].miss_count, 0);
+        assert_eq!(
+            fresh.match_proxy(&mut request()).await.adapter.name(),
+            "REJECT"
+        );
+        assert!(old.rules_info()[7].disabled);
+        let changed = reload(&yaml.replace("d7.test,REJECT", "d7.test,DIRECT"));
+        assert_eq!(
+            changed.match_proxy(&mut request()).await.adapter.name(),
+            "DIRECT"
+        );
+        let changed = reload(
+            &yaml
+                .replace("d7.test", "other.test")
+                .replace("no-resolve", "src"),
+        );
+        assert_eq!(
+            changed.match_proxy(&mut request()).await.adapter.name(),
+            "DIRECT"
+        );
+        let mut by_ip = Metadata {
+            src_ip: Some("192.0.2.15".parse().unwrap()),
+            dst_ip: Some("198.51.100.1".parse().unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(
+            changed.match_proxy(&mut by_ip).await.adapter.name(),
+            "REJECT"
+        );
+        assert!(
+            old.parse_reload_at(yaml.replace("REJECT", "Missing").as_bytes(), home)
+                .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn prefetched_payload_does_not_block_server_first_data() {

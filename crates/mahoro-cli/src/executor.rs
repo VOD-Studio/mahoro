@@ -7,7 +7,7 @@ use mahoro_api::{ConfigChange, ConfigRuntime, Controller, RunningConfig};
 use mahoro_common::constant::LogLevel;
 use mahoro_common::structure::DynValue;
 use mahoro_core::cache::CacheStore;
-use mahoro_core::config::{RawConfig, RawTuicServer, ValidatedConfig, parse_and_validate_at};
+use mahoro_core::config::{RawConfig, RawTuicServer, ValidatedConfig};
 use mahoro_core::core_update::CoreUpdate;
 use mahoro_core::stats::ConnectionManager;
 use mahoro_core::tunnel::Tunnel;
@@ -273,8 +273,10 @@ impl Executor {
                 } else {
                     read_reload_path(&self.home, Path::new(&path))?
                 };
-                let mut config =
-                    parse_and_validate_at(&bytes, &self.home).map_err(|e| e.to_string())?;
+                let mut config = old
+                    .tunnel
+                    .parse_reload_at(&bytes, &self.home)
+                    .map_err(|e| e.to_string())?;
                 let raw = &mut config.raw;
                 raw.secret.clone_from(&old.raw.secret);
                 raw.external_controller
@@ -315,11 +317,13 @@ impl Executor {
     ) -> Result<Arc<RawConfig>, String> {
         let mut listeners = self.listeners.lock().await;
         let bytes = self.source.read().map_err(|error| error.to_string())?;
-        let mut config =
-            parse_and_validate_at(&bytes, &self.home).map_err(|error| error.to_string())?;
+        let old = self.current();
+        let mut config = old
+            .tunnel
+            .parse_reload_at(&bytes, &self.home)
+            .map_err(|error| error.to_string())?;
         flags.overrides(&mut config.raw);
         crate::check_controller(&config.raw)?;
-        let old = self.current();
         let raw = self.reload(&mut listeners, config, &old, true).await?;
         drop(bytes);
         drop(old);
@@ -877,6 +881,7 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mahoro_core::config::parse_and_validate_at;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;

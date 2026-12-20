@@ -268,7 +268,17 @@ impl IpCidrTrie {
 #[derive(Debug)]
 pub struct CompiledRuleTable {
     rules: Vec<Arc<RuleWrapper>>,
-    indexed: bool,
+    index: Option<Arc<RuleIndex>>,
+    fallback: Vec<usize>,
+    /// Incrementing slot k records one miss for every enabled rule in 0..k.
+    range_miss_count: Vec<AtomicU64>,
+    range_miss_at: Vec<AtomicU64>,
+}
+
+/// Only positions and patterns survive reload. Targets, disable flags and
+/// counters are always read from the current generation's wrappers.
+#[derive(Debug)]
+struct RuleIndex {
     domains: DomainIndex,
     domain_suffixes: DomainIndex,
     str_overflow: Vec<Vec<u32>>,
@@ -276,11 +286,6 @@ pub struct CompiledRuleTable {
     dst_cidr_v6: IpCidrTrie,
     src_cidr_v4: IpCidrTrie,
     src_cidr_v6: IpCidrTrie,
-    fallback: Vec<usize>,
-    /// Lazy suffix-sum miss counters (`len == rules.len() + 1`).
-    /// Incrementing index `k` records one miss for every enabled rule in `0..k`.
-    range_miss_count: Vec<AtomicU64>,
-    range_miss_at: Vec<AtomicU64>,
 }
 
 impl Default for CompiledRuleTable {
@@ -293,9 +298,33 @@ impl CompiledRuleTable {
     /// Compiles `rules` into an order-preserving lookup table.
     #[must_use]
     pub fn new(rules: Vec<Arc<RuleWrapper>>) -> Self {
+        Self::compile(rules, None)
+    }
+
+    /// Reuse the immutable lookup structures only when every indexed pattern
+    /// and fallback position agrees, including duplicate and source-IP rules.
+    #[must_use]
+    pub fn compile(rules: Vec<Arc<RuleWrapper>>, previous: Option<&Self>) -> Self {
         let len = rules.len();
         let range_miss_count: Vec<AtomicU64> = (0..=len).map(|_| AtomicU64::new(0)).collect();
         let range_miss_at: Vec<AtomicU64> = (0..=len).map(|_| AtomicU64::new(0)).collect();
+
+        if let Some(old) = previous
+            && let Some(index) = &old.index
+            && old.rules.len() == len
+            && rules.iter().zip(&old.rules).all(|(a, b)| {
+                let (a, b) = (a.unwrap_inner(), b.unwrap_inner());
+                Arc::ptr_eq(a, b) || a.index_kind() == b.index_kind()
+            })
+        {
+            return Self {
+                rules,
+                index: Some(index.clone()),
+                fallback: old.fallback.clone(),
+                range_miss_count,
+                range_miss_at,
+            };
+        }
 
         let mut domain_count = 0usize;
         let mut suffix_count = 0usize;
@@ -313,14 +342,7 @@ impl CompiledRuleTable {
         if indexable_count < INDEX_THRESHOLD || len > u32::MAX as usize {
             return Self {
                 rules,
-                indexed: false,
-                domains: DomainIndex::default(),
-                domain_suffixes: DomainIndex::default(),
-                str_overflow: Vec::new(),
-                dst_cidr_v4: IpCidrTrie::default(),
-                dst_cidr_v6: IpCidrTrie::default(),
-                src_cidr_v4: IpCidrTrie::default(),
-                src_cidr_v6: IpCidrTrie::default(),
+                index: None,
                 fallback: (0..len).collect(),
                 range_miss_count,
                 range_miss_at,
@@ -363,14 +385,15 @@ impl CompiledRuleTable {
 
         Self {
             rules,
-            indexed: true,
-            domains,
-            domain_suffixes,
-            str_overflow,
-            dst_cidr_v4,
-            dst_cidr_v6,
-            src_cidr_v4,
-            src_cidr_v6,
+            index: Some(Arc::new(RuleIndex {
+                domains,
+                domain_suffixes,
+                str_overflow,
+                dst_cidr_v4,
+                dst_cidr_v6,
+                src_cidr_v4,
+                src_cidr_v6,
+            })),
             fallback,
             range_miss_count,
             range_miss_at,
@@ -384,7 +407,7 @@ impl CompiledRuleTable {
 
     #[must_use]
     pub const fn is_indexed(&self) -> bool {
-        self.indexed
+        self.index.is_some()
     }
 
     #[must_use]
@@ -395,13 +418,11 @@ impl CompiledRuleTable {
     /// Finds the earliest enabled indexed rule (`>= min_idx`) matching `metadata`.
     #[must_use]
     pub fn first_indexed_match(&self, metadata: &Metadata, min_idx: usize) -> Option<usize> {
-        if !self.indexed {
-            return None;
-        }
+        let index = self.index.as_ref()?;
         let mut best: Option<usize> = None;
 
         let host = metadata.rule_host();
-        if !self.domains.slots.is_empty() || !self.domain_suffixes.slots.is_empty() {
+        if !index.domains.slots.is_empty() || !index.domain_suffixes.slots.is_empty() {
             let mut stack_buf = [0u8; 256];
             let owned;
             let lower: &str = if !host.is_ascii() {
@@ -420,16 +441,16 @@ impl CompiledRuleTable {
                 &owned
             };
 
-            if let Some(slot) = self.domains.get(lower, &self.rules)
-                && let Some(idx) = slot.first_enabled(&self.rules, &self.str_overflow, min_idx)
+            if let Some(slot) = index.domains.get(lower, &self.rules)
+                && let Some(idx) = slot.first_enabled(&self.rules, &index.str_overflow, min_idx)
             {
                 best = Some(idx);
             }
 
             let mut suffix = lower;
-            while suffix.len() >= self.domain_suffixes.min_len {
-                if let Some(slot) = self.domain_suffixes.get(suffix, &self.rules)
-                    && let Some(idx) = slot.first_enabled(&self.rules, &self.str_overflow, min_idx)
+            while suffix.len() >= index.domain_suffixes.min_len {
+                if let Some(slot) = index.domain_suffixes.get(suffix, &self.rules)
+                    && let Some(idx) = slot.first_enabled(&self.rules, &index.str_overflow, min_idx)
                 {
                     best = Some(best.map_or(idx, |prev| prev.min(idx)));
                 }
@@ -452,8 +473,8 @@ impl CompiledRuleTable {
         if let Some(src_ip) = metadata.src_ip
             && let Some(idx) = match_ip_trie(
                 src_ip,
-                &self.src_cidr_v4,
-                &self.src_cidr_v6,
+                &index.src_cidr_v4,
+                &index.src_cidr_v6,
                 &self.rules,
                 min_idx,
             )
@@ -467,13 +488,11 @@ impl CompiledRuleTable {
     /// Queries the `no-resolve` destination IP-CIDR index for `ip` at index `>= min_idx`.
     #[must_use]
     pub fn first_dst_ip_match(&self, ip: IpAddr, min_idx: usize) -> Option<usize> {
-        if !self.indexed {
-            return None;
-        }
+        let index = self.index.as_ref()?;
         match_ip_trie(
             ip,
-            &self.dst_cidr_v4,
-            &self.dst_cidr_v6,
+            &index.dst_cidr_v4,
+            &index.dst_cidr_v6,
             &self.rules,
             min_idx,
         )

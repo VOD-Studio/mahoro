@@ -14,7 +14,7 @@ use crate::rule::common::{
     RuleSetRefRule, UidRule, parse_flags, parse_params,
 };
 use crate::rule::logic::{LogicRule, SubRulesMap};
-use crate::rule::{RuleError, RuleRef};
+use crate::rule::{RuleError, RuleIndexKind, RuleRef};
 
 /// Split a rule before validating its target. Most rules borrow every field.
 pub struct RuleFields<'a> {
@@ -103,9 +103,42 @@ impl<'a> RuleFields<'a> {
     }
 
     pub fn compile(&self, sub_rules: Option<&SubRulesMap>) -> Result<RuleRef, RuleError> {
+        self.compile_reusing(sub_rules, None)
+    }
+
+    /// Reuse only immutable patterns. Logic rules can refer to a different
+    /// sub-rule map even if their spelling is identical.
+    pub fn compile_reusing(
+        &self,
+        sub_rules: Option<&SubRulesMap>,
+        previous: Option<&RuleRef>,
+    ) -> Result<RuleRef, RuleError> {
         let flags = self.params.map_or((false, false), |params| {
             parse_flags(params.split(',').map(|p| p.trim_matches(' ')))
         });
+        if let Some(old) = previous
+            && old.adapter() == self.target
+            && old.payload() == self.payload
+        {
+            let same = match (self.kind(), old.index_kind()) {
+                ("DOMAIN", Some(RuleIndexKind::Domain(_)))
+                | ("DOMAIN-SUFFIX", Some(RuleIndexKind::DomainSuffix(_))) => true,
+                (
+                    "IP-CIDR" | "IP-CIDR6",
+                    Some(RuleIndexKind::IpCidrNoResolve { is_source_ip, .. }),
+                ) => flags == (is_source_ip, true),
+                (
+                    "SRC-IP-CIDR",
+                    Some(RuleIndexKind::IpCidrNoResolve {
+                        is_source_ip: true, ..
+                    }),
+                ) => true,
+                _ => false,
+            };
+            if same {
+                return Ok(old.clone());
+            }
+        }
         compile(&self.kind, &self.payload, self.target, flags, sub_rules)
     }
 }

@@ -33,7 +33,7 @@ impl ConfigTest {
     ) -> Result<Self, ConfigError> {
         *progress = TestProgress::default();
         let mut proxies = None;
-        let config = parse_with_home(bytes, Some(home), &mut |stage| {
+        let config = parse_with_home(bytes, Some(home), None, &mut |stage| {
             match stage {
                 ParseStage::Start => progress.started = Some(Instant::now()),
                 ParseStage::Proxies(raw, groups) => {

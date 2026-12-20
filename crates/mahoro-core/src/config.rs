@@ -24,9 +24,9 @@ use mahoro_outbound::outbound::{
     validate_ssh, validate_tailscale, validate_trusttunnel, validate_zerotier,
 };
 use mahoro_rules::cidr::IpPrefix;
-use mahoro_rules::rule::RuleRef;
 use mahoro_rules::rule::logic::SubRulesMap;
 use mahoro_rules::rule::parser::RuleFields;
+use mahoro_rules::rule::{CompiledRuleTable, RuleRef};
 use mahoro_transport::hysteria2::GeckoPacketSize;
 use serde::{Deserialize, Deserializer};
 
@@ -1081,12 +1081,12 @@ pub fn unmarshal_raw_config(buf: &[u8]) -> Result<RawConfig, ConfigError> {
 
 /// Parses and validates a mihomo YAML configuration buffer (backing `mahoro -t`).
 pub fn parse_and_validate(buf: &[u8]) -> Result<ValidatedConfig, ConfigError> {
-    parse_with_home(buf, None, &mut |_| Ok(()))
+    parse_with_home(buf, None, None, &mut |_| Ok(()))
 }
 
 /// Parses and validates a configuration using its actual home for owned paths.
 pub fn parse_and_validate_at(buf: &[u8], home: &Path) -> Result<ValidatedConfig, ConfigError> {
-    parse_with_home(buf, Some(home), &mut |_| Ok(()))
+    parse_with_home(buf, Some(home), None, &mut |_| Ok(()))
 }
 
 fn validate_proxies(
@@ -1297,6 +1297,7 @@ pub(crate) enum ParseStage<'a> {
 pub(crate) fn parse_with_home(
     buf: &[u8],
     home: Option<&Path>,
+    previous: Option<&CompiledRuleTable>,
     stage: &mut dyn FnMut(ParseStage<'_>) -> Result<(), ConfigError>,
 ) -> Result<ValidatedConfig, ConfigError> {
     let mut raw = unmarshal_raw_config(buf)?;
@@ -1358,8 +1359,14 @@ pub(crate) fn parse_with_home(
                     return Err(diagnostic(format!("sub-rule [{target}] not found")));
                 }
             }
+            // Only the top-level list has a previous table. Target validation
+            // above still runs against the candidate's adapters.
+            let existing = chains
+                .and(previous)
+                .and_then(|table| table.rules().get(index))
+                .map(|rule| rule.unwrap_inner());
             let rule = fields
-                .compile(chains)
+                .compile_reusing(chains, existing)
                 .map_err(|e| diagnostic(e.to_string()))?;
             if let Some(name) = missing_provider(&rule, &raw) {
                 return Err(diagnostic(format!("rule set [{name}] not found")));

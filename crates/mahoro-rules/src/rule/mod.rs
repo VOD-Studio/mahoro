@@ -80,7 +80,7 @@ pub struct RuleMatchHelper<'a> {
 }
 
 /// Side-effect-free rule pattern that can be indexed in [`CompiledRuleTable`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleIndexKind<'a> {
     /// Exact lowercase ASCII domain match (`DOMAIN`).
     Domain(&'a str),
