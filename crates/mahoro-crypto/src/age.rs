@@ -7,6 +7,7 @@
 
 mod identities;
 
+use std::borrow::Cow;
 use std::fmt;
 use std::io::{self, BufReader, Cursor, Read, Write};
 use std::sync::{OnceLock, RwLock};
@@ -150,9 +151,12 @@ pub fn verify_public_keys<S: AsRef<str>>(public_keys: &[S]) -> Result<(), AgeErr
 }
 
 /// Decrypts age-armored `data`. If `data` does not start with [`FILE_HEADER`], returns `data` unchanged.
-pub fn decrypt_bytes<S: AsRef<str>>(data: &[u8], secret_keys: &[S]) -> Result<Vec<u8>, AgeError> {
+pub fn decrypt_bytes<'a, S: AsRef<str>>(
+    data: &'a [u8],
+    secret_keys: &[S],
+) -> Result<Cow<'a, [u8]>, AgeError> {
     if !data.starts_with(FILE_HEADER.as_bytes()) {
-        return Ok(data.to_vec());
+        return Ok(Cow::Borrowed(data));
     }
 
     let mut identities: Vec<Box<dyn age::Identity + Send + Sync>> = Vec::new();
@@ -177,7 +181,7 @@ pub fn decrypt_bytes<S: AsRef<str>>(data: &[u8], secret_keys: &[S]) -> Result<Ve
         .map_err(|e| AgeError::Decrypt(e.to_string()))?;
     let mut plain = Vec::new();
     reader.read_to_end(&mut plain)?;
-    Ok(plain)
+    Ok(Cow::Owned(plain))
 }
 
 /// Encrypts `data` into age ASCII-armored format for one or more public recipient strings.
@@ -327,7 +331,7 @@ mod tests {
         assert_eq!(to_public_keys(&[&sk2]).unwrap(), vec![pk2.clone()]);
         let cipher = encrypt_bytes(b"mahoro-test", &[&pk2]).unwrap();
         let plain = decrypt_bytes(&cipher, &[&sk2]).unwrap();
-        assert_eq!(plain, b"mahoro-test");
+        assert_eq!(plain.as_ref(), b"mahoro-test");
     }
 
     #[test]
@@ -339,13 +343,13 @@ mod tests {
         assert_eq!(to_public_keys(&[&sk]).unwrap(), vec![pk.clone()]);
         let cipher = encrypt_bytes(b"mahoro-pq-test", &[&pk]).unwrap();
         let plain = decrypt_bytes(&cipher, &[&sk]).unwrap();
-        assert_eq!(plain, b"mahoro-pq-test");
+        assert_eq!(plain.as_ref(), b"mahoro-pq-test");
     }
 
     #[test]
     fn non_armored_data_passes_through_unchanged() {
         let raw = b"plain yaml: true\n";
         let out = decrypt_bytes(raw, &[""]).unwrap();
-        assert_eq!(out, raw);
+        assert_eq!(out.as_ref(), raw);
     }
 }
