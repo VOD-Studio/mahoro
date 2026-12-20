@@ -55,6 +55,36 @@ pub(crate) struct UdpIngress<'a> {
 type UdpResponse = (SocketAddr, Vec<u8>, oneshot::Sender<io::Result<()>>);
 type FramedResponse = (SocketAddr, Vec<u8>);
 
+async fn recv_datagram(
+    socket: &UdpSocket,
+    buffer: &mut [u8],
+    outgoing: &mut mpsc::Receiver<UdpResponse>,
+) -> io::Result<(usize, SocketAddr)> {
+    loop {
+        // Drain a readable socket without polling the reply channel for every packet.
+        // Yield before reading so a packet cannot straddle a forwarding pause.
+        if outgoing.is_empty() {
+            tokio::task::coop::consume_budget().await;
+            match socket.try_recv_from(buffer) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                packet => return packet,
+            }
+        }
+        tokio::select! {
+            packet = socket.recv_from(buffer) => return packet,
+            Some((peer, payload, mut result)) = outgoing.recv() => {
+                tokio::select! {
+                    biased;
+                    _ = result.closed() => {}
+                    sent = socket.send_to(&payload, peer) => {
+                        let _ = result.send(sent.map(|_| ()));
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct PacketSender {
     sender: mpsc::Sender<UdpPacket<Reply>>,
     generation: ForwardingGeneration,
@@ -203,23 +233,11 @@ impl UdpSessions {
 
         crate::listener::serve(async move {
             loop {
-                let (size, peer) = tokio::select! {
-                    packet = socket.recv_from(&mut buffer) => match packet {
-                        Ok(received) => received,
-                        // Windows reports ICMP port-unreachable on a previous send_to as WSAECONNRESET.
-                        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
-                        Err(error) => return Err(error),
-                    },
-                    Some((peer, payload, mut result)) = outgoing.recv() => {
-                        tokio::select! {
-                            biased;
-                            _ = result.closed() => {}
-                            sent = socket.send_to(&payload, peer) => {
-                                let _ = result.send(sent.map(|_| ()));
-                            }
-                        }
-                        continue;
-                    }
+                let (size, peer) = match recv_datagram(&socket, &mut buffer, &mut outgoing).await {
+                    Ok(received) => received,
+                    // Windows reports ICMP port-unreachable on a previous send_to as WSAECONNRESET.
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
+                    Err(error) => return Err(error),
                 };
                 if size > UDP_RECEIVE_BUFFER_SIZE {
                     continue;
@@ -361,28 +379,30 @@ impl UdpSessions {
             return;
         };
         tunnel.udp_dispatcher().dispatch(key, || {
-            let sessions = self.clone();
+            let senders = self.senders.clone();
             let tunnel = tunnel.clone();
-            let packet = UdpPacket {
-                target: incoming
-                    .target
-                    .routing_address()
-                    .map(SocksAddr::from_socket_addr)
-                    .unwrap_or(incoming.target),
-                payload: incoming.payload.into_owned(),
-                resolver: tunnel.resolver().clone(),
-                reply: incoming.reply,
-            };
+            let payload = incoming.payload.into_owned();
             crate::listener::queued(move || {
-                if !permit.is_cancelled() {
-                    sessions.admit(key, tunnel, permit, packet, lifetime, metadata);
+                if permit.is_cancelled() {
+                    return;
                 }
+                let packet = UdpPacket {
+                    target: incoming
+                        .target
+                        .routing_address()
+                        .map(SocksAddr::from_socket_addr)
+                        .unwrap_or(incoming.target),
+                    payload,
+                    resolver: tunnel.resolver().clone(),
+                    reply: incoming.reply,
+                };
+                Self::admit(&senders, key, tunnel, permit, packet, lifetime, metadata);
             })
         });
     }
 
     fn admit(
-        &self,
+        senders: &Arc<DashMap<SessionKey, PacketSender>>,
         key: UdpDispatchKey,
         tunnel: Arc<Tunnel>,
         permit: ForwardingGeneration,
@@ -398,7 +418,7 @@ impl UdpSessions {
             owner: crate::listener::owner_id(),
             dispatch: key,
         };
-        let entry = self.senders.entry(session_key);
+        let entry = senders.entry(session_key);
         // 暂停后立即恢复时，旧队列可能尚未被调度退出。
         let packet = if let Entry::Occupied(existing) = &entry
             && !existing.get().generation.is_cancelled()
@@ -423,7 +443,7 @@ impl UdpSessions {
         }));
 
         let mut queue = SessionQueue {
-            sessions: Arc::downgrade(&self.senders),
+            sessions: Arc::downgrade(senders),
             key: session_key,
             packets,
         };
@@ -682,7 +702,6 @@ impl WriteBack {
                 tunnel
                     .udp_dispatcher()
                     .dispatch(UdpDispatchKey::Source(peer), || {
-                        let tunnel = tunnel.clone();
                         let packet = UdpPacket {
                             target: target.clone(),
                             payload: buf[..size].to_vec(),
@@ -735,11 +754,59 @@ async fn send_datagram(
     sent.await.map_err(io::Error::other)?
 }
 
-#[cfg(all(test, feature = "embed"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "embed")]
     use mahoro_core::config::RawConfig;
 
+    #[tokio::test]
+    async fn burst_keeps_empty_datagrams_and_services_replies_without_another_read() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local = socket.local_addr().unwrap();
+        let peer = client.local_addr().unwrap();
+        let (replies, mut outgoing) = mpsc::channel(2);
+        let burst: [&[u8]; 3] = [b"first", b"", b"last"];
+        for packet in burst {
+            client.send_to(packet, local).await.unwrap();
+        }
+        let listen = async {
+            let mut buffer = [0; 16];
+            for packet in burst {
+                let (size, from) = recv_datagram(&socket, &mut buffer, &mut outgoing)
+                    .await
+                    .unwrap();
+                assert_eq!(from, peer);
+                assert_eq!(&buffer[..size], packet);
+            }
+
+            let (cancelled, receiver) = oneshot::channel();
+            drop(receiver);
+            replies.try_send((peer, vec![1], cancelled)).unwrap();
+            let (result, sent) = oneshot::channel();
+            replies.try_send((peer, vec![2], result)).unwrap();
+            let (size, _) = recv_datagram(&socket, &mut buffer, &mut outgoing)
+                .await
+                .unwrap();
+            sent.await.unwrap().unwrap();
+            assert_eq!(&buffer[..size], b"ack");
+        };
+        let acknowledge = async {
+            let mut buffer = [0; 16];
+            let (size, from) = client.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(from, local);
+            assert_eq!(&buffer[..size], &[2]);
+            client.send_to(b"ack", local).await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(listen, acknowledge);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(feature = "embed")]
     #[tokio::test]
     async fn queued_packet_cannot_restart_a_retired_route() {
         let tunnel = Tunnel::from_raw_config(
