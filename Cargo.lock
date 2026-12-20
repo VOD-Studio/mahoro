@@ -4700,6 +4700,7 @@ name = "mahoro-rules"
 version = "1.19.35"
 dependencies = [
  "fancy-regex",
+ "hashbrown 0.17.2",
  "mahoro-common",
  "maxminddb",
  "prost",

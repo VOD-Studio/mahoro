@@ -1,10 +1,12 @@
 //! Order-preserving rule index and O(1) lazy miss accounting for top-level rule lists.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use hashbrown::HashTable;
 use mahoro_common::atomic::AtomicU64;
 use mahoro_common::metadata::Metadata;
 
@@ -56,6 +58,61 @@ impl RuleSlot {
                 .find(|&idx| idx >= min_idx && !rules[idx].is_disabled());
         }
         None
+    }
+}
+
+/// Store only rule numbers in the hash table. The first rule owns the key;
+/// duplicate slots remain valid even when that rule is disabled.
+#[derive(Debug, Default)]
+struct DomainIndex {
+    slots: HashTable<RuleSlot>,
+    hash: RandomState,
+    min_len: usize,
+    max_len: usize,
+}
+
+impl DomainIndex {
+    fn with_capacity(n: usize) -> Self {
+        Self {
+            slots: HashTable::with_capacity(n),
+            min_len: usize::MAX,
+            ..Self::default()
+        }
+    }
+
+    fn key<'a>(slot: &RuleSlot, rules: &'a [Arc<RuleWrapper>]) -> &'a str {
+        match rules[slot.first as usize].unwrap_inner().index_kind() {
+            Some(RuleIndexKind::Domain(key) | RuleIndexKind::DomainSuffix(key)) => key,
+            _ => unreachable!("non-domain rule in domain index"),
+        }
+    }
+
+    fn insert(
+        &mut self,
+        key: &str,
+        idx: u32,
+        rules: &[Arc<RuleWrapper>],
+        overflow: &mut Vec<Vec<u32>>,
+    ) {
+        self.min_len = self.min_len.min(key.len());
+        self.max_len = self.max_len.max(key.len());
+        let hash = self.hash.hash_one(key);
+        if let Some(slot) = self.slots.find_mut(hash, |s| Self::key(s, rules) == key) {
+            slot.push(idx, overflow);
+        } else {
+            self.slots.insert_unique(hash, RuleSlot::single(idx), |s| {
+                self.hash.hash_one(Self::key(s, rules))
+            });
+        }
+    }
+
+    fn get(&self, key: &str, rules: &[Arc<RuleWrapper>]) -> Option<RuleSlot> {
+        if key.len() < self.min_len || key.len() > self.max_len {
+            return None;
+        }
+        self.slots
+            .find(self.hash.hash_one(key), |s| Self::key(s, rules) == key)
+            .copied()
     }
 }
 
@@ -212,8 +269,8 @@ impl IpCidrTrie {
 pub struct CompiledRuleTable {
     rules: Vec<Arc<RuleWrapper>>,
     indexed: bool,
-    domains: HashMap<Box<str>, RuleSlot>,
-    domain_suffixes: HashMap<Box<str>, RuleSlot>,
+    domains: DomainIndex,
+    domain_suffixes: DomainIndex,
     str_overflow: Vec<Vec<u32>>,
     dst_cidr_v4: IpCidrTrie,
     dst_cidr_v6: IpCidrTrie,
@@ -257,8 +314,8 @@ impl CompiledRuleTable {
             return Self {
                 rules,
                 indexed: false,
-                domains: HashMap::new(),
-                domain_suffixes: HashMap::new(),
+                domains: DomainIndex::default(),
+                domain_suffixes: DomainIndex::default(),
                 str_overflow: Vec::new(),
                 dst_cidr_v4: IpCidrTrie::default(),
                 dst_cidr_v6: IpCidrTrie::default(),
@@ -270,23 +327,23 @@ impl CompiledRuleTable {
             };
         }
 
-        let mut domains: HashMap<Box<str>, RuleSlot> = HashMap::with_capacity(domain_count);
-        let mut domain_suffixes: HashMap<Box<str>, RuleSlot> = HashMap::with_capacity(suffix_count);
+        let mut domains = DomainIndex::with_capacity(domain_count);
+        let mut domain_suffixes = DomainIndex::with_capacity(suffix_count);
         let mut str_overflow: Vec<Vec<u32>> = Vec::new();
         let mut dst_cidr_v4 = IpCidrTrie::default();
         let mut dst_cidr_v6 = IpCidrTrie::default();
         let mut src_cidr_v4 = IpCidrTrie::default();
         let mut src_cidr_v6 = IpCidrTrie::default();
-        let mut fallback = Vec::new();
+        let mut fallback = Vec::with_capacity(len - indexable_count);
 
         for (idx, rule) in rules.iter().enumerate() {
             let idx32 = idx as u32;
             match rule.unwrap_inner().index_kind() {
                 Some(RuleIndexKind::Domain(domain)) => {
-                    insert_str_idx(&mut domains, &mut str_overflow, domain, idx32);
+                    domains.insert(domain, idx32, &rules, &mut str_overflow);
                 }
                 Some(RuleIndexKind::DomainSuffix(suffix)) => {
-                    insert_str_idx(&mut domain_suffixes, &mut str_overflow, suffix, idx32);
+                    domain_suffixes.insert(suffix, idx32, &rules, &mut str_overflow);
                 }
                 Some(RuleIndexKind::IpCidrNoResolve {
                     prefix,
@@ -343,8 +400,8 @@ impl CompiledRuleTable {
         }
         let mut best: Option<usize> = None;
 
-        if !self.domains.is_empty() || !self.domain_suffixes.is_empty() {
-            let host = metadata.rule_host();
+        let host = metadata.rule_host();
+        if !self.domains.slots.is_empty() || !self.domain_suffixes.slots.is_empty() {
             let mut stack_buf = [0u8; 256];
             let owned;
             let lower: &str = if !host.is_ascii() {
@@ -363,30 +420,26 @@ impl CompiledRuleTable {
                 &owned
             };
 
-            if let Some(&slot) = self.domains.get(lower)
+            if let Some(slot) = self.domains.get(lower, &self.rules)
                 && let Some(idx) = slot.first_enabled(&self.rules, &self.str_overflow, min_idx)
             {
                 best = Some(idx);
             }
 
-            if !self.domain_suffixes.is_empty() && !lower.is_empty() {
-                if let Some(&slot) = self.domain_suffixes.get(lower)
+            let mut suffix = lower;
+            while suffix.len() >= self.domain_suffixes.min_len {
+                if let Some(slot) = self.domain_suffixes.get(suffix, &self.rules)
                     && let Some(idx) = slot.first_enabled(&self.rules, &self.str_overflow, min_idx)
                 {
                     best = Some(best.map_or(idx, |prev| prev.min(idx)));
                 }
-                let bytes = lower.as_bytes();
-                for (pos, &b) in bytes.iter().enumerate() {
-                    if b == b'.' && pos + 1 < bytes.len() {
-                        let suffix = &lower[pos + 1..];
-                        if let Some(&slot) = self.domain_suffixes.get(suffix)
-                            && let Some(idx) =
-                                slot.first_enabled(&self.rules, &self.str_overflow, min_idx)
-                        {
-                            best = Some(best.map_or(idx, |prev| prev.min(idx)));
-                        }
-                    }
+                if best == Some(min_idx) {
+                    return best;
                 }
+                let Some((_, tail)) = suffix.split_once('.') else {
+                    break;
+                };
+                suffix = tail;
             }
         }
 
@@ -445,6 +498,9 @@ impl CompiledRuleTable {
             if i < len && suffix_count > 0 && !self.rules[i].is_disabled() {
                 self.rules[i].add_misses(suffix_count, suffix_at);
             }
+            if self.range_miss_count[i].load(Ordering::Relaxed) == 0 {
+                continue;
+            }
             let c = self.range_miss_count[i].swap(0, Ordering::Relaxed);
             if c > 0 {
                 suffix_count = suffix_count.saturating_add(c);
@@ -463,19 +519,6 @@ impl CompiledRuleTable {
                 rule.set_disabled(disabled);
             }
         }
-    }
-}
-
-fn insert_str_idx(
-    map: &mut HashMap<Box<str>, RuleSlot>,
-    overflow: &mut Vec<Vec<u32>>,
-    key: &str,
-    idx: u32,
-) {
-    if let Some(existing) = map.get_mut(key) {
-        existing.push(idx, overflow);
-    } else {
-        map.insert(Box::from(key), RuleSlot::single(idx));
     }
 }
 
