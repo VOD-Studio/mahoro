@@ -152,7 +152,7 @@ class FastDnsResponder:
             reply = (
                 wire[:2]
                 + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00"
-                + wire[12:]
+                + wire[12:wire.index(b"\0", 12) + 5]  # Question only; don't echo an OPT record.
                 + b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc6\x33\x64\x01"
             )
             try:
