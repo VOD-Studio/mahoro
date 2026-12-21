@@ -3,7 +3,6 @@
 //! Ported from `reference/mihomo/component/ca/{config.go,fingerprint.go,keypair.go}`.
 
 use std::fmt;
-use std::io::Cursor;
 use std::sync::Arc;
 
 use rcgen::{CertificateParams, KeyPair, PKCS_RSA_SHA256};
@@ -11,7 +10,9 @@ use rsa::pkcs8::EncodePrivateKey;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{verify_server_cert_signed_by_trust_anchor, verify_server_name};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::pki_types::{
+    CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime, pem,
+};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, Error as TlsError, RootCertStore,
@@ -242,9 +243,8 @@ pub fn add_certificates_to_store(store: &mut RootCertStore, data: &[u8]) -> Resu
         ));
     }
 
-    let mut cursor = Cursor::new(data);
     let mut parsed_any = false;
-    for cert in rustls_pemfile::certs(&mut cursor).flatten() {
+    for cert in pem::ReadIter::<_, CertificateDer<'static>>::new(data).flatten() {
         store
             .add(cert)
             .map_err(|e| CaError::InvalidCertificate(e.to_string()))?;
@@ -260,24 +260,40 @@ pub fn add_certificates_to_store(store: &mut RootCertStore, data: &[u8]) -> Resu
         .map_err(|e| CaError::InvalidCertificate(format!("add certificate failed: {e}")))
 }
 
+fn pem_error(context: &str, error: pem::Error) -> CaError {
+    CaError::InvalidCertificate(match error {
+        pem::Error::MissingSectionEnd { end_marker } => format!(
+            "{context}: section end {:?} missing",
+            String::from_utf8_lossy(&end_marker)
+        ),
+        pem::Error::IllegalSectionStart { line } => format!(
+            "{context}: illegal section start: {:?}",
+            String::from_utf8_lossy(&line)
+        ),
+        pem::Error::Base64Decode(message) => format!("{context}: {message}"),
+        other => format!("{context}: {other:?}"),
+    })
+}
+
 /// Parses PEM-encoded certificate chain and private key into `rustls` types.
 pub fn parse_pem_keypair(
     cert_pem: &[u8],
     key_pem: &[u8],
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), CaError> {
-    let mut cert_cursor = Cursor::new(cert_pem);
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_cursor)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| CaError::InvalidCertificate(format!("parse cert chain: {e}")))?;
+    // ReadIter keeps the line terminator in malformed-header diagnostics.
+    let certs: Vec<CertificateDer<'static>> = pem::ReadIter::new(cert_pem)
+        .collect::<Result<_, _>>()
+        .map_err(|e| pem_error("parse cert chain", e))?;
     if certs.is_empty() {
         return Err(CaError::InvalidCertificate(
             "no certificates found in PEM".to_string(),
         ));
     }
 
-    let mut key_cursor = Cursor::new(key_pem);
-    let key = rustls_pemfile::private_key(&mut key_cursor)
-        .map_err(|e| CaError::InvalidCertificate(format!("parse private key: {e}")))?
+    let key = pem::ReadIter::new(key_pem)
+        .next()
+        .transpose()
+        .map_err(|e| pem_error("parse private key", e))?
         .ok_or_else(|| CaError::InvalidCertificate("no private key found in PEM".to_string()))?;
 
     Ok((certs, key))
@@ -360,7 +376,7 @@ impl ClientAuthMode {
         }
         let mut roots = RootCertStore::empty();
         if self.verifies_chain() {
-            roots.add_parsable_certificates(rustls_pemfile::certs(&mut Cursor::new(pem)).flatten());
+            roots.add_parsable_certificates(pem::ReadIter::new(pem).flatten());
         }
         if roots.is_empty() {
             return Ok(Arc::new(OfferedClientCertificate {

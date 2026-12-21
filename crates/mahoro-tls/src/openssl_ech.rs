@@ -1,7 +1,6 @@
 //! Controller TLS with RFC 9849 ECH and mihomo's ECH key format.
 
 use std::ffi::c_char;
-use std::io::Cursor;
 use std::ptr::{self, NonNull};
 
 use foreign_types::ForeignTypeRef;
@@ -17,7 +16,7 @@ use openssl::ssl::{
 use openssl::stack::Stack;
 use openssl::x509::{X509, store::X509StoreBuilder};
 use openssl_sys as ffi;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::ReadIter};
 
 use crate::ca::{CaError, ClientAuthMode, ephemeral_keypair, parse_pem_keypair};
 use crate::server_ech::parse_keys;
@@ -211,7 +210,7 @@ fn set_client_auth(
     if mode.verifies_chain() {
         let mut roots = X509StoreBuilder::new()?;
         let mut names = Stack::new()?;
-        for certificate in rustls_pemfile::certs(&mut Cursor::new(client_ca)).flatten() {
+        for certificate in ReadIter::<_, CertificateDer<'static>>::new(client_ca).flatten() {
             if let Ok(certificate) = X509::from_der(certificate.as_ref()) {
                 names.push(certificate.subject_name().to_owned()?)?;
                 roots.add_cert(certificate)?;

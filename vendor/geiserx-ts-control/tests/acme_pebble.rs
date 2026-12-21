@@ -67,6 +67,7 @@ use std::{
     pin::Pin,
 };
 
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use ts_control::{
     CertError, PublishTxt,
     acme::{AcmeAccountKey, issue_certificate},
@@ -300,7 +301,7 @@ async fn pebble_issues_a_real_certificate() {
 
     // --- Assert the PEM pair (the `Device::cert_pair` surface) is well-formed and matched ---
     // The chain PEM parses to at least one certificate.
-    let chain_certs: Vec<_> = rustls_pemfile::certs(&mut issued.cert_chain_pem.as_bytes())
+    let chain_certs: Vec<_> = CertificateDer::pem_slice_iter(issued.cert_chain_pem.as_bytes())
         .collect::<Result<_, _>>()
         .expect("cert_chain_pem must parse as PEM certificates");
     assert!(
@@ -309,8 +310,7 @@ async fn pebble_issues_a_real_certificate() {
     );
     // The leaf-key PEM parses as a private key (the no-key-export-needed invariant: the PEM is
     // already in hand). NOTE: never print `issued.key_pem` — it is private key material.
-    let parsed_key = rustls_pemfile::private_key(&mut issued.key_pem.as_bytes())
-        .expect("key_pem must parse as PEM")
+    let parsed_key = PrivateKeyDer::from_pem_slice(issued.key_pem.as_bytes())
         .expect("key_pem must contain a private key");
     assert!(
         !parsed_key.secret_der().is_empty(),

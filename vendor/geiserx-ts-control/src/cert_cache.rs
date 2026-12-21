@@ -2149,6 +2149,8 @@ mod tests {
 
     #[tokio::test]
     async fn empty_chain_from_issuer_applies_backoff_and_keeps_old_cert() {
+        use tokio_rustls::rustls::pki_types::{PrivateKeyDer, pem::PemObject};
+
         struct EmptyChainIssuer;
         impl CertIssuer for EmptyChainIssuer {
             fn issue(
@@ -2159,9 +2161,7 @@ mod tests {
                 Box::pin(async move {
                     let key_pair = rcgen::KeyPair::generate().unwrap();
                     let key_pem = key_pair.serialize_pem();
-                    let der = rustls_pemfile::private_key(&mut key_pem.as_bytes())
-                        .unwrap()
-                        .unwrap();
+                    let der = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
                     let signing_key =
                         tokio_rustls::rustls::crypto::ring::sign::any_supported_type(&der).unwrap();
                     Ok(CertBundle {

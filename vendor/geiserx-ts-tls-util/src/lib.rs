@@ -1,8 +1,10 @@
 #![doc = include_str!("../README.md")]
 
+use std::io;
 use std::sync::{Arc, LazyLock};
 
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_rustls::rustls::pki_types::{CertificateDer, pem};
 use tokio_rustls::{TlsConnector, rustls::ClientConfig};
 pub use tokio_rustls::{
     client::TlsStream,
@@ -64,12 +66,33 @@ static ROOT_CERT_STORE: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| {
 });
 
 /// Read and PEM-decode all certificates from `path`.
-fn load_pem_certs(
-    path: &str,
-) -> std::io::Result<Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>>> {
-    let pem = std::fs::read(path)?;
-    let mut reader = std::io::BufReader::new(&pem[..]);
-    rustls_pemfile::certs(&mut reader).collect()
+fn load_pem_certs(path: &str) -> io::Result<Vec<CertificateDer<'static>>> {
+    pem_objects(io::BufReader::new(std::fs::File::open(path)?)).collect()
+}
+
+#[doc(hidden)]
+pub fn pem_objects<T: pem::PemObject>(
+    reader: impl io::BufRead,
+) -> impl Iterator<Item = io::Result<T>> {
+    pem::ReadIter::new(reader).map(|item| item.map_err(pem_error))
+}
+
+fn pem_error(error: pem::Error) -> io::Error {
+    let message = match error {
+        pem::Error::Io(error) => return error,
+        pem::Error::MissingSectionEnd { end_marker } => {
+            format!(
+                "section end {:?} missing",
+                String::from_utf8_lossy(&end_marker)
+            )
+        }
+        pem::Error::IllegalSectionStart { line } => {
+            format!("illegal section start: {:?}", String::from_utf8_lossy(&line))
+        }
+        pem::Error::Base64Decode(message) => message,
+        other => format!("{other:?}"),
+    };
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 /// Establishes a TLS stream with a server over an existing connection.

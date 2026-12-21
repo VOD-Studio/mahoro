@@ -50,9 +50,6 @@ path = "tests/pinned_handshake.rs"
 [dependencies.ring]
 version = "0.17"
 
-[dependencies.rustls-pemfile]
-version = "2"
-
 [dependencies.subtle]
 version = "2"
 

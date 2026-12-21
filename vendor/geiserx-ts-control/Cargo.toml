@@ -115,9 +115,6 @@ default-features = false
 [dependencies.ring]
 version = "0.17"
 
-[dependencies.rustls-pemfile]
-version = "2"
-
 [dependencies.serde]
 version = "1"
 features = ["derive"]

@@ -301,14 +301,16 @@ pub fn certified_key_from_pem(
     key_pem: &[u8],
 ) -> Result<CertifiedKey, CertError> {
     let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut &cert_chain_pem[..]).collect::<Result<_, _>>()?;
+        ts_tls_util::pem_objects(cert_chain_pem).collect::<Result<_, _>>()?;
     if certs.is_empty() {
         return Err(CertError::Acme(
             "certificate chain PEM contained no certificates".into(),
         ));
     }
 
-    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut &key_pem[..])?
+    let key: PrivateKeyDer<'static> = ts_tls_util::pem_objects(key_pem)
+        .next()
+        .transpose()?
         .ok_or_else(|| CertError::Acme("private key PEM contained no key".into()))?;
 
     certified_key_from_der(certs, key)
@@ -371,6 +373,22 @@ mod tests {
     }
 
     #[test]
+    fn certified_key_from_pem_distinguishes_missing_and_malformed_keys() {
+        let cert = b"-----BEGIN CERTIFICATE-----\nAQ==\n-----END CERTIFICATE-----\n";
+        let missing = certified_key_from_pem(cert, cert).unwrap_err();
+        assert!(
+            matches!(missing, CertError::Acme(msg) if msg == "private key PEM contained no key")
+        );
+
+        let malformed = certified_key_from_pem(cert, b"-----BEGIN PRIVATE KEY-----\n").unwrap_err();
+        let CertError::Io(error) = malformed else {
+            panic!("expected PEM I/O error, got {malformed:?}");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "section end \"PRIVATE KEY\" missing");
+    }
+
+    #[test]
     fn cert_error_is_std_error_and_displays() {
         let e = CertError::Unimplemented { detail: "x".into() };
         let _: &dyn std::error::Error = &e;
@@ -415,12 +433,14 @@ mod tests {
     /// (generated here with `rcgen`, as the live engine does), so the plumbing is covered even when
     /// the Pebble integration test cannot run.
     ///
-    /// Asserts: the leaf-key PEM parses as a private key (`rustls_pemfile::private_key` → `Some`),
+    /// Asserts: the leaf-key PEM parses as a private key,
     /// the cert PEM parses as ≥1 certificate, and the matched pair builds a `CertifiedKey` (which
     /// runs `keys_match()` internally — the key-matches-leaf verification is exercised, NOT skipped).
     #[cfg(feature = "acme")]
     #[test]
     fn issued_cert_pem_pair_round_trips_and_key_matches_leaf() {
+        use tokio_rustls::rustls::pki_types::pem::PemObject;
+
         // A self-signed cert + its key — the same `(chain_pem, key_pem)` shape `issue_certificate`
         // holds at its final `certified_key_from_pem` call (there the chain is LE's; here it is a
         // single self-signed leaf — identical for the parse/match contract under test).
@@ -431,8 +451,7 @@ mod tests {
 
         // The leaf-key PEM parses as a private key (the "PEM already in hand, no opaque-key export"
         // fact the whole change rests on). Never logged.
-        let parsed_key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
-            .expect("key_pem must parse as PEM")
+        let parsed_key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
             .expect("key_pem must contain a private key");
         assert!(
             !parsed_key.secret_der().is_empty(),
@@ -441,7 +460,7 @@ mod tests {
 
         // The cert PEM parses to ≥1 certificate.
         let chain: Vec<CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut cert_chain_pem.as_bytes())
+            CertificateDer::pem_slice_iter(cert_chain_pem.as_bytes())
                 .collect::<Result<_, _>>()
                 .expect("cert_chain_pem must parse as PEM certificates");
         assert!(
