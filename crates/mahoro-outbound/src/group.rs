@@ -30,6 +30,8 @@ mod order;
 mod plan;
 #[cfg(feature = "embed")]
 mod routes;
+mod smart;
+
 use balance::Balance;
 pub use balance::BalanceStrategy;
 pub(crate) use chain::probe;
@@ -1504,6 +1506,14 @@ impl PlannedGroup {
                 *tolerance,
                 self.timeout,
                 selected,
+                meta,
+            )),
+            Kind::Smart(tolerance) => Arc::new(smart::SmartGroup::new(
+                name,
+                members,
+                selected,
+                *tolerance,
+                self.timeout,
                 meta,
             )),
             Kind::Fallback => Arc::new(FallbackGroup::with_members(

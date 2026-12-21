@@ -218,7 +218,7 @@ pub async fn select(
     let request: Option<Selection> = decode(&body)?;
     if !matches!(
         proxy.proxy_type(),
-        ProxyType::Selector | ProxyType::UrlTest | ProxyType::Fallback
+        ProxyType::Selector | ProxyType::UrlTest | ProxyType::Fallback | ProxyType::Smart
     ) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "Must be a Selector"));
     }
@@ -244,7 +244,10 @@ pub async fn unfix(
 ) -> Result<StatusCode, ApiError> {
     let config = state.runtime.current();
     let proxy = find(&config, &name)?;
-    if !matches!(proxy.proxy_type(), ProxyType::UrlTest | ProxyType::Fallback) {
+    if !matches!(
+        proxy.proxy_type(),
+        ProxyType::UrlTest | ProxyType::Fallback | ProxyType::Smart
+    ) {
         return Err(ApiError::bad_request());
     }
     config
@@ -335,7 +338,7 @@ pub async fn group_delay(
         let _ = config.tunnel.select_proxy(&name, "");
     }
     let p = delay_params(&query, true)?;
-    let url = if proxy.proxy_type() == ProxyType::UrlTest {
+    let url = if matches!(proxy.proxy_type(), ProxyType::UrlTest | ProxyType::Smart) {
         proxy.test_url().unwrap_or(p.url)
     } else {
         p.url

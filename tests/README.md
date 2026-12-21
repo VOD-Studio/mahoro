@@ -129,6 +129,31 @@ means recovery after 120 ms. `no-failure` and `not-recovered` have no recovery
 time. Compare both sites: a reset or failed pair on `alpha.test` must not be
 confused with losing `bravo.test`. Smoke timings are not performance gates.
 
+Run `python3 -B tests/parity/chain-health.py --build "$CANDIDATE"` to check
+passive EOF, probe scope, authenticated diagnostics, pins and replacement.
+Add `--group smart` for the Smart path. Compare the same fault schedule with
+`--group smart`, or `--chain-health` on the two conventional automatic groups.
+Do not use `--chain-health` for the unmodified reference schedule.
+
+[Loopback results](../docs/benchmarks/group-faults.csv), Linux x86-64,
+`--rate 8 --samples 32`, 32 impaired + 16 recovery requests per site.
+Run `--group url-test --group fallback --group smart`, then `--chain-health
+--scenario control --scenario pair --scenario landing --scenario replace`.
+Probe and injection counts are per scenario, **not** additive across sites.
+Switch rate uses adjacent successful exits including warm-up. Failures and
+recovery exclude warm-up. This is one deterministic schedule, not an SLA.
+
+- Healthy control: all groups completed 96/96, no switches, ten probes.
+- Dead preferred exit: URLTest lost 64, Fallback 28 and Smart 4. On the
+  first site the final successful sequence began at 3,877 / 1,751 / 251 ms.
+- Site-only reset: 32 / 32 / 3 failures on the affected site, none on the
+  other. Smart switched once there. Intermittent resets still lost 22 per
+  group. Throttling after the first reply did not cause Smart to switch.
+- Broken carrier/landing pair: each conventional group lost 32 requests;
+  enabling chain health or using Smart lost none. Attempts reaching the
+  broken pair fell from 320 to four. With both carriers broken Smart still
+  lost 32 requests to that landing, never bypassing to DIRECT.
+
 ### Reading regressions
 
 Only the candidate vs frozen Mahoro drives the gate. A regression must exceed

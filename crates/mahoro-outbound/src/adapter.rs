@@ -345,6 +345,7 @@ pub enum ProxyType {
     Selector,
     Fallback,
     UrlTest,
+    Smart,
     LoadBalance,
     Relay,
 }
@@ -389,6 +390,7 @@ impl ProxyType {
             Self::Selector => "Selector",
             Self::Fallback => "Fallback",
             Self::UrlTest => "URLTest",
+            Self::Smart => "Smart",
             Self::LoadBalance => "LoadBalance",
             Self::Relay => "Relay",
         }
@@ -1301,7 +1303,7 @@ pub trait ProxyAdapter: Send + Sync {
         let url = self.test_url().filter(|url| !url.is_empty())?;
         match self.proxy_type() {
             ProxyType::Selector if url != crate::group::DEFAULT_TEST_URL => Some(url),
-            ProxyType::UrlTest | ProxyType::Fallback => Some(url),
+            ProxyType::UrlTest | ProxyType::Fallback | ProxyType::Smart => Some(url),
             _ => None,
         }
     }

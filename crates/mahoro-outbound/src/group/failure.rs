@@ -54,12 +54,24 @@ impl DialFailures {
             .to_string()
             .to_ascii_lowercase()
             .contains("connection refused");
+        self.schedule(context, |state| self.should_check(state, refused));
+    }
+
+    pub(super) fn recheck(self: &Arc<Self>, context: &DialContext) {
+        self.schedule(context, |_| true);
+    }
+
+    fn schedule(
+        self: &Arc<Self>,
+        context: &DialContext,
+        due: impl FnOnce(&mut FailureState) -> bool,
+    ) {
         {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.checking || !self.should_check(&mut state, refused) {
+            if state.checking || !due(&mut state) {
                 return;
             }
             state.checking = true;

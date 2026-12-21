@@ -76,6 +76,42 @@ flows, and resets on reload. Each retains 48 events with proxy labels up to
 96 bytes; `omitted` and `evicted` report truncation. Terminal outcomes are
 separate. No URL, packet, credentials or HTTP content is retained.
 
+### Automatic groups and chained servers
+
+```yaml
+proxy-groups:
+  - {name: front, type: url-test, proxies: [A, B], chain-health: true}
+  - {name: adaptive, type: smart, proxies: [A, B], tolerance: 15}
+```
+
+With `chain-health: true` on `url-test` or `fallback`, a proxy using
+`dialer-proxy: front` can avoid a bad **member / landing server** pair.
+Two passive failures within 15 s trigger 1–60 s exponential backoff.
+After cooldown only one trial is admitted. A successful URL check through
+the landing proxy can recover early; testing A alone cannot. Failure of
+two distinct carriers pauses that landing for 2 s instead of ejecting the
+group. A manual pin never authorizes substitution. The group keeps up to
+128 landing endpoints and 32 carrier records each, expiring after 5 min.
+
+`type: smart` includes chain health. It starts with URL probes (configuration
+order on ties), then combines successful dial time and upload-to-first-reply
+time with site affinity. It keeps 512 recent sites in memory (128 in low
+memory), up to 16 samples by member per site. Latency decays toward probe
+cost over 120 s. Switching requires a 1 s hold and an advantage exceeding
+`tolerance` in ms, with an 8 ms floor and a relative jitter allowance.
+Two failures before reply suspend only that member for that site for 3 s.
+Cancellation is not a failure. UDP uses probe order among UDP-capable
+members, not TCP response history. `PUT /proxies/{name}` pins a member;
+`DELETE` clears the pin. No eligible member means a dial error, never
+an implicit DIRECT. When all members are unavailable Smart requests at
+most one extra provider check per 15 s, never a probe of the user's site.
+The displayed `now` is the non-site preference.
+
+Authenticated `GET /mahoro/groups/{name}/health` returns pair reasons,
+remaining cooldown and expiry, and the last Smart decision reason without
+site keys. Use connection notes for a particular flow. Omit both extensions
+for normal Mihomo group behavior.
+
 ### DNS response rules
 
 ```yaml

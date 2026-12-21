@@ -48,6 +48,7 @@ pub(super) struct PlannedGroup {
 pub(super) enum Kind {
     Select(String),
     UrlTest(u16),
+    Smart(u16),
     Fallback,
     LoadBalance(BalanceStrategy, bool),
 }
@@ -149,6 +150,9 @@ impl<'a> Common<'a> {
             "select" => text("default-selected").map(Kind::Select),
             "url-test" => unsigned(fields.get("tolerance"), "tolerance", 16)
                 .map(|n| Kind::UrlTest(n as u16))
+                .map_err(|error| format_without_arguments(&error).into_owned()),
+            "smart" => unsigned(fields.get("tolerance"), "tolerance", 16)
+                .map(|n| Kind::Smart(n as u16))
                 .map_err(|error| format_without_arguments(&error).into_owned()),
             "fallback" => Ok(Kind::Fallback),
             "load-balance" => {

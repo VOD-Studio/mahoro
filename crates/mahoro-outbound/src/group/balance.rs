@@ -180,7 +180,7 @@ impl Balance {
     }
 }
 
-fn destination_key(metadata: &Metadata) -> Cow<'_, str> {
+pub(super) fn destination_key(metadata: &Metadata) -> Cow<'_, str> {
     let host = &metadata.host;
     if host.parse::<IpAddr>().is_ok() {
         return Cow::Borrowed(host);
