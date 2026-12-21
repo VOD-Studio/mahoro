@@ -121,7 +121,10 @@ def verify(binary):
         refresh("shared", 503)
         assert (home / "shared-nodes.yaml").read_bytes() == PROVIDERS
         refresh("shared", 204, kind="rules")
-        assert origin.validators == [None, '"fixture"'], origin.validators
+        # The proxy still holds the old bytes and must not accept a 304 for the rejected payload.
+        refresh("shared", 503)
+        assert origin.validators == [None, '"fixture"', None], origin.validators
+        assert (home / "shared-nodes.yaml").read_bytes() == PROVIDERS
 
         (home / "aging.yaml").write_bytes(PROVIDERS)
         older = time.time() - 60

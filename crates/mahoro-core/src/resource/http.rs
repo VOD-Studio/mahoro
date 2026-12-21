@@ -460,14 +460,8 @@ impl HttpResource {
             if geo_update && bytes.is_empty() {
                 return Err(RefreshError::Download("no data".to_owned()));
             }
-            let update = if Some(new_hash) == hash {
-                if !geo_update {
-                    file.touch();
-                }
-                None
-            } else {
-                Some(Prepared::stage(&file, &bytes, new_hash, parse)?)
-            };
+            // The validator belongs to the response bytes, not to this parser.
+            // Other providers with the same URL and content hash can reuse it.
             if let Some((cache, source_url)) = cache {
                 let value = EtagWithHash {
                     hash: new_hash,
@@ -481,7 +475,13 @@ impl HttpResource {
                     );
                 }
             }
-            Ok(update)
+            if Some(new_hash) == hash {
+                if !geo_update {
+                    file.touch();
+                }
+                return Ok(None);
+            }
+            Prepared::stage(&file, &bytes, new_hash, parse).map(Some)
         })
         .await
         .map_err(|error| RefreshError::Save(error.to_string()))?
