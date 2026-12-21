@@ -36,12 +36,18 @@ impl Display for ConnTrackEntry {
             .as_ref()
             .map(|a| a.to_string())
             .unwrap_or_else(|| "-".to_string());
-        let last_seen = chrono::DateTime::<chrono::Utc>::from_timestamp(self.last_seen as i64, 0)
-            .unwrap()
-            .with_timezone(&chrono::Local);
-        let created_at = chrono::DateTime::<chrono::Utc>::from_timestamp(self.created_at as i64, 0)
-            .unwrap()
-            .with_timezone(&chrono::Local);
+        fn local_time(seconds: u64) -> Result<String, std::fmt::Error> {
+            use time::{OffsetDateTime, UtcOffset, macros::format_description};
+
+            let utc =
+                OffsetDateTime::from_unix_timestamp(seconds as i64).map_err(|_| std::fmt::Error)?;
+            let offset = UtcOffset::local_offset_at(utc).unwrap_or(UtcOffset::UTC);
+            utc.to_offset(offset)
+                .format(format_description!(
+                    "[year]-[month]-[day] [hour]:[minute]:[second] [offset_hour sign:mandatory]:[offset_minute]"
+                ))
+                .map_err(|_| std::fmt::Error)
+        }
         write!(
             f,
             "[src: {}, dst: {}, proto: {:?}, state: {:?}, pkts: {}, bytes: {}, created: {}, last_seen: {}]",
@@ -51,8 +57,8 @@ impl Display for ConnTrackEntry {
             ConnState::try_from(self.state).unwrap_or(ConnState::Invalid),
             self.packet_count,
             self.byte_count,
-            created_at,
-            last_seen
+            local_time(self.created_at)?,
+            local_time(self.last_seen)?
         )
     }
 }

@@ -5,9 +5,10 @@ pub(super) fn format_last_update(
     last_update: &easytier_proto::common::RuntimeTimestamp,
 ) -> anyhow::Result<String> {
     let last_update = last_update.normalized();
-    let date_time = chrono::DateTime::from_timestamp(last_update.seconds, last_update.nanos as u32)
-        .ok_or_else(|| anyhow::anyhow!("invalid protobuf timestamp"))?;
-    Ok(format!("\"{date_time:?}\""))
+    time::UtcDateTime::from_unix_timestamp(last_update.seconds)
+        .map_err(|_| anyhow::anyhow!("invalid protobuf timestamp"))?;
+    // Prost prints RFC 3339 with the protobuf 0/3/6/9 fractional digits.
+    Ok(format!("\"{last_update}\""))
 }
 
 #[cfg(feature = "management")]

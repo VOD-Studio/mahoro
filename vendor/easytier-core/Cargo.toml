@@ -28,7 +28,6 @@ base64 = "0.22.1"
 bitflags = "2.13"
 bytecodec = "0.5.0"
 bytes = "1.12.1"
-chrono = { version = "0.4.45", features = ["clock"] }
 cidr = { version = "0.3.2", features = ["serde"] }
 crossbeam-utils = "0.8.23"
 dashmap = "6.2.1"
@@ -71,6 +70,7 @@ snow = { version = "0.10.0", default-features = false, features = [
 ] }
 stun_codec = "0.4.0"
 thiserror = "2.0"
+time = { version = "0.3.55", features = ["local-offset"], optional = true }
 tracing = "0.1"
 strum = { version = "0.28.0", features = ["derive"] }
 toml = "1.1.6"
@@ -147,7 +147,7 @@ extended-services = [
 ]
 web-client = ["management-rpc", "config-write"]
 management = ["web-client", "extended-services", "rich-config-errors", "easytier-proto/json-rpc"]
-management-rpc = ["easytier-proto/api"]
+management-rpc = ["easytier-proto/api", "dep:time"]
 proxy-cidr-monitor = []
 rich-config-errors = ["dep:ariadne"]
 tcp-hole-punch = []

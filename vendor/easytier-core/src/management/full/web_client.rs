@@ -411,6 +411,24 @@ fn running_instances_for_heartbeat(
         .collect()
 }
 
+fn heartbeat_time(now: ::time::OffsetDateTime) -> String {
+    use std::fmt::Write;
+
+    let (h, m, s, nanos) = now.to_hms_nano();
+    let mut stamp = format!("{}T{h:02}:{m:02}:{s:02}", now.date());
+    if nanos != 0 {
+        if nanos.is_multiple_of(1_000_000) {
+            write!(stamp, ".{:03}", nanos / 1_000_000).unwrap();
+        } else if nanos.is_multiple_of(1_000) {
+            write!(stamp, ".{:06}", nanos / 1_000).unwrap();
+        } else {
+            write!(stamp, ".{nanos:09}").unwrap();
+        }
+    }
+    write!(stamp, "{:.6}", now.offset()).unwrap();
+    stamp
+}
+
 fn build_heartbeat_request(
     config: &WebClientConfig,
     runtime_id: uuid::Uuid,
@@ -423,7 +441,10 @@ fn build_heartbeat_request(
         user_token: config.token.clone(),
         easytier_version: config.easytier_version.clone(),
         hostname: config.hostname.clone(),
-        report_time: chrono::Local::now().to_rfc3339(),
+        report_time: heartbeat_time(
+            ::time::OffsetDateTime::now_local()
+                .unwrap_or_else(|_| ::time::OffsetDateTime::now_utc()),
+        ),
         device_os: Some(config.device_os.clone()),
         support_config_source: true,
         running_network_instances: running_network_instances
@@ -711,6 +732,15 @@ mod tests {
     #[test]
     fn endpoint_rejects_an_empty_token() {
         assert!(ConfigServerEndpoint::parse("udp://example.com", |_| true).is_err());
+    }
+
+    #[test]
+    fn heartbeat_retains_fractional_precision_and_numeric_offset() {
+        let epoch = ::time::OffsetDateTime::UNIX_EPOCH;
+        assert_eq!(heartbeat_time(epoch), "1970-01-01T00:00:00+00:00");
+        let west = ::time::UtcOffset::from_hms(-3, -30, 0).unwrap();
+        let now = epoch.replace_millisecond(120).unwrap().to_offset(west);
+        assert_eq!(heartbeat_time(now), "1969-12-31T20:30:00.120-03:30");
     }
 
     #[test]

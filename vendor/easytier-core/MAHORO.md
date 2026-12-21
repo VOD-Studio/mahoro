@@ -6,4 +6,6 @@ The manifest expands the upstream workspace settings, uses the sibling easytier-
 
 Instance change notifications and portal client updates are gated with their `web-client` consumer. The manager tests import `ConfigLoader` independently so they also build with Mahoro's features.
 
-Remove this directory and the Hickory parser visibility changes when the pinned EasyTier revision supports Mahoro's Hickory version without them.
+Management timestamps use `time` and the protobuf RFC 3339 formatter instead of `chrono`. Standalone tests use the same Hickory and Reed-Solomon patches as Mahoro.
+
+Remove this directory when the pinned EasyTier revision supports Mahoro's Hickory version and no longer requires `chrono`. Remove the Hickory parser visibility changes with it.
