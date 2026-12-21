@@ -13,7 +13,7 @@ workspace = true
 
 [dependencies]
 base64 = "0.22"
-brotli-decompressor = "5"
+brotli-decompressor = "6"
 bytes = "1"
 fancy-regex = "0.21"
 flate2 = "1"
