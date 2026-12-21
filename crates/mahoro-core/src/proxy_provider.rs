@@ -335,13 +335,22 @@ impl ProxyProvider {
 
     /// 返回节点内容是否改变。用量和更新时间变化不替换节点实例。
     pub async fn update_with_changed(&self, tunnel: &Arc<Tunnel>) -> Result<bool, String> {
-        if let Source::Http { resource, parser } = &self.source {
+        let result = if let Source::Http { resource, parser } = &self.source {
             let _update = self.resource_lock.lock().await;
-            return self
-                .fetch(resource, parser, tunnel, &tunnel.provider_http)
-                .await;
+            self.fetch(resource, parser, tunnel, &tunnel.provider_http)
+                .await
+        } else {
+            self.refresh_local().await
+        };
+        if let Some(book) = tunnel.stats().logbook() {
+            use crate::cache::logbook::Kind;
+            book.outcome(
+                result.is_ok(),
+                Kind::ProxyProviderOutage,
+                Kind::ProxyProviderRecovered,
+            );
         }
-        self.refresh_local().await
+        result
     }
 
     #[cfg(feature = "embed")]

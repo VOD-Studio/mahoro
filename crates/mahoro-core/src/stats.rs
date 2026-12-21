@@ -257,6 +257,7 @@ impl ConnectionTracker {
 #[derive(Default)]
 pub struct ConnectionManager {
     connections: DashMap<Uuid, Arc<ConnectionTracker>>,
+    logbook: arc_swap::ArcSwapOption<crate::cache::logbook::Logbook>,
     #[cfg(feature = "embed")]
     observer: ObserverSlot<dyn ConnectionObserver>,
     upload_temp: AtomicI64,
@@ -286,6 +287,14 @@ impl ConnectionManager {
     #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub fn logbook(&self) -> Option<Arc<crate::cache::logbook::Logbook>> {
+        self.logbook.load_full()
+    }
+
+    pub fn set_logbook(&self, book: Option<Arc<crate::cache::logbook::Logbook>>) {
+        self.logbook.store(book);
     }
 
     /// 更换或卸载返回后，旧回调已退出。新观察者可在注册后取快照，存量连接移出时也会收到通知。

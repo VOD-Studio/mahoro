@@ -237,6 +237,7 @@ pub struct RawConfig {
     pub geodata_loader: String,
     pub geosite_matcher: String,
     pub tcp_concurrent: bool,
+    pub logbook: crate::cache::logbook::Settings,
     #[serde(deserialize_with = "null_default")]
     pub find_process_mode: FindProcessMode,
     pub global_client_fingerprint: String,
@@ -327,6 +328,7 @@ impl Default for RawConfig {
             geodata_loader: "memconservative".to_owned(),
             geosite_matcher: "succinct".to_owned(),
             tcp_concurrent: false,
+            logbook: Default::default(),
             find_process_mode: FindProcessMode::Strict,
             global_client_fingerprint: String::new(),
             global_ua: format!("clash.meta/{}", mahoro_common::constant::VERSION),

@@ -1128,6 +1128,9 @@ impl Tunnel {
     }
 
     fn persist_selection(&self, group_name: &str, proxy_name: &str) {
+        if let Some(book) = self.stats().logbook() {
+            book.selected(group_name, proxy_name, true);
+        }
         if let Some(cache) = &self.cache {
             let _ = cache.set_selected(group_name, proxy_name);
         }
@@ -1236,6 +1239,13 @@ impl Tunnel {
         metadata: &Metadata,
         error: &io::Error,
     ) {
+        if error.kind() != io::ErrorKind::Interrupted
+            && let Some(book) = self.stats().logbook()
+            && route.adapter.members().is_some()
+        {
+            use crate::cache::logbook::Kind;
+            book.outcome(false, Kind::GroupOutage, Kind::GroupRecovered);
+        }
         if route.rule_name.is_empty() {
             runtime_log!(
                 self.proxy_dialer,

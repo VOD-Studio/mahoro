@@ -17,6 +17,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use mahoro_dns::fakeip::FakeIpLeaseStore;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 
+pub mod logbook;
+
 /// Default cache filename in the Mahoro home directory (ADR-009).
 pub const DEFAULT_CACHE_FILENAME: &str = "mahoro-cache.redb";
 

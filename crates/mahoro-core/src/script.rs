@@ -234,6 +234,30 @@ pub struct ScriptManager {
     store: Option<Arc<CacheScriptStore>>,
 }
 
+struct ObservedRuntime {
+    inner: QuickJsRuntime,
+    stats: Arc<crate::stats::ConnectionManager>,
+}
+
+impl mahoro_script::ScriptRuntime for ObservedRuntime {
+    fn execute<'a>(
+        &'a self,
+        invocation: mahoro_script::ScriptInvocation,
+    ) -> BoxFuture<'a, Result<mahoro_script::ScriptExecutionOutput, mahoro_script::ScriptError>>
+    {
+        let task = self.inner.execute(invocation);
+        let Some(book) = self.stats.logbook() else {
+            return task;
+        };
+        Box::pin(async move {
+            use crate::cache::logbook::Kind;
+            let result = task.await;
+            book.outcome(result.is_ok(), Kind::ScriptFailed, Kind::ScriptRecovered);
+            result
+        })
+    }
+}
+
 impl ScriptManager {
     /// Compiles `scripts` against a sandboxed [`QuickJsRuntime`] backed by `cache`
     /// (`$persistentStore`) and `tunnel` (`$httpClient` with `skip_mitm = true`).
@@ -266,10 +290,10 @@ impl ScriptManager {
             on_notification: None,
             on_console: None,
         };
-        let runtime = Arc::new(QuickJsRuntime::new(
-            ScriptRuntimeConfig::default(),
-            services,
-        ));
+        let runtime = Arc::new(ObservedRuntime {
+            inner: QuickJsRuntime::new(ScriptRuntimeConfig::default(), services),
+            stats: tunnel.stats().clone(),
+        });
 
         let mut http_specs = Vec::new();
         let mut sched_specs = Vec::new();

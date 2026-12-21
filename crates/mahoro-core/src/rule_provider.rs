@@ -224,13 +224,22 @@ impl RuleProvider {
     }
 
     pub async fn update_with_changed(&self, tunnel: &Arc<Tunnel>) -> Result<bool, String> {
-        match &self.source {
+        let result = match &self.source {
             Source::Http(http) => {
                 let _update = self.update_lock.lock().await;
                 self.fetch(http, tunnel).await
             }
             _ => self.update_local().await,
+        };
+        if let Some(book) = tunnel.stats().logbook() {
+            use crate::cache::logbook::Kind;
+            book.outcome(
+                result.is_ok(),
+                Kind::RuleProviderOutage,
+                Kind::RuleProviderRecovered,
+            );
         }
+        result
     }
 
     #[cfg(feature = "embed")]
