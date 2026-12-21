@@ -1136,8 +1136,8 @@ impl ProxyAdapter for DirectAdapter {
                 }),
                 destination: target,
                 direct_ip_preference: Some(self.config.ip_preference),
-                chain: vec![self.name.to_owned()],
-                provider_chain: vec![self.provider_name().to_owned()],
+                chain: crate::adapter::display_chain(self.name()),
+                provider_chain: crate::adapter::provider_chain(self.provider_name()),
                 remote_destination: String::new(),
             })
         })
@@ -1622,8 +1622,8 @@ impl ProxyAdapter for Socks5Adapter {
                 }),
                 destination: target,
                 direct_ip_preference: None,
-                chain: vec![self.name.clone()],
-                provider_chain: vec![self.provider_name().to_owned()],
+                chain: crate::adapter::display_chain(self.name()),
+                provider_chain: crate::adapter::provider_chain(self.provider_name()),
                 remote_destination: self.server.clone(),
             })
         })
@@ -2277,8 +2277,8 @@ impl ProxyAdapter for ShadowsocksAdapter {
                 socket,
                 destination: target,
                 direct_ip_preference: None,
-                chain: vec![self.name.clone()],
-                provider_chain: vec![self.provider_name().to_owned()],
+                chain: crate::adapter::display_chain(self.name()),
+                provider_chain: crate::adapter::provider_chain(self.provider_name()),
                 remote_destination: self.server.clone(),
             })
         })
@@ -2429,8 +2429,8 @@ impl ProxyAdapter for TrojanAdapter {
                 socket: Box::new(socket),
                 destination,
                 direct_ip_preference: None,
-                chain: vec![self.name.clone()],
-                provider_chain: vec![self.provider_name().to_owned()],
+                chain: crate::adapter::display_chain(self.name()),
+                provider_chain: crate::adapter::provider_chain(self.provider_name()),
                 remote_destination: self.server.clone(),
             })
         })
@@ -2919,8 +2919,8 @@ impl ProxyAdapter for VlessAdapter {
                 socket,
                 destination: target,
                 direct_ip_preference: None,
-                chain: vec![self.name.clone()],
-                provider_chain: vec![self.provider_name().to_owned()],
+                chain: crate::adapter::display_chain(self.name()),
+                provider_chain: crate::adapter::provider_chain(self.provider_name()),
                 remote_destination: self.server.clone(),
             })
         })
@@ -3286,8 +3286,8 @@ impl ProxyAdapter for VmessAdapter {
                 socket,
                 destination: target,
                 direct_ip_preference: None,
-                chain: vec![self.name.clone()],
-                provider_chain: vec![self.provider_name().to_owned()],
+                chain: crate::adapter::display_chain(self.name()),
+                provider_chain: crate::adapter::provider_chain(self.provider_name()),
                 remote_destination: self.server.clone(),
             })
         })

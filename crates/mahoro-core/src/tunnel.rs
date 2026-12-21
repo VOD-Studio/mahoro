@@ -132,6 +132,25 @@ pub struct MatchOutcome {
     pub rule_payload: String,
 }
 
+impl MatchOutcome {
+    fn from_rule(adapter: Arc<dyn ProxyAdapter>, rule: &RuleRef, index: usize) -> Self {
+        notes::number("rule", rule.rule_type().as_str(), (index + 1) as u64);
+        let (rule_name, rule_payload) = if mahoro_outbound::adapter::tracking_details() {
+            (
+                rule.rule_type().as_str().to_owned(),
+                rule.payload().to_owned(),
+            )
+        } else {
+            (String::new(), String::new())
+        };
+        Self {
+            adapter,
+            rule_name,
+            rule_payload,
+        }
+    }
+}
+
 // 试匹配在实际胜出的分支记录位置，不能按规则正文反查：禁用项和相同规则仍占序号。
 struct RuleProbe {
     mode: TunnelMode,
@@ -1633,13 +1652,11 @@ impl Tunnel {
                 if let Some(probe) = probe {
                     probe.index = win_idx + 1;
                 }
-                let rule = rules[win_idx].unwrap_inner();
-                notes::number("rule", rule.rule_type().as_str(), (win_idx + 1) as u64);
-                return Some(MatchOutcome {
+                return Some(MatchOutcome::from_rule(
                     adapter,
-                    rule_name: rule.rule_type().as_str().to_string(),
-                    rule_payload: rule.payload().to_string(),
-                });
+                    rules[win_idx].unwrap_inner(),
+                    win_idx,
+                ));
             }
 
             start_idx = win_idx + 1;
@@ -1694,12 +1711,7 @@ impl Tunnel {
                 if let Some(probe) = probe {
                     probe.index = index + 1;
                 }
-                notes::number("rule", rule.rule_type().as_str(), (index + 1) as u64);
-                return Some(MatchOutcome {
-                    adapter,
-                    rule_name: rule.rule_type().as_str().to_string(),
-                    rule_payload: rule.payload().to_string(),
-                });
+                return Some(MatchOutcome::from_rule(adapter, rule, index));
             }
         }
         None
@@ -1888,14 +1900,16 @@ impl Tunnel {
         self.notes.as_deref()
     }
 
-    pub(crate) async fn trace_flow(
+    pub(crate) fn trace_flow(
         &self,
         network: &'static str,
         operation: impl Future<Output = io::Result<()>>,
-    ) -> io::Result<()> {
-        let operation = std::pin::pin!(operation);
-        match &self.notes {
-            Some(store) => {
+    ) -> impl Future<Output = io::Result<()>> {
+        use futures_util::future::Either::{Left, Right};
+        // Construct exactly one future. A forwarding task retains its largest
+        // variant until close, even after the connection has gone idle.
+        if let Some(store) = &self.notes {
+            Left(Box::pin(async move {
                 let id = uuid::Uuid::new_v4();
                 let mut text = uuid::Uuid::encode_buffer();
                 store
@@ -1905,8 +1919,11 @@ impl Tunnel {
                         operation,
                     )
                     .await
-            }
-            None => operation.await,
+            }))
+        } else if self.stats().compact() {
+            Right(Left(mahoro_outbound::adapter::compact_relay(operation)))
+        } else {
+            Right(Right(operation))
         }
     }
 

@@ -304,6 +304,7 @@ mod tests {
                     push_to_manager: true,
                 })
                 .info()
+                .unwrap()
         });
 
         let mut expected = serde_json::to_value(&connections).unwrap();

@@ -808,6 +808,38 @@ impl DialContext {
     }
 }
 
+tokio::task_local! {
+    static COMPACT_RELAY: ();
+}
+
+/// Pin the tracking policy for the lifetime of an admitted flow, including
+/// recursive dialer-proxy connections. Independent tasks default to full detail.
+pub fn compact_relay<F: Future>(work: F) -> impl Future<Output = F::Output> {
+    COMPACT_RELAY.scope((), work)
+}
+
+#[must_use]
+pub fn tracking_details() -> bool {
+    cfg!(feature = "embed") || COMPACT_RELAY.try_with(|_| ()).is_err()
+}
+
+pub(crate) fn display_chain(name: &str) -> Vec<String> {
+    if tracking_details() {
+        vec![name.to_owned()]
+    } else {
+        Vec::new()
+    }
+}
+
+pub(crate) fn provider_chain(name: &str) -> Vec<String> {
+    // Provider replacement still has to close the right flows without a UI.
+    if !name.is_empty() || tracking_details() {
+        vec![name.to_owned()]
+    } else {
+        Vec::new()
+    }
+}
+
 /// A dial and its routing trace, taken from the same selected member generation.
 pub struct TrackedStream {
     pub stream: BoxedStream,
@@ -817,8 +849,12 @@ pub struct TrackedStream {
 
 impl TrackedStream {
     pub fn append(&mut self, adapter: &(impl ProxyAdapter + ?Sized)) {
-        self.chain.push(adapter.name().to_owned());
-        self.provider_chain.push(adapter.provider_name().to_owned());
+        if tracking_details() {
+            self.chain.push(adapter.name().to_owned());
+            self.provider_chain.push(adapter.provider_name().to_owned());
+        } else if !adapter.provider_name().is_empty() {
+            self.provider_chain.push(adapter.provider_name().to_owned());
+        }
     }
 }
 
@@ -962,8 +998,8 @@ pub(crate) fn discard_datagram(
         socket: Box::new(DiscardDatagram),
         destination,
         direct_ip_preference: None,
-        chain: vec![adapter.name().to_owned()],
-        provider_chain: vec![adapter.provider_name().to_owned()],
+        chain: display_chain(adapter.name()),
+        provider_chain: provider_chain(adapter.provider_name()),
         remote_destination: String::new(),
     }
 }
@@ -1204,8 +1240,8 @@ pub trait ProxyAdapter: Send + Sync {
             let stream = self.dial_tcp(metadata, ctx).await?;
             Ok(TrackedStream {
                 stream,
-                chain: vec![self.name().to_owned()],
-                provider_chain: vec![self.provider_name().to_owned()],
+                chain: display_chain(self.name()),
+                provider_chain: provider_chain(self.provider_name()),
             })
         })
     }

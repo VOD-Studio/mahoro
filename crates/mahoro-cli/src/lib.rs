@@ -661,6 +661,7 @@ async fn serve_controlled(
         )
         .await;
 
+    stats.set_controller_active(servers.active());
     if let Err(error) = signals.ready(&executor, &servers).await {
         stats.close_all();
         servers.stop().await;
@@ -706,7 +707,9 @@ async fn serve_controlled(
                 DaemonSignal::Reload => match executor.reload_from_source(&settings.flags).await {
                     Ok(raw) => {
                         let options = raw.tcp_listen_options();
+                        stats.set_controller_active(true);
                         servers.replace(&settings.home, raw, &controller, options).await;
+                        stats.set_controller_active(servers.active());
                         controller.log(LogLevel::Info, "Configuration reloaded");
                     }
                     Err(error) => {
@@ -717,7 +720,7 @@ async fn serve_controlled(
                     }
                 },
             },
-            () = servers.wait_for_exit(&controller) => {}
+            () = servers.wait_for_exit(&controller) => stats.set_controller_active(servers.active()),
         }
     };
     background_tasks.shutdown().await;

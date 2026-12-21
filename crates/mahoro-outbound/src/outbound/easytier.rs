@@ -462,8 +462,8 @@ impl ProxyAdapter for EasyTier {
                 socket: Box::new(EasyTierDatagram { socket, overlay }),
                 destination,
                 direct_ip_preference: None,
-                chain: vec![self.name.clone()],
-                provider_chain: vec![String::new()],
+                chain: crate::adapter::display_chain(self.name()),
+                provider_chain: crate::adapter::provider_chain(""),
                 remote_destination: String::new(),
             })
         })

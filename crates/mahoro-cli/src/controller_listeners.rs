@@ -24,6 +24,10 @@ pub(crate) struct ControllerListeners {
 }
 
 impl ControllerListeners {
+    pub(crate) fn active(&self) -> bool {
+        !self.tasks.is_empty()
+    }
+
     #[cfg(all(target_os = "android", feature = "android-cmfa"))]
     pub(crate) fn bound_all(&self, raw: &RawConfig) -> bool {
         let requested = [

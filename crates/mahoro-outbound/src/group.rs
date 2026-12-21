@@ -126,8 +126,12 @@ impl GroupMembers {
                     failures.failed(proxy.proxy_type(), error, ctx);
                 }
             })?;
-        dial.chain.push(group.name().to_owned());
-        dial.provider_chain.push(group.provider_name().to_owned());
+        if crate::adapter::tracking_details() {
+            dial.chain.push(group.name().to_owned());
+            dial.provider_chain.push(group.provider_name().to_owned());
+        } else if !group.provider_name().is_empty() {
+            dial.provider_chain.push(group.provider_name().to_owned());
+        }
         Ok(dial)
     }
 

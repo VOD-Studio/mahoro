@@ -145,8 +145,8 @@ impl ProxyAdapter for ZeroTier {
                 }),
                 destination,
                 direct_ip_preference: None,
-                chain: vec![self.name().to_owned()],
-                provider_chain: vec![self.provider_name().to_owned()],
+                chain: crate::adapter::display_chain(self.name()),
+                provider_chain: crate::adapter::provider_chain(self.provider_name()),
                 remote_destination: self.profile.network.clone(),
             })
         })

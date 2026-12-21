@@ -91,12 +91,8 @@ type CloseCallback = Box<dyn Fn() + Send + Sync>;
 /// Live handle for a single active TCP or UDP connection registered with [`ConnectionManager`].
 pub struct ConnectionTracker {
     id: Uuid,
-    metadata: Metadata,
-    start: OffsetDateTime,
-    chains: Vec<String>,
+    details: Option<Box<Details>>,
     provider_chains: Vec<String>,
-    rule: String,
-    rule_payload: String,
     upload_total: AtomicI64,
     download_total: AtomicI64,
     push_to_manager: bool,
@@ -108,13 +104,21 @@ pub struct ConnectionTracker {
     manager: Arc<ConnectionManager>,
 }
 
+struct Details {
+    metadata: Metadata,
+    start: OffsetDateTime,
+    chains: Vec<String>,
+    rule: String,
+    rule_payload: String,
+}
+
 impl std::fmt::Debug for ConnectionTracker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConnectionTracker")
             .field("id", &self.id)
             .field("upload", &self.upload_total.load(Ordering::Relaxed))
             .field("download", &self.download_total.load(Ordering::Relaxed))
-            .field("rule", &self.rule)
+            .field("rule", &self.details.as_ref().map(|d| &d.rule))
             .field("closed", &self.closed.load(Ordering::Relaxed))
             .finish()
     }
@@ -149,7 +153,11 @@ impl ConnectionTracker {
     #[cfg(feature = "embed")]
     #[must_use]
     pub fn metadata(&self) -> &Metadata {
-        &self.metadata
+        &self
+            .details
+            .as_ref()
+            .expect("embedded tracking is always detailed")
+            .metadata
     }
 
     /// 为 false 的内部拨号不计入全局流量，宿主统计也应跳过。
@@ -243,20 +251,21 @@ impl ConnectionTracker {
         }
     }
 
-    /// Returns a point-in-time serializable [`TrackerInfo`] snapshot.
+    /// Flows admitted without a consumer never fabricate a late snapshot.
     #[must_use]
-    pub fn info(&self) -> TrackerInfo {
-        TrackerInfo {
+    pub fn info(&self) -> Option<TrackerInfo> {
+        let details = self.details.as_ref()?;
+        Some(TrackerInfo {
             id: self.id,
-            metadata: self.metadata.clone(),
+            metadata: details.metadata.clone(),
             upload: self.upload_total.load(Ordering::Relaxed),
             download: self.download_total.load(Ordering::Relaxed),
-            start: self.start,
-            chains: self.chains.clone(),
+            start: details.start,
+            chains: details.chains.clone(),
             provider_chains: self.provider_chains.clone(),
-            rule: self.rule.clone(),
-            rule_payload: self.rule_payload.clone(),
-        }
+            rule: details.rule.clone(),
+            rule_payload: details.rule_payload.clone(),
+        })
     }
 }
 
@@ -264,6 +273,7 @@ impl ConnectionTracker {
 #[derive(Default)]
 pub struct ConnectionManager {
     connections: DashMap<Uuid, Arc<ConnectionTracker>>,
+    headless: AtomicBool,
     logbook: arc_swap::ArcSwapOption<crate::cache::logbook::Logbook>,
     #[cfg(feature = "embed")]
     observer: ObserverSlot<dyn ConnectionObserver>,
@@ -295,6 +305,19 @@ impl ConnectionManager {
     #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Only a daemon that owns all Controller transports can declare this.
+    /// Libraries stay detailed by default, even before an observer attaches.
+    pub fn set_controller_active(&self, active: bool) {
+        self.headless
+            .store(!active && !cfg!(feature = "embed"), Ordering::Release);
+    }
+
+    pub(crate) fn compact(&self) -> bool {
+        self.headless.load(Ordering::Acquire)
+            && self.ledger.load().is_none()
+            && self.logbook.load().is_none()
     }
 
     pub fn logbook(&self) -> Option<Arc<crate::cache::logbook::Logbook>> {
@@ -379,12 +402,16 @@ impl ConnectionManager {
         }
         let tracker = Arc::new(ConnectionTracker {
             id,
-            metadata: params.metadata,
-            start: OffsetDateTime::now_utc(),
-            chains: params.chains,
+            details: mahoro_outbound::adapter::tracking_details().then(|| {
+                Box::new(Details {
+                    metadata: params.metadata,
+                    start: OffsetDateTime::now_utc(),
+                    chains: params.chains,
+                    rule: params.rule,
+                    rule_payload: params.rule_payload,
+                })
+            }),
             provider_chains: params.provider_chains,
-            rule: params.rule,
-            rule_payload: params.rule_payload,
             upload_total: AtomicI64::new(params.initial_upload),
             download_total: AtomicI64::new(params.initial_download),
             push_to_manager: params.push_to_manager,
@@ -551,7 +578,11 @@ impl ConnectionManager {
     /// Builds a point-in-time [`Snapshot`] for `GET /connections` and `WS /connections`.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
-        let connections = self.connections.iter().map(|entry| entry.info()).collect();
+        let connections = self
+            .connections
+            .iter()
+            .filter_map(|entry| entry.info())
+            .collect();
         Snapshot {
             download_total: self.download_total.load(Ordering::Relaxed),
             upload_total: self.upload_total.load(Ordering::Relaxed),
