@@ -159,6 +159,26 @@ run `python3 tests/parity/benchmark-vs-mihomo.py --original reference/mihomo/bin
 Append `--concord ../concord/target/release/concord` to include Concord.
 Its workloads and units differ from the regression suite.
 
+## Rule loader memory (Linux)
+
+```sh
+cargo build --release --locked -p mahoro-rules --example rule_memory
+cp target/release/examples/rule_memory target/rule-worker-before
+python3 tests/parity/benchmark-rule-memory.py --quick --json-out target/bench/smoke.json
+# After rebuilding the worker with the candidate:
+python3 tests/parity/benchmark-rule-memory.py --baseline target/rule-worker-before \
+  --sizes 100 100000 --rounds 3 --json-out target/bench/rules.json
+```
+
+Repeat with `--no-default-features --features low-memory` on both builds.
+`--sizes 1000000` exercises the large case. The [baseline CSV](../docs/benchmarks/rules-baseline.csv)
+is one measured round per profile on Linux x86-64, glibc 2.44, rustc 1.100.1,
+release, seed 42 and 10,000 lookup samples, before rule storage changes.
+Heap counts are requested layouts from Rust's System allocator; the peak includes
+a reader pinning the previous generation. RSS and private dirty are process
+measurements after reclamation; RSS high water is cumulative. The JSON also
+preserves per-stage counters, fixture digests and worker identities.
+
 ## Protocol and platform checks
 
 `python3 -B tests/parity/workspace-ignored-parity.py` builds local peers, then
