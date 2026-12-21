@@ -191,6 +191,22 @@ impl Executor {
             firewall.configure(&raw).await.map_err(firewall_error)?;
             firewall
         };
+        let stats = sender.borrow().running.tunnel.stats().clone();
+        if raw.traffic_ledger.enable {
+            let ledger =
+                mahoro_core::cache::ledger::Ledger::start(cache.clone(), &raw.traffic_ledger);
+            ledger.set_interface(&raw.interface_name);
+            stats.set_ledger(Some(ledger));
+        }
+        if raw.logbook.enable {
+            let book = mahoro_core::cache::logbook::Logbook::start(cache.clone(), &raw.logbook);
+            sender.borrow().running.tunnel.attach_logbook(book);
+        }
+        sender
+            .borrow()
+            .running
+            .tunnel
+            .start_watchdog(&raw.memory_watchdog);
         pending.start(&mut listeners, service.clone(), &udp_sessions);
         let mut global_shadowsocks = named_proxy::GlobalShadowsocks::default();
         if !raw.ss_config.is_empty() {
@@ -732,6 +748,9 @@ impl Executor {
                 .apply_runtime_settings(&live.running.raw);
         }
         if rebuild {
+            if let Some(watchdog) = self.live.borrow().running.tunnel.watchdog() {
+                watchdog.stop();
+            }
             live.running
                 .tunnel
                 .resolver()
@@ -741,6 +760,50 @@ impl Executor {
         }
         self.cache
             .set_store_selected(live.running.raw.profile.store_selected);
+        let stats = live.running.tunnel.stats();
+        let raw = &live.running.raw;
+        if rebuild {
+            match stats.logbook() {
+                Some(book) => {
+                    book.reload(&raw.logbook);
+                    if raw.logbook.enable {
+                        live.running.tunnel.attach_logbook(book);
+                    } else {
+                        stats.set_logbook(None);
+                    }
+                }
+                None if raw.logbook.enable => {
+                    live.running.tunnel.attach_logbook(
+                        mahoro_core::cache::logbook::Logbook::start_on_reload(
+                            self.cache.clone(),
+                            &raw.logbook,
+                        ),
+                    );
+                }
+                None => {}
+            }
+            if let Some(ledger) = stats.ledger() {
+                if ledger.reconfigure(&raw.traffic_ledger).await.is_err() {
+                    crate::log_line("warning", "Traffic ledger flush failed");
+                }
+                if !raw.traffic_ledger.enable {
+                    stats.set_ledger(None);
+                }
+            } else if raw.traffic_ledger.enable {
+                stats.set_ledger(Some(mahoro_core::cache::ledger::Ledger::start(
+                    self.cache.clone(),
+                    &raw.traffic_ledger,
+                )));
+            }
+        }
+        if let Some(ledger) = stats.ledger()
+            && (rebuild || self.live.borrow().running.raw.interface_name != raw.interface_name)
+        {
+            ledger.set_interface(&raw.interface_name);
+        }
+        if rebuild {
+            live.running.tunnel.start_watchdog(&raw.memory_watchdog);
+        }
         self.live.send_replace(Arc::new(live));
         pending.start(tasks, self.service.clone(), &self.udp_sessions);
         Ok(())
@@ -784,7 +847,17 @@ impl ConfigRuntime for Executor {
     fn apply(&self, change: ConfigChange) -> BoxFuture<'_, Result<(), String>> {
         let executor = self.clone();
         Box::pin(async move {
-            let apply = async move { executor.apply_change(change).await };
+            let apply = async move {
+                let reload = matches!(&change, ConfigChange::Reload { .. });
+                let result = executor.apply_change(change).await;
+                if reload
+                    && result.is_err()
+                    && let Some(book) = executor.current().tunnel.stats().logbook()
+                {
+                    book.record(mahoro_core::cache::logbook::Kind::ReloadFailed);
+                }
+                result
+            };
             #[cfg(windows)]
             let apply = rebind::track(apply);
             tokio::spawn(apply).await.map_err(|e| e.to_string())?

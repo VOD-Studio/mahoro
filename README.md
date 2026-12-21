@@ -61,6 +61,152 @@ cache in redb. Keep your original configuration and data for rollback.
 Review the [compatibility decisions](docs/architecture/DECISIONS.md) for
 differences in error handling, platform support and updates.
 
+## Mahoro extensions
+
+All `/mahoro/` endpoints require an explicit nonempty Controller secret and
+`Authorization: Bearer <secret>` on HTTP(S), or permission to use the local
+socket/pipe. They are not available on an unauthenticated TCP listener.
+
+Set `connection-notes: true` to diagnose real flows. `GET /mahoro/notes`
+lists recent flow IDs, optional tracker IDs and outcomes, including failed
+dials. `GET /mahoro/notes/{id}` accepts either ID. Times are monotonic µs
+since admission, rule indices start at one and script durations are µs.
+The window holds 256 flows for at most 120 seconds from entry, including open
+flows, and resets on reload. Each retains 48 events with proxy labels up to
+96 bytes; `omitted` and `evicted` report truncation. Terminal outcomes are
+separate. No URL, packet, credentials or HTTP content is retained.
+
+### DNS response rules
+
+```yaml
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  response-rules:
+    - {domain: '+.video.test', types: [AAAA, HTTPS, SVCB, 65401], action: nodata}
+    - {domain: local.test, action: fixed, address: 192.0.2.8, ttl: 37}
+    - {domain: leased.test, types: [A], action: fake-ip}
+    - {geosite: cn, action: forward}
+    - {rule-set: blocked, action: refused}
+```
+
+For client IN queries, Hosts wins (aliases continue with their target), then
+the first matching response rule, then the usual FakeIP filter and upstream
+policy/cache. Local replies bypass that cache. `forward` skips FakeIP;
+`fake-ip` uses the existing address pool and TTL even for filtered names.
+Omit `types` for compatible records. Fixed answers use their own family
+and default to 60 seconds. Specify one selector and define any referenced
+domain or classical rule provider. Internal proxy, bootstrap, routing, ECH
+and Controller `/dns/query` requests bypass these rules.
+
+### Request routing
+
+```yaml
+http-engine:
+  enable: true
+  hostname: [example.org]
+  request-rules:
+    - 'URL-REGEX,^https?://example\.org/private/,REJECT'
+    - 'USER-AGENT,Player/*,Media'
+```
+
+Define `Media` as a proxy or group. The first matching request rule wins
+after rewrites and scripts. An explicit listener policy wins over these
+rules. Use Rust regex for URLs and case-insensitive whole-value `*` and `?`
+globs for User-Agent. `REJECT` returns 403; `REJECT-DROP` closes H1 or
+resets the H2 stream. Nonmatches use connection rules. Mutable chains use
+fresh upstream connections. Authorized TLS interception can use these rules
+without enabling plaintext HTTP. They do not inspect opaque traffic, raw
+fallbacks or internal dials. Requires the MITM feature.
+
+### Offline checks, preview and refresh
+
+```sh
+mahoro --lint -f config.yaml --json
+mahoro route test -f config.yaml '{"host":"example.org","port":443,"explain":true}'
+mahoro compose preview recipe.yaml incoming.yaml
+mahoro compose apply recipe.yaml incoming.yaml
+```
+
+`lint` also accepts a positional file or `-f -`. No downloads, scripts,
+cache writes or listeners. JSON v1 contains `version`, `truncated` and up
+to 1,024 `diagnostics` with code, severity, path, message, line, column and
+applicable `rule`/`previous_rule`. Coordinates and rule numbers start at
+one, unknown locations are null, path indices start at zero. Unavailable
+remote data is informational. Exit 0 includes warnings, 1 means config
+errors, 2 means input/usage errors. Keep `-t` for full validation.
+
+Send the same JSON to `POST /mahoro/route/test` for live state. Specify
+`ip` **or** `host` plus `port`; optional `network` (tcp/udp), `source`
+(address:port), `inbound`, `listener`, `process`, `process-path`, `uid`
+and either `policy` or `sub-rules`. By default missing DNS, FakeIP or
+process information can produce `unknown`, not a guessed DIRECT result.
+`lookup: true` permits DNS and OS process lookup. No destination dial,
+tracker, hit counters or selection feedback. The CLI uses only local
+provider data; the Controller can see live leases and selections. Rule
+numbers count disabled and skipped slots in the final table, starting at
+one; zero means no matching rule. Explanations are bounded, not a log of
+every candidate eliminated by an index. This is a prediction, not a guarantee.
+
+Example trusted recipe for replacing selected sections of a whole profile:
+
+```yaml
+base: config.yaml
+home: .
+allow: [proxies, proxy-groups, rules]
+patches:
+  - {op: prepend, path: [rules], value: ['DOMAIN,local.example,DIRECT']}
+```
+
+Each refresh starts from `base`. Other incoming sections are withheld;
+unsafe nested imports, missing grants and invalid input abort before apply.
+See `mahoro compose --help` for grants, limits and patches. Fetch successfully
+to a file first: stdin (`-`) cannot detect an upstream program failing after
+writing valid YAML. Preview shows a redacted diff. Apply sends the validated
+document once to the trusted base's authenticated loopback Controller and
+changes live state only. A lost response leaves the outcome unknown.
+
+### Optional resource and history controls
+
+```yaml
+memory-watchdog: {enable: true, budget-bytes: 134217728, sample-interval-ms: 2000, host-ttl-ms: 30000, critical-jobs: 1, report-only: false}
+logbook: {enable: true, max-age-secs: 604800, max-bytes: 1048576}
+traffic-ledger: {enable: true, track-host: false, track-application: false, utc-offset-minutes: 0, retention-days: 30, max-keys-per-day: 64, flush-interval-secs: 30}
+```
+
+All three are off by default. The watchdog takes the highest of RSS/budget,
+finite Linux cgroup pressure and a fresh host floor. Missing readings abstain.
+Elevated/high/critical enter at 70/85/95%, recover one level after three
+samples below 65/80/90%. Idle buffer classes are capped at 16 KiB/4 KiB/0;
+expired DNS entries go first, then half/quarter DNS and capture budgets.
+Critical pauses new captures and optional DNS retries and limits scheduled
+work, not forwarding, FakeIP leases, TLS validation or interception policy.
+`GET /mahoro/memory-watchdog` reports budgets and 32 transitions. Embedded
+hosts start the watchdog on the committed tunnel, call `notify_host(Level::Critical)`
+before the TTL expires to renew, send `Normal` to release and reacquire
+after reload. Stop the old watcher on replacement.
+
+`GET /mahoro/logbook?kind=dns-outage&limit=50` returns newest events first;
+pass `cursor` from `next_cursor` (1–200 per page). Stores event codes,
+timestamps and counts, not messages. Repeated failures coalesce for 60 s.
+Default retention is seven days and 1 MiB logical event data (256 KiB in
+low-memory); queues hold 256 or 64 events. Inspect drop/write failure counters.
+The next startup reports an open previous session after an abnormal stop.
+
+`GET /mahoro/traffic-ledger?from=2026-01-01&to=2026-01-07&group-by=front-hop`
+uses inclusive dates (default today, max 31 days) and a fixed UTC offset,
+not DST. Independent groups: `total`, `policy`, `leaf`, `front-hop`,
+`interface`, `host`, `application`. Opens count on their opening day;
+bytes follow transfer day/interface. Empty labels indicate unknown, null
+means overflow. Retain 1–90 days, 1–512 keys per group/day (product ≤4096),
+flush every 1–3600 s; a crash can lose pending bytes. Host and app consent
+are independent: normalized ASCII DNS names and process basenames only.
+Disabling a dimension hides history and drops its pending deltas, not
+committed rows. Send `DELETE` without filters to either history endpoint
+to clear that history while enabled, without clearing other cache data.
+
+[OpenWrt packages, safe rollout and LuCI](openwrt/README.md)
+
 ## Benchmarks
 
 Measured on Linux x86-64 (Ryzen 7 5800, loopback) against Mihomo `v1.19.35`

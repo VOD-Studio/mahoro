@@ -3,6 +3,7 @@
 #[cfg(all(target_os = "android", feature = "android-cmfa"))]
 pub mod android;
 mod command;
+mod compose;
 mod config_test;
 mod controller_listeners;
 #[cfg(windows)]
@@ -12,9 +13,11 @@ mod executor;
 #[cfg(target_os = "linux")]
 mod firewall;
 mod flags;
+mod lint;
 #[cfg(feature = "mitm")]
 mod mitm;
 mod ntp;
+mod route;
 
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
@@ -142,13 +145,21 @@ pub fn run_convert_ruleset(args: &[impl AsRef<OsStr>]) -> ExitCode {
 
 fn run_command(args: &[impl AsRef<OsStr>]) -> Result<(), (u8, String)> {
     if let Some((command, args)) = args.split_first()
-        && let Some(command @ ("age" | "generate" | "module")) = command.as_ref().to_str()
+        && let Some(
+            command @ ("age" | "generate" | "module" | "lint" | "--lint" | "route" | "compose"),
+        ) = command.as_ref().to_str()
     {
         let args: Vec<_> = args
             .iter()
             .map(|arg| arg.as_ref().to_string_lossy().into_owned())
             .collect();
-        return if command == "age" {
+        return if matches!(command, "lint" | "--lint") {
+            lint::run(&args)
+        } else if command == "compose" {
+            compose::run(&args)
+        } else if command == "route" {
+            route::run(&args)
+        } else if command == "age" {
             age::run_cli(&args).map_err(|error| (2, error.to_string()))
         } else if command == "module" {
             #[cfg(feature = "mitm-script")]
@@ -699,6 +710,9 @@ async fn serve_controlled(
                         controller.log(LogLevel::Info, "Configuration reloaded");
                     }
                     Err(error) => {
+                        if let Some(book) = stats.logbook() {
+                            book.record(mahoro_core::cache::logbook::Kind::ReloadFailed);
+                        }
                         controller.log(LogLevel::Error, format!("Parse config error: {error}"));
                     }
                 },
@@ -707,6 +721,9 @@ async fn serve_controlled(
         }
     };
     background_tasks.shutdown().await;
+    if let Some(watchdog) = executor.current().tunnel.watchdog() {
+        watchdog.stop();
+    }
     stats.close_all();
     if restart.is_some() {
         // Drain HTTP replies before releasing the listeners and replacing the process.
@@ -716,6 +733,14 @@ async fn serve_controlled(
     executor.stop_tun().await;
     #[cfg(target_os = "linux")]
     executor.stop_firewall().await?;
+    if let Some(ledger) = stats.ledger()
+        && ledger.shutdown().await.is_err()
+    {
+        log_line("warning", "Traffic ledger final flush failed");
+    }
+    if let Some(book) = stats.logbook() {
+        book.stop();
+    }
     if restart.is_none()
         && let Err(error) = run_script(settings.flags.value("post-down")).await
     {

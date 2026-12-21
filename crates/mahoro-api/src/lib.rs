@@ -1,12 +1,16 @@
 //! mihomo-compatible External Controller.
 
 mod configs;
+mod diagnostics;
 mod dns;
 mod doh;
+mod ledger;
+mod logbook;
 mod logging;
 #[cfg(feature = "mitm")]
 mod mitm;
 mod observable;
+mod pressure;
 mod proxies;
 mod proxy_providers;
 mod rule_providers;
@@ -435,6 +439,13 @@ impl Controller {
             Arc::clone(&secret),
             authenticate,
         ));
+        // Never inherit the reference Controller's open TCP mode for diagnostics.
+        // IPC uses OS permissions; remote endpoints require a nonempty bearer.
+        if self.local_socket || !secret.is_empty() {
+            router = router.merge(diagnostics::routes().route_layer(
+                middleware::from_fn_with_state(Arc::clone(&secret), diagnostics::authorize),
+            ));
+        }
         let ui = &raw.external_ui;
         if !ui.is_empty() {
             router = router

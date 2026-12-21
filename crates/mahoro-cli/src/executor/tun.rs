@@ -635,6 +635,15 @@ async fn start_monitor(
             )
         };
         log(&live.running.raw, level, &message);
+        let stats = live.running.tunnel.stats();
+        if let Some(book) = stats.logbook() {
+            book.record(mahoro_core::cache::logbook::Kind::TunNetworkChanged);
+        }
+        if let Some(ledger) = stats.ledger()
+            && live.running.raw.interface_name.is_empty()
+        {
+            ledger.set_interface(name.unwrap_or_default());
+        }
         live.running.tunnel.resolver().reset_connections();
     };
     InterfaceMonitor::start(name.to_owned(), tun.auto_detect_interface, notify)
