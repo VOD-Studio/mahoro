@@ -159,6 +159,76 @@ run `python3 tests/parity/benchmark-vs-mihomo.py --original reference/mihomo/bin
 Append `--concord ../concord/target/release/concord` to include Concord.
 Its workloads and units differ from the regression suite.
 
+## Stream relay comparisons (Linux, glibc, Go, cc)
+
+```sh
+python3 -B tests/parity/benchmark-streams.py --rounds 3 --resource-check \
+  --build "$CANDIDATE" --build-rev "$REV" --baseline "$BASELINE" --baseline-rev "$BASE_REV" \
+  --concord "$CONCORD" --concord-rev "$CONCORD_REV" --json-out target/bench/streams.json
+```
+
+Use a pinned Mihomo peer and fixed SOCKS5 clients. Each engine gets a
+fresh peer; launch order rotates. Timed runs verify the payload, a final
+marker and TCP half-close. One stream transfers 64 MiB; concurrent streams
+transfer 16 MiB each (DIRECT 64, other routes 16). The original resource
+generator is a separate control, not included in medians. Do not combine
+throughput timings with the separate glibc profiling and throttled receiver
+runs: those count allocations, copies, syscalls, short writes and stalls.
+The profiling shim observes libc calls, not inlined copies, kernel queues
+or allocations handled within a private allocator. Keep TLS, mux and padding
+disabled for this matrix. Use `--quick` for integrity smoke tests only.
+
+### Relay results: Linux x86-64, Ryzen 7 5800, glibc 2.44
+
+[Three rotating rounds](../docs/benchmarks/stream-comparison.csv) compare
+`08c3148`, `e6c51f72f926c16e25944c483abaa3b101a0101c` and Concord
+`fcd534e14290150415c52bff02509ad330499105`. The reference peer was the
+local Mihomo v1.19.35 binary (Go VCS `af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0`,
+modified flag set; SHA-256 `1b73f26e074888f68fe67ef5e7ffa2cd1c08a8790214f1aa66d6bef62e0a4c75`).
+The relay listens on loopback; VLESS is plain TCP, SS uses AES-256-GCM
+and VMess uses AES-128-GCM, alterId 0. Median direct-to-fixture throughput
+with the same content checks was 7,725 / 24,641 / 12,264 MiB/s for
+1 / 16 / 64 workers. [Interactive samples](../docs/benchmarks/stream-interactive.csv)
+cover exact record boundaries, multi-record writes, cancellation and replies
+after FIN. [Separate profiles](../docs/benchmarks/stream-profile.csv) include
+short writes and backpressure for all three engines in both directions.
+
+- DIRECT single download was 4,886 → 6,008 vs 6,553 MiB/s. The original
+  generator gave 2,363 → 2,137 vs 2,584 in a single pass. Both Mahoro builds
+  spliced the entire payload through 128 KiB pipes. Concord's pipes exceeded
+  128 KiB, with fewer input calls (693 vs 970). Larger pipes consume the
+  shared per-user page allowance faster. A private 20 × 32 MiB pressure
+  experiment instead found a reproducible small-pipe issue: a pool left with
+  an 8 KiB pipe needed a median 8,331 splice calls. After restoring 128 KiB
+  on reuse it needed 831. A permanent cap cost only two resize attempts in
+  10,000 reuses. This is a recovery fix, **not** a general loopback speedup.
+- VLESS single download was 3,024 → 2,741 vs 2,926 MiB/s, with overlapping
+  ranges. Mahoro spliced after the response header; Concord used reads and
+  vectored writes. The 16-way slowest-stream rate held, but Jain fairness
+  was noisy (0.646 → 0.512). A [nine-round short control](../docs/benchmarks/stream-vless-control.csv)
+  on CPUs 0–7 showed 0.978 → 0.963 and the opposite single-stream direction.
+  These runs don't establish a scheduling win. No bypass was added for
+  framed, inspected or unsupported traffic.
+- SS already used vectored staging. Single upload was 1,226 → 1,235 vs
+  1,132 MiB/s. The count of heap allocations during 4,329 candidate records
+  was four, not one per record. No SS framing or batching change was justified.
+- VMess single upload was 1,020 → 1,214 vs 1,109 MiB/s. Reading into four
+  record slots reduced observed libc copies from 67.1 to 24.6 MB and
+  record count from 5,101 to 4,473 per 64 MiB. At 16 streams the rate went
+  3,727 → 4,190 vs 3,738, but daemon CPU/GiB rose 9.4% and the one original
+  load run fell 4,837 → 3,645. The [short CPU control](../docs/benchmarks/stream-vmess-control.csv)
+  had paired median upload gains of 3.7% / 8.6% and CPU changes of −3.5% /
+  −1.4%. Treat CPU and original-load throughput as unresolved variability,
+  not savings. Both short controls use `taskset -c 0-7`, `--quick --rounds 9
+  --no-profile --routes VMess` (or `VLESS`), baseline and candidate only.
+  To isolate staging, run `cargo build --release -p mahoro-transport --example
+  vmess_staging` then `taskset -c 6 target/release/examples/vmess_staging`.
+  [Twelve pairs after warm-up](../docs/benchmarks/stream-staging.csv) timed
+  only the socket read and sealing. Compared with copying 65,532 B, the
+  65,460 B vector path saved 10.7% / 15.7% (1 / 16 round-robin streams).
+  It is not an independent end-to-end benchmark.
+
+
 ## Memory per live session (Linux)
 
 ```sh
