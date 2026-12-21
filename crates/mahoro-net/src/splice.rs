@@ -1,9 +1,11 @@
 //! Zero-copy Linux/Android TCP-to-TCP bidirectional relay backed by `splice(2)`.
 
+use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use tokio::io::Interest;
 use tokio::net::TcpStream;
@@ -16,24 +18,76 @@ const SPLICE_CHUNK: usize = 128 * 1024;
 const DOWNLOAD_LOWAT: u32 = 512 * 1024;
 /// Maximum cached idle pipes kept to amortize `pipe2`/`F_SETPIPE_SZ`/`close`.
 const MAX_POOLED_PIPES: usize = 16;
+/// Back off across the entire pool if the kernel still refuses growth on reuse.
+const RESIZE_COOLDOWN: Duration = Duration::from_secs(1);
 
 struct Pipe {
     read: OwnedFd,
     write: OwnedFd,
+    resized: bool,
 }
 
-static PIPE_POOL: Mutex<Vec<Pipe>> = Mutex::new(Vec::new());
+struct PipePool {
+    // Keep full-sized pipes at the back, even if smaller ones finish last.
+    idle: Mutex<VecDeque<Pipe>>,
+    retry_after: Mutex<Option<Instant>>,
+    target_size: libc::c_int,
+}
 
-impl Pipe {
-    fn acquire() -> io::Result<Self> {
-        if let Ok(mut pool) = PIPE_POOL.lock()
-            && let Some(pipe) = pool.pop()
-        {
-            return Ok(pipe);
+static PIPE_POOL: PipePool = PipePool::new(SPLICE_CHUNK as libc::c_int);
+
+impl PipePool {
+    const fn new(target_size: libc::c_int) -> Self {
+        Self {
+            idle: Mutex::new(VecDeque::new()),
+            retry_after: Mutex::new(None),
+            target_size,
         }
-        Self::create()
     }
 
+    fn acquire(&self) -> io::Result<Pipe> {
+        let cached = self.idle.lock().ok().and_then(|mut idle| idle.pop_back());
+        let Some(mut pipe) = cached else {
+            let mut pipe = Pipe::create()?;
+            pipe.resize(self.target_size);
+            return Ok(pipe);
+        };
+
+        // Per-user page pressure may have cleared. Probe outside the idle
+        // lock; other borrowers needn't wait or probe a permanent cap too.
+        if !pipe.resized
+            && let Ok(mut retry_after) = self.retry_after.try_lock()
+            && retry_after.is_none_or(|at| Instant::now() >= at)
+        {
+            pipe.resize(self.target_size);
+            *retry_after = (!pipe.resized).then(|| Instant::now() + RESIZE_COOLDOWN);
+        }
+        Ok(pipe)
+    }
+
+    fn release_empty(&self, pipe: Pipe) {
+        let Ok(mut idle) = self.idle.lock() else {
+            return;
+        };
+        let evicted = if idle.len() == MAX_POOLED_PIPES {
+            if !pipe.resized || idle[0].resized {
+                return;
+            }
+            idle.pop_front()
+        } else {
+            None
+        };
+        if pipe.resized {
+            idle.push_back(pipe);
+        } else {
+            idle.push_front(pipe);
+        }
+        drop(idle);
+        drop(evicted);
+    }
+}
+
+impl Pipe {
     fn create() -> io::Result<Self> {
         let mut fds = [-1i32; 2];
         #[expect(
@@ -50,29 +104,20 @@ impl Pipe {
         )]
         let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
 
-        // Best-effort pipe buffer resize so each splice moves up to SPLICE_CHUNK bytes.
+        Ok(Self {
+            read,
+            write,
+            resized: false,
+        })
+    }
+
+    fn resize(&mut self, target_size: libc::c_int) {
         #[expect(
             unsafe_code,
             reason = "F_SETPIPE_SZ resizes the owned kernel pipe buffer"
         )]
-        let _ = unsafe {
-            libc::fcntl(
-                write.as_raw_fd(),
-                libc::F_SETPIPE_SZ,
-                SPLICE_CHUNK as libc::c_int,
-            )
-        };
-
-        Ok(Self { read, write })
-    }
-
-    /// Returns an empty pipe back to the pool so subsequent connections skip syscalls.
-    fn release_empty(self) {
-        if let Ok(mut pool) = PIPE_POOL.lock()
-            && pool.len() < MAX_POOLED_PIPES
-        {
-            pool.push(self);
-        }
+        let size = unsafe { libc::fcntl(self.write.as_raw_fd(), libc::F_SETPIPE_SZ, target_size) };
+        self.resized = size >= target_size;
     }
 }
 
@@ -146,7 +191,7 @@ where
     // per-direction waker instead of queueing a new waiter on each stall.
     // Idle directions don't borrow a pipe until their first readable event.
     poll_fn(|cx| src.poll_read_ready(cx)).await?;
-    let pipe = Pipe::acquire()?;
+    let pipe = PIPE_POOL.acquire()?;
     let pipe_rd = pipe.read.as_raw_fd();
     let pipe_wr = pipe.write.as_raw_fd();
     let src_fd = src.as_raw_fd();
@@ -158,7 +203,7 @@ where
         }) {
             Ok(0) => {
                 shutdown_write(dst);
-                pipe.release_empty();
+                PIPE_POOL.release_empty(pipe);
                 return Ok(());
             }
             Ok(n) => n,
@@ -167,7 +212,7 @@ where
                 continue;
             }
             Err(e) => {
-                pipe.release_empty();
+                PIPE_POOL.release_empty(pipe);
                 return Err(e);
             }
         };
@@ -268,14 +313,60 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsRawFd;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::Notify;
 
-    use super::splice_bidirectional;
+    use super::{MAX_POOLED_PIPES, Pipe, PipePool, splice_bidirectional};
+
+    #[test]
+    fn full_size_pipes_survive_late_returns_and_a_full_degraded_pool() {
+        // A one-page target works even when the host forbids pipe growth.
+        let pool = PipePool::new(1);
+        let preferred = pool.acquire().unwrap();
+        assert!(preferred.resized);
+        let fd = preferred.read.as_raw_fd();
+        let small = Pipe::create().unwrap();
+        pool.release_empty(preferred);
+        pool.release_empty(small);
+        let preferred = pool.acquire().unwrap();
+        assert_eq!(preferred.read.as_raw_fd(), fd);
+
+        for _ in 1..MAX_POOLED_PIPES {
+            pool.release_empty(Pipe::create().unwrap());
+        }
+        pool.release_empty(preferred);
+        let preferred = pool.acquire().unwrap();
+        assert_eq!(preferred.read.as_raw_fd(), fd);
+    }
+
+    #[test]
+    fn failed_resize_backs_off_across_pipes_then_recovers_on_reuse() {
+        // Linux rejects sizes above 1 GiB before allocating any pages.
+        let mut pool = PipePool::new(libc::c_int::MAX);
+        let first = pool.acquire().unwrap();
+        let second = pool.acquire().unwrap();
+        pool.release_empty(first);
+        pool.release_empty(second);
+        let first = pool.acquire().unwrap();
+        assert!(!first.resized);
+        // Move the deadline instead of relying on elapsed test time.
+        let deadline = pool.retry_after.get_mut().unwrap().as_mut().unwrap();
+        *deadline += Duration::from_secs(3600);
+        pool.target_size = 1;
+        let second = pool.acquire().unwrap();
+        assert!(!second.resized);
+        pool.release_empty(second);
+        *pool.retry_after.get_mut().unwrap() = Some(Instant::now());
+        assert!(pool.acquire().unwrap().resized);
+        pool.release_empty(first);
+        assert!(pool.acquire().unwrap().resized);
+    }
 
     #[tokio::test]
     async fn bidirectional_splice_transfers_large_payload_and_half_closes() {
