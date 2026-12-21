@@ -2703,7 +2703,7 @@ struct CopyDir {
 impl CopyDir {
     fn new(prefix: Vec<u8>) -> Self {
         Self {
-            buf: PooledBuffer::new(FIRST_PAYLOAD_LIMIT),
+            buf: PooledBuffer::new(0),
             prefix,
             prefix_pos: 0,
             pos: 0,
@@ -2769,7 +2769,7 @@ impl CopyDir {
             }
             // Don't reserve two full relay windows for idle or one-way streams.
             // Grow only after forwarding a full initial read, never mid-write.
-            if self.cap == self.buf.len() && self.cap < RELAY_BUF_SIZE {
+            if self.cap != 0 && self.cap == self.buf.len() && self.cap < RELAY_BUF_SIZE {
                 self.buf = PooledBuffer::new(RELAY_BUF_SIZE);
             }
             self.pos = 0;
@@ -2812,7 +2812,11 @@ impl CopyDir {
                 continue;
             }
 
-            // TLS and other framed readers may expose one record at a time.
+            // Borrowed plaintext needs no second window, even for the first read.
+            if self.buf.is_empty() {
+                self.buf = PooledBuffer::new(FIRST_PAYLOAD_LIMIT);
+            }
+            // Framed readers may expose one record at a time.
             // Batch ready bulk records, never wait for another one or split
             // a 16 KiB record just to fill the tail of the relay window.
             loop {
@@ -2889,7 +2893,6 @@ async fn relay_bidirectional(
     let mut down = CopyDir::new(Vec::new());
     let mut up_done = false;
     let mut down_done = false;
-    let mut tls_read_ahead = false;
 
     let copy = std::future::poll_fn(|cx| {
         use std::task::Poll;
@@ -2922,23 +2925,7 @@ async fn relay_bidirectional(
                 };
                 let tls =
                     relay_transport(src.as_mut())?.downcast_mut::<TlsStream<BoxedStream>>()?;
-                let result = poll_buffered_write(cx, tls, tcp);
-                if !tls_read_ahead
-                    && matches!(result, Poll::Ready(Ok(n)) if n >= FIRST_PAYLOAD_LIMIT)
-                {
-                    // Rustls asks for fragments of a TLS record. Use the unused
-                    // bulk copy budget below TLS, not another plaintext window.
-                    tls_read_ahead = true;
-                    let (transport, _) = tls.get_mut();
-                    if transport.as_ref().as_tcp_stream().is_some() {
-                        let raw = std::mem::replace(transport, Box::new(tokio::io::empty()));
-                        *transport = Box::new(tokio::io::BufReader::with_capacity(
-                            RELAY_BUF_SIZE - FIRST_PAYLOAD_LIMIT,
-                            raw,
-                        ));
-                    }
-                }
-                Some(result)
+                Some(poll_buffered_write(cx, tls, tcp))
             });
             tracker.record_download(bytes as i64);
             if let Poll::Ready(res) = result {
