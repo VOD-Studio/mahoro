@@ -114,6 +114,20 @@ pub fn resolve_client_fingerprint(
     DEFAULT_CLIENT_FINGERPRINT.to_owned()
 }
 
+/// Validates the effective fingerprint without initializing a TLS trust store.
+pub fn checked_client_fingerprint(
+    mitm_fingerprint: Option<&str>,
+    global_fingerprint: Option<&str>,
+) -> Result<String, MitmError> {
+    let resolved = resolve_client_fingerprint(mitm_fingerprint, global_fingerprint);
+    if resolved != NONE_CLIENT_FINGERPRINT && !fingerprint::supported(&resolved) {
+        return Err(MitmError::InvalidConfig(format!(
+            "unsupported upstream TLS client-fingerprint {resolved:?}"
+        )));
+    }
+    Ok(resolved)
+}
+
 /// Configuration for [`UpstreamTlsConnector`].
 #[derive(Clone, Debug)]
 pub struct UpstreamTlsConfig {
@@ -246,15 +260,10 @@ impl UpstreamTlsConnector {
     /// Builds a connector from [`UpstreamTlsConfig`], validating the resolved fingerprint
     /// and loading `mahoro_tls::ca::global_trust_roots` merged with any custom CA PEMs.
     pub fn new(config: UpstreamTlsConfig) -> Result<Self, MitmError> {
-        let resolved = resolve_client_fingerprint(
+        let resolved = checked_client_fingerprint(
             config.client_fingerprint.as_deref(),
             config.global_client_fingerprint.as_deref(),
-        );
-        if resolved != NONE_CLIENT_FINGERPRINT && !fingerprint::supported(&resolved) {
-            return Err(MitmError::InvalidConfig(format!(
-                "unsupported upstream TLS client-fingerprint {resolved:?}"
-            )));
-        }
+        )?;
         let roots = Arc::new(global_trust_roots(&config.custom_ca_pems));
         Ok(Self {
             fingerprint: resolved,

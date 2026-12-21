@@ -10,7 +10,7 @@ use mahoro_mitm::BoxFuture;
 use mahoro_mitm::http::Method;
 use mahoro_mitm::interceptor::Interceptor;
 use mahoro_mitm::replay::{DEFAULT_REPLAY_MAX_BODY_SIZE, ReplayEngine, ReplayRequest};
-use mahoro_mitm::upstream::{UpstreamTlsConfig, UpstreamTlsConnector};
+use mahoro_mitm::upstream::{UpstreamTlsConfig, UpstreamTlsConnector, checked_client_fingerprint};
 pub use mahoro_script::interceptor::{
     HttpScriptSpec, ScriptInterceptor, ScriptKind, ScriptMetricsSnapshot,
 };
@@ -230,7 +230,7 @@ impl ResolvedScript {
 #[derive(Debug)]
 pub struct ScriptManager {
     interceptor: Option<Arc<ScriptInterceptor>>,
-    scheduler: Arc<ScriptScheduler>,
+    scheduler: Option<Box<ScriptScheduler>>,
     store: Option<Arc<CacheScriptStore>>,
 }
 
@@ -244,6 +244,19 @@ impl ScriptManager {
         scripts: Vec<ResolvedScript>,
     ) -> Result<Self, String> {
         let store = cache.map(|c| Arc::new(CacheScriptStore::new(c)));
+        // The controller exposes the persistent store even without scripts.
+        if scripts.is_empty() {
+            checked_client_fingerprint(
+                Some(&raw.mitm.client_fingerprint),
+                Some(&raw.global_client_fingerprint),
+            )
+            .map_err(|error| error.to_string())?;
+            return Ok(Self {
+                store,
+                interceptor: None,
+                scheduler: None,
+            });
+        }
         let http_client = Arc::new(TunnelScriptHttpClient::from_config(raw, tunnel)?);
         let services = ScriptHostServices {
             store: store
@@ -329,13 +342,13 @@ impl ScriptManager {
                 .map_err(|e| format!("scripts: {e}"))?,
             ))
         };
-        let scheduler = Arc::new(
-            ScriptScheduler::new(
-                runtime as Arc<dyn mahoro_script::ScriptRuntime>,
-                sched_specs,
-            )
-            .map_err(|e| format!("scripts: {e}"))?,
-        );
+        let scheduler = if sched_specs.is_empty() {
+            None
+        } else {
+            Some(Box::new(
+                ScriptScheduler::new(runtime, sched_specs).map_err(|e| format!("scripts: {e}"))?,
+            ))
+        };
 
         Ok(Self {
             interceptor,
@@ -358,24 +371,37 @@ impl ScriptManager {
         self.store.clone()
     }
 
+    /// Whether this manager has any cron or lifecycle scripts.
+    #[must_use]
+    pub fn has_scheduled_scripts(&self) -> bool {
+        self.scheduler.is_some()
+    }
+
     /// Starts background cron tasks on the active Tokio runtime.
     pub fn start(&self) {
-        self.scheduler.start();
+        if let Some(scheduler) = &self.scheduler {
+            scheduler.start();
+        }
     }
 
     /// Cancels all background cron tasks immediately.
     pub fn shutdown(&self) {
-        self.scheduler.shutdown();
+        if let Some(scheduler) = &self.scheduler {
+            scheduler.shutdown();
+        }
     }
 
     /// Dispatches all enabled lifecycle `event` scripts matching `event`.
     pub async fn trigger_event(&self, event: LifecycleEvent) -> usize {
-        self.scheduler.trigger_event(event).await
+        match &self.scheduler {
+            Some(scheduler) => scheduler.trigger_event(event).await,
+            None => 0,
+        }
     }
 
     /// Runs a named `cron` or `event` script immediately on demand.
     pub async fn run_script_now(&self, name: &str) -> Option<ManualRunResult> {
-        self.scheduler.run_script_now(name).await
+        self.scheduler.as_ref()?.run_script_now(name).await
     }
 
     /// Returns telemetry snapshots for all HTTP, cron, and event scripts.
@@ -385,7 +411,9 @@ impl ScriptManager {
             .interceptor
             .as_ref()
             .map_or_else(Vec::new, |i| i.summaries());
-        out.extend(self.scheduler.summaries());
+        if let Some(scheduler) = &self.scheduler {
+            out.extend(scheduler.summaries());
+        }
         out
     }
 
@@ -396,7 +424,7 @@ impl ScriptManager {
         {
             return Some(snap);
         }
-        self.scheduler.set_enabled(name, enabled)
+        self.scheduler.as_ref()?.set_enabled(name, enabled)
     }
 
     /// Toggles enabled state for every script contributed by `module`.

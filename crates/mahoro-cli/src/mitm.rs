@@ -715,7 +715,9 @@ impl MitmSlot {
                 prev.shutdown();
             }
             tunnel.set_script_manager(script_manager.clone());
-            if let Some(mgr) = script_manager {
+            if let Some(mgr) = script_manager
+                && mgr.has_scheduled_scripts()
+            {
                 mgr.start();
                 let event = if is_reload {
                     LifecycleEvent::ConfigReloaded
@@ -812,6 +814,34 @@ mod tests {
 
         slot.update(home.path(), &RawMitm::default()).await.unwrap();
         assert!(slot.store().is_none());
+    }
+
+    #[cfg(feature = "mitm-script")]
+    #[tokio::test]
+    async fn store_survives_without_scripts_and_invalid_fingerprints_still_fail() {
+        use mahoro_core::script::ScriptStore;
+
+        let home = tempfile::tempdir().unwrap();
+        let cache = Arc::new(CacheStore::open(home.path().join("mahoro-cache.redb")).unwrap());
+        let mut cfg = mahoro_core::config::parse_and_validate_at(b"{}", home.path()).unwrap();
+        let tunnel = Tunnel::from_raw_config(&cfg.raw, Some(cache.clone())).unwrap();
+        let mut slot = MitmSlot::default();
+        slot.configure_tunnel(home.path(), &cfg, Some(cache.clone()), &tunnel, false)
+            .await
+            .unwrap();
+        let mgr = tunnel.script_manager().unwrap();
+        assert!(mgr.store().unwrap().write("key", "payload"));
+        assert_eq!(
+            cache.get_script_store("key").unwrap().as_deref(),
+            Some("payload")
+        );
+        assert!(mgr.run_script_now("missing").await.is_none());
+        assert!(mgr.set_enabled("missing", true).is_none());
+        assert!(mgr.summaries().is_empty());
+
+        cfg.raw.global_client_fingerprint = "unsupported-browser".into();
+        let err = ScriptManager::new(&cfg.raw, &tunnel, Some(cache), Vec::new()).unwrap_err();
+        assert!(err.contains("unsupported-browser"), "{err}");
     }
 
     #[cfg(feature = "mitm-script")]
