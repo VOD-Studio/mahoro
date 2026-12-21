@@ -263,6 +263,7 @@ pub struct RawConfig {
     pub tuic_server: RawTuicServer,
     pub iptables: RawIpTables,
     pub experimental: RawExperimental,
+    pub memory_watchdog: crate::pressure::Settings,
     pub profile: RawProfile,
     pub traffic_ledger: crate::cache::ledger::Settings,
     pub geox_url: RawGeoXUrl,
@@ -351,6 +352,7 @@ impl Default for RawConfig {
             tuic_server: RawTuicServer::default(),
             iptables: RawIpTables::default(),
             experimental: RawExperimental::default(),
+            memory_watchdog: Default::default(),
             profile: RawProfile::default(),
             traffic_ledger: Default::default(),
             geox_url: RawGeoXUrl::default(),
@@ -1314,6 +1316,9 @@ pub(crate) fn parse_with_home(
 ) -> Result<ValidatedConfig, ConfigError> {
     let mut raw = unmarshal_raw_config(buf)?;
     stage(ParseStage::Start)?;
+    raw.memory_watchdog.validate()?;
+    raw.logbook.validate()?;
+    raw.traffic_ledger.validate()?;
     let (adapters, proxy_groups) = validate_proxies(&mut raw, home)?;
     stage(ParseStage::Proxies(&raw, &proxy_groups))?;
     let ListenerConfig {

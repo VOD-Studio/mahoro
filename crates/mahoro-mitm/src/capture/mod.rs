@@ -722,12 +722,15 @@ struct TrackedEntry {
 struct StoreInner {
     entries: VecDeque<TrackedEntry>,
     memory_bytes: usize,
+    max_memory: usize,
 }
 
 /// Thread-safe, dual-bounded FIFO ring buffer for captured HTTP/HTTPS/WebSocket traffic.
 pub struct CaptureStore {
     config: CaptureConfig,
     recording: AtomicBool,
+    pressure_paused: AtomicBool,
+    pressure_skips: AtomicU64,
     next_id: AtomicU64,
     evicted_count: AtomicU64,
     inner: Mutex<StoreInner>,
@@ -759,13 +762,19 @@ impl CaptureStore {
             .filter(|h| !h.is_empty())
             .collect();
         let recording = config.recording;
+        let max_memory = config.max_memory;
         let (events_tx, _) = broadcast::channel(DEFAULT_CAPTURE_BROADCAST_CAPACITY);
         Self {
             config,
             recording: AtomicBool::new(recording),
+            pressure_paused: AtomicBool::new(false),
+            pressure_skips: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
             evicted_count: AtomicU64::new(0),
-            inner: Mutex::new(StoreInner::default()),
+            inner: Mutex::new(StoreInner {
+                max_memory,
+                ..StoreInner::default()
+            }),
             events_tx,
         }
     }
@@ -779,7 +788,26 @@ impl CaptureStore {
     /// Returns `true` when new transactions are actively recorded.
     #[must_use]
     pub fn is_recording(&self) -> bool {
-        self.recording.load(Ordering::Acquire)
+        self.recording.load(Ordering::Acquire) && !self.pressure_paused.load(Ordering::Acquire)
+    }
+
+    /// Change the effective ceiling without overriding the operator's
+    /// recording switch. Returns estimated payload and metadata bytes freed.
+    pub fn set_memory_budget(&self, bytes: usize, pause: bool) -> usize {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.pressure_paused.store(pause, Ordering::Release);
+        inner.max_memory = bytes.min(self.config.max_memory);
+        let before = inner.memory_bytes;
+        self.evict_if_needed(&mut inner);
+        before - inner.memory_bytes
+    }
+
+    /// Number of recording decisions skipped before constructing a new entry.
+    pub fn pressure_skips(&self) -> u64 {
+        self.pressure_skips.load(Ordering::Relaxed)
     }
 
     /// Pauses (`false`) or resumes (`true`) recording without disturbing existing entries.
@@ -798,14 +826,17 @@ impl CaptureStore {
         port: u16,
         is_tls: bool,
     ) -> bool {
-        if !self.is_recording() {
+        if !self.recording.load(Ordering::Acquire) || (!is_tls && !self.config.include_plaintext) {
             return false;
         }
-        if !is_tls && !self.config.include_plaintext {
+        if let Some(matcher) = &self.config.hostname_matcher
+            && !matcher.matches_target(host, dst_ip, port)
+        {
             return false;
         }
-        if let Some(matcher) = &self.config.hostname_matcher {
-            return matcher.matches_target(host, dst_ip, port);
+        if self.pressure_paused.load(Ordering::Acquire) {
+            self.pressure_skips.fetch_add(1, Ordering::Relaxed);
+            return false;
         }
         true
     }
@@ -832,7 +863,7 @@ impl CaptureStore {
             memory_bytes: inner.memory_bytes,
             evicted_count: self.evicted_count.load(Ordering::Relaxed),
             max_entries: self.config.max_entries,
-            max_memory: self.config.max_memory,
+            max_memory: inner.max_memory,
             max_body_size: self.config.max_body_size,
             max_ws_frames: self.config.max_ws_frames,
         }
@@ -863,22 +894,23 @@ impl CaptureStore {
         };
 
         let mut mem_bytes = entry.estimated_memory_bytes();
-        // If a single entry exceeds `max_memory`, shed stored body/frame bytes so the
-        // hard memory ceiling is never violated.
-        if mem_bytes > self.config.max_memory {
-            shed_entry_payloads(&mut entry);
-            mem_bytes = entry.estimated_memory_bytes();
-            if mem_bytes > self.config.max_memory {
-                self.evicted_count.fetch_add(1, Ordering::Relaxed);
-                return None;
-            }
-        }
-
         {
             let mut inner = self
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Linearize admission and budget changes under the same lock.
+            if !self.is_recording() {
+                return None;
+            }
+            if mem_bytes > inner.max_memory {
+                shed_entry_payloads(&mut entry);
+                mem_bytes = entry.estimated_memory_bytes();
+                if mem_bytes > inner.max_memory {
+                    self.evicted_count.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+            }
             inner.entries.push_back(TrackedEntry { entry, mem_bytes });
             inner.memory_bytes = inner.memory_bytes.saturating_add(mem_bytes);
             self.evict_if_needed(&mut inner);
@@ -903,6 +935,7 @@ impl CaptureStore {
                 return false;
             };
 
+            let max_memory = inner.max_memory;
             let old_mem = inner.entries[pos].mem_bytes;
             let entry = &mut inner.entries[pos].entry;
             f(entry);
@@ -916,7 +949,7 @@ impl CaptureStore {
                 self.config.max_ws_frame_bytes,
             );
             let mut new_mem = entry.estimated_memory_bytes();
-            if new_mem > self.config.max_memory {
+            if new_mem > max_memory {
                 shed_entry_payloads(entry);
                 new_mem = entry.estimated_memory_bytes();
             }
@@ -1056,8 +1089,7 @@ impl CaptureStore {
     }
 
     fn evict_if_needed(&self, inner: &mut StoreInner) {
-        while inner.entries.len() > self.config.max_entries
-            || inner.memory_bytes > self.config.max_memory
+        while inner.entries.len() > self.config.max_entries || inner.memory_bytes > inner.max_memory
         {
             let Some(oldest) = inner.entries.pop_front() else {
                 inner.memory_bytes = 0;

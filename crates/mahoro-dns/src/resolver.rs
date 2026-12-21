@@ -2818,6 +2818,41 @@ fn extract_ips_and_ttl(msg: &Message, record_type: RecordType) -> (Vec<IpAddr>, 
     (ips, min_ttl)
 }
 
+impl DnsResolver {
+    fn local_response_caches(&self) -> impl Iterator<Item = Arc<WireCache>> + '_ {
+        std::iter::once(self.bootstrap.cache.clone()).chain(
+            std::iter::once(self)
+                .chain(self.outbound_resolvers())
+                .filter(|resolver| !resolver.implicit_system)
+                .map(|resolver| resolver.primary().cache.clone()),
+        )
+    }
+
+    /// Aggregate entry limit of the per-resolver caches.
+    pub fn response_cache_budget(&self) -> usize {
+        self.local_response_caches()
+            .fold(0, |total, cache| total.saturating_add(cache.budget()))
+    }
+
+    /// Rebudget only this resolver's wire caches, never shared system DNS,
+    /// in-flight requests, reverse mappings, Hosts or live FakeIP leases.
+    /// Returns the total effective entry budget and number of slots released.
+    pub fn trim_response_caches(
+        &self,
+        divisor: NonZeroUsize,
+        pause_background: bool,
+    ) -> (usize, usize) {
+        self.local_response_caches()
+            .fold((0usize, 0usize), |(budget, removed), cache| {
+                let (capacity, evicted) = cache.trim(divisor, pause_background);
+                (
+                    budget.saturating_add(capacity),
+                    removed.saturating_add(evicted),
+                )
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io;

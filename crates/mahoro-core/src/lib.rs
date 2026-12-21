@@ -15,6 +15,7 @@ pub mod inner;
 pub mod logging;
 #[cfg(feature = "mitm")]
 pub mod mitm;
+pub mod pressure;
 pub mod process;
 pub mod proxy_provider;
 mod resource;

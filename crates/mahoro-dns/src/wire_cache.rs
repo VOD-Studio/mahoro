@@ -174,6 +174,9 @@ impl Entries {
 #[derive(Debug)]
 struct State {
     entries: Entries,
+    configured_capacity: NonZeroUsize,
+    effective_capacity: NonZeroUsize,
+    pause_background: bool,
     pending: HashMap<Query, InFlight>,
     #[cfg(feature = "embed")]
     forwarding: HashMap<Query, std::sync::Weak<ForwardingFlight>>,
@@ -225,6 +228,9 @@ impl WireCache {
     pub(crate) fn new(capacity: usize, algorithm: CacheAlgorithm) -> Self {
         let capacity = NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::new(4096).unwrap());
         Self(Mutex::new(State {
+            configured_capacity: capacity,
+            effective_capacity: capacity,
+            pause_background: false,
             entries: match algorithm {
                 CacheAlgorithm::Lru => Entries::Lru(LruCache::new(capacity)),
                 CacheAlgorithm::Arc => Entries::Arc(Box::new(ArcCache::new(capacity))),
@@ -233,6 +239,35 @@ impl WireCache {
             #[cfg(feature = "embed")]
             forwarding: HashMap::new(),
         }))
+    }
+
+    pub(crate) fn budget(&self) -> usize {
+        self.0
+            .lock()
+            .expect("DNS cache lock")
+            .effective_capacity
+            .get()
+    }
+
+    /// Retire stale responses and enforce a fraction of the configured size
+    /// without invalidating singleflight channels or changing cache policy.
+    pub(crate) fn trim(&self, divisor: NonZeroUsize, pause_background: bool) -> (usize, usize) {
+        let mut state = self.0.lock().expect("DNS cache lock");
+        let capacity = NonZeroUsize::new(state.configured_capacity.get().div_ceil(divisor.get()))
+            .expect("nonempty DNS cache");
+        state.pause_background = pause_background;
+        state.effective_capacity = capacity;
+        let now = Instant::now();
+        let removed = match &mut state.entries {
+            Entries::Lru(cache) => {
+                let before = cache.len();
+                cache.retain(|_, entry| now < entry.expires);
+                cache.resize(capacity);
+                before - cache.len()
+            }
+            Entries::Arc(cache) => cache.trim(capacity, |entry| now < entry.expires),
+        };
+        (capacity.get(), removed)
     }
 
     pub(crate) fn clear(&self) {
@@ -362,10 +397,15 @@ impl WireCache {
         }
         let (answer, mut pending) = {
             let mut state = self.0.lock().expect("DNS cache lock");
+            // Under critical pressure a stale hit becomes a normal foreground
+            // miss. Do not serve stale answers forever with refresh disabled.
+            let pause_background = state.pause_background;
+            let now = Instant::now();
             let answer = match state
                 .entries
                 .get(query)
-                .map(|entry| entry.answer(Instant::now()))
+                .filter(|entry| !pause_background || now < entry.expires)
+                .map(|entry| entry.answer(now))
             {
                 Some((answer, false)) => return Ok((answer, true)),
                 stale => stale.map(|(answer, _)| answer),
@@ -439,6 +479,7 @@ impl WireCache {
         may_retry: bool,
     ) -> Option<(PendingSender, PendingQuery)> {
         let mut state = self.0.lock().expect("DNS cache lock");
+        let may_retry = may_retry && !state.pause_background;
         let pending = state.pending.get_mut(key)?;
         if !pending.query.same_channel(request) {
             return None;
@@ -464,6 +505,78 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+
+    #[tokio::test]
+    async fn pressure_drops_expired_answers_before_shrinking_and_preserves_waiters() {
+        let cache = Arc::new(WireCache::new(2, CacheAlgorithm::Lru));
+        let hot = Query::query(Name::from_ascii("hot.test.").unwrap(), RecordType::A);
+        let cold = Query::query(Name::from_ascii("cold.test.").unwrap(), RecordType::A);
+        let fetch = || async {
+            let mut answer = Message::query();
+            answer.metadata.response_code = ResponseCode::ServFail;
+            Ok(answer)
+        };
+        cache.exchange(&hot, fetch).await.unwrap();
+        cache.exchange(&cold, fetch).await.unwrap();
+        {
+            let mut state = cache.0.lock().unwrap();
+            let Entries::Lru(entries) = &mut state.entries else {
+                unreachable!()
+            };
+            entries.get_mut(&cold).unwrap().expires = Instant::now();
+        }
+        let (release, wait) = oneshot::channel();
+        let stale = cache
+            .exchange(&cold, || async move {
+                wait.await.unwrap();
+                Ok(Message::query())
+            })
+            .await
+            .unwrap();
+        assert!(stale.1);
+        assert_eq!(cache.trim(NonZeroUsize::new(2).unwrap(), true), (1, 1));
+        assert!(cache.exchange(&hot, fetch).await.unwrap().1);
+        let mut waiter = std::pin::pin!(cache.exchange(&cold, || async {
+            panic!("a pending refresh must still be shared")
+        }));
+        tokio::select! {
+            biased;
+            _ = &mut waiter => panic!("joined request completed before the refresh"),
+            _ = std::future::ready(()) => {}
+        }
+        release.send(()).unwrap();
+        assert!(!waiter.await.unwrap().1);
+    }
+
+    #[tokio::test]
+    async fn pressure_keeps_hot_answers_and_restores_the_configured_capacity() {
+        for algorithm in [CacheAlgorithm::Lru, CacheAlgorithm::Arc] {
+            let cache = Arc::new(WireCache::new(4, algorithm));
+            let key = |n| {
+                Query::query(
+                    Name::from_ascii(format!("{n}.test.")).unwrap(),
+                    RecordType::A,
+                )
+            };
+            let fetch = || async {
+                let mut answer = Message::query();
+                answer.metadata.response_code = ResponseCode::ServFail;
+                Ok(answer)
+            };
+            for n in 0..4 {
+                cache.exchange(&key(n), fetch).await.unwrap();
+            }
+            assert!(cache.exchange(&key(0), fetch).await.unwrap().1);
+            assert_eq!(cache.trim(NonZeroUsize::new(4).unwrap(), true), (1, 3));
+            assert!(cache.exchange(&key(0), fetch).await.unwrap().1);
+            assert!(!cache.exchange(&key(3), fetch).await.unwrap().1);
+            assert_eq!(cache.trim(NonZeroUsize::MIN, false), (4, 0));
+            for n in 0..4 {
+                cache.exchange(&key(n), fetch).await.unwrap();
+            }
+            assert!(cache.exchange(&key(0), fetch).await.unwrap().1);
+        }
+    }
 
     #[tokio::test]
     async fn default_resolver_caches_are_independent_and_share_one_stale_refresh() {

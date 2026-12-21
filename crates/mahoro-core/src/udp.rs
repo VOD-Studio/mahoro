@@ -245,7 +245,7 @@ impl Tunnel {
         let destination = outbound.destination;
         let direct_ip_preference = outbound.direct_ip_preference;
         metadata.remote_dst = outbound.remote_destination;
-        let tracker = UdpTracker(self.stats().track(NewTrackerParams {
+        let tracker = UdpTracker(self.track_route(NewTrackerParams {
             metadata,
             chains: outbound.chain,
             provider_chains: outbound.provider_chain,

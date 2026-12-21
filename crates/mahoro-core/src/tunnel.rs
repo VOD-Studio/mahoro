@@ -185,6 +185,7 @@ pub struct Tunnel {
     notes: Option<Arc<notes::Store>>,
     udp_dispatcher: OnceLock<Arc<UdpDispatcher>>,
     forwarding: OnceLock<Arc<ForwardingStatus>>,
+    watchdog: OnceLock<Arc<crate::pressure::Watchdog>>,
     enrollment_routes: HashMap<String, (String, [u8; 32])>,
     #[cfg(feature = "mitm")]
     mitm: RwLock<Option<Arc<crate::mitm::MitmRuntime>>>,
@@ -222,6 +223,9 @@ impl RuntimeUpdate {
     pub fn apply(self) {
         let tunnel = self.tunnel;
         tunnel.resolver.apply_runtime_update(self.dns);
+        if let Some(watchdog) = tunnel.watchdog() {
+            watchdog.reapply();
+        }
         tunnel.resolver.set_ipv6(self.ipv6);
         tunnel.resolver.set_bootstrap_ipv6(self.bootstrap_ipv6);
         tunnel.resolver.set_tcp_concurrent(self.tcp_concurrent);
@@ -390,6 +394,7 @@ impl Tunnel {
             notes: None,
             udp_dispatcher: OnceLock::new(),
             forwarding: OnceLock::new(),
+            watchdog: OnceLock::new(),
             enrollment_routes: HashMap::new(),
             #[cfg(feature = "mitm")]
             mitm: RwLock::new(None),
@@ -944,6 +949,9 @@ impl Tunnel {
                         break;
                     };
                     if changed || provider.recently_used(interval) {
+                        let Ok(_permit) = tunnel.background_permit().await else {
+                            break;
+                        };
                         provider
                             .automatic_health_check(&tunnel.dial_context())
                             .await;
@@ -979,6 +987,9 @@ impl Tunnel {
             loop {
                 tokio::time::sleep(delay).await;
                 let (Some(tunnel), Some(provider)) = (tunnel.upgrade(), provider.upgrade()) else {
+                    break;
+                };
+                let Ok(_permit) = tunnel.background_permit().await else {
                     break;
                 };
                 let force = std::mem::take(&mut stale_cache);
@@ -1730,6 +1741,77 @@ impl Tunnel {
         (matched, adapter, lookup)
     }
 
+    pub fn attach_logbook(&self, book: Arc<crate::cache::logbook::Logbook>) {
+        self.stats().set_logbook(Some(book.clone()));
+        self.resolver
+            .observe_upstream(&(book as Arc<dyn mahoro_dns::resolver::UpstreamStatus>));
+    }
+
+    /// Arm only after the last fallible activation step, never during `-t`.
+    pub fn start_watchdog(self: &Arc<Self>, settings: &crate::pressure::Settings) {
+        if settings.enable {
+            self.watchdog.get_or_init(|| {
+                let stats = self.stats().clone();
+                crate::pressure::Watchdog::start_with_observer(self, settings, move |event| {
+                    use crate::cache::logbook::Kind;
+                    use crate::pressure::Level;
+                    if let Some(book) = stats.logbook() {
+                        book.record(match event.to {
+                            Level::Normal => Kind::MemoryNormal,
+                            Level::Elevated => Kind::MemoryElevated,
+                            Level::High => Kind::MemoryHigh,
+                            Level::Critical => Kind::MemoryCritical,
+                        });
+                    }
+                })
+            });
+        }
+    }
+
+    pub fn watchdog(&self) -> Option<&Arc<crate::pressure::Watchdog>> {
+        self.watchdog.get()
+    }
+
+    async fn background_permit(
+        &self,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, tokio::sync::AcquireError> {
+        match self.watchdog() {
+            Some(watchdog) => watchdog.admit_background().await,
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn track_route(
+        &self,
+        params: NewTrackerParams,
+    ) -> Arc<crate::stats::ConnectionTracker> {
+        if params.chains.len() > 1
+            && let Some(book) = self.stats().logbook()
+        {
+            use crate::cache::logbook::Kind;
+            book.outcome(true, Kind::GroupOutage, Kind::GroupRecovered);
+            for pair in params.chains.windows(2) {
+                book.selected(&pair[1], &pair[0], false);
+            }
+        }
+        self.stats().track_via(params, |route| {
+            let leaf = route.chains.first()?;
+            if let Some(provider) = route
+                .provider_chains
+                .first()
+                .and_then(|name| self.proxy_providers.get(name))
+            {
+                return provider
+                    .snapshot()
+                    .proxies
+                    .iter()
+                    .find(|p| p.name() == leaf)
+                    .cloned();
+            }
+            self.get_proxy(leaf)
+        })
+    }
+
     pub(crate) fn hosts_dial_target(&self, metadata: &mut Metadata) -> Option<Metadata> {
         if !metadata.host.is_empty()
             && let Some(destination) = self.resolver.host_override(&metadata.host)
@@ -1951,7 +2033,7 @@ impl Tunnel {
             metadata.remote_dst = ip.to_string();
         }
 
-        let tracker = self.stats().track(NewTrackerParams {
+        let tracker = self.track_route(NewTrackerParams {
             metadata,
             chains: dial.chain,
             provider_chains: dial.provider_chain,
@@ -2091,6 +2173,9 @@ impl Tunnel {
             .capture
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = store;
+        if let Some(watchdog) = self.watchdog() {
+            watchdog.reapply();
+        }
     }
 
     /// Returns a cloned handle to the active bounded traffic [`CaptureStore`], if enabled.

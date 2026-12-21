@@ -43,6 +43,28 @@ impl<K: Eq + Hash, V> ArcCache<K, V> {
         self.frequent_history.clear();
     }
 
+    /// Drop stale values before evicting live entries. Ghost keys and unfilled
+    /// history hits are optional; removing them also restores the ARC bounds
+    /// when reducing capacity without constructing a second cache.
+    pub fn trim(&mut self, capacity: NonZeroUsize, keep: impl Fn(&V) -> bool) -> usize {
+        let before = self.recent.len() + self.frequent.len();
+        self.recent.retain(|_, value| keep(value));
+        self.frequent
+            .retain(|_, value| value.as_ref().is_some_and(&keep));
+        self.recent_history.clear();
+        self.frequent_history.clear();
+        self.capacity = capacity.get();
+        self.recent_target = self.recent_target.min(self.capacity);
+        while self.recent.len() + self.frequent.len() > self.capacity {
+            if self.recent.len() > self.recent_target {
+                self.recent.pop_lru();
+            } else {
+                self.frequent.pop_lru();
+            }
+        }
+        before - self.recent.len() - self.frequent.len()
+    }
+
     pub fn get(&mut self, key: &K) -> Option<&V> {
         if let Some((key, value)) = self.recent.pop_entry(key) {
             self.frequent.put(key, Some(value));
