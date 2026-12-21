@@ -77,6 +77,7 @@ const ROOT_KEYS: &[&str] = &[
     "capture",
     "scripts",
     "modules",
+    "connection-trace",
     "clash-for-android",
 ];
 
@@ -333,6 +334,16 @@ const MODULE_KEYS: &[&str] = &[
     "format",
 ];
 
+const CONNECTION_TRACE_KEYS: &[&str] = &[
+    "enable",
+    "max-events-per-flow",
+    "max-bytes-per-flow",
+    "max-flows",
+    "max-total-bytes",
+    "retention-ttl-ms",
+    "max-active-lifetime-ms",
+];
+
 const PROXY_PROVIDER_KEYS: &[&str] = &[
     "type",
     "path",
@@ -564,6 +575,13 @@ fn check_root_section(key: &str, value: &YamlNode, findings: &mut Vec<Finding>) 
         "map-local" => check_seq_of_maps("map-local", value, MAP_LOCAL_KEYS, findings),
         "scripts" => check_seq_of_maps("scripts", value, SCRIPT_KEYS, findings),
         "modules" => check_seq_of_maps("modules", value, MODULE_KEYS, findings),
+        "connection-trace" => check_exact_map(
+            "connection-trace",
+            value,
+            CONNECTION_TRACE_KEYS,
+            |_| None,
+            findings,
+        ),
         "proxy-providers" => check_proxy_providers(value, findings),
         "rule-providers" => check_rule_providers(value, findings),
         "proxy-groups" => check_proxy_groups(value, findings),
@@ -1301,6 +1319,17 @@ fn misplaced_root_target(key: &str) -> Option<&'static str> {
         "custom-certificates" | "custom-certifactes" | "certificate" | "private-key" | "ech-key"
     ) {
         return Some("tls");
+    }
+    if matches!(
+        key,
+        "max-events-per-flow"
+            | "max-bytes-per-flow"
+            | "max-flows"
+            | "max-total-bytes"
+            | "retention-ttl-ms"
+            | "max-active-lifetime-ms"
+    ) {
+        return Some("connection-trace");
     }
     None
 }

@@ -538,3 +538,88 @@ rules:
         report.findings
     );
 }
+
+#[test]
+fn connection_trace_schema_accepts_valid_options_and_flags_invalid_subkeys() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let valid_yaml = br#"
+connection-trace:
+  enable: true
+  max-events-per-flow: 64
+  max-bytes-per-flow: 16384
+  max-flows: 256
+  max-total-bytes: 4194304
+  retention-ttl-ms: 60000
+  max-active-lifetime-ms: 3600000
+rules:
+  - MATCH,DIRECT
+"#;
+    let valid_report = lint_bytes(valid_yaml, &LintOptions::with_home(dir.path()));
+    assert_eq!(
+        valid_report.summary.errors, 0,
+        "{:#?}",
+        valid_report.findings
+    );
+    assert_eq!(
+        valid_report.summary.warnings, 0,
+        "{:#?}",
+        valid_report.findings
+    );
+
+    let invalid_yaml = br#"
+max-flows: 128
+connection-trace:
+  enable: true
+  max-flow: 64
+  bogus-trace-option: 1
+rules:
+  - MATCH,DIRECT
+"#;
+    let invalid_report = lint_bytes(invalid_yaml, &LintOptions::with_home(dir.path()));
+    assert_eq!(
+        invalid_report.summary.errors, 0,
+        "{:#?}",
+        invalid_report.findings
+    );
+
+    let misplaced = invalid_report
+        .findings
+        .iter()
+        .find(|f| f.code == "config.misplaced-option" && f.path == "max-flows")
+        .unwrap_or_else(|| {
+            panic!(
+                "expected misplaced-option at max-flows; got: {:#?}",
+                invalid_report.findings
+            )
+        });
+    assert!(
+        misplaced.explanation.contains("connection-trace.max-flows"),
+        "expected connection-trace.max-flows hint: {}",
+        misplaced.explanation
+    );
+
+    let typo = invalid_report
+        .findings
+        .iter()
+        .find(|f| f.code == "config.unknown-option" && f.path == "connection-trace.max-flow")
+        .unwrap_or_else(|| {
+            panic!(
+                "expected unknown-option at connection-trace.max-flow; got: {:#?}",
+                invalid_report.findings
+            )
+        });
+    assert!(
+        typo.explanation.contains("max-flows"),
+        "expected suggestion for max-flows: {}",
+        typo.explanation
+    );
+
+    assert!(
+        invalid_report.findings.iter().any(|f| {
+            f.code == "config.unknown-option" && f.path == "connection-trace.bogus-trace-option"
+        }),
+        "expected unknown-option at connection-trace.bogus-trace-option; got: {:#?}",
+        invalid_report.findings
+    );
+}
