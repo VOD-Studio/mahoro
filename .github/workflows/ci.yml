@@ -39,6 +39,8 @@ jobs:
         run: python3 -m compileall -q tests
       - name: Check benchmark regression decisions
         run: python3 tests/parity/test-benchmark-report.py
+      - name: Check recovery scoring
+        run: python3 tests/parity/test-group-faults.py
 
   test:
     name: Test (${{ matrix.label }})
@@ -92,6 +94,9 @@ jobs:
           fi
           python -u tests/version-contract.py \
             "target/debug/mahoro${ext}"
+      - name: Smoke-test isolated group failures
+        if: matrix.label == 'linux-x86_64'
+        run: python3 tests/parity/benchmark-group-faults.py --quick --build target/debug/mahoro
 
   features:
     name: Feature Matrix (${{ matrix.name }})
