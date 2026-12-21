@@ -35,7 +35,7 @@ use alloc::{
 };
 use core::net::{IpAddr, SocketAddr};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 /// The wildcard SSH-user key: matches any requested username.
 const WILDCARD_USER: &str = "*";
@@ -53,7 +53,7 @@ pub struct SshPolicy {
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct SshRule {
     /// If set, the rule no longer matches once `now` is at/after this time.
-    pub rule_expires: Option<DateTime<Utc>>,
+    pub rule_expires: Option<Timestamp>,
     /// Principals; the rule matches a connection if **any** of these match it.
     pub principals: Vec<SshPrincipal>,
     /// Requested-SSH-user → local-user mapping. See module docs for `"*"` / `"="` / empty semantics.
@@ -221,22 +221,19 @@ impl SshPolicy {
 
     /// Evaluate this policy as of a wall-clock time given in **Unix seconds**.
     ///
-    /// Convenience wrapper over [`evaluate`](Self::evaluate) for callers that cannot construct a
-    /// `chrono::DateTime<Utc>` (the workspace pins `chrono` without its `clock` feature, so
-    /// `Utc::now()` is unavailable outside crates that carry chrono). An out-of-range timestamp is
-    /// clamped to the Unix epoch — for rule-expiry that at worst treats a rule as already-expired
-    /// (fail-closed).
+    /// Convenience wrapper over [`evaluate`](Self::evaluate) for callers with Unix seconds.
+    /// An out-of-range timestamp is clamped to the far future to make rules expire fail-closed.
     pub fn evaluate_at_unix(
         &self,
         id: &SshConnIdentity,
         requested_user: &str,
         now_unix_secs: i64,
     ) -> SshDecision {
-        // An out-of-`DateTime`-range timestamp (e.g. the `i64::MAX` a caller uses to signal an
+        // An out-of-`Timestamp`-range timestamp (e.g. the `i64::MAX` a caller uses to signal an
         // unreadable clock) clamps to the far future so time-limited rules look expired — deny,
         // fail-closed. Do NOT clamp to the epoch (`unwrap_or_default`), which would make every
         // future-dated rule look live (fail-open).
-        let now = DateTime::from_timestamp(now_unix_secs, 0).unwrap_or(DateTime::<Utc>::MAX_UTC);
+        let now = Timestamp::from_second(now_unix_secs).unwrap_or(Timestamp::MAX);
         self.evaluate(id, requested_user, now)
     }
 
@@ -249,7 +246,7 @@ impl SshPolicy {
         &self,
         id: &SshConnIdentity,
         requested_user: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> SshDecision {
         let mut failed_on_user = false;
 
@@ -289,7 +286,7 @@ impl SshRule {
         &self,
         id: &SshConnIdentity,
         requested_user: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<SshDecision, RuleSkip> {
         // A rule with no action never matches (Go `errNilAction`).
         let action = self.action.as_ref().ok_or(RuleSkip::NoMatch)?;
@@ -321,7 +318,7 @@ impl SshRule {
         Ok(accept_or_hold(action, local_user, self.accept_env.clone()))
     }
 
-    fn is_expired(&self, now: DateTime<Utc>) -> bool {
+    fn is_expired(&self, now: Timestamp) -> bool {
         match self.rule_expires {
             None => false,
             Some(expiry) => expiry < now,
@@ -521,8 +518,8 @@ mod tests {
         s.parse().unwrap()
     }
 
-    // A fixed "now" for evaluation; chrono's `clock` feature (Utc::now) isn't enabled here.
-    fn now() -> DateTime<Utc> {
+    // A fixed "now" for evaluation.
+    fn now() -> Timestamp {
         "2026-06-05T00:00:00Z".parse().unwrap()
     }
 
@@ -753,7 +750,7 @@ mod tests {
 
     #[test]
     fn expired_rule_is_skipped() {
-        let past = "2000-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let past = "2000-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let pol = SshPolicy {
             rules: vec![SshRule {
                 rule_expires: Some(past),
@@ -766,7 +763,7 @@ mod tests {
 
     #[test]
     fn unexpired_rule_still_matches() {
-        let future = "2999-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let future = "2999-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let pol = SshPolicy {
             rules: vec![SshRule {
                 rule_expires: Some(future),
@@ -781,7 +778,7 @@ mod tests {
     fn evaluate_at_unix_far_future_expires_time_limited_rules() {
         // A broken clock surfaces as i64::MAX seconds; a time-limited rule must then look expired
         // (deny) rather than perpetually-live — fail-closed expiry.
-        let future = "2999-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let future = "2999-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let pol = SshPolicy {
             rules: vec![SshRule {
                 rule_expires: Some(future),

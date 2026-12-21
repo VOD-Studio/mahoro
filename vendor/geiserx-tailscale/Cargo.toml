@@ -255,8 +255,9 @@ package = "geiserx_ts_tka"
 version = "2"
 default-features = false
 
-[dev-dependencies.chrono]
-version = "0.4"
+[dev-dependencies.jiff]
+version = "1.1.1"
+features = ["std", "serde"]
 default-features = false
 
 [dev-dependencies.clap]

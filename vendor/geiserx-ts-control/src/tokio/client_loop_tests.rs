@@ -1786,7 +1786,7 @@ async fn keep_alive_sideband_reaches_its_consumers_with_an_unread_stream() {
         .expect("a control time within the wait")
         .unwrap();
     let sample = client.sideband.control_time.borrow().unwrap();
-    assert_eq!(sample.control.timestamp(), 1_767_323_045);
+    assert_eq!(sample.control.as_second(), 1_767_323_045);
     assert_eq!(sample.epoch, Epoch::initial());
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(
@@ -2138,8 +2138,8 @@ async fn expire_all_nodes_reaches_the_open_poll() {
     let now = crate::tokio::netmap_cache_writer::now();
     let expiry = me.key_expiry().expect("an expiry");
     assert!(
-        now - expiry >= chrono::TimeDelta::minutes(1)
-            && now - expiry < chrono::TimeDelta::minutes(2),
+        now - expiry >= jiff::SignedDuration::from_mins(1)
+            && now - expiry < jiff::SignedDuration::from_mins(2),
         "{expiry} is a minute before {now}"
     );
     assert!(me.key_expired(now));

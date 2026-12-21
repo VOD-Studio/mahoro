@@ -2245,11 +2245,8 @@ impl ClientLoop {
 }
 
 /// Go's zero `time.Time`, 0001-01-01T00:00:00Z.
-pub(super) fn go_zero_time() -> chrono::DateTime<chrono::Utc> {
-    chrono::NaiveDate::from_ymd_opt(1, 1, 1)
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .expect("a valid date")
-        .and_utc()
+pub(super) fn go_zero_time() -> jiff::Timestamp {
+    jiff::Timestamp::constant(-62_135_596_800, 0)
 }
 
 /// How long a non-streaming update or a c2n answer may take before it is given up: Go bounds

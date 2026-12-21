@@ -210,7 +210,7 @@ impl Rig {
         let now = local_now();
         self.time.send_replace(Some(ControlTimeSample {
             epoch: ts_control::Epoch::initial(),
-            control: now + chrono::TimeDelta::seconds(ahead),
+            control: now + jiff::SignedDuration::from_secs(ahead),
             local_at_receive: now,
         }));
         self.tracker.ask(ControlTimeChanged).await.expect("tracker");
@@ -615,7 +615,7 @@ impl Backend {
         &mut self,
         map: &FoldedMap,
         authority: Option<&Arc<Authority>>,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) {
         let ctx = AdmitCtx {
             authority,
@@ -631,7 +631,7 @@ impl Backend {
     fn refilter(
         &mut self,
         authority: Option<&Arc<Authority>>,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> super::Admission {
         let ctx = AdmitCtx {
             authority,
@@ -644,7 +644,7 @@ impl Backend {
     fn readmit(
         &mut self,
         authority: Option<&Arc<Authority>>,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> super::Admission {
         let ctx = AdmitCtx {
             authority,
@@ -655,9 +655,9 @@ impl Backend {
     }
 
     /// Control's clock reads `ahead` seconds more than `now`, as of `now`.
-    fn control_clock(&mut self, now: chrono::DateTime<chrono::Utc>, ahead: i64) {
+    fn control_clock(&mut self, now: jiff::Timestamp, ahead: i64) {
         self.clock
-            .on_control_time(now + chrono::TimeDelta::seconds(ahead), now);
+            .on_control_time(now + jiff::SignedDuration::from_secs(ahead), now);
     }
 
     /// The installed rows and the map held, as a test compares a backend with itself.
@@ -677,7 +677,7 @@ impl Backend {
         &mut self,
         map: &FoldedMap,
         authority: Option<&Arc<Authority>>,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> Option<super::Admission> {
         let ctx = AdmitCtx {
             authority,
@@ -698,7 +698,7 @@ fn endpoint_patch(id: u8, to: &str) -> String {
 fn admitted_twice(
     peers: &[String],
     authority: Option<&Arc<Authority>>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> (Backend, FoldedMap, FoldedMap) {
     let mut backend = Backend::new();
     let first = opening(peers, "");
@@ -718,7 +718,7 @@ fn the_delta_entry_declines_when_untouched_verdicts_could_change() {
     let authority = Arc::new(authority_trusting(&trusted));
     let now = local_now();
     // 2099-01-01T00:00:00Z.
-    let expiry = chrono::DateTime::from_timestamp(4_070_908_800, 0).expect("a time");
+    let expiry = jiff::Timestamp::from_second(4_070_908_800).expect("a time");
     // 3's key expires first: the set is good only until the soonest expiry in it.
     let peers = [
         peer(
@@ -741,7 +741,7 @@ fn the_delta_entry_declines_when_untouched_verdicts_could_change() {
             .delta(
                 &moved,
                 Some(&authority),
-                expiry + chrono::TimeDelta::seconds(1)
+                expiry + jiff::SignedDuration::from_secs(1)
             )
             .is_none(),
         "3's key expired since the set was judged"
@@ -847,7 +847,7 @@ fn the_delta_entry_declines_when_the_clock_steps_back() {
     let now = local_now();
     let (mut backend, _map, moved) = admitted_twice(&peers, None, now);
     // 2020-01-01T00:00:00Z, before 3's key expiry.
-    let before = chrono::DateTime::from_timestamp(1_577_836_800, 0).expect("a time");
+    let before = jiff::Timestamp::from_second(1_577_836_800).expect("a time");
     assert!(
         backend.delta(&moved, None, before).is_none(),
         "the clock stepped back"
@@ -871,8 +871,8 @@ fn the_delta_entry_declines_after_an_admission_below_the_expiry_clock_floor() {
         peer(2, 2, None, ""),
         peer(3, 3, None, r#", "KeyExpiry": "2023-01-10T17:51:04Z""#),
     ];
-    assert_eq!(floor.timestamp(), 1_673_373_066, "2023-01-10T17:51:06Z");
-    let below = floor - chrono::TimeDelta::seconds(1);
+    assert_eq!(floor.as_second(), 1_673_373_066, "2023-01-10T17:51:06Z");
+    let below = floor - jiff::SignedDuration::from_secs(1);
     let (mut backend, _map, moved) = admitted_twice(&peers, None, below);
     assert!(
         backend.delta(&moved, None, floor).is_none(),
@@ -889,22 +889,13 @@ fn the_delta_entry_declines_after_an_admission_below_the_expiry_clock_floor() {
 
 // ---- one test per gate of the delta entry, and per rule that ends its record ---------------------
 
-fn at(secs: i64) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::from_timestamp(secs, 0).expect("a time")
+fn at(secs: i64) -> jiff::Timestamp {
+    jiff::Timestamp::from_second(secs).expect("a time")
 }
 
 /// A `KeyExpiry` member for a peer row.
-fn expiring_at(when: chrono::DateTime<chrono::Utc>) -> String {
-    use chrono::{Datelike as _, Timelike as _};
-    format!(
-        r#", "KeyExpiry": "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z""#,
-        when.year(),
-        when.month(),
-        when.day(),
-        when.hour(),
-        when.minute(),
-        when.second()
-    )
+fn expiring_at(when: jiff::Timestamp) -> String {
+    format!(r#", "KeyExpiry": "{when:.0}""#)
 }
 
 /// 2027-01-15, well past the expiry clock floor.
@@ -1030,11 +1021,11 @@ fn a_whole_admission_below_the_clock_floor_leaves_no_record() {
     let (mut backend, _map, moved) = admitted_twice(
         &[peer(2, 2, None, ""), peer(3, 3, None, "")],
         None,
-        floor - chrono::TimeDelta::seconds(1),
+        floor - jiff::SignedDuration::from_secs(1),
     );
     assert!(
         backend
-            .delta(&moved, None, floor - chrono::TimeDelta::seconds(1))
+            .delta(&moved, None, floor - jiff::SignedDuration::from_secs(1))
             .is_none()
     );
 }
@@ -1068,7 +1059,7 @@ fn the_delta_entry_holds_between_the_pass_and_the_soonest_expiry_and_not_past_it
     );
     assert!(
         backend
-            .delta(&moved, None, expiry - chrono::TimeDelta::seconds(1))
+            .delta(&moved, None, expiry - jiff::SignedDuration::from_secs(1))
             .is_some(),
         "one second before the soonest expiry"
     );

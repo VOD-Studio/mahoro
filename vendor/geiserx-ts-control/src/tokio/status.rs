@@ -8,7 +8,7 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use tokio::sync::{mpsc, watch};
 use url::Url;
 
@@ -432,9 +432,9 @@ pub struct ControlTimeSample {
     /// The epoch the sample was produced under.
     pub epoch: Epoch,
     /// Control's clock.
-    pub control: DateTime<Utc>,
+    pub control: Timestamp,
     /// This host's clock when the frame arrived.
-    pub local_at_receive: DateTime<Utc>,
+    pub local_at_receive: Timestamp,
 }
 
 /// The receiving half of the status stream.

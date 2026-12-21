@@ -10,7 +10,7 @@
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use ts_capabilityversion::CapabilityVersion;
 use ts_keys::{DiscoPublicKey, MachinePublicKey, NodePublicKey};
 
@@ -193,7 +193,7 @@ pub struct Node {
     /// The node key's expiration, or `None` if the key never expires. Go's zero time
     /// (`0001-01-01T00:00:00Z`), which a control server on an older `tailcfg` sends for a node that
     /// does not expire, decodes to `None`, as Go reads it (`KeyExpiry().IsZero()`).
-    pub node_key_expiry: Option<DateTime<Utc>>,
+    pub node_key_expiry: Option<Timestamp>,
 
     /// Whether this node's key is expired (`tailcfg.Node.Expired`).
     ///
@@ -220,7 +220,7 @@ pub struct Node {
     /// When control last saw this node online (`tailcfg.Node.LastSeen`). Per Go, only meaningful
     /// while `online` is not `Some(true)` ("not updated when Online is true"). `None` = unknown /
     /// never online.
-    pub last_seen: Option<DateTime<Utc>>,
+    pub last_seen: Option<Timestamp>,
 
     /// Marshalled TKA node-key signature (`tailcfg.Node.KeySignature`); empty when control sends
     /// none. Verified against a TKA `Authority` at the peer-trust chokepoint WHEN tailnet-lock
@@ -378,7 +378,7 @@ pub struct NodeExtra {
     /// sharer's profile (`NetmapView::user_profiles` with the `async_tokio` feature).
     pub sharer: ts_control_serde::UserId,
     /// Go `Node.Created`.
-    pub created: DateTime<Utc>,
+    pub created: Timestamp,
     /// Go `Node.MachineAuthorized`.
     pub machine_authorized: bool,
     /// Go `Node.Capabilities`, the legacy capability list. A self node's entries are also in
@@ -530,7 +530,7 @@ impl Node {
     /// interactive login). A caller observing `true` should re-register
     /// (`crate::tokio::register`) — supplying `RegisterRequest::old_node_key` (the prior key) and
     /// a fresh `node_key` when rotating the key, or the same key to merely refresh.
-    pub fn key_expired(&self, now: DateTime<Utc>) -> bool {
+    pub fn key_expired(&self, now: Timestamp) -> bool {
         match self.node_key_expiry {
             None => false,
             Some(expiry) => expiry < now,
@@ -539,7 +539,7 @@ impl Node {
 
     /// The instant this node's key expires (`Node.KeyExpiry` in Go), or `None` if it never expires.
     /// A caller can schedule a re-evaluation/re-auth at this time.
-    pub fn key_expiry(&self) -> Option<DateTime<Utc>> {
+    pub fn key_expiry(&self) -> Option<Timestamp> {
         self.node_key_expiry
     }
 
@@ -551,13 +551,15 @@ impl Node {
     }
 
     /// The key-expiry instant as **Unix seconds**, or `None` if the key never expires. Provided for
-    /// callers (e.g. the root crate) that don't depend on `chrono`.
+    /// callers (e.g. the root crate) that don't depend on `jiff`.
     pub fn key_expiry_unix(&self) -> Option<i64> {
-        self.node_key_expiry.map(|t| t.timestamp())
+        // Unix seconds floor pre-epoch instants; Jiff truncates towards zero.
+        self.node_key_expiry
+            .map(|t| t.as_second() - i64::from(t.subsec_nanosecond() < 0))
     }
 
     /// Whether the key has expired as of `now_unix_secs` (Unix seconds). Equivalent to
-    /// [`key_expired`](Self::key_expired) for `chrono`-free callers. A key with no expiry is never
+    /// [`key_expired`](Self::key_expired) for `jiff`-free callers. A key with no expiry is never
     /// expired.
     pub fn key_expired_at_unix(&self, now_unix_secs: i64) -> bool {
         match self.key_expiry_unix() {
@@ -1288,8 +1290,8 @@ const GO_ZERO_TIME_UNIX: i64 = -62_135_596_800;
 /// (`flagExpiredPeers`, `ipn/ipnlocal/expiry.go:104`). Current Go omits the zero value (`omitzero`), but a control
 /// server built on an older `tailcfg` writes it out, and read as a real instant it is two thousand
 /// years in the past.
-fn key_expiry_from_wire(expiry: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
-    expiry.filter(|t| !(t.timestamp() == GO_ZERO_TIME_UNIX && t.timestamp_subsec_nanos() == 0))
+fn key_expiry_from_wire(expiry: Option<Timestamp>) -> Option<Timestamp> {
+    expiry.filter(|t| *t != Timestamp::constant(GO_ZERO_TIME_UNIX, 0))
 }
 
 impl From<&ts_control_serde::Node<'_>> for Node {
@@ -1476,12 +1478,12 @@ pub struct PeerChange {
     /// resync. `Some` of Go's zero time is carried too: it says the key no longer expires, and
     /// [`apply_to`](Self::apply_to) sets the node's expiry to `None` for it, as Go's
     /// `mut.KeyExpiry = *v` stores the zero time (`control/controlclient/map.go:656-657`).
-    pub node_key_expiry: Option<DateTime<Utc>>,
+    pub node_key_expiry: Option<Timestamp>,
     /// If `Some`, the peer's new online status (`PeerChange.Online`). `None` here means "this patch
     /// did not touch online", **not** "offline" — the merge sets [`Node::online`] only when present.
     pub online: Option<bool>,
     /// If `Some`, the peer's new last-seen time (`PeerChange.LastSeen`). Maps to [`Node::last_seen`].
-    pub last_seen: Option<DateTime<Utc>>,
+    pub last_seen: Option<Timestamp>,
 }
 
 impl PeerChange {
@@ -2057,9 +2059,9 @@ pub(crate) mod tests {
 
     #[test]
     fn key_expiry_semantics() {
-        let now: DateTime<Utc> = "2026-06-05T00:00:00Z".parse().unwrap();
-        let past: DateTime<Utc> = "2020-01-01T00:00:00Z".parse().unwrap();
-        let future: DateTime<Utc> = "2099-01-01T00:00:00Z".parse().unwrap();
+        let now: Timestamp = "2026-06-05T00:00:00Z".parse().unwrap();
+        let past: Timestamp = "2020-01-01T00:00:00Z".parse().unwrap();
+        let future: Timestamp = "2099-01-01T00:00:00Z".parse().unwrap();
 
         let mut n = node("h", Some("t.ts.net"));
 
@@ -2079,13 +2081,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn key_expiry_unix_agrees_with_chrono() {
-        // The chrono-free variants (`key_expired_at_unix` / `key_expiry_unix`) must agree with the
-        // chrono variants for the same none/future/past cases (Unix seconds of the same instants).
-        let now: DateTime<Utc> = "2026-06-05T00:00:00Z".parse().unwrap();
-        let past: DateTime<Utc> = "2020-01-01T00:00:00Z".parse().unwrap();
-        let future: DateTime<Utc> = "2099-01-01T00:00:00Z".parse().unwrap();
-        let now_unix = now.timestamp();
+    fn key_expiry_unix_agrees_with_timestamp() {
+        // Unix seconds must agree with the timestamp variants for none/future/past cases.
+        let now: Timestamp = "2026-06-05T00:00:00Z".parse().unwrap();
+        let past: Timestamp = "2020-01-01T00:00:00Z".parse().unwrap();
+        let future: Timestamp = "2099-01-01T00:00:00Z".parse().unwrap();
+        let now_unix = now.as_second();
 
         let mut n = node("h", Some("t.ts.net"));
 
@@ -2095,17 +2096,17 @@ pub(crate) mod tests {
         assert!(!n.key_expired_at_unix(now_unix));
         assert_eq!(n.key_expiry_unix(), None);
 
-        // Future expiry => not yet expired; unix accessor matches the chrono timestamp.
+        // Future expiry => not yet expired; unix accessor matches the timestamp.
         n.node_key_expiry = Some(future);
         assert_eq!(n.key_expired(now), n.key_expired_at_unix(now_unix));
         assert!(!n.key_expired_at_unix(now_unix));
-        assert_eq!(n.key_expiry_unix(), Some(future.timestamp()));
+        assert_eq!(n.key_expiry_unix(), Some(future.as_second()));
 
-        // Past expiry => expired; unix accessor matches the chrono timestamp.
+        // Past expiry => expired; unix accessor matches the timestamp.
         n.node_key_expiry = Some(past);
         assert_eq!(n.key_expired(now), n.key_expired_at_unix(now_unix));
         assert!(n.key_expired_at_unix(now_unix));
-        assert_eq!(n.key_expiry_unix(), Some(past.timestamp()));
+        assert_eq!(n.key_expiry_unix(), Some(past.as_second()));
     }
 
     /// Go's zero time on the wire is "never expires" (`tailcfg.go:404`; Go tests `IsZero()` first,
@@ -2113,7 +2114,7 @@ pub(crate) mod tests {
     /// for every node that does not expire; read as an instant, it made each one expired.
     #[test]
     fn a_go_zero_key_expiry_never_expires() {
-        let now: DateTime<Utc> = "2026-06-05T00:00:00Z".parse().unwrap();
+        let now: Timestamp = "2026-06-05T00:00:00Z".parse().unwrap();
         for zero in [
             r#", "KeyExpiry": "0001-01-01T00:00:00Z""#,
             // The same instant at another offset is still Go's zero time.
@@ -2122,7 +2123,7 @@ pub(crate) mod tests {
             let n = peer_from_wire(zero);
             assert_eq!(n.node_key_expiry, None, "{zero}");
             assert!(!n.key_expired(now), "{zero}");
-            assert!(!n.key_expired_at_unix(now.timestamp()), "{zero}");
+            assert!(!n.key_expired_at_unix(now.as_second()), "{zero}");
             assert_eq!(n, peer_from_wire(""), "{zero} reads as an absent KeyExpiry");
         }
 
@@ -2168,9 +2169,9 @@ pub(crate) mod tests {
     #[test]
     fn key_expiry_boundary_is_not_expired() {
         // A key whose expiry exactly equals `now` is NOT expired: the code uses strict `<`, matching
-        // Go's `Before`. Both the chrono and chrono-free variants must agree at the boundary.
-        let now: DateTime<Utc> = "2026-06-05T00:00:00Z".parse().unwrap();
-        let now_unix = now.timestamp();
+        // Go's `Before`. Both the timestamp and Unix-seconds variants must agree at the boundary.
+        let now: Timestamp = "2026-06-05T00:00:00Z".parse().unwrap();
+        let now_unix = now.as_second();
 
         let mut n = node("h", Some("t.ts.net"));
         n.node_key_expiry = Some(now);

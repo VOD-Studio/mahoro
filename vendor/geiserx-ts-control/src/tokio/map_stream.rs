@@ -189,7 +189,7 @@ pub struct StateUpdate {
     /// stores the local-to-control offset so every node-key expiry comparison is made against
     /// control's clock rather than this host's. Without it a node with a skewed clock either
     /// expires peers early or never notices they expired at all.
-    pub control_time: Option<chrono::DateTime<chrono::Utc>>,
+    pub control_time: Option<jiff::Timestamp>,
     /// The acknowledgement the consumer that installs this update sends once it has
     /// ([`NetmapCacheAck::installed_with_peers`](crate::NetmapCacheAck::installed_with_peers); the
     /// runtime's peer tracker), so the netmap cache is written from the installed netmap (Go writes
@@ -1383,7 +1383,7 @@ mod tests {
             state_update_from_frame(body.as_bytes())
                 .expect("a decodable frame")
                 .control_time
-                .map(|t| t.timestamp())
+                .map(|t| t.as_second())
         };
         assert_eq!(control_time(r#"{"Seq": 1}"#), None);
         assert_eq!(

@@ -3,7 +3,7 @@
 
 use std::{collections::VecDeque, net::IpAddr, path::PathBuf, sync::Arc};
 
-use chrono::Datelike;
+use jiff::tz::Offset;
 use clap::Parser;
 use itertools::Itertools;
 use ratatui::{
@@ -155,7 +155,8 @@ fn render_node<'a>(query: &'a str, node: Option<&'a Node>) -> Text<'a> {
             "node key: ".into(),
             node.node_key.to_span().yellow(),
             " (expires ".into(),
-            if let Some(nk) = &node.node_key_expiry {
+            if let Some(expiry) = node.node_key_expiry {
+                let nk = Offset::UTC.to_datetime(expiry);
                 span!("{}/{}/{}", nk.year(), nk.month(), nk.day())
             } else {
                 "never".red()

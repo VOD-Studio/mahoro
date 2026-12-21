@@ -141,7 +141,7 @@ pub struct StatusNode {
     pub online: Option<bool>,
     /// When control last saw this node online (`ipnstate.PeerStatus.LastSeen`). Per Go, only
     /// meaningful while the node is not currently online. `None` when unknown or never seen.
-    pub last_seen: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_seen: Option<jiff::Timestamp>,
     /// The routes this node accepts traffic for (its own `/32` and `/128`, plus any advertised
     /// subnet routes and possibly the exit-node default route).
     pub allowed_routes: Vec<ipnet::IpNet>,

@@ -58,7 +58,7 @@ use alloc::{
 };
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use tokio::sync::mpsc;
 use ts_control_serde::{NodeId, UserId};
 
@@ -444,7 +444,7 @@ impl NetmapCacheWriter {
     /// installed whatever the aggregate makes of it, as Go installs every frame it decodes; a
     /// refused one only stops the cache. The client's next poll then opens a new map session
     /// (`needs_fresh_session`).
-    pub fn fold(&self, frame: &[u8], now: DateTime<Utc>) -> Option<NetmapCacheAck> {
+    pub fn fold(&self, frame: &[u8], now: Timestamp) -> Option<NetmapCacheAck> {
         let mut st = self.lock();
         let (new_session, grants) = match Arc::make_mut(&mut st.aggregate).apply(frame, now) {
             Ok(FoldOutcome::KeepAlive) => return None,
@@ -876,15 +876,13 @@ impl WriterState {
 
 /// The current time, which a `PeerSeenChange: true` records as the peer's `LastSeen` (Go
 /// `clock.Now()`). A clock before 1970 reads as 1970.
-pub(super) fn now() -> DateTime<Utc> {
+pub(super) fn now() -> Timestamp {
     let since_epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    DateTime::from_timestamp(
-        i64::try_from(since_epoch.as_secs()).unwrap_or(i64::MAX),
-        since_epoch.subsec_nanos(),
-    )
-    .unwrap_or(DateTime::<Utc>::MAX_UTC)
+    Timestamp::UNIX_EPOCH
+        .checked_add(since_epoch)
+        .unwrap_or(Timestamp::MAX)
 }
 
 /// The first part of the cache's netmap that differs from the client's fold after `resp`, or
@@ -1000,8 +998,8 @@ mod tests {
         dir
     }
 
-    fn epoch() -> DateTime<Utc> {
-        DateTime::<Utc>::UNIX_EPOCH
+    fn epoch() -> Timestamp {
+        Timestamp::UNIX_EPOCH
     }
 
     /// One frame as the run loop handles it: the cache folds the raw bytes, the client folds

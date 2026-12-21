@@ -22,7 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
@@ -149,50 +149,6 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-/// Go `time.Time.MarshalJSON` for a UTC time: `RFC3339Nano`, fractional seconds with trailing zeros
-/// removed and no fraction at all on a whole second (`time/format.go`).
-fn go_time_string(t: &DateTime<Utc>) -> String {
-    let mut out = format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-        t.year(),
-        t.month(),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
-    );
-    let nanos = t.nanosecond() % 1_000_000_000;
-    if nanos != 0 {
-        let frac = format!("{nanos:09}");
-        out.push('.');
-        out.push_str(frac.trim_end_matches('0'));
-    }
-    out.push('Z');
-    out
-}
-
-fn serialize_go_time<S>(t: &Option<DateTime<Utc>>, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    match t {
-        Some(t) => serializer.serialize_str(&go_time_string(t)),
-        None => serializer.serialize_none(),
-    }
-}
-
-fn deserialize_go_time<'de, D>(deserializer: D) -> Result<Option<DateTime<Utc>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let Some(s) = Option::<String>::deserialize(deserializer)? else {
-        return Ok(None);
-    };
-    DateTime::parse_from_rfc3339(&s)
-        .map(|t| Some(t.with_timezone(&Utc)))
-        .map_err(serde::de::Error::custom)
-}
-
 /// The bytes Go's `json.NewEncoder(w).Encode(u)` writes for `u` (`health/state.go:59-67`): the
 /// `encoding/json` HTML escapes (`<`, `>`, `&`, U+2028, U+2029 as `\u` escapes) and a trailing
 /// newline. Those characters only ever occur inside JSON strings, so escaping the serialized text
@@ -234,14 +190,8 @@ pub struct UnhealthyState {
     ///
     /// Encoded as Go's `time.Time` JSON (RFC 3339 with trailing fractional zeros trimmed,
     /// `time/format.go` `RFC3339Nano`), so the [`etag`](Self::etag) hash input matches Go's.
-    #[serde(
-        rename = "BrokenSince",
-        default,
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_go_time",
-        deserialize_with = "deserialize_go_time"
-    )]
-    pub broken_since: Option<DateTime<Utc>>,
+    #[serde(rename = "BrokenSince", default, skip_serializing_if = "Option::is_none")]
+    pub broken_since: Option<Timestamp>,
     /// Dynamic arguments for localized formatting (`json:",omitempty"`).
     #[serde(rename = "Args", default, skip_serializing_if = "BTreeMap::is_empty")]
     pub args: Args,
@@ -454,7 +404,7 @@ pub trait HealthClock: Send + Sync + 'static {
     /// Current monotonic instant.
     fn now(&self) -> Instant;
     /// Current UTC wall-clock timestamp.
-    fn wall(&self) -> DateTime<Utc>;
+    fn wall(&self) -> Timestamp;
 }
 
 /// Real system clock used by production [`HealthTracker`] instances.
@@ -466,12 +416,11 @@ impl HealthClock for SystemClock {
         Instant::now()
     }
 
-    fn wall(&self) -> DateTime<Utc> {
+    fn wall(&self) -> Timestamp {
         let d = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
-        DateTime::from_timestamp(d.as_secs() as i64, d.subsec_nanos())
-            .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
+        Timestamp::UNIX_EPOCH.checked_add(d).unwrap_or_default()
     }
 }
 
@@ -479,7 +428,7 @@ impl HealthClock for SystemClock {
 struct WarningState {
     warnable: &'static Warnable,
     broken_since_mono: Instant,
-    broken_since_wall: DateTime<Utc>,
+    broken_since_wall: Timestamp,
     args: Args,
 }
 
@@ -493,7 +442,7 @@ struct TrackerInner {
     in_map_poll: bool,
     /// When the last live map poll ended (`None` if we have never completed a poll yet).
     /// Go `health/health.go:84,724-736,1177`.
-    last_map_poll_ended_at: Option<(Instant, DateTime<Utc>)>,
+    last_map_poll_ended_at: Option<(Instant, Timestamp)>,
     /// Non-blocking control handle attached once `ControlRunner` finishes registration.
     /// Single authoritative source for map-poll liveness and status-consumer-behind state.
     control: Option<ts_control::ControlHandle>,
@@ -525,7 +474,7 @@ impl TrackerInner {
         warnable: &'static Warnable,
         args: Args,
         now_mono: Instant,
-        now_wall: DateTime<Utc>,
+        now_wall: Timestamp,
     ) {
         // Go `health/health.go:416-421`: preserve the earlier `BrokenSince` if already unhealthy.
         let (broken_since_mono, broken_since_wall) = match self.warnables.get(warnable.code) {
@@ -555,7 +504,7 @@ impl TrackerInner {
         &mut self,
         warning: Option<&str>,
         now_mono: Instant,
-        now_wall: DateTime<Utc>,
+        now_wall: Timestamp,
     ) {
         match warning {
             Some(warning) => {
@@ -581,7 +530,7 @@ impl TrackerInner {
         &mut self,
         warning: Option<&str>,
         now_mono: Instant,
-        now_wall: DateTime<Utc>,
+        now_wall: Timestamp,
     ) {
         match warning {
             Some(err) => {
@@ -604,7 +553,7 @@ impl TrackerInner {
         &mut self,
         in_map_poll: bool,
         now_mono: Instant,
-        now_wall: DateTime<Utc>,
+        now_wall: Timestamp,
     ) {
         self.map_poll_tracked = true;
         if in_map_poll {
@@ -622,7 +571,7 @@ impl TrackerInner {
     }
 
     /// Re-evaluate Go's `notInMapPollWarnable` rule (`health/health.go:1177-1182`) at `now`.
-    fn evaluate_not_in_map_poll(&mut self, now_mono: Instant, now_wall: DateTime<Utc>) {
+    fn evaluate_not_in_map_poll(&mut self, now_mono: Instant, now_wall: Timestamp) {
         if !self.map_poll_tracked || self.in_map_poll {
             return;
         }
@@ -637,9 +586,8 @@ impl TrackerInner {
                 // (or >= 10 s so that `ended + 10s + 8m` is the exact visibility threshold).
                 if now_mono.saturating_duration_since(ended_mono) >= NOT_IN_MAP_POLL_GRACE {
                     let trigger_mono = ended_mono + NOT_IN_MAP_POLL_GRACE;
-                    let trigger_wall = TimeDelta::from_std(NOT_IN_MAP_POLL_GRACE)
-                        .ok()
-                        .and_then(|delta| ended_wall.checked_add_signed(delta))
+                    let trigger_wall = ended_wall
+                        .checked_add(NOT_IN_MAP_POLL_GRACE)
                         .unwrap_or(ended_wall);
                     self.set_unhealthy_at(
                         &NOT_IN_MAP_POLL,
@@ -656,7 +604,7 @@ impl TrackerInner {
 
     /// Reconcile map-poll liveness and status-consumer-behind state from the attached
     /// `ControlHandle` (the single authoritative live source).
-    fn sync_control_inner(&mut self, now_mono: Instant, now_wall: DateTime<Utc>) {
+    fn sync_control_inner(&mut self, now_mono: Instant, now_wall: Timestamp) {
         let Some((connected, behind)) = self
             .control
             .as_ref()
@@ -958,18 +906,18 @@ pub(crate) mod test_clock {
         time::{Duration, Instant},
     };
 
-    use chrono::{DateTime, TimeDelta, Utc};
+    use jiff::Timestamp;
 
     use super::HealthClock;
 
     /// Deterministic manual clock for health tests (no sleeps).
     pub(crate) struct ManualClock {
-        state: Mutex<(Instant, DateTime<Utc>)>,
+        state: Mutex<(Instant, Timestamp)>,
     }
 
     impl ManualClock {
         pub(crate) fn new() -> Self {
-            let wall = DateTime::from_timestamp(1_700_000_000, 0).expect("valid fixed timestamp");
+            let wall = Timestamp::from_second(1_700_000_000).expect("valid fixed timestamp");
             Self {
                 state: Mutex::new((Instant::now(), wall)),
             }
@@ -978,7 +926,7 @@ pub(crate) mod test_clock {
         pub(crate) fn advance(&self, delta: Duration) {
             let mut guard = self.state.lock().unwrap();
             guard.0 += delta;
-            guard.1 += TimeDelta::from_std(delta).expect("delta fits in TimeDelta");
+            guard.1 += delta;
         }
     }
 
@@ -987,7 +935,7 @@ pub(crate) mod test_clock {
             self.state.lock().unwrap().0
         }
 
-        fn wall(&self) -> DateTime<Utc> {
+        fn wall(&self) -> Timestamp {
             self.state.lock().unwrap().1
         }
     }
@@ -1328,7 +1276,7 @@ mod tests {
             title: "Device removed".to_string(),
             text: "This device has been removed from the tailnet. Log in again to reconnect."
                 .to_string(),
-            broken_since: DateTime::from_timestamp(1_700_000_010, 120_000_000),
+            broken_since: Some(Timestamp::constant(1_700_000_010, 120_000_000)),
             args: Args::new(),
             depends_on: vec![
                 codes::WANT_RUNNING_FALSE.to_string(),
@@ -1353,7 +1301,7 @@ mod tests {
             severity: Severity::Medium,
             title: "Failed to set system DNS configuration".to_string(),
             text: format!("{DNS_SET_OS_CONFIG_FAILED_PREFIX}a<b & c>d"),
-            broken_since: DateTime::from_timestamp(1_700_000_000, 0),
+            broken_since: Some(Timestamp::constant(1_700_000_000, 0)),
             args: Args::from([(ARG_ERROR.to_string(), "a<b & c>d".to_string())]),
             depends_on: vec![
                 codes::NETWORK_STATUS.to_string(),
@@ -1408,7 +1356,7 @@ mod tests {
         );
     }
 
-    /// Wall-clock addition at `DateTime::<Utc>::MAX_UTC` must not panic when the 10-second
+    /// Wall-clock addition at `Timestamp::MAX` must not panic when the 10-second
     /// `not-in-map-poll` grace elapses.
     #[test]
     fn grace_deadline_wall_clock_max_utc_does_not_panic() {
@@ -1419,8 +1367,8 @@ mod tests {
             fn now(&self) -> Instant {
                 *self.mono.lock().unwrap()
             }
-            fn wall(&self) -> DateTime<Utc> {
-                DateTime::<Utc>::MAX_UTC
+            fn wall(&self) -> Timestamp {
+                Timestamp::MAX
             }
         }
         let clock = Arc::new(MaxUtcClock {

@@ -454,7 +454,7 @@ async fn the_expiry_timers_snapshot_carries_the_stamps() {
     let _clock = test_clock::install(local_now());
     let rig = Rig::start().await;
     let mut soon = node("a", 2, 2);
-    soon.node_key_expiry = Some(local_now() + chrono::TimeDelta::seconds(30));
+    soon.node_key_expiry = Some(local_now() + jiff::SignedDuration::from_secs(30));
     rig.tracker
         .ask(install(Epoch::initial(), true, &[soon]))
         .await
@@ -481,7 +481,7 @@ async fn the_clock_offset_is_shared_with_the_dataplane() {
         let now = local_now();
         Some(ControlTimeSample {
             epoch: Epoch::initial(),
-            control: now + chrono::TimeDelta::seconds(ahead),
+            control: now + jiff::SignedDuration::from_secs(ahead),
             local_at_receive: now,
         })
     };
@@ -491,11 +491,11 @@ async fn the_clock_offset_is_shared_with_the_dataplane() {
         .ask(install(Epoch::initial(), false, &[node("a", 2, 2)]))
         .await
         .unwrap();
-    assert_eq!(*offset.borrow(), chrono::TimeDelta::seconds(120));
+    assert_eq!(*offset.borrow(), jiff::SignedDuration::from_secs(120));
 
     rig.time.send_replace(sample(-120));
     rig.tracker.ask(ControlTimeChanged).await.unwrap();
-    assert_eq!(*offset.borrow(), chrono::TimeDelta::seconds(-120));
+    assert_eq!(*offset.borrow(), jiff::SignedDuration::from_secs(-120));
 
     // Within the manager's own tolerance the offset is zero again.
     rig.time.send_replace(sample(1));
@@ -513,7 +513,7 @@ async fn a_backward_correction_publishes_a_snapshot_for_the_refused_claims() {
         let now = local_now();
         Some(ControlTimeSample {
             epoch: Epoch::initial(),
-            control: now + chrono::TimeDelta::seconds(ahead),
+            control: now + jiff::SignedDuration::from_secs(ahead),
             local_at_receive: now,
         })
     };
@@ -581,7 +581,7 @@ async fn a_backward_step_an_install_consumed_publishes_a_snapshot_too() {
         let now = local_now();
         Some(ControlTimeSample {
             epoch: Epoch::initial(),
-            control: now + chrono::TimeDelta::seconds(ahead),
+            control: now + jiff::SignedDuration::from_secs(ahead),
             local_at_receive: now,
         })
     };

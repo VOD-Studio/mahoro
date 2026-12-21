@@ -26,7 +26,7 @@
 use alloc::{collections::BTreeMap, vec::Vec};
 use core::net::SocketAddr;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use ts_derp::RegionId;
 use ts_keys::NodePublicKey;
 
@@ -48,8 +48,8 @@ pub const FLAG_EXPIRED_PEERS_EPOCH_UNIX: i64 = 1_673_373_066;
 /// # Panics
 /// Never: the constant is a valid Unix second.
 #[must_use]
-pub fn flag_expired_peers_epoch() -> DateTime<Utc> {
-    DateTime::from_timestamp(FLAG_EXPIRED_PEERS_EPOCH_UNIX, 0)
+pub fn flag_expired_peers_epoch() -> Timestamp {
+    Timestamp::from_second(FLAG_EXPIRED_PEERS_EPOCH_UNIX)
         .expect("FLAG_EXPIRED_PEERS_EPOCH_UNIX is a representable timestamp")
 }
 
@@ -128,7 +128,7 @@ pub struct ExpiryManager {
     /// The offset to add to local time to get control's time — Go `clockDelta`, such that
     /// `now() + clock_delta == MapResponse.ControlTime`. Zero until control sends a `ControlTime`
     /// that differs by more than [`MIN_CLOCK_DELTA_SECS`].
-    clock_delta: TimeDelta,
+    clock_delta: SignedDuration,
 }
 
 impl ExpiryManager {
@@ -146,14 +146,14 @@ impl ExpiryManager {
     /// the delta now in effect.
     pub fn on_control_time(
         &mut self,
-        control_time: DateTime<Utc>,
-        local_now: DateTime<Utc>,
-    ) -> TimeDelta {
+        control_time: Timestamp,
+        local_now: Timestamp,
+    ) -> SignedDuration {
         let delta = control_time - local_now;
-        self.clock_delta = if delta.abs() > TimeDelta::seconds(MIN_CLOCK_DELTA_SECS) {
+        self.clock_delta = if delta.abs() > SignedDuration::from_secs(MIN_CLOCK_DELTA_SECS) {
             delta
         } else {
-            TimeDelta::zero()
+            SignedDuration::ZERO
         };
         self.clock_delta
     }
@@ -161,7 +161,7 @@ impl ExpiryManager {
     /// The stored local-to-control clock offset (Go `clockDelta`). Zero when control's clock is
     /// within [`MIN_CLOCK_DELTA_SECS`] of this node's, or before any `ControlTime` has arrived.
     #[must_use]
-    pub fn clock_delta(&self) -> TimeDelta {
+    pub fn clock_delta(&self) -> SignedDuration {
         self.clock_delta
     }
 
@@ -169,14 +169,16 @@ impl ExpiryManager {
     /// stored [`clock_delta`](Self::clock_delta). Every expiry comparison is made against this, not
     /// against the raw local clock.
     #[must_use]
-    pub fn control_now(&self, local_now: DateTime<Utc>) -> DateTime<Utc> {
-        local_now + self.clock_delta
+    pub fn control_now(&self, local_now: Timestamp) -> Timestamp {
+        local_now
+            .saturating_add(self.clock_delta)
+            .expect("a signed duration contains no calendar units")
     }
 
     /// Control's estimated current time, or `None` when it lands before
     /// [`flag_expired_peers_epoch`] — the guard both `flagExpiredPeers` and `nextPeerExpiry` apply
     /// before doing anything at all.
-    fn usable_control_now(&self, local_now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    fn usable_control_now(&self, local_now: Timestamp) -> Option<Timestamp> {
         let control_now = self.control_now(local_now);
         (control_now >= flag_expired_peers_epoch()).then_some(control_now)
     }
@@ -207,7 +209,7 @@ impl ExpiryManager {
     pub fn flag_expired_peer(
         &mut self,
         peer: &Node,
-        local_now: DateTime<Utc>,
+        local_now: Timestamp,
     ) -> Option<FlaggedPeer> {
         self.flag(peer, local_now, true)
     }
@@ -222,7 +224,7 @@ impl ExpiryManager {
     pub fn flag_expired_peer_without_restore(
         &mut self,
         peer: &Node,
-        local_now: DateTime<Utc>,
+        local_now: Timestamp,
     ) -> Option<FlaggedPeer> {
         self.flag(peer, local_now, false)
     }
@@ -230,7 +232,7 @@ impl ExpiryManager {
     fn flag(
         &mut self,
         peer: &Node,
-        local_now: DateTime<Utc>,
+        local_now: Timestamp,
         restore: bool,
     ) -> Option<FlaggedPeer> {
         let control_now = self.usable_control_now(local_now)?;
@@ -301,7 +303,7 @@ impl ExpiryManager {
 
     /// Whether `peer`'s node key is due to be flagged expired at `local_now`.
     #[must_use]
-    pub fn is_expired(&self, peer: &Node, local_now: DateTime<Utc>) -> bool {
+    pub fn is_expired(&self, peer: &Node, local_now: Timestamp) -> bool {
         let Some(control_now) = self.usable_control_now(local_now) else {
             return false;
         };
@@ -317,7 +319,7 @@ impl ExpiryManager {
     /// `continue`s for it, so judging a view this already flagged never restores it. `None` for
     /// every peer when the delta-adjusted clock is before [`flag_expired_peers_epoch`].
     #[must_use]
-    pub fn expired_view(&self, peer: &Node, local_now: DateTime<Utc>) -> Option<Node> {
+    pub fn expired_view(&self, peer: &Node, local_now: Timestamp) -> Option<Node> {
         self.is_expired(peer, local_now).then(|| expire(peer))
     }
 
@@ -338,11 +340,11 @@ impl ExpiryManager {
         &self,
         peers: impl IntoIterator<Item = &'a Node>,
         self_node: Option<&Node>,
-        local_now: DateTime<Utc>,
-    ) -> Option<DateTime<Utc>> {
+        local_now: Timestamp,
+    ) -> Option<Timestamp> {
         let control_now = self.usable_control_now(local_now)?;
 
-        let mut next: Option<DateTime<Utc>> = None;
+        let mut next: Option<Timestamp> = None;
         let mut consider = |node: &Node| {
             let Some(expiry) = node.node_key_expiry else {
                 return; // tagged node: never expires
@@ -369,7 +371,7 @@ impl ExpiryManager {
         if next < local_now {
             // The local clock is ahead of control's: `next` is a real future control-time but a
             // past local time. Push it out so a timer built from it does not fire immediately.
-            return Some(local_now + TimeDelta::seconds(CLOCK_SKEW_EXPIRY_FLOOR_SECS));
+            return Some(local_now + SignedDuration::from_secs(CLOCK_SKEW_EXPIRY_FLOOR_SECS));
         }
         Some(next)
     }
@@ -393,7 +395,7 @@ fn expire(peer: &Node) -> Node {
 mod tests {
     use alloc::{string::ToString, vec, vec::Vec};
 
-    use chrono::{DateTime, TimeDelta, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use ts_keys::NodePublicKey;
 
     use super::{
@@ -405,11 +407,11 @@ mod tests {
     };
 
     /// A well-after-the-epoch "now" so the epoch guard is never the thing under test.
-    fn now() -> DateTime<Utc> {
-        DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+    fn now() -> Timestamp {
+        Timestamp::from_second(1_800_000_000).unwrap()
     }
 
-    fn peer(stable_id: &str, key: u8, expiry: Option<DateTime<Utc>>) -> Node {
+    fn peer(stable_id: &str, key: u8, expiry: Option<Timestamp>) -> Node {
         let mut node = test_node();
         node.stable_id = StableId(stable_id.to_string());
         node.node_key = NodePublicKey::from([key; 32]);
@@ -423,7 +425,7 @@ mod tests {
     fn flags_a_peer_whose_expiry_has_passed() {
         let mut em = ExpiryManager::new();
         let original_key = NodePublicKey::from([7u8; 32]);
-        let p = peer("nOdE1", 7, Some(now() - TimeDelta::hours(1)));
+        let p = peer("nOdE1", 7, Some(now() - SignedDuration::from_hours(1)));
 
         let flagged = em.flag_expired_peer(&p, now()).expect("peer is flagged");
         assert!(
@@ -447,7 +449,7 @@ mod tests {
     #[test]
     fn does_not_reflag_an_already_expired_peer() {
         let mut em = ExpiryManager::new();
-        let p = peer("nOdE1", 7, Some(now() - TimeDelta::hours(1)));
+        let p = peer("nOdE1", 7, Some(now() - SignedDuration::from_hours(1)));
 
         let flagged = em
             .flag_expired_peer(&p, now())
@@ -475,7 +477,7 @@ mod tests {
     #[test]
     fn control_sent_expired_is_left_alone() {
         let mut em = ExpiryManager::new();
-        let mut p = peer("nOdE1", 7, Some(now() - TimeDelta::hours(1)));
+        let mut p = peer("nOdE1", 7, Some(now() - SignedDuration::from_hours(1)));
         p.expired = true;
 
         assert_eq!(em.flag_expired_peer(&p, now()), None);
@@ -490,7 +492,7 @@ mod tests {
 
         assert_eq!(em.flag_expired_peer(&p, now()), None);
         assert_eq!(
-            em.flag_expired_peer(&p, now() + TimeDelta::days(3650)),
+            em.flag_expired_peer(&p, now() + SignedDuration::from_hours(3650 * 24)),
             None
         );
         assert!(!p.expired);
@@ -519,7 +521,7 @@ mod tests {
     #[test]
     fn a_future_expiry_is_not_flagged() {
         let mut em = ExpiryManager::new();
-        let p = peer("nOdE1", 7, Some(now() + TimeDelta::hours(1)));
+        let p = peer("nOdE1", 7, Some(now() + SignedDuration::from_hours(1)));
 
         assert_eq!(em.flag_expired_peer(&p, now()), None);
     }
@@ -530,14 +532,14 @@ mod tests {
     fn extending_the_expiry_restores_the_pristine_key() {
         let mut em = ExpiryManager::new();
         let original_key = NodePublicKey::from([7u8; 32]);
-        let p = peer("nOdE1", 7, Some(now() - TimeDelta::hours(1)));
+        let p = peer("nOdE1", 7, Some(now() - SignedDuration::from_hours(1)));
         let mut p = em
             .flag_expired_peer(&p, now())
             .expect("peer is flagged")
             .peer;
         assert_ne!(p.node_key, original_key);
 
-        p.node_key_expiry = Some(now() + TimeDelta::days(30));
+        p.node_key_expiry = Some(now() + SignedDuration::from_hours(30 * 24));
         let p = em
             .flag_expired_peer(&p, now())
             .expect("peer is un-flagged")
@@ -554,7 +556,7 @@ mod tests {
     #[test]
     fn extending_the_expiry_restores_the_routing_fields() {
         let mut em = ExpiryManager::new();
-        let live = peer("nOdE1", 7, Some(now() - TimeDelta::hours(1)));
+        let live = peer("nOdE1", 7, Some(now() - SignedDuration::from_hours(1)));
         let flagged = em
             .flag_expired_peer(&live, now())
             .expect("peer is flagged")
@@ -565,7 +567,7 @@ mod tests {
         // Control extends the expiry and says nothing else — the shape of a `PeerChange` that
         // carries only `KeyExpiry`.
         let mut extended = flagged;
-        extended.node_key_expiry = Some(now() + TimeDelta::days(30));
+        extended.node_key_expiry = Some(now() + SignedDuration::from_hours(30 * 24));
         let recovered = em
             .flag_expired_peer(&extended, now())
             .expect("peer is un-flagged")
@@ -590,12 +592,12 @@ mod tests {
         for marked_expired in [false, true] {
             let mut em = ExpiryManager::new();
             let flagged = em
-                .flag_expired_peer(&peer("nOdE1", 7, Some(now() - TimeDelta::hours(1))), now())
+                .flag_expired_peer(&peer("nOdE1", 7, Some(now() - SignedDuration::from_hours(1))), now())
                 .expect("peer is flagged")
                 .peer;
             let mut control_row = flagged.clone();
             control_row.expired = marked_expired;
-            control_row.node_key_expiry = Some(now() + TimeDelta::days(30));
+            control_row.node_key_expiry = Some(now() + SignedDuration::from_hours(30 * 24));
             assert_eq!(
                 em.flag_expired_peer_without_restore(&control_row, now()),
                 None,
@@ -603,12 +605,12 @@ mod tests {
             );
             // The memo is gone, so the restoring pass has nothing to restore either.
             let mut rewritten = flagged;
-            rewritten.node_key_expiry = Some(now() + TimeDelta::days(30));
+            rewritten.node_key_expiry = Some(now() + SignedDuration::from_hours(30 * 24));
             assert_eq!(em.flag_expired_peer(&rewritten, now()), None);
         }
 
         let mut em = ExpiryManager::new();
-        let expired = peer("nOdE2", 8, Some(now() - TimeDelta::hours(1)));
+        let expired = peer("nOdE2", 8, Some(now() - SignedDuration::from_hours(1)));
         let flagged = em
             .flag_expired_peer_without_restore(&expired, now())
             .expect("an expired control row is flagged");
@@ -625,7 +627,7 @@ mod tests {
     #[test]
     fn a_restated_route_beats_the_memo() {
         let mut em = ExpiryManager::new();
-        let live = peer("nOdE1", 7, Some(now() - TimeDelta::hours(1)));
+        let live = peer("nOdE1", 7, Some(now() - SignedDuration::from_hours(1)));
         let flagged = em
             .flag_expired_peer(&live, now())
             .expect("peer is flagged")
@@ -634,7 +636,7 @@ mod tests {
         let fresh_endpoint: core::net::SocketAddr = "198.51.100.4:41641".parse().unwrap();
         let fresh_derp = ts_derp::RegionId(core::num::NonZeroU32::new(9).unwrap());
         let mut extended = flagged;
-        extended.node_key_expiry = Some(now() + TimeDelta::days(30));
+        extended.node_key_expiry = Some(now() + SignedDuration::from_hours(30 * 24));
         extended.underlay_addresses = vec![fresh_endpoint];
         extended.derp_region = Some(fresh_derp);
 
@@ -683,34 +685,34 @@ mod tests {
     fn a_vast_backwards_clock_jump_flags_nothing() {
         let mut em = ExpiryManager::new();
         // Control claims it is 2001; the delta drags the adjusted "now" before the epoch.
-        let control_time = DateTime::from_timestamp(1_000_000_000, 0).unwrap();
+        let control_time = Timestamp::from_second(1_000_000_000).unwrap();
         em.on_control_time(control_time, now());
         assert!(em.control_now(now()) < flag_expired_peers_epoch());
 
-        let p = peer("nOdE1", 7, Some(now() - TimeDelta::hours(1)));
+        let p = peer("nOdE1", 7, Some(now() - SignedDuration::from_hours(1)));
         assert_eq!(em.flag_expired_peer(&p, now()), None);
 
-        let future = peer("nOdE2", 8, Some(now() + TimeDelta::hours(1)));
+        let future = peer("nOdE2", 8, Some(now() + SignedDuration::from_hours(1)));
         assert_eq!(em.next_peer_expiry([&future], None, now()), None);
     }
 
     #[test]
     fn a_small_control_time_offset_is_ignored() {
         let mut em = ExpiryManager::new();
-        let delta = em.on_control_time(now() + TimeDelta::seconds(MIN_CLOCK_DELTA_SECS), now());
+        let delta = em.on_control_time(now() + SignedDuration::from_secs(MIN_CLOCK_DELTA_SECS), now());
 
-        assert_eq!(delta, TimeDelta::zero());
+        assert_eq!(delta, SignedDuration::ZERO);
         assert_eq!(em.control_now(now()), now());
     }
 
     #[test]
     fn a_large_control_time_offset_shifts_every_comparison() {
         let mut em = ExpiryManager::new();
-        let skew = TimeDelta::hours(2);
+        let skew = SignedDuration::from_hours(2);
         assert_eq!(em.on_control_time(now() + skew, now()), skew);
 
         // Local time says the key expires in an hour; control's clock says it went an hour ago.
-        let p = peer("nOdE1", 7, Some(now() + TimeDelta::hours(1)));
+        let p = peer("nOdE1", 7, Some(now() + SignedDuration::from_hours(1)));
         let p = em
             .flag_expired_peer(&p, now())
             .expect("expired against control's clock");
@@ -721,19 +723,19 @@ mod tests {
     #[test]
     fn a_corrected_control_time_clears_the_delta() {
         let mut em = ExpiryManager::new();
-        em.on_control_time(now() + TimeDelta::hours(2), now());
-        assert_ne!(em.clock_delta(), TimeDelta::zero());
+        em.on_control_time(now() + SignedDuration::from_hours(2), now());
+        assert_ne!(em.clock_delta(), SignedDuration::ZERO);
 
         em.on_control_time(now(), now());
-        assert_eq!(em.clock_delta(), TimeDelta::zero());
+        assert_eq!(em.clock_delta(), SignedDuration::ZERO);
     }
 
     #[test]
     fn next_peer_expiry_picks_the_soonest_future_expiry() {
         let em = ExpiryManager::new();
-        let soon = now() + TimeDelta::minutes(5);
+        let soon = now() + SignedDuration::from_mins(5);
         let peers: Vec<Node> = vec![
-            peer("a", 1, Some(now() + TimeDelta::hours(4))),
+            peer("a", 1, Some(now() + SignedDuration::from_hours(4))),
             peer("b", 2, Some(soon)),
             peer("c", 3, None),
         ];
@@ -744,10 +746,10 @@ mod tests {
     #[test]
     fn next_peer_expiry_skips_expired_and_past_peers() {
         let em = ExpiryManager::new();
-        let mut flagged = peer("a", 1, Some(now() - TimeDelta::hours(1)));
+        let mut flagged = peer("a", 1, Some(now() - SignedDuration::from_hours(1)));
         flagged.expired = true;
         // Past its expiry but never flagged — Go skips this too rather than returning a past time.
-        let stale = peer("b", 2, Some(now() - TimeDelta::minutes(1)));
+        let stale = peer("b", 2, Some(now() - SignedDuration::from_mins(1)));
 
         assert_eq!(
             em.next_peer_expiry([&flagged, &stale], None, now()),
@@ -759,9 +761,9 @@ mod tests {
     #[test]
     fn next_peer_expiry_folds_in_the_self_node() {
         let em = ExpiryManager::new();
-        let self_expiry = now() + TimeDelta::minutes(2);
+        let self_expiry = now() + SignedDuration::from_mins(2);
         let self_node = peer("self", 9, Some(self_expiry));
-        let p = peer("a", 1, Some(now() + TimeDelta::hours(4)));
+        let p = peer("a", 1, Some(now() + SignedDuration::from_hours(4)));
 
         assert_eq!(
             em.next_peer_expiry([&p], Some(&self_node), now()),
@@ -769,7 +771,7 @@ mod tests {
         );
 
         // An already-passed self expiry is skipped, leaving the peer's.
-        let expired_self = peer("self", 9, Some(now() - TimeDelta::minutes(2)));
+        let expired_self = peer("self", 9, Some(now() - SignedDuration::from_mins(2)));
         assert_eq!(
             em.next_peer_expiry([&p], Some(&expired_self), now()),
             p.node_key_expiry
@@ -783,12 +785,12 @@ mod tests {
         let mut em = ExpiryManager::new();
         // Control is two hours behind us, so an expiry 30 minutes out in control time is 90
         // minutes in our past.
-        em.on_control_time(now() - TimeDelta::hours(2), now());
-        let p = peer("a", 1, Some(now() - TimeDelta::minutes(90)));
+        em.on_control_time(now() - SignedDuration::from_hours(2), now());
+        let p = peer("a", 1, Some(now() - SignedDuration::from_mins(90)));
 
         assert_eq!(
             em.next_peer_expiry([&p], None, now()),
-            Some(now() + TimeDelta::seconds(CLOCK_SKEW_EXPIRY_FLOOR_SECS))
+            Some(now() + SignedDuration::from_secs(CLOCK_SKEW_EXPIRY_FLOOR_SECS))
         );
     }
 
@@ -798,10 +800,10 @@ mod tests {
     #[test]
     fn a_new_stable_id_under_the_same_node_id_does_not_take_the_memo() {
         let mut em = ExpiryManager::new();
-        let a = peer("first", 7, Some(now() - TimeDelta::hours(1)));
+        let a = peer("first", 7, Some(now() - SignedDuration::from_hours(1)));
         let flagged = em.flag_expired_peer(&a, now()).expect("a expires").peer;
 
-        let extended = Some(now() + TimeDelta::hours(1));
+        let extended = Some(now() + SignedDuration::from_hours(1));
         let other = Node {
             stable_id: StableId("second".to_string()),
             node_key_expiry: extended,
@@ -829,14 +831,14 @@ mod tests {
     #[test]
     fn rows_sharing_a_stable_id_keep_separate_memos() {
         let mut em = ExpiryManager::new();
-        let expired_at = Some(now() - TimeDelta::hours(1));
+        let expired_at = Some(now() - SignedDuration::from_hours(1));
         let mut a = peer("shared", 7, expired_at);
         let mut b = peer("shared", 8, expired_at);
         (a.id, b.id) = (1, 2);
         let a_flagged = em.flag_expired_peer(&a, now()).expect("a expires").peer;
         let b_flagged = em.flag_expired_peer(&b, now()).expect("b expires").peer;
 
-        let extended = Some(now() + TimeDelta::hours(1));
+        let extended = Some(now() + SignedDuration::from_hours(1));
         for (flagged, key) in [(a_flagged, 7), (b_flagged, 8)] {
             let flagged = Node {
                 node_key_expiry: extended,

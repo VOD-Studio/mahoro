@@ -187,19 +187,10 @@ fn tls_cert_status(
 }
 
 /// Format a UTC timestamp as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`), matching Go `time.RFC3339`
-/// (`feature/acme/c2n.go:80-81`) without requiring `chrono`'s `alloc`/formatting feature.
+/// (`feature/acme/c2n.go:80-81`).
 #[cfg(feature = "acme")]
-fn format_rfc3339_utc(dt: chrono::DateTime<chrono::Utc>) -> String {
-    use chrono::{Datelike as _, Timelike as _};
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        dt.year(),
-        dt.month(),
-        dt.day(),
-        dt.hour(),
-        dt.minute(),
-        dt.second(),
-    )
+fn format_rfc3339_utc(dt: jiff::Timestamp) -> String {
+    format!("{dt:.0}")
 }
 
 /// Go `Request.FormValue(key)` for a request with no form body: the first value of `key` in the
@@ -547,25 +538,25 @@ mod tests {
     fn tls_cert_status_reports_not_yet_valid_without_valid_or_expired() {
         use std::sync::Arc;
 
-        use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
+        use jiff::{SignedDuration, Timestamp};
 
         use crate::cert_cache::{CertBundle, CertCache, CertClock};
 
         #[derive(Debug)]
-        struct FixedClock(DateTime<Utc>);
+        struct FixedClock(Timestamp);
         impl CertClock for FixedClock {
-            fn now(&self) -> DateTime<Utc> {
+            fn now(&self) -> Timestamp {
                 self.0
             }
         }
 
         let domain = "node.tail1.ts.net";
-        let not_before = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
-        let not_after = not_before + TimeDelta::days(90);
+        let not_before = "2026-06-01T00:00:00Z".parse::<Timestamp>().unwrap();
+        let not_after = not_before + SignedDuration::from_hours(90 * 24);
         let mut params = rcgen::CertificateParams::new(vec![domain.to_string()]).unwrap();
         let epoch = rcgen::date_time_ymd(1970, 1, 1);
-        params.not_before = epoch + std::time::Duration::from_secs(not_before.timestamp() as u64);
-        params.not_after = epoch + std::time::Duration::from_secs(not_after.timestamp() as u64);
+        params.not_before = epoch + std::time::Duration::from_secs(not_before.as_second() as u64);
+        params.not_after = epoch + std::time::Duration::from_secs(not_after.as_second() as u64);
         let key_pair = rcgen::KeyPair::generate().unwrap();
         let cert_chain_pem = params.self_signed(&key_pair).unwrap().pem();
         let key_pem = key_pair.serialize_pem();
@@ -580,7 +571,7 @@ mod tests {
         };
 
         // Clock is 1 hour before `not_before`.
-        let cache = CertCache::with_clock(Arc::new(FixedClock(not_before - TimeDelta::hours(1))));
+        let cache = CertCache::with_clock(Arc::new(FixedClock(not_before - SignedDuration::from_hours(1))));
         cache.insert(domain, bundle).unwrap();
 
         let req = ts_http_util::http1::parse_request(

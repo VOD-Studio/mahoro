@@ -6,6 +6,7 @@ exclude = [
     "vendor/easytier-proto",
     "vendor/geiserx-tailscale",
     "vendor/geiserx-ts-control",
+    "vendor/geiserx-ts-control-serde",
     "vendor/geiserx-ts-derp",
     "vendor/geiserx-ts-http-util",
     "vendor/geiserx-ts-magicsock",
@@ -221,6 +222,7 @@ strip = "symbols"
 # Thread Mahoro underlay dialer, custom trust roots, UDP binder, and WireGuard-only peers through Tailscale.
 geiserx_tailscale = { path = "vendor/geiserx-tailscale" }
 geiserx_ts_control = { path = "vendor/geiserx-ts-control" }
+geiserx_ts_control_serde = { path = "vendor/geiserx-ts-control-serde" }
 geiserx_ts_derp = { path = "vendor/geiserx-ts-derp" }
 geiserx_ts_http_util = { path = "vendor/geiserx-ts-http-util" }
 geiserx_ts_magicsock = { path = "vendor/geiserx-ts-magicsock" }

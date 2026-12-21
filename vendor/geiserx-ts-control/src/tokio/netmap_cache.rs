@@ -399,7 +399,7 @@ impl NetmapCache {
         let frame = self.load().await?;
         let cached = super::netmap_aggregate::NetmapAggregate::from_frame(
             &frame,
-            chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+            jiff::Timestamp::UNIX_EPOCH,
         )
         .ok()?;
         let home = cached.self_home_derp();
@@ -860,7 +860,7 @@ mod tests {
             let Some(update) = state_update_from_frame(body.as_bytes()) else {
                 continue;
             };
-            if let Some(ack) = writer.fold(body.as_bytes(), chrono::DateTime::UNIX_EPOCH) {
+            if let Some(ack) = writer.fold(body.as_bytes(), jiff::Timestamp::UNIX_EPOCH) {
                 ack.installed().await;
             }
             updates.push(update);
@@ -1070,7 +1070,7 @@ mod tests {
         let Some(PeerUpdate::Full(peers)) = replayed.peer_update.as_ref() else {
             panic!("a full peer set, got {:?}", replayed.peer_update);
         };
-        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let now = jiff::Timestamp::from_second(1_800_000_000).unwrap();
         for p in peers {
             assert_eq!(p.node_key_expiry, None, "{}", p.stable_id.0);
             assert!(!p.key_expired(now), "{}", p.stable_id.0);
@@ -1258,7 +1258,7 @@ mod tests {
         poll_one(&body, &cache).await;
         let assembled = super::super::netmap_aggregate::NetmapAggregate::from_frame(
             body.as_bytes(),
-            chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+            jiff::Timestamp::UNIX_EPOCH,
         )
         .expect("a netmap")
         .to_frame_with_home_derp(0)

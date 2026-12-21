@@ -403,7 +403,7 @@ pub struct DataplaneActor {
     /// would install once the tunnel recovers ([`apply_snapshot`]).
     kept: Withdrawal,
     /// Control's clock minus ours, written by the peer tracker ([`Env::clock_offset`]).
-    clock_offset: Arc<tokio::sync::watch::Sender<chrono::TimeDelta>>,
+    clock_offset: Arc<tokio::sync::watch::Sender<jiff::SignedDuration>>,
     /// Working copy of the netmap state the dataplane needs to send a TSMP disco-key advertisement
     /// when a WireGuard session comes up (Go capability version 144). Two independent sources feed
     /// it — the self node (our own tailnet addresses) and the peer set (each peer's destination
@@ -749,7 +749,11 @@ impl DataplaneActor {
             contested,
             self.persistent_keepalive_interval,
             &mut self.withheld,
-            &|| crate::peer_tracker::local_now() + *offset.borrow(),
+            &|| {
+                crate::peer_tracker::local_now()
+                    .saturating_add(*offset.borrow())
+                    .expect("a signed duration contains no calendar units")
+            },
         );
     }
 }
@@ -778,7 +782,7 @@ fn apply_snapshot(
     contested: HashSet<PeerId>,
     persistent_keepalive_interval: Option<std::time::Duration>,
     withheld: &mut Withheld,
-    control_now: &dyn Fn() -> chrono::DateTime<chrono::Utc>,
+    control_now: &dyn Fn() -> jiff::Timestamp,
 ) {
     if msg.withdrawn {
         if kept.snapshot.is_none() {
@@ -853,7 +857,7 @@ pub(crate) fn apply_peer_state(
     self_cap: CapabilityVersion,
     persistent_keepalive_interval: Option<std::time::Duration>,
     withheld: &mut Withheld,
-    control_now: &dyn Fn() -> chrono::DateTime<chrono::Utc>,
+    control_now: &dyn Fn() -> jiff::Timestamp,
 ) {
     let mut now = None;
     let mut refused = HashSet::new();
@@ -1694,8 +1698,8 @@ mod tests {
     }
 
     /// An instant `secs` after a base well above the expiry manager's clock floor.
-    fn at(secs: i64) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::from_timestamp(1_800_000_000 + secs, 0).unwrap()
+    fn at(secs: i64) -> jiff::Timestamp {
+        jiff::Timestamp::from_second(1_800_000_000 + secs).unwrap()
     }
 
     /// A live row under control ID `id` holding key `[key; 32]` that expires `secs` after [`at`]'s base.
@@ -1710,7 +1714,7 @@ mod tests {
         wg: &mut ts_tunnel::Endpoint,
         state: &PeerState,
         withheld: &mut Withheld,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) {
         apply_peer_state(
             wg,
@@ -1772,7 +1776,7 @@ mod tests {
         let floor = ts_control::flag_expired_peers_epoch();
         let mut db = PeerDb::default();
         let mut row = keyed("b", 2, 7);
-        row.node_key_expiry = Some(floor - chrono::TimeDelta::days(30));
+        row.node_key_expiry = Some(floor - jiff::SignedDuration::from_hours(30 * 24));
         let b = db.upsert(&row);
         let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
         let state = snapshot(&db, &[b], &[]);
@@ -1780,7 +1784,7 @@ mod tests {
             &mut wg,
             &state,
             &mut Withheld::default(),
-            floor - chrono::TimeDelta::days(1),
+            floor - jiff::SignedDuration::from_hours(24),
         );
         assert_eq!(tunnel_key(&wg, b), Some(key(7)), "below the floor");
 
@@ -1789,7 +1793,7 @@ mod tests {
             &mut wg,
             &state,
             &mut Withheld::default(),
-            floor + chrono::TimeDelta::days(1),
+            floor + jiff::SignedDuration::from_hours(24),
         );
         assert_eq!(tunnel_key(&wg, b), None, "above it");
     }

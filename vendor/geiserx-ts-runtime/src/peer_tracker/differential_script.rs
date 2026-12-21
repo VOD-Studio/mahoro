@@ -48,29 +48,20 @@ fn real_secs() -> i64 {
 }
 
 /// A time `secs` after the clock now (the test clock if installed), read when a frame is resolved.
-pub(super) fn after(secs: i64) -> chrono::DateTime<chrono::Utc> {
+pub(super) fn after(secs: i64) -> jiff::Timestamp {
     let now = match crate::peer_tracker::test_clock::now() {
-        Some(now) => now.timestamp(),
+        Some(now) => now.as_second(),
         None => real_secs(),
     };
-    chrono::DateTime::from_timestamp(now + secs, 0).expect("a valid time")
+    jiff::Timestamp::from_second(now + secs).expect("a valid time")
 }
 
-fn at(secs: i64) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::from_timestamp(secs, 0).expect("a valid time")
+fn at(secs: i64) -> jiff::Timestamp {
+    jiff::Timestamp::from_second(secs).expect("a valid time")
 }
 
-fn rfc3339(at: chrono::DateTime<chrono::Utc>) -> String {
-    use chrono::{Datelike as _, Timelike as _};
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        at.year(),
-        at.month(),
-        at.day(),
-        at.hour(),
-        at.minute(),
-        at.second()
-    )
+fn rfc3339(at: jiff::Timestamp) -> String {
+    format!("{at:.0}")
 }
 
 /// Replace each `@in:N@` of a frame with the time N seconds after the moment the first frame
@@ -1274,7 +1265,7 @@ pub(super) struct Harness {
     times: HashMap<i64, String>,
     /// The `LastSeen` stamps the fold generated from a `PeerSeenChange`, by control ID: the only
     /// times a transcript prints as `now`. Every other time is one a script supplied.
-    generated: std::collections::HashSet<(i64, chrono::DateTime<chrono::Utc>)>,
+    generated: std::collections::HashSet<(i64, jiff::Timestamp)>,
     /// What the tracker's two cell watchers have sent it.
     acks: Arc<crate::peer_tracker::test_acks::Acks>,
     _tap: ActorRef<Tap>,
@@ -1517,7 +1508,7 @@ impl Harness {
     /// The rows of a snapshot, one token each; a `LastSeen` in `generated` prints as `now`.
     fn rows_with(
         db: &PeerDb,
-        generated: &std::collections::HashSet<(i64, chrono::DateTime<chrono::Utc>)>,
+        generated: &std::collections::HashSet<(i64, jiff::Timestamp)>,
     ) -> Vec<String> {
         let mut rows = db
             .peers()
@@ -1577,7 +1568,11 @@ impl Harness {
                 let seen = match node.last_seen {
                     None => "-".to_string(),
                     Some(t) if generated.contains(&(node.id, t)) => "now".to_string(),
-                    Some(t) => format!("{}.{:09}", t.timestamp(), t.timestamp_subsec_nanos()),
+                    Some(t) => format!(
+                        "{}.{:09}",
+                        t.as_second() - i64::from(t.subsec_nanosecond() < 0),
+                        t.subsec_nanosecond().rem_euclid(1_000_000_000)
+                    ),
                 };
                 let detail = format!(
                     ",on={on},seen={seen},key={},disco={},inactive={},eps={:?},own={}",
@@ -1783,7 +1778,7 @@ impl Harness {
                 self.folded = folded.clone();
                 let ack = if *ack {
                     self.writer
-                        .fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH)
+                        .fold(frame.as_bytes(), jiff::Timestamp::UNIX_EPOCH)
                 } else {
                     None
                 };
@@ -1792,7 +1787,7 @@ impl Harness {
             Step::Replay { frame } => {
                 let frame = &resolve(frame, &mut self.times);
                 self.writer
-                    .fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH)
+                    .fold(frame.as_bytes(), jiff::Timestamp::UNIX_EPOCH)
                     .expect("an acknowledgement")
                     .installed()
                     .await;
@@ -1802,7 +1797,7 @@ impl Harness {
                 let now = after(0);
                 self.write_time(Some(ControlTimeSample {
                     epoch: self.epoch,
-                    control: now + chrono::TimeDelta::seconds(*ahead),
+                    control: now + jiff::SignedDuration::from_secs(*ahead),
                     local_at_receive: now,
                 }))
                 .await;

@@ -560,11 +560,11 @@ impl kameo::Actor for ControlRunner {
                     // The wall clock decides, as the runner's timer does: a sleep that ends early
                     // because the clock stepped back sleeps again.
                     let first =
-                        tokio::time::sleep((*at - local_now()).to_std().unwrap_or_default());
+                        tokio::time::sleep(Duration::try_from(*at - local_now()).unwrap_or_default());
                     let wait = async {
                         first.await;
                         while let Some(left) =
-                            (*at - local_now()).to_std().ok().filter(|d| !d.is_zero())
+                            Duration::try_from(*at - local_now()).ok().filter(|d| !d.is_zero())
                         {
                             tokio::time::sleep(left).await;
                         }
@@ -2002,7 +2002,7 @@ struct Replayed {
     /// The home DERP region the cache recorded and the relay now uses.
     home: Option<ts_derp::RegionId>,
     /// The cached self node and when the self-expiry timer judges it, if the replay found it live.
-    deadline: Option<(Arc<Node>, chrono::DateTime<chrono::Utc>)>,
+    deadline: Option<(Arc<Node>, jiff::Timestamp)>,
     /// The tracker holds a block for the cached self: it was already expired at replay, or
     /// start-up published the block for its deadline while it waited for registration.
     blocked: bool,
@@ -2065,7 +2065,7 @@ async fn replay_netmap_cache(
     let current = self_node.filter(|_| !mismatched);
     let blocked = current
         .as_deref()
-        .is_some_and(|node| node.key_expired_at_unix(now.timestamp()));
+        .is_some_and(|node| node.key_expired_at_unix(now.as_second()));
     let deadline = current.and_then(|node| expiry_deadline(node, now));
     if !publish_map(env, Arc::new(update), install, blocked).await {
         return Replayed::default();
@@ -2916,10 +2916,10 @@ impl ControlRunner {
     /// rotates only once a live map has named the self node: before that the timer judges the
     /// cached self, whose expiry Go never rotates for (`control/controlclient/direct.go:653`, the
     /// expiry is set from a live map at `:1260`).
-    fn judge_self(&mut self, node: &Node, from_map: bool, now: chrono::DateTime<chrono::Utc>) {
+    fn judge_self(&mut self, node: &Node, from_map: bool, now: jiff::Timestamp) {
         let confirmed = from_map || self.self_node.borrow().is_some();
         let action = expiry_action(
-            node.key_expired_at_unix(now.timestamp()),
+            node.key_expired_at_unix(now.as_second()),
             self.params.auth_key.is_some() && confirmed,
             self.params.config.reauth_on_expiry,
             self.tka_authority.borrow().is_some(),
@@ -3017,7 +3017,7 @@ impl ControlRunner {
             // catches a forward wall-clock step past the expiry before the timer's monotonic
             // sleep ends. The verdict is the timer's own, so a removal stays.
             let now = local_now();
-            if node.key_expired_at_unix(now.timestamp()) {
+            if node.key_expired_at_unix(now.as_second()) {
                 let was_blocked = self.backend.blocked();
                 // Keep the pending expiry wake when enforced Tailnet Lock is the only reason
                 // automatic reauth cannot run yet: this map may start a verified disablement
@@ -3162,7 +3162,7 @@ struct SelfExpiryTimer {
     /// Changed by every arming and every cancel, so an earlier arming's wake is stale.
     generation: u64,
     /// The self node to judge and the local instant it is judged at.
-    armed: Option<(Arc<Node>, chrono::DateTime<chrono::Utc>)>,
+    armed: Option<(Arc<Node>, jiff::Timestamp)>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -3171,9 +3171,9 @@ impl SelfExpiryTimer {
     /// named, if anything. Anything armed before is dropped.
     fn arm(
         &mut self,
-        armed: Option<(Arc<Node>, chrono::DateTime<chrono::Utc>)>,
+        armed: Option<(Arc<Node>, jiff::Timestamp)>,
         epoch: Epoch,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
         runner: WeakActorRef<ControlRunner>,
     ) {
         self.cancel();
@@ -3185,13 +3185,13 @@ impl SelfExpiryTimer {
     fn sleep(
         &mut self,
         epoch: Epoch,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
         runner: WeakActorRef<ControlRunner>,
     ) {
         let Some((_, at)) = &self.armed else {
             return;
         };
-        let delay = (*at - now).to_std().unwrap_or(Duration::ZERO);
+        let delay = Duration::try_from(*at - now).unwrap_or_default();
         let generation = self.generation;
         // The sleep starts now, not when the task is first polled.
         let sleep = tokio::time::sleep(delay);
@@ -3224,14 +3224,14 @@ async fn publish_block(env: &crate::Env, epoch: Epoch) {
 /// When to judge `node`'s key, if it is live at `now` and expires: its expiry plus the tracker's slack.
 fn expiry_deadline(
     node: Arc<Node>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Option<(Arc<Node>, chrono::DateTime<chrono::Utc>)> {
-    if node.key_expired_at_unix(now.timestamp()) {
+    now: jiff::Timestamp,
+) -> Option<(Arc<Node>, jiff::Timestamp)> {
+    if node.key_expired_at_unix(now.as_second()) {
         return None;
     }
     // An expiry too far out to add the slack to has no timer.
-    let slack = chrono::TimeDelta::seconds(ts_control::EXPIRY_TIMER_SLACK_SECS);
-    let at = node.node_key_expiry?.checked_add_signed(slack)?;
+    let slack = jiff::SignedDuration::from_secs(ts_control::EXPIRY_TIMER_SLACK_SECS);
+    let at = node.node_key_expiry?.checked_add(slack).ok()?;
     Some((node, at))
 }
 
@@ -4726,7 +4726,7 @@ mod netmap_cache_cold_start_tests {
         }"#
         .replace("SELF_KEY", &self_key.to_string());
         writer
-            .fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH)
+            .fold(frame.as_bytes(), jiff::Timestamp::UNIX_EPOCH)
             .expect("an acknowledgement")
             .installed()
             .await;
@@ -4936,7 +4936,7 @@ mod netmap_cache_cold_start_tests {
         }"#
         .replace("SELF_KEY", &other.to_string());
         writer
-            .fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH)
+            .fold(frame.as_bytes(), jiff::Timestamp::UNIX_EPOCH)
             .expect("an acknowledgement")
             .installed()
             .await;
@@ -5131,15 +5131,8 @@ mod cached_replay_tests {
                 NodeKeySignature::sign_rotation(&b_key, &signer, &pivot).serialize(),
             )
         };
-        let now = chrono::DateTime::from_timestamp(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("after the epoch")
-                .as_secs() as i64,
-            0,
-        )
-        .expect("a valid time");
-        b.node_key_expiry = Some(now - chrono::TimeDelta::hours(1));
+        let now = jiff::Timestamp::now();
+        b.node_key_expiry = Some(now - jiff::SignedDuration::from_hours(1));
 
         let fresh = PeerTracker::admitted_for_test(Some(authority.clone()), {
             let mut live_b = b.clone();
@@ -5580,7 +5573,7 @@ mod cached_replay_tests {
             authority.head().to_base32()
         );
         let ack = writer
-            .fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH)
+            .fold(frame.as_bytes(), jiff::Timestamp::UNIX_EPOCH)
             .expect("an acknowledgement");
 
         // The runner starts enforcing, and the tracker, still without an authority, then
@@ -7650,7 +7643,7 @@ mod forward_control_time_tests {
     use super::*;
 
     fn sample(epoch: Epoch, secs: i64) -> ControlTimeSample {
-        let at = chrono::DateTime::from_timestamp(secs, 0).unwrap();
+        let at = jiff::Timestamp::from_second(secs).unwrap();
         ControlTimeSample {
             epoch,
             control: at,

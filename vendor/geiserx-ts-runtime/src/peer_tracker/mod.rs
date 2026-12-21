@@ -50,20 +50,17 @@ fn disco_key_from_control(key: Option<DiscoPublicKey>) -> Option<DiscoPublicKey>
 
 /// The local wall clock as a UTC timestamp.
 ///
-/// chrono is built without its `clock` feature in this workspace, so derive it from `SystemTime`
-/// the same way the control runner and the ssh-policy paths do. A clock before the Unix epoch
-/// (unrepresentable) falls back to the epoch itself, which the expiry pass then refuses as being
-/// before its hardcoded epoch — fail-safe: flag nothing rather than expire everything.
-pub(crate) fn local_now() -> chrono::DateTime<chrono::Utc> {
+/// A clock before the Unix epoch falls back to the epoch itself, which the expiry pass then
+/// refuses as being before its hardcoded epoch — flag nothing rather than expire everything.
+pub(crate) fn local_now() -> jiff::Timestamp {
     #[cfg(test)]
     if let Some(now) = test_clock::now() {
         return now;
     }
-    std::time::SystemTime::now()
+    let elapsed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|d| chrono::DateTime::from_timestamp(d.as_secs() as i64, d.subsec_nanos()))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    jiff::Timestamp::UNIX_EPOCH.checked_add(elapsed).unwrap_or_default()
 }
 
 /// A wall clock that moves only with tokio's (paused) clock, for the tests whose expectations sit a
@@ -72,22 +69,22 @@ pub(crate) fn local_now() -> chrono::DateTime<chrono::Utc> {
 pub(crate) mod test_clock {
     use std::cell::RefCell;
 
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
 
     thread_local! {
-        static CLOCK: RefCell<Option<(DateTime<Utc>, tokio::time::Instant)>> =
+        static CLOCK: RefCell<Option<(Timestamp, tokio::time::Instant)>> =
             const { RefCell::new(None) };
-        static TICK: RefCell<(chrono::TimeDelta, chrono::TimeDelta)> =
-            const { RefCell::new((chrono::TimeDelta::zero(), chrono::TimeDelta::zero())) };
+        static TICK: RefCell<(jiff::SignedDuration, jiff::SignedDuration)> =
+            const { RefCell::new((jiff::SignedDuration::ZERO, jiff::SignedDuration::ZERO)) };
     }
 
     /// From now on every reading moves the clock on by `step`.
-    pub(crate) fn tick(step: chrono::TimeDelta) {
-        TICK.set((step, chrono::TimeDelta::zero()));
+    pub(crate) fn tick(step: jiff::SignedDuration) {
+        TICK.set((step, jiff::SignedDuration::ZERO));
     }
 
     /// The installed clock's reading: its base plus the tokio time elapsed since it was installed.
-    pub(crate) fn now() -> Option<DateTime<Utc>> {
+    pub(crate) fn now() -> Option<Timestamp> {
         CLOCK.with_borrow(|clock| {
             let (base, start) = (*clock)?;
             let elapsed = tokio::time::Instant::now().saturating_duration_since(start);
@@ -96,7 +93,7 @@ pub(crate) mod test_clock {
                 *total += *step;
                 seen
             });
-            Some(base + chrono::TimeDelta::from_std(elapsed).ok()? + drift)
+            Some(base + elapsed + drift)
         })
     }
 
@@ -104,7 +101,7 @@ pub(crate) mod test_clock {
     pub(crate) struct Guard;
 
     /// Read `base` now, and `base` plus tokio's elapsed time after that, on this thread.
-    pub(crate) fn install(base: DateTime<Utc>) -> Guard {
+    pub(crate) fn install(base: Timestamp) -> Guard {
         CLOCK.set(Some((base, tokio::time::Instant::now())));
         Guard
     }
@@ -1294,7 +1291,7 @@ pub(crate) struct LegacyBits {
     pub(crate) rebuild_without_removal: bool,
     /// Control's clock as the projection carried it. The runner's own projection never has one (its
     /// samples travel in the control-time cell); the cold-start replay's can, from the cached frame.
-    pub(crate) control_time: Option<chrono::DateTime<chrono::Utc>>,
+    pub(crate) control_time: Option<jiff::Timestamp>,
 }
 
 impl LegacyBits {
@@ -1508,7 +1505,7 @@ impl PeerTracker {
         &mut self,
         install: &Install,
         sample: Option<ts_control::ControlTimeSample>,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> Option<(Admission, bool, bool)> {
         let epoch_cell = self.epoch.clone();
         let epoch = epoch_cell.borrow();
@@ -1563,7 +1560,7 @@ impl PeerTracker {
             && !delta.is_zero()
         {
             tracing::debug!(
-                delta_secs = delta.num_seconds(),
+                delta_secs = delta.as_secs(),
                 "control's clock differs from ours; expiry is judged against control's time"
             );
         }
@@ -1631,7 +1628,7 @@ impl PeerTracker {
         &mut self,
         admission: Admission,
         legacy: LegacyBits,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
         slf: &ActorRef<Self>,
         flipped: bool,
     ) {
@@ -1729,7 +1726,7 @@ impl PeerTracker {
     /// Judge the installed map again under the authority now, unless there is none or the
     /// control runner has left its epoch; returns the pass and whether a lock is in force. Not
     /// `async`: it holds the epoch cell's read lock from its check until the map is judged.
-    fn readmit(&mut self, now: chrono::DateTime<chrono::Utc>) -> Option<(Admission, bool)> {
+    fn readmit(&mut self, now: jiff::Timestamp) -> Option<(Admission, bool)> {
         let map_epoch = self.map_epoch?;
         let epoch_cell = self.epoch.clone();
         let epoch = epoch_cell.borrow();
@@ -1755,7 +1752,7 @@ impl PeerTracker {
     /// [`readmit`](Self::readmit) does.
     fn refilter_in_epoch(
         &mut self,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> Option<(Admission, bool)> {
         let map_epoch = self.map_epoch?;
         let epoch_cell = self.epoch.clone();
@@ -1950,7 +1947,7 @@ impl Message<ControlTimeChanged> for PeerTracker {
         };
         self.share_clock_offset();
         tracing::debug!(
-            delta_secs = delta.num_seconds(),
+            delta_secs = delta.as_secs(),
             "control's clock differs from ours; expiry is judged against control's time"
         );
         self.refilter(ctx.actor_ref()).await;
@@ -2256,8 +2253,8 @@ impl PeerTracker {
     /// past shutdown.
     fn arm_expiry_timer(
         &mut self,
-        next: Option<chrono::DateTime<chrono::Utc>>,
-        now: chrono::DateTime<chrono::Utc>,
+        next: Option<jiff::Timestamp>,
+        now: jiff::Timestamp,
         slf: &ActorRef<Self>,
     ) {
         if let Some(timer) = self.expiry_timer.take() {
@@ -2267,10 +2264,10 @@ impl PeerTracker {
             return;
         };
 
-        let delay = (next - now) + chrono::TimeDelta::seconds(ts_control::EXPIRY_TIMER_SLACK_SECS);
+        let delay = (next - now) + jiff::SignedDuration::from_secs(ts_control::EXPIRY_TIMER_SLACK_SECS);
         // `next` is never before `now` (the expiry manager floors it), so the conversion holds; a
         // negative delta would only mean "fire immediately", which is also the safe reading.
-        let delay = delay.to_std().unwrap_or(std::time::Duration::ZERO);
+        let delay = std::time::Duration::try_from(delay).unwrap_or_default();
 
         tracing::debug!(
             delay_secs = delay.as_secs(),
@@ -2378,7 +2375,7 @@ impl PeerTracker {
     fn apply_peer_update(
         &mut self,
         peer_update: &ts_control::PeerUpdate,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> (HashSet<PeerId>, HashSet<PeerId>) {
         let peers = match peer_update {
             ts_control::PeerUpdate::Full(rows) => Self::peer_map(rows),
@@ -2395,7 +2392,7 @@ impl PeerTracker {
         &mut self,
         peers: ts_control::PeerMap,
         self_node: Option<Arc<Node>>,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> Admission {
         let self_node = self_node
             .or_else(|| self.node.map().and_then(|map| map.self_node.clone()))
@@ -2435,7 +2432,7 @@ impl PeerTracker {
     /// the control runner left its epoch, else the ids the pass upserted and deleted.
     fn readmit_candidate(
         &mut self,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> Option<(HashSet<PeerId>, HashSet<PeerId>)> {
         let (admission, _) = self.readmit(now)?;
         self.prune_endpoint_disco();
@@ -2450,7 +2447,7 @@ impl PeerTracker {
     }
 
     /// The expiry pass over the installed rows at `now`, returning the ids it changed.
-    fn reevaluate_expiry(&mut self, now: chrono::DateTime<chrono::Utc>) -> HashSet<PeerId> {
+    fn reevaluate_expiry(&mut self, now: jiff::Timestamp) -> HashSet<PeerId> {
         let authority = self.tka_authority_snapshot();
         let admission = self.node.refilter_expiry_with(
             &AdmitCtx {
@@ -3427,7 +3424,7 @@ pub(crate) mod tka_tests {
         let mut update = ts_control::NetmapFrameDecoder::default()
             .state_update(frame.as_bytes())
             .expect("an update");
-        update.netmap_cache = writer.fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH);
+        update.netmap_cache = writer.fold(frame.as_bytes(), jiff::Timestamp::UNIX_EPOCH);
         update
     }
 
@@ -3542,7 +3539,7 @@ pub(crate) mod tka_tests {
             let mut update = ts_control::NetmapFrameDecoder::default()
                 .state_update(frame)
                 .expect("an update");
-            update.netmap_cache = writer.fold(frame, chrono::DateTime::UNIX_EPOCH);
+            update.netmap_cache = writer.fold(frame, jiff::Timestamp::UNIX_EPOCH);
             tracker
                 .tell(Arc::new(update))
                 .await
@@ -3632,7 +3629,7 @@ pub(crate) mod tka_tests {
             let mut update = ts_control::NetmapFrameDecoder::default()
                 .state_update(frame.as_bytes())
                 .expect("an update");
-            update.netmap_cache = writer.fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH);
+            update.netmap_cache = writer.fold(frame.as_bytes(), jiff::Timestamp::UNIX_EPOCH);
             tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 tracker.ask(Arc::new(update)),
@@ -3687,7 +3684,7 @@ pub(crate) mod tka_tests {
         let mut update = ts_control::NetmapFrameDecoder::default()
             .state_update(frame.as_bytes())
             .expect("an update");
-        update.netmap_cache = writer.fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH);
+        update.netmap_cache = writer.fold(frame.as_bytes(), jiff::Timestamp::UNIX_EPOCH);
 
         let held = writer.hold_io().await;
         tracker
@@ -3857,7 +3854,7 @@ pub(crate) mod tka_tests {
             let mut update = ts_control::NetmapFrameDecoder::default()
                 .state_update(frame.as_bytes())
                 .expect("an update");
-            update.netmap_cache = writer.fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH);
+            update.netmap_cache = writer.fold(frame.as_bytes(), jiff::Timestamp::UNIX_EPOCH);
             tracker
                 .ask(Arc::new(update))
                 .await
@@ -3875,7 +3872,7 @@ pub(crate) mod tka_tests {
         // Folded by the map poll, never installed.
         let _missed = writer.fold(
             br#"{"DNSConfig": {"Domains": ["example.ts.net"]}}"#,
-            chrono::DateTime::UNIX_EPOCH,
+            jiff::Timestamp::UNIX_EPOCH,
         );
         install(&format!(
             r#"{{"TKAInfo": {{"Head": "{}", "Disabled": false}}}}"#,
@@ -3949,7 +3946,7 @@ pub(crate) mod tka_tests {
         let earlier = ts_control::NetmapCacheWriter::new(cache.clone());
         let frame = format!(r#"{{{self_node}, "Peers": [{unsigned_peer}]}}"#);
         earlier
-            .fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH)
+            .fold(frame.as_bytes(), jiff::Timestamp::UNIX_EPOCH)
             .expect("an acknowledgement")
             .installed()
             .await;
@@ -3987,7 +3984,7 @@ pub(crate) mod tka_tests {
         let mut delayed = ts_control::NetmapFrameDecoder::default()
             .state_update(live.as_bytes())
             .expect("an update");
-        delayed.netmap_cache = writer.fold(live.as_bytes(), chrono::DateTime::UNIX_EPOCH);
+        delayed.netmap_cache = writer.fold(live.as_bytes(), jiff::Timestamp::UNIX_EPOCH);
 
         // The verified authority is enforced, and evicts the cached peer.
         crate::control_runner::enforce_tka_authority(Some(&writer), &tka_tx, Arc::new(authority))
@@ -4037,7 +4034,7 @@ pub(crate) mod tka_tests {
             writer
                 .fold(
                     br#"{"Node": {"ID": 9, "StableID": "self", "CapMap": {"cache-network-maps": null}}}"#,
-                    chrono::DateTime::UNIX_EPOCH,
+                    jiff::Timestamp::UNIX_EPOCH,
                 )
                 .expect("an acknowledgement")
                 .installed()
@@ -4185,7 +4182,7 @@ pub(crate) mod tka_tests {
         let mut update = ts_control::NetmapFrameDecoder::default()
             .state_update(frame)
             .expect("an update");
-        update.netmap_cache = writer.fold(frame, chrono::DateTime::UNIX_EPOCH);
+        update.netmap_cache = writer.fold(frame, jiff::Timestamp::UNIX_EPOCH);
         tracker
             .ask(Arc::new(update))
             .await
@@ -4365,7 +4362,7 @@ pub(crate) mod tka_tests {
             NodeKeySignature::sign_rotation(&b_key, &trusted, &pivot).serialize(),
         );
         b.id = 2;
-        b.node_key_expiry = Some(local_now() - chrono::TimeDelta::hours(1));
+        b.node_key_expiry = Some(local_now() - jiff::SignedDuration::from_hours(1));
         assert!(!b.expired, "control did not flag it");
 
         let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), Some(authority()));
@@ -4446,7 +4443,7 @@ pub(crate) mod tka_tests {
         );
         b.id = 3;
         let before = local_now();
-        let expiry = before + chrono::TimeDelta::hours(1);
+        let expiry = before + jiff::SignedDuration::from_hours(1);
         b.node_key_expiry = Some(expiry);
         let map = ts_control::FoldedMap {
             peers: Arc::new(
@@ -4456,7 +4453,7 @@ pub(crate) mod tka_tests {
             ),
             ..Default::default()
         };
-        let after = expiry + chrono::TimeDelta::seconds(1);
+        let after = expiry + jiff::SignedDuration::from_secs(1);
 
         // Through the shim: a DNS-only map after B expired.
         let mut shim = crate::compat::LegacyProjection::default();
@@ -4707,7 +4704,7 @@ pub(crate) mod tka_tests {
             key,
             NodeKeySignature::sign_direct(&key, &k2).serialize(),
         );
-        x.node_key_expiry = Some(local_now() + chrono::TimeDelta::hours(1));
+        x.node_key_expiry = Some(local_now() + jiff::SignedDuration::from_hours(1));
         let (tka_tx, tka_rx) = watch::channel(Some(Arc::new(authority_trusting(&k1))));
         let actor = PeerTracker::spawn((test_env(), tka_rx, watch::channel(None).1, no_logout()));
         let map = ts_control::FoldedMap {
@@ -4745,7 +4742,7 @@ pub(crate) mod tka_tests {
     /// expires.
     pub(crate) fn rotation_with_expiring_successor(
         trusted: &ed25519_dalek::SigningKey,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> (Node, Node) {
         use ts_tka::NodeKeySignature;
         let pivot = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
@@ -4763,7 +4760,7 @@ pub(crate) mod tka_tests {
             NodeKeySignature::sign_rotation(&b_key, trusted, &pivot).serialize(),
         );
         b.id = 3;
-        b.node_key_expiry = Some(now + chrono::TimeDelta::hours(1));
+        b.node_key_expiry = Some(now + jiff::SignedDuration::from_hours(1));
         (a, b)
     }
 
@@ -4818,7 +4815,7 @@ pub(crate) mod tka_tests {
         let held = writer.hold_io().await;
         time_tx.send_replace(Some(ts_control::ControlTimeSample {
             epoch: ts_control::Epoch::initial(),
-            control: now + chrono::TimeDelta::hours(2),
+            control: now + jiff::SignedDuration::from_hours(2),
             local_at_receive: now,
         }));
         tokio::time::timeout(
@@ -4916,7 +4913,7 @@ pub(crate) mod tka_tests {
         epoch_tx.send_replace(next);
         time_tx.send_replace(Some(ts_control::ControlTimeSample {
             epoch: ts_control::Epoch::initial(),
-            control: now + chrono::TimeDelta::hours(2),
+            control: now + jiff::SignedDuration::from_hours(2),
             local_at_receive: now,
         }));
         tracker.ask(ControlTimeChanged).await.unwrap();
@@ -7190,7 +7187,7 @@ mod expiry_tests {
     //! observable through [`StatusNode`], and that the timer catches a peer that expires with **no
     //! netmap in between** — the case the timer exists for.
 
-    use chrono::TimeDelta;
+    use jiff::SignedDuration;
     use kameo::actor::Spawn as _;
 
     use super::{
@@ -7203,7 +7200,7 @@ mod expiry_tests {
     fn expiring_peer(
         stable_id: &str,
         key: u8,
-        expiry: Option<chrono::DateTime<chrono::Utc>>,
+        expiry: Option<jiff::Timestamp>,
     ) -> Node {
         let mut node = peer_node(stable_id, [key; 32], Vec::new());
         node.node_key_expiry = expiry;
@@ -7220,7 +7217,7 @@ mod expiry_tests {
     async fn an_expired_peer_is_flagged_and_kept_not_dropped() {
         let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
         let now = local_now();
-        let peer = expiring_peer("eXpIrEd", 7, Some(now - TimeDelta::hours(1)));
+        let peer = expiring_peer("eXpIrEd", 7, Some(now - SignedDuration::from_hours(1)));
         let pristine_key = peer.node_key;
 
         tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![peer.clone()]), now);
@@ -7262,7 +7259,7 @@ mod expiry_tests {
         tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![tagged.clone()]), now);
         assert!(
             tracker
-                .reevaluate_expiry(now + TimeDelta::days(3650))
+                .reevaluate_expiry(now + SignedDuration::from_hours(3650 * 24))
                 .is_empty(),
             "a node with no expiry never expires, ten years on"
         );
@@ -7284,14 +7281,14 @@ mod expiry_tests {
     async fn a_peer_that_expires_between_netmaps_is_flagged_by_the_timer_pass() {
         let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
         let now = local_now();
-        let peer = expiring_peer("lIvE", 9, Some(now + TimeDelta::hours(1)));
+        let peer = expiring_peer("lIvE", 9, Some(now + SignedDuration::from_hours(1)));
 
         tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![peer.clone()]), now);
         let (_id, stored) = tracker.peer_db().get(&peer.stable_id).expect("installed");
         assert!(!stored.expired, "not expired when control handed it to us");
 
         // No netmap arrives. The clock crosses the peer's expiry.
-        let upserts = tracker.reevaluate_expiry(now + TimeDelta::hours(2));
+        let upserts = tracker.reevaluate_expiry(now + SignedDuration::from_hours(2));
 
         assert_eq!(upserts.len(), 1, "the peer is re-installed, flagged");
         let (_id, stored) = tracker
@@ -7309,10 +7306,10 @@ mod expiry_tests {
     async fn an_already_flagged_peer_is_not_reflagged() {
         let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
         let now = local_now();
-        let peer = expiring_peer("lIvE", 9, Some(now + TimeDelta::hours(1)));
+        let peer = expiring_peer("lIvE", 9, Some(now + SignedDuration::from_hours(1)));
         tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![peer.clone()]), now);
 
-        let later = now + TimeDelta::hours(2);
+        let later = now + SignedDuration::from_hours(2);
         assert_eq!(tracker.reevaluate_expiry(later).len(), 1);
         let after_first = tracker
             .peer_db()
@@ -7353,7 +7350,7 @@ mod expiry_tests {
         // window has to outlast actor start + publish + one ask on a loaded box, hence seconds
         // rather than milliseconds; the test does not wait it out, it only waits for the wall clock
         // to cross it (below).
-        let expiry = local_now() + TimeDelta::seconds(2);
+        let expiry = local_now() + SignedDuration::from_secs(2);
         let peer = expiring_peer("sHoRtLiVeD", 4, Some(expiry));
         live.tell(Arc::new(netmap_with_peers(vec![peer.clone()])))
             .await
@@ -7412,7 +7409,7 @@ mod expiry_tests {
     async fn an_extension_in_a_whole_set_restores_the_peers_routes() {
         let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
         let now = local_now();
-        let peer = expiring_peer("eXtEnDeD", 6, Some(now - TimeDelta::hours(1)));
+        let peer = expiring_peer("eXtEnDeD", 6, Some(now - SignedDuration::from_hours(1)));
 
         tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![peer.clone()]), now);
         assert!(
@@ -7426,7 +7423,7 @@ mod expiry_tests {
         );
 
         let extended = Node {
-            node_key_expiry: Some(now + TimeDelta::days(30)),
+            node_key_expiry: Some(now + SignedDuration::from_hours(30 * 24)),
             ..peer.clone()
         };
         let all: ts_control::PeerMap = Arc::new(
@@ -7480,7 +7477,7 @@ mod expiry_tests {
             crate::peer_tracker::tka_tests::no_logout(),
         ));
 
-        let peer = expiring_peer("eXpIrEd", 7, Some(local_now() - TimeDelta::hours(1)));
+        let peer = expiring_peer("eXpIrEd", 7, Some(local_now() - SignedDuration::from_hours(1)));
 
         // Before any netmap: an immediate `None`, not a queued reply.
         let unknown = tokio::time::timeout(
@@ -7611,7 +7608,7 @@ mod expiry_tests {
 
         let now = local_now();
         // Local time says this expires in an hour.
-        let peer = expiring_peer("sKeWeD", 5, Some(now + TimeDelta::hours(1)));
+        let peer = expiring_peer("sKeWeD", 5, Some(now + SignedDuration::from_hours(1)));
         tracker
             .tell(Arc::new(netmap_with_peers(vec![peer])))
             .await
@@ -7622,7 +7619,7 @@ mod expiry_tests {
         // Control's clock is two hours ahead of ours.
         time_tx.send_replace(Some(ts_control::ControlTimeSample {
             epoch: ts_control::Epoch::initial(),
-            control: now + TimeDelta::hours(2),
+            control: now + SignedDuration::from_hours(2),
             local_at_receive: now,
         }));
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -7652,9 +7649,9 @@ mod expiry_tests {
         assert!(tracker.ask(AllPeers).await.unwrap().is_empty());
 
         let now = local_now();
-        let peer = expiring_peer("sKeWeD", 5, Some(now - TimeDelta::hours(1)));
+        let peer = expiring_peer("sKeWeD", 5, Some(now - SignedDuration::from_hours(1)));
         let mut update = netmap_with_peers(vec![peer]);
-        update.control_time = Some(now - TimeDelta::hours(2));
+        update.control_time = Some(now - SignedDuration::from_hours(2));
         tracker.tell(Arc::new(update)).await.unwrap();
         let peers = await_peer_count(&tracker, 1).await;
         assert!(
@@ -7672,8 +7669,8 @@ mod expiry_tests {
         let (_tka_tx, tka_rx) = watch::channel(None);
         let now = local_now();
         // Control is two hours ahead; the frame arrived ten minutes before it is installed.
-        let arrived = now - TimeDelta::minutes(10);
-        let control = arrived + TimeDelta::hours(2);
+        let arrived = now - SignedDuration::from_mins(10);
+        let control = arrived + SignedDuration::from_hours(2);
         let (_time_tx, time_rx) = watch::channel(Some(ts_control::ControlTimeSample {
             epoch: ts_control::Epoch::initial(),
             control,
@@ -7690,7 +7687,7 @@ mod expiry_tests {
         // By control's clock this key went five minutes ago. With the offset taken at install
         // (an hour and fifty minutes) it would have five minutes left, and with no offset almost
         // two hours.
-        let expiry = now + TimeDelta::hours(2) - TimeDelta::minutes(5);
+        let expiry = now + SignedDuration::from_hours(2) - SignedDuration::from_mins(5);
         let peer = expiring_peer("qUeUeD", 6, Some(expiry));
         let mut update = netmap_with_peers(vec![peer]);
         update.control_time = Some(control);
@@ -7724,9 +7721,9 @@ mod expiry_tests {
         ));
         assert!(tracker.ask(AllPeers).await.unwrap().is_empty());
 
-        let peer = expiring_peer("sTePpEd", 6, Some(now + TimeDelta::hours(1)));
+        let peer = expiring_peer("sTePpEd", 6, Some(now + SignedDuration::from_hours(1)));
         let mut update = netmap_with_peers(vec![peer]);
-        update.control_time = Some(now + TimeDelta::hours(2));
+        update.control_time = Some(now + SignedDuration::from_hours(2));
         tracker.tell(Arc::new(update)).await.unwrap();
         let peers = await_peer_count(&tracker, 1).await;
         assert!(
@@ -7745,7 +7742,7 @@ mod expiry_tests {
         let mut self_only = netmap_with_peers(vec![]);
         self_only.peer_update = None;
         self_only.node = Some(expiring_peer("sElF", 9, None));
-        let kept = expiring_peer("kEpT", 5, Some(now + TimeDelta::hours(1)));
+        let kept = expiring_peer("kEpT", 5, Some(now + SignedDuration::from_hours(1)));
         let mut rebuild = netmap_with_peers(vec![]);
         let mut other = expiring_peer("oThEr", 8, None);
         other.id = 8;
@@ -7776,7 +7773,7 @@ mod expiry_tests {
 
             // Control is two hours ahead. The sample is in the cell, but its change has not been
             // noticed yet: it is written without a notice, so only the install applies it.
-            let control = now + TimeDelta::hours(2);
+            let control = now + SignedDuration::from_hours(2);
             time_tx.send_if_modified(|cell| {
                 *cell = Some(ts_control::ControlTimeSample {
                     epoch: ts_control::Epoch::initial(),
@@ -7805,12 +7802,12 @@ mod expiry_tests {
         let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), None);
         let now = local_now();
         // Local time says this expires in an hour.
-        let peer = expiring_peer("sKeWeD", 5, Some(now + TimeDelta::hours(1)));
+        let peer = expiring_peer("sKeWeD", 5, Some(now + SignedDuration::from_hours(1)));
 
         // Control's clock is two hours ahead of ours, so by control's reckoning it went an hour ago.
         tracker
             .expiry
-            .on_control_time(now + TimeDelta::hours(2), now);
+            .on_control_time(now + SignedDuration::from_hours(2), now);
         tracker.apply_peer_update(&ts_control::PeerUpdate::Full(vec![peer.clone()]), now);
 
         let (_id, stored) = tracker.peer_db().get(&peer.stable_id).expect("kept");
@@ -7827,7 +7824,7 @@ mod peer_identity_tests {
     //! a new key or a new node ID is a new peer, reaching the tunnel as a fresh peer and
     //! session, and the disco state learned for the old one stays with it.
 
-    use chrono::TimeDelta;
+    use jiff::SignedDuration;
     use ts_keys::NodePublicKey;
 
     use super::{
@@ -7873,7 +7870,7 @@ mod peer_identity_tests {
         fn install_at(
             &mut self,
             update: ts_control::PeerUpdate,
-            now: chrono::DateTime<chrono::Utc>,
+            now: jiff::Timestamp,
         ) -> (HashSet<PeerId>, HashSet<PeerId>) {
             let (upserts, deletions) = self.tracker.apply_peer_update(&update, now);
             self.publish(upserts.clone(), deletions.clone());
@@ -8014,18 +8011,18 @@ mod peer_identity_tests {
         let mut net = Harness::new();
         let now = local_now();
         let mut peer = row(1, "a", 7, 1, 1);
-        peer.node_key_expiry = Some(now + TimeDelta::hours(1));
+        peer.node_key_expiry = Some(now + SignedDuration::from_hours(1));
         net.install_at(ts_control::PeerUpdate::Full(vec![peer.clone()]), now);
         let id = net.id(1);
         assert_eq!(net.tunnel_key(id), Some(key(7)));
 
-        let later = now + TimeDelta::hours(2);
+        let later = now + SignedDuration::from_hours(2);
         net.install_at(ts_control::PeerUpdate::Full(vec![peer.clone()]), later);
         assert_eq!(net.id(1), id);
         assert!(net.tracker.peer_db().get(&id).unwrap().1.expired);
         assert_eq!(net.tunnel_key(id), None);
 
-        peer.node_key_expiry = Some(later + TimeDelta::hours(1));
+        peer.node_key_expiry = Some(later + SignedDuration::from_hours(1));
         net.install_at(ts_control::PeerUpdate::Full(vec![peer]), later);
         assert_eq!(net.id(1), id);
         assert_eq!(net.tunnel_key(id), Some(key(7)));
@@ -8039,11 +8036,11 @@ mod peer_identity_tests {
         let mut net = Harness::new();
         let now = local_now();
         let mut peer = row(1, "a", 7, 1, 1);
-        peer.node_key_expiry = Some(now + TimeDelta::hours(1));
+        peer.node_key_expiry = Some(now + SignedDuration::from_hours(1));
         net.install_at(ts_control::PeerUpdate::Full(vec![peer.clone()]), now);
         let id = net.id(1);
 
-        let later = now + TimeDelta::hours(2);
+        let later = now + SignedDuration::from_hours(2);
         let upserts = net.tracker.reevaluate_expiry(later);
         net.publish(upserts.clone(), HashSet::new());
         assert_eq!(upserts, [id].into());
@@ -8051,7 +8048,7 @@ mod peer_identity_tests {
         assert!(net.tracker.peer_db().get(&id).unwrap().1.expired);
         assert_eq!(net.tunnel_key(id), None);
 
-        peer.node_key_expiry = Some(later + TimeDelta::hours(1));
+        peer.node_key_expiry = Some(later + SignedDuration::from_hours(1));
         let (upserts, deletions) = net.install_at(ts_control::PeerUpdate::Full(vec![peer]), later);
         assert_eq!((upserts, deletions), ([id].into(), HashSet::new()));
         assert_eq!(net.tunnel_key(id), Some(key(7)));
@@ -8065,17 +8062,17 @@ mod peer_identity_tests {
         let mut net = Harness::new();
         let now = local_now();
         let mut peer = row(1, "a", 7, 1, 1);
-        peer.node_key_expiry = Some(now + TimeDelta::hours(1));
+        peer.node_key_expiry = Some(now + SignedDuration::from_hours(1));
         net.install_at(ts_control::PeerUpdate::Full(vec![peer.clone()]), now);
         let id = net.id(1);
-        let later = now + TimeDelta::hours(2);
+        let later = now + SignedDuration::from_hours(2);
         let expired = net.tracker.reevaluate_expiry(later);
         net.publish(expired, HashSet::new());
         assert!(net.tracker.peer_db().get(&id).unwrap().1.expired);
 
         let rotated_row = Node {
             node_key: key(8),
-            node_key_expiry: Some(later + TimeDelta::hours(1)),
+            node_key_expiry: Some(later + SignedDuration::from_hours(1)),
             ..peer
         };
         let (upserts, deletions) =
@@ -8095,7 +8092,7 @@ mod peer_identity_tests {
         let now = local_now();
         let marked = ts_keys::node_public_with_bad_old_prefix(key(7));
         let mut peer = row(1, "a", 7, 1, 1);
-        (peer.node_key, peer.node_key_expiry) = (marked, Some(now + TimeDelta::hours(1)));
+        (peer.node_key, peer.node_key_expiry) = (marked, Some(now + SignedDuration::from_hours(1)));
         net.install_at(ts_control::PeerUpdate::Full(vec![peer]), now);
         let id = net.id(1);
         let (control, tsmp) = (
@@ -8105,7 +8102,7 @@ mod peer_identity_tests {
         assert!(net.tracker.learn_disco_key(id, tsmp));
         assert!(net.tracker.observe_disco_key(id, control));
 
-        net.tracker.reevaluate_expiry(now + TimeDelta::hours(2));
+        net.tracker.reevaluate_expiry(now + SignedDuration::from_hours(2));
         let db = &net.tracker.peer_db();
         assert!(db.get(&id).unwrap().1.expired);
         assert!(
@@ -8141,7 +8138,7 @@ mod peer_identity_tests {
         let mut net = Harness::new();
         let now = local_now();
         let mut peer = row(1, "a", 7, 1, 1);
-        peer.node_key_expiry = Some(now + TimeDelta::hours(1));
+        peer.node_key_expiry = Some(now + SignedDuration::from_hours(1));
         net.install_at(ts_control::PeerUpdate::Full(vec![peer]), now);
         let id = net.id(1);
         let (control, tsmp) = (
@@ -8155,7 +8152,7 @@ mod peer_identity_tests {
             matches!(db.peer_by_known_disco_key(&tsmp), Some((p, _, DiscoKeyMatch::Inactive)) if p == id)
         );
 
-        net.tracker.reevaluate_expiry(now + TimeDelta::hours(2));
+        net.tracker.reevaluate_expiry(now + SignedDuration::from_hours(2));
         let db = &net.tracker.peer_db();
         assert_eq!(db.get(&id).unwrap().1.disco_key, Some(control));
         assert!(db.peer_by_known_disco_key(&tsmp).is_none());
@@ -8173,10 +8170,10 @@ mod peer_identity_tests {
         let mut net = Harness::new();
         let now = local_now();
         let mut peer = row(1, "a", 7, 1, 1);
-        peer.node_key_expiry = Some(now + TimeDelta::hours(1));
+        peer.node_key_expiry = Some(now + SignedDuration::from_hours(1));
         net.install_at(ts_control::PeerUpdate::Full(vec![peer.clone()]), now);
         let id = net.id(1);
-        let later = now + TimeDelta::hours(2);
+        let later = now + SignedDuration::from_hours(2);
         net.install_at(ts_control::PeerUpdate::Full(vec![peer.clone()]), later);
         assert!(net.tracker.peer_db().get(&id).unwrap().1.expired);
 
@@ -8189,7 +8186,7 @@ mod peer_identity_tests {
         assert_eq!(deletions, HashSet::new());
         assert_eq!(net.id(1), id);
 
-        peer.node_key_expiry = Some(later + TimeDelta::hours(1));
+        peer.node_key_expiry = Some(later + SignedDuration::from_hours(1));
         net.install_at(ts_control::PeerUpdate::Full(vec![peer]), later);
         assert_eq!(net.id(1), id);
         assert_eq!(net.tunnel_key(id), Some(key(7)));
@@ -8263,7 +8260,7 @@ mod peer_identity_tests {
         // a new key, although both are held as the same bytes.
         let now = local_now();
         let mut first_key = row(1, "a", 7, 1, 1);
-        first_key.node_key_expiry = Some(now - TimeDelta::hours(1));
+        first_key.node_key_expiry = Some(now - SignedDuration::from_hours(1));
         let mut bytes = [7u8; 32];
         bytes[..6].fill(9);
         let second_key = Node {
@@ -8319,11 +8316,11 @@ mod peer_identity_tests {
         let control = DiscoPublicKey::from([1; 32]);
         let now = local_now();
         let mut peer = row(1, "a", 7, 1, 1);
-        peer.node_key_expiry = Some(now + TimeDelta::hours(1));
+        peer.node_key_expiry = Some(now + SignedDuration::from_hours(1));
         let mut rotated = peer.clone();
         rotated.node_key = key(8);
 
-        for (next, at) in [(rotated, now), (peer.clone(), now + TimeDelta::hours(2))] {
+        for (next, at) in [(rotated, now), (peer.clone(), now + SignedDuration::from_hours(2))] {
             let mut net = Harness::new();
             net.install_at(ts_control::PeerUpdate::Full(vec![peer.clone()]), now);
             assert!(net.tracker.learn_disco_key(net.id(1), tsmp));
@@ -8421,7 +8418,7 @@ mod peer_identity_tests {
             let a_row = row(a_id, "a", 7, 9, 1);
             let timer = matches!(leave, Leave::ExpiredOnTheTimer);
             let mut b_row = row(b_id, "b", 8, if timer { 10 } else { 9 }, 2);
-            b_row.node_key_expiry = Some(now + TimeDelta::hours(1));
+            b_row.node_key_expiry = Some(now + SignedDuration::from_hours(1));
             net.install_at(
                 ts_control::PeerUpdate::Full(vec![a_row.clone(), b_row]),
                 now,
@@ -8462,7 +8459,7 @@ mod peer_identity_tests {
                     net.install_at(ts_control::PeerUpdate::Full(vec![a_row, b_rotated]), now);
                 }
                 Leave::ExpiredOnTheTimer => {
-                    net.tracker.reevaluate_expiry(now + TimeDelta::hours(2));
+                    net.tracker.reevaluate_expiry(now + SignedDuration::from_hours(2));
                 }
                 Leave::Removed => {
                     net.install_at(ts_control::PeerUpdate::Full(vec![a_row]), now);
@@ -8655,7 +8652,7 @@ mod peer_identity_tests {
             let now = local_now();
             let other = 3 - latest;
             let mut expiring = row(latest, "s", 7, 1, 1);
-            expiring.node_key_expiry = Some(now + TimeDelta::hours(1));
+            expiring.node_key_expiry = Some(now + SignedDuration::from_hours(1));
             net.install_at(
                 ts_control::PeerUpdate::Full(vec![row(other, "s", 7, 1, 1)]),
                 now,
@@ -8668,7 +8665,7 @@ mod peer_identity_tests {
             );
             let (expired, live) = (net.id(latest), net.id(other));
 
-            let flagged = net.tracker.reevaluate_expiry(now + TimeDelta::hours(2));
+            let flagged = net.tracker.reevaluate_expiry(now + SignedDuration::from_hours(2));
             net.publish(flagged.clone(), HashSet::new());
             assert_eq!(flagged, [expired].into(), "row {latest} expires");
             assert_eq!(net.tunnel_key(live), Some(key(7)), "row {latest}");
@@ -8733,12 +8730,12 @@ mod peer_identity_tests {
         let mut net = Harness::new();
         let now = local_now();
         let mut high = row(2, "s", 8, 2, 2);
-        high.node_key_expiry = Some(now + TimeDelta::hours(1));
+        high.node_key_expiry = Some(now + SignedDuration::from_hours(1));
         net.install_at(
             ts_control::PeerUpdate::Full(vec![row(1, "s", 7, 1, 1), high]),
             now,
         );
-        let flagged = net.tracker.reevaluate_expiry(now + TimeDelta::hours(2));
+        let flagged = net.tracker.reevaluate_expiry(now + SignedDuration::from_hours(2));
         net.publish(flagged, HashSet::new());
 
         let by_stable = net
@@ -8766,17 +8763,17 @@ mod peer_identity_tests {
         let mut net = Harness::new();
         let now = local_now();
         let rows = [row(1, "s", 7, 1, 1), row(2, "s", 8, 2, 2)].map(|mut peer| {
-            peer.node_key_expiry = Some(now + TimeDelta::hours(1));
+            peer.node_key_expiry = Some(now + SignedDuration::from_hours(1));
             peer
         });
         net.install_at(ts_control::PeerUpdate::Full(rows.to_vec()), now);
         let (a, b) = (net.id(1), net.id(2));
-        let later = now + TimeDelta::hours(2);
+        let later = now + SignedDuration::from_hours(2);
         let expired = net.tracker.reevaluate_expiry(later);
         net.publish(expired.clone(), HashSet::new());
         assert_eq!(expired, [a, b].into());
 
-        let until = later + TimeDelta::hours(1);
+        let until = later + SignedDuration::from_hours(1);
         let extended = rows.map(|mut peer| {
             peer.node_key_expiry = Some(until);
             peer
@@ -8797,14 +8794,14 @@ mod peer_identity_tests {
         let mut net = Harness::new();
         let now = local_now();
         let mut peer = row(1, "a", 7, 1, 1);
-        peer.node_key_expiry = Some(now + TimeDelta::hours(1));
+        peer.node_key_expiry = Some(now + SignedDuration::from_hours(1));
         net.install_at(ts_control::PeerUpdate::Full(vec![peer.clone()]), now);
-        let later = now + TimeDelta::hours(2);
+        let later = now + SignedDuration::from_hours(2);
         let expired = net.tracker.reevaluate_expiry(later);
         net.publish(expired, HashSet::new());
 
         let marked = ts_keys::node_public_with_bad_old_prefix(key(7));
-        (peer.node_key, peer.node_key_expiry) = (marked, Some(later + TimeDelta::hours(1)));
+        (peer.node_key, peer.node_key_expiry) = (marked, Some(later + SignedDuration::from_hours(1)));
         net.install_at(ts_control::PeerUpdate::Full(vec![peer]), later);
         let (_, stored) = net.tracker.peer_db().get(&net.id(1)).unwrap();
         assert_eq!(stored.node_key, marked);

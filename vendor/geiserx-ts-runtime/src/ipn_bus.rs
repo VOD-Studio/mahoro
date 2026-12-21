@@ -154,7 +154,7 @@ pub struct PeerPatch {
     /// Updated online status, if changed.
     pub online: Option<Option<bool>>,
     /// Updated last-seen timestamp, if changed.
-    pub last_seen: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    pub last_seen: Option<Option<jiff::Timestamp>>,
 }
 
 impl PeerPatch {
@@ -1713,7 +1713,7 @@ mod tests {
         // Narrow patch: online + last_seen changed.
         let mut p1_patched = p1.clone();
         p1_patched.online = Some(false);
-        p1_patched.last_seen = Some(chrono::DateTime::UNIX_EPOCH);
+        p1_patched.last_seen = Some(jiff::Timestamp::UNIX_EPOCH);
         peer_tx.send_replace(vec![p1_patched.clone()]);
         let n = next_within(&mut w, "narrow patch").await;
         assert_eq!(n.net_map, None);
@@ -1725,7 +1725,7 @@ mod tests {
         assert_eq!(patches[0].online, Some(Some(false)));
         assert_eq!(
             patches[0].last_seen,
-            Some(Some(chrono::DateTime::UNIX_EPOCH))
+            Some(Some(jiff::Timestamp::UNIX_EPOCH))
         );
 
         let mut applied = p1.clone();

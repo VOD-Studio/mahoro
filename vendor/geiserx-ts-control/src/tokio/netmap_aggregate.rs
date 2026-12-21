@@ -8,7 +8,7 @@ use alloc::{
     collections::{BTreeMap, BTreeSet},
 };
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::value::RawValue;
 use ts_control_serde::{MapResponse, NodeId, UserId};
 
@@ -298,7 +298,7 @@ impl NetmapAggregate {
     ///
     /// [`NetmapAggregateError::NoSelfNode`] when the frame has no self node (Go `ErrCacheNotAvailable`):
     /// everything else may be missing, but not that.
-    pub fn from_frame(frame: &[u8], now: DateTime<Utc>) -> Result<Self, NetmapAggregateError> {
+    pub fn from_frame(frame: &[u8], now: Timestamp) -> Result<Self, NetmapAggregateError> {
         let mut aggregate = Self::new();
         aggregate.apply(frame, now)?;
         if aggregate.node.is_none() {
@@ -353,7 +353,7 @@ impl NetmapAggregate {
     pub fn apply(
         &mut self,
         frame: &[u8],
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<FoldOutcome, NetmapAggregateError> {
         if self.poll_ended {
             // A keep-alive folds nothing, so it is not refused either: like every keep-alive it
@@ -414,7 +414,7 @@ impl NetmapAggregate {
     fn fold_frame(
         &mut self,
         frame: &[u8],
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<FoldOutcome, NetmapAggregateError> {
         let stripped = strip_log_upload_auth(frame)?;
         let frame = stripped.as_deref().unwrap_or(frame);
@@ -490,7 +490,7 @@ impl NetmapAggregate {
         &mut self,
         typed: &MapResponse<'_>,
         raw: &RawFrame<'_>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), NetmapAggregateError> {
         self.fold_peers(typed, raw, now)?;
 
@@ -566,7 +566,7 @@ impl NetmapAggregate {
         &mut self,
         typed: &MapResponse<'_>,
         raw: &RawFrame<'_>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), NetmapAggregateError> {
         let peer = |node: &ts_control_serde::Node<'_>, raw: &RawValue| Peer {
             raw: raw.to_owned(),
@@ -629,7 +629,12 @@ impl NetmapAggregate {
             for (id, seen) in &typed.peer_seen_change {
                 if let Some(peer) = self.peers.get_mut(id) {
                     let last_seen = if *seen {
-                        Some(serde_json::value::to_raw_value(&now)?)
+                        #[derive(serde::Serialize)]
+                        struct LastSeen(
+                            #[serde(serialize_with = "ts_control_serde::util::serialize_timestamp")]
+                            Timestamp,
+                        );
+                        Some(serde_json::value::to_raw_value(&LastSeen(now))?)
                     } else {
                         None
                     };
@@ -803,7 +808,7 @@ impl NetmapAggregate {
         let frame = self.to_frame_for_cache(0, Some(&BTreeSet::new())).ok()?;
         let resp: ts_control_serde::MapResponse<'_> = serde_json::from_slice(&frame).ok()?;
         let mut fold = super::fold::MapSessionFold::default();
-        fold.fold(&resp, &frame, DateTime::<Utc>::UNIX_EPOCH);
+        fold.fold(&resp, &frame, Timestamp::UNIX_EPOCH);
         Some(fold.map().clone())
     }
 
@@ -1083,8 +1088,8 @@ pub(super) mod tests {
     use super::{super::map_stream::state_update_from_frame, *};
 
     /// The time a `PeerSeenChange: true` records in these tests.
-    pub(in super::super) fn t0() -> DateTime<Utc> {
-        DateTime::from_timestamp(1_700_000_000, 0).unwrap()
+    pub(in super::super) fn t0() -> Timestamp {
+        Timestamp::from_second(1_700_000_000).unwrap()
     }
 
     const NODE_KEY: &str =
@@ -1196,7 +1201,7 @@ pub(super) mod tests {
     /// sharer): Go's netmap, and so the cache, keeps only those, while the session keeps every
     /// profile control sent. [`upsert_replays_user_profiles_matches_go`] has a sharer that owns no
     /// node.
-    fn live_fold_matches_replay(frames: &[&str], aggregate: &NetmapAggregate, now: DateTime<Utc>) {
+    fn live_fold_matches_replay(frames: &[&str], aggregate: &NetmapAggregate, now: Timestamp) {
         let live = super::super::fold::tests::folded(frames, now);
         let frame = String::from_utf8(frame_of(aggregate)).unwrap();
         let replay = super::super::fold::tests::folded(&[&frame], now);
@@ -2366,7 +2371,7 @@ pub(super) mod tests {
     /// endpoint is `192.0.2.4` here.
     #[test]
     fn update_peers_state_from_response_matches_go() {
-        let at = |secs: i64| DateTime::from_timestamp(secs, 0).unwrap();
+        let at = |secs: i64| Timestamp::from_second(secs).unwrap();
         let derp = |r: u16| format!(r#", "HomeDERP": {r}"#);
         let ep = |e: &str| format!(r#", "Endpoints": ["{e}"]"#);
         /// Name, the peers before, the response, the clock (`None`: [`t0`]), the peers after.
@@ -2374,7 +2379,7 @@ pub(super) mod tests {
             &'a str,
             Vec<String>,
             String,
-            Option<DateTime<Utc>>,
+            Option<Timestamp>,
             Vec<String>,
         );
         let cases: Vec<Case<'_>> = vec![

@@ -7174,7 +7174,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_secs() as i64;
-            expiring.node_key_expiry = chrono::DateTime::from_timestamp(now + 1, 0);
+            expiring.node_key_expiry = jiff::Timestamp::from_second(now + 1).ok();
             actor
                 .ask(AttachHostForTest {
                     host,

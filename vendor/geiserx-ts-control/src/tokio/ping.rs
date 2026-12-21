@@ -1057,19 +1057,19 @@ mod tests {
     async fn c2n_tls_cert_status_reads_cert_cache() {
         use std::sync::{Arc, RwLock};
 
-        use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
+        use jiff::{SignedDuration, Timestamp};
 
         #[derive(Debug)]
-        struct TestClock(RwLock<DateTime<Utc>>);
+        struct TestClock(RwLock<Timestamp>);
         impl crate::CertClock for TestClock {
-            fn now(&self) -> DateTime<Utc> {
+            fn now(&self) -> Timestamp {
                 *self.0.read().unwrap()
             }
         }
 
-        let nb = Utc.with_ymd_and_hms(2026, 2, 1, 12, 0, 0).unwrap();
-        let na = nb + TimeDelta::days(90);
-        let clock = Arc::new(TestClock(RwLock::new(nb + TimeDelta::days(1))));
+        let nb = "2026-02-01T12:00:00Z".parse::<Timestamp>().unwrap();
+        let na = nb + SignedDuration::from_hours(90 * 24);
+        let clock = Arc::new(TestClock(RwLock::new(nb + SignedDuration::from_hours(24))));
         let cache = Arc::new(crate::CertCache::with_clock(
             Arc::clone(&clock) as Arc<dyn crate::CertClock>
         ));
@@ -1089,8 +1089,8 @@ mod tests {
         // Insert a valid cert for `node.tail.ts.net`.
         let mut params = rcgen::CertificateParams::new(vec!["node.tail.ts.net".into()]).unwrap();
         let epoch = rcgen::date_time_ymd(1970, 1, 1);
-        params.not_before = epoch + std::time::Duration::from_secs(nb.timestamp() as u64);
-        params.not_after = epoch + std::time::Duration::from_secs(na.timestamp() as u64);
+        params.not_before = epoch + std::time::Duration::from_secs(nb.as_second() as u64);
+        params.not_after = epoch + std::time::Duration::from_secs(na.as_second() as u64);
         let kp = rcgen::KeyPair::generate().unwrap();
         let cert = params.self_signed(&kp).unwrap();
         let cert_pem = cert.pem();
@@ -1118,7 +1118,7 @@ mod tests {
         );
 
         // Advance clock past NotAfter: Expired.
-        *clock.0.write().unwrap() = na + TimeDelta::seconds(1);
+        *clock.0.write().unwrap() = na + SignedDuration::from_secs(1);
         assert_eq!(
             build_c2n_response(&c2n_request(raw), &config).await,
             go_json("{\"Error\":\"cert expired\",\"Expired\":true}\n")

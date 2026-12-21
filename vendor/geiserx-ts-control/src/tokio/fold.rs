@@ -12,7 +12,7 @@
 
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use ts_capabilityversion::CapabilityVersion;
 use ts_control_serde::{MapResponse, NodeId, UserId};
 use ts_packetfilter as pf;
@@ -533,7 +533,7 @@ impl MapSessionFold {
     /// Fold one non-keep-alive response, in Go's `updateStateFromResponse` order. `now` is what a
     /// `PeerSeenChange: true` records (Go `clock.Now()`).
     /// `frame` is the response's bytes, which the packet filter's rules are kept from as sent.
-    pub(crate) fn fold(&mut self, resp: &MapResponse<'_>, frame: &[u8], now: DateTime<Utc>) {
+    pub(crate) fn fold(&mut self, resp: &MapResponse<'_>, frame: &[u8], now: Timestamp) {
         let m = &mut self.map;
         fold_peers(&mut m.peers, &mut self.peer_exit_dns_resolvers, resp, now);
         if let Some(node) = &resp.node {
@@ -663,7 +663,7 @@ fn fold_peers(
     peers: &mut PeerMap,
     peer_exit_dns_resolvers: &mut BTreeMap<NodeId, Vec<WireExitDnsResolver>>,
     resp: &MapResponse<'_>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) {
     if !touches_peers(resp) {
         return;
@@ -704,7 +704,7 @@ fn apply_peer_deltas(
     peers: &mut BTreeMap<NodeId, Arc<Node>>,
     peer_exit_dns_resolvers: &mut BTreeMap<NodeId, Vec<WireExitDnsResolver>>,
     resp: &MapResponse<'_>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) {
     let changed: Vec<(Node, Vec<WireExitDnsResolver>)> = resp
         .peers_changed
@@ -943,7 +943,7 @@ pub(super) mod tests {
     use super::*;
 
     /// Fold `frames` in order into a fresh session, keep-alives skipped as the run loop skips them.
-    pub(crate) fn folded(frames: &[&str], now: DateTime<Utc>) -> FoldedMap {
+    pub(crate) fn folded(frames: &[&str], now: Timestamp) -> FoldedMap {
         let mut fold = MapSessionFold::default();
         for frame in frames {
             let resp: MapResponse = serde_json::from_str(frame).expect("a MapResponse");
@@ -959,7 +959,7 @@ pub(super) mod tests {
     /// configuration or SSH policy: `None` in a `StateUpdate` means "no change".
     #[test]
     fn the_whole_legacy_update_clears_what_the_fold_lacks() {
-        let fresh = folded(&[r#"{"Node": {"ID": 1}}"#], DateTime::<Utc>::UNIX_EPOCH);
+        let fresh = folded(&[r#"{"Node": {"ID": 1}}"#], Timestamp::UNIX_EPOCH);
         let update = fresh.state_update();
         assert!(
             update.derp.as_ref().is_some_and(BTreeMap::is_empty),
@@ -981,7 +981,7 @@ pub(super) mod tests {
                 r#"{"Node": {"ID": 1}, "DNSConfig": {"Domains": ["example.ts.net"]}}"#,
                 r#"{"PeersChanged": []}"#,
             ],
-            DateTime::<Utc>::UNIX_EPOCH,
+            Timestamp::UNIX_EPOCH,
         );
         assert!(
             held.state_update()
@@ -1128,7 +1128,7 @@ pub(super) mod tests {
     /// Go's name order, the legacy `PacketFilter` as `"base"`.
     #[test]
     fn packet_filter_chunks_keep_their_rules_as_sent() {
-        let at = DateTime::<Utc>::UNIX_EPOCH;
+        let at = Timestamp::UNIX_EPOCH;
         let rule = |extra: &str| {
             format!(
                 r#"{{"SrcIPs": ["198.51.100.1"], "DstPorts": [{{"IP": "*", "Ports": {{"First": 22,
@@ -1169,7 +1169,7 @@ pub(super) mod tests {
     /// `STUNTestIP`) changes the snapshot, while the connection subset stays as it was.
     #[test]
     fn the_folded_derp_map_keeps_every_go_field() {
-        let at = DateTime::<Utc>::UNIX_EPOCH;
+        let at = Timestamp::UNIX_EPOCH;
         let region = |extra: &str, node_extra: &str| {
             format!(
                 r#"{{"DERPMap": {{"Regions": {{"1": {{"RegionID": 1, "RegionCode": "r1",
@@ -1224,7 +1224,7 @@ pub(super) mod tests {
     /// travelling with its regions (`map.go:427-431`).
     #[test]
     fn delta_derp_map_matches_go_on_the_typed_fold() {
-        let at = DateTime::<Utc>::UNIX_EPOCH;
+        let at = Timestamp::UNIX_EPOCH;
         let region = |ip: &str| {
             format!(
                 r#""1": {{"RegionID": 1, "RegionCode": "", "RegionName": "", "Nodes": [{{
@@ -1339,7 +1339,7 @@ pub(super) mod tests {
     /// map, and one whose operations change nothing (an unknown id) does too.
     #[test]
     fn a_peer_free_response_shares_the_peer_index() {
-        let at = DateTime::<Utc>::UNIX_EPOCH;
+        let at = Timestamp::UNIX_EPOCH;
         let base = folded(
             &[r#"{"Node": {"ID": 1}, "Peers": [{"ID": 2}, {"ID": 3}]}"#],
             at,
@@ -1373,7 +1373,7 @@ pub(super) mod tests {
     #[test]
     fn a_removed_and_upserted_node_keeps_the_upsert() {
         assert_eq!(resolve_peer_overlap([5, 6, 6, 7], [5, 9]), [6, 7]);
-        let at = DateTime::<Utc>::UNIX_EPOCH;
+        let at = Timestamp::UNIX_EPOCH;
         let m = folded(
             &[
                 r#"{"Node": {"ID": 1}, "Peers": [{"ID": 5, "StableID": "old"}, {"ID": 6}]}"#,
@@ -1390,7 +1390,7 @@ pub(super) mod tests {
     /// the new peer is not left with the stale (empty) reachability the upsert carried.
     #[test]
     fn a_frames_patch_and_liveness_apply_to_the_node_it_upserts() {
-        let at = DateTime::<Utc>::UNIX_EPOCH;
+        let at = Timestamp::UNIX_EPOCH;
         let m = folded(
             &[
                 r#"{"Node": {"ID": 1}, "Peers": [{"ID": 5}]}"#,
@@ -1412,7 +1412,7 @@ pub(super) mod tests {
     /// `"*": null` clears every chunk before the frame's others apply.
     #[test]
     fn packet_filter_chunks_and_grants_fold_in_sequence() {
-        let at = DateTime::<Utc>::UNIX_EPOCH;
+        let at = Timestamp::UNIX_EPOCH;
         let net = |port: u16| {
             format!(
                 r#"[{{"SrcIPs": ["*"], "DstPorts": [{{"IP": "*", "Ports": {{"First": {port},
@@ -1491,7 +1491,7 @@ pub(super) mod tests {
     /// later response without `Health` keeps them; an empty one clears them.
     #[test]
     fn netmap_health_integration_matches_go() {
-        let at = DateTime::<Utc>::UNIX_EPOCH;
+        let at = Timestamp::UNIX_EPOCH;
         let map = folded(&[r#"{"Health": ["Test message", "Another message"]}"#], at);
         let got = map.display_messages_with_health();
         let want = |id: &str, text: &str| {
@@ -1535,7 +1535,7 @@ pub(super) mod tests {
     /// replacement, and a no-op restatement with omitted `Cap` preserves `Arc` sharing.
     #[test]
     fn can_patch_peer_matches_go_peer_change_diff() {
-        let at = DateTime::<Utc>::UNIX_EPOCH;
+        let at = Timestamp::UNIX_EPOCH;
         let k1 = format!("nodekey:{}", "11".repeat(32));
         let k2 = format!("nodekey:{}", "22".repeat(32));
         let d1 = format!("discokey:{}", "aa".repeat(32));

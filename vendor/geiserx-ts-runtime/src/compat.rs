@@ -657,7 +657,7 @@ mod tests {
                 ..quiet()
             }),
             ("control_time", &|| StateUpdate {
-                control_time: Some(chrono::DateTime::UNIX_EPOCH),
+                control_time: Some(jiff::Timestamp::UNIX_EPOCH),
                 ..quiet()
             }),
         ];
@@ -676,7 +676,7 @@ mod tests {
         let writer = ts_control::NetmapCacheWriter::new(cache.clone());
         let fold = |frame: &[u8]| {
             writer
-                .fold(frame, chrono::DateTime::UNIX_EPOCH)
+                .fold(frame, jiff::Timestamp::UNIX_EPOCH)
                 .expect("an acknowledgement")
         };
         let opened = fold(

@@ -462,7 +462,7 @@ async fn map_an_install_ignores_a_clock_sample_of_another_epoch() {
 #[tokio::test]
 async fn map_the_timer_is_armed_before_the_cache_acknowledgement() {
     tokio::time::pause();
-    let base = chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("a valid time");
+    let base = jiff::Timestamp::from_second(1_800_000_000).expect("a valid time");
     let clock = crate::peer_tracker::test_clock::install(base);
     let mut rig = Rig::new("map-arm-before-ack").await;
     rig.fresh(whole(&[P::new(2, 2)])).await;
@@ -668,7 +668,7 @@ async fn timer_a_stale_wake_before_any_map_changes_nothing() {
 async fn timer_the_timer_fires_at_the_expiry_plus_the_slack_and_a_map_without_expiry_stops_it() {
     let slack = ts_control::EXPIRY_TIMER_SLACK_SECS;
     tokio::time::pause();
-    let base = chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("a valid time");
+    let base = jiff::Timestamp::from_second(1_800_000_000).expect("a valid time");
     let clock = crate::peer_tracker::test_clock::install(base);
     let (a_expiry, b_expiry) = (100, 100 + slack + 50);
     let mut rig = Rig::new("timer-deadline").await;
@@ -762,7 +762,7 @@ async fn clock_a_sample_of_the_maps_epoch_refilters_and_publishes_once() {
 #[tokio::test]
 async fn clock_a_sample_aims_the_timer_at_the_next_expiry_by_the_new_clock() {
     tokio::time::pause();
-    let base = chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("a valid time");
+    let base = jiff::Timestamp::from_second(1_800_000_000).expect("a valid time");
     let clock = crate::peer_tracker::test_clock::install(base);
     let mut rig = Rig::new("clock-deadline").await;
     rig.fresh(whole(&[
@@ -849,7 +849,7 @@ async fn authority_an_authority_change_readmits_within_the_epoch_and_rewrites_th
 #[tokio::test]
 async fn authority_a_readmitted_row_arms_the_timer_for_its_expiry_plus_the_slack() {
     tokio::time::pause();
-    let base = chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("a valid time");
+    let base = jiff::Timestamp::from_second(1_800_000_000).expect("a valid time");
     let clock = crate::peer_tracker::test_clock::install(base);
     let mut rig = Rig::new("authority-arm").await;
     rig.fresh(whole(&[
@@ -949,7 +949,7 @@ async fn a_replay_without_self_cannot_claim_the_epoch_or_set_the_clock() {
         map: Arc::default(),
         cache_ack: None,
         legacy: LegacyBits {
-            control_time: Some(now + chrono::TimeDelta::hours(2)),
+            control_time: Some(now + jiff::SignedDuration::from_hours(2)),
             ..Default::default()
         },
     };
@@ -2393,7 +2393,7 @@ async fn a_map_of_a_left_epoch_is_dropped_whole_on_both_install_paths() {
     // The in-place path: a patch of the old epoch.
     let ack = rig.0.writer.fold(
         patched(&[Patch::of(2).endpoint(150)]).as_bytes(),
-        chrono::DateTime::UNIX_EPOCH,
+        jiff::Timestamp::UNIX_EPOCH,
     );
     let install = patch_install(&rig, 2, 150, old, ack);
     rig.0.tracker.tell(install).await.expect("alive");
@@ -2594,7 +2594,7 @@ async fn a_replayed_maps_own_control_time_is_applied_before_its_peers_are_judged
         map: Arc::new(folded),
         cache_ack: None,
         legacy: LegacyBits {
-            control_time: Some(now + chrono::TimeDelta::seconds(7200)),
+            control_time: Some(now + jiff::SignedDuration::from_secs(7200)),
             ..in_place_bits()
         },
     };
@@ -2629,7 +2629,7 @@ fn session_pairs<const N: usize>(
         let ack = rig
             .0
             .writer
-            .fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH);
+            .fold(frame.as_bytes(), jiff::Timestamp::UNIX_EPOCH);
         map_messages(&mut rig.0.projection, open, folded, ack, rig.0.epoch)
     })
 }
@@ -2713,7 +2713,7 @@ async fn a_refused_merge_holds_and_delivers_both_pairs_in_order() {
             (SessionOpen::Continuing, whole(&[P::new(3, 3)])),
         ],
     );
-    second.control_time = Some(chrono::DateTime::UNIX_EPOCH);
+    second.control_time = Some(jiff::Timestamp::UNIX_EPOCH);
     let mut hold = test_support::Hold::new(rig.0.env.clone());
     hold.hold(Arc::new(first), earlier);
     hold.hold(Arc::new(second), later);

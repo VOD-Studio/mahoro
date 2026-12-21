@@ -36,7 +36,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
+use jiff::{SignedDuration, Timestamp};
 use futures_util::stream::{self, StreamExt as _};
 use tokio::{sync::Notify, task::JoinSet};
 use tokio_rustls::rustls::{
@@ -93,7 +93,7 @@ pub fn retry_backoff_delay(consecutive_failures: u32) -> Duration {
 /// timing, expiry, and retry backoff are tested without sleeping.
 pub trait CertClock: Send + Sync + core::fmt::Debug {
     /// Current UTC wall-clock time.
-    fn now(&self) -> DateTime<Utc>;
+    fn now(&self) -> Timestamp;
 }
 
 /// Production [`CertClock`] backed by [`std::time::SystemTime::now`].
@@ -101,11 +101,11 @@ pub trait CertClock: Send + Sync + core::fmt::Debug {
 pub struct SystemClock;
 
 impl CertClock for SystemClock {
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> Timestamp {
         let dur = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
-        DateTime::from_timestamp(dur.as_secs() as i64, dur.subsec_nanos()).unwrap_or_default()
+        Timestamp::UNIX_EPOCH.checked_add(dur).unwrap_or_default()
     }
 }
 
@@ -113,21 +113,21 @@ impl CertClock for SystemClock {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CertValidity {
     /// `notBefore` timestamp (inclusive).
-    pub not_before: DateTime<Utc>,
+    pub not_before: Timestamp,
     /// `notAfter` timestamp (inclusive).
-    pub not_after: DateTime<Utc>,
+    pub not_after: Timestamp,
 }
 
 impl CertValidity {
     /// Returns `true` if `now` is strictly after `not_after`.
     ///
     /// Matches Go `validCertPEM` (`feature/acme/certstore.go:442`: `now.After(leaf.NotAfter)`).
-    pub fn is_expired_at(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_expired_at(&self, now: Timestamp) -> bool {
         now > self.not_after
     }
 
     /// Returns `true` if `now` falls within `[not_before, not_after]`.
-    pub fn is_valid_at(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_valid_at(&self, now: Timestamp) -> bool {
         now >= self.not_before && now <= self.not_after
     }
 
@@ -135,9 +135,9 @@ impl CertValidity {
     /// lifetime (`not_before + (not_after - not_before) * 2 / 3`).
     ///
     /// Matches Go `domainRenewalTimeByExpiry` (`feature/acme/cert.go:234-252`).
-    pub fn renewal_time(&self) -> Result<DateTime<Utc>, CertError> {
-        let lifetime = self.not_after.signed_duration_since(self.not_before);
-        if lifetime < TimeDelta::zero() {
+    pub fn renewal_time(&self) -> Result<Timestamp, CertError> {
+        let lifetime = self.not_after.duration_since(self.not_before);
+        if lifetime < SignedDuration::ZERO {
             return Err(CertError::Acme(format!(
                 "negative certificate lifetime ({lifetime})"
             )));
@@ -153,16 +153,16 @@ impl CertValidity {
     /// - Otherwise, returns `now > renewal_time()` (more than 2/3 of lifetime elapsed).
     pub fn should_renew_at(
         &self,
-        now: DateTime<Utc>,
+        now: Timestamp,
         min_validity: Option<Duration>,
     ) -> Result<bool, CertError> {
         if let Some(min_val) = min_validity
             && !min_val.is_zero()
         {
-            let Ok(min_delta) = TimeDelta::from_std(min_val) else {
+            let Ok(min_delta) = SignedDuration::try_from(min_val) else {
                 return Ok(true);
             };
-            return Ok(self.not_after.signed_duration_since(now) < min_delta);
+            return Ok(self.not_after.duration_since(now) < min_delta);
         }
         Ok(now > self.renewal_time()?)
     }
@@ -262,8 +262,8 @@ fn read_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), CertError> {
     Ok((tag, &rest[..len], &rest[len..]))
 }
 
-/// Parse a DER `UTCTime` (`0x17`) or `GeneralizedTime` (`0x18`) into `DateTime<Utc>`.
-fn parse_asn1_time(tag: u8, bytes: &[u8]) -> Result<DateTime<Utc>, CertError> {
+/// Parse a DER `UTCTime` (`0x17`) or `GeneralizedTime` (`0x18`) into `Timestamp`.
+fn parse_asn1_time(tag: u8, bytes: &[u8]) -> Result<Timestamp, CertError> {
     // Only ASCII digits and the trailing `Z` are legal (RFC 5280 §4.1.2.5). Checking the bytes first
     // keeps the fixed-offset slicing below on char boundaries and rejects a `+`/`-` sign that
     // `str::parse` would otherwise accept.
@@ -281,7 +281,7 @@ fn parse_asn1_time(tag: u8, bytes: &[u8]) -> Result<DateTime<Utc>, CertError> {
             if s.len() != 13 || !s.ends_with('Z') {
                 return Err(CertError::Acme(format!("invalid UTCTime {s:?}")));
             }
-            let yy: i32 = s[0..2]
+            let yy: i16 = s[0..2]
                 .parse()
                 .map_err(|_| CertError::Acme(format!("invalid UTCTime year in {s:?}")))?;
             let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
@@ -292,7 +292,7 @@ fn parse_asn1_time(tag: u8, bytes: &[u8]) -> Result<DateTime<Utc>, CertError> {
             if s.len() != 15 || !s.ends_with('Z') {
                 return Err(CertError::Acme(format!("invalid GeneralizedTime {s:?}")));
             }
-            let year: i32 = s[0..4]
+            let year: i16 = s[0..4]
                 .parse()
                 .map_err(|_| CertError::Acme(format!("invalid GeneralizedTime year in {s:?}")))?;
             (year, &s[4..14])
@@ -304,25 +304,25 @@ fn parse_asn1_time(tag: u8, bytes: &[u8]) -> Result<DateTime<Utc>, CertError> {
         }
     };
 
-    let month: u32 = rest[0..2]
+    let month: i8 = rest[0..2]
         .parse()
         .map_err(|_| CertError::Acme(format!("invalid month in ASN.1 time {s:?}")))?;
-    let day: u32 = rest[2..4]
+    let day: i8 = rest[2..4]
         .parse()
         .map_err(|_| CertError::Acme(format!("invalid day in ASN.1 time {s:?}")))?;
-    let hour: u32 = rest[4..6]
+    let hour: i8 = rest[4..6]
         .parse()
         .map_err(|_| CertError::Acme(format!("invalid hour in ASN.1 time {s:?}")))?;
-    let minute: u32 = rest[6..8]
+    let minute: i8 = rest[6..8]
         .parse()
         .map_err(|_| CertError::Acme(format!("invalid minute in ASN.1 time {s:?}")))?;
-    let second: u32 = rest[8..10]
+    let second: i8 = rest[8..10]
         .parse()
         .map_err(|_| CertError::Acme(format!("invalid second in ASN.1 time {s:?}")))?;
 
-    Utc.with_ymd_and_hms(year, month, day, hour, minute, second)
-        .single()
-        .ok_or_else(|| CertError::Acme(format!("out-of-range ASN.1 time {s:?}")))
+    jiff::civil::DateTime::new(year, month, day, hour, minute, second, 0)
+        .and_then(|dt| jiff::tz::Offset::UTC.to_timestamp(dt))
+        .map_err(|_| CertError::Acme(format!("out-of-range ASN.1 time {s:?}")))
 }
 
 /// Complete certificate material stored per domain in [`CertCache`]: both the ready-to-serve
@@ -385,9 +385,9 @@ pub enum CachedCertStatus {
     /// A certificate is cached and currently valid (`not_before <= now <= not_after`).
     Valid {
         /// Leaf certificate `notBefore` (UTC).
-        not_before: DateTime<Utc>,
+        not_before: Timestamp,
         /// Leaf certificate `notAfter` (UTC).
-        not_after: DateTime<Utc>,
+        not_after: Timestamp,
     },
 }
 
@@ -395,13 +395,13 @@ pub enum CachedCertStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RetryDeadline {
     /// Retry is eligible at or after this UTC instant.
-    At(DateTime<Utc>),
-    /// Computing `now + backoff` overflowed `DateTime<Utc>::MAX_UTC`; never immediately due.
+    At(Timestamp),
+    /// Computing `now + backoff` overflowed `Timestamp::MAX`; never immediately due.
     Overflow,
 }
 
 impl RetryDeadline {
-    fn is_ready(self, now: DateTime<Utc>) -> bool {
+    fn is_ready(self, now: Timestamp) -> bool {
         match self {
             Self::At(t) => now >= t,
             Self::Overflow => false,
@@ -420,7 +420,7 @@ struct RetryState {
 struct DomainEntry {
     bundle: CertBundle,
     validity: CertValidity,
-    renew_at: DateTime<Utc>,
+    renew_at: Timestamp,
     /// Monotonic generation bumped on every replacement so a lookup that saw an older entry cannot
     /// re-queue renewal after the entry was already replaced.
     generation: u64,
@@ -711,7 +711,7 @@ impl CertCache {
                                 Some(now)
                             } else {
                                 // Wake just after `renew_at` (Go checks `now.After(renewAt)`).
-                                entry.renew_at.checked_add_signed(TimeDelta::seconds(1))
+                                entry.renew_at.checked_add(Duration::from_secs(1)).ok()
                             }
                         }
                     };
@@ -722,12 +722,11 @@ impl CertCache {
                                 Some(RetryDeadline::At(retry_at)) => retry_at.max(due_at),
                                 _ => due_at,
                             };
-                            let delta = target.signed_duration_since(now);
-                            if delta <= TimeDelta::zero() {
+                            let delta = target.duration_since(now);
+                            if delta <= SignedDuration::ZERO {
                                 Duration::ZERO
                             } else {
-                                delta
-                                    .to_std()
+                                Duration::try_from(delta)
                                     .unwrap_or(CERT_REFRESH_INTERVAL)
                                     .min(CERT_REFRESH_INTERVAL)
                             }
@@ -910,7 +909,7 @@ impl CertCache {
     fn lookup_usable(
         &self,
         domain: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         min_validity: Option<Duration>,
     ) -> Result<Option<(CertBundle, Option<u64>)>, CertError> {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
@@ -1142,9 +1141,8 @@ impl CertCache {
             .map_or(0, |r| r.consecutive_failures)
             .saturating_add(1);
         let backoff = retry_backoff_delay(failures);
-        let delta = TimeDelta::from_std(backoff).unwrap_or_else(|_| TimeDelta::hours(1));
         let next_retry_at = now
-            .checked_add_signed(delta)
+            .checked_add(backoff)
             .map_or(RetryDeadline::Overflow, RetryDeadline::At);
         state.retries.insert(
             domain.to_string(),
@@ -1315,21 +1313,21 @@ mod tests {
     use crate::{cert::certified_key_from_pem, serve::tls_acceptor_with_resolver};
 
     #[derive(Debug)]
-    struct FakeClock(RwLock<DateTime<Utc>>);
+    struct FakeClock(RwLock<Timestamp>);
 
     impl FakeClock {
-        fn new(t: DateTime<Utc>) -> Self {
+        fn new(t: Timestamp) -> Self {
             Self(RwLock::new(t))
         }
 
-        fn advance(&self, delta: TimeDelta) {
+        fn advance(&self, delta: SignedDuration) {
             let mut guard = self.0.write().unwrap();
             *guard += delta;
         }
     }
 
     impl CertClock for FakeClock {
-        fn now(&self) -> DateTime<Utc> {
+        fn now(&self) -> Timestamp {
             *self.0.read().unwrap()
         }
     }
@@ -1338,14 +1336,14 @@ mod tests {
     /// and a distinct serial number so tests can verify which cert a handshake served.
     fn make_bundle(
         domain: &str,
-        not_before: DateTime<Utc>,
-        not_after: DateTime<Utc>,
+        not_before: Timestamp,
+        not_after: Timestamp,
         serial: u64,
     ) -> CertBundle {
         let mut params = rcgen::CertificateParams::new(vec![domain.to_string()]).unwrap();
         let epoch = rcgen::date_time_ymd(1970, 1, 1);
-        params.not_before = epoch + Duration::from_secs(not_before.timestamp() as u64);
-        params.not_after = epoch + Duration::from_secs(not_after.timestamp() as u64);
+        params.not_before = epoch + Duration::from_secs(not_before.as_second() as u64);
+        params.not_after = epoch + Duration::from_secs(not_after.as_second() as u64);
         params.serial_number = Some(rcgen::SerialNumber::from(serial));
 
         let key_pair = rcgen::KeyPair::generate().unwrap();
@@ -1364,14 +1362,14 @@ mod tests {
 
     struct FakeIssuer {
         clock: Arc<FakeClock>,
-        lifetime: TimeDelta,
+        lifetime: SignedDuration,
         calls: AtomicUsize,
         fail: AtomicBool,
         gate: Option<Arc<tokio::sync::Notify>>,
     }
 
     impl FakeIssuer {
-        fn new(clock: Arc<FakeClock>, lifetime: TimeDelta) -> Self {
+        fn new(clock: Arc<FakeClock>, lifetime: SignedDuration) -> Self {
             Self {
                 clock,
                 lifetime,
@@ -1495,16 +1493,16 @@ mod tests {
 
     #[test]
     fn parse_cert_validity_extracts_utc_and_generalized_time() {
-        let utc_nb = Utc.with_ymd_and_hms(2026, 1, 15, 10, 30, 0).unwrap();
-        let utc_na = utc_nb + TimeDelta::days(90);
+        let utc_nb = "2026-01-15T10:30:00Z".parse::<Timestamp>().unwrap();
+        let utc_na = utc_nb + SignedDuration::from_hours(90 * 24);
         let utc_bundle = make_bundle("host.tail.ts.net", utc_nb, utc_na, 1);
         let parsed = parse_cert_validity(utc_bundle.certified.cert[0].as_ref()).unwrap();
         assert_eq!(parsed.not_before, utc_nb);
         assert_eq!(parsed.not_after, utc_na);
 
         // RFC 5280 §4.1.2.5: dates in 2050 and later are encoded as GeneralizedTime (0x18).
-        let gen_nb = Utc.with_ymd_and_hms(2055, 6, 1, 0, 0, 0).unwrap();
-        let gen_na = gen_nb + TimeDelta::days(90);
+        let gen_nb = "2055-06-01T00:00:00Z".parse::<Timestamp>().unwrap();
+        let gen_na = gen_nb + SignedDuration::from_hours(90 * 24);
         let gen_bundle = make_bundle("host.tail.ts.net", gen_nb, gen_na, 2);
         let parsed_gen = parse_cert_validity(gen_bundle.certified.cert[0].as_ref()).unwrap();
         assert_eq!(parsed_gen.not_before, gen_nb);
@@ -1516,11 +1514,11 @@ mod tests {
         // UTCTime pivot (RFC 5280 §4.1.2.5.1): 49 -> 2049, 50 -> 1950.
         assert_eq!(
             parse_asn1_time(0x17, b"491231235959Z").unwrap(),
-            Utc.with_ymd_and_hms(2049, 12, 31, 23, 59, 59).unwrap()
+            "2049-12-31T23:59:59Z".parse::<Timestamp>().unwrap()
         );
         assert_eq!(
             parse_asn1_time(0x17, b"500101000000Z").unwrap(),
-            Utc.with_ymd_and_hms(1950, 1, 1, 0, 0, 0).unwrap()
+            "1950-01-01T00:00:00Z".parse::<Timestamp>().unwrap()
         );
         let bad: &[(u8, &[u8])] = &[
             // A multi-byte character puts the fixed offsets inside a char.
@@ -1546,8 +1544,8 @@ mod tests {
 
     #[test]
     fn parse_cert_validity_rejects_truncated_and_oversized_der() {
-        let nb = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-        let bundle = make_bundle("host.tail.ts.net", nb, nb + TimeDelta::days(90), 1);
+        let nb = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
+        let bundle = make_bundle("host.tail.ts.net", nb, nb + SignedDuration::from_hours(90 * 24), 1);
         let der = bundle.certified.cert[0].as_ref();
         // Every truncation is an error, never a panic.
         for len in 0..der.len() {
@@ -1565,9 +1563,9 @@ mod tests {
     #[tokio::test]
     async fn unwatched_lookup_past_threshold_renews_in_background() {
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
-        let issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let issuer = FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24));
         let cache = Arc::new(CertCache::with_clock(
             Arc::clone(&clock) as Arc<dyn CertClock>
         ));
@@ -1576,11 +1574,11 @@ mod tests {
         assert_eq!(cache.next_wakeup_delay(), None);
 
         // Before the threshold a lookup asks for nothing.
-        clock.advance(TimeDelta::days(60));
+        clock.advance(SignedDuration::from_hours(60 * 24));
         cache.get_or_issue(domain, None, &issuer).await.unwrap();
         assert_eq!(cache.next_wakeup_delay(), None);
 
-        clock.advance(TimeDelta::seconds(1));
+        clock.advance(SignedDuration::from_secs(1));
         let c_old = cache.get_or_issue(domain, None, &issuer).await.unwrap();
         assert_eq!(c_old.cert_chain_pem, c1.cert_chain_pem);
         assert_eq!(issuer.calls(), 1);
@@ -1598,19 +1596,19 @@ mod tests {
 
     #[test]
     fn renewal_threshold_matches_go_two_thirds_rule() {
-        let nb = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-        let na = nb + TimeDelta::days(90);
+        let nb = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
+        let na = nb + SignedDuration::from_hours(90 * 24);
         let v = CertValidity {
             not_before: nb,
             not_after: na,
         };
         let renew_at = v.renewal_time().unwrap();
         // 2/3 of 90 days = 60 days (Go feature/acme/cert.go:249).
-        assert_eq!(renew_at, nb + TimeDelta::days(60));
+        assert_eq!(renew_at, nb + SignedDuration::from_hours(60 * 24));
         // Go checks `now.After(renewAt)` (strict inequality, feature/acme/cert.go:185,199).
         assert!(!v.should_renew_at(renew_at, None).unwrap());
         assert!(
-            v.should_renew_at(renew_at + TimeDelta::seconds(1), None)
+            v.should_renew_at(renew_at + SignedDuration::from_secs(1), None)
                 .unwrap()
         );
 
@@ -1637,8 +1635,8 @@ mod tests {
 
     #[test]
     fn debug_redacts_private_key_pem() {
-        let nb = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-        let bundle = make_bundle("host.tail.ts.net", nb, nb + TimeDelta::days(90), 1);
+        let nb = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
+        let bundle = make_bundle("host.tail.ts.net", nb, nb + SignedDuration::from_hours(90 * 24), 1);
         let rendered = format!("{bundle:?}");
         assert!(rendered.contains("<redacted>"));
         assert!(!rendered.contains("BEGIN PRIVATE KEY"));
@@ -1648,9 +1646,9 @@ mod tests {
     #[tokio::test]
     async fn tls_acceptor_serves_renewed_cert_without_restarting_listener() {
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
-        let issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let issuer = FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24));
         let cache = Arc::new(CertCache::with_clock(
             Arc::clone(&clock) as Arc<dyn CertClock>
         ));
@@ -1667,14 +1665,14 @@ mod tests {
         assert_eq!(handshake_leaf_der(&acceptor, domain).await, cert1_der);
 
         // At day 59 (< 2/3 of 90 days): no renewal triggered.
-        clock.advance(TimeDelta::days(59));
+        clock.advance(SignedDuration::from_hours(59 * 24));
         let sweep = cache.renew_due_domains(&issuer).await;
         assert!(sweep.is_empty());
         assert_eq!(issuer.calls(), 1);
         assert_eq!(handshake_leaf_der(&acceptor, domain).await, cert1_der);
 
         // At day 60 + 1 s (> 2/3 of 90 days): background renewal issues cert #2.
-        clock.advance(TimeDelta::days(1) + TimeDelta::seconds(1));
+        clock.advance(SignedDuration::from_hours(24) + SignedDuration::from_secs(1));
         let sweep = cache.renew_due_domains(&issuer).await;
         assert_eq!(sweep.len(), 1);
         assert!(sweep[0].1.is_ok());
@@ -1688,9 +1686,9 @@ mod tests {
     #[tokio::test]
     async fn renewal_failure_keeps_old_cert_and_applies_exponential_backoff() {
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
-        let issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let issuer = FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24));
         let cache = Arc::new(CertCache::with_clock(
             Arc::clone(&clock) as Arc<dyn CertClock>
         ));
@@ -1701,7 +1699,7 @@ mod tests {
         let acceptor = tls_acceptor_with_resolver(resolver).unwrap();
 
         // Cross the 2/3 lifetime threshold with a failing CA.
-        clock.advance(TimeDelta::days(60) + TimeDelta::seconds(1));
+        clock.advance(SignedDuration::from_hours(60 * 24) + SignedDuration::from_secs(1));
         issuer.set_fail(true);
 
         // Failure #1: old cert stays served; backoff = 60 s.
@@ -1714,12 +1712,12 @@ mod tests {
         assert_eq!(handshake_leaf_der(&acceptor, domain).await, cert1_der);
 
         // During backoff (59 s later): no retry attempt.
-        clock.advance(TimeDelta::seconds(59));
+        clock.advance(SignedDuration::from_secs(59));
         assert!(cache.renew_due_domains(&issuer).await.is_empty());
         assert_eq!(issuer.calls(), 2);
 
         // At 60 s: retry #2 runs and fails; backoff doubles to 120 s.
-        clock.advance(TimeDelta::seconds(1));
+        clock.advance(SignedDuration::from_secs(1));
         let res = cache.renew_due_domains(&issuer).await;
         assert_eq!(res.len(), 1);
         assert!(res[0].1.is_err());
@@ -1730,7 +1728,7 @@ mod tests {
 
         // CA recovers; after 120 s retry succeeds, backoff resets, and new cert is served.
         issuer.set_fail(false);
-        clock.advance(TimeDelta::seconds(120));
+        clock.advance(SignedDuration::from_secs(120));
         let res = cache.renew_due_domains(&issuer).await;
         assert_eq!(res.len(), 1);
         assert!(res[0].1.is_ok());
@@ -1743,9 +1741,9 @@ mod tests {
     #[tokio::test]
     async fn min_validity_triggers_sync_renewal_only_when_below_threshold() {
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
-        let issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let issuer = FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24));
         let cache = Arc::new(CertCache::with_clock(
             Arc::clone(&clock) as Arc<dyn CertClock>
         ));
@@ -1754,7 +1752,7 @@ mod tests {
         assert_eq!(issuer.calls(), 1);
 
         // 50 days elapsed -> 40 days remaining. Requesting min_validity = 30 days hits cache.
-        clock.advance(TimeDelta::days(50));
+        clock.advance(SignedDuration::from_hours(50 * 24));
         let c_cached = cache
             .get_or_issue(domain, Some(Duration::from_secs(30 * 86_400)), &issuer)
             .await
@@ -1774,12 +1772,12 @@ mod tests {
     #[tokio::test]
     async fn concurrent_get_or_issue_deduplicates_singleflight() {
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
         let gate = Arc::new(tokio::sync::Notify::new());
         let issuer = Arc::new(FakeIssuer {
             clock: Arc::clone(&clock),
-            lifetime: TimeDelta::days(90),
+            lifetime: SignedDuration::from_hours(90 * 24),
             calls: AtomicUsize::new(0),
             fail: AtomicBool::new(false),
             gate: Some(Arc::clone(&gate)),
@@ -1811,9 +1809,9 @@ mod tests {
     #[tokio::test]
     async fn dropping_last_resolver_stops_watching_domain() {
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
-        let issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let issuer = FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24));
         let cache = Arc::new(CertCache::with_clock(
             Arc::clone(&clock) as Arc<dyn CertClock>
         ));
@@ -1835,9 +1833,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn background_renewal_loop_renews_and_cancels_cleanly() {
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
-        let issuer = Arc::new(FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90)));
+        let issuer = Arc::new(FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24)));
         let cache = Arc::new(CertCache::with_clock(
             Arc::clone(&clock) as Arc<dyn CertClock>
         ));
@@ -1856,7 +1854,7 @@ mod tests {
         assert_eq!(issuer.calls(), 1);
 
         // Advance fake wall clock past 2/3 lifetime and let a handshake wake the background loop.
-        clock.advance(TimeDelta::days(60) + TimeDelta::seconds(1));
+        clock.advance(SignedDuration::from_hours(60 * 24) + SignedDuration::from_secs(1));
         assert_eq!(handshake_leaf_der(&acceptor, domain).await, cert1_der);
 
         // Yield until the background task completes the renewal (no real sleep).
@@ -1878,11 +1876,11 @@ mod tests {
     #[test]
     fn status_reports_not_yet_valid_when_clock_is_before_not_before() {
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+        let start = "2026-06-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
         let cache = CertCache::with_clock(Arc::clone(&clock) as Arc<dyn CertClock>);
 
-        let bundle = make_bundle(domain, start, start + TimeDelta::days(90), 1);
+        let bundle = make_bundle(domain, start, start + SignedDuration::from_hours(90 * 24), 1);
         cache.insert(domain, bundle).unwrap();
         assert!(matches!(
             cache.status(domain),
@@ -1890,20 +1888,20 @@ mod tests {
         ));
 
         // Clock moves back before `not_before`: must report NotYetValid, not Valid or Expired.
-        clock.advance(TimeDelta::hours(-1));
+        clock.advance(SignedDuration::from_hours(-1));
         assert_eq!(cache.status(domain), CachedCertStatus::NotYetValid);
     }
 
     #[tokio::test]
     async fn stale_lookup_does_not_requeue_renewal_after_replacement() {
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
-        let issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let issuer = FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24));
         let cache = CertCache::with_clock(Arc::clone(&clock) as Arc<dyn CertClock>);
 
         cache.get_or_issue(domain, None, &issuer).await.unwrap();
-        clock.advance(TimeDelta::days(60) + TimeDelta::seconds(1));
+        clock.advance(SignedDuration::from_hours(60 * 24) + SignedDuration::from_secs(1));
 
         // Simulate lookup observing the due entry's generation before a concurrent replacement.
         let (_, seen_gen) = cache
@@ -1913,7 +1911,7 @@ mod tests {
         let seen_gen = seen_gen.expect("due cert should return generation");
 
         // Background renewal replaces the cert and clears `requested`.
-        let replacement = make_bundle(domain, clock.now(), clock.now() + TimeDelta::days(90), 2);
+        let replacement = make_bundle(domain, clock.now(), clock.now() + SignedDuration::from_hours(90 * 24), 2);
         cache.store_bundle(domain, replacement, true).unwrap();
         assert_eq!(cache.next_wakeup_delay(), None);
 
@@ -1924,7 +1922,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn slow_issuance_does_not_block_other_domains_in_background_loop() {
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
 
         struct PerDomainGateIssuer {
@@ -1950,7 +1948,7 @@ mod tests {
                         self.fast_calls.fetch_add(1, Ordering::SeqCst);
                     }
                     let nb = self.clock.now();
-                    Ok(make_bundle(&domain, nb, nb + TimeDelta::days(90), 10))
+                    Ok(make_bundle(&domain, nb, nb + SignedDuration::from_hours(90 * 24), 10))
                 })
             }
         }
@@ -2017,9 +2015,9 @@ mod tests {
         }
 
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
-        let issuer = SlowIssuer(FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90)));
+        let issuer = SlowIssuer(FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24)));
         let cache = Arc::new(
             CertCache::with_clock(Arc::clone(&clock) as Arc<dyn CertClock>)
                 .with_renewal_timeout(Duration::from_secs(5 * 60)),
@@ -2039,12 +2037,12 @@ mod tests {
     #[tokio::test]
     async fn cancelling_renewal_clears_in_flight_marker() {
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
         let gate = Arc::new(tokio::sync::Notify::new());
         let gated_issuer = Arc::new(FakeIssuer {
             clock: Arc::clone(&clock),
-            lifetime: TimeDelta::days(90),
+            lifetime: SignedDuration::from_hours(90 * 24),
             calls: AtomicUsize::new(0),
             fail: AtomicBool::new(false),
             gate: Some(Arc::clone(&gate)),
@@ -2066,7 +2064,7 @@ mod tests {
         }
 
         // A replacement sweep using the same cache must be able to renew the domain immediately.
-        let fast_issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let fast_issuer = FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24));
         let sweep = cache.renew_due_domains(&fast_issuer).await;
         assert_eq!(sweep.len(), 1);
         assert!(sweep[0].1.is_ok());
@@ -2076,9 +2074,9 @@ mod tests {
     #[tokio::test]
     async fn backward_clock_jump_does_not_schedule_retry_before_renew_at() {
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
-        let issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let issuer = FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24));
         let cache = Arc::new(CertCache::with_clock(
             Arc::clone(&clock) as Arc<dyn CertClock>
         ));
@@ -2087,7 +2085,7 @@ mod tests {
         let _r = cache.resolver_for(domain).unwrap();
 
         // Move just past renew_at (60 days + 1s), then fail once (retry_at = +60s).
-        clock.advance(TimeDelta::days(60) + TimeDelta::seconds(1));
+        clock.advance(SignedDuration::from_hours(60 * 24) + SignedDuration::from_secs(1));
         issuer.set_fail(true);
         let sweep = cache.renew_due_domains(&issuer).await;
         assert_eq!(sweep.len(), 1);
@@ -2097,9 +2095,9 @@ mod tests {
         // earlier than renew_at (e.g. clock moved back during the attempt), simulate a retry_at
         // before renew_at by moving clock back 1h, failing, then advancing 2 minutes.
         // Here we directly test the exact scenario: clock jumps back 1h before record_renewal_failure.
-        clock.advance(TimeDelta::hours(-1));
+        clock.advance(SignedDuration::from_hours(-1));
         cache.record_renewal_failure(domain); // next_retry_at = (renew_at - 1h + 1s) + 120s < renew_at
-        clock.advance(TimeDelta::minutes(5)); // now > next_retry_at, but now < renew_at!
+        clock.advance(SignedDuration::from_mins(5)); // now > next_retry_at, but now < renew_at!
 
         // Sweep must not renew yet, AND next_wakeup_delay must be positive (waiting for renew_at),
         // not Duration::ZERO (which would busy-spin).
@@ -2114,9 +2112,9 @@ mod tests {
     #[tokio::test]
     async fn listener_free_lookup_records_demand_during_backoff() {
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
-        let issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let issuer = FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24));
         let cache = Arc::new(CertCache::with_clock(
             Arc::clone(&clock) as Arc<dyn CertClock>
         ));
@@ -2125,7 +2123,7 @@ mod tests {
         let resolver = cache.resolver_for(domain).unwrap();
 
         // Cross threshold and fail once (60s backoff).
-        clock.advance(TimeDelta::days(60) + TimeDelta::seconds(1));
+        clock.advance(SignedDuration::from_hours(60 * 24) + SignedDuration::from_secs(1));
         issuer.set_fail(true);
         assert!(cache.renew_due_domains(&issuer).await[0].1.is_err());
         assert_eq!(cache.consecutive_failures(domain), 1);
@@ -2135,14 +2133,14 @@ mod tests {
         assert_eq!(cache.next_wakeup_delay(), None);
 
         // 30s into backoff, a listener-free lookup returns the old cert AND records demand.
-        clock.advance(TimeDelta::seconds(30));
+        clock.advance(SignedDuration::from_secs(30));
         let c_old = cache.get_or_issue(domain, None, &issuer).await.unwrap();
         assert_eq!(c_old.cert_chain_pem, c1.cert_chain_pem);
         assert_eq!(cache.next_wakeup_delay(), Some(Duration::from_secs(30)));
 
         // Once backoff expires and CA recovers, the sweep renews the domain.
         issuer.set_fail(false);
-        clock.advance(TimeDelta::seconds(30));
+        clock.advance(SignedDuration::from_secs(30));
         let sweep = cache.renew_due_domains(&issuer).await;
         assert_eq!(sweep.len(), 1);
         assert!(sweep[0].1.is_ok());
@@ -2176,9 +2174,9 @@ mod tests {
         }
 
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
-        let good_issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let good_issuer = FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24));
         let cache = Arc::new(CertCache::with_clock(
             Arc::clone(&clock) as Arc<dyn CertClock>
         ));
@@ -2188,7 +2186,7 @@ mod tests {
             .await
             .unwrap();
         let _r = cache.resolver_for(domain).unwrap();
-        clock.advance(TimeDelta::days(60) + TimeDelta::seconds(1));
+        clock.advance(SignedDuration::from_hours(60 * 24) + SignedDuration::from_secs(1));
 
         let sweep = cache.renew_due_domains(&EmptyChainIssuer).await;
         assert_eq!(sweep.len(), 1);
@@ -2216,14 +2214,14 @@ mod tests {
             {
                 let domain = domain.to_string();
                 Box::pin(async move {
-                    let nb = self.clock.now() + TimeDelta::hours(1);
-                    Ok(make_bundle(&domain, nb, nb + TimeDelta::days(90), 99))
+                    let nb = self.clock.now() + SignedDuration::from_hours(1);
+                    Ok(make_bundle(&domain, nb, nb + SignedDuration::from_hours(90 * 24), 99))
                 })
             }
         }
 
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
         let future_issuer = FutureIssuer {
             clock: Arc::clone(&clock),
@@ -2242,13 +2240,13 @@ mod tests {
         assert_eq!(cache.status(domain), CachedCertStatus::Missing);
 
         // During background renewal, a not-yet-valid replacement keeps the old cert and backs off.
-        let good_issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let good_issuer = FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24));
         let initial = cache
             .get_or_issue(domain, None, &good_issuer)
             .await
             .unwrap();
         let _r = cache.resolver_for(domain).unwrap();
-        clock.advance(TimeDelta::days(60) + TimeDelta::seconds(1));
+        clock.advance(SignedDuration::from_hours(60 * 24) + SignedDuration::from_secs(1));
 
         let sweep = cache.renew_due_domains(&future_issuer).await;
         assert_eq!(sweep.len(), 1);
@@ -2264,8 +2262,8 @@ mod tests {
     #[tokio::test]
     async fn max_utc_clock_failure_does_not_panic_or_mark_immediately_due() {
         let domain = "node.tail.ts.net";
-        let clock = Arc::new(FakeClock::new(DateTime::<Utc>::MAX_UTC));
-        let issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let clock = Arc::new(FakeClock::new(Timestamp::MAX));
+        let issuer = FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24));
         issuer.set_fail(true);
         let cache = Arc::new(CertCache::with_clock(
             Arc::clone(&clock) as Arc<dyn CertClock>
@@ -2283,9 +2281,9 @@ mod tests {
     #[tokio::test]
     async fn watched_domain_without_cert_persists_retry_backoff() {
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
-        let issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let issuer = FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24));
         issuer.set_fail(true);
         let cache = Arc::new(CertCache::with_clock(
             Arc::clone(&clock) as Arc<dyn CertClock>
@@ -2301,13 +2299,13 @@ mod tests {
         assert_eq!(cache.next_wakeup_delay(), Some(INITIAL_RETRY_BACKOFF));
 
         // Must not retry before backoff elapses.
-        clock.advance(TimeDelta::seconds(59));
+        clock.advance(SignedDuration::from_secs(59));
         assert!(cache.renew_due_domains(&issuer).await.is_empty());
         assert_eq!(issuer.calls(), 1);
 
         // At 60s, retries and succeeds when CA recovers.
         issuer.set_fail(false);
-        clock.advance(TimeDelta::seconds(1));
+        clock.advance(SignedDuration::from_secs(1));
         let sweep = cache.renew_due_domains(&issuer).await;
         assert_eq!(sweep.len(), 1);
         assert!(sweep[0].1.is_ok());
@@ -2317,9 +2315,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn renewal_waiting_on_domain_lock_times_out_and_frees_its_slot() {
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
-        let issuer = Arc::new(FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90)));
+        let issuer = Arc::new(FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24)));
         let cache = Arc::new(
             CertCache::with_clock(Arc::clone(&clock) as Arc<dyn CertClock>)
                 .with_max_concurrent_renewals(1)
@@ -2357,9 +2355,9 @@ mod tests {
     #[tokio::test]
     async fn clearing_in_flight_marker_wakes_a_loop_that_skipped_the_domain() {
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
-        let issuer = Arc::new(FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90)));
+        let issuer = Arc::new(FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24)));
         let cache = Arc::new(CertCache::with_clock(
             Arc::clone(&clock) as Arc<dyn CertClock>
         ));
@@ -2394,30 +2392,30 @@ mod tests {
     #[test]
     fn resolve_for_handshake_returns_none_for_expired_and_not_yet_valid() {
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
         let cache = Arc::new(CertCache::with_clock(
             Arc::clone(&clock) as Arc<dyn CertClock>
         ));
-        let bundle = make_bundle(domain, start, start + TimeDelta::days(90), 1);
+        let bundle = make_bundle(domain, start, start + SignedDuration::from_hours(90 * 24), 1);
         cache.insert(domain, bundle).unwrap();
 
         // Valid inside window.
         assert!(cache.resolve_for_handshake(domain).is_some());
 
         // Past not_after -> must return None (fail closed).
-        clock.advance(TimeDelta::days(91));
+        clock.advance(SignedDuration::from_hours(91 * 24));
         assert!(
             cache.resolve_for_handshake(domain).is_none(),
             "expired certificate must not be returned for handshake"
         );
 
         // Before not_before -> must return None.
-        let before_clock = Arc::new(FakeClock::new(start - TimeDelta::hours(1)));
+        let before_clock = Arc::new(FakeClock::new(start - SignedDuration::from_hours(1)));
         let before_cache = Arc::new(CertCache::with_clock(
             Arc::clone(&before_clock) as Arc<dyn CertClock>
         ));
-        let future_bundle = make_bundle(domain, start, start + TimeDelta::days(90), 2);
+        let future_bundle = make_bundle(domain, start, start + SignedDuration::from_hours(90 * 24), 2);
         before_cache.insert(domain, future_bundle).unwrap();
         assert!(
             before_cache.resolve_for_handshake(domain).is_none(),
@@ -2428,9 +2426,9 @@ mod tests {
     #[tokio::test]
     async fn renew_due_domains_handles_duration_max_timeout_without_panicking() {
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
-        let issuer = Arc::new(FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90)));
+        let issuer = Arc::new(FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24)));
         let cache = Arc::new(
             CertCache::with_clock(Arc::clone(&clock) as Arc<dyn CertClock>)
                 .with_renewal_timeout(Duration::MAX),
@@ -2444,16 +2442,16 @@ mod tests {
     #[tokio::test]
     async fn queued_renewal_skips_issuance_after_last_resolver_drops() {
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
-        let issuer = Arc::new(FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90)));
+        let issuer = Arc::new(FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24)));
         let cache = Arc::new(CertCache::with_clock(
             Arc::clone(&clock) as Arc<dyn CertClock>
         ));
         let due_bundle = make_bundle(
             domain,
-            start - TimeDelta::days(80),
-            start + TimeDelta::days(10),
+            start - SignedDuration::from_hours(80 * 24),
+            start + SignedDuration::from_hours(10 * 24),
             1,
         );
         cache.insert(domain, due_bundle).unwrap();
@@ -2482,7 +2480,7 @@ mod tests {
 
     #[test]
     fn resolver_for_rejects_off_tailnet_name() {
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
         let cache = Arc::new(CertCache::with_clock(
             Arc::clone(&clock) as Arc<dyn CertClock>
@@ -2500,13 +2498,13 @@ mod tests {
     #[tokio::test]
     async fn insert_due_cert_wakes_sleeping_renewal_worker() {
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
-        let issuer = Arc::new(FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90)));
+        let issuer = Arc::new(FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24)));
         let cache = Arc::new(CertCache::with_clock(
             Arc::clone(&clock) as Arc<dyn CertClock>
         ));
-        let fresh = make_bundle(domain, start, start + TimeDelta::days(90), 1);
+        let fresh = make_bundle(domain, start, start + SignedDuration::from_hours(90 * 24), 1);
         cache.insert(domain, fresh).unwrap();
         let _r = cache.resolver_for(domain).unwrap();
 
@@ -2519,8 +2517,8 @@ mod tests {
         // Replacing the fresh cert with an already-due cert must wake the sleeping worker.
         let due = make_bundle(
             domain,
-            start - TimeDelta::days(80),
-            start + TimeDelta::days(10),
+            start - SignedDuration::from_hours(80 * 24),
+            start + SignedDuration::from_hours(10 * 24),
             2,
         );
         cache.insert(domain, due).unwrap();
@@ -2542,14 +2540,14 @@ mod tests {
     /// one watcher and one retry state.
     #[tokio::test]
     async fn domain_keys_ignore_ascii_case_and_trailing_dot() {
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
-        let issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let issuer = FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24));
         let cache = Arc::new(CertCache::with_clock(
             Arc::clone(&clock) as Arc<dyn CertClock>
         ));
 
-        let bundle = make_bundle("node.tail.ts.net", start, start + TimeDelta::days(90), 1);
+        let bundle = make_bundle("node.tail.ts.net", start, start + SignedDuration::from_hours(90 * 24), 1);
         cache.insert("node.tail.ts.net", bundle).unwrap();
         assert!(matches!(
             cache.status("Node.Tail.TS.net."),
@@ -2584,17 +2582,17 @@ mod tests {
     }
 
     impl CertClock for RenewOnFirstNowClock {
-        fn now(&self) -> DateTime<Utc> {
+        fn now(&self) -> Timestamp {
             let t = self.inner.now();
             let Some(cache) = self.cache.get().and_then(std::sync::Weak::upgrade) else {
                 return t;
             };
             let lock_free = cache.state.try_write().is_ok();
             if lock_free && !self.fired.swap(true, Ordering::SeqCst) {
-                let later = t + TimeDelta::hours(1);
-                let bundle = make_bundle("node.tail.ts.net", later, later + TimeDelta::days(90), 2);
+                let later = t + SignedDuration::from_hours(1);
+                let bundle = make_bundle("node.tail.ts.net", later, later + SignedDuration::from_hours(90 * 24), 2);
                 cache.insert("node.tail.ts.net", bundle).unwrap();
-                self.inner.advance(TimeDelta::hours(1));
+                self.inner.advance(SignedDuration::from_hours(1));
             }
             t
         }
@@ -2604,7 +2602,7 @@ mod tests {
     /// certificate installed just before the read is not reported as not yet valid.
     #[test]
     fn readers_sample_clock_after_reading_entry() {
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         for check_status in [true, false] {
             let clock = Arc::new(RenewOnFirstNowClock {
                 inner: FakeClock::new(start),
@@ -2616,8 +2614,8 @@ mod tests {
             ));
             let old = make_bundle(
                 "node.tail.ts.net",
-                start - TimeDelta::days(1),
-                start + TimeDelta::days(89),
+                start - SignedDuration::from_hours(24),
+                start + SignedDuration::from_hours(89 * 24),
                 1,
             );
             cache.insert("node.tail.ts.net", old).unwrap();
@@ -2640,9 +2638,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn lock_timeout_does_not_mark_a_replacement_certificate_failed() {
         let domain = "node.tail.ts.net";
-        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let start = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = Arc::new(FakeClock::new(start));
-        let issuer = FakeIssuer::new(Arc::clone(&clock), TimeDelta::days(90));
+        let issuer = FakeIssuer::new(Arc::clone(&clock), SignedDuration::from_hours(90 * 24));
         let cache = Arc::new(
             CertCache::with_clock(Arc::clone(&clock) as Arc<dyn CertClock>)
                 .with_renewal_timeout(Duration::from_secs(5)),
@@ -2655,7 +2653,7 @@ mod tests {
         let held = lock.lock().await;
         let (sweep, ()) = tokio::join!(cache.renew_due_domains(&issuer), async {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let fresh = make_bundle(domain, start, start + TimeDelta::days(90), 7);
+            let fresh = make_bundle(domain, start, start + SignedDuration::from_hours(90 * 24), 7);
             cache.insert(domain, fresh).unwrap();
         });
         drop(held);
@@ -2671,9 +2669,9 @@ mod tests {
     fn try_spawn_renewal_loop_without_runtime_errors() {
         let cache = Arc::new(CertCache::new());
         let clock = Arc::new(FakeClock::new(
-            Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+            "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap(),
         ));
-        let issuer = Arc::new(FakeIssuer::new(clock, TimeDelta::days(90)));
+        let issuer = Arc::new(FakeIssuer::new(clock, SignedDuration::from_hours(90 * 24)));
         assert!(
             cache
                 .try_spawn_renewal_loop(issuer as Arc<dyn CertIssuer>)

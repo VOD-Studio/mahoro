@@ -478,7 +478,7 @@ pub struct Env {
     /// Control's clock minus ours, as the peer tracker's expiry manager holds it: the tracker is
     /// the only writer, and the dataplane adds it to the local clock when it judges a new claim on
     /// a node key ([`dataplane::apply_peer_state`](crate::dataplane::apply_peer_state)).
-    pub(crate) clock_offset: Arc<watch::Sender<chrono::TimeDelta>>,
+    pub(crate) clock_offset: Arc<watch::Sender<jiff::SignedDuration>>,
 
     /// Whether the runtime is shutdown.
     ///
@@ -645,7 +645,7 @@ impl Env {
             interface_addrs: None,
             send_path_lost: Arc::default(),
             tracker_inputs: Arc::default(),
-            clock_offset: Arc::new(watch::Sender::new(chrono::TimeDelta::zero())),
+            clock_offset: Arc::new(watch::Sender::new(jiff::SignedDuration::ZERO)),
         };
 
         (

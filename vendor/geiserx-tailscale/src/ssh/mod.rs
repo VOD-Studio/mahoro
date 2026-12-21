@@ -185,9 +185,7 @@ impl crate::Device {
 
 /// Current wall-clock time as Unix seconds, derived from [`std::time::SystemTime`].
 ///
-/// The root crate does not depend on `chrono`, and the workspace pins it without the `clock`
-/// feature anyway, so policy evaluation takes a Unix timestamp instead of a `DateTime`. An
-/// unreadable clock (time before the Unix epoch) is clamped to [`i64::MAX`] so SSH-rule expiry
+/// An unreadable clock (time before the Unix epoch) is clamped to [`i64::MAX`] so SSH-rule expiry
 /// **fails closed**: a broken clock makes every time-limited rule look already-expired (deny)
 /// rather than perpetually-live.
 pub(crate) fn now_unix_secs() -> i64 {
@@ -200,9 +198,7 @@ pub(crate) fn now_unix_secs() -> i64 {
 /// Format `unix_secs` as ISO 8601 basic date-time in UTC (`20060102T150405`), Go
 /// `tstime.BasicDateTTime`.
 ///
-/// Hand-rolled rather than pulled from `chrono`: the root crate deliberately has no `chrono`
-/// dependency (see [`now_unix_secs`]), and this is the only place it would be needed. The
-/// days-to-civil-date conversion is Howard Hinnant's `civil_from_days`, the same algorithm Go's
+/// The days-to-civil-date conversion uses Howard Hinnant's `civil_from_days`, the same algorithm Go's
 /// `time` package uses, valid for any year in the proleptic Gregorian calendar.
 pub(crate) fn basic_date_t_time(unix_secs: i64) -> String {
     let days = unix_secs.div_euclid(86_400);

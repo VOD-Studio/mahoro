@@ -579,7 +579,7 @@ fn trusted_row(
 }
 
 /// A key expiry long past on any clock this test runs on.
-fn long_ago() -> chrono::DateTime<chrono::Utc> {
+fn long_ago() -> jiff::Timestamp {
     "2021-01-01T00:00:00Z".parse().expect("a time")
 }
 
@@ -671,7 +671,7 @@ async fn a_later_expired_row_cannot_change_a_verified_key() {
             Some((1, marked(key))),
             "Expired: {control_marked_expired}"
         );
-        tracker.reevaluate_expiry(local_now() + chrono::TimeDelta::hours(1));
+        tracker.reevaluate_expiry(local_now() + jiff::SignedDuration::from_hours(1));
         assert_eq!(
             installed(&tracker),
             Some((1, marked(key))),
@@ -698,7 +698,7 @@ async fn a_later_expired_row_cannot_change_the_published_key() {
     let sample = |hours| {
         Some(ts_control::ControlTimeSample {
             epoch: ts_control::Epoch::initial(),
-            control: now + chrono::TimeDelta::hours(hours),
+            control: now + jiff::SignedDuration::from_hours(hours),
             local_at_receive: now,
         })
     };
@@ -872,7 +872,7 @@ async fn a_clock_correction_restores_no_key_the_lock_did_not_judge() {
         let (_tka_tx, tka_rx) =
             tokio::sync::watch::channel(locked.then(|| Arc::new(go.authority())));
         let (time_tx, time_rx) =
-            tokio::sync::watch::channel(sample(initial, now + chrono::TimeDelta::hours(2)));
+            tokio::sync::watch::channel(sample(initial, now + jiff::SignedDuration::from_hours(2)));
         let (epoch_tx, epoch_rx) = tokio::sync::watch::channel(initial);
         let tracker = PeerTracker::spawn((env.clone(), tka_rx, time_rx, epoch_rx));
         let tap = KeyTap::subscribed(&env).await;
@@ -880,7 +880,7 @@ async fn a_clock_correction_restores_no_key_the_lock_did_not_judge() {
         // Signed over the marked key only, and expired on control's clock.
         let mut row = trusted_row(&go, "s", 1, marked(key));
         row.node_key = key.into();
-        row.node_key_expiry = Some(now + chrono::TimeDelta::hours(1));
+        row.node_key_expiry = Some(now + jiff::SignedDuration::from_hours(1));
         let mut twin = trusted_row(&go, "s", 2, twin_key);
         twin.node_key_expiry = row.node_key_expiry;
         let rows = if with_twin {
@@ -1011,7 +1011,7 @@ async fn an_expired_peer_is_judged_on_its_broken_key() {
     let now = local_now();
     let (mut tracker, _tka_tx) = PeerTracker::for_test(test_env(), Some(go.authority()));
     let mut row = trusted_row(&go, "s", 1, key);
-    row.node_key_expiry = Some(now + chrono::TimeDelta::hours(1));
+    row.node_key_expiry = Some(now + jiff::SignedDuration::from_hours(1));
     let update = ts_control::PeerUpdate::Full(vec![row]);
     let installed = |tracker: &PeerTracker| {
         tracker
@@ -1022,7 +1022,7 @@ async fn an_expired_peer_is_judged_on_its_broken_key() {
 
     tracker.apply_peer_update(&update, now);
     assert_eq!(installed(&tracker), Some(key));
-    tracker.apply_peer_update(&update, now + chrono::TimeDelta::hours(2));
+    tracker.apply_peer_update(&update, now + jiff::SignedDuration::from_hours(2));
     assert_eq!(
         installed(&tracker),
         None,

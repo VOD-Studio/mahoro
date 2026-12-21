@@ -20,7 +20,7 @@ use std::{
     sync::Arc,
 };
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use ts_control::{CLOCK_SKEW_EXPIRY_FLOOR_SECS, ExpiryManager, FoldedMap, Node, PeerMap};
 use ts_keys::DiscoPublicKey;
 use ts_transport::PeerId;
@@ -41,7 +41,7 @@ pub(super) struct AdmitCtx<'a> {
     /// The clock delta to control's time; only its `&self` methods are used.
     pub(super) clock: &'a ExpiryManager,
     /// This node's wall clock.
-    pub(super) local_now: DateTime<Utc>,
+    pub(super) local_now: Timestamp,
 }
 
 /// What a pass changed, in the shapes [`PeerState`](super::PeerState) publishes, and the soonest
@@ -53,7 +53,7 @@ pub(super) struct Admission {
     /// Rows that left: filtered, absent, replaced under their control ID, or reset.
     pub(super) deletions: HashSet<PeerId>,
     /// The soonest future key expiry among the judged rows and the self node, in local time.
-    pub(super) next_expiry: Option<DateTime<Utc>>,
+    pub(super) next_expiry: Option<Timestamp>,
 }
 
 /// [`NodeBackend::install_with`] refused a map without a self node; nothing changed.
@@ -67,14 +67,14 @@ struct WholeRecord {
     /// pass, a refilter included).
     authority: Option<Arc<ts_tka::Authority>>,
     /// The clock delta the pass judged expiry under.
-    clock_delta: TimeDelta,
+    clock_delta: SignedDuration,
     /// Control's time at the pass: before it, a key the pass found expired is not expired.
-    judged_at: DateTime<Utc>,
+    judged_at: Timestamp,
     /// The earliest peer key expiry after `judged_at`, over every row the map offered, the lock's
     /// filtered ones too: from then on a key the pass did not flag is expired.
-    judged_until: Option<DateTime<Utc>>,
+    judged_until: Option<Timestamp>,
     /// The pass's [`Admission::next_expiry`].
-    deadline: Option<DateTime<Utc>>,
+    deadline: Option<Timestamp>,
     /// Whether `deadline` is the skew floor, not an expiry.
     floored: bool,
 }
@@ -85,7 +85,7 @@ impl WholeRecord {
     /// only drops entries below control's time. The floor is recognised by its value, so a real
     /// expiry at exactly the floor's instant (`local_now + 30 s` at the pass) counts as the floor:
     /// the delta then declines and the map is admitted whole, which is only slower.
-    fn deadline_holds(&self, control_now: DateTime<Utc>, local_now: DateTime<Utc>) -> bool {
+    fn deadline_holds(&self, control_now: Timestamp, local_now: Timestamp) -> bool {
         self.deadline
             .is_none_or(|d| !self.floored && d >= control_now && d >= local_now)
     }
@@ -129,7 +129,7 @@ impl NodeBackend {
         let control_now = ctx.clock.control_now(ctx.local_now);
         // A pass below the expiry clock floor flags nothing, so a delta may not lean on it.
         self.last_whole = (control_now >= ts_control::flag_expired_peers_epoch()).then(|| {
-            let floor = ctx.local_now + TimeDelta::seconds(CLOCK_SKEW_EXPIRY_FLOOR_SECS);
+            let floor = ctx.local_now + SignedDuration::from_secs(CLOCK_SKEW_EXPIRY_FLOOR_SECS);
             WholeRecord {
                 authority: ctx.authority.cloned(),
                 clock_delta: ctx.clock.clock_delta(),
@@ -467,7 +467,7 @@ pub(super) fn plain_hook(db: &mut PeerDb, row: ControlRow<'_>, _wire: &Node) -> 
 mod tests {
     use std::collections::BTreeSet;
 
-    use chrono::TimeDelta;
+    use jiff::SignedDuration;
     use ed25519_dalek::SigningKey;
     use ts_control::NodeId;
     use ts_tka::{AumHash, Authority, Key, KeyKind, NodeKeySignature, State, resign_nks};
@@ -477,8 +477,8 @@ mod tests {
         authority_trusting, peer_node, rotation_with_expiring_successor, sign_with_rotation_pubkey,
     };
 
-    fn at(secs: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, 0).unwrap()
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_second(secs).unwrap()
     }
 
     /// An unsigned row with control ID `id` and node key `[key; 32]`, which never expires.
@@ -488,7 +488,7 @@ mod tests {
         node
     }
 
-    fn with_expiry(mut node: Node, expiry: Option<DateTime<Utc>>) -> Node {
+    fn with_expiry(mut node: Node, expiry: Option<Timestamp>) -> Node {
         node.node_key_expiry = expiry;
         node
     }
@@ -508,7 +508,7 @@ mod tests {
     fn ctx<'a>(
         clock: &'a ExpiryManager,
         authority: Option<&'a Arc<Authority>>,
-        local_now: DateTime<Utc>,
+        local_now: Timestamp,
     ) -> AdmitCtx<'a> {
         AdmitCtx {
             authority,
@@ -555,8 +555,8 @@ mod tests {
     #[test]
     fn go_flag_expired_peers() {
         let now = at(1_673_373_129);
-        let (past, future) = (now - TimeDelta::hours(1), now + TimeDelta::hours(1));
-        let before_epoch = ts_control::flag_expired_peers_epoch() - TimeDelta::seconds(1);
+        let (past, future) = (now - SignedDuration::from_hours(1), now + SignedDuration::from_hours(1));
+        let before_epoch = ts_control::flag_expired_peers_epoch() - SignedDuration::from_secs(1);
         let n = |id, expiry| with_expiry(row(id, 0), expiry);
         let cases = [
             (
@@ -576,7 +576,7 @@ mod tests {
                 before_epoch,
                 vec![
                     n(1, Some(future)),
-                    n(2, Some(before_epoch - TimeDelta::hours(1))),
+                    n(2, Some(before_epoch - SignedDuration::from_hours(1))),
                 ],
                 false,
             ),
@@ -625,10 +625,10 @@ mod tests {
     #[test]
     fn go_next_peer_expiry() {
         let now = at(1_675_725_516);
-        let (none, past) = (None, Some(now - TimeDelta::hours(1)));
+        let (none, past) = (None, Some(now - SignedDuration::from_hours(1)));
         let (future, later) = (
-            Some(now + TimeDelta::hours(1)),
-            Some(now + TimeDelta::hours(2)),
+            Some(now + SignedDuration::from_hours(1)),
+            Some(now + SignedDuration::from_hours(2)),
         );
         let n = |id, expiry| with_expiry(row(id, id as u8), expiry);
         let cases = [
@@ -675,14 +675,14 @@ mod tests {
         // ClockSkew: the local clock runs two hours fast, so a peer that expired an hour ago on
         // it expires in an hour on control's; the answer is floored at 30 seconds from now.
         let mut clock = ExpiryManager::new();
-        clock.on_control_time(now - TimeDelta::hours(2), now);
+        clock.on_control_time(now - SignedDuration::from_hours(2), now);
         let mut nb = NodeBackend::default();
         let got = nb.install_with(
             map(vec![n(1, past)]),
             &ctx(&clock, None, now),
             &mut plain_hook,
         );
-        assert_eq!(got.unwrap().next_expiry, Some(now + TimeDelta::seconds(30)));
+        assert_eq!(got.unwrap().next_expiry, Some(now + SignedDuration::from_secs(30)));
     }
 
     /// Go `TestTKAFilterNetmap` (`ipn/ipnlocal/tailnet-lock_test.go:587`), through `install_with`. Its
@@ -797,7 +797,7 @@ mod tests {
         assert_ne!(b2, b);
         assert_eq!((rotated.upserts, rotated.deletions), (set([b2]), set([b])));
 
-        let hour = TimeDelta::hours(1);
+        let hour = SignedDuration::from_hours(1);
         let expiring = with_expiry(row(2, 3), Some(now + hour));
         let gone = nb.install_with(
             map(vec![expiring.clone()]),
@@ -873,7 +873,7 @@ mod tests {
     #[test]
     fn refilter_flags_in_place_and_never_restores() {
         let now = at(1_700_000_000);
-        let hour = TimeDelta::hours(1);
+        let hour = SignedDuration::from_hours(1);
         let clock = ExpiryManager::new();
         let mut nb = NodeBackend::default();
         assert_eq!(
@@ -976,7 +976,7 @@ mod tests {
         let now = at(1_700_000_000);
         let (a, b) = rotation_with_expiring_successor(&trusted, now);
         let clock = ExpiryManager::new();
-        let later = now + TimeDelta::hours(2);
+        let later = now + SignedDuration::from_hours(2);
 
         let mut nb = NodeBackend::default();
         let first = nb.install_with(
@@ -1000,7 +1000,7 @@ mod tests {
         );
         assert_eq!(installed(&nb), BTreeSet::from([a.id]));
 
-        let renewed = with_expiry(b.clone(), Some(later + TimeDelta::hours(1)));
+        let renewed = with_expiry(b.clone(), Some(later + SignedDuration::from_hours(1)));
         let back = nb.install_with(
             map(vec![a.clone(), renewed]),
             &ctx(&clock, lock, later),
@@ -1047,7 +1047,7 @@ mod tests {
         );
 
         // Go reads expiries before its lock filter, so the filtered row's expiry still counts.
-        let soon = Some(now + TimeDelta::hours(1));
+        let soon = Some(now + SignedDuration::from_hours(1));
         let rows = vec![
             signed(1, [1; 32], &key_a),
             with_expiry(signed(2, [2; 32], &key_b), soon),

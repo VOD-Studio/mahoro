@@ -2633,7 +2633,7 @@ mod tests {
         let mut update = ts_control::NetmapFrameDecoder::default()
             .state_update(frame)
             .expect("an update");
-        update.netmap_cache = writer.fold(frame, chrono::DateTime::UNIX_EPOCH);
+        update.netmap_cache = writer.fold(frame, jiff::Timestamp::UNIX_EPOCH);
         tracker
             .ask(Arc::new(update))
             .await

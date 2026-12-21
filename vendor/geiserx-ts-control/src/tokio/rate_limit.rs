@@ -103,10 +103,10 @@ fn parse_http_date(value: &str) -> Option<SystemTime> {
     ];
     let when = FORMATS
         .iter()
-        .find_map(|format| chrono::NaiveDateTime::parse_from_str(value, format).ok())?
-        .and_utc();
-    let secs = u64::try_from(when.timestamp()).ok()?;
-    Some(UNIX_EPOCH + Duration::new(secs, when.timestamp_subsec_nanos()))
+        .find_map(|format| jiff::civil::DateTime::strptime(format, value).ok())?;
+    let utc = jiff::tz::Offset::UTC.to_timestamp(when).ok()?;
+    let secs = u64::try_from(utc.as_second()).ok()?;
+    Some(UNIX_EPOCH + Duration::from_secs(secs))
 }
 
 /// Wait out a rate limit before the next attempt: [`RateLimitError::wait`], which caps the delay

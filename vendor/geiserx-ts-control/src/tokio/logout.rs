@@ -24,7 +24,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use ts_capabilityversion::CapabilityVersion;
 use ts_control_serde::{HostInfo, RegisterRequest};
 use ts_http_util::{BytesBody, ClientExt, Http2, StatusCode};
@@ -45,18 +45,17 @@ pub(super) const LOGOUT_TIMEOUT: Duration = Duration::from_secs(30);
 /// clock (and tolerates minor client/server clock skew).
 const EXPIRY_BACKDATE_SECS: u64 = 10;
 
-/// A `DateTime<Utc>` a few seconds in the past, used as the logout expiry. Built from `SystemTime`
-/// (chrono's `clock` feature / `Utc::now()` is not enabled in this workspace, so the timestamp is
-/// derived from the std clock and converted). Falls back to the Unix epoch if the system clock is
+/// A timestamp a few seconds in the past, used as the logout expiry.
+/// Falls back to the Unix epoch if the system clock is
 /// before 1970 (control still treats epoch as "in the past", so logout still works) or if the
 /// backdated value somehow overflows the representable range.
-fn past_expiry() -> DateTime<Utc> {
+fn past_expiry() -> Timestamp {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
         .saturating_sub(EXPIRY_BACKDATE_SECS);
-    DateTime::<Utc>::from_timestamp(secs as i64, 0).unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
+    Timestamp::from_second(secs as i64).unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
 /// The internal failure kinds a logout request can surface.
@@ -377,9 +376,9 @@ mod tests {
             .unwrap_or(0);
         let expiry = past_expiry();
         assert!(
-            expiry.timestamp() < now_secs,
+            expiry.as_second() < now_secs,
             "logout expiry ({}) must be before now ({now_secs})",
-            expiry.timestamp()
+            expiry.as_second()
         );
     }
 }

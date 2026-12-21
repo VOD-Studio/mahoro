@@ -5,7 +5,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use kameo::{
     actor::{ActorRef, Spawn as _},
     message::{Context, Message},
@@ -39,8 +39,8 @@ use crate::{
 /// A clock well above the expiry manager's floor.
 const BASE: i64 = 1_800_000_000;
 
-fn at(secs: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(BASE + secs, 0).unwrap()
+fn at(secs: i64) -> Timestamp {
+    Timestamp::from_second(BASE + secs).unwrap()
 }
 
 /// What the tests read off the bus: the tracker's snapshots, its [`Block`]s, and marks that order
@@ -121,7 +121,7 @@ impl Message<ParkDerp> for Multiderp {
 struct TimerState;
 
 impl Message<TimerState> for ControlRunner {
-    type Reply = (Epoch, u64, Option<DateTime<Utc>>);
+    type Reply = (Epoch, u64, Option<Timestamp>);
     async fn handle(&mut self, _: TimerState, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
         (
             self.backend.epoch(),
@@ -368,10 +368,10 @@ impl Rig {
         let now = local_now();
         self.control_time.send_replace(Some(ControlTimeSample {
             epoch: E0,
-            control: now + TimeDelta::seconds(offset),
+            control: now + SignedDuration::from_secs(offset),
             local_at_receive: now,
         }));
-        let want = TimeDelta::seconds(offset);
+        let want = SignedDuration::from_secs(offset);
         self.env
             .clock_offset
             .subscribe()
@@ -468,7 +468,7 @@ impl Rig {
     }
 
     /// A map of epoch `epoch` whose self node expires at `expiry` and whose peers are `peers`.
-    async fn map(&self, epoch: Epoch, expiry: Option<DateTime<Utc>>, peers: &[Node]) {
+    async fn map(&self, epoch: Epoch, expiry: Option<Timestamp>, peers: &[Node]) {
         self.status(map_status(
             epoch,
             self.self_node(self.own, expiry),
@@ -478,7 +478,7 @@ impl Rig {
         .await;
     }
 
-    fn self_node(&self, key: NodePublicKey, expiry: Option<DateTime<Utc>>) -> Node {
+    fn self_node(&self, key: NodePublicKey, expiry: Option<Timestamp>) -> Node {
         Node {
             node_key_expiry: expiry,
             ..peer_node("self", key.to_bytes(), Vec::new())
@@ -585,7 +585,7 @@ const E0: Epoch = Epoch::initial();
 async fn an_expired_self_withdraws_the_tunnel_and_an_extension_restores_it() {
     let rig = Rig::start().await;
     let peers = [row("a", 2, 2), row("b", 3, 3)];
-    rig.map(E0, Some(local_now() + TimeDelta::hours(1)), &peers)
+    rig.map(E0, Some(local_now() + SignedDuration::from_hours(1)), &peers)
         .await;
     rig.state(DeviceState::Running).await;
     rig.routes(&[("a", 2), ("b", 3)]).await;
@@ -593,7 +593,7 @@ async fn an_expired_self_withdraws_the_tunnel_and_an_extension_restores_it() {
     assert_eq!(rig.blocks().await, 0);
 
     // `ExpireKey`: the self key's expiry is a minute past.
-    rig.map(E0, Some(local_now() - TimeDelta::minutes(1)), &peers)
+    rig.map(E0, Some(local_now() - SignedDuration::from_mins(1)), &peers)
         .await;
     rig.state(DeviceState::Expired).await;
     assert!(rig.down("a", 2).await && rig.down("b", 3).await);
@@ -601,7 +601,7 @@ async fn an_expired_self_withdraws_the_tunnel_and_an_extension_restores_it() {
     assert!(rig.last().withdrawn);
 
     // `ExtendKey`.
-    rig.map(E0, Some(local_now() + TimeDelta::minutes(1)), &peers)
+    rig.map(E0, Some(local_now() + SignedDuration::from_mins(1)), &peers)
         .await;
     rig.state(DeviceState::Running).await;
     assert!(rig.up("a", 2, 2).await && rig.up("b", 3, 3).await);
@@ -614,8 +614,8 @@ async fn an_expired_self_withdraws_the_tunnel_and_an_extension_restores_it() {
 #[tokio::test]
 async fn changes_while_blocked_reach_the_tunnel_only_as_the_later_set() {
     let rig = Rig::start().await;
-    let live = Some(local_now() + TimeDelta::hours(1));
-    let past = Some(local_now() - TimeDelta::hours(1));
+    let live = Some(local_now() + SignedDuration::from_hours(1));
+    let past = Some(local_now() - SignedDuration::from_hours(1));
     rig.map(E0, live, &[row("a", 2, 2), row("b", 3, 3)]).await;
     rig.routes(&[("a", 2), ("b", 3)]).await;
     assert!(rig.up("a", 2, 2).await);
@@ -793,8 +793,8 @@ async fn a_block_is_not_held_with_the_map_that_causes_it() {
     });
     let peers = [row("a", 2, 2)];
     let (live, past) = (
-        local_now() + TimeDelta::hours(1),
-        local_now() - TimeDelta::hours(1),
+        local_now() + SignedDuration::from_hours(1),
+        local_now() - SignedDuration::from_hours(1),
     );
     // The unlocked map first, so the tunnel is up.
     rig.status(map_status(
@@ -853,8 +853,8 @@ async fn a_recovery_map_that_removes_a_peer_while_held_never_brings_it_back() {
         disabled: false,
     });
     let (live, past) = (
-        local_now() + TimeDelta::hours(1),
-        local_now() - TimeDelta::hours(1),
+        local_now() + SignedDuration::from_hours(1),
+        local_now() - SignedDuration::from_hours(1),
     );
     let both = [row("a", 2, 2), row("p", 3, 3)];
     rig.map(E0, Some(live), &both).await;
@@ -915,7 +915,7 @@ async fn a_url_on_a_live_key_leaves_the_tunnel_up() {
     let rig = Rig::start().await;
     rig.map(
         E0,
-        Some(local_now() + TimeDelta::hours(1)),
+        Some(local_now() + SignedDuration::from_hours(1)),
         &[row("a", 2, 2)],
     )
     .await;
@@ -935,7 +935,7 @@ async fn a_url_on_a_live_key_leaves_the_tunnel_up() {
 #[tokio::test]
 async fn a_login_result_alone_keeps_the_tunnel_withdrawn() {
     let rig = Rig::start().await;
-    let past = Some(local_now() - TimeDelta::hours(1));
+    let past = Some(local_now() - SignedDuration::from_hours(1));
     rig.map(E0, past, &[row("a", 2, 2)]).await;
     rig.routes(&[("a", 2)]).await;
     rig.status(rig.login_result(AuthKind::Succeeded)).await;
@@ -955,7 +955,7 @@ async fn a_logout_while_blocked_keeps_the_tunnel_withdrawn_until_a_map_decides()
     let rig = Rig::start().await;
     rig.map(
         E0,
-        Some(local_now() - TimeDelta::hours(1)),
+        Some(local_now() - SignedDuration::from_hours(1)),
         &[row("a", 2, 2)],
     )
     .await;
@@ -972,7 +972,7 @@ async fn a_logout_while_blocked_keeps_the_tunnel_withdrawn_until_a_map_decides()
         persist: Some(persist(&fresh)),
         ..map_status(
             next,
-            rig.self_node(fresh.public, Some(local_now() + TimeDelta::hours(1))),
+            rig.self_node(fresh.public, Some(local_now() + SignedDuration::from_hours(1))),
             &[row("a", 2, 2)],
             None,
         )
@@ -996,7 +996,7 @@ async fn a_logout_while_blocked_keeps_the_tunnel_withdrawn_until_a_map_decides()
 #[tokio::test]
 async fn a_rotation_with_a_stalled_derp_step_recovers_at_the_tunnel_step() {
     let rig = Rig::start().await;
-    let past = Some(local_now() - TimeDelta::hours(1));
+    let past = Some(local_now() - SignedDuration::from_hours(1));
     rig.map(E0, past, &[row("a", 2, 2)]).await;
     rig.routes(&[("a", 2)]).await;
     assert!(rig.down("a", 2).await);
@@ -1004,7 +1004,7 @@ async fn a_rotation_with_a_stalled_derp_step_recovers_at_the_tunnel_step() {
     let fresh = Arc::new(NodeKeyPair::new());
     let (unpark, parked) = tokio::sync::oneshot::channel();
     rig.multiderp.tell(ParkDerp(parked)).await.unwrap();
-    let live = Some(local_now() + TimeDelta::hours(1));
+    let live = Some(local_now() + SignedDuration::from_hours(1));
     let status = Status {
         persist: Some(persist(&fresh)),
         ..map_status(
@@ -1040,7 +1040,7 @@ async fn a_rotation_with_a_stalled_derp_step_recovers_at_the_tunnel_step() {
 #[tokio::test]
 async fn a_removed_node_is_withdrawn_once_and_only_a_map_lifts_it() {
     let rig = Rig::start().await;
-    let live = Some(local_now() + TimeDelta::hours(1));
+    let live = Some(local_now() + SignedDuration::from_hours(1));
     rig.map(E0, live, &[row("a", 2, 2)]).await;
     rig.routes(&[("a", 2)]).await;
     assert!(rig.up("a", 2, 2).await);
@@ -1077,7 +1077,7 @@ async fn a_removal_before_any_map_blocks_the_first_map_s_decision() {
     assert_eq!(rig.blocks().await, 1);
     rig.map(
         E0,
-        Some(local_now() + TimeDelta::hours(1)),
+        Some(local_now() + SignedDuration::from_hours(1)),
         &[row("a", 2, 2)],
     )
     .await;
@@ -1093,7 +1093,7 @@ async fn a_removal_of_an_expired_node_adds_no_block_and_a_url_does_not_lift_it()
     let rig = Rig::start().await;
     rig.map(
         E0,
-        Some(local_now() - TimeDelta::hours(1)),
+        Some(local_now() - SignedDuration::from_hours(1)),
         &[row("a", 2, 2)],
     )
     .await;
@@ -1116,7 +1116,7 @@ async fn a_removal_of_an_earlier_epoch_does_nothing() {
     let rig = Rig::start().await;
     rig.map(
         E0,
-        Some(local_now() + TimeDelta::hours(1)),
+        Some(local_now() + SignedDuration::from_hours(1)),
         &[row("a", 2, 2)],
     )
     .await;
@@ -1140,7 +1140,7 @@ async fn a_removal_during_a_held_map_withdraws_at_once() {
         ..Setup::default()
     })
     .await;
-    let live = Some(local_now() + TimeDelta::hours(1));
+    let live = Some(local_now() + SignedDuration::from_hours(1));
     let peers = [row("a", 2, 2)];
     rig.map(E0, live, &peers).await;
     rig.routes(&[("a", 2)]).await;
@@ -1163,7 +1163,7 @@ async fn a_removal_during_a_held_map_withdraws_at_once() {
 #[tokio::test]
 async fn a_logout_after_a_removal_stays_blocked_until_a_map_decides() {
     let rig = Rig::start().await;
-    let live = Some(local_now() + TimeDelta::hours(1));
+    let live = Some(local_now() + SignedDuration::from_hours(1));
     rig.map(E0, live, &[row("a", 2, 2)]).await;
     rig.routes(&[("a", 2)]).await;
     let a = rig.peer("a");
@@ -1624,7 +1624,7 @@ async fn a_logout_tells_the_tracker_whether_the_runner_is_blocked() {
     let rig = Rig::start().await;
     rig.map(
         E0,
-        Some(local_now() - TimeDelta::hours(1)),
+        Some(local_now() - SignedDuration::from_hours(1)),
         &[row("a", 2, 2)],
     )
     .await;
@@ -1635,7 +1635,7 @@ async fn a_logout_tells_the_tracker_whether_the_runner_is_blocked() {
     let rig = Rig::start().await;
     rig.map(
         E0,
-        Some(local_now() + TimeDelta::hours(1)),
+        Some(local_now() + SignedDuration::from_hours(1)),
         &[row("a", 2, 2)],
     )
     .await;
@@ -1654,7 +1654,7 @@ async fn a_held_map_released_after_a_removal_does_not_lift_it() {
         ..Setup::default()
     })
     .await;
-    let live = Some(local_now() + TimeDelta::hours(1));
+    let live = Some(local_now() + SignedDuration::from_hours(1));
     let peers = [row("a", 2, 2)];
     rig.map(E0, live, &peers).await;
     rig.routes(&[("a", 2)]).await;
@@ -1707,7 +1707,7 @@ fn tka_synced_without_a_chain() -> super::TkaSynced {
 async fn the_verdict_and_the_arming_read_the_clock_once() {
     let _clock = test_clock::install(at(0));
     let rig = Rig::start().await;
-    test_clock::tick(TimeDelta::seconds(1));
+    test_clock::tick(SignedDuration::from_secs(1));
     rig.map(E0, Some(at(0)), &[]).await;
     rig.state(DeviceState::Running).await;
     assert_eq!(rig.runner.ask(TimerState).await.unwrap().2, Some(at(10)));
@@ -1720,7 +1720,7 @@ async fn the_verdict_and_the_arming_read_the_clock_once() {
 #[tokio::test(start_paused = true)]
 async fn a_replay_deadline_survives_the_time_before_the_runner_starts() {
     let _clock = test_clock::install(at(0));
-    test_clock::tick(TimeDelta::seconds(1));
+    test_clock::tick(SignedDuration::from_secs(1));
     let rig = Rig::with(Setup {
         cache: Some(Box::new(|key| {
             replay::cache_with("deadline", &replay::self_json(&replay::rfc3339(0), key), "")
@@ -1745,7 +1745,7 @@ async fn a_held_recovery_discarded_by_a_logout_leaves_the_tunnel_withdrawn_until
         ..Setup::default()
     })
     .await;
-    let live = Some(local_now() + TimeDelta::hours(1));
+    let live = Some(local_now() + SignedDuration::from_hours(1));
     let peers = [row("a", 2, 2)];
     rig.map(E0, live, &peers).await;
     rig.routes(&[("a", 2)]).await;
@@ -2121,7 +2121,7 @@ fn an_unrepresentable_expiry_has_no_deadline() {
         })
     };
     let now = at(0);
-    let far = chrono::DateTime::<chrono::Utc>::MAX_UTC;
+    let far = jiff::Timestamp::MAX;
     assert!(super::expiry_deadline(node(far), now).is_none());
     assert!(super::expiry_deadline(node(at(60)), now).is_some());
 }

@@ -1746,9 +1746,8 @@ fn status_node_json(n: &StatusNode) -> serde_json::Value {
         "ipv4": n.ipv4.to_string(),
         "ipv6": n.ipv6.to_string(),
         "online": n.online,
-        // Unix seconds — a feature-free encoding (chrono is `default-features = false` here, so the
-        // `to_rfc3339`/`Display` formatters are unavailable; `timestamp()` is always present).
-        "last_seen": n.last_seen.map(|t| t.timestamp()),
+        // Whole Unix seconds, rounded down also for pre-epoch timestamps.
+        "last_seen": n.last_seen.map(|t| t.as_second() - i64::from(t.subsec_nanosecond() < 0)),
         "allowed_routes": n.allowed_routes.iter().map(|r| r.to_string()).collect::<Vec<_>>(),
         "is_exit_node": n.is_exit_node,
         "cur_addr": n.cur_addr.map(|a| a.to_string()),
@@ -4093,7 +4092,7 @@ mod key_commit_tests {
         }"#
         .replace("SELF_KEY", &self_key.to_string());
         writer
-            .fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH)
+            .fold(frame.as_bytes(), jiff::Timestamp::UNIX_EPOCH)
             .expect("an acknowledgement")
             .installed()
             .await;

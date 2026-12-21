@@ -175,7 +175,7 @@ impl ExpireAllNodes {
                 node["Key"] = node_key;
                 if expired {
                     // Go `time.Now().Add(-1 * time.Minute)`, as RFC 3339 like Go's `time.Time`.
-                    let expiry = super::netmap_cache_writer::now() - chrono::TimeDelta::minutes(1);
+                    let expiry = super::netmap_cache_writer::now() - jiff::SignedDuration::from_mins(1);
                     node["KeyExpiry"] = serde_json::to_value(expiry).unwrap();
                 }
                 let body = serde_json::json!({ "Node": node }).to_string();
