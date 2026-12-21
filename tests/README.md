@@ -287,6 +287,22 @@ Default mixed trackers in the snapshot run cost 806 B bare, 905 with labels,
 Keeping details out of compact trackers costs **one extra allocation** per
 embedded tracker (about 10 B net), not a saving for embedded observers.
 
+`python3 -B tests/parity/benchmark-tracking-throughput.py --baseline "$BASELINE"
+--build "$CANDIDATE" --json-out rates.json` uses the same namespace and checks
+every byte, including global totals after attaching a Controller. Compare
+[shared CPUs](../docs/benchmarks/sessions-throughput.csv) (four rounds, then
+eight on CPUs 0–7) with [separate CPUs](../docs/benchmarks/sessions-split-cpu.csv)
+(`taskset -c 4-7`, `--rounds 8 --daemon-cpus 0 1 2 3 --single-mib 128`).
+A fresh low-memory headless single download breached the 10% gate in the
+eight-round schedules (5/8 pairs each; split median 6,619 → 5,377 MiB/s).
+It did not reproduce as sustained loss with a warm relay: [24 alternating
+pairs](../docs/benchmarks/sessions-warm.csv), one fixed daemon per revision
+on CPU 2, client on 4–7, one warm-up then fresh 96 MiB downloads, yielded
+6,437 → 6,442 MiB/s and a paired median of −0.37%. Four queue settings
+(256/512/1,024 KiB and kernel default) gave no repeatable improvement over
+512 KiB. Do not attribute the warm result to a cold daemon or tune the
+queue from a single throughput sample.
+
 ## Config validation (Linux, glibc and cc)
 
 ```sh
