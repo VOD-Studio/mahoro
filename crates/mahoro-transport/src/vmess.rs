@@ -566,17 +566,17 @@ impl ChunkCipher {
     }
 
     #[inline]
+    fn seal_ring(key: &LessSafeKey, count: u16, iv: &[u8; 16], data: &mut [u8]) -> ring::aead::Tag {
+        key.seal_in_place_separate_tag(Self::make_nonce(count, iv), Aad::empty(), data)
+            .expect("VMess AEAD seal")
+    }
+
+    #[inline]
     fn seal_into(&self, count: u16, iv: &[u8; 16], plain: &[u8], out: &mut Vec<u8>) {
         let start = out.len();
         out.extend_from_slice(plain);
         if let Self::Ring(key) = self {
-            let tag = key
-                .seal_in_place_separate_tag(
-                    Self::make_nonce(count, iv),
-                    Aad::empty(),
-                    &mut out[start..],
-                )
-                .expect("VMess AEAD seal");
+            let tag = Self::seal_ring(key, count, iv, &mut out[start..]);
             out.extend_from_slice(tag.as_ref());
         }
     }
@@ -1234,23 +1234,31 @@ impl VmessWriter {
         Ok(())
     }
 
-    fn poll_drain(
-        &mut self,
+    fn poll_wire(
         io: &mut (impl AsyncWrite + Unpin),
         cx: &mut Context<'_>,
+        wire: &[u8],
+        position: &mut usize,
     ) -> Poll<io::Result<()>> {
-        while self.position < self.buffer.len() {
-            let size = std::task::ready!(
-                Pin::new(&mut *io).poll_write(cx, &self.buffer[self.position..])
-            )?;
+        while *position < wire.len() {
+            let size = std::task::ready!(Pin::new(&mut *io).poll_write(cx, &wire[*position..]))?;
             if size == 0 {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::WriteZero,
                     "VMess underlying write closed",
                 )));
             }
-            self.position += size;
+            *position += size;
         }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_drain(
+        &mut self,
+        io: &mut (impl AsyncWrite + Unpin),
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        std::task::ready!(Self::poll_wire(io, cx, &self.buffer, &mut self.position))?;
         self.buffer.clear();
         self.position = 0;
         Poll::Ready(Ok(()))
@@ -1283,6 +1291,83 @@ impl<IO: AsyncRead + Unpin> AsyncRead for VmessStream<IO> {
         buf.put_slice(&this.reader.raw[this.read_plain.start..end]);
         this.read_plain.start = end;
         Poll::Ready(Ok(()))
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> VmessStream<IO> {
+    /// Receive TCP directly into masked AEAD records in the relay window.
+    /// `None` leaves both streams untouched for the ordinary copy path.
+    /// A source error ends the input like EOF and is saved in `read_error`
+    /// for the relay to report after flushing. Write errors are immediate.
+    pub fn poll_tcp_upload(
+        &mut self,
+        cx: &mut Context<'_>,
+        src: &tokio::net::TcpStream,
+        scratch: &mut [u8],
+        read_error: &mut Option<io::Error>,
+    ) -> Option<Poll<io::Result<usize>>> {
+        const RECORD: usize = 2 + CHUNK_SIZE;
+        const PAYLOAD: usize = CHUNK_SIZE - TAG_SIZE;
+        const OVERHEAD: usize = 2 + TAG_SIZE;
+
+        let writer = &mut self.writer;
+        let ChunkCipher::Ring(key) = &writer.cipher else {
+            return None;
+        };
+        // Leave queued headers and backpressure to the ordinary writer. Padding
+        // and authenticated lengths need a different layout in the relay window.
+        if writer.framing.options != (OPT_CHUNK_STREAM | OPT_CHUNK_MASKING)
+            || !writer.buffer.is_empty()
+            || scratch.len() <= OVERHEAD
+        {
+            return None;
+        }
+
+        let mut slots: [_; 4] = std::array::from_fn(|_| io::IoSliceMut::new(&mut []));
+        let mut count = 0;
+        for (slot, record) in slots.iter_mut().zip(scratch.chunks_mut(RECORD)) {
+            if record.len() <= OVERHEAD {
+                break;
+            }
+            let end = record.len() - TAG_SIZE;
+            *slot = io::IoSliceMut::new(&mut record[2..end]);
+            count += 1;
+        }
+        let n = loop {
+            let Poll::Ready(ready) = src.poll_read_ready(cx) else {
+                return Some(Poll::Pending);
+            };
+            match ready.and_then(|()| src.try_read_vectored(&mut slots[..count])) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) => {
+                    *read_error = Some(error);
+                    return Some(Poll::Ready(Ok(0)));
+                }
+                Ok(0) => return Some(Poll::Ready(Ok(0))),
+                Ok(n) => break n,
+            }
+        };
+
+        let wire = &mut scratch[..n + n.div_ceil(PAYLOAD) * OVERHEAD];
+        for record in wire.chunks_mut(RECORD) {
+            let (header, body) = record.split_at_mut(2);
+            header.copy_from_slice(&writer.framing.mask(body.len() as u16).to_be_bytes());
+            let (data, tag) = body.split_at_mut(body.len() - TAG_SIZE);
+            let sealed = ChunkCipher::seal_ring(key, writer.count, &writer.iv, data);
+            tag.copy_from_slice(sealed.as_ref());
+            writer.count = writer.count.wrapping_add(1);
+        }
+
+        // The caller may immediately reuse scratch, even on a partial write.
+        let mut sent = 0;
+        let result = VmessWriter::poll_wire(&mut self.io, cx, wire, &mut sent);
+        if sent < wire.len() {
+            writer.buffer.extend_from_slice(&wire[sent..]);
+        }
+        Some(match result {
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            _ => Poll::Ready(Ok(n)),
+        })
     }
 }
 
@@ -1522,6 +1607,84 @@ mod tests {
             srv.await.unwrap();
             assert_eq!(client.read(&mut echoed).await.unwrap(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn tcp_upload_keeps_record_boundaries_and_pending_ciphertext() {
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (feed, accepted) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let mut feed = feed.unwrap();
+        let (src, _) = accepted.unwrap();
+        let (send, recv) = tokio::io::duplex(997);
+        let uid = Uuid::new_v4();
+        let mut client = VmessStream::client(
+            send,
+            uid,
+            VmessSecurity::Aes128Gcm,
+            CMD_TCP,
+            &SocksAddr::Domain("example.com".into(), 443),
+        )
+        .unwrap();
+        client.write_all(b"prefix").await.unwrap();
+        client.flush().await.unwrap();
+        let server = VmessServer::with_alter_ids([(uid.into_bytes(), 0)]);
+        let (_, _, mut receiver) = server.accept(recv).await.unwrap();
+
+        const PAYLOAD: usize = super::CHUNK_SIZE - super::TAG_SIZE;
+        let data: Vec<_> = (0..9 * PAYLOAD + 1).map(|i| (i % 251) as u8).collect();
+        let write = async {
+            feed.write_all(&data).await.unwrap();
+            feed.shutdown().await.unwrap();
+        };
+        let relay = async {
+            let mut expected = vec![b"prefix".len()];
+            let mut scratch = vec![0; 4 * 0x3fff];
+            let mut read_error = None;
+            loop {
+                let n = std::future::poll_fn(|cx| {
+                    client
+                        .poll_tcp_upload(cx, &src, &mut scratch, &mut read_error)
+                        .unwrap()
+                })
+                .await
+                .unwrap();
+                if n == 0 {
+                    break;
+                }
+                expected.extend((0..n).step_by(PAYLOAD).map(|i| (n - i).min(PAYLOAD)));
+                scratch.fill(0);
+                client.flush().await.unwrap();
+            }
+            assert!(read_error.is_none());
+            client.write_all(b"suffix").await.unwrap();
+            client.shutdown().await.unwrap();
+            expected.push(b"suffix".len());
+            expected
+        };
+        let read = async {
+            let mut lengths = Vec::new();
+            let mut received = Vec::new();
+            while let Some(range) =
+                std::future::poll_fn(|cx| receiver.reader.poll_chunk(&mut receiver.io, cx))
+                    .await
+                    .unwrap()
+            {
+                lengths.push(range.len());
+                received.extend_from_slice(&receiver.reader.raw[range]);
+            }
+            (lengths, received)
+        };
+        let (_, expected, (lengths, received)) = tokio::join!(write, relay, read);
+        assert_eq!(lengths, expected);
+        assert_eq!(received.len(), data.len() + 12);
+        assert_eq!(&received[..6], b"prefix");
+        assert_eq!(&received[6..6 + data.len()], &data);
+        assert_eq!(&received[6 + data.len()..], b"suffix");
     }
 
     #[tokio::test]

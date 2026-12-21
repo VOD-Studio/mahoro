@@ -2950,6 +2950,7 @@ impl CopyDir {
             &mut W,
             &mut std::task::Context<'_>,
             &mut [u8],
+            &mut Option<io::Error>,
         ) -> Option<std::task::Poll<io::Result<usize>>>,
     ) -> std::task::Poll<io::Result<()>>
     where
@@ -3017,7 +3018,7 @@ impl CopyDir {
                 return Poll::Pending;
             }
 
-            if let Some(result) = bulk(rd, wr, cx, &mut self.buf) {
+            if let Some(result) = bulk(rd, wr, cx, &mut self.buf, &mut self.read_error) {
                 match result {
                     Poll::Ready(Ok(0)) => self.read_done = true,
                     Poll::Ready(Ok(n)) => {
@@ -3125,17 +3126,27 @@ async fn relay_bidirectional(
         // Pending or an error. No counters are left outstanding across awaits.
         if !up_done {
             let mut bytes = 0;
-            let result = up.poll_copy(cx, &mut a, &mut b, &mut bytes, |src, dst, cx, scratch| {
-                let InboundStream::Tcp(tcp) = src else {
-                    return None;
-                };
-                if scratch.len() != RELAY_BUF_SIZE {
-                    return None;
-                }
-                relay_transport(dst.as_mut())?
-                    .downcast_mut::<SsStream<BoxedStream>>()?
-                    .poll_tcp_upload(cx, tcp, scratch)
-            });
+            let result = up.poll_copy(
+                cx,
+                &mut a,
+                &mut b,
+                &mut bytes,
+                |src, dst, cx, scratch, read_error| {
+                    let InboundStream::Tcp(tcp) = src else {
+                        return None;
+                    };
+                    if scratch.len() != RELAY_BUF_SIZE {
+                        return None;
+                    }
+                    let transport = relay_transport(dst.as_mut())?;
+                    if let Some(ss) = transport.downcast_mut::<SsStream<BoxedStream>>() {
+                        return ss.poll_tcp_upload(cx, tcp, scratch);
+                    }
+                    transport
+                        .downcast_mut::<mahoro_transport::vmess::VmessStream<BoxedStream>>()?
+                        .poll_tcp_upload(cx, tcp, scratch, read_error)
+                },
+            );
             tracker.record_upload(bytes as i64);
             if let Poll::Ready(res) = result {
                 res?;
@@ -3144,7 +3155,7 @@ async fn relay_bidirectional(
         }
         if !down_done {
             let mut bytes = 0;
-            let result = down.poll_copy(cx, &mut b, &mut a, &mut bytes, |src, dst, cx, _| {
+            let result = down.poll_copy(cx, &mut b, &mut a, &mut bytes, |src, dst, cx, _, _| {
                 let InboundStream::Tcp(tcp) = dst else {
                     return None;
                 };
@@ -3350,6 +3361,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bulk_upload_flushes_accepted_bytes_before_reporting_a_source_error() {
+        use std::io::ErrorKind;
+        use std::pin::Pin;
+        use std::task::Poll;
+        use tokio::io::{AsyncWrite, BufWriter};
+
+        let (writer, mut reader) = tokio::io::duplex(3);
+        let mut writer = BufWriter::new(writer);
+        let mut dir = super::CopyDir::new(Vec::new());
+        let mut bytes = 0;
+        let send = async {
+            let mut source = &b"accepted"[..];
+            let error = std::future::poll_fn(|cx| {
+                dir.poll_copy(
+                    cx,
+                    &mut source,
+                    &mut writer,
+                    &mut bytes,
+                    |src, dst, cx, _, read_error| {
+                        if src.is_empty() {
+                            *read_error = Some(ErrorKind::ConnectionReset.into());
+                            return Some(Poll::Ready(Ok(0)));
+                        }
+                        let result = Pin::new(dst).poll_write(cx, src);
+                        if let Poll::Ready(Ok(n)) = result {
+                            *src = &src[n..];
+                        }
+                        Some(result)
+                    },
+                )
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ConnectionReset);
+            drop(writer);
+        };
+        let mut output = Vec::new();
+        let (_, read) = tokio::join!(send, reader.read_to_end(&mut output));
+        assert_eq!(read.unwrap(), bytes);
+        assert_eq!(output, b"accepted");
+    }
+
+    #[tokio::test]
     async fn relay_delivers_complete_records_before_a_read_error_under_backpressure() {
         use std::io;
         use std::pin::Pin;
@@ -3378,7 +3432,9 @@ mod tests {
         let mut source = Records(0);
         let send = async {
             let error = std::future::poll_fn(|cx| {
-                dir.poll_copy(cx, &mut source, &mut writer, &mut bytes, |_, _, _, _| None)
+                dir.poll_copy(cx, &mut source, &mut writer, &mut bytes, |_, _, _, _, _| {
+                    None
+                })
             })
             .await
             .unwrap_err();
