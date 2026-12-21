@@ -12,11 +12,12 @@ pub(super) fn run(args: &[String]) -> Result<(), (u8, String)> {
     let [operation, options @ .., request] = args else {
         return Err((2, USAGE.into()));
     };
+    let (pairs, remainder) = options.as_chunks::<2>();
     if operation != "test"
-        || !options.len().is_multiple_of(2)
-        || !options
-            .chunks_exact(2)
-            .all(|pair| matches!(pair[0].as_str(), "-d" | "-f") && pair[1] != "-")
+        || !remainder.is_empty()
+        || !pairs
+            .iter()
+            .all(|[flag, value]| matches!(flag.as_str(), "-d" | "-f") && value != "-")
     {
         return Err((2, USAGE.into()));
     }
