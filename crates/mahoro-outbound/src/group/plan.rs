@@ -33,6 +33,7 @@ pub(super) struct PlannedGroup {
     pub interval: Option<Duration>,
     pub timeout: Duration,
     pub max_failures: i64,
+    pub chain_health: bool,
     pub fallback: String,
     pub lazy: bool,
     pub disable_udp: bool,
@@ -185,6 +186,11 @@ impl<'a> Common<'a> {
                 self.fallback
             ));
         }
+        let chain_health = match self.kind.as_str() {
+            "smart" => true,
+            "fallback" | "url-test" => decode_flag(&self.fields, "chain-health", false)?,
+            _ => false,
+        };
         let include = Arc::new(NameFilters::parse(&self.filter)?);
         if self.include_providers {
             self.sources = registry
@@ -203,7 +209,9 @@ impl<'a> Common<'a> {
                 self.proxies
                     .extend(std::iter::repeat_n(proxy, count).map(str::to_owned));
             }
-            if self.proxies.is_empty() && self.sources.is_empty() {
+            // An opt-in automatic group must not invent a DIRECT/COMPATIBLE
+            // member when include-all resolves to an empty set.
+            if !chain_health && self.proxies.is_empty() && self.sources.is_empty() {
                 self.proxies.push(self.fallback.clone());
             }
         }
@@ -234,6 +242,7 @@ impl<'a> Common<'a> {
         }
         let kind = self.variant()?;
         Ok(PlannedGroup {
+            chain_health,
             name: name.into(),
             kind,
             proxies: self.proxies,

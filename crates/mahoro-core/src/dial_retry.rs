@@ -14,6 +14,43 @@ use tokio::time::{Instant, sleep, timeout_at};
 
 const MAX_ATTEMPTS: u32 = 10;
 
+#[derive(Debug)]
+struct Committed(io::Error);
+
+impl std::fmt::Display for Committed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Error for Committed {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// A zero-byte handshake failure can be retried. Once any application byte
+/// has been accepted, neither a short write nor a failed flush is replayable.
+pub(crate) async fn write_handshake(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    payload: &[u8],
+) -> io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let sent = writer.write(payload).await?;
+    if sent == 0 {
+        if !payload.is_empty() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        return writer.flush().await;
+    }
+    let committed = |error: io::Error| io::Error::new(error.kind(), Committed(error));
+    writer
+        .write_all(&payload[sent..])
+        .await
+        .map_err(committed)?;
+    writer.flush().await.map_err(committed)
+}
+
 pub(crate) struct DialRetry {
     deadline: Instant,
     attempts: u32,
@@ -65,7 +102,8 @@ impl DialRetry {
 fn permanent(error: &io::Error) -> bool {
     let mut cause: &(dyn Error + 'static) = error;
     loop {
-        if cause.is::<LoopbackRejection>()
+        if cause.is::<Committed>()
+            || cause.is::<LoopbackRejection>()
             || matches!(
                 cause.downcast_ref::<DnsError>(),
                 Some(
@@ -91,6 +129,24 @@ fn permanent(error: &io::Error) -> bool {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn short_handshake_and_failed_flush_never_schedule_payload_replay() {
+        use tokio::io::{AsyncReadExt, BufWriter, duplex};
+        let (mut tx, mut rx) = duplex(2);
+        let read = async move {
+            let mut data = [0; 2];
+            rx.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"ab");
+        };
+        let (result, ()) = tokio::join!(write_handshake(&mut tx, b"abcd"), read);
+        assert!(permanent(&result.unwrap_err()));
+        let (tx, rx) = duplex(2);
+        drop(rx);
+        let mut buffered = BufWriter::new(tx);
+        let error = write_handshake(&mut buffered, b"abcd").await.unwrap_err();
+        assert!(permanent(&error));
+    }
 
     #[test]
     fn permanent_failures_are_recognized_through_wrappers() {

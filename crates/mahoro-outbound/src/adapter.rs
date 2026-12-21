@@ -553,14 +553,25 @@ pub struct ProxyInfo {
     pub icon: String,
 }
 
+pub(crate) struct DialHop {
+    pub name: Arc<str>,
+    pub landing: Weak<dyn ProxyAdapter>,
+}
+
+impl PartialEq for DialHop {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
 /// Shared runtime services passed into outbound adapters when dialing.
 #[derive(Clone)]
 pub struct DialContext {
     pub dialer: Arc<Dialer>,
     pub resolver: Arc<DnsResolver>,
     proxy_dialer: Option<Arc<dyn ProxyDialer>>,
-    upstream_proxy: Option<Arc<str>>,
-    visited_proxies: Vec<Arc<str>>,
+    upstream_proxy: Option<Arc<DialHop>>,
+    visited_proxies: Vec<Arc<DialHop>>,
     pub(crate) brutal_socket: Option<Arc<Mutex<Option<BrutalSocket>>>>,
     pub(crate) enrollment: Option<EnrollmentDial>,
 }
@@ -707,10 +718,14 @@ impl DialContext {
         }
     }
 
-    pub(crate) fn via_proxy(&self, name: &Arc<str>) -> Self {
+    pub(crate) fn via_proxy(&self, hop: &Arc<DialHop>) -> Self {
         let mut context = self.clone();
-        context.upstream_proxy = Some(name.clone());
+        context.upstream_proxy = Some(hop.clone());
         context
+    }
+
+    pub(crate) fn landing(&self) -> Option<&Weak<dyn ProxyAdapter>> {
+        self.visited_proxies.last().map(|hop| &hop.landing)
     }
 
     #[cfg(any(
@@ -787,10 +802,11 @@ impl DialContext {
     }
 
     fn upstream(&self) -> io::Result<Option<(&str, &dyn ProxyDialer, Self)>> {
-        let Some(name) = &self.upstream_proxy else {
+        let Some(hop) = &self.upstream_proxy else {
             return Ok(None);
         };
-        if self.visited_proxies.contains(name) {
+        let name = &hop.name;
+        if self.visited_proxies.contains(hop) {
             return Err(io::Error::other(format!(
                 "dialer-proxy cycle through {name}"
             )));
@@ -803,7 +819,7 @@ impl DialContext {
         })?;
         let mut next = self.clone();
         next.upstream_proxy = None;
-        next.visited_proxies.push(name.clone());
+        next.visited_proxies.push(hop.clone());
         Ok(Some((name, dialer.as_ref(), next)))
     }
 }
@@ -1270,6 +1286,11 @@ pub trait ProxyAdapter: Send + Sync {
         None
     }
 
+    /// Opt-in automatic selection at the named dialer-proxy boundary.
+    fn scheduler(&self) -> Option<crate::group::Scheduler<'_>> {
+        None
+    }
+
     fn test_url(&self) -> Option<&str> {
         None
     }
@@ -1459,33 +1480,36 @@ async fn run_url_test(
     expected: &[RangeInclusive<u16>],
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> io::Result<(u16, bool)> {
-    let measure = delay::measure(adapter, ctx, url, timeout);
-    #[cfg(feature = "embed")]
-    let measure = URL_TEST.scope((), mahoro_dns::resolver::isolated_request(measure));
-    let result = if let Some(cancel) = cancel {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
-            result = measure => {
-                if cancel.is_cancelled() {
-                    return Err(io::ErrorKind::Interrupted.into());
+    crate::group::probe(async {
+        let measure = delay::measure(adapter, ctx, url, timeout);
+        #[cfg(feature = "embed")]
+        let measure = URL_TEST.scope((), mahoro_dns::resolver::isolated_request(measure));
+        let result = if let Some(cancel) = cancel {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
+                result = measure => {
+                    if cancel.is_cancelled() {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    result
                 }
-                result
             }
+        } else {
+            measure.await
+        };
+        let delay = result.as_ref().map_or(0, |&(_, delay)| delay);
+        let alive = result.as_ref().is_ok_and(|&(status, _)| {
+            expected.is_empty() || expected.iter().any(|range| range.contains(&status))
+        });
+        if let Some(store) = adapter.delay_store() {
+            store.push_probe(url, delay, if alive { delay } else { 0 });
+        } else {
+            adapter.record_delay(delay);
         }
-    } else {
-        measure.await
-    };
-    let delay = result.as_ref().map_or(0, |&(_, delay)| delay);
-    let alive = result.as_ref().is_ok_and(|&(status, _)| {
-        expected.is_empty() || expected.iter().any(|range| range.contains(&status))
-    });
-    if let Some(store) = adapter.delay_store() {
-        store.push_probe(url, delay, if alive { delay } else { 0 });
-    } else {
-        adapter.record_delay(delay);
-    }
-    result.map(|(_, delay)| (delay, alive))
+        result.map(|(_, delay)| (delay, alive))
+    })
+    .await
 }
 
 fn parse_http_url(url: &str) -> io::Result<(bool, String, u16, String)> {

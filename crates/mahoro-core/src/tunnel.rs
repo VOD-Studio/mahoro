@@ -2078,15 +2078,9 @@ impl Tunnel {
                             Some(payload) => payload,
                             None => prefix.insert(read.as_mut().await).as_slice(),
                         };
-                        if payload.is_empty() {
-                            let _ = dial.stream.write(&[]).await?;
-                        } else {
-                            dial.stream.write_all(payload).await?;
-                        }
-                        dial.stream.flush().await?;
+                        crate::dial_retry::write_handshake(&mut dial.stream, payload).await?;
                         initial_upload = payload.len() as i64;
-                        // Preserve the prefix across failed writes, but never replay
-                        // bytes already accepted by the winning handshake.
+                        // Only a handshake that accepted nothing can retry this prefix.
                         prefix = None;
                     }
                     Ok(dial)

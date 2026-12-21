@@ -23,13 +23,17 @@ use crate::adapter::{
 use crate::provider::{NameFilters, ProviderActivity, ProxySnapshot, ProxySource};
 
 mod balance;
+mod chain;
 mod failure;
+mod feedback;
 mod order;
 mod plan;
 #[cfg(feature = "embed")]
 mod routes;
 use balance::Balance;
 pub use balance::BalanceStrategy;
+pub(crate) use chain::probe;
+pub use chain::{Health, Scheduler};
 use failure::DialFailures;
 pub use plan::GroupPlan;
 use plan::{Kind, PlannedGroup};
@@ -68,6 +72,7 @@ struct GroupMembers {
     fallback: ProxySnapshot,
     test_url: String,
     failures: Option<Arc<DialFailures>>,
+    chain: Option<Box<chain::Chain>>,
     cache: RwLock<Option<GroupSnapshot>>,
 }
 
@@ -84,6 +89,7 @@ impl GroupMembers {
             fallback: ProxySnapshot::default(),
             test_url: String::new(),
             failures: None,
+            chain: None,
             cache: RwLock::new(None),
         }
     }
@@ -95,6 +101,14 @@ impl GroupMembers {
         for source in &self.sources {
             source.touch();
         }
+    }
+
+    fn scheduler(&self) -> Option<Scheduler<'_>> {
+        Some(Scheduler {
+            members: self,
+            chain: self.chain.as_deref()?,
+            reason: None,
+        })
     }
 
     fn dial_failures(&self) -> Option<&Arc<DialFailures>> {
@@ -697,6 +711,9 @@ impl ProxyAdapter for UrlTestGroup {
     fn proxy_type(&self) -> ProxyType {
         ProxyType::UrlTest
     }
+    fn scheduler(&self) -> Option<Scheduler<'_>> {
+        self.proxies.scheduler()
+    }
     fn support_udp(&self) -> bool {
         !self.proxies.disable_udp && self.current().support_udp()
     }
@@ -979,6 +996,9 @@ impl ProxyAdapter for FallbackGroup {
     }
     fn proxy_type(&self) -> ProxyType {
         ProxyType::Fallback
+    }
+    fn scheduler(&self) -> Option<Scheduler<'_>> {
+        self.proxies.scheduler()
     }
     fn support_udp(&self) -> bool {
         !self.proxies.disable_udp && self.current().support_udp()
@@ -1456,6 +1476,9 @@ impl PlannedGroup {
             disable_udp: self.disable_udp,
             fallback: Arc::from([fallback.clone()]),
             test_url: url.clone(),
+            chain: self
+                .chain_health
+                .then(|| Box::new(chain::Chain::new(self.timeout))),
             failures: automatic.then(|| {
                 let mut sources = self.sources.clone();
                 if !self.proxies.is_empty() {

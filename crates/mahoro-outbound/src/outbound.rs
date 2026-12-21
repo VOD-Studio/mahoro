@@ -4085,7 +4085,7 @@ fn parse_http1_options(options: Option<&DynValue>) -> Result<Http1Options, Strin
 
 struct ConfiguredProxy {
     adapter: Arc<dyn ProxyAdapter>,
-    upstream: Option<Arc<str>>,
+    upstream: Option<Arc<crate::adapter::DialHop>>,
     multipath: bool,
     fast_open: bool,
 }
@@ -4099,8 +4099,13 @@ impl ConfiguredProxy {
     ) -> Arc<dyn ProxyAdapter> {
         if multipath || fast_open || upstream.is_some() {
             Arc::new(Self {
+                upstream: upstream.map(|name| {
+                    Arc::new(crate::adapter::DialHop {
+                        name: name.into(),
+                        landing: Arc::downgrade(&adapter),
+                    })
+                }),
                 adapter,
-                upstream: upstream.map(Arc::from),
                 multipath,
                 fast_open,
             })
@@ -4147,7 +4152,7 @@ impl ProxyAdapter for ConfiguredProxy {
     }
 
     fn dialer_proxy(&self) -> Option<&str> {
-        self.upstream.as_deref()
+        self.upstream.as_ref().map(|hop| hop.name.as_ref())
     }
 
     #[cfg(feature = "embed")]

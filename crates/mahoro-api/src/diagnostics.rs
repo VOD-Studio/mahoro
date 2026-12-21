@@ -22,8 +22,20 @@ pub(super) fn routes() -> Router<Controller> {
             "/mahoro/route/test",
             post(predict).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )
+        .route("/mahoro/groups/{name}/health", get(health))
         .route("/mahoro/notes", get(list))
         .route("/mahoro/notes/{id}", get(get_notes))
+}
+
+async fn health(
+    State(controller): State<Controller>,
+    Path(name): Path<String>,
+) -> Result<Json<mahoro_outbound::group::Health>, ApiError> {
+    controller
+        .tunnel()
+        .get_proxy(&name)
+        .and_then(|group| group.scheduler().map(|policy| Json(policy.health())))
+        .ok_or_else(ApiError::not_found)
 }
 
 async fn predict(

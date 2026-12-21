@@ -99,7 +99,10 @@ impl ProxyDialer for RuntimeProxyDialer {
         Box::pin(async move {
             mahoro_common::notes::proxy("dialer-proxy", name);
             let adapter = self.proxy(name)?;
-            let dial = adapter.dial_tracked(&metadata, context).await?;
+            let dial = match adapter.scheduler() {
+                Some(policy) => policy.dial(adapter.as_ref(), &metadata, context).await?,
+                None => adapter.dial_tracked(&metadata, context).await?,
+            };
             Ok(self.stats.track_stream(dial, metadata, None))
         })
     }
@@ -120,7 +123,14 @@ impl ProxyDialer for RuntimeProxyDialer {
                 dst_port: target.port(),
                 ..Default::default()
             };
-            let dial = adapter.dial_datagram(&metadata, context).await?;
+            let dial = match adapter.scheduler() {
+                Some(policy) => {
+                    policy
+                        .dial_datagram(adapter.as_ref(), &metadata, context)
+                        .await?
+                }
+                None => adapter.dial_datagram(&metadata, context).await?,
+            };
             Ok(self.stats.track_datagram(dial, metadata, None))
         })
     }
