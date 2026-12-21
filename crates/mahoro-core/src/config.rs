@@ -57,9 +57,9 @@ pub use mitm::{
     DEFAULT_CONFIG_CAPTURE_MAX_ENTRIES, DEFAULT_CONFIG_CAPTURE_MAX_MEMORY,
     DEFAULT_CONFIG_CAPTURE_MAX_WS_FRAMES, DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE,
     DEFAULT_MODULE_INTERVAL_SECS, HTTP_ENGINE_DISABLED_ERROR, MAP_LOCAL_DISABLED_ERROR,
-    MITM_DISABLED_ERROR, MITM_ENABLED, MODULES_DISABLED_ERROR, REWRITE_DISABLED_ERROR, RawCapture,
-    RawHttpEngine, RawMapLocalRule, RawMitm, RawModule, RawRewriteRule, RawScriptRule,
-    SCRIPTS_DISABLED_ERROR,
+    MITM_DISABLED_ERROR, MITM_ENABLED, MITM_SCRIPT_ENABLED, MODULES_DISABLED_ERROR,
+    REWRITE_DISABLED_ERROR, RawCapture, RawHttpEngine, RawMapLocalRule, RawMitm, RawModule,
+    RawRewriteRule, RawScriptRule, SCRIPTS_DISABLED_ERROR,
 };
 #[cfg(feature = "mitm")]
 pub use mitm::{
@@ -1077,6 +1077,18 @@ pub fn unmarshal_raw_config(buf: &[u8]) -> Result<RawConfig, ConfigError> {
         .canonicalize_route_prefixes()
         .map_err(ConfigError::ReferenceDiagnostic)?;
     Ok(raw)
+}
+
+/// Validates a single `proxies:` entry via the existing option decoder (used by `lint`).
+pub(crate) fn validate_proxy_entry(proxy: &mut IndexMap<String, DynValue>) -> Result<(), String> {
+    proxy_fields::prepare(proxy)
+}
+
+/// Validates `proxy-providers` and `rule-providers` option schemas (used by `lint`).
+pub(crate) fn validate_provider_options(raw: &RawConfig) -> Result<(), ConfigError> {
+    provider_fields::proxies(raw)?;
+    provider_fields::rules(raw).map_err(ConfigError::ReferenceDiagnostic)?;
+    Ok(())
 }
 
 /// Parses and validates a mihomo YAML configuration buffer (backing `mahoro -t`).

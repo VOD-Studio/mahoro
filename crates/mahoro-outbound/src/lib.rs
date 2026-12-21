@@ -16,6 +16,21 @@ pub const ZEROTIER_ENABLED: bool = cfg!(feature = "proto-zerotier");
 /// Whether this build supports the explicitly pinned SSH outbound.
 pub const SSH_ENABLED: bool = cfg!(feature = "proto-ssh");
 
+/// Whether this build includes the WireGuard outbound.
+pub const WIREGUARD_ENABLED: bool = cfg!(feature = "proto-wireguard");
+
+/// Whether this build includes the EasyTier outbound.
+pub const EASYTIER_ENABLED: bool = cfg!(feature = "proto-easytier");
+
+/// Whether this build includes the MASQUE outbound.
+pub const MASQUE_ENABLED: bool = cfg!(feature = "proto-masque");
+
+/// Whether this build includes the OpenVPN outbound.
+pub const OPENVPN_ENABLED: bool = cfg!(feature = "proto-openvpn");
+
+/// Whether this build includes the FakeTCP transport for Hysteria.
+pub const FAKETCP_ENABLED: bool = cfg!(feature = "proto-faketcp");
+
 /// Returns enabled outbound compile-time feature tags (aligned with mihomo build tags).
 #[must_use]
 pub fn feature_tags() -> Vec<&'static str> {

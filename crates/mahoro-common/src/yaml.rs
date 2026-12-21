@@ -8,6 +8,7 @@
 //! - Unknown struct fields silently ignored so top-level anchor holders (`p: &p`) work.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt;
 
 use granit_parser::{Event, Parser};
@@ -97,20 +98,140 @@ pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ReadError> {
     from_slice_with_diagnostic(bytes, |_, _| None)
 }
 
+/// Decodes UTF-8 or BOM-marked UTF-16 YAML bytes into text.
+pub fn decode_yaml_text(bytes: &[u8]) -> Result<Cow<'_, str>, ReadError> {
+    match bytes {
+        [0xff, 0xfe, content @ ..] => Ok(Cow::Owned(decode_utf16(content, u16::from_le_bytes)?)),
+        [0xfe, 0xff, content @ ..] => Ok(Cow::Owned(decode_utf16(content, u16::from_be_bytes)?)),
+        _ => Ok(Cow::Borrowed(std::str::from_utf8(bytes).map_err(
+            |error| ReadError::Other(format!("invalid UTF-8 in YAML: {error}")),
+        )?)),
+    }
+}
+
+/// Returns top-level mapping keys in the first YAML document whose value subtree defines
+/// at least one YAML anchor (`&anchor`). Used by the linter to distinguish YAML anchor
+/// holders (e.g. `p: &base`) from unknown configuration options.
+#[must_use]
+pub fn anchored_top_level_keys(input: &str) -> HashSet<String> {
+    let mut anchored = HashSet::new();
+    let mut parser = Parser::new_from_str(input);
+    let mut root_started = false;
+    let mut depth: usize = 0;
+    let mut expecting_key = true;
+    let mut current_key: Option<String> = None;
+    let mut current_has_anchor = false;
+
+    while let Some(Ok((event, _))) = parser.next_event() {
+        match event {
+            Event::DocumentEnd { .. } => break,
+            Event::MappingStart { anchor_id, .. } => {
+                if !root_started {
+                    root_started = true;
+                    depth = 1;
+                    expecting_key = true;
+                    continue;
+                }
+                if anchor_id != 0 && current_key.is_some() {
+                    current_has_anchor = true;
+                }
+                depth += 1;
+            }
+            Event::MappingEnd { .. } => {
+                if !root_started {
+                    continue;
+                }
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+                if depth == 1 {
+                    if !expecting_key {
+                        if current_has_anchor && let Some(key) = current_key.take() {
+                            anchored.insert(key);
+                        } else {
+                            current_key = None;
+                        }
+                        current_has_anchor = false;
+                        expecting_key = true;
+                    } else {
+                        // A complex mapping key finished; next event is its value.
+                        expecting_key = false;
+                    }
+                }
+            }
+            Event::SequenceStart { anchor_id, .. } => {
+                if !root_started {
+                    break;
+                }
+                if anchor_id != 0 && current_key.is_some() {
+                    current_has_anchor = true;
+                }
+                depth += 1;
+            }
+            Event::SequenceEnd { .. } => {
+                if !root_started {
+                    continue;
+                }
+                depth = depth.saturating_sub(1);
+                if depth == 1 {
+                    if !expecting_key {
+                        if current_has_anchor && let Some(key) = current_key.take() {
+                            anchored.insert(key);
+                        } else {
+                            current_key = None;
+                        }
+                        current_has_anchor = false;
+                        expecting_key = true;
+                    } else {
+                        expecting_key = false;
+                    }
+                }
+            }
+            Event::Scalar {
+                value, anchor_id, ..
+            } => {
+                if !root_started {
+                    break;
+                }
+                if depth == 1 {
+                    if expecting_key {
+                        current_key = Some(value.into_owned());
+                        current_has_anchor = false;
+                        expecting_key = false;
+                    } else {
+                        if anchor_id != 0
+                            && let Some(key) = current_key.take()
+                        {
+                            anchored.insert(key);
+                        } else {
+                            current_key = None;
+                        }
+                        current_has_anchor = false;
+                        expecting_key = true;
+                    }
+                } else if anchor_id != 0 && current_key.is_some() {
+                    current_has_anchor = true;
+                }
+            }
+            Event::Alias { .. } if root_started && depth == 1 => {
+                current_key = None;
+                current_has_anchor = false;
+                expecting_key = !expecting_key;
+            }
+            _ => {}
+        }
+    }
+    anchored
+}
+
 /// As [`from_slice`], with an optional schema-specific diagnostic on failure.
 /// Syntax errors in the complete first document take precedence, as in yaml.v3.
 pub fn from_slice_with_diagnostic<T: DeserializeOwned>(
     bytes: &[u8],
     diagnostic: impl FnOnce(&str, &Error) -> Option<String>,
 ) -> Result<T, ReadError> {
-    let input = match bytes {
-        [0xff, 0xfe, content @ ..] => Cow::Owned(decode_utf16(content, u16::from_le_bytes)?),
-        [0xfe, 0xff, content @ ..] => Cow::Owned(decode_utf16(content, u16::from_be_bytes)?),
-        _ => Cow::Borrowed(
-            std::str::from_utf8(bytes)
-                .map_err(|error| ReadError::Other(format!("invalid UTF-8 in YAML: {error}")))?,
-        ),
-    };
+    let input = decode_yaml_text(bytes)?;
     from_str(&input).map_err(|error| {
         if let Some(message) = diagnostic::syntax_error(&input) {
             return ReadError::Syntax(message);

@@ -1,0 +1,90 @@
+# False-positive control fixture: anchor holders, PASS / PASS-RULE, conditional rules,
+# unresolved remote providers, CIDR no-resolve before resolve, UDP-capable proxies,
+# and valid DNS fallback should produce zero errors and zero warnings.
+
+shared_ss: &ss_udp
+  type: ss
+  server: 192.0.2.20
+  port: 8388
+  cipher: aes-128-gcm
+  password: control-password-1234
+  udp: true
+
+mixed-port: 7890
+mode: rule
+secret: control-controller-secret-1234
+
+dns:
+  enable: true
+  nameserver:
+    - 223.5.5.5
+  fallback:
+    - tls://1.1.1.1:853
+  fallback-filter:
+    geoip: false
+    ipcidr:
+      - 240.0.0.0/4
+
+proxies:
+  - name: UdpNode
+    <<: *ss_udp
+  - name: TcpOnlyHttp
+    type: http
+    server: 192.0.2.21
+    port: 8080
+  - name: SmuxNode
+    type: vless
+    server: 192.0.2.22
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    smux:
+      enabled: true
+
+proxy-providers:
+  remote_sub:
+    type: http
+    url: "https://sub.example.com/profile?token=CONTROL_SUB_TOKEN_555"
+
+rule-providers:
+  remote_rules:
+    type: http
+    behavior: classical
+    url: "https://rules.example.com/list.yaml?token=CONTROL_RULES_TOKEN_666"
+
+proxy-groups:
+  - name: PassGroup
+    type: select
+    proxies:
+      - PASS
+      - UdpNode
+  - name: DynamicGroup
+    type: url-test
+    use:
+      - remote_sub
+
+sub-rules:
+  nested:
+    - DOMAIN-SUFFIX,internal.test,PASS-RULE
+    - DOMAIN,app.internal.test,UdpNode
+    - MATCH,DIRECT
+
+rules:
+  - RULE-SET,remote_rules,UdpNode
+  - AND,((DOMAIN-SUFFIX,example.com),(DST-PORT,443)),UdpNode
+  - DOMAIN,www.example.com,DIRECT
+  - DOMAIN-SUFFIX,pass.test,PASS
+  - DOMAIN,sub.pass.test,UdpNode
+  - DOMAIN-SUFFIX,group-pass.test,PassGroup
+  - DOMAIN,sub.group-pass.test,DIRECT
+  - IP-CIDR,192.0.2.0/24,DIRECT,no-resolve
+  - IP-CIDR,192.0.2.0/24,UdpNode
+  - SRC-IP-CIDR,10.0.0.0/8,DIRECT
+  - IP-CIDR,10.0.1.0/24,UdpNode
+  - SUB-RULE,(DOMAIN-SUFFIX,internal.test),nested
+  - DOMAIN,fallback.internal.test,DIRECT
+  - AND,((NETWORK,udp),(DST-PORT,443)),DynamicGroup
+  - AND,((NETWORK,udp),(DST-PORT,53)),SmuxNode
+  - DOMAIN-SUFFIX,tcp-skip.test,TcpOnlyHttp
+  - DOMAIN,udp-reaches.tcp-skip.test,UdpNode
+  - MATCH,PASS
+  - MATCH,DIRECT

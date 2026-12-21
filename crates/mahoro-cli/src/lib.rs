@@ -12,6 +12,7 @@ mod executor;
 #[cfg(target_os = "linux")]
 mod firewall;
 mod flags;
+mod lint;
 #[cfg(feature = "mitm")]
 mod mitm;
 mod ntp;
@@ -141,6 +142,12 @@ pub fn run_convert_ruleset(args: &[impl AsRef<OsStr>]) -> ExitCode {
 }
 
 fn run_command(args: &[impl AsRef<OsStr>]) -> Result<(), (u8, String)> {
+    if let Some((command, rest)) = args.split_first()
+        && command.as_ref() == "lint"
+    {
+        let rest: Vec<&OsStr> = rest.iter().map(AsRef::as_ref).collect();
+        return lint::run_cli(&rest);
+    }
     if let Some((command, args)) = args.split_first()
         && let Some(command @ ("age" | "generate" | "module")) = command.as_ref().to_str()
     {

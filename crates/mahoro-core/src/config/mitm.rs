@@ -34,6 +34,9 @@ use super::{ConfigError, null_default};
 /// Whether the `mitm` Cargo feature is compiled into this crate.
 pub const MITM_ENABLED: bool = cfg!(feature = "mitm");
 
+/// Whether the `mitm-script` Cargo feature is compiled into this crate.
+pub const MITM_SCRIPT_ENABLED: bool = cfg!(feature = "mitm-script");
+
 /// Default maximum buffered/decompressed body size for `http-engine:` (2 MiB).
 pub const DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE: usize = 2 * 1024 * 1024;
 
