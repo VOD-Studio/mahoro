@@ -61,8 +61,8 @@ struct SmoltcpStack {
 
 struct Network {
     net: Net,
-    // tokio-smoltcp notifies only drivers already waiting for Net::drop.
-    // Pair each network with a persistent stop signal for late polls.
+    // The reactor checks Net::drop between batches, not while send_all is
+    // blocked on a full output queue. Wake the pending sink in that case.
     _lifetime: oneshot::Receiver<()>,
 }
 
@@ -307,10 +307,7 @@ impl Stream for ChannelDevice {
     type Item = io::Result<Vec<u8>>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.rx.poll_recv(cx) {
-            Poll::Pending if self.stop.poll_closed(cx).is_ready() => Poll::Ready(None),
-            result => result.map(|packet| packet.map(Ok)),
-        }
+        self.rx.poll_recv(cx).map(|packet| packet.map(Ok))
     }
 }
 
@@ -330,13 +327,10 @@ impl Sink<Vec<u8>> for ChannelDevice {
         self.tx.send_item(packet).map_err(|_| closed_link())
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // The reactor retries input EOF and ignores read errors, but checks
-        // the output flush on every iteration, including an empty batch.
-        if self.stop.is_closed() || self.rx.is_closed() {
-            return Poll::Ready(Err(closed_link()));
-        }
-        Poll::Ready(Ok(()))
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tx)
+            .poll_flush(cx)
+            .map_err(|_| closed_link())
     }
 
     fn poll_close(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
