@@ -20,6 +20,7 @@ use tokio::time::timeout;
 use crate::resolver::{DEFAULT_DNS_TIMEOUT, DnsResolver, HOSTS_TTL, ServiceQuery};
 
 const MAX_UDP_QUERIES: usize = 256;
+const UDP_READ_BURST: usize = 16;
 const MAX_TCP_CLIENTS: usize = 256;
 const TCP_IDLE: Duration = Duration::from_secs(8);
 const DEFAULT_EDNS_SIZE: u16 = 1232;
@@ -48,39 +49,46 @@ pub async fn serve_udp_until(
         result = async {
             loop {
                 while queries.try_join_next().is_some() {}
-                buffer.clear();
                 tokio::select! {
                     biased;
-                    result = socket.recv_buf_from(&mut buffer) => {
-                        let (_, peer) = match result {
-                            Ok(received) => received,
-                            // Windows reports ICMP port-unreachable on a previous send_to as WSAECONNRESET.
-                            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
-                            Err(error) => return Err(error),
-                        };
-                        let resolver = resolver();
-                        match prepare_udp(&resolver, &mut buffer) {
-                            Some(Break(())) => {
-                                if let Err(err) = socket.try_send_to(&buffer, peer)
-                                    && err.kind() == io::ErrorKind::WouldBlock
-                                {
-                                    let _ = socket.send_to(&buffer, peer).await;
-                                }
+                    result = socket.readable() => result?,
+                    _ = queries.join_next(), if !queries.is_empty() => continue,
+                }
+                // Drain a bounded burst per readiness notification. Resolve the
+                // active configuration for each datagram, including across reload.
+                for _ in 0..UDP_READ_BURST {
+                    buffer.clear();
+                    let (_, peer) = match socket.try_recv_buf_from(&mut buffer) {
+                        Ok(received) => received,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                        // Windows can report ICMP port-unreachable from a previous send.
+                        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
+                        Err(error) => return Err(error),
+                    };
+                    let resolver = resolver();
+                    match prepare_udp(&resolver, &mut buffer) {
+                        Some(Break(())) => {
+                            if let Err(err) = socket.try_send_to(&buffer, peer)
+                                && err.kind() == io::ErrorKind::WouldBlock
+                            {
+                                let _ = socket.send_to(&buffer, peer).await;
                             }
-                            Some(Continue((query, pending))) if queries.len() < MAX_UDP_QUERIES => {
-                                let sock = Arc::clone(&socket);
-                                queries.spawn(async move {
-                                    let mut response = answer_query(&resolver, &query, pending).await;
-                                    add_edns(&query, &mut response);
-                                    if let Ok(wire) = encode(&response, Some(query.max_payload())) {
-                                        let _ = sock.send_to(&wire, peer).await;
-                                    }
-                                });
-                            }
-                            _ => {}
                         }
+                        Some(Continue((query, pending))) => {
+                            if queries.len() == MAX_UDP_QUERIES && queries.try_join_next().is_none() {
+                                continue;
+                            }
+                            let sock = Arc::clone(&socket);
+                            queries.spawn(async move {
+                                let mut response = answer_query(&resolver, &query, pending).await;
+                                add_edns(&query, &mut response);
+                                if let Ok(wire) = encode(&response, Some(query.max_payload())) {
+                                    let _ = sock.send_to(&wire, peer).await;
+                                }
+                            });
+                        }
+                        None => {}
                     }
-                    _ = queries.join_next(), if !queries.is_empty() => {}
                 }
             }
         } => result,
