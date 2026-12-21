@@ -25,6 +25,7 @@ exclude = [
     "vendor/rustls-webpki",
     "vendor/serde-saphyr",
     "vendor/shaped-rustls",
+    "vendor/smallvec-wrapper",
     "vendor/smoltcp-tailscale",
     "vendor/tcpip",
     "vendor/tokio-rustls-jls",
@@ -253,3 +254,5 @@ rustls-jls = { path = "vendor/rustls-jls" }
 tokio-rustls-jls = { path = "vendor/tokio-rustls-jls" }
 # Scope literal, ordered YAML entries to the DNS policy maps.
 serde-saphyr = { path = "vendor/serde-saphyr" }
+# Use ordinary doc comments instead of paste for getifs' vector wrappers.
+smallvec-wrapper = { path = "vendor/smallvec-wrapper" }
