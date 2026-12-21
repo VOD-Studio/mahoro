@@ -12,7 +12,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-base64 = "0.22"
+base64.workspace = true
 brotli-decompressor = "5"
 bytes = "1"
 fancy-regex = "0.21"

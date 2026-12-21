@@ -4237,7 +4237,7 @@ name = "mahoro-api"
 version = "1.19.35"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "flate2",
  "futures-util",
@@ -4266,7 +4266,7 @@ name = "mahoro-cli"
 version = "1.19.35"
 dependencies = [
  "axum-server",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "crabtables",
  "flate2",
@@ -4329,7 +4329,7 @@ name = "mahoro-core"
 version = "1.19.35"
 dependencies = [
  "arc-swap",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "dashmap",
  "fancy-regex",
@@ -4402,7 +4402,7 @@ dependencies = [
 name = "mahoro-dns"
 version = "1.19.35"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures-util",
  "getrandom 0.4.4",
  "h3",
@@ -4435,7 +4435,7 @@ name = "mahoro-inbound"
 version = "1.19.35"
 dependencies = [
  "axum-server",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "dashmap",
@@ -4508,7 +4508,7 @@ dependencies = [
 name = "mahoro-kcptun-snappy"
 version = "1.19.35"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "serde",
  "serde_json",
  "tokio",
@@ -4518,7 +4518,7 @@ dependencies = [
 name = "mahoro-mieru"
 version = "1.19.35"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "chacha20poly1305 0.11.0",
  "getrandom 0.4.4",
  "nix",
@@ -4535,7 +4535,7 @@ dependencies = [
 name = "mahoro-mitm"
 version = "1.19.35"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "brotli",
  "brotli-decompressor",
  "bytes",
@@ -4599,7 +4599,7 @@ version = "1.19.35"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "cbc",
  "chacha20poly1305 0.11.0",
@@ -4629,11 +4629,11 @@ version = "1.19.35"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64 0.22.1",
- "blake2 0.10.6",
+ "base64 0.23.1",
+ "blake2 0.11.0",
  "boringtun",
  "bytes",
- "chacha20 0.9.1",
+ "chacha20 0.10.2",
  "chrono",
  "easytier-core",
  "easytier-proto",
@@ -4729,7 +4729,7 @@ version = "1.19.35"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "cbc",
  "chacha20poly1305 0.11.0",
@@ -4790,7 +4790,7 @@ dependencies = [
  "aes-gcm 0.11.1",
  "argon2",
  "async-compression",
- "base64 0.22.1",
+ "base64 0.23.1",
  "blake2 0.11.0",
  "blake3",
  "bytes",

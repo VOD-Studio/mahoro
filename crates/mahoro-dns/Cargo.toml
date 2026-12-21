@@ -16,7 +16,7 @@ embed = ["mahoro-common/embed", "mahoro-net/embed", "dep:futures-util"]
 android-cmfa = []
 
 [dependencies]
-base64 = "0.22"
+base64.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 getrandom = "0.4"
 h3.workspace = true

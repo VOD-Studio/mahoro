@@ -76,6 +76,9 @@ mahoro-zerotier = { path = "crates/mahoro-zerotier" }
 mahoro-zerotier-bonding = { path = "crates/mahoro-zerotier-bonding" }
 mahoro-zerotier-iplink = { path = "crates/mahoro-zerotier-iplink" }
 mahoro-zerotier-transport = { path = "crates/mahoro-zerotier-transport" }
+base64 = "0.23.1"
+blake2 = "0.11"
+chacha20 = "0.10"
 dashmap = "6.2"
 h3 = "=0.0.9"
 hickory-proto = "=0.26.4"

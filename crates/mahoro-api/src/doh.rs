@@ -91,7 +91,9 @@ fn decode_get(query: &str) -> Result<Vec<u8>, String> {
     let encoded = value.replace(['\r', '\n'], "");
     engine.decode(&encoded).map_err(|error| {
         let index = match error {
-            DecodeError::InvalidByte(index, _) | DecodeError::InvalidLastSymbol(index, _) => index,
+            DecodeError::InvalidByte(offset, _) | DecodeError::InvalidLastSymbol { offset, .. } => {
+                offset
+            }
             DecodeError::InvalidLength(_) => encoded.len() / 4 * 4,
             DecodeError::InvalidPadding => encoded.find('=').unwrap_or(encoded.len() / 4 * 4),
         };

@@ -6,8 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use blake2::digest::Mac;
-use blake2::digest::consts::U16;
+use blake2::digest::{KeyInit, Mac, consts::U16};
 use blake2::{Blake2s256, Blake2sMac, Digest};
 use boringtun_awg::noise::handshake::ObfuscationRanges;
 use chacha20::ChaCha20;
@@ -115,7 +114,7 @@ impl Config {
         // and S4 at different offsets, a transport packet can have these same
         // leading bytes at S1 even though its real type is at S4.
         let (body, macs) = message.split_at(INITIATION_LEN - 32);
-        let Ok(mac) = <Blake2sMac<U16> as Mac>::new_from_slice(mac_key) else {
+        let Ok(mac) = Blake2sMac::<U16>::new_from_slice(mac_key) else {
             return false;
         };
         mac.chain_update(body).verify_slice(&macs[..16]).is_ok()

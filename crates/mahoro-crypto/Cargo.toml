@@ -13,7 +13,7 @@ workspace = true
 
 [dependencies]
 age = { version = "0.13", features = ["armor"] }
-base64 = "0.23"
+base64.workspace = true
 bech32 = "0.12"
 blake3 = "1"
 curve25519-dalek = "5"

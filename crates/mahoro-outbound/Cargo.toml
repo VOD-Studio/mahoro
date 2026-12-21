@@ -28,11 +28,11 @@ proto-faketcp = ["mahoro-transport/proto-faketcp"]
 [dependencies]
 anyhow = { version = "1", optional = true }
 async-trait = { version = "0.1", optional = true }
-base64 = "0.22"
-blake2 = { version = "0.10", optional = true }
+base64.workspace = true
+blake2 = { workspace = true, optional = true }
 boringtun-awg = { package = "boringtun", path = "../../vendor/wiresock-boringtun", default-features = false, optional = true }
 bytes = "1"
-chacha20 = { version = "0.9", optional = true }
+chacha20 = { workspace = true, optional = true }
 chrono = { version = "0.4", features = ["serde"] }
 # EasyTier is not published on crates.io; this is the commit the pinned Mihomo embeds.
 easytier-core = { git = "https://github.com/easytier/easytier", rev = "2abb1676b475947e46c527b57acc5f296cb48482", default-features = false, features = ["aes-gcm", "extended-services", "proxy-smoltcp-stack", "tcp-hole-punch"], optional = true }
