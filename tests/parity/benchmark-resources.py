@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Linux loopback comparison. Require a frozen release and a feature-equivalent candidate."""
+"""Compare a frozen Mahoro release, a feature-equivalent candidate and Mihomo on Linux."""
 import argparse
-from contextlib import closing
+from contextlib import closing, nullcontext
 import json
 import os
 from pathlib import Path
@@ -13,6 +13,7 @@ import time
 
 CASES = Path(__file__).resolve().parent
 bench = runpy.run_path(str(CASES / "benchmark-vs-mihomo.py"))
+report = runpy.run_path(str(CASES / "benchmark-report.py"))
 proxy = runpy.run_path(str(CASES / "test-socket-workloads-parity.py"))
 daemon, free_ports, request = (proxy[k] for k in ("daemon", "free_ports", "request"))
 IP = "127.0.0.1"
@@ -36,7 +37,39 @@ def put(ctl, path, body):
         raise RuntimeError(f"{path}: {status} {result}")
 
 
-def measure(binary, nodes, upstream, load, quick, metrics, failures):
+def cpu_ms(proc):
+    fields = Path(f"/proc/{proc.pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return sum(map(int, fields[11:13])) * 1000 / os.sysconf("SC_CLK_TCK")
+
+
+def workload(load, kind, port, workers, count, quick):
+    result = subprocess.run([load, "-kind", kind, "-port", str(port), "-workers", str(workers),
+                             "-n", str(max(1, count // 8) if quick else count)],
+                            capture_output=True, text=True, timeout=45)
+    if result.returncode:
+        raise RuntimeError(f"{kind} x {workers}: {result.stderr}")
+    values = json.loads(result.stdout)
+    expected = {"MiB_s"} if kind in ("upload", "download") else {"qps", "p50_us", "p99_us"}
+    if values.keys() != expected:
+        raise ValueError(f"{kind}: unexpected measurements {values}")
+    return values
+
+
+def soak(cycles, reload_config, proc, burst, row):
+    samples = row["soak"] = []
+    for _ in range(cycles):
+        reload_config()
+        sample = burst()
+        memory(proc, "post", sample)
+        samples.append(sample)
+    row["metrics"]["soak_burst_qps"] = statistics.median(s["qps"] for s in samples)
+    for key in ("rss_kib", "private_dirty_kib"):
+        field = f"post_{key}"
+        row["metrics"][f"soak_growth_{key}"] = max(0, samples[-1][field] - samples[0][field])
+
+
+def measure(binary, nodes, upstream, load, args, row):
+    quick, metrics = args.quick, row["metrics"]
     ctl, mixed, dns = free_ports(3)
     config = {"mode": "rule", "log-level": "silent", "mixed-port": mixed, "ipv6": True,
               "proxies": nodes, "proxy-groups": [{"name": "Route", "type": "select",
@@ -51,41 +84,116 @@ def measure(binary, nodes, upstream, load, quick, metrics, failures):
         metrics.update(bench["bench_cli"](binary, path, Path(tmp), runs=1 if quick else 5))
     with daemon(binary, json.dumps(config), ctl, mixed, with_process=True) as (home, proc):
         memory(proc, "start", metrics)
+
+        def reload_config():
+            put(ctl, "/configs", {"path": str(home / "config.yaml")})
+
         reloads = []
         for _ in range(2 if quick else 5):
             start = time.perf_counter()
-            put(ctl, "/configs", {"path": str(home / "config.yaml")})
+            reload_config()
             reloads.append(1000 * (time.perf_counter() - start))
         metrics["reload_ms"] = statistics.median(reloads)
         memory(proc, "reload", metrics)
 
         def run(kind, port, workers, n, label=None):
             name = label or kind
-            result = subprocess.run([load, "-kind", kind, "-port", str(port), "-workers", str(workers),
-                                     "-n", str(max(1, n // 8) if quick else n)],
-                                    capture_output=True, text=True, timeout=45)
-            if result.returncode:
-                failures[name] = result.stderr
-                return
-            for key, value in json.loads(result.stdout).items():
+            for key, value in workload(load, kind, port, workers, n, quick).items():
                 metrics[f"{name}_{key}"] = value
 
+        start = cpu_ms(proc)
         for kind in ("ip", "domain"):
             run(kind, mixed, 1, 400)
+        run("ip", mixed, 32, 32, "burst")
+        metrics["connect_cpu_ms"] = cpu_ms(proc) - start
+        start = cpu_ms(proc)
         for kind in ("hosts", "cache", "upstream"):
             run(kind, dns, 16, 250)
+        metrics["dns_cpu_ms"] = cpu_ms(proc) - start
         run("udp", mixed, 16, 250)
         for route in config["proxy-groups"][0]["proxies"]:
             put(ctl, "/proxies/Route", {"name": route})
-            for workers in (1, 64 if route == "DIRECT" else 16):
+            status, _, selected = request(ctl, "GET", "/proxies/Route")
+            if status != 200 or selected["now"] != route:
+                raise RuntimeError(f"{route} not selected: {selected}")
+            start = cpu_ms(proc)
+            if route == "Impaired":
                 for direction in ("upload", "download"):
-                    run(direction, mixed, workers, 64 if workers == 1 else 16,
-                        f"{route}_{workers}_{direction}")
+                    run(direction, mixed, 1, 4, f"{route}_1_{direction}")
+            else:
+                for workers in (1, 64 if route == "DIRECT" else 16):
+                    for direction in ("upload", "download"):
+                        mib = 64 if workers == 1 else 16
+                        if route in ("Hysteria2", "TUIC"):
+                            mib //= 4
+                        run(direction, mixed, workers, mib, f"{route}_{workers}_{direction}")
+            metrics[f"{route}_cpu_ms"] = cpu_ms(proc) - start
         memory(proc, "loaded", metrics)
         status = Path(f"/proc/{proc.pid}/status").read_text().splitlines()
         metrics["peak_rss_kib"] = next(int(s.split()[1]) for s in status if s.startswith("VmHWM:"))
-        fields = Path(f"/proc/{proc.pid}/stat").read_text().rsplit(")", 1)[1].split()
-        metrics["cpu_ms"] = sum(map(int, fields[11:13])) * 1000 / os.sysconf("SC_CLK_TCK")
+        metrics["cpu_ms"] = cpu_ms(proc)
+        if args.soak_cycles:
+            put(ctl, "/proxies/Route", {"name": "DIRECT"})
+            soak(args.soak_cycles, reload_config, proc, lambda: workload(load, "ip", mixed, 32, 32, quick), row)
+
+
+def relay_config(ports):
+    nodes, listeners = proxy["relay_config"](ports[:4])
+    nodes[2]["cipher"] = "aes-128-gcm"
+    nodes[-1] = {"type": "vless", "name": "VLESS", "port": ports[3], "uuid": proxy["UUID"]}
+    listeners[-1] = {"type": "vless", "name": "VLESS", "port": ports[3], "allow-insecure": True,
+                     "users": [{"username": "bench", "uuid": proxy["UUID"]}]}
+    for name, port in zip(("TUIC", "Hysteria2"), ports[4:], strict=True):
+        common = {"name": name, "type": name.lower(), "port": port}
+        user = proxy["UUID"] if name == "TUIC" else "bench"
+        nodes.append({**common, "password": "bench", "sni": "example.org", "skip-cert-verify": True})
+        if name == "TUIC":
+            nodes[-1]["uuid"] = user
+        listeners.append({**common, "certificate": "cert.pem", "private-key": "key.pem",
+                          "users": {user: "bench"}})
+    # Mihomo's loop detector keys active sockets by address and port, not full tuples.
+    for node, listener in zip(nodes, listeners, strict=True):
+        node["server"] = listener["listen"] = "::1"
+    return nodes, listeners
+
+
+def publish(path, body):
+    path.write_text(json.dumps(body, indent=2, allow_nan=False) + "\n")
+
+
+def run_rounds(args, binaries, rows):
+    order = list(binaries)
+    impaired = runpy.run_path(str(CASES / "benchmark-impaired.py"))["relay"] if args.impaired else None
+    extras = {key: runpy.run_path(str(CASES / f"benchmark-{key}.py"))["measure"]
+              for key in ("mitm", "tun") if getattr(args, key)}
+    with (tempfile.TemporaryDirectory() as tmp, closing(bench["FastDnsResponder"]().start()) as upstream,
+          proxy["loopback_certificate"]("example.org") as (cert, key)):
+        load = Path(tmp, "load")
+        subprocess.run(["go", "build", "-o", load, CASES.parent / "fixtures/loopback-load/main.go"], check=True)
+        ctl, mixed, *ports = free_ports(8)
+        nodes, listeners = relay_config(ports)
+        relay = {"mixed-port": mixed, "mode": "direct", "log-level": "silent", "listeners": listeners}
+        files = {"cert.pem": cert.read_bytes(), "key.pem": key.read_bytes()}
+        with daemon(binaries["mihomo"], json.dumps(relay), ctl, mixed, files):
+            for i in range(args.rounds):
+                for name in order:
+                    row = {"round": i, "name": name, "metrics": {}, "failures": {}}
+                    rows.append(row)
+                    stage = "loopback"
+                    try:
+                        with impaired(ports[-1]) if impaired else nullcontext() as port:
+                            routes = nodes
+                            if port:
+                                routes = [*nodes, {**nodes[-1], "name": "Impaired", "port": port}]
+                            measure(binaries[name], routes, upstream.port, load, args, row)
+                        for stage, extra in extras.items():
+                            if stage != "mitm" or name != "mihomo":
+                                row["metrics"].update(extra(binaries[name], args.quick))
+                    except (AssertionError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                        row["failures"][stage] = repr(exc)
+                    publish(args.json_out, rows)
+                    print(f"{i + 1}: {name}, failures: {row['failures']}", flush=True)
+                order = order[1:] + order[:1]
 
 
 def main():
@@ -93,63 +201,61 @@ def main():
     parser.add_argument("--original", type=Path, default="reference/mihomo/bin/mihomo")
     parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--build", type=Path, default="target/release/mahoro")
-    parser.add_argument("--rounds", type=int, default=6)
-    parser.add_argument("--quick", action="store_true", help="smoke test only, skip resource gates")
-    parser.add_argument("--json-out", type=Path, required=True)
+    parser.add_argument("--rounds", type=int, help="rotating rounds (default 6; 1 for --quick)")
+    parser.add_argument("--quick", action="store_true", help="smoke test only, no regression decisions")
+    parser.add_argument("--report-only", action="store_true", help="report but do not block on regressions")
+    parser.add_argument("--limit", action="append", default=[], metavar="GROUP=PERCENT",
+                        help=f"override a tolerance; repeatable. Defaults: {report['LIMITS']}")
+    parser.add_argument("--mitm", action="store_true", help="Mahoro-only HTTPS interception")
+    parser.add_argument("--tun", action="store_true", help="isolated Linux TUN TCP echo")
+    parser.add_argument("--impaired", action="store_true", help="Hysteria2 with 20 ms RTT and 1%% loss")
+    parser.add_argument("--soak-cycles", type=int, default=0, help="extra reload + connection bursts per daemon")
+    parser.add_argument("--baseline-rev", default="", help="revision label for the frozen release")
+    parser.add_argument("--build-rev", default="", help="revision label for the candidate")
+    parser.add_argument("--json-out", type=Path, required=True, help="raw rows; also writes .summary.json")
     args = parser.parse_args()
-    if args.rounds < 1:
-        parser.error("need at least one round")
-    rows = []
-    binaries = {"baseline": args.baseline, "build": args.build, "mihomo": args.original}
+    if args.rounds is None:
+        args.rounds = 1 if args.quick else 6
+    if not __debug__:
+        parser.error("run without -O so workload integrity checks are active")
+    if args.rounds < 1 or args.soak_cycles < 0 or args.soak_cycles == 1:
+        parser.error("need positive rounds and either zero or at least two soak cycles")
+    try:
+        limits = report["parse_limits"](args.limit)
+    except ValueError as exc:
+        parser.error(str(exc))
+    binaries = {"baseline": args.baseline.resolve(), "build": args.build.resolve(),
+                "mihomo": args.original.resolve()}
     # A fresh linker output can account its executable mappings as Private_Dirty
     # until writeback. Put all three on the same footing before the first launch.
     for binary in binaries.values():
         with binary.open("rb") as executable:
             os.fsync(executable.fileno())
-    order = list(binaries)
-    with (tempfile.TemporaryDirectory() as tmp, closing(bench["FastDnsResponder"]().start()) as upstream,
-          proxy["loopback_certificate"]("example.org") as (cert, key)):
-        load = Path(tmp, "load")
-        subprocess.run(["go", "build", "-o", load, CASES.parent / "fixtures/loopback-load/main.go"], check=True)
-        ctl, mixed, *ports = free_ports(6)
-        nodes, listeners = proxy["relay_config"](ports)
-        nodes[2]["cipher"] = "aes-128-gcm"
-        nodes[-1] = {"type": "vless", "name": "VLESS", "server": IP, "port": ports[-1],
-                     "uuid": proxy["UUID"]}
-        listeners[-1] = {"type": "vless", "name": "VLESS", "listen": IP, "port": ports[-1],
-                         "allow-insecure": True, "users": [{"username": "bench", "uuid": proxy["UUID"]}]}
-        # The relay's loop detector keys active TCP sockets by address and port,
-        # not the full TCP tuple. Keep its inbound (::1) and outbound (127.0.0.1)
-        # endpoints disjoint even when the kernel reuses an ephemeral port.
-        for node, listener in zip(nodes, listeners, strict=True):
-            node["server"] = listener["listen"] = "::1"
-        relay = {"mixed-port": mixed, "mode": "direct", "log-level": "silent", "listeners": listeners}
-        files = {"cert.pem": cert.read_bytes(), "key.pem": key.read_bytes()}
-        with daemon(args.original, json.dumps(relay), ctl, mixed, files):
-            for i in range(args.rounds):
-                for name in order:
-                    row = {"round": i, "name": name, "metrics": {}, "failures": {}}
-                    rows.append(row)
-                    try:
-                        measure(binaries[name], nodes, upstream.port, load, args.quick,
-                                row["metrics"], row["failures"])
-                    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                        row["failures"]["run"] = str(exc)
-                    args.json_out.write_text(json.dumps(rows, indent=2) + "\n")
-                    print(f"{i + 1}: {name}, failures: {list(row['failures'])}", flush=True)
-                order = order[1:] + order[:1]
-    if any(row["failures"] for row in rows):
-        raise SystemExit(f"failed workloads; no score, see {args.json_out}")
-    regressions = []
-    print("metric,baseline,build,mihomo")
-    for metric in rows[0]["metrics"]:
-        values = [statistics.median(r["metrics"][metric] for r in rows if r["name"] == name)
-                  for name in binaries]
-        print(metric, *[round(v, 3) for v in values], sep=",")
-        if metric.endswith(("_bytes", "_kib")) and values[1] > values[0]:
-            regressions.append(metric)
-    if regressions and not args.quick:
-        raise SystemExit(f"resource growth: {regressions}")
+    args.json_out.parent.mkdir(parents=True, exist_ok=True)
+    summary_path = args.json_out.with_suffix(".summary.json")
+    summary = report["metadata"](binaries, args, limits)
+    summary["workloads"] = {k: getattr(args, k) for k in ("mitm", "tun", "impaired", "soak_cycles")}
+    publish(summary_path, summary)
+    rows = []
+    run_rounds(args, binaries, rows)
+    try:
+        metrics = report["score"](rows, args.rounds, limits, quick=args.quick)
+    except ValueError as exc:
+        raise SystemExit(f"{exc}; no score, see {args.json_out}") from exc
+    regressions = [key for key, result in metrics.items() if result["regression"]]
+    status = "smoke" if args.quick else "regressed" if regressions else "passed"
+    summary.update(metrics=metrics, status=status, report_only=args.report_only)
+    publish(summary_path, summary)
+    print("metric,baseline,build,mihomo,change_pct,breaches")
+    for key, result in metrics.items():
+        print(key, *(report["display"](result.get(k)) for k in (*report["ROLES"], "change_pct")),
+              f"{result['breaches']}/{args.rounds}", sep=",")
+    print(f"{status}: {summary_path}")
+    if regressions:
+        message = f"performance regressions: {', '.join(regressions)}"
+        if not args.report_only:
+            raise SystemExit(message)
+        print(message)
 
 
 if __name__ == "__main__":
