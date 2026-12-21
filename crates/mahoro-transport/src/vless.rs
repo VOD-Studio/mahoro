@@ -362,7 +362,7 @@ async fn read_exact_tcp(
             Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, eof_msg)),
             Ok(n) => read += n,
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                stream.readable().await?;
+                std::future::poll_fn(|cx| stream.poll_read_ready(cx)).await?;
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) => return Err(err),
@@ -382,19 +382,17 @@ pub async fn consume_tcp_response_header(stream: &tokio::net::TcpStream) -> io::
             "unexpected VLESS response version",
         ));
     }
-    let mut remaining = usize::from(hdr[1]);
-    let mut discard = [0u8; 256];
-    while remaining > 0 {
-        let to_read = remaining.min(discard.len());
-        read_exact_tcp(
-            stream,
-            &mut discard[..to_read],
-            "EOF skipping VLESS response addons",
-        )
-        .await?;
-        remaining -= to_read;
+    let len = usize::from(hdr[1]);
+    if len == 0 {
+        return Ok(());
     }
-    Ok(())
+    let mut discard = [0u8; u8::MAX as usize];
+    read_exact_tcp(
+        stream,
+        &mut discard[..len],
+        "EOF skipping VLESS response addons",
+    )
+    .await
 }
 
 impl<IO: AsyncRead + Unpin> AsyncRead for VlessStream<IO> {
@@ -632,6 +630,17 @@ mod tests {
         let mut tail = Vec::new();
         client.read_to_end(&mut tail).await.unwrap();
         assert_eq!(tail, b"OK");
+
+        let (c, s) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut client = c.unwrap();
+        let (mut server, _) = s.unwrap();
+        server.write_all(&[0, u8::MAX]).await.unwrap();
+        server.write_all(&[7; 255]).await.unwrap();
+        server.write_all(b"body").await.unwrap();
+        consume_tcp_response_header(&client).await.unwrap();
+        let mut body = [0; 4];
+        client.read_exact(&mut body).await.unwrap();
+        assert_eq!(&body, b"body");
 
         // Invalid response version
         let (c, s) = tokio::join!(TcpStream::connect(addr), listener.accept());
