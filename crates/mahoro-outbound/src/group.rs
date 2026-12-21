@@ -102,6 +102,7 @@ impl GroupMembers {
     ) -> io::Result<TrackedDatagram> {
         self.touch();
         let proxy = select();
+        mahoro_common::notes::proxy("member", proxy.name());
         let mut dial = proxy
             .dial_datagram(metadata, ctx)
             .await
@@ -125,6 +126,7 @@ impl GroupMembers {
     ) -> io::Result<BoxedStream> {
         self.touch();
         let proxy = select();
+        mahoro_common::notes::proxy("member", proxy.name());
         let stream = proxy.dial_tcp(metadata, ctx).await.inspect_err(|error| {
             if let Some(failures) = self.dial_failures() {
                 failures.failed(proxy.proxy_type(), error, ctx);
@@ -142,6 +144,7 @@ impl GroupMembers {
     ) -> io::Result<TrackedStream> {
         self.touch();
         let proxy = select();
+        mahoro_common::notes::proxy("member", proxy.name());
         let mut dial = proxy
             .dial_tracked(metadata, ctx)
             .await

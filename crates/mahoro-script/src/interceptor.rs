@@ -402,11 +402,17 @@ impl ScriptInterceptor {
         match self.runtime.execute(inv).await {
             Ok(out) => {
                 script.telemetry.record_success(out.duration_ms, &out.logs);
+                mahoro_common::notes::number(
+                    "script",
+                    "success-us",
+                    start.elapsed().as_micros() as u64,
+                );
                 Some(out.done)
             }
             Err(err) => {
                 let dur = start.elapsed().as_secs_f64() * 1000.0;
                 script.telemetry.record_error(dur, &err);
+                mahoro_common::notes::number("script", "failure-us", (dur * 1000.) as u64);
                 if let Some(cb) = &self.on_error {
                     cb(&script.spec.name, &err);
                 }

@@ -194,8 +194,11 @@ impl ConnectionTracker {
         if bytes <= 0 {
             return;
         }
-        self.download_total.fetch_add(bytes, Ordering::Relaxed);
+        let previous = self.download_total.fetch_add(bytes, Ordering::Relaxed);
         if self.push_to_manager {
+            if previous == 0 {
+                mahoro_common::notes::mark("first-reply", "received");
+            }
             self.manager.push_downloaded(bytes);
         }
     }
@@ -319,6 +322,7 @@ impl ConnectionManager {
     pub fn track(self: &Arc<Self>, params: NewTrackerParams) -> Arc<ConnectionTracker> {
         let id = Uuid::new_v4();
         if params.push_to_manager {
+            mahoro_common::notes::tracker(|| id.to_string());
             #[cfg(feature = "embed")]
             if params.metadata.inbound_type != mahoro_common::metadata::InboundType::Inner {
                 crate::logging::route(&params);

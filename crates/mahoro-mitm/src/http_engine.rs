@@ -208,9 +208,16 @@ impl HttpEngine {
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let state = self.new_conn_state(ctx, false, prefer_upstream_h2);
+        let notes = mahoro_common::notes::Context::capture();
         let service = service_fn(move |req: hyper::Request<Incoming>| {
             let state = Arc::clone(&state);
-            async move { handle_request(state, req).await }
+            mahoro_common::notes::Context::scope(notes.clone(), async move {
+                let response = handle_request(state, req).await;
+                if response.is_ok() {
+                    mahoro_common::notes::mark("http-response", "headers");
+                }
+                response
+            })
         });
 
         match server_http1::Builder::new()
@@ -236,9 +243,16 @@ impl HttpEngine {
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let state = self.new_conn_state(ctx, true, prefer_upstream_h2);
+        let notes = mahoro_common::notes::Context::capture();
         let service = service_fn(move |req: hyper::Request<Incoming>| {
             let state = Arc::clone(&state);
-            async move { handle_request(state, req).await }
+            mahoro_common::notes::Context::scope(notes.clone(), async move {
+                let response = handle_request(state, req).await;
+                if response.is_ok() {
+                    mahoro_common::notes::mark("http-response", "headers");
+                }
+                response
+            })
         });
 
         match server_http2::Builder::new(TokioExecutor::new())

@@ -16,6 +16,7 @@ pub mod local_time;
 pub mod lru;
 pub mod metadata;
 pub mod murmur3;
+pub mod notes;
 pub mod ntp;
 #[cfg(feature = "embed")]
 pub mod observer;

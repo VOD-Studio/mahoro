@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use mahoro_common::buffer_pool::PooledBuffer;
 use mahoro_common::metadata::Metadata;
+use mahoro_common::notes;
 use mahoro_dns::resolver::{DnsResolver, QueryInitiator, with_query_initiator};
 use mahoro_outbound::adapter::{
     DatagramSocket, DirectIpPreference, resolve_direct_udp_target, resolve_udp_target,
@@ -179,7 +180,10 @@ impl Tunnel {
     ) -> io::Result<()> {
         self.forward_inbound(
             metadata.inbound_type,
-            self.relay_udp(metadata, first, packets, lifetime, on_upload, write_back),
+            self.trace_flow(
+                "udp",
+                self.relay_udp(metadata, first, packets, lifetime, on_upload, write_back),
+            ),
         )
         .await
     }
@@ -194,14 +198,24 @@ impl Tunnel {
         write_back: impl Fn(R, SocketAddr, Vec<u8>) -> F + Send,
     ) -> io::Result<()> {
         if !self.accepts_udp_target(&first.target) {
+            notes::finish("invalid-udp-destination");
             return Err(io::Error::other("invalid UDP destination"));
         }
         let buffered = self.sniff_udp(&mut metadata, &first.payload, packets).await;
+        notes::mark(
+            "sniff",
+            if metadata.sniff_host.is_empty() {
+                "unmatched"
+            } else {
+                "matched"
+            },
+        );
         Self::apply_dns_mapping(self.resolver(), &mut metadata);
         #[cfg(feature = "mitm")]
         if let Some(runtime) = self.mitm_runtime()
             && should_downgrade_quic(&runtime, &metadata, &first.payload, &buffered)
         {
+            notes::finish("quic-downgrade");
             return Ok(());
         }
         let matched = self.match_inbound(&mut metadata).await?;
@@ -312,6 +326,7 @@ impl Tunnel {
                     Ok((buffer[..size].to_vec(), from))
                 };
                 let Some(packet) = receive_until_idle(receive, &activity).await else {
+                    notes::finish("idle-timeout");
                     return Ok(());
                 };
                 let (payload, from) = packet?;
@@ -326,7 +341,10 @@ impl Tunnel {
         };
         tokio::select! {
             biased;
-            () = cancel.notified() => Ok(()),
+            () = cancel.notified() => {
+                notes::finish("cancelled");
+                Ok(())
+            },
             result = download => result,
             result = upload => result,
         }

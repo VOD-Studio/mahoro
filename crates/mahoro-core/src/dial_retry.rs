@@ -6,6 +6,7 @@ use std::io;
 use std::time::Duration;
 
 use mahoro_common::backoff::Backoff;
+use mahoro_common::notes;
 use mahoro_dns::resolver::DnsError;
 use mahoro_net::dialer::DEFAULT_TCP_TIMEOUT;
 use mahoro_net::loopback::LoopbackRejection;
@@ -32,15 +33,21 @@ impl DialRetry {
         establish: impl Future<Output = io::Result<T>> + Send,
         on_error: impl FnOnce(&io::Error) + Send,
     ) -> io::Result<Option<T>> {
+        notes::number("dial", "attempt", u64::from(self.attempts) + 1);
         let error = match timeout_at(self.deadline, establish).await {
-            Ok(Ok(outbound)) => return Ok(Some(outbound)),
+            Ok(Ok(outbound)) => {
+                notes::mark("dial", "connected");
+                return Ok(Some(outbound));
+            }
             Ok(Err(error)) => error,
             Err(elapsed) => {
                 let error = io::Error::from(elapsed);
+                notes::mark("dial", "timeout");
                 on_error(&error);
                 return Err(error);
             }
         };
+        notes::mark("dial", notes::error_code(&error));
         on_error(&error);
         if permanent(&error) {
             return Err(error);

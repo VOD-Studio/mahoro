@@ -959,6 +959,7 @@ impl DnsResolver {
         allow_fakeip: bool,
         family: Option<IpFamily>,
     ) -> Result<ResolveResult, DnsError> {
+        mahoro_common::notes::mark("dns", if depth == 0 { "lookup" } else { "alias" });
         if depth > MAX_ALIAS_DEPTH {
             return Err(DnsError::ResolveFailed(format!(
                 "hosts alias loop detected for {host}"

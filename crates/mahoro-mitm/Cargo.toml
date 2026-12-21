@@ -25,6 +25,7 @@ hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 ipnet = "2"
 lru.workspace = true
+mahoro-common.workspace = true
 mahoro-tls.workspace = true
 mahoro-zstd.workspace = true
 mime_guess = "2"

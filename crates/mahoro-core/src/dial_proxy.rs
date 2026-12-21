@@ -97,6 +97,7 @@ impl ProxyDialer for RuntimeProxyDialer {
         context: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
+            mahoro_common::notes::proxy("dialer-proxy", name);
             let adapter = self.proxy(name)?;
             let dial = adapter.dial_tracked(&metadata, context).await?;
             Ok(self.stats.track_stream(dial, metadata, None))
@@ -110,6 +111,7 @@ impl ProxyDialer for RuntimeProxyDialer {
         context: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<Box<dyn DatagramSocket>>> {
         Box::pin(async move {
+            mahoro_common::notes::proxy("dialer-proxy", name);
             let adapter = self.proxy(name)?;
             let metadata = Metadata {
                 inbound_type: InboundType::Inner,

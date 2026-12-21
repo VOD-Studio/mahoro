@@ -32,6 +32,7 @@ use indexmap::IndexMap;
 use mahoro_common::buffer_pool::PooledBuffer;
 use mahoro_common::constant::{DnsMode, FindProcessMode, LogLevel, RuleType, TunnelMode};
 use mahoro_common::metadata::{InboundType, Metadata, Network};
+use mahoro_common::notes;
 use mahoro_common::structure::DynValue;
 use mahoro_dns::fakeip::FakeIpPool;
 use mahoro_dns::hosts::HostValue;
@@ -181,6 +182,7 @@ pub struct Tunnel {
     resolver: Arc<DnsResolver>,
     dialer: RwLock<Arc<Dialer>>,
     cache: Option<Arc<CacheStore>>,
+    notes: Option<Arc<notes::Store>>,
     udp_dispatcher: OnceLock<Arc<UdpDispatcher>>,
     forwarding: OnceLock<Arc<ForwardingStatus>>,
     enrollment_routes: HashMap<String, (String, [u8; 32])>,
@@ -385,6 +387,7 @@ impl Tunnel {
             resolver,
             dialer: RwLock::new(dialer),
             cache,
+            notes: None,
             udp_dispatcher: OnceLock::new(),
             forwarding: OnceLock::new(),
             enrollment_routes: HashMap::new(),
@@ -742,6 +745,7 @@ impl Tunnel {
             })
             .collect();
         tunnel.set_sniffer_enabled(raw.sniffer.enable);
+        tunnel.notes = raw.connection_notes.then(Arc::default);
 
         let wrapped = rules
             .into_iter()
@@ -1304,6 +1308,7 @@ impl Tunnel {
             let adapter = self.get_proxy(&metadata.special_proxy).ok_or_else(|| {
                 io::Error::other(format!("proxy {} not found", metadata.special_proxy))
             })?;
+            notes::proxy("forced", adapter.name());
             return Ok(MatchOutcome {
                 adapter,
                 rule_name: String::new(),
@@ -1323,6 +1328,7 @@ impl Tunnel {
             && destination.ip().is_some()
         {
             set_hosts_destination(metadata, destination);
+            notes::mark("mapping", "hosts");
             if probe.is_some() {
                 metadata.dns_mode = DnsMode::Hosts;
             }
@@ -1552,6 +1558,7 @@ impl Tunnel {
                     probe.index = win_idx + 1;
                 }
                 let rule = rules[win_idx].unwrap_inner();
+                notes::number("rule", rule.rule_type().as_str(), (win_idx + 1) as u64);
                 return Some(MatchOutcome {
                     adapter,
                     rule_name: rule.rule_type().as_str().to_string(),
@@ -1605,6 +1612,7 @@ impl Tunnel {
                 if let Some(probe) = probe {
                     probe.index = index + 1;
                 }
+                notes::number("rule", rule.rule_type().as_str(), (index + 1) as u64);
                 return Some(MatchOutcome {
                     adapter,
                     rule_name: rule.rule_type().as_str().to_string(),
@@ -1619,6 +1627,7 @@ impl Tunnel {
         if !metadata.host.is_empty() {
             if let Some(alias) = resolver.host_alias(&metadata.host) {
                 metadata.host = alias;
+                notes::mark("mapping", "alias");
             }
             return;
         }
@@ -1628,10 +1637,12 @@ impl Tunnel {
             metadata.host = host;
             if resolver.is_fakeip(dst_ip) {
                 metadata.dns_mode = DnsMode::FakeIp;
+                notes::mark("mapping", "fake-ip");
                 metadata.dst_ip = None;
                 metadata.dst_ip_scope = None;
             } else {
                 metadata.dns_mode = DnsMode::Mapping;
+                notes::mark("mapping", "redir-host");
                 match resolver.host_override(&metadata.host) {
                     Some(HostValue::Domain(host)) => metadata.host = host,
                     Some(destination) => set_hosts_destination(metadata, destination),
@@ -1719,6 +1730,33 @@ impl Tunnel {
         None
     }
 
+    /// A replacement configuration always gets a fresh, empty window.
+    pub fn notes(&self) -> Option<&notes::Store> {
+        self.notes.as_deref()
+    }
+
+    pub(crate) async fn trace_flow(
+        &self,
+        network: &'static str,
+        operation: impl Future<Output = io::Result<()>>,
+    ) -> io::Result<()> {
+        let operation = std::pin::pin!(operation);
+        match &self.notes {
+            Some(store) => {
+                let id = uuid::Uuid::new_v4();
+                let mut text = uuid::Uuid::encode_buffer();
+                store
+                    .trace(
+                        id.as_hyphenated().encode_lower(&mut text),
+                        network,
+                        operation,
+                    )
+                    .await
+            }
+            None => operation.await,
+        }
+    }
+
     /// Handles an accepted inbound TCP connection: optional SNI sniffing, rule matching,
     /// outbound dialing, live statistics registration, and cancellable bidirectional relay.
     pub async fn handle_tcp<S>(&self, mut inbound: S, metadata: Metadata) -> io::Result<()>
@@ -1726,8 +1764,11 @@ impl Tunnel {
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
         self.forward_inbound(metadata.inbound_type, async move {
-            self.handle_tcp_inner(InboundStream::Dyn(&mut inbound), metadata)
-                .await
+            self.trace_flow(
+                "tcp",
+                self.handle_tcp_inner(InboundStream::Dyn(&mut inbound), metadata),
+            )
+            .await
         })
         .await
     }
@@ -1741,7 +1782,10 @@ impl Tunnel {
     ) -> io::Result<()> {
         self.forward_inbound(
             metadata.inbound_type,
-            self.handle_tcp_inner(InboundStream::Tcp(inbound), metadata),
+            self.trace_flow(
+                "tcp",
+                self.handle_tcp_inner(InboundStream::Tcp(inbound), metadata),
+            ),
         )
         .await
     }
@@ -1784,7 +1828,18 @@ impl Tunnel {
         } else {
             (None, false)
         };
+        notes::mark(
+            "sniff",
+            if sniffed {
+                "matched"
+            } else if self.sniffer_enabled.load(Ordering::Relaxed) {
+                "unmatched"
+            } else {
+                "disabled"
+            },
+        );
         if missing_fakeip && !sniffed {
+            notes::finish("missing-fakeip");
             return Err(io::Error::other("fake DNS record missing"));
         }
 
@@ -1798,6 +1853,7 @@ impl Tunnel {
                 metadata.dst_port,
             )
         {
+            notes::mark("intercept", "tls");
             return handle_tcp_mitm(
                 runtime,
                 inbound,
@@ -1816,6 +1872,7 @@ impl Tunnel {
                 .await
             {
                 PlaintextPeek::Http1(prefix) => {
+                    notes::mark("intercept", "http");
                     return handle_tcp_http_engine(http_rt, inbound, metadata, prefix).await;
                 }
                 PlaintextPeek::Passthrough(prefix) => {
@@ -1894,6 +1951,7 @@ impl Tunnel {
         let _close_tracker = CloseTrackerOnDrop(&tracker);
 
         if outbound.as_ref().is_terminal() {
+            notes::finish("rejected");
             // Closing the terminal outbound removes its tracker. Its independent
             // read side still delivers EOF to the client, after the REJECT-DROP delay.
             let (mut reader, mut writer) = tokio::io::split(inbound);
@@ -1928,7 +1986,7 @@ impl Tunnel {
                 TcpSpliceTarget::Raw(tcp) => (tcp, false),
                 TcpSpliceTarget::VlessResponseHeader(tcp) => (tcp, true),
             };
-            return mahoro_net::splice::splice_bidirectional_with_download_prelude(
+            let result = mahoro_net::splice::splice_bidirectional_with_download_prelude(
                 in_tcp,
                 out_tcp,
                 &relay_prefix,
@@ -1943,9 +2001,17 @@ impl Tunnel {
                 &cancel,
             )
             .await;
+            if tracker.is_closed() {
+                notes::finish("cancelled");
+            }
+            return result;
         }
 
-        relay_bidirectional(inbound, outbound, relay_prefix, &tracker, &cancel).await
+        let result = relay_bidirectional(inbound, outbound, relay_prefix, &tracker, &cancel).await;
+        if tracker.is_closed() {
+            notes::finish("cancelled");
+        }
+        result
     }
 
     /// Attaches or clears the active pre-dial MITM Interception runtime on this tunnel.

@@ -947,6 +947,7 @@ impl CompiledRewriteRule {
     }
 
     fn record_hit(&self, ctx: &RequestContext) {
+        mahoro_common::notes::mark("rewrite", "matched");
         self.hits.fetch_add(1, Ordering::Relaxed);
         ctx.annotations.record_rule_tag(self.annotation_label());
     }
