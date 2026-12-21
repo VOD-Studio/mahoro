@@ -328,6 +328,17 @@ on CPU 2, client on 4–7, one warm-up then fresh 96 MiB downloads, yielded
 512 KiB. Do not attribute the warm result to a cold daemon or tune the
 queue from a single throughput sample.
 
+To isolate startup from CPU placement, keep the split command and use
+`--rounds 16 --download-repeats 3` (four rounds for the default control).
+Each new process handles one upload before the first download. The same
+process then handles two more downloads, each on a new connection.
+[Per-pair data](../docs/benchmarks/sessions-order.csv): low-memory headless
+paired medians were +7.30%, +0.17% and +7.18% by download order. The first
+download crossed −10% in 2/16 pairs, down from 5/8 with the same placement.
+The three observations within a process are correlated. Neither a persistent
+loss nor a gain was repeatable. All 480 transfers, including the upload and
+16-way controls, drained and reconciled exactly.
+
 ## Config validation (Linux, glibc and cc)
 
 ```sh

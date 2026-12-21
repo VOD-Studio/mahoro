@@ -33,13 +33,16 @@ def measure(binary, name, headless, load, index, rows, args):
         totals = {'upload': 0, 'download': 0}
         for workers, mib in ((1, args.single_mib), (16, 4)):
             for direction in streams['DIRECTIONS']:
-                row = streams['transfer'](load, work.mixed, direction, workers, mib, proc, None, 'DIRECT')
-                rows.append(dict(row, name=name, round=index, headless=headless, workers=workers, direction=direction))
-                work.verify_sockets(proc, wait=True)
-                # Prefix + response prime the route. The marker and final ACK
-                # travel in opposite directions, reversed on a download.
-                for leg in totals:
-                    totals[leg] += workers + (row['bytes'] + 4 * workers if direction == leg else 2 * workers)
+                repeats = args.download_repeats if workers == 1 and direction == 'download' else 1
+                for attempt in range(1, repeats + 1):
+                    row = streams['transfer'](load, work.mixed, direction, workers, mib, proc, None, 'DIRECT')
+                    rows.append(dict(row, name=name, round=index, headless=headless, workers=workers,
+                                     direction=direction, attempt=attempt))
+                    work.verify_sockets(proc, wait=True)
+                    # Prefix + response prime the route. The marker and final ACK
+                    # travel in opposite directions, reversed on a download.
+                    for leg in totals:
+                        totals[leg] += workers + (row['bytes'] + 4 * workers if direction == leg else 2 * workers)
         if headless:
             work.ctl, = live['work']['free_ports'](1)
             work.reload(proc)
@@ -55,10 +58,12 @@ def main():
     parser.add_argument('--rounds', type=int, default=4)
     parser.add_argument('--daemon-cpus', nargs='+', type=int, help='optional CPUs for daemon only')
     parser.add_argument('--single-mib', type=int, default=32, help='increase for very short loopback samples')
+    parser.add_argument('--download-repeats', type=int, default=1,
+                        help='single downloads on fresh sockets in the same daemon after the upload control')
     parser.add_argument('--json-out', required=True, type=Path)
     args = parser.parse_args()
-    if not __debug__ or min(args.rounds, args.single_mib) < 1:
-        parser.error('assertions and positive rounds and sizes required')
+    if not __debug__ or min(args.rounds, args.single_mib, args.download_repeats) < 1:
+        parser.error('assertions and positive rounds, repeats and sizes required')
     rows, hashes = [], {}
     binaries = {'baseline': args.baseline.resolve(), 'build': args.build.resolve()}
     for name, path in binaries.items():
