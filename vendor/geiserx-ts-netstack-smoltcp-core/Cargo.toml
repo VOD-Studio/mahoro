@@ -125,7 +125,7 @@ priority = -1
 
 [lints.rust]
 closure_returning_async_block = "warn"
-let-underscore = "warn"
+let_underscore = "warn"
 missing_docs = "warn"
 
 [lints.rustdoc]
