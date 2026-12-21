@@ -1,0 +1,114 @@
+name: Benchmarks
+
+on:
+  schedule:
+    - cron: '23 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: 'Baseline Git revision (empty: first parent)'
+        type: string
+        default: ''
+      mode:
+        description: 'Smoke, report only, or enforce performance budgets'
+        type: choice
+        options: [quick, report, gate]
+        default: gate
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            profile: default
+          - os: ubuntu-24.04-arm
+            profile: low-memory
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      PROFILE: ${{ matrix.profile }}
+      MODE: ${{ inputs.mode || 'gate' }}
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Freeze baseline in a separate build tree
+        env:
+          BASELINE: ${{ inputs.baseline }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            BASELINE=$(git rev-list --first-parent -1 --before='7 days ago' HEAD^)
+          fi
+          base=$(git rev-parse --verify --end-of-options "${BASELINE:-HEAD^}^{commit}")
+          git worktree add --detach reference/mahoro-base "$base"
+          echo "BASE_SHA=$base" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v7
+        with:
+          repository: MetaCubeX/mihomo
+          ref: af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0
+          path: reference/mihomo
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: reference/mihomo/go.sum
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: benchmark-${{ matrix.profile }}
+          workspaces: |
+            . -> target
+            reference/mahoro-base -> target
+      - name: Build comparable releases and record the toolchains
+        run: |
+          mkdir -p results
+          args=()
+          if [[ "$PROFILE" == low-memory ]]; then
+            args=(--no-default-features --features low-memory)
+          fi
+          (cd reference/mahoro-base && cargo build --locked --release -p mahoro-cli "${args[@]}")
+          cargo build --locked --release -p mahoro-cli "${args[@]}"
+          CGO_ENABLED=0 go -C reference/mihomo build -tags with_gvisor -trimpath -ldflags '-w -s -buildid=' -o bin/mihomo .
+          { rustc -Vv; go version; python3 -V; lscpu; git -C reference/mihomo rev-parse HEAD; } > results/environment.txt
+      - name: Record optimized hot paths
+        run: cargo bench --quiet --locked -p mahoro-dns --bench hot_paths > results/hot-paths.csv
+      - name: Compare releases
+        run: |
+          args=(--impaired --soak-cycles 10)
+          if [[ "$MODE" == quick ]]; then
+            args=(--quick --impaired --soak-cycles 2)
+          elif [[ "$MODE" == report ]]; then
+            args+=(--report-only)
+          fi
+          if [[ "$PROFILE" == default ]]; then
+            args+=(--mitm)
+          fi
+          python3 tests/parity/benchmark-resources.py "${args[@]}" \
+            --baseline reference/mahoro-base/target/release/mahoro --baseline-rev "$BASE_SHA" \
+            --build-rev "$GITHUB_SHA" --json-out results/measurements.json
+      - name: Publish the comparison even on regressions
+        if: ${{ !cancelled() && hashFiles('results/measurements.summary.json') != '' }}
+        run: python3 tests/parity/benchmark-report.py --markdown results/measurements.summary.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: benchmarks-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: results/
+          retention-days: 90

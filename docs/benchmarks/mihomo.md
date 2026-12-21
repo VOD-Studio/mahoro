@@ -1,5 +1,7 @@
 # Mahoro Benchmark Report (Mahoro Release vs Pinned Go Mihomo)
 
+These are historical measurements of the builds below. See the [benchmark guide](../../tests/README.md#performance-benchmarks) for current workloads, regression thresholds and reproducible comparisons.
+
 Measured on Linux x86_64 (AMD Ryzen 7 5800 8C/16T, kernel 7.3.6) via [benchmark-vs-mihomo.py](../../tests/parity/benchmark-vs-mihomo.py) and an extended 10k-rule / multi-stream stress run comparing:
 - **Pinned Go Mihomo**: `reference/mihomo` (`v1.19.35` @ `af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0`, Go `1.27.5`, `CGO_ENABLED=0`, `-tags with_gvisor -trimpath -ldflags '-w -s -buildid='`)
 - **Mahoro Release**: `cargo build --release --locked -p mahoro-cli` (`v1.19.35` @ `71e9d19`, `rustc 1.100.1`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`, tiered `opt-level = 3` hot crates + `s` handshake crates + `z` cold crates)

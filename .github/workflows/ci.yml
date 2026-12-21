@@ -37,6 +37,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Check Python test syntax
         run: python3 -m compileall -q tests
+      - name: Check benchmark regression decisions
+        run: python3 tests/parity/test-benchmark-report.py
 
   test:
     name: Test (${{ matrix.label }})
@@ -79,6 +81,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test workspace
         run: cargo test --workspace --locked
+      - name: Smoke-test hot paths without timing gates
+        run: cargo bench --locked --profile dev -p mahoro-dns --bench hot_paths -- --quick
       - name: Build mahoro-cli & verify version contract
         run: |
           cargo build -p mahoro-cli --locked

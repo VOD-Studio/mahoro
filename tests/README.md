@@ -25,6 +25,83 @@ Use Python 3.11 or later. The version check skips the reference tag check when
 the checkout is absent. Feature-specific builds require the matching options
 shown by `python3 tests/version-contract.py --help`.
 
+## Performance benchmarks
+
+`cargo bench --locked -p mahoro-dns --bench hot_paths` reports median ns/op for
+10k mixed indexed rules, DNS hosts and SOCKS5 UDP decoding. It warms each case
+and checks its result outside the timed loop. For a portable smoke check use
+`cargo bench --locked --profile dev -p mahoro-dns --bench hot_paths -- --quick`.
+Do not compare debug timings with release results.
+
+For end-to-end numbers use a quiet Linux machine with IPv6 loopback, `/proc`,
+OpenSSL, Go 1.22+ and the pinned Mihomo binary above. Build both Mahoro releases
+with the same Rust toolchain and features in **separate target directories**.
+For example, compare the current tree to its first parent:
+
+```sh
+git worktree add --detach reference/mahoro-base HEAD^
+(cd reference/mahoro-base && cargo build --release --locked -p mahoro-cli)
+cargo build --release --locked -p mahoro-cli
+python3 tests/parity/benchmark-resources.py \
+  --baseline reference/mahoro-base/target/release/mahoro \
+  --baseline-rev "$(git -C reference/mahoro-base rev-parse HEAD)" \
+  --build-rev "$(git rev-parse HEAD)" --json-out target/bench/run.json
+```
+
+The runner rotates the two releases and Mihomo through six rounds. It measures
+CLI startup, validation and reload of 10k rules, connection latency and bursts,
+DNS hosts/cache/forwarding, UDP echo, and single/multi-stream TCP upload and
+download over DIRECT, Shadowsocks, Trojan, VMess, VLESS, TUIC v5 and Hysteria2.
+The common relay is pinned Mihomo. CPU time is for the measured daemon, not the
+relay or load generator. Keep CPU allocation, build profile and workload flags
+fixed across runs. Loopback throughput is not WAN throughput.
+
+- `--quick` reduces the load and defaults to one round. It checks workload
+  integrity only. `--report-only` runs the comparison without failing on budget
+  breaches. Failed or incomplete workloads never produce a score in either mode.
+- `--mitm` adds fresh HTTPS CONNECT handshakes and a verified Map Local response
+  using a temporary CA. Both Mahoro builds must support MITM; Mihomo is excluded
+  from this workload. Omit the flag for `--no-default-features --features low-memory`.
+- `--tun` measures verified TCP echo over the system TUN stack. Requires
+  `unshare`, `ip`, user/network namespaces, veth and `/dev/net/tun`. The test
+  configures networking only inside a disposable namespace. Do not use sudo.
+- `--impaired` adds a Hysteria2 single-stream path through a loopback UDP relay
+  with 10 ms delay each way and every 100th datagram dropped. This includes
+  userspace relay overhead; it does not modify the host's traffic control.
+- `--soak-cycles 100` adds 100 reloads per daemon with a 32-worker connection
+  burst after each. Raw samples include burst latency, rate, RSS and private
+  dirty memory. Growth is the positive change from the first to last cycle,
+  not proof of a leak. Use `--rounds 1 --report-only` for a long exploratory run.
+
+### Reading regressions
+
+Only the candidate vs frozen Mahoro drives the gate. A regression must exceed
+the tolerance **both** for the medians and in a strict majority of paired
+rounds. Defaults: binary size +1%, memory +5%, CPU +10%, throughput or QPS
+−10%, latency +15%, P95/P99 +30%. CPU has a 20 ms minimum allowance for
+clock granularity; soak growth has a 1 MiB allowance. Override with repeated
+`--limit GROUP=PERCENT`, e.g. `--limit throughput=5 --limit tail=20`.
+Zero means strict comparison without an allowance.
+
+`run.json` retains raw rows, including failures. `run.summary.json` records
+medians, changes (positive means an increase), paired breaches, thresholds,
+host, revision labels and binary SHA-256 hashes. For comparable saved runs:
+
+```sh
+python3 tests/parity/benchmark-report.py --metric cpu_ms --metric cache_p99_us \
+  target/bench/*.summary.json > target/bench/trend.csv
+```
+
+[Benchmarks](../.github/workflows/benchmarks.yml) runs weekly against the
+first-parent history from a week ago, or manually against a selected revision.
+It records Linux x86-64 default and ARM64 low-memory results for 90 days,
+including on regressions. Confirm noisy hosted-runner results on a fixed host.
+Regular PR checks run only the scoring tests and portable smoke cases.
+
+For the smaller two-way comparison used in the [historical report](../docs/benchmarks/mihomo.md),
+run `python3 tests/parity/benchmark-vs-mihomo.py --original reference/mihomo/bin/mihomo --mahoro target/release/mahoro`.
+Its workloads and units differ from the regression suite.
+
 ## Protocol and platform checks
 
 `python3 -B tests/parity/workspace-ignored-parity.py` builds local peers, then
