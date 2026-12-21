@@ -110,24 +110,34 @@ Bulk transfers still use normal TCP shutdown.
 ```sh
 python3 tests/parity/test-group-faults.py
 python3 tests/parity/benchmark-group-faults.py --quick --json-out target/bench/faults.json
+python3 tests/parity/benchmark-group-faults.py --report target/bench/faults.json
+python3 tests/parity/benchmark-group-faults.py --compare target/bench/base.json target/bench/cand.json --markdown
 ```
 
-This replays a warm-up, fault and restoration against `url-test` and `fallback`.
-Use `--group` and `--scenario` repeatedly to select cases; omit `--quick` for
-50 samples per site at 10 requests/s (`--samples`, `--rate`). All proxies,
-health checks and independent HTTP origins are on loopback. No traffic-control
-changes or root privileges are needed. Each successful response identifies the
-exit observed at the origin. The harness rejects an unhealthy control, invalid
-replies and faults that never reached the affected path.
+This replays a warm-up, fault and restoration against `url-test` and `fallback`
+(pass `--allow-smart` to include `smart` when the binary supports it, or
+`--group` and `--scenario` repeatedly to select cases; omit `--quick` for 50
+samples per site at 10 requests/s via `--samples` and `--rate`). All proxies,
+health checks and independent per-site HTTP origins are on loopback (`127.0.0.1`).
+No traffic-control changes, routes or root privileges are needed, and failed or
+interrupted runs clean up daemon processes and temporary directories. Each
+successful response is cross-checked against actual egress recorded at the
+origin listener, alongside `controller_now` at phase boundaries. The harness
+rejects an unhealthy control, invalid replies and faults that never reached the
+affected path.
 
-The JSON lines report phase counts, failed requests, successful request
-latencies in ms, probes and per-site switches. The optional output file also
-keeps individual requests in issue order. `recovery_ms` measures time from
-injection to the start of the final run of at least three successes on that
-site. For example `{"status":"recovered","recovery_ms":120,"failures":2,"switches":1}`
-means recovery after 120 ms. `no-failure` and `not-recovered` have no recovery
-time. Compare both sites: a reset or failed pair on `alpha.test` must not be
-confused with losing `bravo.test`. Smoke timings are not performance gates.
+The JSON lines report per-phase request/failure/error/exit/probe counts,
+successful request latency percentiles (`p50_ms`, `p95_ms`, `p99_ms`, in ms),
+total and per-phase probes (`probe_total`, `probes_by_phase`), per-site
+switches, `unaffected_site_failures`, and recovery across both the full
+observation window (`sites`) and strictly the active fault phase (`fault_sites`).
+The optional `--json-out` file also keeps individual requests in issue order.
+`recovery_ms` measures milliseconds from fault injection to the start of the
+final run of at least three consecutive successes on that site; `no-failure`
+and `not-recovered` both emit `recovery_ms: null`. `--report` and `--compare`
+render cross-policy and cross-run differences without failing when policies
+diverge. See [the sample report and unit reference](../docs/benchmarks/group-faults.md).
+Smoke timings are not performance gates.
 
 ### Reading regressions
 
