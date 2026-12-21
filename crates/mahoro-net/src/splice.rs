@@ -9,8 +9,9 @@ use tokio::io::Interest;
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
-/// Two full TCP segmentation batches, without reserving a large pipe per direction.
-const SPLICE_CHUNK: usize = 128 * 1024;
+/// Leave room for several GSO batches even with partially filled pipe pages.
+/// Linux allocates payload pages only as data arrives.
+const SPLICE_CHUNK: usize = 256 * 1024;
 /// Maximum cached idle pipes kept to amortize `pipe2`/`F_SETPIPE_SZ`/`close`.
 const MAX_POOLED_PIPES: usize = 16;
 
