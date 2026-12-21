@@ -4,8 +4,14 @@ use std::io;
 use std::sync::{Arc, LazyLock};
 
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_rustls::rustls::pki_types::{CertificateDer, pem};
-use tokio_rustls::{TlsConnector, rustls::ClientConfig};
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{
+        ClientConfig, ConfigBuilder, WantsVerifier,
+        crypto::CryptoProvider,
+        pki_types::{CertificateDer, pem},
+    },
+};
 pub use tokio_rustls::{
     client::TlsStream,
     rustls::{RootCertStore, pki_types::ServerName},
@@ -24,12 +30,27 @@ pub mod underlay;
 pub use pinned::connect_pinned;
 pub use underlay::{AsyncStream, BoxAsyncStream, NetUnderlay, UnderlayTcpDialer, unbracket_host};
 
-pub(crate) fn ring_provider() -> tokio_rustls::rustls::crypto::CryptoProvider {
+/// Share the explicit ring provider without relying on the process-wide rustls default.
+pub fn ring_provider() -> Arc<CryptoProvider> {
     #[expect(
         deprecated,
         reason = "ring backend keeps cross-compilation portable without CMake"
     )]
-    tokio_rustls::rustls::crypto::ring::default_provider()
+    static PROVIDER: LazyLock<Arc<CryptoProvider>> =
+        LazyLock::new(|| Arc::new(tokio_rustls::rustls::crypto::ring::default_provider()));
+    Arc::clone(&PROVIDER)
+}
+
+fn client_builder() -> io::Result<ConfigBuilder<ClientConfig, WantsVerifier>> {
+    // Auto-detection can panic when the final binary enables both ring and aws-lc-rs.
+    ClientConfig::builder_with_provider(ring_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("rustls provider/protocol setup failed: {e}"),
+            )
+        })
 }
 
 /// Env var naming a PEM file of additional trust-anchor certificate(s) to add to
@@ -144,18 +165,7 @@ pub async fn connect_alpn_with_roots<Io>(
 where
     Io: AsyncRead + AsyncWrite + Unpin,
 {
-    // Pin the ring provider explicitly. `ClientConfig::builder()` auto-detects the
-    // process-default provider and panics when feature unification enables both
-    // ring and aws-lc-rs (e.g. another dependency pulls aws-lc-rs into the final
-    // binary). Being explicit keeps this ring-only and panic-free.
-    let mut rustls_config = ClientConfig::builder_with_provider(Arc::new(ring_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("rustls provider/protocol setup failed: {e}"),
-            )
-        })?
+    let mut rustls_config = client_builder()?
         .with_root_certificates(root_store.unwrap_or_else(|| ROOT_CERT_STORE.clone()))
         .with_no_client_auth();
 

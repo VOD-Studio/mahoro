@@ -1304,7 +1304,6 @@ mod tests {
         rustls::{
             ClientConfig, DigitallySignedStruct, SignatureScheme,
             client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-            crypto::ring::default_provider,
             pki_types::{CertificateDer, ServerName, UnixTime},
         },
     };
@@ -1445,7 +1444,7 @@ mod tests {
         }
 
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            default_provider()
+            ts_tls_util::ring_provider()
                 .signature_verification_algorithms
                 .supported_schemes()
         }
@@ -1455,7 +1454,7 @@ mod tests {
     /// and return the leaf certificate DER the server presented.
     async fn handshake_leaf_der(acceptor: &tokio_rustls::TlsAcceptor, domain: &str) -> Vec<u8> {
         let (client_io, server_io) = tokio::io::duplex(16 * 1024);
-        let client_cfg = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        let client_cfg = ClientConfig::builder_with_provider(ts_tls_util::ring_provider())
             .with_safe_default_protocol_versions()
             .unwrap()
             .dangerous()

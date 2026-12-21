@@ -16,7 +16,6 @@ use tokio_rustls::{
     TlsAcceptor,
     rustls::{
         ServerConfig,
-        crypto::ring::default_provider,
         pki_types::{CertificateDer, PrivateKeyDer, ServerName},
     },
 };
@@ -36,7 +35,7 @@ fn server_material() -> (ServerConfig, CertificateDer<'static>, [u8; 32]) {
     let key_der = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
     // Pin ring explicitly so the server side doesn't hit rustls' multi-provider
     // auto-detect panic when aws-lc-rs is also unified into the test binary.
-    let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+    let config = ServerConfig::builder_with_provider(ts_tls_util::ring_provider())
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()

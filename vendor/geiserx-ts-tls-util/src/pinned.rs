@@ -18,7 +18,7 @@ use tokio_rustls::{
     TlsConnector,
     client::TlsStream,
     rustls::{
-        self, ClientConfig, DigitallySignedStruct, SignatureScheme,
+        self, DigitallySignedStruct, SignatureScheme,
         client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
         crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature},
         pki_types::{CertificateDer, ServerName, UnixTime},
@@ -40,26 +40,12 @@ pub async fn connect_pinned<Io>(
 where
     Io: AsyncRead + AsyncWrite + Unpin,
 {
-    let provider = Arc::new(crate::ring_provider());
+    let builder = crate::client_builder()?;
     let verifier = Arc::new(PinnedCertVerifier::with_provider(
         pin_sha256,
-        provider.clone(),
+        Arc::clone(builder.crypto_provider()),
     ));
-
-    // Pin the provider to ring explicitly via `builder_with_provider` rather than
-    // `ClientConfig::builder()`. The latter auto-detects the process-default
-    // provider and PANICS when feature unification enables both ring and
-    // aws-lc-rs (which happens whenever any other dependency in the final binary
-    // pulls aws-lc-rs). Being explicit keeps this path ring-only and panic-free
-    // regardless of the surrounding crate graph.
-    let rustls_config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("rustls provider/protocol setup failed: {e}"),
-            )
-        })?
+    let rustls_config = builder
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
@@ -88,7 +74,7 @@ impl PinnedCertVerifier {
 
     #[cfg(test)]
     fn new(pin_sha256: [u8; 32]) -> Self {
-        Self::with_provider(pin_sha256, Arc::new(crate::ring_provider()))
+        Self::with_provider(pin_sha256, crate::ring_provider())
     }
 
     /// Constant-time check that `end_entity`'s DER hashes to the pin.

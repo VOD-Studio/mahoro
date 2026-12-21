@@ -218,12 +218,7 @@ impl ResolvesServerCert for SingleCert {
 pub fn tls_acceptor_with_resolver(
     resolver: Arc<dyn ResolvesServerCert>,
 ) -> Result<TlsAcceptor, CertError> {
-    #[expect(
-        deprecated,
-        reason = "ring backend keeps cross-compilation portable without CMake"
-    )]
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-    let config = ServerConfig::builder_with_provider(provider)
+    let config = ServerConfig::builder_with_provider(ts_tls_util::ring_provider())
         .with_safe_default_protocol_versions()
         .map_err(CertError::Rustls)?
         .with_no_client_auth()
