@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use hashbrown::HashTable;
 use mahoro_common::atomic::AtomicU64;
@@ -270,9 +270,15 @@ pub struct CompiledRuleTable {
     rules: Vec<Arc<RuleWrapper>>,
     index: Option<Arc<RuleIndex>>,
     fallback: Vec<usize>,
-    /// Incrementing slot k records one miss for every enabled rule in 0..k.
-    range_miss_count: Vec<AtomicU64>,
-    range_miss_at: Vec<AtomicU64>,
+    /// Slot i represents one miss for every enabled rule in 0..=i.
+    pending: Box<[PrefixMiss]>,
+    pending_end: AtomicUsize,
+}
+
+#[derive(Debug, Default)]
+struct PrefixMiss {
+    count: AtomicU64,
+    at: AtomicU64,
 }
 
 /// Only positions and patterns survive reload. Targets, disable flags and
@@ -306,8 +312,8 @@ impl CompiledRuleTable {
     #[must_use]
     pub fn compile(rules: Vec<Arc<RuleWrapper>>, previous: Option<&Self>) -> Self {
         let len = rules.len();
-        let range_miss_count: Vec<AtomicU64> = (0..=len).map(|_| AtomicU64::new(0)).collect();
-        let range_miss_at: Vec<AtomicU64> = (0..=len).map(|_| AtomicU64::new(0)).collect();
+        let pending = (0..len).map(|_| PrefixMiss::default()).collect();
+        let pending_end = AtomicUsize::new(0);
 
         if let Some(old) = previous
             && let Some(index) = &old.index
@@ -321,8 +327,8 @@ impl CompiledRuleTable {
                 rules,
                 index: Some(index.clone()),
                 fallback: old.fallback.clone(),
-                range_miss_count,
-                range_miss_at,
+                pending,
+                pending_end,
             };
         }
 
@@ -344,8 +350,8 @@ impl CompiledRuleTable {
                 rules,
                 index: None,
                 fallback: (0..len).collect(),
-                range_miss_count,
-                range_miss_at,
+                pending,
+                pending_end,
             };
         }
 
@@ -395,8 +401,8 @@ impl CompiledRuleTable {
                 src_cidr_v6,
             })),
             fallback,
-            range_miss_count,
-            range_miss_at,
+            pending,
+            pending_end,
         }
     }
 
@@ -440,6 +446,24 @@ impl CompiledRuleTable {
                 owned = host.to_ascii_lowercase();
                 &owned
             };
+
+            // A match at the lower bound wins outright, even over a more
+            // specific suffix or exact match later in the index.
+            if let Some(rule) = self.rules.get(min_idx)
+                && !rule.is_disabled()
+            {
+                match rule.unwrap_inner().index_kind() {
+                    Some(RuleIndexKind::Domain(key)) if lower == key => return Some(min_idx),
+                    Some(RuleIndexKind::DomainSuffix(key))
+                        if lower
+                            .strip_suffix(key)
+                            .is_some_and(|head| head.is_empty() || head.ends_with('.')) =>
+                    {
+                        return Some(min_idx);
+                    }
+                    _ => {}
+                }
+            }
 
             if let Some(slot) = index.domains.get(lower, &self.rules)
                 && let Some(idx) = slot.first_enabled(&self.rules, &index.str_overflow, min_idx)
@@ -500,31 +524,36 @@ impl CompiledRuleTable {
 
     /// Records one miss for every enabled rule in `0..end_exclusive` in O(1) time.
     pub fn record_prefix_misses(&self, end_exclusive: usize, now: u64) {
-        if end_exclusive == 0 {
+        let end = end_exclusive.min(self.pending.len());
+        if end == 0 {
             return;
         }
-        let slot = end_exclusive.min(self.rules.len());
-        self.range_miss_at[slot].fetch_max(now, Ordering::Relaxed);
-        self.range_miss_count[slot].fetch_add(1, Ordering::Relaxed);
+        let slot = &self.pending[end - 1];
+        if slot.at.load(Ordering::Relaxed) < now {
+            slot.at.fetch_max(now, Ordering::Relaxed);
+        }
+        slot.count.fetch_add(1, Ordering::Relaxed);
+        // Publish even if another writer covered a longer prefix: a concurrent
+        // snapshot may already have claimed that earlier batch.
+        self.pending_end.fetch_max(end, Ordering::Release);
     }
 
     /// Materializes all pending O(1) prefix misses into each `RuleWrapper`.
     pub fn flush_pending_misses(&self) {
-        let len = self.rules.len();
+        let end = self.pending_end.swap(0, Ordering::Acquire);
         let mut suffix_count = 0u64;
         let mut suffix_at = 0u64;
-        for i in (0..=len).rev() {
-            if i < len && suffix_count > 0 && !self.rules[i].is_disabled() {
-                self.rules[i].add_misses(suffix_count, suffix_at);
+        for (slot, rule) in self.pending[..end].iter().zip(&self.rules).rev() {
+            if slot.count.load(Ordering::Relaxed) != 0 {
+                let count = slot.count.swap(0, Ordering::Relaxed);
+                if count != 0 {
+                    suffix_count = suffix_count.saturating_add(count);
+                    // Keep the monotone timestamp for writers racing this drain.
+                    suffix_at = suffix_at.max(slot.at.load(Ordering::Relaxed));
+                }
             }
-            if self.range_miss_count[i].load(Ordering::Relaxed) == 0 {
-                continue;
-            }
-            let c = self.range_miss_count[i].swap(0, Ordering::Relaxed);
-            if c > 0 {
-                suffix_count = suffix_count.saturating_add(c);
-                let at = self.range_miss_at[i].swap(0, Ordering::Relaxed);
-                suffix_at = suffix_at.max(at);
+            if suffix_count != 0 && !rule.is_disabled() {
+                rule.add_misses(suffix_count, suffix_at);
             }
         }
     }
@@ -641,6 +670,41 @@ mod tests {
         };
         assert_eq!(table.first_indexed_match(&miss, 0), None);
         assert_eq!(table.fallback(), &[26]);
+    }
+
+    #[test]
+    fn suffix_priority_checks_label_boundary_restart_and_disabled_rules() {
+        let mut lines = vec!["DOMAIN-SUFFIX,test,FIRST", "DOMAIN,abtest,EXACT"];
+        lines.extend(["DOMAIN-SUFFIX,example.test,LATER"; 16]);
+        let table = build_table(&lines);
+        let mut meta = Metadata {
+            host: "abtest".into(),
+            ..Default::default()
+        };
+        assert_eq!(table.first_indexed_match(&meta, 0), Some(1));
+        meta.host = "WWW.Example.Test".into();
+        assert_eq!(table.first_indexed_match(&meta, 0), Some(0));
+        assert_eq!(table.first_indexed_match(&meta, 2), Some(2));
+        table.set_rules_disabled(&HashMap::from([(0, true)]));
+        assert_eq!(table.first_indexed_match(&meta, 0), Some(2));
+    }
+
+    #[test]
+    fn overlapping_prefixes_charge_each_batch_once() {
+        let table = build_table(&["DOMAIN,a,DIRECT", "DOMAIN,b,DIRECT", "MATCH,DIRECT"]);
+        for (end, at) in [(usize::MAX, 1), (1, 3), (2, 2), (0, 9)] {
+            table.record_prefix_misses(end, at);
+        }
+        table.flush_pending_misses();
+        table.record_prefix_misses(1, 4);
+        table.flush_pending_misses();
+        table.flush_pending_misses();
+        let stats: Vec<_> = table
+            .rules()
+            .iter()
+            .map(|rule| (rule.miss_count(), rule.miss_at()))
+            .collect();
+        assert_eq!(stats, [(4, 4), (2, 2), (1, 1)]);
     }
 
     #[test]
