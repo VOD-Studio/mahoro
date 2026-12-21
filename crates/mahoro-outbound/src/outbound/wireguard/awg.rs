@@ -131,7 +131,7 @@ impl Config {
             let tunnel = Tunn::new_with_obfuscation(
                 boringtun_awg::x25519::StaticSecret::from(private_key.to_bytes()),
                 boringtun_awg::x25519::PublicKey::from(config.public_key.to_bytes()),
-                config.preshared_key,
+                config.preshared_key.as_ref().map(|key| *key.as_bytes()),
                 keepalive,
                 index as u32 + 1,
                 None,

@@ -2953,33 +2953,28 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "gotatun"
-version = "0.10.3"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d40029d208ab17a3280079618d4e7c4ef204e2cb3e137d4f7da570a7efe1c21"
+checksum = "c1d24dcf52b10064d1e4a2b6484bef201dd5fc1c8d7fab0759bfa212569694e5"
 dependencies = [
- "aead 0.5.2",
  "base64 0.22.1",
- "bitfield-struct",
- "blake2 0.10.6",
  "bytes",
- "chacha20poly1305 0.10.1",
- "constant_time_eq 0.4.2",
  "duplicate",
  "either",
  "eyre",
  "futures",
- "hmac 0.12.1",
+ "gotatun-crypto",
+ "gotatun-noise",
+ "gotatun-packet",
  "ip_network",
  "ip_network_table",
  "ipnetwork",
  "libc",
  "nix",
  "parking_lot 0.12.5",
- "portable-atomic",
+ "rand 0.10.5",
  "rand 0.9.5",
  "rand_chacha 0.9.0",
- "rand_core 0.6.4",
- "ring",
  "socket2",
  "thiserror 1.0.69",
  "tokio",
@@ -2987,7 +2982,55 @@ dependencies = [
  "tracing",
  "typed-builder",
  "windows-sys 0.61.2",
- "x25519-dalek 2.0.1",
+ "zerocopy 0.8.66",
+]
+
+[[package]]
+name = "gotatun-crypto"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "201cd9256c20175934cda02b6414dde8bd1443a94ba199511b472cc4b3738f69"
+dependencies = [
+ "ring",
+ "x25519-dalek 3.0.0",
+]
+
+[[package]]
+name = "gotatun-noise"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9133fc92d58494ddcc53952b40be1020c46303414405260a10abd4196b5936ed"
+dependencies = [
+ "aead 0.6.1",
+ "blake2 0.11.0",
+ "bytes",
+ "chacha20poly1305 0.11.0",
+ "constant_time_eq 0.4.2",
+ "gotatun-crypto",
+ "gotatun-packet",
+ "hmac 0.13.0",
+ "nix",
+ "parking_lot 0.12.5",
+ "portable-atomic",
+ "rand 0.10.5",
+ "tracing",
+ "web-time",
+ "zerocopy 0.8.66",
+ "zeroize",
+]
+
+[[package]]
+name = "gotatun-packet"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf7921051f103446468150a29346d36d21cfd42fddcaf3f86febc9897abfebcf"
+dependencies = [
+ "bitfield-struct",
+ "bytes",
+ "duplicate",
+ "either",
+ "eyre",
+ "thiserror 1.0.69",
  "zerocopy 0.8.66",
 ]
 

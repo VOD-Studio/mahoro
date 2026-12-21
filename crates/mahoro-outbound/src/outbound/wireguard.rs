@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gotatun::device::{Device, DeviceBuilder, Peer};
+use gotatun::noise::PresharedKey;
 use gotatun::packet::{Ip, Ipv4, Ipv6, Packet, PacketBufPool};
 use gotatun::tun::{IpRecv, IpSend, MtuWatcher};
 use gotatun::x25519::{PublicKey, StaticSecret};
@@ -60,7 +61,7 @@ struct PeerConfig {
     host: String,
     port: u16,
     public_key: PublicKey,
-    preshared_key: Option<[u8; 32]>,
+    preshared_key: Option<PresharedKey>,
     allowed: Vec<IpNet>,
     reserved: [u8; 3],
 }
@@ -275,7 +276,7 @@ impl WireGuard {
             let mut peers = Vec::with_capacity(self.peers.len());
             for (config, (endpoint, _)) in self.peers.iter().zip(endpoints) {
                 let mut peer = Peer::new(config.public_key).with_endpoint(endpoint);
-                peer.preshared_key = config.preshared_key;
+                peer.preshared_key = config.preshared_key.clone();
                 peer.keepalive = self.keepalive;
                 for network in &config.allowed {
                     peer.allowed_ips.push(
@@ -370,9 +371,12 @@ impl PeerConfig {
         }
         let public_key = PublicKey::from(key(&string(config, "public-key")?, "peer public key")?);
         let preshared = string(config, "pre-shared-key")?;
-        let preshared_key = (!preshared.is_empty())
-            .then(|| key(&preshared, "pre shared key"))
-            .transpose()?;
+        let preshared_key = if preshared.is_empty() {
+            None
+        } else {
+            let mut bytes = key(&preshared, "pre shared key")?;
+            Some(PresharedKey::take_from(&mut bytes))
+        };
         Ok(Self {
             host,
             port,
