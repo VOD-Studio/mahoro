@@ -236,7 +236,7 @@ impl State {
         self.reclaimed.dns_slots = self.reclaimed.dns_slots.saturating_add(removed);
         #[cfg(feature = "mitm")]
         if let Some(store) = tunnel.capture_store() {
-            let bytes = store.config().max_memory / level.divisor().get();
+            let bytes = store.config().max_memory / level.divisor();
             let released = store.set_memory_budget(bytes, level == Level::Critical);
             self.reclaimed.capture_bytes = self.reclaimed.capture_bytes.saturating_add(released);
         }
