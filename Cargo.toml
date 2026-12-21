@@ -17,6 +17,7 @@ exclude = [
     "vendor/h3",
     "vendor/hickory-proto",
     "vendor/hyper",
+    "vendor/i18n-config",
     "vendor/quinn-proto-jls",
     "vendor/reed-solomon-erasure",
     "vendor/rustls-jls",
@@ -238,6 +239,8 @@ h3 = { path = "vendor/h3" }
 hickory-proto = { path = "vendor/hickory-proto" }
 # Observe completed HTTP/1 request writes for response-header timeouts.
 hyper = { path = "vendor/hyper" }
+# Parse age's build-time localization config with the maintained TOML parser.
+i18n-config = { path = "vendor/i18n-config" }
 quinn-proto-jls = { path = "vendor/quinn-proto-jls" }
 # Keep KCP and EasyTier on the same shard codec with current cache and lock crates.
 reed-solomon-erasure = { path = "vendor/reed-solomon-erasure" }
