@@ -181,6 +181,7 @@ lzo = ["dep:lzokay-native"]
 # Mirror Mahoro's workspace patch for standalone EasyTier tests.
 [patch.crates-io]
 hickory-proto = { path = "../hickory-proto" }
+reed-solomon-erasure = { path = "../reed-solomon-erasure" }
 
 [dev-dependencies]
 futures = { version = "0.3", default-features = false, features = ["executor"] }

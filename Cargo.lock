@@ -132,17 +132,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ahash"
-version = "0.7.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae442e79f0396cdfccee3e4380cc8d4a9fabbd23dc4a25e1bcc7f960693104ed"
-dependencies = [
- "getrandom 0.2.17",
- "once_cell",
- "version_check",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -705,7 +694,7 @@ dependencies = [
  "hmac 0.12.1",
  "libc",
  "nix 0.31.4",
- "parking_lot 0.12.5",
+ "parking_lot",
  "portable-atomic",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
@@ -1413,7 +1402,7 @@ dependencies = [
  "hashbrown 0.14.5",
  "lock_api",
  "once_cell",
- "parking_lot_core 0.9.12",
+ "parking_lot_core",
 ]
 
 [[package]]
@@ -1643,7 +1632,7 @@ dependencies = [
  "idna",
  "optionize",
  "ordered_hash_map",
- "parking_lot 0.12.5",
+ "parking_lot",
  "percent-encoding",
  "petgraph",
  "pin-project-lite",
@@ -2973,7 +2962,7 @@ dependencies = [
  "ipnetwork",
  "libc",
  "nix 0.31.4",
- "parking_lot 0.12.5",
+ "parking_lot",
  "rand 0.10.5",
  "rand 0.9.5",
  "rand_chacha 0.9.0",
@@ -3012,7 +3001,7 @@ dependencies = [
  "gotatun-packet",
  "hmac 0.13.0",
  "nix 0.31.4",
- "parking_lot 0.12.5",
+ "parking_lot",
  "portable-atomic",
  "rand 0.10.5",
  "tracing",
@@ -3132,9 +3121,6 @@ name = "hashbrown"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a9ee70c43aaf417c914396645a0fa852624801b24ebb7ae78fe8272889ac888"
-dependencies = [
- "ahash",
-]
 
 [[package]]
 name = "hashbrown"
@@ -3458,7 +3444,7 @@ dependencies = [
  "i18n-embed-impl",
  "intl-memoizer",
  "log",
- "parking_lot 0.12.5",
+ "parking_lot",
  "rust-embed",
  "thiserror 1.0.69",
  "unic-langid",
@@ -3716,15 +3702,6 @@ checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
  "block-padding",
  "hybrid-array",
-]
-
-[[package]]
-name = "instant"
-version = "0.1.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0242819d153cba4b4b05a5a8f2a7e9bbf97b6055b2a002b395c96b5ff3c0222"
-dependencies = [
- "cfg-if",
 ]
 
 [[package]]
@@ -4179,15 +4156,6 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lru"
-version = "0.7.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e999beba7b6e8345721bd280141ed958096a2e4abdf74f67ff4ce49b4b54e47a"
-dependencies = [
- "hashbrown 0.12.3",
-]
-
-[[package]]
-name = "lru"
 version = "0.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
@@ -4298,7 +4266,7 @@ dependencies = [
  "granit-parser",
  "indexmap 2.15.0",
  "libc",
- "lru 0.19.2",
+ "lru",
  "percent-encoding",
  "portable-atomic",
  "rand 0.10.5",
@@ -4328,7 +4296,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "indexmap 2.15.0",
- "lru 0.19.2",
+ "lru",
  "mahoro-common",
  "mahoro-crypto",
  "mahoro-dns",
@@ -4400,7 +4368,7 @@ dependencies = [
  "indexmap 2.15.0",
  "ipconfig",
  "ipnet",
- "lru 0.19.2",
+ "lru",
  "mahoro-common",
  "mahoro-net",
  "mahoro-rules",
@@ -4536,7 +4504,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ipnet",
- "lru 0.19.2",
+ "lru",
  "mahoro-tls",
  "mime_guess",
  "p12-keystore",
@@ -4641,7 +4609,7 @@ dependencies = [
  "hyper-util",
  "indexmap 2.15.0",
  "ipnet",
- "lru 0.19.2",
+ "lru",
  "mahoro-common",
  "mahoro-dns",
  "mahoro-kcptun",
@@ -4803,7 +4771,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "idna",
- "lru 0.19.2",
+ "lru",
  "mahoro-common",
  "mahoro-crypto",
  "mahoro-kcptun",
@@ -5548,37 +5516,12 @@ dependencies = [
 
 [[package]]
 name = "parking_lot"
-version = "0.11.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d17b78036a60663b797adeaee46f5c9dfebb86948d1255007a1d6be0271ff99"
-dependencies = [
- "instant",
- "lock_api",
- "parking_lot_core 0.8.6",
-]
-
-[[package]]
-name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
  "lock_api",
- "parking_lot_core 0.9.12",
-]
-
-[[package]]
-name = "parking_lot_core"
-version = "0.8.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60a2cfe6f0ad2bfc16aefa463b497d5c7a5ecd44a23efa72aa342d90177356dc"
-dependencies = [
- "cfg-if",
- "instant",
- "libc",
- "redox_syscall 0.2.16",
- "smallvec",
- "winapi",
+ "parking_lot_core",
 ]
 
 [[package]]
@@ -5589,7 +5532,7 @@ checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
 dependencies = [
  "cfg-if",
  "libc",
- "redox_syscall 0.5.18",
+ "redox_syscall",
  "smallvec",
  "windows-link 0.2.1",
 ]
@@ -6422,15 +6365,6 @@ dependencies = [
 
 [[package]]
 name = "redox_syscall"
-version = "0.2.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb5a58c1855b4b6819d59012155603f0b22ad30cad752600aadfcb695265519a"
-dependencies = [
- "bitflags 1.3.2",
-]
-
-[[package]]
-name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
@@ -6441,12 +6375,10 @@ dependencies = [
 [[package]]
 name = "reed-solomon-erasure"
 version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7263373d500d4d4f505d43a2a662d475a894aa94503a1ee28e9188b5f3960d4f"
 dependencies = [
  "libm",
- "lru 0.7.8",
- "parking_lot 0.11.2",
+ "lru",
+ "parking_lot",
  "smallvec",
  "spin",
 ]
@@ -8103,7 +8035,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0db03d7a7c07e55715f4ae1ff4cf229167bf7507fc077a6810d6347eec9ccc7a"
 dependencies = [
  "futures",
- "parking_lot 0.12.5",
+ "parking_lot",
  "pin-project-lite",
  "smoltcp 0.14.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "tokio",
@@ -9199,7 +9131,7 @@ dependencies = [
  "futures",
  "log",
  "nohash-hasher",
- "parking_lot 0.12.5",
+ "parking_lot",
  "pin-project",
  "static_assertions",
  "web-time",
