@@ -5,10 +5,10 @@
 mod legacy;
 mod server;
 
-use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, UNIX_EPOCH};
@@ -26,6 +26,7 @@ use sha2::{Digest, Sha256};
 use shake::{ExtendableOutput, Shake128, Shake128Reader, Update, XofReader};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
+use tokio_util::io::poll_read_buf;
 use uuid::Uuid;
 
 use crate::socks5::SocksAddr;
@@ -594,13 +595,6 @@ impl ChunkCipher {
             Self::None => Ok(ct.len()),
         }
     }
-
-    fn open(&self, count: u16, iv: &[u8; 16], ct: &[u8]) -> io::Result<Vec<u8>> {
-        let mut buf = ct.to_vec();
-        let len = self.open_in_place(count, iv, &mut buf)?;
-        buf.truncate(len);
-        Ok(buf)
-    }
 }
 
 enum VmessReadState {
@@ -731,15 +725,17 @@ impl ChunkFraming {
         }
     }
 
-    fn read_length(&mut self, wire: &[u8], count: u16) -> io::Result<(usize, usize)> {
+    fn read_length(&mut self, wire: &mut [u8], count: u16) -> io::Result<(usize, usize)> {
         let (total, padding) = if let Some(auth) = &self.length_auth {
-            let plain = auth.cipher.open(count, &auth.iv, wire).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "VMess chunk length authentication failed",
-                )
-            })?;
-            let total = u16::from_be_bytes([plain[0], plain[1]]).wrapping_add(TAG_SIZE as u16);
+            auth.cipher
+                .open_in_place(count, &auth.iv, wire)
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "VMess chunk length authentication failed",
+                    )
+                })?;
+            let total = u16::from_be_bytes([wire[0], wire[1]]).wrapping_add(TAG_SIZE as u16);
             (total, self.padding())
         } else {
             let padding = self.padding();
@@ -788,7 +784,7 @@ pub struct VmessStream<IO> {
     io: IO,
     reader: VmessReader,
     writer: VmessWriter,
-    read_plain: VecDeque<u8>,
+    read_plain: Range<usize>,
 }
 
 struct VmessReader {
@@ -801,6 +797,7 @@ struct VmessReader {
     key: [u8; 16],
     count: u16,
     raw: Vec<u8>,
+    position: usize,
     eof: bool,
 }
 
@@ -899,6 +896,7 @@ impl<IO> VmessStream<IO> {
                 key: resp_key,
                 count: 0,
                 raw: Vec::with_capacity(4096),
+                position: 0,
                 eof: false,
             },
             writer: VmessWriter {
@@ -910,7 +908,7 @@ impl<IO> VmessStream<IO> {
                 buffer: sealed_header,
                 position: 0,
             },
-            read_plain: VecDeque::new(),
+            read_plain: 0..0,
         })
     }
 
@@ -974,6 +972,7 @@ impl<IO> VmessStream<IO> {
                 key: data_key,
                 count: 0,
                 raw: leftover_bytes,
+                position: 0,
                 eof: false,
             },
             writer: VmessWriter {
@@ -985,7 +984,7 @@ impl<IO> VmessStream<IO> {
                 buffer: sealed_resp,
                 position: 0,
             },
-            read_plain: VecDeque::new(),
+            read_plain: 0..0,
         };
         stream.reader.start_body();
         stream
@@ -996,15 +995,18 @@ impl VmessReader {
     fn start_body(&mut self) {
         self.state = VmessReadState::ChunkLen;
         if let Some(cfb) = &mut self.cfb {
-            cfb.decrypt(&mut self.raw);
+            cfb.decrypt(&mut self.raw[self.position..]);
         }
     }
 
-    fn decode_chunk(&mut self) -> io::Result<Option<Vec<u8>>> {
+    // The returned plaintext stays in raw until the next poll_chunk call.
+    fn decode_chunk(&mut self) -> io::Result<Option<Range<usize>>> {
         loop {
+            let start = self.position;
+            let raw = &mut self.raw[start..];
             match self.state {
                 VmessReadState::LegacyRespHeader => {
-                    let Some(header) = self.raw.first_chunk::<4>() else {
+                    let Some(header) = raw.first_chunk::<4>() else {
                         return Ok(None);
                     };
                     let mut header = *header;
@@ -1021,60 +1023,62 @@ impl VmessReader {
                             "VMess response header V mismatch",
                         ));
                     }
-                    self.raw.drain(..4);
+                    self.position += 4;
                     self.state = VmessReadState::LegacyRespCommand {
                         len: usize::from(header[3]),
                     };
                 }
                 VmessReadState::LegacyRespCommand { len } => {
-                    if self.raw.len() < len {
+                    if raw.len() < len {
                         return Ok(None);
                     }
-                    self.raw.drain(..len);
+                    self.position += len;
                     self.start_body();
                 }
                 VmessReadState::RespHeaderLen => {
-                    if self.raw.len() < 2 + TAG_SIZE {
+                    let Some(enc) = raw.get(..2 + TAG_SIZE) else {
                         return Ok(None);
-                    }
-                    let enc: Vec<u8> = self.raw.drain(..2 + TAG_SIZE).collect();
+                    };
+                    self.position += enc.len();
                     let k: [u8; 16] = vmess_kdf(&self.key, &[KDF_SALT_RESP_LEN_KEY])[..16]
                         .try_into()
                         .expect("16 bytes");
                     let iv: [u8; 12] = vmess_kdf(&self.iv, &[KDF_SALT_RESP_LEN_IV])[..12]
                         .try_into()
                         .expect("12 bytes");
-                    let plain = Aes128Gcm::new(&k.into())
-                        .decrypt(&iv.into(), enc.as_slice())
-                        .map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "VMess response header length decrypt failed",
-                            )
-                        })?;
+                    let plain =
+                        Aes128Gcm::new(&k.into())
+                            .decrypt(&iv.into(), enc)
+                            .map_err(|_| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "VMess response header length decrypt failed",
+                                )
+                            })?;
                     let body_len = usize::from(u16::from_be_bytes([plain[0], plain[1]]));
                     self.state = VmessReadState::RespHeaderBody { body_len };
                 }
                 VmessReadState::RespHeaderBody { body_len } => {
                     let needed = body_len + TAG_SIZE;
-                    if self.raw.len() < needed {
+                    let Some(enc) = raw.get(..needed) else {
                         return Ok(None);
-                    }
-                    let enc: Vec<u8> = self.raw.drain(..needed).collect();
+                    };
+                    self.position += needed;
                     let k: [u8; 16] = vmess_kdf(&self.key, &[KDF_SALT_RESP_KEY])[..16]
                         .try_into()
                         .expect("16 bytes");
                     let iv: [u8; 12] = vmess_kdf(&self.iv, &[KDF_SALT_RESP_IV])[..12]
                         .try_into()
                         .expect("12 bytes");
-                    let plain = Aes128Gcm::new(&k.into())
-                        .decrypt(&iv.into(), enc.as_slice())
-                        .map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "VMess response header decrypt failed",
-                            )
-                        })?;
+                    let plain =
+                        Aes128Gcm::new(&k.into())
+                            .decrypt(&iv.into(), enc)
+                            .map_err(|_| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "VMess response header decrypt failed",
+                                )
+                            })?;
                     if plain.is_empty() || plain[0] != self.resp_v {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -1085,15 +1089,15 @@ impl VmessReader {
                 }
                 VmessReadState::ChunkLen => {
                     if !self.framing.chunked() {
-                        return Ok((!self.raw.is_empty()).then(|| std::mem::take(&mut self.raw)));
+                        self.position += raw.len();
+                        return Ok((!raw.is_empty()).then_some(start..self.position));
                     }
                     let size = self.framing.length_size();
-                    if self.raw.len() < size {
+                    let Some(wire) = raw.get_mut(..size) else {
                         return Ok(None);
-                    }
-                    let (chunk_len, padding) =
-                        self.framing.read_length(&self.raw[..size], self.count)?;
-                    self.raw.drain(..size);
+                    };
+                    let (chunk_len, padding) = self.framing.read_length(wire, self.count)?;
+                    self.position += size;
                     if chunk_len == 0 {
                         self.eof = true;
                         return Ok(None);
@@ -1101,11 +1105,11 @@ impl VmessReader {
                     self.state = VmessReadState::ChunkBody { chunk_len, padding };
                 }
                 VmessReadState::ChunkBody { chunk_len, padding } => {
-                    if self.raw.len() < chunk_len + padding {
+                    if raw.len() < chunk_len + padding {
                         return Ok(None);
                     }
+                    let data = &mut raw[..chunk_len];
                     let plain = if self.cfb.is_some() {
-                        let data = &self.raw[..chunk_len];
                         let Some((checksum, payload)) =
                             data.split_first_chunk::<LEGACY_CHECKSUM_SIZE>()
                         else {
@@ -1120,16 +1124,12 @@ impl VmessReader {
                                 "VMess CFB chunk checksum mismatch",
                             ));
                         }
-                        payload.to_vec()
+                        start + LEGACY_CHECKSUM_SIZE..start + chunk_len
                     } else {
-                        let plain_len = self.cipher.open_in_place(
-                            self.count,
-                            &self.iv,
-                            &mut self.raw[..chunk_len],
-                        )?;
-                        self.raw[..plain_len].to_vec()
+                        let plain_len = self.cipher.open_in_place(self.count, &self.iv, data)?;
+                        start..start + plain_len
                     };
-                    self.raw.drain(..chunk_len + padding);
+                    self.position += chunk_len + padding;
                     self.count = self.count.wrapping_add(1);
                     self.state = VmessReadState::ChunkLen;
                     return Ok(Some(plain));
@@ -1137,14 +1137,12 @@ impl VmessReader {
             }
         }
     }
-}
 
-impl VmessReader {
     fn poll_chunk(
         &mut self,
         io: &mut (impl AsyncRead + Unpin),
         cx: &mut Context<'_>,
-    ) -> Poll<io::Result<Option<Vec<u8>>>> {
+    ) -> Poll<io::Result<Option<Range<usize>>>> {
         loop {
             if self.eof {
                 return Poll::Ready(Ok(None));
@@ -1156,12 +1154,21 @@ impl VmessReader {
                 return Poll::Ready(Ok(None));
             }
 
-            let mut input = [0u8; 32 * 1024];
-            let mut read = ReadBuf::new(&mut input);
-            std::task::ready!(Pin::new(&mut *io).poll_read(cx, &mut read))?;
-            if read.filled().is_empty() {
+            if self.position == self.raw.len() {
+                self.raw.clear();
+                self.position = 0;
+            }
+            if self.raw.len() == self.raw.capacity() {
+                // Compact only an incomplete record, leaving room for a substantial read.
+                let spare = (self.raw.capacity() / 2).max(4096);
+                self.raw.drain(..self.position);
+                self.position = 0;
+                self.raw.reserve(spare);
+            }
+            let end = self.raw.len();
+            if std::task::ready!(poll_read_buf(Pin::new(&mut *io), cx, &mut self.raw))? == 0 {
                 self.eof = true;
-                if !self.raw.is_empty()
+                if self.position != end
                     || matches!(
                         self.state,
                         VmessReadState::ChunkBody { .. } | VmessReadState::LegacyRespCommand { .. }
@@ -1179,9 +1186,8 @@ impl VmessReader {
                 VmessReadState::ChunkLen | VmessReadState::ChunkBody { .. }
             ) && let Some(cfb) = &mut self.cfb
             {
-                cfb.decrypt(read.filled_mut());
+                cfb.decrypt(&mut self.raw[end..]);
             }
-            self.raw.extend_from_slice(read.filled());
         }
     }
 }
@@ -1270,15 +1276,12 @@ impl<IO: AsyncRead + Unpin> AsyncRead for VmessStream<IO> {
                 this.reader.eof = true;
                 return Poll::Ready(Ok(()));
             }
-            this.read_plain = chunk.into();
+            this.read_plain = chunk;
         }
 
-        let remaining = buf.remaining().min(this.read_plain.len());
-        let (first, second) = this.read_plain.as_slices();
-        let first_len = remaining.min(first.len());
-        buf.put_slice(&first[..first_len]);
-        buf.put_slice(&second[..remaining - first_len]);
-        this.read_plain.drain(..remaining);
+        let end = this.read_plain.start + buf.remaining().min(this.read_plain.len());
+        buf.put_slice(&this.reader.raw[this.read_plain.start..end]);
+        this.read_plain.start = end;
         Poll::Ready(Ok(()))
     }
 }
@@ -1411,20 +1414,17 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> VmessDatagrams<IO> {
     pub async fn recv_packet(&self) -> io::Result<(SocksAddr, Vec<u8>)> {
         let mut reader = self.reader.lock().await;
         let (io, cipher) = &mut *reader;
-        let mut chunk = poll_fn(|cx| cipher.poll_chunk(io, cx))
+        let range = poll_fn(|cx| cipher.poll_chunk(io, cx))
             .await?
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::UnexpectedEof, "VMess packet stream closed")
             })?;
+        let chunk = &cipher.raw[range];
         match &self.fixed_target {
-            Some(source) => Ok((source.clone(), chunk)),
+            Some(source) => Ok((source.clone(), chunk.to_vec())),
             None => {
-                let (source, payload) = packetaddr::decode_packet(&chunk)?;
-                let payload_len = payload.len();
-                let header_len = chunk.len() - payload_len;
-                chunk.copy_within(header_len.., 0);
-                chunk.truncate(payload_len);
-                Ok((SocksAddr::from_socket_addr(source), chunk))
+                let (source, payload) = packetaddr::decode_packet(chunk)?;
+                Ok((SocksAddr::from_socket_addr(source), payload.to_vec()))
             }
         }
     }
@@ -1452,8 +1452,8 @@ mod tests {
 
     use crate::socks5::SocksAddr;
     use crate::vmess::{
-        CMD_TCP, VmessOptions, VmessSecurity, VmessStream, command_key, open_aead_request_header,
-        parse_request_header_body,
+        CMD_TCP, CMD_UDP, VmessDatagramMode, VmessDatagrams, VmessOptions, VmessSecurity,
+        VmessServer, VmessStream, command_key, open_aead_request_header, parse_request_header_body,
     };
 
     #[tokio::test]
@@ -1472,6 +1472,13 @@ mod tests {
             (VmessSecurity::Chacha20Poly1305, VmessOptions::default()),
             (VmessSecurity::None, VmessOptions::default()),
             (VmessSecurity::Aes128Cfb, VmessOptions::default()),
+            (
+                VmessSecurity::Aes128Gcm,
+                VmessOptions {
+                    global_padding: true,
+                    ..Default::default()
+                },
+            ),
             (VmessSecurity::Aes128Gcm, combined),
             (VmessSecurity::Chacha20Poly1305, combined),
         ] {
@@ -1496,7 +1503,7 @@ mod tests {
 
                 let leftover = init[consumed..filled].to_vec();
                 let mut vs = VmessStream::server_from_parsed(s, &parsed_hdr, leftover);
-                let mut payload = vec![0u8; 18_000];
+                let mut payload = vec![0u8; 70_000];
                 vs.read_exact(&mut payload).await.unwrap();
                 vs.write_all(&payload).await.unwrap();
                 vs.flush().await.unwrap();
@@ -1504,13 +1511,111 @@ mod tests {
 
             let mut client =
                 VmessStream::client_with_options(c, uid, sec, CMD_TCP, &target, options).unwrap();
-            let msg = vec![0x3Cu8; 18_000];
+            let msg: Vec<_> = (0..70_000).map(|i| (i % 251) as u8).collect();
             client.write_all(&msg).await.unwrap();
             client.flush().await.unwrap();
-            let mut echoed = vec![0u8; 18_000];
-            client.read_exact(&mut echoed).await.unwrap();
+            let mut echoed = vec![0u8; msg.len()];
+            for part in echoed.chunks_mut(257) {
+                client.read_exact(part).await.unwrap();
+            }
             assert_eq!(echoed, msg);
             srv.await.unwrap();
+            assert_eq!(client.read(&mut echoed).await.unwrap(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn short_reads_stop_at_a_corrupt_or_truncated_record() {
+        use std::io::ErrorKind::{InvalidData, UnexpectedEof};
+
+        let uid = Uuid::new_v4();
+        let mut client = VmessStream::client_with_options(
+            Vec::new(),
+            uid,
+            VmessSecurity::Aes128Gcm,
+            CMD_TCP,
+            &SocksAddr::Domain("example.com".into(), 443),
+            VmessOptions {
+                authenticated_length: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        client.write_all(b"verified").await.unwrap();
+        let second = client.get_ref().len();
+        client.write_all(b"unverified").await.unwrap();
+        let wire = client.get_ref();
+        let (header, start) = open_aead_request_header(&command_key(uid), wire).unwrap();
+        let request = parse_request_header_body(&header).unwrap();
+        let body = second + 2 + super::TAG_SIZE;
+        for (end, corrupt, expected) in [
+            (second + 1, None, UnexpectedEof),
+            (body, None, UnexpectedEof),
+            (wire.len() - 1, None, UnexpectedEof),
+            (wire.len(), Some(second), InvalidData),
+            (wire.len(), Some(body), InvalidData),
+        ] {
+            let mut bytes = wire[..end].to_vec();
+            if let Some(index) = corrupt {
+                bytes[index] ^= 1;
+            }
+            // The next length starts in the leftover bytes and finishes on the carrier.
+            let (prefix, tail) = bytes.split_at(second + 1);
+            let mut stream =
+                VmessStream::server_from_parsed(tail, &request, prefix[start..].to_vec());
+            let mut output = Vec::new();
+            assert_eq!(stream.read_u8().await.unwrap(), b'v');
+            let err = stream.read_to_end(&mut output).await.unwrap_err();
+            assert_eq!(err.kind(), expected);
+            assert_eq!(output, b"erified");
+        }
+    }
+
+    #[tokio::test]
+    async fn large_datagrams_keep_boundaries_across_refills_and_legacy_headers() {
+        let uid = Uuid::new_v4();
+        let target = "127.0.0.1:53".parse().unwrap();
+        let payload = vec![0xab; 40_000];
+        for (security, mode) in [
+            (VmessSecurity::Aes128Gcm, VmessDatagramMode::Fixed(target)),
+            (VmessSecurity::Aes128Cfb, VmessDatagramMode::PacketAddr),
+            (VmessSecurity::None, VmessDatagramMode::Fixed(target)),
+        ] {
+            let legacy = security == VmessSecurity::Aes128Cfb;
+            let (c, s) = tokio::io::duplex(64 * 1024);
+            let mut client = VmessStream::client_with_options(
+                c,
+                uid,
+                security,
+                CMD_UDP,
+                &SocksAddr::from_socket_addr(target),
+                VmessOptions {
+                    alter_id: i64::from(legacy),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            client.flush().await.unwrap();
+            let server = VmessServer::with_alter_ids([(uid.into_bytes(), usize::from(legacy))]);
+            let (_, _, stream) = server.accept(s).await.unwrap();
+            let sender = VmessDatagrams::new(stream, mode);
+            let receiver = VmessDatagrams::new(client, mode);
+            sender.send_to(&payload, target).await.unwrap();
+            sender.send_to(b"next", target).await.unwrap();
+            let (source, first) = receiver.recv_packet().await.unwrap();
+            assert_eq!(source.to_socket_addr(), Some(target));
+            assert_eq!(first, payload);
+            let mut second = [0; 4];
+            assert_eq!(receiver.recv_from(&mut second).await.unwrap(), (4, target));
+            assert_eq!(&second, b"next");
+            if security == VmessSecurity::None {
+                sender.send_to(&[], target).await.unwrap();
+                sender.send_to(b"after EOF", target).await.unwrap();
+                assert_eq!(
+                    receiver.recv_packet().await.unwrap_err().kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                );
+            }
         }
     }
 }
