@@ -66,17 +66,17 @@ impl WindowsNetwork {
 
 fn update_options(row: &mut MIB_IPINTERFACE_ROW, mtu: u32, auto_route: bool) {
     if row.Family == AF_INET {
-        row.ForwardingEnabled = true;
+        row.ForwardingEnabled = 1;
         // SetIpInterfaceEntry rejects an IPv4 site prefix.
         row.SitePrefixLength = 0;
     }
     row.RouterDiscoveryBehavior = RouterDiscoveryDisabled;
     row.DadTransmits = 0;
-    row.ManagedAddressConfigurationSupported = false;
-    row.OtherStatefulConfigurationSupported = false;
+    row.ManagedAddressConfigurationSupported = 0;
+    row.OtherStatefulConfigurationSupported = 0;
     row.NlMtu = mtu;
     if auto_route {
-        row.UseAutomaticMetric = false;
+        row.UseAutomaticMetric = 0;
         row.Metric = 0;
     }
 }
@@ -122,22 +122,22 @@ mod tests {
                     Family: family,
                     SitePrefixLength: 32,
                     DadTransmits: 1,
-                    ManagedAddressConfigurationSupported: true,
-                    OtherStatefulConfigurationSupported: true,
+                    ManagedAddressConfigurationSupported: 1,
+                    OtherStatefulConfigurationSupported: 1,
                     RouterDiscoveryBehavior: 1,
                     Metric: 43,
-                    UseAutomaticMetric: true,
+                    UseAutomaticMetric: 1,
                     ..Default::default()
                 };
                 update_options(&mut row, 1450, automatic);
-                assert_eq!(row.ForwardingEnabled, family == AF_INET);
+                assert_eq!(row.ForwardingEnabled, u8::from(family == AF_INET));
                 assert_eq!(row.SitePrefixLength, if family == AF_INET { 0 } else { 32 });
                 assert_eq!(row.NlMtu, 1450);
                 assert_eq!(row.DadTransmits, 0);
-                assert!(!row.ManagedAddressConfigurationSupported);
-                assert!(!row.OtherStatefulConfigurationSupported);
+                assert_eq!(row.ManagedAddressConfigurationSupported, 0);
+                assert_eq!(row.OtherStatefulConfigurationSupported, 0);
                 assert_eq!(row.RouterDiscoveryBehavior, RouterDiscoveryDisabled);
-                assert_eq!(row.UseAutomaticMetric, !automatic);
+                assert_eq!(row.UseAutomaticMetric, u8::from(!automatic));
                 assert_eq!(row.Metric, if automatic { 0 } else { 43 });
             }
         }

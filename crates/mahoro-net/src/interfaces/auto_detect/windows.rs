@@ -53,15 +53,14 @@ pub(super) fn updates() -> io::Result<Updates> {
     // SAFETY: each callback is static, ignores the context and row pointers,
     // and each call writes one handle that is immediately owned by a guard.
     let routes =
-        unsafe { NotifyRouteChange2(AF_UNSPEC, Some(changed), ptr::null(), false, &mut handle) };
+        unsafe { NotifyRouteChange2(AF_UNSPEC, Some(changed), ptr::null(), 0, &mut handle) };
     if routes != NO_ERROR {
         return Err(io::Error::from_raw_os_error(routes as i32));
     }
     let routes = Registration(handle.expose_provenance());
     // SAFETY: the output slot may be reused after taking ownership of the first handle.
-    let interfaces = unsafe {
-        NotifyIpInterfaceChange(AF_UNSPEC, Some(changed), ptr::null(), false, &mut handle)
-    };
+    let interfaces =
+        unsafe { NotifyIpInterfaceChange(AF_UNSPEC, Some(changed), ptr::null(), 0, &mut handle) };
     if interfaces != NO_ERROR {
         return Err(io::Error::from_raw_os_error(interfaces as i32));
     }
@@ -154,7 +153,7 @@ fn interface_metric(
 ) -> Option<u32> {
     if link.OperStatus != IfOperStatusUp
         || matches!(link.Type, IF_TYPE_PROP_VIRTUAL | IF_TYPE_SOFTWARE_LOOPBACK)
-        || !ip.Connected
+        || ip.Connected == 0
     {
         return None;
     }
@@ -174,13 +173,13 @@ mod tests {
         };
         let mut ip = MIB_IPINTERFACE_ROW {
             Metric: 40,
-            Connected: true,
+            Connected: 1,
             ..Default::default()
         };
         assert_eq!(interface_metric(3, &link, &ip), Some(43));
-        ip.Connected = false;
+        ip.Connected = 0;
         assert_eq!(interface_metric(3, &link, &ip), None);
-        ip.Connected = true;
+        ip.Connected = 1;
         for kind in [IF_TYPE_PROP_VIRTUAL, IF_TYPE_SOFTWARE_LOOPBACK] {
             link.Type = kind;
             assert_eq!(interface_metric(3, &link, &ip), None);

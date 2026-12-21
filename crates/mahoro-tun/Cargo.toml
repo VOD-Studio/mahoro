@@ -35,8 +35,8 @@ smallvec = { version = "1", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 md-5 = "0.11"
-windows-registry = "0.6"
-windows-sys = { version = "0.61", features = [
+windows-registry = "0.101"
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",

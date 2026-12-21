@@ -21,7 +21,7 @@ tokio-util = "0.7"
 zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["hostname"] }
+nix = { workspace = true, features = ["hostname"] }
 
 [lints]
 workspace = true

@@ -35,7 +35,7 @@ arc-swap = "1"
 tracing = "0.1"
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["net", "uio"] }
+nix = { workspace = true, features = ["net", "uio"] }
 netlink-packet-core = "0.9"
 netlink-packet-route = "0.34"
 netlink-sys = { version = "0.9", features = ["tokio_socket"] }
@@ -48,7 +48,7 @@ roxmltree = "0.21"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",

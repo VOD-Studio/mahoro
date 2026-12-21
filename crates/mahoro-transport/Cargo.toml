@@ -77,7 +77,7 @@ yamux = "0.14.1"
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 network-interface = { version = "2.0.5", optional = true }
-nix = { version = "0.31", default-features = false, features = ["socket"], optional = true }
+nix = { workspace = true, features = ["socket"], optional = true }
 
 [dev-dependencies]
 mahoro-kcptun.workspace = true
