@@ -43,7 +43,7 @@ mahoro-rules.workspace = true
 mahoro-tls.workspace = true
 mahoro-transport.workspace = true
 mahoro-tun = { workspace = true, features = ["device"] }
-notify = "8.2"
+notify = "9.0.1"
 openssl = { version = "0.10.82", optional = true }
 percent-encoding = "2"
 quinn-jls.workspace = true
@@ -57,7 +57,7 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sy
 tokio-openssl = { version = "0.6.5", optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-tower-http = { version = "0.6", features = ["fs"] }
+tower-http = { version = "0.7.1", features = ["fs"] }
 tower-service = "0.3"
 url = "2"
 

@@ -17,7 +17,7 @@ ghash = { version = "0.6", features = ["zeroize"] }
 hex = "0.4"
 hmac = { version = "0.13", features = ["zeroize"] }
 ipnet = "2"
-lz4_flex = "0.12"
+lz4_flex = "0.14.2"
 poly1305 = "0.9"
 salsa20 = { version = "0.11", features = ["zeroize"] }
 sha2 = "0.11"

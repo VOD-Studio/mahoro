@@ -79,7 +79,7 @@ mahoro-zerotier-transport = { path = "crates/mahoro-zerotier-transport" }
 dashmap = "6.2"
 h3 = "=0.0.9"
 hickory-proto = "=0.26.4"
-lru = { version = "0.18.5", default-features = false }
+lru = { version = "0.19.2", default-features = false }
 mahoro-common = { path = "crates/mahoro-common" }
 mahoro-crypto = { path = "crates/mahoro-crypto" }
 mahoro-dns = { path = "crates/mahoro-dns" }

@@ -21,7 +21,7 @@ fancy-regex = "0.21"
 hashbrown = { version = "0.17", default-features = false }
 mahoro-common.workspace = true
 mahoro-zstd.workspace = true
-maxminddb = "0.33"
+maxminddb = "0.34"
 prost = "0.14"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
