@@ -77,6 +77,7 @@ mahoro-zerotier-bonding = { path = "crates/mahoro-zerotier-bonding" }
 mahoro-zerotier-iplink = { path = "crates/mahoro-zerotier-iplink" }
 mahoro-zerotier-transport = { path = "crates/mahoro-zerotier-transport" }
 dashmap = "6.2"
+h3 = "=0.0.9"
 hickory-proto = "=0.26.4"
 lru = { version = "0.18.5", default-features = false }
 mahoro-common = { path = "crates/mahoro-common" }
@@ -228,7 +229,7 @@ tcpip = { path = "vendor/tcpip" }
 zstd = { path = "crates/mahoro-zstd" }
 # Preserve the reference IPv6 CONNECT authority when it lacks brackets.
 h2 = { path = "vendor/h2" }
-# Backport the upstream standard-CONNECT fix from hyperium/h3#322.
+# Keep poll-based stream writes, CONNECT field counts and legacy MASQUE settings.
 h3 = { path = "vendor/h3" }
 hickory-proto = { path = "vendor/hickory-proto" }
 # Observe completed HTTP/1 request writes for response-header timeouts.

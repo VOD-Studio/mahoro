@@ -19,7 +19,7 @@ android-cmfa = []
 base64 = "0.22"
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 getrandom = "0.4"
-h3 = "0.0.8"
+h3.workspace = true
 hickory-proto.workspace = true
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2"] }

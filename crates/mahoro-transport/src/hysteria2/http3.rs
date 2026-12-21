@@ -349,6 +349,9 @@ fn connection_error(error: ConnectionError) -> ConnectionErrorIncoming {
         ConnectionError::ApplicationClosed(close) => ConnectionErrorIncoming::ApplicationClose {
             error_code: close.error_code.into_inner(),
         },
+        ConnectionError::ConnectionClosed(close) => ConnectionErrorIncoming::ConnectionClosed {
+            error_code: close.error_code.into(),
+        },
         ConnectionError::TimedOut => ConnectionErrorIncoming::Timeout,
         error => ConnectionErrorIncoming::Undefined(Arc::new(error)),
     }

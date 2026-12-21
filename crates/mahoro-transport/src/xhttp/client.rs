@@ -431,34 +431,48 @@ pub(crate) struct QuicBody {
     _carrier: Arc<QuicCarrier>,
 }
 
-/// A response body from either carrier.
+/// A download can start waiting for headers as soon as its carrier connects.
+/// Keep both live body types inline, including when handed off to the reader.
 pub(crate) enum ResponseBody {
+    Waiting(oneshot::Receiver<io::Result<Self>>),
     Hyper(Incoming),
     Quic(QuicBody),
+    Eof,
+    Failed(io::ErrorKind, String),
 }
 
 impl ResponseBody {
-    /// Polls the next data chunk, skipping trailers.
+    /// Polls the next data chunk, skipping trailers and retaining terminal errors.
     fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
-        match self {
-            Self::Hyper(body) => loop {
-                match ready!(Pin::new(&mut *body).poll_frame(cx)) {
-                    Some(Ok(frame)) => {
-                        if let Ok(data) = frame.into_data() {
-                            return Poll::Ready(Some(Ok(data)));
-                        }
+        loop {
+            *self = match self {
+                Self::Waiting(delivered) => match ready!(Pin::new(delivered).poll(cx)) {
+                    Ok(Ok(body)) => body,
+                    Ok(Err(error)) => Self::Failed(error.kind(), error.to_string()),
+                    Err(_) => {
+                        Self::Failed(io::ErrorKind::Other, "xhttp: request canceled".to_owned())
                     }
-                    Some(Err(error)) => {
-                        return Poll::Ready(Some(Err(io::Error::other(error.to_string()))));
+                },
+                Self::Hyper(body) => match ready!(Pin::new(body).poll_frame(cx)) {
+                    Some(Ok(frame)) => match frame.into_data() {
+                        Ok(data) => return Poll::Ready(Some(Ok(data))),
+                        Err(_) => continue,
+                    },
+                    Some(Err(error)) => Self::Failed(io::ErrorKind::Other, error.to_string()),
+                    None => Self::Eof,
+                },
+                Self::Quic(body) => match ready!(body.stream.poll_recv_data(cx)) {
+                    Ok(Some(mut data)) => {
+                        return Poll::Ready(Some(Ok(data.copy_to_bytes(data.remaining()))));
                     }
-                    None => return Poll::Ready(None),
+                    Ok(None) => Self::Eof,
+                    Err(error) => Self::Failed(io::ErrorKind::Other, error.to_string()),
+                },
+                Self::Eof => return Poll::Ready(None),
+                Self::Failed(kind, message) => {
+                    return Poll::Ready(Some(Err(io::Error::new(*kind, message.clone()))));
                 }
-            },
-            Self::Quic(body) => Poll::Ready(match ready!(body.stream.poll_recv_data(cx)) {
-                Ok(Some(mut data)) => Some(Ok(data.copy_to_bytes(data.remaining()))),
-                Ok(None) => None,
-                Err(error) => Some(Err(io::Error::other(error.to_string()))),
-            }),
+            };
         }
     }
 }
@@ -998,22 +1012,15 @@ async fn write_packets(
     }
 }
 
-enum ReadState {
-    Waiting(oneshot::Receiver<io::Result<ResponseBody>>),
-    Body(ResponseBody),
-    Eof,
-    Failed(io::ErrorKind, String),
-}
-
 struct Reader {
-    state: ReadState,
+    body: ResponseBody,
     pending: Bytes,
 }
 
 impl Reader {
     /// Stops the download: later reads see end of stream.
     fn close(&mut self) {
-        self.state = ReadState::Eof;
+        self.body = ResponseBody::Eof;
         self.pending = Bytes::new();
     }
 
@@ -1022,18 +1029,18 @@ impl Reader {
         connected: RequestConnection,
         mut delivered: oneshot::Receiver<io::Result<ResponseBody>>,
     ) -> io::Result<(Self, Option<IpAddr>)> {
-        let (state, peer) = tokio::select! {
+        let (body, peer) = tokio::select! {
             biased;
-            Some(peer) = connected.wait() => (ReadState::Waiting(delivered), peer),
+            Some(peer) = connected.wait() => (ResponseBody::Waiting(delivered), peer),
             result = &mut delivered => match result {
-                Ok(Ok(body)) => (ReadState::Body(body), None),
+                Ok(Ok(body)) => (body, None),
                 Ok(Err(error)) => return Err(error),
                 Err(_) => return Err(io::Error::other("xhttp: request canceled")),
             },
         };
         Ok((
             Self {
-                state,
+                body,
                 pending: Bytes::new(),
             },
             peer,
@@ -1051,28 +1058,9 @@ impl Reader {
                 buffer.put_slice(&self.pending.split_to(count));
                 return Poll::Ready(Ok(()));
             }
-            match &mut self.state {
-                ReadState::Waiting(delivered) => {
-                    self.state = match ready!(Pin::new(delivered).poll(cx)) {
-                        Ok(Ok(body)) => ReadState::Body(body),
-                        Ok(Err(error)) => ReadState::Failed(error.kind(), error.to_string()),
-                        Err(_) => ReadState::Failed(
-                            io::ErrorKind::Other,
-                            "xhttp: request canceled".to_owned(),
-                        ),
-                    };
-                }
-                ReadState::Body(body) => match ready!(body.poll_data(cx)) {
-                    Some(Ok(data)) => self.pending = data,
-                    Some(Err(error)) => {
-                        self.state = ReadState::Failed(error.kind(), error.to_string());
-                    }
-                    None => self.state = ReadState::Eof,
-                },
-                ReadState::Eof => return Poll::Ready(Ok(())),
-                ReadState::Failed(kind, message) => {
-                    return Poll::Ready(Err(io::Error::new(*kind, message.clone())));
-                }
+            match ready!(self.body.poll_data(cx)) {
+                Some(data) => self.pending = data?,
+                None => return Poll::Ready(Ok(())),
             }
         }
     }
