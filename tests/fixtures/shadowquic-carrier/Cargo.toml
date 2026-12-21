@@ -7,7 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
-quinn-jls = { version = "=0.4.0", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn-jls = { version = "=0.4.1", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 quinn-proto-jls = { version = "=0.4.1", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 rustls-jls = { version = "=1.3.8", default-features = false }

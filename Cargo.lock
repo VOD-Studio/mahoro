@@ -6106,9 +6106,9 @@ dependencies = [
 
 [[package]]
 name = "quinn-jls"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea00596eb53fa6f29899b0e48014ff4804bcfeda4aae5a228df25b9b64e315cf"
+checksum = "7a65162de32887d0e7152cb17aaba5caec84f3fd48a9575a84ffdaed122e6790"
 dependencies = [
  "bytes",
  "cfg_aliases",
