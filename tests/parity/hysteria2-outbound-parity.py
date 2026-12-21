@@ -322,7 +322,7 @@ def exercise_subscription(binary, original, directory, target_port, udp_port, ce
     peer = "::1" if over_http else LOOPBACK
     listener = {
         "type": "hysteria2", "name": "HY-SERVER", "listen": peer, "port": server_port,
-        "users": {"fixture": "fixture%3Akey:%40pass"},
+        "users": {"fixture": "fixture:key:@pass"},
         "certificate": cert.read_text(), "private-key": key.read_text(),
     }
     if over_http:
