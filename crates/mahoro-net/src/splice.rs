@@ -12,6 +12,8 @@ use tokio::sync::Notify;
 /// Leave room for several GSO batches even with partially filled pipe pages.
 /// Linux allocates payload pages only as data arrives.
 const SPLICE_CHUNK: usize = 256 * 1024;
+/// Drain one GSO-sized burst at a time without shrinking the read window.
+const WRITE_BURST: usize = 64 * 1024;
 /// Maximum cached idle pipes kept to amortize `pipe2`/`F_SETPIPE_SZ`/`close`.
 const MAX_POOLED_PIPES: usize = 16;
 
@@ -169,7 +171,9 @@ where
         };
 
         while buffered > 0 {
-            match dst.try_io(Interest::WRITABLE, || splice_fd(pipe_rd, dst_fd, buffered)) {
+            match dst.try_io(Interest::WRITABLE, || {
+                splice_fd(pipe_rd, dst_fd, buffered.min(WRITE_BURST))
+            }) {
                 Ok(0) => {
                     // Drop pipe with unread bytes rather than returning it to the pool.
                     return Err(io::Error::new(
