@@ -22,7 +22,7 @@ use rustls::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector as TokioTlsConnector;
-use tokio_rustls::client::TlsStream;
+pub use tokio_rustls::client::TlsStream;
 
 use crate::ca::{
     CaError, FingerprintVerifier, InsecureSkipVerify, NamedServerVerifier, build_root_store,

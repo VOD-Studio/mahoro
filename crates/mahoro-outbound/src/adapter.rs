@@ -152,18 +152,16 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncStream for T {
 
 /// Only transparent peer metadata may be skipped. A deferred handshake or
 /// first-write callback still needs to observe the normal write path.
-pub fn shadowsocks_upload(
-    stream: &mut dyn AsyncStream,
-) -> Option<&mut mahoro_transport::shadowsocks::SsStream<BoxedStream>> {
+pub fn relay_transport(stream: &mut dyn AsyncStream) -> Option<&mut dyn Any> {
     let stream = stream as &mut dyn Any;
     if stream.is::<StreamWithPeer>() {
         let peer = stream.downcast_mut::<StreamWithPeer>()?;
         if peer.pending_handshake || peer.first_write.is_some() {
             return None;
         }
-        return shadowsocks_upload(peer.stream.as_mut());
+        return relay_transport(peer.stream.as_mut());
     }
-    stream.downcast_mut()
+    Some(stream)
 }
 
 /// Outbound with no network transport. RejectDrop delays its read-side EOF.

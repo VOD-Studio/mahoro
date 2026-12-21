@@ -2792,9 +2792,7 @@ impl CopyDir {
                 return Poll::Pending;
             }
 
-            if self.buf.len() == RELAY_BUF_SIZE
-                && let Some(result) = bulk(rd, wr, cx, &mut self.buf)
-            {
+            if let Some(result) = bulk(rd, wr, cx, &mut self.buf) {
                 match result {
                     Poll::Ready(Ok(0)) => self.read_done = true,
                     Poll::Ready(Ok(n)) => {
@@ -2853,6 +2851,28 @@ impl CopyDir {
     }
 }
 
+/// Forward the reader's own plaintext slice. Leave any unwritten suffix in
+/// the reader, including when a full socket returns Pending.
+fn poll_buffered_write(
+    cx: &mut std::task::Context<'_>,
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> std::task::Poll<io::Result<usize>> {
+    use std::pin::Pin;
+    use std::task::{Poll, ready};
+
+    let bytes = ready!(Pin::new(&mut *reader).poll_fill_buf(cx))?;
+    if bytes.is_empty() {
+        return Poll::Ready(Ok(0));
+    }
+    let n = ready!(Pin::new(writer).poll_write(cx, bytes))?;
+    if n == 0 {
+        return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+    }
+    Pin::new(reader).consume(n);
+    Poll::Ready(Ok(n))
+}
+
 /// Bidirectional stream relay tracking upload/download bytes and supporting API force-close.
 async fn relay_bidirectional(
     mut a: InboundStream<'_>,
@@ -2861,6 +2881,10 @@ async fn relay_bidirectional(
     tracker: &ConnectionTracker,
     cancel: &Notify,
 ) -> io::Result<()> {
+    use mahoro_outbound::adapter::{BoxedStream, relay_transport};
+    use mahoro_tls::client::TlsStream;
+    use mahoro_transport::shadowsocks::SsStream;
+
     let mut up = CopyDir::new(prefix);
     let mut down = CopyDir::new(Vec::new());
     let mut up_done = false;
@@ -2878,7 +2902,11 @@ async fn relay_bidirectional(
                     let InboundStream::Tcp(tcp) = src else {
                         return None;
                     };
-                    mahoro_outbound::adapter::shadowsocks_upload(dst.as_mut())?
+                    if scratch.len() != RELAY_BUF_SIZE {
+                        return None;
+                    }
+                    relay_transport(dst.as_mut())?
+                        .downcast_mut::<SsStream<BoxedStream>>()?
                         .poll_tcp_upload(cx, tcp, scratch)
                 },
             )
@@ -2892,7 +2920,14 @@ async fn relay_bidirectional(
                 &mut b,
                 &mut a,
                 |n| tracker.record_download(n as i64),
-                |_, _, _, _| None,
+                |src, dst, cx, _| {
+                    let InboundStream::Tcp(tcp) = dst else {
+                        return None;
+                    };
+                    let tls =
+                        relay_transport(src.as_mut())?.downcast_mut::<TlsStream<BoxedStream>>()?;
+                    Some(poll_buffered_write(cx, tls, tcp))
+                },
             )
         {
             res?;
@@ -3063,6 +3098,30 @@ mod tests {
         .unwrap();
         relay.unwrap();
         assert_eq!(stats.total(), (11, 1));
+    }
+
+    #[tokio::test]
+    async fn borrowed_plaintext_survives_short_writes_and_backpressure() {
+        let data = b"first record, second record";
+        let mut source = &data[..];
+        let (mut writer, mut reader) = tokio::io::duplex(3);
+        let send = async {
+            loop {
+                let n = std::future::poll_fn(|cx| {
+                    super::poll_buffered_write(cx, &mut source, &mut writer)
+                })
+                .await
+                .unwrap();
+                if n == 0 {
+                    break;
+                }
+            }
+            drop(writer);
+        };
+        let mut output = Vec::new();
+        let (_, received) = tokio::join!(send, reader.read_to_end(&mut output));
+        assert_eq!(received.unwrap(), data.len());
+        assert_eq!(&output, data);
     }
 
     #[tokio::test]
