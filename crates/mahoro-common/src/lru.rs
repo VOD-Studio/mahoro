@@ -26,6 +26,12 @@ impl<K: Hash + Eq, V> ExpiringLru<K, V> {
         }
     }
 
+    /// Read without renewing a lease, changing recency or evicting entries.
+    pub fn peek(&self, key: &K) -> Option<&V> {
+        let entry = self.entries.peek(key)?;
+        (entry.expires > Timestamp::now().as_seconds()).then_some(&entry.value)
+    }
+
     pub fn get(&mut self, key: &K) -> Option<&V> {
         self.entry(key, Timestamp::now().as_seconds())
             .map(|entry| &entry.value)

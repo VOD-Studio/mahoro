@@ -165,7 +165,7 @@ fn match_sub_rules(
     let Some(chain) = sub_rules.get(name) else {
         return (false, String::new());
     };
-    for rule in chain {
+    for (index, rule) in chain.iter().enumerate() {
         let (matched, adapter) = rule.matches(metadata, helper);
         if matched {
             if adapter == "PASS-RULE"
@@ -175,6 +175,7 @@ fn match_sub_rules(
             {
                 continue;
             }
+            mahoro_common::notes::number("sub-rule", rule.rule_type().as_str(), (index + 1) as u64);
             return (true, adapter);
         }
     }

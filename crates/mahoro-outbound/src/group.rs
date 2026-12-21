@@ -38,6 +38,19 @@ pub(crate) use routes::RouteSignal;
 #[cfg(feature = "embed")]
 use routes::RouteWatch;
 
+tokio::task_local! {
+    static PREVIEW: ();
+}
+
+/// Route inspection must not create affinity or publish a new group selection.
+pub async fn preview<T>(operation: impl Future<Output = T>) -> T {
+    PREVIEW.scope((), operation).await
+}
+
+fn is_preview() -> bool {
+    PREVIEW.try_with(|()| ()).is_ok()
+}
+
 #[derive(Default)]
 struct GroupSnapshot {
     inputs: Vec<ProxySnapshot>,
@@ -586,7 +599,9 @@ impl UrlTestGroup {
         }
 
         #[cfg(feature = "embed")]
-        if let Some(routes) = LazyLock::get(&self.routes) {
+        if !is_preview()
+            && let Some(routes) = LazyLock::get(&self.routes)
+        {
             routes.begin_selection();
         }
         let members = self.proxies.members();
@@ -634,6 +649,9 @@ impl UrlTestGroup {
                 fastest
             })
             .clone();
+        if is_preview() {
+            return (winner, None);
+        }
         #[cfg(feature = "embed")]
         if let Some(routes) = LazyLock::get(&self.routes)
             && let Some(previous) = &selection.fastest
@@ -862,6 +880,9 @@ impl FallbackGroup {
             .selection
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if is_preview() {
+            return self.pick(&mut selection.fixed.clone());
+        }
         #[cfg(feature = "embed")]
         if let Some(routes) = LazyLock::get(&self.routes) {
             routes.begin_selection();

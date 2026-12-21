@@ -5,17 +5,17 @@
 //! Ported from `reference/mihomo/tunnel/tunnel.go`.
 
 mod config_test;
-#[cfg(feature = "embed")]
 mod dry_run;
 mod forwarding;
+mod prediction;
 mod providers;
 mod registry;
 
 pub use config_test::{ConfigTest, TestProgress};
-#[cfg(feature = "embed")]
 pub use dry_run::DryRunMatch;
 pub(crate) use forwarding::ForwardingStatus;
 pub use forwarding::{ForwardingGeneration, ForwardingPause};
+pub use prediction::Prediction;
 use registry::ProxyRegistry;
 
 use std::cell::RefCell;
@@ -137,6 +137,35 @@ struct RuleProbe {
     mode: TunnelMode,
     index: usize,
     total: Option<usize>,
+    lookup: bool,
+    supplied_process: bool,
+    explain: bool,
+    unknown: Option<&'static str>,
+}
+
+impl RuleProbe {
+    fn new(mode: TunnelMode) -> Self {
+        Self {
+            mode,
+            index: 0,
+            total: None,
+            lookup: true,
+            supplied_process: false,
+            explain: false,
+            unknown: None,
+        }
+    }
+
+    fn skip_lookup(probe: &mut Option<&mut Self>, reason: &'static str) -> bool {
+        if let Some(probe) = probe
+            && !probe.lookup
+        {
+            notes::mark("unknown", reason);
+            probe.unknown = Some(reason);
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1339,7 +1368,14 @@ impl Tunnel {
                 rule_payload: String::new(),
             });
         }
-        Ok(self.match_proxy_for_destination(metadata, probe).await)
+        let mut probe = probe;
+        let matched = self
+            .match_proxy_for_destination(metadata, probe.as_deref_mut())
+            .await;
+        if probe.is_none_or(|probe| probe.unknown.is_none()) {
+            notes::proxy("policy", matched.adapter.name());
+        }
+        Ok(matched)
     }
 
     async fn match_proxy_for_destination(
@@ -1362,7 +1398,13 @@ impl Tunnel {
             || cfg!(feature = "android-cmfa"))
             && metadata.inbound_type != InboundType::Inner
             && process_mode != FindProcessMode::Off as u8;
-        if process_pending && process_mode == FindProcessMode::Always as u8 {
+        if probe.as_ref().is_some_and(|p| p.supplied_process) {
+            process_pending = false;
+        }
+        if process_pending
+            && process_mode == FindProcessMode::Always as u8
+            && probe.as_ref().is_none_or(|p| p.lookup)
+        {
             find_process(metadata).await;
             process_pending = false;
         }
@@ -1462,6 +1504,10 @@ impl Tunnel {
         let rules = table.rules();
         if let Some(probe) = probe.as_deref_mut() {
             probe.total = Some(rules.len());
+            if probe.explain {
+                let disabled = rules.iter().filter(|rule| rule.is_disabled()).count();
+                notes::number("rules", "disabled", disabled as u64);
+            }
         }
         if rules.is_empty() {
             return None;
@@ -1526,9 +1572,15 @@ impl Tunnel {
                     );
                     match lookup {
                         Some(RuleLookup::Destination) => {
+                            if RuleProbe::skip_lookup(&mut probe, "dns") {
+                                return None;
+                            }
                             resolution = Some(self.resolve_rule_host(&metadata.host).await);
                         }
                         Some(RuleLookup::Process) => {
+                            if RuleProbe::skip_lookup(&mut probe, "process") {
+                                return None;
+                            }
                             *process_pending = false;
                             find_process(metadata).await;
                         }
@@ -1600,7 +1652,7 @@ impl Tunnel {
         metadata: &mut Metadata,
         rules: impl Iterator<Item = (usize, &'a RuleRef, Option<&'a RuleWrapper>)>,
         process_pending: &mut bool,
-        probe: Option<&mut RuleProbe>,
+        mut probe: Option<&mut RuleProbe>,
     ) -> Option<MatchOutcome> {
         let now = probe.is_none().then(now_unix_secs);
         let mut resolution = None;
@@ -1610,9 +1662,15 @@ impl Tunnel {
                     self.evaluate_rule(rule, metadata, resolution, *process_pending);
                 match lookup {
                     Some(RuleLookup::Destination) => {
+                        if RuleProbe::skip_lookup(&mut probe, "dns") {
+                            return None;
+                        }
                         resolution = Some(self.resolve_rule_host(&metadata.host).await);
                     }
                     Some(RuleLookup::Process) => {
+                        if RuleProbe::skip_lookup(&mut probe, "process") {
+                            return None;
+                        }
                         *process_pending = false;
                         find_process(metadata).await;
                     }

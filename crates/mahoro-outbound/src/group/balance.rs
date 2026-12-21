@@ -133,6 +133,16 @@ impl Balance {
                 let mut cache = cache
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if super::is_preview() {
+                    return cache
+                        .peek(&key)
+                        .copied()
+                        .filter(|&index| index < count && alive(index))
+                        .unwrap_or_else(|| {
+                            mahoro_common::notes::mark("selection", "sticky-cold");
+                            (0..count).find(|&index| alive(index)).unwrap_or(0)
+                        });
+                }
                 let cached = cache.get(&key).copied();
                 let candidate = || {
                     let nanos =

@@ -1,5 +1,3 @@
-#![cfg(feature = "embed")]
-
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -82,6 +80,26 @@ async fn rematch_uses_the_final_table_and_hosts_without_dialing() {
     assert_eq!(result.dns_mode, DnsMode::Hosts);
     assert_eq!(result.rule_payload, "192.0.2.0/24");
     assert!(result.direct && !result.blocked);
+    assert_eq!(tunnel.rules_info()[0].hit_count, 0);
+    assert!(tunnel.stats().is_empty());
+}
+
+#[tokio::test]
+async fn lookup_free_preview_recovers_existing_fakeip_without_creating_a_new_lease() {
+    let tunnel = tunnel(
+        "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\nrules:\n  - DOMAIN,leased.test,REJECT\n  - MATCH,DIRECT\n",
+    );
+    let answer = tunnel.resolver().resolve_ip("leased.test").await.unwrap();
+    assert!(answer.from_fakeip);
+    let address = answer.ips[0];
+    let query = format!(r#"{{"ip":"{address}","port":443,"explain":true}}"#);
+    let prediction = serde_json::to_value(tunnel.predict(query.as_bytes()).await.unwrap()).unwrap();
+    assert_eq!(prediction["decision"]["blocked"], true);
+    assert_eq!(prediction["decision"]["rule_index"], 1);
+    assert_eq!(
+        tunnel.resolver().lookup_fakeip_host(address).as_deref(),
+        Some("leased.test")
+    );
     assert_eq!(tunnel.rules_info()[0].hit_count, 0);
     assert!(tunnel.stats().is_empty());
 }
