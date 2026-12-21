@@ -1,4 +1,6 @@
-//! Compiles DNS upstream policies and fallback filters from daemon configuration.
+//! Compiles DNS response rules, upstream policies and fallback filters.
+
+pub(crate) mod response;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -268,6 +270,11 @@ pub(crate) fn dns_rule_providers(dns: &RawDns) -> std::collections::HashSet<Stri
     if !dns.enable {
         return names;
     }
+    names.extend(
+        dns.response_rules
+            .iter()
+            .filter_map(|rule| rule.provider().map(str::to_owned)),
+    );
     let filter = dns.uses_fake_ip();
     for key in dns
         .nameserver_policy
@@ -338,6 +345,7 @@ pub(crate) fn required_geodata(
         .then_some(Geodata::for_ip(raw)),
         (!routing.sites.is_empty()
             || has_geosite_policy
+            || raw.dns.response_rules.iter().any(|rule| rule.uses_geosite())
             || has_fakeip_geosite
             || has_sniffer_geosite
             || (has_fallback && !filters.geosite.is_empty()))
@@ -458,6 +466,7 @@ pub(crate) fn primary_nameservers(dns: &RawDns) -> Result<Vec<NameServer>, Strin
             "if “respect-rules” is turned on, “proxy-server-nameserver” cannot be empty".into(),
         );
     }
+    response::validate_fakeip(dns)?;
     parse_nameservers(dns.nameserver.iter().map(String::as_str), dns.respect_rules)
 }
 

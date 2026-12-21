@@ -1,13 +1,64 @@
-//! Ordered upstream selection for `nameserver-policy`.
+//! Local DNS response rules and upstream selection for `nameserver-policy`.
 
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::Arc;
 
-use hickory_proto::rr::Name;
+use hickory_proto::rr::{Name, RecordType};
 use mahoro_rules::geodata::router::DomainMatcher;
 use mahoro_rules::trie::{DomainError, DomainTrie};
 
 use crate::resolver::NameServer;
+
+/// Terminal decisions for client queries only, never for a dial or bootstrap lookup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResponseAction {
+    NoData,
+    Refused,
+    Fixed(IpAddr, u32),
+    Forward,
+    FakeIp,
+}
+
+impl ResponseAction {
+    /// Implicit type filter when `types` is omitted, also used to reject
+    /// incompatible explicit query types before publishing the configuration.
+    #[must_use]
+    pub fn supports(self, kind: RecordType) -> bool {
+        match self {
+            Self::Fixed(IpAddr::V4(_), _) => kind == RecordType::A,
+            Self::Fixed(IpAddr::V6(_), _) => kind == RecordType::AAAA,
+            Self::FakeIp => matches!(kind, RecordType::A | RecordType::AAAA),
+            _ => true,
+        }
+    }
+}
+
+/// Keep provider and GeoSite matchers live; never cache their decisions.
+pub struct ResponseRule {
+    pub matcher: Arc<dyn DomainMatcher>,
+    /// An empty slice matches any type accepted by the action.
+    pub types: Arc<[RecordType]>,
+    pub action: ResponseAction,
+}
+
+impl ResponseRule {
+    pub(crate) fn matches(&self, domain: &str, kind: RecordType) -> bool {
+        self.action.supports(kind)
+            && (self.types.is_empty() || self.types.contains(&kind))
+            && self.matcher.apply_domain(domain)
+    }
+}
+
+impl fmt::Debug for ResponseRule {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResponseRule")
+            .field("types", &self.types)
+            .field("action", &self.action)
+            .finish_non_exhaustive()
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct DnsPolicy {

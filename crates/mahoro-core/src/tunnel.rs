@@ -633,6 +633,8 @@ impl Tunnel {
         )?;
         let default_nameservers = crate::dns_config::bootstrap_nameservers(&raw.dns)?;
         raw.dns.validate_fake_ip_prefixes()?;
+        let response_rules =
+            crate::dns_config::response::compile(&raw.dns, &geo.sites, &rule_providers)?;
         let fakeip_filter = crate::dns_config::fakeip_filter(
             raw,
             &fallback_addresses,
@@ -685,6 +687,7 @@ impl Tunnel {
         };
         let resolver = if raw.dns.enable {
             DnsResolver::new(dns)
+                .with_response_rules(response_rules)
                 .with_proxy_server(proxy_nameservers, proxy_policy)
                 .with_direct(direct_nameservers, raw.dns.direct_nameserver_follow_policy)
         } else {

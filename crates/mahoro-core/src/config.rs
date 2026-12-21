@@ -480,7 +480,9 @@ impl Default for RawCors {
     }
 }
 
-/// `dns:` section (28 keys).
+pub use crate::dns_config::response::RawDnsResponseRule;
+
+/// `dns:` section.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct RawDns {
@@ -511,6 +513,9 @@ pub struct RawDns {
     pub cache_max_size: usize,
     #[serde(deserialize_with = "deserialize_dns_policy")]
     pub nameserver_policy: IndexMap<String, StringOrVec>,
+    /// Mahoro-only ordered response decisions for DNS clients.
+    #[serde(deserialize_with = "crate::dns_config::response::deserialize")]
+    pub response_rules: Vec<RawDnsResponseRule>,
     pub proxy_server_nameserver: Vec<String>,
     #[serde(deserialize_with = "deserialize_dns_policy")]
     pub proxy_server_nameserver_policy: IndexMap<String, StringOrVec>,
@@ -632,6 +637,7 @@ impl Default for RawDns {
             cache_algorithm: String::new(),
             cache_max_size: 0,
             nameserver_policy: IndexMap::new(),
+            response_rules: Vec::new(),
             proxy_server_nameserver: Vec::new(),
             proxy_server_nameserver_policy: IndexMap::new(),
             direct_nameserver: Vec::new(),

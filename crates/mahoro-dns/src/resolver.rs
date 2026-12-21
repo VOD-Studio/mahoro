@@ -56,7 +56,7 @@ use crate::fakeip::{FakeIpFilter, FakeIpPool};
 use crate::fallback::DnsFallback;
 use crate::hosts::{HostValue, HostsTable};
 use crate::picker::Picker;
-use crate::policy::DnsPolicy;
+use crate::policy::{DnsPolicy, ResponseAction, ResponseRule};
 use crate::quic_socket::{QuicSecurity, TlsUpstream, direct_endpoint, routed_endpoint};
 use crate::system::SystemDns;
 use crate::upstream::{DnsStream, FramedDnsQuery, RESPECT_RULES_TAG, UpstreamRouter};
@@ -493,7 +493,9 @@ impl ResolverConfig {
 /// Policy-driven async DNS resolver with Hosts, FakeIP, `nameserver-policy`, and TTL cache.
 #[derive(Debug)]
 pub struct DnsResolver {
+    upstream_status: OnceLock<std::sync::Weak<dyn UpstreamStatus>>,
     config: ResolverConfig,
+    response_rules: Box<[ResponseRule]>,
     fakeip_v6: OnceLock<Arc<FakeIpPool>>,
     #[cfg(feature = "embed")]
     initiator: QueryInitiator,
@@ -512,6 +514,10 @@ pub struct DnsResolver {
     host_router: Arc<OnceLock<Arc<dyn UpstreamRouter>>>,
     system_dns: Arc<SystemDns>,
     reverse_mapping: Option<Mutex<LruCache<IpAddr, String>>>,
+}
+
+pub trait UpstreamStatus: std::fmt::Debug + Send + Sync {
+    fn completed(&self, available: bool);
 }
 
 // 旧请求可能在提交后才发出，必须让上游列表与其缓存一起退休，不能只清空原缓存。
@@ -613,6 +619,8 @@ impl DnsResolver {
             #[cfg(feature = "embed")]
             initiator: QueryInitiator::Other,
             implicit_system,
+            response_rules: Box::default(),
+            upstream_status: OnceLock::new(),
             ipv6: AtomicBool::new(config.ipv6),
             follow_global_ipv6: false,
             tcp_concurrent: AtomicBool::new(config.tcp_concurrent),
@@ -759,6 +767,13 @@ impl DnsResolver {
         !self.implicit_system
     }
 
+    /// Installs ordered service rules after Hosts, before FakeIP and the upstream cache.
+    #[must_use]
+    pub fn with_response_rules(mut self, rules: Box<[ResponseRule]>) -> Self {
+        self.response_rules = rules;
+        self
+    }
+
     /// Adds a dedicated upstream and response cache for direct outbound lookups.
     #[must_use]
     pub fn with_direct(mut self, nameservers: Vec<NameServer>, follow_policy: bool) -> Self {
@@ -880,6 +895,14 @@ impl DnsResolver {
         [self.direct(), self.proxy_server.as_deref()]
             .into_iter()
             .flatten()
+    }
+
+    /// Reports upstream results, not cache hits, policy answers or client metadata.
+    pub fn observe_upstream(&self, observer: &Arc<dyn UpstreamStatus>) {
+        let _ = self.upstream_status.set(Arc::downgrade(observer));
+        for child in self.outbound_resolvers() {
+            let _ = child.upstream_status.set(Arc::downgrade(observer));
+        }
     }
 
     pub fn set_upstream_router(&self, router: Arc<dyn UpstreamRouter>) {
@@ -1328,10 +1351,41 @@ impl DnsResolver {
         let question = &req.queries[0];
         let domain = name.trim_end_matches('.');
         let qtype = question.query_type();
-        if let Some(normalized) = (self.config.mode == DnsMode::FakeIp)
-            .then(|| lowercase(domain))
-            .filter(|domain| !self.config.fakeip_filter.should_skip(domain))
-        {
+        // Both the UDP fast-path miss and decoded requests (including Hosts
+        // alias targets) reach this point. A forwarded query never re-enters it.
+        let normalized = if self.response_rules.is_empty() && self.config.mode != DnsMode::FakeIp {
+            Cow::Borrowed(domain)
+        } else {
+            lowercase(domain)
+        };
+        let action = if question.query_class() == DNSClass::IN {
+            self.response_rules
+                .iter()
+                .find(|rule| rule.matches(&normalized, qtype))
+                .map(|rule| rule.action)
+        } else {
+            None
+        };
+        let fake = match action {
+            Some(ResponseAction::NoData) => return Ok(build_ip_response(req, question)),
+            Some(ResponseAction::Refused) => {
+                let mut response = build_ip_response(req, question);
+                response.metadata.response_code = ResponseCode::Refused;
+                return Ok(response);
+            }
+            Some(ResponseAction::Fixed(ip, ttl)) => {
+                let mut response = build_ip_response(req, question);
+                add_ip_answer(&mut response, question, ip, ttl);
+                return Ok(response);
+            }
+            Some(ResponseAction::Forward) => false,
+            Some(ResponseAction::FakeIp) => true,
+            None => {
+                self.config.mode == DnsMode::FakeIp
+                    && !self.config.fakeip_filter.should_skip(&normalized)
+            }
+        };
+        if fake {
             let pool = match qtype {
                 RecordType::A => self.config.fakeip_v4.as_ref(),
                 RecordType::AAAA if self.fake_ipv6_enabled() => self.fakeip_v6.get(),
@@ -1486,11 +1540,20 @@ impl DnsResolver {
             });
             move || race.clone().run(comparison.clone())
         };
-        let (answer, cached) = if req.signature.is_some() {
-            (prepare()().await?, false)
+        let result = if req.signature.is_some() {
+            prepare()().await.map(|answer| (answer, false))
         } else {
-            upstream.cache.exchange_answer(question, prepare).await?
+            upstream.cache.exchange_answer(question, prepare).await
         };
+        if !matches!(&result, Ok((_, true)))
+            && let Some(observer) = self
+                .upstream_status
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+        {
+            observer.completed(result.is_ok());
+        }
+        let (answer, cached) = result?;
         state.cached = cached;
         #[cfg(feature = "embed")]
         if let Some(trace) = &mut state.trace {
@@ -3055,6 +3118,46 @@ mod tests {
         );
         let next = resolver.exchange(&req).await.unwrap();
         assert_eq!(next.answers[0].data, RData::A(Ipv4Addr::LOCALHOST.into()));
+    }
+
+    #[tokio::test]
+    async fn response_rules_override_cached_answers_but_not_proxy_or_bootstrap_lookups() {
+        use crate::policy::{ResponseAction, ResponseRule};
+        use mahoro_rules::geodata::router::{Domain, DomainType, SuccinctDomainMatcher};
+
+        let host = "upstream.test";
+        let real = Ipv4Addr::new(192, 0, 2, 1);
+        let local = Ipv4Addr::new(192, 0, 2, 2);
+        let upstream = spawn_mock_udp_dns(real).await;
+        let server = NameServer::parse(&upstream.to_string()).unwrap();
+        let matcher = SuccinctDomainMatcher::from_domains(&[Domain {
+            r#type: DomainType::Full as i32,
+            value: host.into(),
+            attribute: vec![],
+        }])
+        .unwrap();
+        let resolver = DnsResolver::new(ResolverConfig {
+            nameservers: vec![server.clone()],
+            default_nameservers: vec![server],
+            ..Default::default()
+        })
+        .with_response_rules(Box::new([ResponseRule {
+            matcher: Arc::new(matcher),
+            types: Arc::default(),
+            action: ResponseAction::Fixed(local.into(), 42),
+        }]));
+        let proxy = resolver.resolve_proxy_host(host, None).await.unwrap();
+        assert_eq!(proxy.ips, [IpAddr::V4(real)]);
+        let query = super::build_query_message(host, RecordType::A).unwrap();
+        let answer = resolver.exchange(&query).await.unwrap();
+        assert_eq!(answer.answers[0].data, RData::A(local.into()));
+        let dial = resolver.resolve_real_ip(host).await.unwrap();
+        assert!(dial.from_cache);
+        assert_eq!(dial.ips, [IpAddr::V4(real)]);
+        let bootstrap = resolver.bootstrap_addr(host, 53).await.unwrap();
+        assert_eq!(bootstrap.ip(), IpAddr::V4(real));
+        let control = resolver.exchange_upstream(&query).await.unwrap();
+        assert_eq!(control.answers[0].data, RData::A(real.into()));
     }
 
     #[tokio::test]
