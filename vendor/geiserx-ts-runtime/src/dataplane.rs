@@ -9,6 +9,7 @@ use kameo::{
     message::{Context, Message},
 };
 use tokio::sync::mpsc;
+use ts_capabilityversion::CapabilityVersion;
 use ts_dataplane::{AdvertisementTarget, DiscoAdvertisementState};
 use ts_packet::PacketMut;
 use ts_transport::{OverlayTransportId, PeerId, UnderlayTransportId};
@@ -29,9 +30,10 @@ use crate::{
 /// Go measures idleness at its single TUN device, which every path — the OS stack in TUN mode, the
 /// userspace netstack in netstack mode, and forwarded exit/subnet flows — passes through. This tree
 /// has no single device, but it does have a single *seam*: every overlay transport writes to the
-/// dataplane through [`OverlayToDataplane::send`], and that is where the timestamp is taken. So the
-/// application netstack, the TUN pump and the forwarder netstack all feed one clock, exactly as they
-/// would all feed one `tstun.Wrapper` upstream.
+/// dataplane through [`OverlayToDataplane::send_async`] or [`OverlayToDataplane::try_send`], and
+/// that is where the timestamp is taken, once the batch is admitted. So the application netstack,
+/// the TUN pump and the forwarder netstack all feed one clock, exactly as they would all feed one
+/// `tstun.Wrapper` upstream.
 ///
 /// Only the **send** direction is recorded, which is what the consumer needs: the periodic STUN
 /// sweep exists to keep this node's NAT mapping open so peers can reach *us*, and it is our own
@@ -116,33 +118,57 @@ impl Default for DatapathActivity {
 /// than by remembering to call something.
 #[derive(Clone)]
 pub struct OverlayToDataplane {
-    tx: mpsc::UnboundedSender<Vec<PacketMut>>,
+    tx: ts_dataplane::async_tokio::BoundedDataplaneToOverlay,
     activity: DatapathActivity,
 }
 
 impl OverlayToDataplane {
-    /// Hand a batch of packets to the dataplane, noting the datapath activity.
+    /// Hand a batch of packets to the dataplane, waiting for room in the bounded queue.
     ///
-    /// The timestamp is taken only when the send succeeds: a closed channel means the dataplane is
-    /// gone (shutdown), and that is not the datapath carrying traffic. `Err` returns the batch, like
-    /// the underlying channel's `send`.
-    pub fn send(
+    /// The netstack and forwarder egress pumps and the TUN uplink pump await admission (Go
+    /// `wgengine/netstack/netstack.go:1088-1111`, `net/tstun/wrap.go:313,494-523`). Activity is
+    /// recorded only after the batch is admitted into the queue, never on shutdown or cancellation
+    /// while waiting.
+    pub async fn send_async(
         &self,
         packets: Vec<PacketMut>,
     ) -> Result<(), mpsc::error::SendError<Vec<PacketMut>>> {
-        let sent = self.tx.send(packets);
+        let sent = self.tx.send(packets).await;
         if sent.is_ok() {
             self.activity.note_send();
         }
         sent
     }
 
-    /// A send half feeding `activity`, paired with its receiver, so a test can drive the real
-    /// [`send`](Self::send) path (and thus the real activity recording) without standing up the
+    /// Try to hand a batch of packets to the dataplane without waiting.
+    ///
+    /// For best-effort replies made while handling packets (inline TCP and IPv6 rejections), which
+    /// must not wait behind the queue's reader. Distinguishes a full queue (`TrySendError::Full`)
+    /// from a closed dataplane (`TrySendError::Closed`), matching Go's `TryInjectOutbound`
+    /// (`net/tstun/wrap.go:1524-1538,535-547`). Activity is recorded only on `Ok(())`.
+    pub fn try_send(
+        &self,
+        packets: Vec<PacketMut>,
+    ) -> Result<(), mpsc::error::TrySendError<Vec<PacketMut>>> {
+        let sent = self.tx.try_send(packets);
+        if sent.is_ok() {
+            self.activity.note_send();
+        }
+        sent
+    }
+
+    /// Remaining free batch slots in the bounded queue, for test assertions without sleeps.
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.tx.capacity()
+    }
+
+    /// A send half feeding `activity`, paired with its bounded receiver, so a test can drive the
+    /// real send/backpressure path (and thus the real activity recording) without standing up the
     /// dataplane actor.
     #[cfg(test)]
-    pub(crate) fn for_test(activity: DatapathActivity) -> (Self, OverlayFromDataplane) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    pub(crate) fn for_test(activity: DatapathActivity) -> (Self, mpsc::Receiver<Vec<PacketMut>>) {
+        let (tx, rx) = mpsc::channel(ts_dataplane::async_tokio::BOUNDED_OVERLAY_INPUT_CAPACITY);
         (Self { tx, activity }, rx)
     }
 }
@@ -271,7 +297,7 @@ pub struct UnderlayToDataplane {
 
 impl UnderlayToDataplane {
     /// Hand packets received from `peer` to the dataplane, noting the peer's traffic. As with
-    /// [`OverlayToDataplane::send`], nothing is noted when the dataplane has gone away.
+    /// [`OverlayToDataplane::send_async`], nothing is noted when the dataplane has gone away.
     pub fn send(
         &self,
         (peer, packets): (PeerId, Vec<PacketMut>),
@@ -370,9 +396,14 @@ pub struct DataplaneActor {
     /// Persistent-keepalive interval applied to every upserted peer (or `None` to disable). Snapshot
     /// of [`Env::persistent_keepalive_interval`] taken at actor start. See the peer-upsert handler.
     persistent_keepalive_interval: Option<std::time::Duration>,
-    /// Live peers left without a tunnel peer because another live peer holds the same node key;
-    /// each claims its key once it is the only holder. See [`apply_peer_state`].
-    withheld: HashSet<PeerId>,
+    /// Live peers left without a tunnel peer, each claiming again on a later snapshot: the
+    /// contested ones and the refused ones. See [`apply_peer_state`].
+    withheld: Withheld,
+    /// What the dataplane keeps while the control runner has blocked the tunnel, and the routes it
+    /// would install once the tunnel recovers ([`apply_snapshot`]).
+    kept: Withdrawal,
+    /// Control's clock minus ours, written by the peer tracker ([`Env::clock_offset`]).
+    clock_offset: Arc<tokio::sync::watch::Sender<chrono::TimeDelta>>,
     /// Working copy of the netmap state the dataplane needs to send a TSMP disco-key advertisement
     /// when a WireGuard session comes up (Go capability version 144). Two independent sources feed
     /// it — the self node (our own tailnet addresses) and the peer set (each peer's destination
@@ -406,7 +437,7 @@ impl DataplaneActor {
     pub async fn new_overlay_transport(
         &self,
     ) -> (OverlayTransportId, OverlayToDataplane, OverlayFromDataplane) {
-        let (id, tx, rx) = self.dataplane.new_overlay_transport().await;
+        let (id, tx, rx) = self.dataplane.new_bounded_overlay_transport().await;
         (
             id,
             OverlayToDataplane {
@@ -437,6 +468,31 @@ impl DataplaneActor {
                 activity: self.peer_activity.clone(),
             },
         )
+    }
+
+    /// Switch the tunnel to `keys` (the tunnel step of a node-key handoff, Go
+    /// `Device.SetPrivateKey`). The change runs under the dataplane guard; the retired initiations
+    /// are wiped after it is released.
+    #[message]
+    pub async fn set_private_key(&mut self, keys: Arc<ts_keys::NodeKeyPair>) {
+        let changed = self
+            .dataplane
+            .inner()
+            .await
+            .wireguard
+            .set_private_key(keys.private.clone());
+        tracing::info!(
+            removed_peer = ?changed.removed_peer(),
+            retired_initiations = changed.retired_initiations(),
+            "the tunnel switched to a new node key"
+        );
+        drop(changed);
+        // A withdrawn tunnel that waited for this key recovers now.
+        if let Some(held) = self.kept.snapshot.clone()
+            && !held.withdrawn
+        {
+            self.apply(held).await;
+        }
     }
 
     /// Install (`Some`) or clear (`None`) the debug packet-capture hook on the running dataplane.
@@ -473,24 +529,11 @@ impl kameo::Actor for DataplaneActor {
         // Peers advertise their disco key over TSMP immediately after an eligible WireGuard
         // session is established, so the sink must be installed before the dataplane starts
         // running or the first advertisement is lost.
-        let (disco_key_tx, mut disco_key_rx) = mpsc::unbounded_channel();
+        let (disco_key_tx, disco_key_rx) = mpsc::unbounded_channel();
         dataplane.install_disco_key_sink(Some(disco_key_tx)).await;
 
-        let disco_key_env = env.clone();
-        let disco_key_task = tokio::task::spawn(async move {
-            while let Some((peer, advert)) = disco_key_rx.recv().await {
-                let key = ts_keys::DiscoPublicKey::from(advert.key);
-
-                tracing::debug!("publishing TSMP-advertised peer disco key");
-
-                if let Err(e) = disco_key_env
-                    .publish(PeerDiscoKeyAdvertisement { peer, key })
-                    .await
-                {
-                    tracing::error!(error = %e, "publishing TSMP disco-key advertisement");
-                }
-            }
-        });
+        let disco_key_task =
+            tokio::task::spawn(forward_disco_key_adverts(disco_key_rx, env.clone()));
 
         env.subscribe::<PeerRouteUpdate>(&slf).await?;
         env.subscribe::<SelfRouteUpdate>(&slf).await?;
@@ -514,7 +557,9 @@ impl kameo::Actor for DataplaneActor {
             task,
             disco_key_task,
             persistent_keepalive_interval,
-            withheld: HashSet::new(),
+            withheld: Withheld::default(),
+            kept: Withdrawal::default(),
+            clock_offset: env.clock_offset.clone(),
             datapath_activity,
             peer_activity,
             // Our disco key is generated once per run and never rotates (unlike the node key), so
@@ -534,7 +579,10 @@ impl Message<PeerRouteUpdate> for DataplaneActor {
     async fn handle(&mut self, msg: PeerRouteUpdate, _ctx: &mut Context<Self, Self::Reply>) {
         tracing::trace!("applying peer route update");
 
-        install_peer_routes(&mut *self.dataplane.inner().await, &msg.inner);
+        self.kept.routes = Some(msg.inner.clone());
+        if self.kept.snapshot.is_none() {
+            install_peer_routes(&mut *self.dataplane.inner().await, &msg.inner);
+        }
     }
 }
 
@@ -678,22 +726,100 @@ impl Message<Arc<PeerState>> for DataplaneActor {
 
     async fn handle(&mut self, msg: Arc<PeerState>, _ctx: &mut Context<Self, Self::Reply>) {
         self.disco_advertisement.peers = advertisement_targets(&msg.peers);
-        let contested = contested_rows(&msg.peers);
-
-        {
-            let mut dp = self.dataplane.inner().await;
-            dp.disco_advertisement = Some(Arc::new(self.disco_advertisement.clone()));
-            apply_peer_state(
-                &mut dp.wireguard,
-                &msg,
-                contested,
-                self.persistent_keepalive_interval,
-                &mut self.withheld,
-            );
-        }
-
+        self.apply(msg).await;
         tracing::trace!("applied new peer state");
     }
+}
+
+impl DataplaneActor {
+    /// Apply `msg` under the dataplane guard ([`apply_snapshot`]).
+    async fn apply(&mut self, msg: Arc<PeerState>) {
+        let contested = if msg.withdrawn {
+            HashSet::new()
+        } else {
+            contested_rows(&msg.peers)
+        };
+        let mut dp = self.dataplane.inner().await;
+        dp.disco_advertisement = Some(Arc::new(self.disco_advertisement.clone()));
+        let offset = self.clock_offset.clone();
+        apply_snapshot(
+            &mut dp,
+            &mut self.kept,
+            &msg,
+            contested,
+            self.persistent_keepalive_interval,
+            &mut self.withheld,
+            &|| crate::peer_tracker::local_now() + *offset.borrow(),
+        );
+    }
+}
+
+/// What the dataplane keeps for a tunnel the control runner has blocked.
+#[derive(Default)]
+struct Withdrawal {
+    /// The latest snapshot while withdrawn, `None` while up; held after the block lifts until the
+    /// tunnel's key is the one the snapshot's map names.
+    snapshot: Option<Arc<PeerState>>,
+    /// The latest route update, installed unless the tunnel is withdrawn.
+    routes: Option<Arc<PeerRoutesInner>>,
+}
+
+/// Apply one snapshot, or withdraw the tunnel for it.
+///
+/// A snapshot stamped `withdrawn` removes every tunnel peer and empties the outbound routes (once,
+/// on entry); then nothing is installed and the latest snapshot and route update are kept. A
+/// snapshot that lifts the block is kept until the tunnel's key is the map's self key
+/// ([`DataplaneActor::set_private_key`]); recovery makes every live row a new claim
+/// ([`apply_peer_state`]) and installs the kept routes.
+fn apply_snapshot(
+    dp: &mut ts_dataplane::DataPlane,
+    kept: &mut Withdrawal,
+    msg: &Arc<PeerState>,
+    contested: HashSet<PeerId>,
+    persistent_keepalive_interval: Option<std::time::Duration>,
+    withheld: &mut Withheld,
+    control_now: &dyn Fn() -> chrono::DateTime<chrono::Utc>,
+) {
+    if msg.withdrawn {
+        if kept.snapshot.is_none() {
+            let rows = msg.peers.peers().keys().chain(&msg.deletions);
+            for id in rows {
+                dp.wireguard.remove_peer(ts_tunnel::PeerId(id.0));
+            }
+            *withheld = Withheld::default();
+            dp.or_out.swap(Default::default());
+            dp.ur_out.table = Default::default();
+            dp.derp_routes = Default::default();
+            tracing::warn!("the tunnel is withdrawn: this node's key is expired or it was removed");
+        }
+        kept.snapshot = Some(msg.clone());
+        return;
+    }
+    let mut state = msg.clone();
+    if kept.snapshot.is_some() {
+        if msg.self_key != Some(dp.wireguard.public_key()) {
+            kept.snapshot = Some(msg.clone());
+            return;
+        }
+        kept.snapshot = None;
+        state = Arc::new(PeerState {
+            upserts: msg.peers.peers().keys().copied().collect(),
+            ..PeerState::clone(msg)
+        });
+        if let Some(routes) = &kept.routes {
+            install_peer_routes(dp, routes);
+        }
+        tracing::info!("the tunnel is restored");
+    }
+    apply_peer_state(
+        &mut dp.wireguard,
+        &state,
+        contested,
+        CapabilityVersion::CURRENT,
+        persistent_keepalive_interval,
+        withheld,
+        control_now,
+    );
 }
 
 /// Apply one peer snapshot to the tunnel, withdrawing every key claim the snapshot no longer
@@ -712,20 +838,31 @@ impl Message<Arc<PeerState>> for DataplaneActor {
 /// does not upsert it. The outbound routes and the inbound source filter make the same choice
 /// through [`peer_routes`](crate::src_filter::peer_routes).
 ///
+/// A new claim, a key the tunnel does not yet hold under the row's ID, is refused when the row's
+/// `KeyExpiry` is at or before control's time, which `control_now` reads (at most once per call):
+/// the snapshot may have waited behind a stalled actor or a clock correction since the tracker
+/// judged the row. A row the tunnel already holds is kept, as Go keeps its peers until the expiry
+/// timer runs; the timer's snapshot removes it.
+///
 /// `contested` is [`contested_rows`] of `msg.peers`, computed by the caller before it takes the
 /// dataplane lock.
 pub(crate) fn apply_peer_state(
     wg: &mut ts_tunnel::Endpoint,
     msg: &PeerState,
     contested: HashSet<PeerId>,
+    self_cap: CapabilityVersion,
     persistent_keepalive_interval: Option<std::time::Duration>,
-    withheld: &mut HashSet<PeerId>,
+    withheld: &mut Withheld,
+    control_now: &dyn Fn() -> chrono::DateTime<chrono::Utc>,
 ) {
+    let mut now = None;
+    let mut refused = HashSet::new();
     for &id in msg.deletions.iter().chain(&contested) {
         wg.remove_peer(ts_tunnel::PeerId(id.0));
     }
 
-    let claimants = msg.upserts.iter().chain(withheld.iter()).copied();
+    let waiting = withheld.contested.union(&withheld.refused);
+    let claimants = msg.upserts.iter().chain(waiting).copied();
     for id in claimants.collect::<HashSet<PeerId>>() {
         if msg.deletions.contains(&id) || contested.contains(&id) {
             continue;
@@ -742,22 +879,42 @@ pub(crate) fn apply_peer_state(
 
         let tunnel_id = ts_tunnel::PeerId(id.0);
         if !node.expired
+            && node.node_key_expiry.is_some()
+            && wg.peer_id(node.node_key) != Some(tunnel_id)
+        {
+            // The predicate is the expiry manager's, at control's time and no offset of its own.
+            let now = *now.get_or_insert_with(control_now);
+            if ts_control::ExpiryManager::new().is_expired(node, now) {
+                tracing::debug!(peer = ?id, "dataplane: refusing a claim whose key expired");
+                refused.insert(id);
+                continue;
+            }
+        }
+        if !node.expired
             && let Some(holder) = wg.peer_id(node.node_key)
             && holder != tunnel_id
         {
             wg.remove_peer(holder);
         }
-        apply_tunnel_peer(wg, id, node, persistent_keepalive_interval);
+        apply_tunnel_peer(wg, id, node, self_cap, persistent_keepalive_interval);
     }
 
     // Log a conflict when it starts or changes, not again on every snapshot while it lasts.
-    if !contested.is_empty() && contested != *withheld {
+    if !contested.is_empty() && contested != withheld.contested {
         tracing::error!(
             peers = ?contested,
             "dataplane: live peers share a node key; only the highest node ID gets a tunnel peer"
         );
     }
-    *withheld = contested;
+    // A refused row claims again with the next snapshot, whether or not it upserts the row.
+    *withheld = Withheld { contested, refused };
+}
+
+/// The rows [`apply_peer_state`] left without a tunnel peer, kept for the next snapshot.
+#[derive(Debug, Default)]
+pub(crate) struct Withheld {
+    contested: HashSet<PeerId>,
+    refused: HashSet<PeerId>,
 }
 
 /// The live rows of `peers` that lose their node key to another live row: for each key that more
@@ -795,11 +952,26 @@ pub(crate) fn contested_rows(peers: &crate::peer_tracker::PeerDb) -> HashSet<Pee
     contested
 }
 
+/// Match Go's `peerUsesHybridHandshakes` (`ipn/ipnlocal/node_backend.go`). Only the peer's
+/// `CapMap` carries the switch. Ignore our own node attributes and the legacy `Capabilities` list.
+///
+/// A mismatched handshake is dropped without fallback. A Go peer reads our advertised version
+/// and uses classic below 152, so we must also gate hybrid on our own declaration.
+fn peer_uses_hybrid_handshakes(self_cap: CapabilityVersion, peer: &ts_control::Node) -> bool {
+    self_cap >= CapabilityVersion::V152
+        && peer.cap >= CapabilityVersion::V152
+        && !peer.has_node_attr(ts_control::NODE_ATTR_DISABLE_HYBRID_HANDSHAKES)
+}
+
 /// Keep expired peers in the control snapshot for status, but remove all tunnel authority.
+///
+/// A live row's handshake kind follows [`peer_uses_hybrid_handshakes`] each time it is applied.
+/// The tunnel keeps live sessions when the kind changes, and the next handshake uses the new one.
 fn apply_tunnel_peer(
     wg: &mut ts_tunnel::Endpoint,
     id: PeerId,
     node: &ts_control::Node,
+    self_cap: CapabilityVersion,
     persistent_keepalive_interval: Option<std::time::Duration>,
 ) {
     let id = ts_tunnel::PeerId(id.0);
@@ -814,18 +986,110 @@ fn apply_tunnel_peer(
             psk: [0u8; 32].into(),
             // Keep the peer's path warm; None is the embedder's opt-out.
             persistent_keepalive_interval,
-            // Classic for every peer. Go enables hybrid toward a peer when `peer.Cap >= 152`
-            // (tailscale `ipn/ipnlocal/node_backend.go`, `peerUsesHybridHandshakes`); we advertise
-            // 125, so every Go peer is classic toward us and drops a hybrid handshake from us.
-            // Porting that predicate needs our own advertised capability >= 152 as well, and must
-            // read an absent `Cap` as 0.
-            hybrid: false,
+            hybrid: peer_uses_hybrid_handshakes(self_cap, node),
         },
     );
 }
 
+/// Publish each TSMP disco-key advertisement the data plane learns as a
+/// [`PeerDiscoKeyAdvertisement`] for the peer tracker, under
+/// [`Env::tracker_input_order`](crate::Env::tracker_input_order) so none lands between a map's two
+/// bus messages. Ends when the data plane drops its sink.
+async fn forward_disco_key_adverts(
+    mut adverts: mpsc::UnboundedReceiver<ts_dataplane::async_tokio::LearnedDiscoKey>,
+    env: Env,
+) {
+    while let Some((peer, advert)) = adverts.recv().await {
+        let key = ts_keys::DiscoPublicKey::from(advert.key);
+
+        tracing::debug!("publishing TSMP-advertised peer disco key");
+
+        let _order = env.tracker_input_order().await;
+        if let Err(e) = env.publish(PeerDiscoKeyAdvertisement { peer, key }).await {
+            tracing::error!(error = %e, "publishing TSMP disco-key advertisement");
+        }
+    }
+}
+
+/// Test access to the TSMP advertisement forwarder ([`forward_disco_key_adverts`]), and what the
+/// runner's handoff tests read off a live [`DataplaneActor`].
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// Run the real forwarder until its channel closes.
+    pub(crate) async fn forward_adverts(
+        adverts: mpsc::UnboundedReceiver<ts_dataplane::async_tokio::LearnedDiscoKey>,
+        env: Env,
+    ) {
+        forward_disco_key_adverts(adverts, env).await;
+    }
+
+    /// Keeps the actor busy until the sender is dropped or used, so asks queue behind it.
+    pub(crate) struct Park(pub(crate) tokio::sync::oneshot::Receiver<()>);
+
+    impl Message<Park> for DataplaneActor {
+        type Reply = ();
+
+        async fn handle(&mut self, park: Park, _ctx: &mut Context<Self, Self::Reply>) {
+            park.0.await.ok();
+        }
+    }
+
+    /// What the tunnel and the outbound tables hold for `peer` and a destination address `dst`.
+    pub(crate) struct Probe {
+        pub(crate) peer: PeerId,
+        pub(crate) dst: std::net::Ipv4Addr,
+    }
+
+    #[derive(Debug, PartialEq, Eq, kameo::Reply)]
+    pub(crate) struct Probed {
+        /// The node key the tunnel holds for the peer.
+        pub(crate) key: Option<ts_keys::NodePublicKey>,
+        /// The tunnel peer the overlay table sends `dst` to.
+        pub(crate) overlay: Option<PeerId>,
+        /// Whether the underlay table and the DERP table name the peer.
+        pub(crate) underlay: bool,
+        pub(crate) derp: bool,
+    }
+
+    impl Message<Probe> for DataplaneActor {
+        type Reply = Probed;
+
+        async fn handle(&mut self, probe: Probe, _ctx: &mut Context<Self, Self::Reply>) -> Probed {
+            let dp = self.dataplane.inner().await;
+            let mut packet = PacketMut::new(20);
+            packet[0] = 0x45;
+            packet[16..20].copy_from_slice(&probe.dst.octets());
+            let routed = dp.or_out.route([packet]).to_wireguard;
+            Probed {
+                key: dp.wireguard.peer_key(ts_tunnel::PeerId(probe.peer.0)),
+                overlay: routed.keys().next().copied(),
+                underlay: dp.ur_out.table.contains_key(&probe.peer),
+                derp: dp.derp_routes.contains_key(&probe.peer),
+            }
+        }
+    }
+
+    /// The public half of the key the tunnel runs under.
+    pub(crate) struct TunnelKey;
+
+    impl Message<TunnelKey> for DataplaneActor {
+        type Reply = Option<ts_keys::NodePublicKey>;
+
+        async fn handle(
+            &mut self,
+            _: TunnelKey,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) -> Self::Reply {
+            Some(self.dataplane.inner().await.wireguard.public_key())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use ts_bart::RoutingTable as _;
     use ts_control::{Node, StableNodeId, TailnetAddress};
 
     use super::*;
@@ -938,7 +1202,7 @@ mod tests {
         let id = PeerId(1);
         let tunnel_id = ts_tunnel::PeerId(id.0);
         peer.node_key = ts_tunnel::NodeKeyPair::new().public;
-        apply_tunnel_peer(&mut wg, id, &peer, None);
+        apply_tunnel_peer(&mut wg, id, &peer, CapabilityVersion::CURRENT, None);
         assert_eq!(wg.peer_key(tunnel_id), Some(peer.node_key));
         // Stage a handshake so expiry must also remove its queue, ID and retransmit timer.
         assert!(
@@ -948,14 +1212,15 @@ mod tests {
         );
         assert!(wg.next_event().is_some());
         peer.expired = true;
-        apply_tunnel_peer(&mut wg, id, &peer, None);
+        apply_tunnel_peer(&mut wg, id, &peer, CapabilityVersion::CURRENT, None);
         assert_eq!(wg.peer_key(tunnel_id), None);
         assert!(wg.next_event().is_none());
         assert!(!wg.remove_peer(tunnel_id));
-        apply_tunnel_peer(&mut wg, id, &peer, None); // Repeated expired snapshot is idempotent.
+        // Repeated expired snapshot is idempotent.
+        apply_tunnel_peer(&mut wg, id, &peer, CapabilityVersion::CURRENT, None);
         assert_eq!(wg.peer_key(tunnel_id), None);
         peer.expired = false;
-        apply_tunnel_peer(&mut wg, id, &peer, None);
+        apply_tunnel_peer(&mut wg, id, &peer, CapabilityVersion::CURRENT, None);
         assert_eq!(wg.peer_key(tunnel_id), Some(peer.node_key));
         assert!(wg.next_event().is_none());
     }
@@ -978,6 +1243,8 @@ mod tests {
     fn snapshot(db: &PeerDb, upserts: &[PeerId], deletions: &[PeerId]) -> PeerState {
         PeerState {
             upserts: upserts.iter().copied().collect(),
+            withdrawn: false,
+            self_key: None,
             deletions: deletions.iter().copied().collect(),
             peers: Arc::new(db.clone()),
             silent_disco: false,
@@ -985,8 +1252,16 @@ mod tests {
     }
 
     /// Apply `state` as the actor does.
-    fn apply(wg: &mut ts_tunnel::Endpoint, state: &PeerState, withheld: &mut HashSet<PeerId>) {
-        apply_peer_state(wg, state, contested_rows(&state.peers), None, withheld);
+    fn apply(wg: &mut ts_tunnel::Endpoint, state: &PeerState, withheld: &mut Withheld) {
+        apply_peer_state(
+            wg,
+            state,
+            contested_rows(&state.peers),
+            CapabilityVersion::CURRENT,
+            None,
+            withheld,
+            &crate::peer_tracker::local_now,
+        );
     }
 
     fn tunnel_key(wg: &ts_tunnel::Endpoint, id: PeerId) -> Option<ts_keys::NodePublicKey> {
@@ -1009,12 +1284,20 @@ mod tests {
         let mut db = PeerDb::default();
         let old = db.upsert(&keyed("old", 1, 7));
         let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
-        apply(&mut wg, &snapshot(&db, &[old], &[]), &mut HashSet::new());
+        apply(
+            &mut wg,
+            &snapshot(&db, &[old], &[]),
+            &mut Withheld::default(),
+        );
         assert_eq!(tunnel_key(&wg, old), Some(key(7)));
 
         db.remove(&StableNodeId("old".into()));
         let new = db.upsert(&keyed("new", 2, 7));
-        apply(&mut wg, &snapshot(&db, &[new], &[old]), &mut HashSet::new());
+        apply(
+            &mut wg,
+            &snapshot(&db, &[new], &[old]),
+            &mut Withheld::default(),
+        );
         assert_eq!(tunnel_key(&wg, old), None);
         assert_eq!(tunnel_key(&wg, new), Some(key(7)));
     }
@@ -1028,10 +1311,14 @@ mod tests {
             let mut db = PeerDb::default();
             let a = db.upsert(&keyed("a", 1, 1));
             let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
-            apply(&mut wg, &snapshot(&db, &[a], &[]), &mut HashSet::new());
+            apply(&mut wg, &snapshot(&db, &[a], &[]), &mut Withheld::default());
             let a2 = db.upsert(&keyed("a", 1, 2));
             let b = db.upsert(&keyed("b", 2, 1));
-            apply(&mut wg, &snapshot(&db, &[a2, b], &[a]), &mut HashSet::new());
+            apply(
+                &mut wg,
+                &snapshot(&db, &[a2, b], &[a]),
+                &mut Withheld::default(),
+            );
             assert_eq!(
                 (tunnel_key(&wg, a), tunnel_key(&wg, a2), tunnel_key(&wg, b)),
                 (None, Some(key(2)), Some(key(1)))
@@ -1043,7 +1330,7 @@ mod tests {
             apply(
                 &mut wg,
                 &snapshot(&db, &[a3, b2], &[a2, b]),
-                &mut HashSet::new(),
+                &mut Withheld::default(),
             );
             assert_eq!(
                 (tunnel_key(&wg, a3), tunnel_key(&wg, b2)),
@@ -1061,7 +1348,7 @@ mod tests {
         for newcomer_id in [1, 3] {
             for winner_leaves_by_expiry in [false, true] {
                 for _ in 0..ORDERS {
-                    let mut withheld = HashSet::new();
+                    let mut withheld = Withheld::default();
                     let mut db = PeerDb::default();
                     let a = db.upsert(&keyed("a", 2, 7));
                     let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
@@ -1085,7 +1372,7 @@ mod tests {
                         (tunnel_key(&wg, winner), tunnel_key(&wg, loser)),
                         (Some(key(7)), None)
                     );
-                    assert_eq!(withheld, HashSet::from([loser]));
+                    assert_eq!(withheld.contested, HashSet::from([loser]));
 
                     if winner_leaves_by_expiry {
                         let mut expired = keyed(winner_stable, winner_id, 7);
@@ -1100,7 +1387,7 @@ mod tests {
                         (tunnel_key(&wg, winner), tunnel_key(&wg, loser)),
                         (None, Some(key(7)))
                     );
-                    assert!(withheld.is_empty());
+                    assert!(withheld.contested.is_empty() && withheld.refused.is_empty());
                 }
             }
         }
@@ -1117,13 +1404,17 @@ mod tests {
                 let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
                 let a = db.upsert(&keyed("a", 1, 7));
                 if incumbent_installed {
-                    apply(&mut wg, &snapshot(&db, &[a], &[]), &mut HashSet::new());
+                    apply(&mut wg, &snapshot(&db, &[a], &[]), &mut Withheld::default());
                 }
                 let mut expired = keyed("a", 1, 7);
                 expired.expired = true;
                 db.upsert(&expired);
                 let c = db.upsert(&keyed("c", 3, 7));
-                apply(&mut wg, &snapshot(&db, &[a, c], &[]), &mut HashSet::new());
+                apply(
+                    &mut wg,
+                    &snapshot(&db, &[a, c], &[]),
+                    &mut Withheld::default(),
+                );
                 assert_eq!(
                     (tunnel_key(&wg, a), tunnel_key(&wg, c)),
                     (None, Some(key(7)))
@@ -1139,11 +1430,19 @@ mod tests {
         let mut db = PeerDb::default();
         let old = db.upsert(&keyed("old", 1, 7));
         let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
-        apply(&mut wg, &snapshot(&db, &[old], &[]), &mut HashSet::new());
+        apply(
+            &mut wg,
+            &snapshot(&db, &[old], &[]),
+            &mut Withheld::default(),
+        );
 
         db.remove(&StableNodeId("old".into()));
         let new = db.upsert(&keyed("new", 2, 7));
-        apply(&mut wg, &snapshot(&db, &[new], &[]), &mut HashSet::new());
+        apply(
+            &mut wg,
+            &snapshot(&db, &[new], &[]),
+            &mut Withheld::default(),
+        );
         assert_eq!(
             (tunnel_key(&wg, old), tunnel_key(&wg, new)),
             (None, Some(key(7)))
@@ -1156,8 +1455,12 @@ mod tests {
         let mut db = PeerDb::default();
         let a = db.upsert(&keyed("a", 1, 7));
         let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
-        apply(&mut wg, &snapshot(&db, &[a], &[]), &mut HashSet::new());
-        apply(&mut wg, &snapshot(&db, &[a], &[a]), &mut HashSet::new());
+        apply(&mut wg, &snapshot(&db, &[a], &[]), &mut Withheld::default());
+        apply(
+            &mut wg,
+            &snapshot(&db, &[a], &[a]),
+            &mut Withheld::default(),
+        );
         assert_eq!(tunnel_key(&wg, a), None);
     }
 
@@ -1166,7 +1469,7 @@ mod tests {
     /// snapshot grants that key to no row.
     #[test]
     fn a_row_that_loses_a_shared_key_leaves_its_old_key() {
-        let mut withheld = HashSet::new();
+        let mut withheld = Withheld::default();
         let mut db = PeerDb::default();
         let a = db.upsert(&keyed("a", 1, 8));
         let b = db.upsert(&keyed("b", 2, 7));
@@ -1184,7 +1487,7 @@ mod tests {
             (None, None, Some(key(7)))
         );
         assert_eq!(wg.peer_id(key(8)), None);
-        assert_eq!(withheld, HashSet::from([a2]));
+        assert_eq!(withheld.contested, HashSet::from([a2]));
     }
 
     /// Counts the error events sent to it while it is the thread's default subscriber.
@@ -1217,7 +1520,7 @@ mod tests {
         // it here. A second live dispatcher makes tracing ask every live one.
         let _second = tracing::Dispatch::new(ErrorCount::default());
         tracing::subscriber::with_default(errors.clone(), || {
-            let mut withheld = HashSet::new();
+            let mut withheld = Withheld::default();
             let mut db = PeerDb::default();
             let a = db.upsert(&keyed("a", 1, 7));
             let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
@@ -1388,5 +1691,1119 @@ mod tests {
         );
         assert_eq!(dp.ur_out.table, HashMap::from([(kept, direct)]));
         assert_eq!(dp.derp_routes, HashMap::from([(kept, derp)]));
+    }
+
+    /// An instant `secs` after a base well above the expiry manager's clock floor.
+    fn at(secs: i64) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(1_800_000_000 + secs, 0).unwrap()
+    }
+
+    /// A live row under control ID `id` holding key `[key; 32]` that expires `secs` after [`at`]'s base.
+    fn expiring(stable: &str, id: u8, key: u8, secs: i64) -> Node {
+        let mut n = keyed(stable, id, key);
+        n.node_key_expiry = Some(at(secs));
+        n
+    }
+
+    /// [`apply`] with control's time at `now`.
+    fn apply_at(
+        wg: &mut ts_tunnel::Endpoint,
+        state: &PeerState,
+        withheld: &mut Withheld,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        apply_peer_state(
+            wg,
+            state,
+            contested_rows(&state.peers),
+            CapabilityVersion::CURRENT,
+            None,
+            withheld,
+            &|| now,
+        );
+    }
+
+    /// A new claim whose deadline is at or before control's time when the snapshot is applied is
+    /// refused, whatever the tracker judged when it built the snapshot; one after it is admitted.
+    /// (Go reads the peer config under `wgLock` at apply time, with no queue.)
+    #[test]
+    fn a_new_claim_is_refused_once_its_deadline_has_passed() {
+        for (secs, claimed) in [(99, false), (100, false), (101, true)] {
+            let mut db = PeerDb::default();
+            let b = db.upsert(&expiring("b", 2, 7, secs));
+            let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+            apply_at(
+                &mut wg,
+                &snapshot(&db, &[b], &[]),
+                &mut Withheld::default(),
+                at(100),
+            );
+            assert_eq!(
+                tunnel_key(&wg, b),
+                claimed.then(|| key(7)),
+                "expires at {secs}"
+            );
+        }
+    }
+
+    /// A key that never expires is no claim to judge, and the clock is not read for it.
+    #[test]
+    fn a_claim_with_no_expiry_reads_no_clock() {
+        let mut db = PeerDb::default();
+        let a = db.upsert(&keyed("a", 2, 7));
+        let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+        let state = snapshot(&db, &[a], &[]);
+        apply_peer_state(
+            &mut wg,
+            &state,
+            HashSet::new(),
+            CapabilityVersion::CURRENT,
+            None,
+            &mut Withheld::default(),
+            &|| panic!("no claim here has a deadline"),
+        );
+        assert_eq!(tunnel_key(&wg, a), Some(key(7)));
+    }
+
+    /// Control's time below the usable-clock floor refuses nothing (Go `flagExpiredPeers`
+    /// `expiry.go:104-107`, a control time before the epoch is not trusted).
+    #[test]
+    fn below_the_clock_floor_a_claim_past_its_deadline_is_admitted() {
+        let floor = ts_control::flag_expired_peers_epoch();
+        let mut db = PeerDb::default();
+        let mut row = keyed("b", 2, 7);
+        row.node_key_expiry = Some(floor - chrono::TimeDelta::days(30));
+        let b = db.upsert(&row);
+        let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+        let state = snapshot(&db, &[b], &[]);
+        apply_at(
+            &mut wg,
+            &state,
+            &mut Withheld::default(),
+            floor - chrono::TimeDelta::days(1),
+        );
+        assert_eq!(tunnel_key(&wg, b), Some(key(7)), "below the floor");
+
+        let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+        apply_at(
+            &mut wg,
+            &state,
+            &mut Withheld::default(),
+            floor + chrono::TimeDelta::days(1),
+        );
+        assert_eq!(tunnel_key(&wg, b), None, "above it");
+    }
+
+    /// A claim the tunnel already holds is not judged again, even past its deadline: Go keeps its
+    /// peers until the expiry timer runs, and the timer's snapshot removes the row.
+    #[test]
+    fn a_claim_the_tunnel_already_holds_is_kept_past_its_deadline() {
+        let mut db = PeerDb::default();
+        let b = db.upsert(&expiring("b", 2, 7, 10));
+        let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+        apply_at(
+            &mut wg,
+            &snapshot(&db, &[b], &[]),
+            &mut Withheld::default(),
+            at(0),
+        );
+        assert_eq!(tunnel_key(&wg, b), Some(key(7)));
+
+        // Restated after its deadline (a patch, a route change): still the same claim.
+        apply_peer_state(
+            &mut wg,
+            &snapshot(&db, &[b], &[]),
+            HashSet::new(),
+            CapabilityVersion::CURRENT,
+            None,
+            &mut Withheld::default(),
+            &|| panic!("an existing claim is not judged"),
+        );
+        assert_eq!(tunnel_key(&wg, b), Some(key(7)));
+    }
+
+    /// The clock is read once for a snapshot with several new claims.
+    #[test]
+    fn the_clock_is_read_once_for_all_the_claims_of_a_snapshot() {
+        let mut db = PeerDb::default();
+        let ids: Vec<_> = (2..6)
+            .map(|n| db.upsert(&expiring(&format!("p{n}"), n, n, 500)))
+            .collect();
+        let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+        let reads = std::cell::Cell::new(0);
+        apply_peer_state(
+            &mut wg,
+            &snapshot(&db, &ids, &[]),
+            HashSet::new(),
+            CapabilityVersion::CURRENT,
+            None,
+            &mut Withheld::default(),
+            &|| {
+                reads.set(reads.get() + 1);
+                at(0)
+            },
+        );
+        assert_eq!(
+            (
+                reads.get(),
+                ids.iter()
+                    .filter(|id| tunnel_key(&wg, **id).is_some())
+                    .count()
+            ),
+            (1, 4)
+        );
+    }
+
+    /// A refused claim leaves the tunnel as it was for the holder of the key; the row's old key
+    /// leaves with the row's deletion, as the tracker gives a rotated key a new row.
+    #[test]
+    fn a_refused_claim_takes_nothing_from_the_key_holder() {
+        let mut db = PeerDb::default();
+        let holder = db.upsert(&keyed("holder", 5, 7));
+        let row = db.upsert(&keyed("row", 3, 8));
+        let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+        apply_at(
+            &mut wg,
+            &snapshot(&db, &[holder, row], &[]),
+            &mut Withheld::default(),
+            at(0),
+        );
+
+        // The row's next key is the holder's, with a deadline that has passed.
+        let moved = db.upsert(&expiring("row", 3, 7, -1));
+        apply_at(
+            &mut wg,
+            &snapshot(&db, &[moved], &[row]),
+            &mut Withheld::default(),
+            at(0),
+        );
+        assert_eq!(
+            tunnel_key(&wg, holder),
+            Some(key(7)),
+            "the holder keeps its key"
+        );
+        assert_eq!((tunnel_key(&wg, moved), tunnel_key(&wg, row)), (None, None));
+    }
+
+    /// A refused claim claims again with the next snapshot, whether or not that upserts the row: a
+    /// correction of control's clock backwards makes the key live before the tracker flagged it.
+    #[test]
+    fn a_refused_claim_claims_again_when_its_key_is_live() {
+        let mut db = PeerDb::default();
+        let b = db.upsert(&expiring("b", 2, 7, 99));
+        let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+        let mut withheld = Withheld::default();
+        apply_at(&mut wg, &snapshot(&db, &[b], &[]), &mut withheld, at(100));
+        assert_eq!(tunnel_key(&wg, b), None);
+        apply_at(&mut wg, &snapshot(&db, &[], &[]), &mut withheld, at(100));
+        assert_eq!(tunnel_key(&wg, b), None, "still past its deadline");
+        apply_at(&mut wg, &snapshot(&db, &[], &[]), &mut withheld, at(50));
+        assert_eq!(tunnel_key(&wg, b), Some(key(7)));
+        assert!(withheld.contested.is_empty() && withheld.refused.is_empty());
+    }
+
+    /// A refused row that another live row then contests moves from the refused set to the
+    /// contested one, so the conflict is new to the contested set and is reported.
+    #[test]
+    fn a_refused_row_that_becomes_contested_moves_sets() {
+        let mut db = PeerDb::default();
+        let b = db.upsert(&expiring("b", 2, 7, 99));
+        let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+        let mut withheld = Withheld::default();
+        apply_at(&mut wg, &snapshot(&db, &[b], &[]), &mut withheld, at(100));
+        assert_eq!(withheld.refused, HashSet::from([b]));
+        let c = db.upsert(&expiring("c", 3, 7, 999));
+        apply_at(&mut wg, &snapshot(&db, &[c], &[]), &mut withheld, at(100));
+        assert_eq!(withheld.contested, HashSet::from([b]));
+        assert!(withheld.refused.is_empty());
+    }
+
+    /// The tunnel for the withdrawal tests: the node's key is `own`, and a snapshot of `db`.
+    fn plane(own: &ts_tunnel::NodeKeyPair) -> ts_dataplane::DataPlane {
+        ts_dataplane::DataPlane::new(own.clone())
+    }
+
+    fn stamped(
+        mut state: PeerState,
+        withdrawn: bool,
+        self_key: Option<ts_keys::NodePublicKey>,
+    ) -> Arc<PeerState> {
+        state.withdrawn = withdrawn;
+        state.self_key = self_key;
+        Arc::new(state)
+    }
+
+    /// One route update's tables: `peer` reached at `addr` over `underlay`.
+    fn routes_to(peer: PeerId, addr: &str, underlay: u32) -> PeerRoutesInner {
+        let mut overlay = ts_bart::Table::default();
+        overlay.insert(
+            addr.parse().unwrap(),
+            ts_overlay_router::outbound::RouteAction::Wireguard(peer),
+        );
+        PeerRoutesInner {
+            underlay_routes: HashMap::from([(peer, UnderlayTransportId(underlay))]),
+            derp_routes: HashMap::from([(peer, UnderlayTransportId(underlay))]),
+            overlay_out_routes: overlay,
+        }
+    }
+
+    fn snap(
+        dp: &mut ts_dataplane::DataPlane,
+        kept: &mut Withdrawal,
+        withheld: &mut Withheld,
+        state: &Arc<PeerState>,
+    ) {
+        apply_snapshot(
+            dp,
+            kept,
+            state,
+            contested_rows(&state.peers),
+            None,
+            withheld,
+            &|| at(0),
+        );
+    }
+
+    fn held(dp: &ts_dataplane::DataPlane, id: PeerId) -> bool {
+        dp.wireguard.peer_key(ts_tunnel::PeerId(id.0)).is_some()
+    }
+
+    fn routed(dp: &ts_dataplane::DataPlane, peer: PeerId) -> bool {
+        dp.ur_out.table.contains_key(&peer) || dp.derp_routes.contains_key(&peer)
+    }
+
+    /// Entering a withdrawal removes the tunnel peer of every row and deletion of the snapshot,
+    /// forgets the withheld rows and empties all three outbound tables (Go
+    /// `TestEngineReconfigOnStateChange` `Expire`, `ipn/ipnlocal/state_test.go:1456`, expects the
+    /// engine's config empty; the host's routes and DNS are not touched here).
+    #[test]
+    fn withdrawing_removes_every_peer_and_empties_the_outbound_tables() {
+        let own = ts_tunnel::NodeKeyPair::new();
+        let mut dp = plane(&own);
+        let mut kept = Withdrawal::default();
+        let mut withheld = Withheld::default();
+        let mut db = PeerDb::default();
+        let (a, b, loser) = (
+            db.upsert(&keyed("a", 2, 1)),
+            db.upsert(&keyed("b", 3, 2)),
+            db.upsert(&keyed("loser", 1, 2)),
+        );
+        snap(
+            &mut dp,
+            &mut kept,
+            &mut withheld,
+            &stamped(snapshot(&db, &[a, b, loser], &[]), false, Some(own.public)),
+        );
+        install_peer_routes(&mut dp, &routes_to(a, "100.64.0.2/32", 1));
+        assert!(held(&dp, a) && held(&dp, b) && routed(&dp, a));
+        assert_eq!(withheld.contested, HashSet::from([loser]));
+
+        // `gone` was deleted by this snapshot but is still in the tunnel from an earlier one.
+        let gone = PeerId(99);
+        dp.wireguard.upsert_peer(
+            ts_tunnel::PeerId(gone.0),
+            ts_tunnel::PeerConfig {
+                key: key(9),
+                psk: [0u8; 32].into(),
+                persistent_keepalive_interval: None,
+                hybrid: false,
+            },
+        );
+        let down = stamped(snapshot(&db, &[], &[gone]), true, Some(own.public));
+        snap(&mut dp, &mut kept, &mut withheld, &down);
+        assert!(!held(&dp, a) && !held(&dp, b) && !held(&dp, gone));
+        assert!(!routed(&dp, a));
+        assert!(withheld.contested.is_empty() && withheld.refused.is_empty());
+        assert!(kept.snapshot.is_some());
+    }
+
+    /// While withdrawn nothing is installed, whatever the snapshot says; the latest snapshot is kept.
+    #[test]
+    fn while_withdrawn_a_snapshot_installs_nothing_and_the_latest_is_kept() {
+        let own = ts_tunnel::NodeKeyPair::new();
+        let mut dp = plane(&own);
+        let (mut kept, mut withheld) = (Withdrawal::default(), Withheld::default());
+        let mut db = PeerDb::default();
+        let a = db.upsert(&keyed("a", 2, 1));
+        snap(
+            &mut dp,
+            &mut kept,
+            &mut withheld,
+            &stamped(snapshot(&db, &[], &[]), true, Some(own.public)),
+        );
+        let later = stamped(snapshot(&db, &[a], &[]), true, Some(own.public));
+        snap(&mut dp, &mut kept, &mut withheld, &later);
+        assert!(!held(&dp, a));
+        assert!(Arc::ptr_eq(kept.snapshot.as_ref().unwrap(), &later));
+    }
+
+    /// The block lifts and the tunnel's key is the map's self key: every live row becomes a claim
+    /// (not only the upserts), contested keys go to the higher node ID, and the kept routes are
+    /// installed.
+    #[test]
+    fn recovery_resyncs_every_live_row_and_installs_the_kept_routes() {
+        let own = ts_tunnel::NodeKeyPair::new();
+        let mut dp = plane(&own);
+        let (mut kept, mut withheld) = (Withdrawal::default(), Withheld::default());
+        let mut db = PeerDb::default();
+        let (a, winner, loser) = (
+            db.upsert(&keyed("a", 2, 1)),
+            db.upsert(&keyed("w", 5, 2)),
+            db.upsert(&keyed("l", 4, 2)),
+        );
+        snap(
+            &mut dp,
+            &mut kept,
+            &mut withheld,
+            &stamped(
+                snapshot(&db, &[a, winner, loser], &[]),
+                true,
+                Some(own.public),
+            ),
+        );
+        kept.routes = Some(Arc::new(routes_to(a, "100.64.0.2/32", 1)));
+        assert!(!routed(&dp, a), "nothing is installed while withdrawn");
+
+        // The recovery snapshot upserts nothing: the rows are the resync's claims.
+        snap(
+            &mut dp,
+            &mut kept,
+            &mut withheld,
+            &stamped(snapshot(&db, &[], &[]), false, Some(own.public)),
+        );
+        assert!(held(&dp, a) && held(&dp, winner) && !held(&dp, loser));
+        assert_eq!(withheld.contested, HashSet::from([loser]));
+        assert!(routed(&dp, a));
+        assert!(kept.snapshot.is_none());
+    }
+
+    /// The key gate: a recovery snapshot waits for the tunnel's key to be the map's self key, and
+    /// then the latest one is applied. A row that expired while it waited is refused.
+    #[test]
+    fn recovery_waits_for_the_tunnel_key_and_judges_the_claims_when_it_comes() {
+        let own = ts_tunnel::NodeKeyPair::new();
+        let next = ts_tunnel::NodeKeyPair::new();
+        let mut dp = plane(&own);
+        let (mut kept, mut withheld) = (Withdrawal::default(), Withheld::default());
+        let mut db = PeerDb::default();
+        let (a, b) = (
+            db.upsert(&keyed("a", 2, 1)),
+            db.upsert(&expiring("b", 3, 2, 50)),
+        );
+        snap(
+            &mut dp,
+            &mut kept,
+            &mut withheld,
+            &stamped(snapshot(&db, &[a, b], &[]), true, Some(own.public)),
+        );
+
+        // The map's self key is the next key; the tunnel still runs the old one.
+        let lifted = stamped(snapshot(&db, &[a, b], &[]), false, Some(next.public));
+        snap(&mut dp, &mut kept, &mut withheld, &lifted);
+        assert!(!held(&dp, a) && !held(&dp, b), "no peer under the old key");
+        assert!(Arc::ptr_eq(kept.snapshot.as_ref().unwrap(), &lifted));
+
+        // A snapshot with no self key (after a logout) does not recover either.
+        snap(
+            &mut dp,
+            &mut kept,
+            &mut withheld,
+            &stamped(snapshot(&db, &[], &[]), false, None),
+        );
+        assert!(!held(&dp, a));
+
+        // The key handoff's tunnel step, then the held snapshot, with control's time past b's deadline.
+        drop(dp.wireguard.set_private_key(next.private.clone()));
+        let latest = stamped(snapshot(&db, &[a, b], &[]), false, Some(next.public));
+        apply_snapshot(
+            &mut dp,
+            &mut kept,
+            &latest,
+            contested_rows(&latest.peers),
+            None,
+            &mut withheld,
+            &|| at(60),
+        );
+        assert!(held(&dp, a));
+        assert!(
+            !held(&dp, b),
+            "b's deadline passed while the tunnel waited for the key"
+        );
+    }
+
+    /// The kept route update is the latest; recovery shows only the later set.
+    #[test]
+    fn recovery_installs_the_latest_route_update_not_an_earlier_one() {
+        let own = ts_tunnel::NodeKeyPair::new();
+        let mut dp = plane(&own);
+        let (mut kept, mut withheld) = (Withdrawal::default(), Withheld::default());
+        let mut db = PeerDb::default();
+        let (a, b) = (db.upsert(&keyed("a", 2, 1)), db.upsert(&keyed("b", 3, 2)));
+        snap(
+            &mut dp,
+            &mut kept,
+            &mut withheld,
+            &stamped(snapshot(&db, &[a, b], &[]), true, Some(own.public)),
+        );
+        kept.routes = Some(Arc::new(routes_to(a, "100.64.0.2/32", 1)));
+        kept.routes = Some(Arc::new(routes_to(b, "100.64.0.3/32", 2)));
+        snap(
+            &mut dp,
+            &mut kept,
+            &mut withheld,
+            &stamped(snapshot(&db, &[], &[]), false, Some(own.public)),
+        );
+        assert!(routed(&dp, b) && !routed(&dp, a));
+    }
+
+    /// Both ends of a tunnel as plain data planes, driven by hand: every datagram is carried (or
+    /// held) by the test, and what a node delivers is read off its inbound result.
+    struct Pair {
+        a: ts_dataplane::DataPlane,
+        b: ts_dataplane::DataPlane,
+        /// B as A knows it, and A as B knows it.
+        b_at_a: PeerId,
+        a_at_b: PeerId,
+    }
+
+    type Datagrams = Vec<Vec<u8>>;
+
+    fn datagrams(
+        out: HashMap<(UnderlayTransportId, PeerId), Vec<ts_packet::PacketMut>>,
+    ) -> Datagrams {
+        out.into_values()
+            .flatten()
+            .map(|p| p.as_ref().to_vec())
+            .collect()
+    }
+
+    /// The payloads of the packets a node delivered to its overlay (the tunnel pads to a block).
+    fn payloads(result: &ts_dataplane::InboundResult) -> Vec<Vec<u8>> {
+        result
+            .to_local
+            .values()
+            .flatten()
+            .map(|p| {
+                let mut payload = p.as_ref()[28..].to_vec();
+                while payload.last() == Some(&0) {
+                    payload.pop();
+                }
+                payload
+            })
+            .collect()
+    }
+
+    fn peer_config(key: ts_keys::NodePublicKey) -> ts_tunnel::PeerConfig {
+        ts_tunnel::PeerConfig {
+            key,
+            psk: [0u8; 32].into(),
+            persistent_keepalive_interval: None,
+            hybrid: false,
+        }
+    }
+
+    impl Pair {
+        /// Send `payload` from B to A.
+        fn b_sends(&mut self, payload: &[u8]) -> Datagrams {
+            let packet = crate::key_handoff::tests::udp([100, 64, 0, 2], [100, 64, 0, 1], payload);
+            datagrams(self.b.process_outbound(vec![packet]).to_peers)
+        }
+
+        /// Hand `datagrams` to A as the transport would, attributed to B, and to B in answer, and so
+        /// on until nothing is left to carry; returns what each node delivered.
+        fn carry_to_a(&mut self, mut to_a: Datagrams) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+            let (mut at_a, mut at_b) = (vec![], vec![]);
+            let mut to_b: Datagrams = vec![];
+            while !to_a.is_empty() || !to_b.is_empty() {
+                let packets = std::mem::take(&mut to_a).into_iter().map(Into::into);
+                let result = self.a.process_inbound_from(Some(self.b_at_a), packets);
+                at_a.extend(payloads(&result));
+                to_b.extend(datagrams(result.to_peers));
+                let packets = std::mem::take(&mut to_b).into_iter().map(Into::into);
+                let result = self.b.process_inbound_from(Some(self.a_at_b), packets);
+                at_b.extend(payloads(&result));
+                to_a.extend(datagrams(result.to_peers));
+            }
+            (at_a, at_b)
+        }
+
+        /// What A's tunnel does with one datagram from B, before any routing: the underlay routes
+        /// are empty while withdrawn, so a reply is only visible here.
+        fn a_tunnel_receives(&mut self, datagram: &[u8]) -> ts_tunnel::RecvResult {
+            let from = Some(ts_tunnel::PeerId(self.b_at_a.0));
+            self.a.wireguard.recv_from(from, [datagram.into()])
+        }
+    }
+
+    /// Nothing decrypted, no session, no reply. (A cookie reply under load is allowed; there is none.)
+    fn tunnel_did_nothing(result: &ts_tunnel::RecvResult) -> bool {
+        result.to_local.is_empty()
+            && result.to_peers.is_empty()
+            && result.sessions_established.is_empty()
+    }
+
+    impl Pair {
+        /// B holds A as a tunnel peer under `key`, with a fresh session state and a route to A.
+        fn connect_b(&mut self, key: ts_keys::NodePublicKey) {
+            let id = ts_tunnel::PeerId(self.a_at_b.0);
+            self.b.wireguard.remove_peer(id);
+            self.b.wireguard.upsert_peer(id, peer_config(key));
+            install_peer_routes(&mut self.b, &routes_to(self.a_at_b, "100.64.0.1/32", 1));
+        }
+    }
+
+    /// A tunnel pair in which A knows B (row, route and inbound side) and B knows A.
+    fn tunnel_pair(
+        ka: &ts_tunnel::NodeKeyPair,
+        kb: &ts_tunnel::NodeKeyPair,
+        db: &mut PeerDb,
+    ) -> (Pair, PeerRoutesInner) {
+        let mut row = keyed("b", 2, 0);
+        row.node_key = kb.public;
+        let b_at_a = db.upsert(&row);
+        let mut pair = Pair {
+            a: plane(ka),
+            b: plane(kb),
+            b_at_a,
+            a_at_b: PeerId(1),
+        };
+        let (mut kept, mut withheld) = (Withdrawal::default(), Withheld::default());
+        let live = stamped(snapshot(db, &[b_at_a], &[]), false, Some(ka.public));
+        snap(&mut pair.a, &mut kept, &mut withheld, &live);
+        let routes = routes_to(b_at_a, "100.64.0.2/32", 1);
+        install_peer_routes(&mut pair.a, &routes);
+        let (mut or_in, mut src) = (ts_bart::Table::default(), ts_bart::Table::default());
+        or_in.insert(
+            "100.64.0.1/32".parse().unwrap(),
+            ts_overlay_router::inbound::RouteAction::ToOverlay(ts_transport::OverlayTransportId(7)),
+        );
+        src.insert("100.64.0.2/32".parse().unwrap(), b_at_a);
+        pair.a.or_in.swap(or_in);
+        pair.a.src_filter_in = Arc::new(src);
+        pair.a.packet_filter = Arc::new(crate::key_handoff::tests::AllowAll);
+        pair.connect_b(ka.public);
+        (pair, routes)
+    }
+
+    /// While withdrawn the tunnel opens no session and decrypts nothing, and after the recovery
+    /// under a new key what B sent or queued under the old one still fails; only an initiation to
+    /// the recovered key is answered. Measured on the tunnel's own result, before any routing (the
+    /// withdrawal empties the underlay routes, which would hide a reply). An initiation is opened
+    /// with the retained key and dropped at the peer lookup.
+    #[test]
+    fn a_withdrawn_tunnel_decrypts_and_answers_nothing_and_the_old_key_stays_dead() {
+        let (ka, kb, next) = (
+            ts_tunnel::NodeKeyPair::new(),
+            ts_tunnel::NodeKeyPair::new(),
+            ts_tunnel::NodeKeyPair::new(),
+        );
+        let (mut kept, mut withheld) = (Withdrawal::default(), Withheld::default());
+        let mut db = PeerDb::default();
+        let (mut pair, a_routes) = tunnel_pair(&ka, &kb, &mut db);
+        let b_at_a = pair.b_at_a;
+        let live = |db: &PeerDb, key| stamped(snapshot(db, &[b_at_a], &[]), false, Some(key));
+
+        // A live tunnel delivers.
+        let first = pair.b_sends(b"one");
+        let (at_a, _) = pair.carry_to_a(first);
+        assert_eq!(at_a, vec![b"one".to_vec()], "a live tunnel delivers");
+
+        // Two datagrams B has sent that A has not seen: transport data under the live session, and
+        // an initiation from a fresh B, as a stalled network would hold them.
+        let old_data = pair.b_sends(b"held");
+        assert_eq!(old_data.len(), 1);
+        pair.connect_b(ka.public);
+        let old_initiation = pair.b_sends(b"queued");
+        assert_eq!(old_initiation.len(), 1);
+
+        let down = stamped(snapshot(&db, &[], &[]), true, Some(ka.public));
+        snap(&mut pair.a, &mut kept, &mut withheld, &down);
+        assert!(!held(&pair.a, b_at_a));
+        for datagram in old_data.iter().chain(&old_initiation) {
+            let result = pair.a_tunnel_receives(datagram);
+            assert!(
+                tunnel_did_nothing(&result),
+                "withdrawn: no packet, session or reply"
+            );
+        }
+
+        // Recovered under a new key (the tunnel's step first, then the snapshot).
+        drop(pair.a.wireguard.set_private_key(next.private.clone()));
+        kept.routes = Some(Arc::new(a_routes));
+        snap(
+            &mut pair.a,
+            &mut kept,
+            &mut withheld,
+            &live(&db, next.public),
+        );
+        assert!(held(&pair.a, b_at_a) && routed(&pair.a, b_at_a));
+        for datagram in old_data.iter().chain(&old_initiation) {
+            let result = pair.a_tunnel_receives(datagram);
+            assert!(tunnel_did_nothing(&result), "the old key stays dead");
+        }
+
+        // An initiation to the recovered key is answered, and its packet delivered.
+        pair.connect_b(next.public);
+        let fresh = pair.b_sends(b"after");
+        let (at_a, _) = pair.carry_to_a(fresh);
+        assert_eq!(at_a, vec![b"after".to_vec()]);
+    }
+
+    /// An initiation queued across a withdrawal is not answered while withdrawn, and processed
+    /// after a recovery under the same key it is answered under the recovered authority, and the
+    /// packet B queued behind it is delivered.
+    #[test]
+    fn a_queued_initiation_is_answered_only_under_the_recovered_authority() {
+        let (ka, kb) = (ts_tunnel::NodeKeyPair::new(), ts_tunnel::NodeKeyPair::new());
+        let (mut kept, mut withheld) = (Withdrawal::default(), Withheld::default());
+        let mut db = PeerDb::default();
+        let (mut pair, a_routes) = tunnel_pair(&ka, &kb, &mut db);
+        let b_at_a = pair.b_at_a;
+
+        let queued = pair.b_sends(b"queued");
+        assert_eq!(queued.len(), 1);
+        let down = stamped(snapshot(&db, &[], &[]), true, Some(ka.public));
+        snap(&mut pair.a, &mut kept, &mut withheld, &down);
+        let result = pair.a_tunnel_receives(&queued[0]);
+        assert!(tunnel_did_nothing(&result), "no session while withdrawn");
+
+        kept.routes = Some(Arc::new(a_routes));
+        let up = stamped(snapshot(&db, &[b_at_a], &[]), false, Some(ka.public));
+        snap(&mut pair.a, &mut kept, &mut withheld, &up);
+        assert!(held(&pair.a, b_at_a) && routed(&pair.a, b_at_a));
+        let result = pair.a_tunnel_receives(&queued[0]);
+        assert!(!result.to_peers.is_empty(), "answered once recovered");
+        // B takes the answer, completes the session and sends what it queued; A delivers it.
+        let reply: Vec<_> = result.to_peers.into_values().flatten().collect();
+        let from_b = pair.b.process_inbound_from(Some(pair.a_at_b), reply);
+        let (at_a, _) = pair.carry_to_a(datagrams(from_b.to_peers));
+        assert_eq!(at_a, vec![b"queued".to_vec()]);
+    }
+
+    /// The per-peer handshake kind (Go `peerUsesHybridHandshakes`, `ipn/ipnlocal/node_backend.go`,
+    /// `peer.Cap() >= 152 && !peer.HasCap(nodecap.DisableHybridHandshakes)`), as the tunnel is
+    /// configured from a peer row.
+    ///
+    /// The mode is read off the wire: a fresh initiation is 1348 bytes hybrid and 148 classic. A
+    /// `self_cap` of `V152` is passed to the function under test by the tests themselves. The
+    /// production caller passes the declared version, which is below 152, so no peer is hybrid.
+    mod hybrid {
+        use std::time::{Duration, Instant};
+
+        use ts_control::NODE_ATTR_DISABLE_HYBRID_HANDSHAKES as SWITCH;
+
+        use super::*;
+
+        const V152: CapabilityVersion = CapabilityVersion::V152;
+        const HYBRID_INITIATION: usize = 1348;
+        const CLASSIC_INITIATION: usize = 148;
+
+        fn cap(version: u16) -> CapabilityVersion {
+            if version == 0 {
+                CapabilityVersion::ZERO
+            } else {
+                CapabilityVersion::new(version).expect("a defined version")
+            }
+        }
+
+        /// A peer row with `Cap` `version` (0 for "control sent none"), the switch in its `CapMap`
+        /// if `map_switch`, and in the legacy `Capabilities` list if `legacy_switch`.
+        fn row(version: u16, map_switch: bool, legacy_switch: bool) -> Node {
+            let mut n = node("p", "192.0.2.1/32", "2001:db8::1/128", false);
+            n.cap = cap(version);
+            if map_switch {
+                n.cap_map.insert(SWITCH.to_string(), Vec::new());
+            }
+            if legacy_switch {
+                n.extra.capabilities.push(SWITCH.to_string());
+            }
+            n
+        }
+
+        /// The initiation `ep` sends to a peer it has no session with.
+        fn first_initiation_len(ep: &mut ts_tunnel::Endpoint, id: ts_tunnel::PeerId) -> usize {
+            let mut sent = ep.send([(id, vec![PacketMut::from(&b"x"[..])])]).to_peers;
+            let packets = sent.remove(&id).expect("an initiation");
+            assert_eq!(packets.len(), 1);
+            packets[0].as_ref().len()
+        }
+
+        /// The kind of handshake a fresh tunnel starts toward `peer` after `apply_tunnel_peer`.
+        fn fresh_kind(self_cap: CapabilityVersion, peer: &Node) -> usize {
+            let mut peer = peer.clone();
+            peer.node_key = ts_tunnel::NodeKeyPair::new().public;
+            let mut wg = ts_tunnel::Endpoint::new(ts_tunnel::NodeKeyPair::new());
+            apply_tunnel_peer(&mut wg, PeerId(1), &peer, self_cap, None);
+            first_initiation_len(&mut wg, ts_tunnel::PeerId(1))
+        }
+
+        /// Go's predicate with this client's own declaration as a further term. `self_cap` is
+        /// what a Go peer reads about us, and a peer at 152 or later goes hybrid toward us then.
+        #[test]
+        fn predicate_truth_table() {
+            // (self_cap, peer Cap, switch in CapMap, switch only in the legacy list, hybrid)
+            let table: &[(u16, u16, bool, bool, bool)] = &[
+                // Cap below, at and above 152, and absent.
+                (152, 151, false, false, false),
+                (152, 152, false, false, true),
+                (152, 153, false, false, true),
+                (152, 160, false, false, true),
+                (152, 0, false, false, false),
+                // The switch on the peer's CapMap turns it off at and above 152.
+                (152, 152, true, false, false),
+                (152, 160, true, false, false),
+                (152, 151, true, false, false),
+                (152, 0, true, false, false),
+                // The legacy list is not read: Go's `HasCap` looks at `CapMap` only.
+                (152, 152, false, true, true),
+                (152, 160, false, true, true),
+                (152, 151, false, true, false),
+                (152, 152, true, true, false),
+                // Our own declaration is a term: below 152 nothing is hybrid.
+                (125, 152, false, false, false),
+                (125, 160, false, false, false),
+                (151, 152, false, false, false),
+                (151, 160, false, false, false),
+                (153, 152, false, false, true),
+                (160, 152, false, false, true),
+            ];
+            for &(own, theirs, map_switch, legacy_switch, expected) in table {
+                assert_eq!(
+                    peer_uses_hybrid_handshakes(cap(own), &row(theirs, map_switch, legacy_switch)),
+                    expected,
+                    "self {own}, peer Cap {theirs}, CapMap switch {map_switch}, legacy {legacy_switch}"
+                );
+            }
+        }
+
+        /// This build declares `CURRENT`, below 152, so the predicate is false for every peer and
+        /// the tunnel stays classic. The declaration change must replace this test.
+        #[test]
+        fn nothing_is_hybrid_at_the_declared_version() {
+            assert!(CapabilityVersion::CURRENT < V152);
+            for version in [0, 151, 152, 160] {
+                let mut peer = row(version, false, false);
+                peer.node_key = ts_tunnel::NodeKeyPair::new().public;
+                let mut db = PeerDb::default();
+                let id = db.upsert(&peer);
+                let mut dp = plane(&ts_tunnel::NodeKeyPair::new());
+                // Go through the production caller, including its choice of local version.
+                snap(
+                    &mut dp,
+                    &mut Withdrawal::default(),
+                    &mut Withheld::default(),
+                    &Arc::new(snapshot(&db, &[id], &[])),
+                );
+                assert_eq!(
+                    first_initiation_len(&mut dp.wireguard, ts_tunnel::PeerId(id.0)),
+                    CLASSIC_INITIATION
+                );
+            }
+        }
+
+        /// Two endpoints: `a` is configured from a row through `apply_peer_state`, as the
+        /// dataplane does, and `b` is configured by hand with the kind `b_hybrid`.
+        struct Pair {
+            a: ts_tunnel::Endpoint,
+            b: ts_tunnel::Endpoint,
+            db: PeerDb,
+            peer: Node,
+            self_cap: CapabilityVersion,
+            /// `b` as `a` knows it, and `a` as `b` knows it.
+            on_a: PeerId,
+            on_b: ts_tunnel::PeerId,
+            withheld: Withheld,
+        }
+
+        impl Pair {
+            fn new(self_cap: CapabilityVersion, mut peer: Node, b_hybrid: bool) -> Self {
+                let (a_keys, b_keys) =
+                    (ts_tunnel::NodeKeyPair::new(), ts_tunnel::NodeKeyPair::new());
+                peer.node_key = b_keys.public;
+                let on_b = ts_tunnel::PeerId(900);
+                let mut b = ts_tunnel::Endpoint::new(b_keys);
+                b.upsert_peer(
+                    on_b,
+                    ts_tunnel::PeerConfig {
+                        key: a_keys.public,
+                        psk: [0u8; 32].into(),
+                        persistent_keepalive_interval: None,
+                        hybrid: b_hybrid,
+                    },
+                );
+                let mut pair = Self {
+                    a: ts_tunnel::Endpoint::new(a_keys),
+                    b,
+                    db: PeerDb::default(),
+                    on_a: PeerId(0),
+                    peer,
+                    self_cap,
+                    on_b,
+                    withheld: Withheld::default(),
+                };
+                pair.publish();
+                pair
+            }
+
+            /// Upsert the current row and apply the snapshot, as the dataplane actor does.
+            fn publish(&mut self) {
+                self.on_a = self.db.upsert(&self.peer);
+                let state = snapshot(&self.db, &[self.on_a], &[]);
+                apply_peer_state(
+                    &mut self.a,
+                    &state,
+                    contested_rows(&state.peers),
+                    self.self_cap,
+                    None,
+                    &mut self.withheld,
+                    &crate::peer_tracker::local_now,
+                );
+            }
+
+            /// Control restates the row with `change` applied: same node, same key.
+            fn change_row(&mut self, change: impl FnOnce(&mut Node)) {
+                change(&mut self.peer);
+                self.publish();
+            }
+
+            fn a_id(&self) -> ts_tunnel::PeerId {
+                ts_tunnel::PeerId(self.on_a.0)
+            }
+
+            /// `a` sends `payload` and `b` delivers it, or not.
+            fn a_to_b(&mut self, payload: &[u8]) -> Vec<Vec<u8>> {
+                let id = self.a_id();
+                let mut sent = self.a.send([(id, vec![PacketMut::from(payload)])]).to_peers;
+                let mut delivered = self.b.recv(sent.remove(&id).unwrap_or_default()).to_local;
+                delivered
+                    .remove(&self.on_b)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|p| p.as_ref().to_vec())
+                    .collect()
+            }
+
+            /// Complete a handshake from `a`, whatever its kind, and check that data flows.
+            fn establish(&mut self) {
+                let (id, on_b) = (self.a_id(), self.on_b);
+                let mut sent = self
+                    .a
+                    .send([(id, vec![PacketMut::from(&b"first"[..])])])
+                    .to_peers;
+                let init = sent.remove(&id).expect("an initiation");
+                let mut reply = self.b.recv(init).to_peers;
+                let resp = reply.remove(&on_b).expect("b answers the initiation");
+                let mut data = self.a.recv(resp).to_peers;
+                let data = data.remove(&id).expect("a sends the queued data");
+                let mut delivered = self.b.recv(data).to_local;
+                assert!(delivered.remove(&on_b).is_some_and(|d| !d.is_empty()));
+            }
+
+            /// Check that the live session still carries data from `a` to `b`, then let `a`'s
+            /// new-handshake timer fire (it heard nothing back) and return the length of the
+            /// fresh initiation it sends.
+            fn session_kept_then_rekey_len(&mut self) -> usize {
+                let delivered = self.a_to_b(b"still up");
+                assert_eq!(delivered.len(), 1, "the session carries data");
+                assert!(delivered[0].starts_with(b"still up"));
+                let id = self.a_id();
+                let mut fired = self
+                    .a
+                    .dispatch_events(Instant::now() + Duration::from_secs(16))
+                    .to_peers;
+                let packets = fired.remove(&id).expect("a starts a new handshake");
+                assert_eq!(packets.len(), 1);
+                packets[0].as_ref().len()
+            }
+        }
+
+        /// A new row's kind follows Go's predicate: 152 and 160 hybrid (so neither `>` nor `==`
+        /// stands in for `>=`), 151 and an absent `Cap` classic.
+        #[test]
+        fn a_new_row_starts_the_handshake_its_cap_selects() {
+            for (version, expected) in [
+                (152, HYBRID_INITIATION),
+                (160, HYBRID_INITIATION),
+                (151, CLASSIC_INITIATION),
+                (0, CLASSIC_INITIATION),
+            ] {
+                assert_eq!(
+                    fresh_kind(V152, &row(version, false, false)),
+                    expected,
+                    "Cap {version}"
+                );
+            }
+        }
+
+        /// A peer whose row goes from 151 to 152 keeps its session. The next handshake is hybrid.
+        #[test]
+        fn a_flip_up_to_152_changes_only_the_next_handshake() {
+            let mut pair = Pair::new(V152, row(151, false, false), false);
+            pair.establish();
+            pair.change_row(|n| n.cap = V152);
+            assert_eq!(pair.session_kept_then_rekey_len(), HYBRID_INITIATION);
+        }
+
+        /// A peer whose row goes from 152 to 151 keeps its session. The next handshake is
+        /// classic.
+        #[test]
+        fn a_flip_down_to_151_changes_only_the_next_handshake() {
+            let mut pair = Pair::new(V152, row(152, false, false), true);
+            pair.establish();
+            pair.change_row(|n| n.cap = cap(151));
+            assert_eq!(pair.session_kept_then_rekey_len(), CLASSIC_INITIATION);
+        }
+
+        /// Adding the switch to a 152 row turns the next handshake classic, and removing it turns
+        /// it hybrid again. The key is the full URL, with a null (empty) value as on the wire.
+        #[test]
+        fn the_switch_flips_only_the_next_handshake_either_way() {
+            let mut pair = Pair::new(V152, row(152, false, false), true);
+            pair.establish();
+            pair.change_row(|n| {
+                n.cap_map.insert(SWITCH.to_string(), Vec::new());
+            });
+            assert_eq!(pair.session_kept_then_rekey_len(), CLASSIC_INITIATION);
+
+            let mut pair = Pair::new(V152, row(152, true, false), false);
+            pair.establish();
+            pair.change_row(|n| {
+                n.cap_map.remove(SWITCH);
+            });
+            assert_eq!(pair.session_kept_then_rekey_len(), HYBRID_INITIATION);
+        }
+
+        /// Classic throughout: the switch toggled on a 151 row, 151 to 152 together with the switch,
+        /// and a disabled 152 row going to a plain 151 row.
+        #[test]
+        fn the_switch_and_a_low_cap_keep_the_handshake_classic() {
+            let mut pair = Pair::new(V152, row(151, false, false), false);
+            pair.establish();
+            pair.change_row(|n| {
+                n.cap_map.insert(SWITCH.to_string(), Vec::new());
+            });
+            assert_eq!(pair.session_kept_then_rekey_len(), CLASSIC_INITIATION);
+
+            let mut pair = Pair::new(V152, row(151, false, false), false);
+            pair.establish();
+            pair.change_row(|n| {
+                n.cap = V152;
+                n.cap_map.insert(SWITCH.to_string(), Vec::new());
+            });
+            assert_eq!(pair.session_kept_then_rekey_len(), CLASSIC_INITIATION);
+
+            let mut pair = Pair::new(V152, row(152, true, false), false);
+            pair.establish();
+            pair.change_row(|n| {
+                n.cap = cap(151);
+                n.cap_map.remove(SWITCH);
+            });
+            assert_eq!(pair.session_kept_then_rekey_len(), CLASSIC_INITIATION);
+        }
+
+        /// Declaring below 152 keeps a 152 row classic, with a session or without. The change
+        /// that declares 152 replaces this with the 152 case.
+        #[test]
+        fn a_152_row_is_classic_while_we_declare_less() {
+            for own in [CapabilityVersion::CURRENT, cap(151)] {
+                assert_eq!(fresh_kind(own, &row(152, false, false)), CLASSIC_INITIATION);
+                let mut pair = Pair::new(own, row(152, false, false), false);
+                pair.establish();
+                pair.change_row(|n| n.cap = cap(160));
+                assert_eq!(pair.session_kept_then_rekey_len(), CLASSIC_INITIATION);
+            }
+        }
+
+        /// A DERP-only row (no underlay endpoints) and a direct row, both at 152, are both hybrid:
+        /// the kind does not depend on the path.
+        #[test]
+        fn derp_only_and_direct_rows_are_both_hybrid() {
+            let mut derp_only = row(152, false, false);
+            derp_only.underlay_addresses.clear();
+            derp_only.derp_region = Some(ts_derp::RegionId(std::num::NonZeroU32::new(1).unwrap()));
+            let mut direct = row(152, false, false);
+            direct.underlay_addresses = vec!["192.0.2.7:41641".parse().unwrap()];
+            direct.derp_region = None;
+            for peer in [derp_only, direct] {
+                assert_eq!(fresh_kind(V152, &peer), HYBRID_INITIATION);
+            }
+        }
+
+        /// With the function under test given 152 (and no production switch involved), a
+        /// hybrid session forms between two endpoints and data flows both ways.
+        #[test]
+        fn a_hybrid_session_forms_between_two_endpoints_at_152() {
+            let mut pair = Pair::new(V152, row(152, false, false), true);
+            let (id, on_b) = (pair.a_id(), pair.on_b);
+            let mut sent = pair
+                .a
+                .send([(id, vec![PacketMut::from(&b"ping"[..])])])
+                .to_peers;
+            let init = sent.remove(&id).expect("an initiation");
+            assert_eq!(init[0].as_ref().len(), HYBRID_INITIATION);
+            let mut reply = pair.b.recv(init).to_peers;
+            let resp = reply.remove(&on_b).expect("b answers");
+            assert_eq!(resp[0].as_ref().len(), 1196, "the hybrid response");
+            let established = pair.a.recv(resp);
+            assert_eq!(established.sessions_established, [id]);
+            let mut established = established.to_peers;
+            let data = established.remove(&id).expect("queued data");
+            let mut delivered = pair.b.recv(data).to_local;
+            assert!(
+                delivered.remove(&on_b).unwrap()[0]
+                    .as_ref()
+                    .starts_with(b"ping")
+            );
+            // And back.
+            let mut back = pair
+                .b
+                .send([(on_b, vec![PacketMut::from(&b"pong"[..])])])
+                .to_peers;
+            let mut delivered = pair.a.recv(back.remove(&on_b).unwrap()).to_local;
+            assert!(
+                delivered.remove(&id).unwrap()[0]
+                    .as_ref()
+                    .starts_with(b"pong")
+            );
+        }
+
+        /// One side hybrid and the other classic is dropped, in both orientations: no response and
+        /// no session, whichever side initiates.
+        #[test]
+        fn a_mismatch_is_dropped() {
+            // `a` hybrid (152 row), `b` classic.
+            let mut pair = Pair::new(V152, row(152, false, false), false);
+            let id = pair.a_id();
+            let mut sent = pair
+                .a
+                .send([(id, vec![PacketMut::from(&b"x"[..])])])
+                .to_peers;
+            let init = sent.remove(&id).expect("an initiation");
+            assert_eq!(init[0].as_ref().len(), HYBRID_INITIATION);
+            let reply = pair.b.recv(init);
+            assert!(reply.to_peers.is_empty() && reply.sessions_established.is_empty());
+
+            // `a` classic (151 row), `b` hybrid.
+            let mut pair = Pair::new(V152, row(151, false, false), true);
+            let (id, on_b) = (pair.a_id(), pair.on_b);
+            let mut sent = pair
+                .a
+                .send([(id, vec![PacketMut::from(&b"x"[..])])])
+                .to_peers;
+            let init = sent.remove(&id).expect("an initiation");
+            assert_eq!(init[0].as_ref().len(), CLASSIC_INITIATION);
+            let reply = pair.b.recv(init);
+            assert!(reply.to_peers.is_empty() && reply.sessions_established.is_empty());
+
+            // `b` initiates in its own mode toward an `a` that is classic: `a` drops it too.
+            let mut sent = pair
+                .b
+                .send([(on_b, vec![PacketMut::from(&b"y"[..])])])
+                .to_peers;
+            let init = sent.remove(&on_b).expect("an initiation");
+            assert_eq!(init[0].as_ref().len(), HYBRID_INITIATION);
+            let reply = pair.a.recv(init);
+            assert!(reply.to_peers.is_empty() && reply.sessions_established.is_empty());
+        }
     }
 }

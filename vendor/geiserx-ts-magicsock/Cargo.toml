@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.94.1"
 name = "geiserx_ts_magicsock"
-version = "0.63.0"
+version = "0.68.0"
 build = false
 autolib = false
 autobins = false
@@ -58,7 +58,7 @@ version = "2"
 default-features = false
 
 [dependencies.tokio]
-version = "1"
+version = "1.53.3"
 features = [
     "rt-multi-thread",
     "macros",
@@ -76,27 +76,31 @@ features = ["attributes"]
 default-features = false
 
 [dependencies.ts_capabilityversion]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_capabilityversion"
 
 [dependencies.ts_disco_protocol]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_disco_protocol"
 
 [dependencies.ts_keys]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_keys"
 
 [dependencies.ts_metrics]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_metrics"
 
+[dependencies.ts_netns]
+version = "0.68.0"
+package = "geiserx_ts_netns"
+
 [dependencies.ts_packet]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_packet"
 
 [dependencies.ts_transport]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_transport"
 
 [dependencies.zerocopy]
@@ -107,7 +111,7 @@ features = [
 ]
 
 [dev-dependencies.tokio]
-version = "1"
+version = "1.53.3"
 features = [
     "rt-multi-thread",
     "macros",

@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.94.1"
 name = "geiserx_ts_runtime"
-version = "0.63.0"
+version = "0.68.0"
 build = false
 autolib = false
 autobins = false
@@ -62,6 +62,7 @@ version = "1"
 
 [dependencies.chrono]
 version = "0.4"
+features = ["serde"]
 default-features = false
 
 [dependencies.etherparse]
@@ -88,6 +89,16 @@ version = "0.4"
 [dependencies.rand]
 version = "0.10"
 
+[dependencies.serde]
+version = "1"
+features = ["derive"]
+
+[dependencies.serde_json]
+version = "1"
+
+[dependencies.sha2]
+version = "0.10"
+
 [dependencies.smallvec]
 version = "1.15"
 
@@ -96,7 +107,7 @@ version = "2"
 default-features = false
 
 [dependencies.tokio]
-version = "1"
+version = "1.53.3"
 features = [
     "rt-multi-thread",
     "macros",
@@ -113,101 +124,109 @@ features = ["attributes"]
 default-features = false
 
 [dependencies.ts_bart]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_bart"
 
 [dependencies.ts_bart_packetfilter]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_bart_packetfilter"
 
 [dependencies.ts_capabilityversion]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_capabilityversion"
 
 [dependencies.ts_control]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_control"
 
 [dependencies.ts_dataplane]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_dataplane"
 
 [dependencies.ts_derp]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_derp"
 
 [dependencies.ts_dns_wire]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_dns_wire"
 
 [dependencies.ts_forwarder]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_forwarder"
 
 [dependencies.ts_host_net]
-version = "0.63.0"
+version = "0.68.0"
 optional = true
 package = "geiserx_ts_host_net"
 
 [dependencies.ts_keys]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_keys"
 
 [dependencies.ts_magicsock]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_magicsock"
 
+[dependencies.ts_metrics]
+version = "0.68.0"
+package = "geiserx_ts_metrics"
+
 [dependencies.ts_netcheck]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_netcheck"
 
 [dependencies.ts_netmon]
-version = "0.63.0"
+version = "0.68.0"
 optional = true
 package = "geiserx_ts_netmon"
 
+[dependencies.ts_netns]
+version = "0.68.0"
+package = "geiserx_ts_netns"
+
 [dependencies.ts_netstack_smoltcp]
-version = "0.63.0"
+version = "0.68.0"
 features = ["tokio"]
 package = "geiserx_ts_netstack_smoltcp"
 
 [dependencies.ts_overlay_router]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_overlay_router"
 
 [dependencies.ts_packet]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_packet"
 
 [dependencies.ts_packetfilter]
-version = "0.63.0"
+version = "0.68.0"
 features = ["checking-filter"]
 package = "geiserx_ts_packetfilter"
 
 [dependencies.ts_packetfilter_state]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_packetfilter_state"
 
 [dependencies.ts_portmapper]
-version = "0.63.0"
+version = "0.68.0"
 optional = true
 package = "geiserx_ts_portmapper"
 
 [dependencies.ts_tka]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_tka"
 
 [dependencies.ts_transport]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_transport"
 
 [dependencies.ts_transport_tun]
-version = "0.63.0"
+version = "0.68.0"
 optional = true
 package = "geiserx_ts_transport_tun"
 
 [dependencies.ts_tunnel]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_tunnel"
 
 [dependencies.url]
@@ -223,11 +242,8 @@ version = "0.14"
 [dev-dependencies.proptest]
 version = "1.11"
 
-[dev-dependencies.serde_json]
-version = "1"
-
 [dev-dependencies.tokio]
-version = "1"
+version = "1.53.3"
 features = [
     "rt-multi-thread",
     "macros",
@@ -235,17 +251,22 @@ features = [
 ]
 default-features = false
 
+[dev-dependencies.ts_control]
+version = "0.68.0"
+features = ["test-util"]
+package = "geiserx_ts_control"
+
 [dev-dependencies.ts_control_serde]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_control_serde"
 
 [dev-dependencies.ts_magicsock]
-version = "0.63.0"
+version = "0.68.0"
 features = ["test-util"]
 package = "geiserx_ts_magicsock"
 
 [dev-dependencies.ts_portmapper]
-version = "0.63.0"
+version = "0.68.0"
 features = ["test-harness"]
 package = "geiserx_ts_portmapper"
 

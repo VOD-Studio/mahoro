@@ -27,6 +27,11 @@ pub enum RegistrationError {
     #[error("node registration rate limited; will retry after {:?}", .0.retry_after)]
     RateLimited(crate::RateLimitError),
 
+    /// Control returned HTTP 410 Gone for a follow-up authorization URL (consumed or expired).
+    /// The caller clears only the follow-up URL and retries with the same trial key.
+    #[error("follow-up authorization URL is gone (HTTP 410)")]
+    FollowupGone,
+
     #[error("Network error")]
     NetworkError,
 
@@ -46,6 +51,8 @@ pub enum InternalErrorKind {
     SerDe,
     Utf8,
     Http,
+    NodeKeyExpired,
+    Tka,
 }
 
 impl fmt::Display for InternalErrorKind {
@@ -55,6 +62,8 @@ impl fmt::Display for InternalErrorKind {
             InternalErrorKind::SerDe => write!(f, "serialization/deserialization error"),
             InternalErrorKind::Utf8 => write!(f, "invalid UTF8"),
             InternalErrorKind::Http => write!(f, "unsuccessful HTTP request or upgrade"),
+            InternalErrorKind::NodeKeyExpired => write!(f, "node key expired"),
+            InternalErrorKind::Tka => write!(f, "tailnet-lock signature error"),
         }
     }
 }
@@ -107,6 +116,10 @@ impl From<RegistrationError> for crate::Error {
             RegistrationError::MachineNotAuthorized(None) => crate::Error::NeedsMachineAuth,
             RegistrationError::Rejected(msg) => crate::Error::Registration(msg),
             RegistrationError::RateLimited(rle) => crate::Error::RateLimited(rle),
+            RegistrationError::FollowupGone => crate::Error::Internal(
+                crate::InternalErrorKind::Http,
+                crate::Operation::Registration,
+            ),
             RegistrationError::Internal(k) => {
                 crate::Error::Internal(k.into(), crate::Operation::Registration)
             }
@@ -124,6 +137,8 @@ impl From<InternalErrorKind> for crate::InternalErrorKind {
             InternalErrorKind::SerDe => crate::InternalErrorKind::SerDe,
             InternalErrorKind::Utf8 => crate::InternalErrorKind::Utf8,
             InternalErrorKind::Http => crate::InternalErrorKind::Http,
+            InternalErrorKind::NodeKeyExpired => crate::InternalErrorKind::NodeKeyExpired,
+            InternalErrorKind::Tka => crate::InternalErrorKind::MessageFormat,
         }
     }
 }
@@ -135,18 +150,55 @@ fn classify_register_response(
     control: &Url,
     resp: &RegisterResponse,
 ) -> Result<(), RegistrationError> {
+    if !resp.machine_authorized && !resp.auth_url.is_empty() {
+        let url = crate::browser_url::parse_browser_url(control, resp.auth_url.as_ref())
+            .ok_or_else(|| RegistrationError::Rejected("invalid authorization URL".into()))?;
+        return Err(RegistrationError::MachineNotAuthorized(Some(url)));
+    }
+    if !resp.error.is_empty() {
+        return Err(RegistrationError::Rejected("registration denied".into()));
+    }
     if !resp.machine_authorized {
-        if !resp.auth_url.is_empty() {
-            let url = crate::browser_url::parse_browser_url(control, resp.auth_url.as_ref())
-                .ok_or_else(|| RegistrationError::Rejected("invalid authorization URL".into()))?;
-            return Err(RegistrationError::MachineNotAuthorized(Some(url)));
-        }
-        if !resp.error.is_empty() {
-            return Err(RegistrationError::Rejected("registration denied".into()));
-        }
         return Err(RegistrationError::MachineNotAuthorized(None));
     }
     Ok(())
+}
+
+/// What control answered to a submitted login's registration, in Go's order of precedence
+/// (`direct.go:857-899`). An `Error` is [`RegistrationError::Rejected`], not an answer.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum LoginAnswer {
+    /// Control wants the node-key signature re-signed for the new key (a non-empty
+    /// `NodeKeySignature`; empty or null is none).
+    Demand,
+    /// `NodeKeyExpired`: the key sent is no good.
+    Expired,
+    /// An interactive login is pending at this URL, authorized or not.
+    Url(Url),
+    /// Control answered with no error, demand, expiry or URL.
+    Commit { authorized: bool },
+}
+
+/// Classify a submitted login's response (Go `doLogin`, `direct.go:857-899`): an `Error`, then a
+/// signature demand, then `NodeKeyExpired`, then an `AuthURL`, else a commit.
+fn classify_login(control: &Url, resp: &RegisterResponse) -> Result<LoginAnswer, RegistrationError> {
+    if !resp.error.is_empty() {
+        return Err(RegistrationError::Rejected("registration denied".into()));
+    }
+    if resp.node_key_signature.is_some_and(|sig| !sig.is_empty()) {
+        return Ok(LoginAnswer::Demand);
+    }
+    if resp.node_key_expired {
+        return Ok(LoginAnswer::Expired);
+    }
+    if !resp.auth_url.is_empty() {
+        let url = crate::browser_url::parse_browser_url(control, resp.auth_url.as_ref())
+            .ok_or_else(|| RegistrationError::Rejected("invalid authorization URL".into()))?;
+        return Ok(LoginAnswer::Url(url));
+    }
+    Ok(LoginAnswer::Commit {
+        authorized: resp.machine_authorized,
+    })
 }
 
 /// The Hostinfo of a register request. The routes and hostname are the node's current ones from
@@ -187,13 +239,12 @@ pub(super) fn register_hostinfo<'a>(
         // capver-113 Funnel "wire me up server-side" signal. IngressEnabled stays false:
         // listen_funnel is fail-closed in this fork, so no Funnel endpoint ever goes live.
         wire_ingress: config.wire_ingress,
-        // App-connector advertise (Go `Prefs.AppConnector.Advertise` ->
-        // `hi.AppConnector.Set(advertise)`, called UNCONDITIONALLY): always send the key —
-        // `true` -> `AppConnector:true`, `false` (default) -> `AppConnector:false` (Go's `.Set(false)`
-        // is a non-empty `opt.Bool` that marshals to `false`, NOT omitted). `Some(value)` here so a
-        // default node's wire bytes match Go's; omitting it would be a not-tailscaled tell.
-        // Advertise the capability bool only; the data path is separate.
-        app_connector: Some(config.advertise_app_connector),
+        // Go `ipn/ipnlocal/local.go:3303,6305` sets `Hostinfo.AppConnector` from the live
+        // connector (`b.appConnector != nil`). This engine has no app connector (classic or
+        // conn25), so register never advertises `true` and always sends explicit `false` (Go's
+        // `.Set(false)` is a non-empty `opt.Bool` that marshals to `AppConnector:false`, not
+        // omitted). `Config::validate` rejects `advertise_app_connector = true` before connecting.
+        app_connector: Some(false),
         // Auto-update-apply advertise (Go `Prefs.AutoUpdate.Apply` -> `hi.AllowsUpdate`): the node
         // accepts admin-console remote update triggers. This fork runs no updater; advertise only.
         allows_update: config.auto_update_apply == Some(true),
@@ -221,6 +272,58 @@ pub async fn register(
     node_key_signature: &[u8],
     http2_conn: &Http2<BytesBody>,
 ) -> Result<(), RegistrationError> {
+    register_with(
+        config,
+        carried,
+        control_url,
+        auth_key,
+        followup,
+        node_keystate,
+        node_key_signature,
+        http2_conn,
+        classify_register_response,
+    )
+    .await
+}
+
+/// [`register`] for a submitted login: the answer is classified in Go's order, so the caller can
+/// tell a pending URL, an expiry and a signature demand from a commit.
+pub(super) async fn register_login(
+    config: &crate::Config,
+    carried: &CarriedNodeState,
+    control_url: &Url,
+    auth_key: Option<&str>,
+    followup: Option<&Url>,
+    node_keystate: &ts_keys::NodeState,
+    http2_conn: &Http2<BytesBody>,
+) -> Result<LoginAnswer, RegistrationError> {
+    register_with(
+        config,
+        carried,
+        control_url,
+        auth_key,
+        followup,
+        node_keystate,
+        &[],
+        http2_conn,
+        classify_login,
+    )
+    .await
+}
+
+#[tracing::instrument(skip_all)]
+#[allow(clippy::too_many_arguments)]
+async fn register_with<T>(
+    config: &crate::Config,
+    carried: &CarriedNodeState,
+    control_url: &Url,
+    auth_key: Option<&str>,
+    followup: Option<&Url>,
+    node_keystate: &ts_keys::NodeState,
+    node_key_signature: &[u8],
+    http2_conn: &Http2<BytesBody>,
+    classify: impl FnOnce(&Url, &RegisterResponse) -> Result<T, RegistrationError>,
+) -> Result<T, RegistrationError> {
     let node_public_key = node_keystate.node_keys.public;
     let network_lock_public_key = node_keystate.network_lock_keys.public;
 
@@ -240,18 +343,69 @@ pub async fn register(
     let host = crate::hostinfo::HostInfoData::detect();
     let client_name = config.format_client_name();
 
+    // Unwrap a Tailnet Lock pre-signed auth key (`<key>--TL<sig>-<priv>`, Go `doLogin`,
+    // `control/controlclient/direct.go:650,742-754,782-786`). Where Go `tka.DecodeWrappedAuthkey`
+    // gives up (no delimiter, bad base64, bad signature; `tka/sig.go:473-494`) we log and send the
+    // original auth key as-is, as Go does. A private key Go would fail to sign with (it panics in
+    // `ed25519.Sign`) is refused here, before anything reaches control.
+    let (effective_auth_key, wrapped) = match auth_key {
+        Some(raw) => match ts_tka::decode_wrapped_authkey(raw) {
+            Ok(Some(wrapped)) => (
+                (!wrapped.auth_key.is_empty()).then_some(wrapped.auth_key),
+                Some(wrapped),
+            ),
+            Ok(None) => (Some(raw), None),
+            Err(error) if error.falls_back_to_raw() => {
+                tracing::warn!(
+                    %error,
+                    "decoding wrapped auth-key failed; sending auth key unchanged"
+                );
+                (Some(raw), None)
+            }
+            Err(error) => {
+                tracing::error!(%error, "wrapped auth-key carries an unusable credential key");
+                return Err(RegistrationError::Internal(InternalErrorKind::Tka));
+            }
+        },
+        None => (None, None),
+    };
+
+    // An explicit re-signed `node_key_signature` takes precedence over a wrapped auth-key
+    // credential, matching Go `direct.go:742-754` (`if !oldNodeKey && OldNodeKeySignature ... else
+    // if isWrapped`).
+    let credential_sig;
+    let effective_nks: &[u8] = if !node_key_signature.is_empty() {
+        node_key_signature
+    } else if let Some(wrapped) = wrapped {
+        credential_sig = ts_tka::sign_by_credential(
+            &wrapped.signing_key,
+            &wrapped.sig,
+            &node_public_key.to_bytes(),
+        )
+        .map_err(|error| {
+            tracing::error!(
+                %error,
+                "signing node key with wrapped auth-key credential failed"
+            );
+            RegistrationError::Internal(InternalErrorKind::Tka)
+        })?;
+        &credential_sig
+    } else {
+        &[]
+    };
+
     let register_req = RegisterRequest {
         version: CapabilityVersion::CURRENT,
         node_key: node_public_key,
         old_node_key: node_keystate.old_node_key,
         hostinfo: register_hostinfo(config, carried, &client_name, &host, &services_hash),
         nl_key: Some(network_lock_public_key),
-        auth: auth_key.map(RegisterAuth::from),
+        auth: effective_auth_key.map(RegisterAuth::from),
         // When set, control long-polls this registration until the AuthURL is visited, instead of
         // returning a fresh AuthURL each call. This is what makes an interactive login URL stable.
         followup: followup.cloned(),
         ephemeral: config.ephemeral,
-        node_key_signature,
+        node_key_signature: effective_nks,
         ..Default::default()
     };
 
@@ -284,6 +438,13 @@ pub async fn register(
     }
 
     if !status.is_success() {
+        if followup.is_some() && status.as_u16() == 410 {
+            tracing::info!(
+                %status,
+                "follow-up auth path gone (approved or expired); clearing URL to retry"
+            );
+            return Err(RegistrationError::FollowupGone);
+        }
         tracing::error!(%status, "registration failed");
 
         return Err(RegistrationError::Internal(InternalErrorKind::Http));
@@ -296,7 +457,7 @@ pub async fn register(
 
     let register_resp: RegisterResponse = serde_json::from_str(body)?;
 
-    classify_register_response(control_url, &register_resp)
+    classify(control_url, &register_resp)
 }
 
 /// `old_signature` re-signed for `keys`' node key with its tailnet-lock key (Go `tka.ResignNKS`, as
@@ -682,6 +843,81 @@ mod tests {
         }
     }
 
+    /// Go v1.106.0 returns Error before considering any other response field
+    /// (control/controlclient/direct.go:857-859).
+    #[test]
+    fn registration_error_does_not_override_a_valid_interactive_challenge() {
+        let go = GoResign::load();
+        let reason = "  rejected \"node\"\n";
+        for field in ["plain_response", "resign_response"] {
+            let mut wire: serde_json::Value = serde_json::from_str(go.text(field)).unwrap();
+            wire["Error"] = reason.into();
+            for authorized in [false, true] {
+                wire["MachineAuthorized"] = authorized.into();
+                for expired in [false, true] {
+                    wire["NodeKeyExpired"] = expired.into();
+                    for url in ["", "https://login.example.com/a/abc123", "bad url"] {
+                        wire["AuthURL"] = url.into();
+                        let body = wire.to_string();
+                        let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
+                        let control = Url::parse("https://login.example.com").unwrap();
+                        let result = classify_register_response(&control, &resp);
+                        if !authorized && url.starts_with("https:") {
+                            assert_eq!(result, Err(RegistrationError::MachineNotAuthorized(Some(url.parse().unwrap()))));
+                        } else {
+                            assert!(matches!(&result, Err(RegistrationError::Rejected(msg)) if !msg.contains(reason)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn registration_error_stops_after_one_post() {
+        use crate::tokio::fake_control::{FakeControl, Rejection, connect_with};
+
+        let control = FakeControl {
+            reject: Some(std::sync::Arc::new(|_, _| {
+                Some(Rejection {
+                    status: 200,
+                    retry_after: None,
+                    body: r#"{
+                        "User":{"ID":1}, "Login":{"ID":2,"Provider":"","LoginName":""},
+                        "MachineAuthorized":true, "AuthURL":"bad url", "Error":" ",
+                        "NodeKeyExpired":true, "NodeKeySignature":"AQ=="
+                    }"#,
+                })
+            })),
+            ..Default::default()
+        };
+        let (client, mut received) = connect_with(control).await;
+        let result = register(
+            &crate::Config::default(),
+            &CarriedNodeState::default(),
+            &"https://control.example.com/".parse().unwrap(),
+            None,
+            None,
+            &ts_keys::NodeState::generate(),
+            &[],
+            &client,
+        )
+        .await;
+        assert_eq!(result, Err(RegistrationError::Rejected("registration denied".to_owned())));
+        assert_eq!(received.try_recv().unwrap().0, "/machine/register");
+        assert!(received.is_empty());
+    }
+
+    #[test]
+    fn malformed_auth_url_without_error_is_rejected_when_unauthorized() {
+        let body = register_response_json(false, "bad url", "");
+        let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            classify_register_response(&"https://login.example".parse().unwrap(), &resp),
+            Err(RegistrationError::Rejected("invalid authorization URL".into()))
+        );
+    }
+
     /// A not-authorized response with neither an auth URL nor an `Error` falls back to
     /// `MachineNotAuthorized(None)`.
     #[test]
@@ -694,8 +930,7 @@ mod tests {
         assert_eq!(err, RegistrationError::MachineNotAuthorized(None));
     }
 
-    /// A not-authorized response with a non-empty `AuthURL` means interactive auth is pending and
-    /// yields `MachineNotAuthorized(Some(url))` (the auth URL takes precedence).
+    /// Without an `Error`, an unauthorized response with an `AuthURL` requests interactive login.
     #[test]
     fn rejection_with_auth_url_yields_machine_not_authorized_some() {
         let body = register_response_json(false, "https://login.example.com/a/abc123", "");
@@ -711,7 +946,7 @@ mod tests {
         );
     }
 
-    /// An authorized response classifies as success.
+    /// An authorized response with no error classifies as success.
     #[test]
     fn authorized_response_is_ok() {
         let body = register_response_json(true, "", "");
@@ -751,7 +986,7 @@ mod tests {
     }
 
     /// Regression: a hard `Rejected(msg)` (bad/expired/unknown key — what `classify_register_response`
-    /// returns for not-authorized WITH an error reason) maps to `crate::Error::Registration(msg)`,
+    /// returns for any nonempty `Error`) maps to `crate::Error::Registration(msg)`,
     /// which is DISTINCT from the transient `NeedsMachineAuth`. The runner routes `Registration` to
     /// its terminal `Failed` arm, so a genuine auth failure still terminates — tsr-dvu must NOT turn
     /// real rejections into infinite polls.
@@ -762,6 +997,357 @@ mod tests {
         assert!(
             !matches!(err, crate::Error::NeedsMachineAuth),
             "a hard rejection must NOT be the transient await-approval variant"
+        );
+    }
+    /// A response with the given fields, as control writes it.
+    fn response(
+        error: &str,
+        signature: Option<&str>,
+        expired: bool,
+        auth_url: &str,
+        authorized: bool,
+    ) -> String {
+        serde_json::json!({
+            "User": {"ID": 1},
+            "Login": {"ID": 2, "Provider": "", "LoginName": ""},
+            "NodeKeyExpired": expired,
+            "MachineAuthorized": authorized,
+            "AuthURL": auth_url,
+            "NodeKeySignature": signature,
+            "Error": error,
+        })
+        .to_string()
+    }
+
+    /// Go's order for a submitted login (`direct.go:857-899`): an `Error` first, then a signature
+    /// demand, then `NodeKeyExpired`, then a URL (authorized or not), else a commit; an empty or
+    /// null signature is none, and an unparsable URL is an error whatever `MachineAuthorized` says.
+    /// Every combination of the fields, against an independent statement of the order.
+    #[test]
+    fn classify_login_follows_gos_order() {
+        let url = "https://login.example/a";
+        for mask in 0..8u32 {
+            let (error, expired, authorized) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+            for sig in [None, Some(""), Some("c2ln")] {
+                for (url_name, auth_url) in
+                    [("none", ""), ("valid", url), ("malformed", "http://[bad")]
+                {
+                    let body = response(
+                        if error { "bad" } else { "" },
+                        sig,
+                        expired,
+                        auth_url,
+                        authorized,
+                    );
+                    let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
+                    let want = if error {
+                        Err(RegistrationError::Rejected("registration denied".into()))
+                    } else if sig == Some("c2ln") {
+                        Ok(LoginAnswer::Demand)
+                    } else if expired {
+                        Ok(LoginAnswer::Expired)
+                    } else if url_name == "valid" {
+                        Ok(LoginAnswer::Url(url.parse().unwrap()))
+                    } else if url_name == "malformed" {
+                        Err(RegistrationError::Rejected("invalid authorization URL".into()))
+                    } else {
+                        Ok(LoginAnswer::Commit { authorized })
+                    };
+                    assert_eq!(
+                        classify_login(&url.parse().unwrap(), &resp),
+                        want,
+                        "error={error} sig={sig:?} expired={expired} url={url_name} \
+                         authorized={authorized}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The old classifier keeps its matrix: it ignores `NodeKeyExpired` and a signature, polls on
+    /// any authorized answer without an `Error`, and reads the URL only when unauthorized.
+    #[test]
+    fn classify_register_response_ignores_expiry_and_signature() {
+        let body = response("", Some("c2ln"), true, "https://login.example/a", true);
+        let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(classify_register_response(&"https://login.example".parse().unwrap(), &resp), Ok(()));
+        let body = response("", None, true, "https://login.example/a", false);
+        let resp: RegisterResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            classify_register_response(&"https://login.example".parse().unwrap(), &resp),
+            Err(RegistrationError::MachineNotAuthorized(Some(
+                "https://login.example/a".parse().unwrap()
+            )))
+        );
+    }
+
+    /// Literal wrapped auth key from Go `tka/sig_test.go:479`.
+    const GO_WRAPPED_AUTH_KEY: &str = "tskey-auth-k7UagY1CNTRL-ZZZZZ--TLpAEDA1ggnXuw4/fWnNWUwcoOjLemhOvml1juMl5lhLmY5sBUsj8EWEAfL2gdeD9g8VDw5tgcxCiHGlEb67BgU2DlFzZApi4LheLJraA+pYjTGChVhpZz1iyiBPD+U2qxDQAbM3+WFY0EBlggxmVqG53Hu0Rg+KmHJFMlUhfgzo+AQP6+Kk9GzvJJOs4-k36RdoSFqaoARfQo0UncHAV0t3YTqrkD5r/z2jTrE43GZWobnce7RGD4qYckUyVSF+DOj4BA/r4qT0bO8kk6zg";
+
+    /// Go `tka/sig_test.go:479` wrapped pre-auth key vector: `register()` must strip the `--TL...`
+    /// suffix from `Auth.AuthKey` before sending it to control and attach a `NodeKeySignature`
+    /// signed by the embedded credential key that verifies under a Tailnet Lock authority trusting
+    /// the credential's signing key (Go `control/controlclient/direct.go:650,746-754,771,782-786`).
+    #[tokio::test]
+    async fn register_unwraps_presigned_auth_key_and_signs_node_key() {
+        use crate::tokio::fake_control::{FakeControl, connect_loopback_with};
+
+        let node_keys = ts_keys::NodeState::generate();
+        let mut received = {
+            let (h2_client, received) = connect_loopback_with(FakeControl::default()).await;
+            let config = crate::Config::default();
+            let control_url: Url = "http://127.0.0.1/".parse().unwrap();
+
+            register(
+                &config,
+                &CarriedNodeState::default(),
+                &control_url,
+                Some(GO_WRAPPED_AUTH_KEY),
+                None,
+                &node_keys,
+                &[],
+                &h2_client,
+            )
+            .await
+            .unwrap();
+            received
+        };
+
+        let (path, req_json, _) = received.try_recv().expect("register request recorded");
+        assert_eq!(path, "/machine/register");
+        assert_eq!(
+            req_json["Auth"]["AuthKey"].as_str(),
+            Some("tskey-auth-k7UagY1CNTRL-ZZZZZ"),
+            "wrapped --TL suffix must be stripped before sending to control"
+        );
+
+        let pc_json = serde_json::json!({
+            "NodeID": 1,
+            "KeySignature": req_json["NodeKeySignature"]
+        })
+        .to_string();
+        let wire_sig = serde_json::from_str::<ts_control_serde::PeerChange<'_>>(&pc_json)
+            .expect("NodeKeySignature must be base64 bytes on the wire")
+            .key_signature
+            .expect("NodeKeySignature must be present");
+        let wrapped = ts_tka::decode_wrapped_authkey(GO_WRAPPED_AUTH_KEY)
+            .unwrap()
+            .unwrap();
+        let auth = ts_tka::Authority::from_state(
+            ts_tka::AumHash([0u8; 32]),
+            ts_tka::State {
+                keys: vec![ts_tka::Key {
+                    kind: ts_tka::KeyKind::Ed25519,
+                    votes: 2,
+                    public: wrapped.sig.key_id,
+                }],
+            },
+        );
+        auth.node_key_authorized(&node_keys.node_keys.public.to_bytes(), &wire_sig)
+            .expect("wire NodeKeySignature must authorize this node under TKA");
+    }
+
+    /// Go `control/controlclient/direct.go:650,742-754,782-786`: when the caller supplies an
+    /// explicit re-signed `node_key_signature`, it takes precedence over signing with the wrapped
+    /// auth key's credential, while the `--TL...` suffix is still stripped from `Auth.AuthKey`.
+    #[tokio::test]
+    async fn register_explicit_nks_overrides_wrapped_auth_key_but_still_unwraps() {
+        use crate::tokio::fake_control::{FakeControl, connect_loopback_with};
+
+        let explicit_nks = [0xDEu8, 0xAD, 0xBE, 0xEF];
+        let mut received = {
+            let (h2_client, received) = connect_loopback_with(FakeControl::default()).await;
+            let config = crate::Config::default();
+            let node_keys = ts_keys::NodeState::generate();
+            let control_url: Url = "http://127.0.0.1/".parse().unwrap();
+
+            register(
+                &config,
+                &CarriedNodeState::default(),
+                &control_url,
+                Some(GO_WRAPPED_AUTH_KEY),
+                None,
+                &node_keys,
+                &explicit_nks,
+                &h2_client,
+            )
+            .await
+            .unwrap();
+            received
+        };
+
+        let (_, req_json, _) = received.try_recv().expect("register request recorded");
+        assert_eq!(
+            req_json["Auth"]["AuthKey"].as_str(),
+            Some("tskey-auth-k7UagY1CNTRL-ZZZZZ")
+        );
+        let pc_json = serde_json::json!({
+            "NodeID": 1,
+            "KeySignature": req_json["NodeKeySignature"]
+        })
+        .to_string();
+        let wire_sig = serde_json::from_str::<ts_control_serde::PeerChange<'_>>(&pc_json)
+            .unwrap()
+            .key_signature
+            .unwrap();
+        assert_eq!(wire_sig.as_slice(), explicit_nks.as_slice());
+    }
+
+    /// Go `tka/sig.go:473-494`: a malformed `--TL` suffix logs and falls back to sending the
+    /// original auth key unchanged with no `NodeKeySignature`.
+    #[tokio::test]
+    async fn register_malformed_wrapped_auth_key_falls_back_to_raw() {
+        use crate::tokio::fake_control::{FakeControl, connect_loopback_with};
+
+        const MALFORMED: &str = "tskey-auth-k7UagY1CNTRL-ZZZZZ--TLnodelimiter";
+
+        let mut received = {
+            let (h2_client, received) = connect_loopback_with(FakeControl::default()).await;
+            let config = crate::Config::default();
+            let node_keys = ts_keys::NodeState::generate();
+            let control_url: Url = "http://127.0.0.1/".parse().unwrap();
+
+            register(
+                &config,
+                &CarriedNodeState::default(),
+                &control_url,
+                Some(MALFORMED),
+                None,
+                &node_keys,
+                &[],
+                &h2_client,
+            )
+            .await
+            .unwrap();
+            received
+        };
+
+        let (_, req_json, _) = received.try_recv().expect("register request recorded");
+        assert_eq!(req_json["Auth"]["AuthKey"].as_str(), Some(MALFORMED));
+        assert!(
+            req_json.get("NodeKeySignature").is_none(),
+            "malformed wrapped key must not attach NodeKeySignature: {req_json}"
+        );
+    }
+
+    /// A wrapped key whose private half Go could not sign with (Go panics in `ed25519.Sign` on a
+    /// short key, `tka/sig.go:458`) is refused locally: nothing is sent, so the suffix that holds
+    /// the credential's private key never reaches control.
+    #[tokio::test]
+    async fn register_refuses_unusable_credential_key_without_request() {
+        use crate::tokio::fake_control::{FakeControl, connect_loopback_with};
+
+        // Go's vector with the 64-byte private key cut to its first 43 base64 chars (32 bytes).
+        let (head, priv_b64) = GO_WRAPPED_AUTH_KEY.rsplit_once('-').unwrap();
+        let short = format!("{head}-{}", &priv_b64[..43]);
+
+        let (h2_client, mut received) = connect_loopback_with(FakeControl::default()).await;
+        let err = register(
+            &crate::Config::default(),
+            &CarriedNodeState::default(),
+            &"http://127.0.0.1/".parse().unwrap(),
+            Some(&short),
+            None,
+            &ts_keys::NodeState::generate(),
+            &[],
+            &h2_client,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, RegistrationError::Internal(InternalErrorKind::Tka));
+        assert!(
+            received.try_recv().is_err(),
+            "an unusable credential key must not send a register request"
+        );
+    }
+
+    /// The traced register body names the auth key only as redacted: neither the plain key nor a
+    /// wrapped key's suffix (which holds the credential's private key) reaches the logs. Go logs
+    /// no part of the key (`direct.go:777-779`).
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn register_trace_never_logs_the_auth_key() {
+        use crate::tokio::fake_control::{FakeControl, connect_loopback_with};
+
+        let (_, priv_b64) = GO_WRAPPED_AUTH_KEY.rsplit_once('-').unwrap();
+        let (h2_client, _received) = connect_loopback_with(FakeControl::default()).await;
+        for auth_key in [
+            GO_WRAPPED_AUTH_KEY,
+            "tskey-auth-k7UagY1CNTRL-ZZZZZ--TLnodelimiter",
+        ] {
+            register(
+                &crate::Config::default(),
+                &CarriedNodeState::default(),
+                &"http://127.0.0.1/".parse().unwrap(),
+                Some(auth_key),
+                None,
+                &ts_keys::NodeState::generate(),
+                &[],
+                &h2_client,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(logs_contain("sending registration request"));
+        assert!(logs_contain("<redacted>"));
+        assert!(!logs_contain("k7UagY1CNTRL"), "the auth key was logged");
+        assert!(
+            !logs_contain(&priv_b64[..16]),
+            "the credential key was logged"
+        );
+        assert!(
+            !logs_contain("nodelimiter"),
+            "a malformed suffix was logged"
+        );
+    }
+
+    /// Go `control/controlclient/direct.go:750-753` + `tka/sig.go:443-445`: a wrapped auth key
+    /// whose embedded signature is not `SigCredential` fails locally without contacting control.
+    #[tokio::test]
+    async fn register_wrapped_non_credential_signature_fails_without_request() {
+        use crate::tokio::fake_control::{FakeControl, connect_loopback_with};
+
+        let (h2_client, mut received) = connect_loopback_with(FakeControl::default()).await;
+        let config = crate::Config::default();
+        let node_keys = ts_keys::NodeState::generate();
+        let control_url: Url = "http://127.0.0.1/".parse().unwrap();
+
+        // Build a wrapped key carrying a Direct signature instead of a Credential signature.
+        let b64_no_pad = |bytes: &[u8]| -> String {
+            let v = serde_json::to_value(RegisterRequest {
+                node_key_signature: bytes,
+                ..Default::default()
+            })
+            .unwrap();
+            v["NodeKeySignature"]
+                .as_str()
+                .unwrap()
+                .trim_end_matches('=')
+                .to_owned()
+        };
+        let tka_sk = node_keys.network_lock_keys.private.signing_key();
+        let direct =
+            ts_tka::NodeKeySignature::sign_direct(&node_keys.node_keys.public.to_bytes(), &tka_sk);
+        let sig_b64 = b64_no_pad(&direct.serialize());
+        let priv_b64 = b64_no_pad(&tka_sk.to_keypair_bytes());
+        let bad_wrapped = format!("tskey-auth-plain--TL{sig_b64}-{priv_b64}");
+
+        let err = register(
+            &config,
+            &CarriedNodeState::default(),
+            &control_url,
+            Some(&bad_wrapped),
+            None,
+            &node_keys,
+            &[],
+            &h2_client,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, RegistrationError::Internal(InternalErrorKind::Tka));
+        assert!(
+            received.try_recv().is_err(),
+            "failed credential signing must not send a register request"
         );
     }
 }

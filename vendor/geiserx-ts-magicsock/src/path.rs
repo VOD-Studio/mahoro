@@ -112,10 +112,8 @@ fn is_private(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// A ping with no pong after this long is presumed lost; its in-flight record is pruned so the
-/// `in_flight` map cannot grow unbounded for a peer whose paths never confirm (it would otherwise
-/// gain an entry per candidate every `PING_INTERVAL`, forever). Mirrors the STUN in-flight TTL
-/// discipline. Sized above any realistic RTT and the re-ping cadence.
+/// Go's `pingTimeoutDuration` (`wgengine/magicsock/magicsock.go:4322-4324`,
+/// `tsconst/ping.go:9-11`). Expire probes on both send and receipt of a matching pong.
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Minimum time between *discovery* pings to a single candidate, matching Go magicsock's
@@ -235,6 +233,14 @@ struct Candidate {
     last_learned: Option<Instant>,
 }
 
+impl Candidate {
+    /// Go wgengine/magicsock/endpoint.go:482-487 keeps the source and lastGotPing.
+    fn clear_measurements(&mut self) {
+        self.latency = None;
+        self.last_ping = None;
+    }
+}
+
 /// The outcome of adding learned candidates: the addresses now in the candidate set, and the
 /// learned addresses evicted to keep the set within `MAX_LEARNED_CANDIDATES_PER_PEER`.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -250,6 +256,9 @@ pub struct LearnedCandidates {
 struct InFlight {
     to: SocketAddr,
     sent: Instant,
+    /// Sent before the last rebind. Its pong still confirms the path, but the reflexive address it
+    /// reports was observed for the old socket and must not be learned again.
+    predates_rebind: bool,
 }
 
 /// Tracks all candidate paths to a single peer and which one is currently best.
@@ -480,17 +489,43 @@ impl PeerPaths {
         self.candidates_to_ping(now)
     }
 
-    /// Drop the confirmed best path and its trust, **keeping the candidate set**. Used on a socket
-    /// rebind (`MagicSock::rebind`): the local NAT mapping changed, so any previously-confirmed
-    /// direct `best` is stale and must be re-validated by a fresh pong — but the candidate endpoints
-    /// (where the peer *might* be reachable) are still valid and should be re-probed, not forgotten.
-    /// The peer fails closed back to DERP (best `None`) until a candidate re-confirms over the new
-    /// socket. Mirrors Go magicsock's `resetEndpointStates` on rebind (clears best-addr, keeps
-    /// candidates), the in-flight probes are also cleared since they were sent from the old socket.
+    /// A rebind changes the local mapping. Drop the best path and let the very next
+    /// sweep probe every candidate, including the one we just heartbeated. Keep the
+    /// outstanding transactions since a pong can still reach the rebound port, but mark them as
+    /// sent before the rebind: their pongs confirm a path and nothing more
+    /// (`probe_predates_rebind`).
+    /// Go wgengine/magicsock/endpoint.go:1903-1912,1962-1968.
     pub fn invalidate_best(&mut self) {
         self.best = None;
         self.trust_until = None;
-        self.in_flight.clear();
+        for candidate in self.candidates.values_mut() {
+            candidate.clear_measurements();
+        }
+        for inflight in self.in_flight.values_mut() {
+            inflight.predates_rebind = true;
+        }
+    }
+
+    /// Whether the outstanding ping `tx_id` was sent before the last rebind. The caller checks it
+    /// before [`note_pong`](Self::note_pong) consumes the transaction, and does not learn a
+    /// reflexive address from such a pong: the address the peer saw belonged to the old socket,
+    /// which the rebind just dropped from the reflexive set. `false` for an unknown `tx_id`.
+    pub(crate) fn probe_predates_rebind(&self, tx_id: &TxId) -> bool {
+        self.in_flight
+            .get(tx_id)
+            .is_some_and(|inflight| inflight.predates_rebind)
+    }
+
+    /// Go wgengine/magicsock/endpoint.go:1887-1898 resets only the failed endpoint.
+    /// A different address may have won while the send was awaiting the socket.
+    pub(crate) fn note_bad_endpoint(&mut self, addr: SocketAddr) {
+        if self.best == Some(addr) {
+            self.best = None;
+            self.trust_until = None;
+        }
+        if let Some(candidate) = self.candidates.get_mut(&addr) {
+            candidate.clear_measurements();
+        }
     }
 
     /// Invalidate the *disco path* for this peer after its active disco key changed, **keeping the
@@ -549,15 +584,7 @@ impl PeerPaths {
         self.in_flight.clear();
         self.last_full_ping = None;
         for cand in self.candidates.values_mut() {
-            // Keep where the candidate came from and when the peer last named it; every measurement
-            // is pre-rotation. Go keeps `lastGotPing` across the rotation too (it only zeroes
-            // `lastPing`, `invalidateDiscoPathLocked`), so a source the peer named just before it
-            // rotated still outranks one it named a day ago when the learned set is full.
-            *cand = Candidate {
-                source: cand.source,
-                last_learned: cand.last_learned,
-                ..Candidate::default()
-            };
+            cand.clear_measurements();
         }
     }
 
@@ -758,15 +785,18 @@ impl PeerPaths {
 
     /// Record that we sent a ping with `tx_id` to `to` at time `sent`.
     ///
-    /// First prunes any in-flight probe older than `PING_TIMEOUT` (presumed lost — its pong will
-    /// never arrive, or arrived from the wrong source and was dropped). Without this the map grows
-    /// unbounded for a peer whose candidates never pong: it would gain an entry per candidate every
-    /// ping cycle, forever. A genuinely-late pong for a pruned tx_id is simply treated as
-    /// unsolicited (`note_pong` returns `None`), which is correct — we've already given up on it.
+    /// Prune timed-out probes to bound the map even when the peer never replies.
     pub fn note_ping_sent(&mut self, tx_id: TxId, to: SocketAddr, sent: Instant) {
         self.in_flight
             .retain(|_, inflight| sent.saturating_duration_since(inflight.sent) < PING_TIMEOUT);
-        self.in_flight.insert(tx_id, InFlight { to, sent });
+        self.in_flight.insert(
+            tx_id,
+            InFlight {
+                to,
+                sent,
+                predates_rebind: false,
+            },
+        );
         // Stamp the candidate's last-ping time so the per-candidate `DISCO_PING_INTERVAL` discovery
         // floor measures from send (matching Go's `st.lastPing = now`). A ping to an address not yet
         // in the candidate set (shouldn't happen on the discovery path) creates a default entry.
@@ -774,7 +804,7 @@ impl PeerPaths {
     }
 
     /// Record a pong for `tx_id` received from `from`. Returns the measured latency if the tx id
-    /// was in flight (a matching, single-use transaction id).
+    /// was in flight (a matching, unexpired, single-use transaction id).
     ///
     /// We confirm the address we **pinged** (`to`), never the pong's UDP source `from` — mirroring
     /// Go magicsock `handlePongConnLocked`, which promotes the pinged `sentPing.to` and uses the
@@ -793,8 +823,14 @@ impl PeerPaths {
         // confirms the address we pinged. Kept in the signature for the caller's recv path, and so
         // the deliberate non-use is documented at the boundary rather than silently dropped.
         let _ = from;
-        let InFlight { to, sent } = self.in_flight.remove(&tx_id)?;
+        let InFlight { to, sent, .. } = self.in_flight.remove(&tx_id)?;
         let latency = now.saturating_duration_since(sent);
+        // Go's timer removes the transaction even if we never send another ping
+        // (wgengine/magicsock/endpoint.go:1411-1415, 1249-1264, 1293, 1962-1968).
+        // Enforce the same deadline here before a late pong can renew direct trust.
+        if latency >= PING_TIMEOUT {
+            return None;
+        }
 
         let cand = self.candidates.entry(to).or_default();
         cand.latency = Some(latency);
@@ -1208,6 +1244,24 @@ mod tests {
             None,
             "a pong for a pruned probe is unsolicited"
         );
+    }
+
+    #[test]
+    fn expired_disco_pong_cannot_refresh_trust_without_another_send() {
+        let mut paths = PeerPaths::default();
+        let addr = "203.0.113.1:41641".parse().unwrap();
+        paths.add_netmap_candidates([addr]);
+        let sent = Instant::now();
+        paths.note_ping_sent(tx(1), addr, sent);
+        paths.note_ping_sent(tx(2), addr, sent);
+
+        let rtt = PING_TIMEOUT - Duration::from_millis(1);
+        assert_eq!(paths.note_pong(tx(1), addr, sent + rtt), Some(rtt));
+        let deadline = sent + PING_TIMEOUT;
+        assert_eq!(paths.note_pong(tx(2), addr, deadline), None);
+        assert_eq!(paths.in_flight_len(), 0);
+        assert_eq!(paths.best_addr_and_latency(deadline), Some((addr, rtt)));
+        assert_eq!(paths.best_addr(deadline + TRUST_DURATION), None);
     }
 
     /// A pong that echoes a tx_id we have in flight but arrives from a *different* source address
@@ -2009,6 +2063,58 @@ mod tests {
             "only a path re-confirmed under the new key may be trusted, even if a stale \
              measurement for another candidate was faster"
         );
+    }
+
+    // Go wgengine/magicsock/endpoint.go:482-487,1903-1912 resets every endpoint's
+    // measurements on a connectivity change, even just after a heartbeat.
+    #[test]
+    fn path_recovery_rebind_reprobes_all_candidates_immediately() {
+        let best = "203.0.113.1:41641".parse().unwrap();
+        let other = "203.0.113.2:41641".parse().unwrap();
+        let (mut paths, now) = confirmed_best(best, Instant::now());
+        paths.add_learned_candidates_at([other], now);
+        paths.note_ping_sent(tx(2), best, now);
+        paths.note_ping_sent(tx(3), other, now);
+
+        paths.invalidate_best();
+        let mut due = paths.candidates_to_ping(now);
+        due.sort_unstable();
+        assert_eq!(due, [best, other]);
+        assert_eq!(paths.candidates[&best].latency, None);
+        assert_eq!(paths.candidates[&other].last_learned, Some(now));
+    }
+
+    // Go endpoint.go:1903-1912 leaves sentPing intact. A matching pong can still
+    // arrive when the new socket binds the same port (endpoint.go:1962-1968).
+    #[test]
+    fn path_recovery_rebind_accepts_an_outstanding_pong_once() {
+        let addr = "203.0.113.1:41641".parse().unwrap();
+        let (mut paths, now) = confirmed_best(addr, Instant::now());
+        paths.note_ping_sent(tx(2), addr, now);
+        paths.invalidate_best();
+        let rtt = Duration::from_millis(5);
+        assert!(paths.probe_predates_rebind(&tx(2)));
+        assert_eq!(paths.note_pong(tx(2), addr, now + rtt), Some(rtt));
+        assert_eq!(paths.best_addr(now + rtt), Some(addr));
+        assert_eq!(paths.note_pong(tx(2), addr, now + rtt), None);
+
+        // A probe sent after the rebind is a fresh observation.
+        paths.note_ping_sent(tx(3), addr, now + rtt);
+        assert!(!paths.probe_predates_rebind(&tx(3)));
+    }
+
+    #[test]
+    fn delayed_send_error_keeps_a_different_best_path() {
+        let old = "203.0.113.1:41641".parse().unwrap();
+        let new = "203.0.113.2:41641".parse().unwrap();
+        let (mut paths, now) = confirmed_best(old, Instant::now());
+        let later = now + TRUST_DURATION;
+        paths.note_ping_sent(tx(2), new, later);
+        paths.note_pong(tx(2), new, later);
+
+        paths.note_bad_endpoint(old);
+        assert_eq!(paths.best_addr(later), Some(new));
+        assert_eq!(paths.stored_latency(old), None);
     }
 
     /// The rebind invalidation is the stricter sibling and must stay that way: a rebind changed the

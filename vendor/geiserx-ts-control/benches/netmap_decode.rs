@@ -348,6 +348,8 @@ fn fixtures() -> Vec<Fixture> {
         ("delta_update", delta_update(0x5eed_0001), 1),
         ("full_100_peers", full_netmap(0x5eed_0100, 100), 100),
         ("full_500_peers", full_netmap(0x5eed_0500, 500), 500),
+        ("full_1000_peers", full_netmap(0x5eed_1000, 1000), 1000),
+        ("full_5000_peers", full_netmap(0x5eed_5000, 5000), 5000),
     ];
     raw.into_iter()
         .map(|(name, json, peers)| {
@@ -382,7 +384,13 @@ fn fixtures() -> Vec<Fixture> {
 /// Built once, on the first bench that needs them.
 static FIXTURES: LazyLock<Vec<Fixture>> = LazyLock::new(fixtures);
 
-const FIXTURE_NAMES: &[&str] = &["delta_update", "full_100_peers", "full_500_peers"];
+const FIXTURE_NAMES: &[&str] = &[
+    "delta_update",
+    "full_100_peers",
+    "full_500_peers",
+    "full_1000_peers",
+    "full_5000_peers",
+];
 
 fn fixture(name: &str) -> &'static Fixture {
     FIXTURES

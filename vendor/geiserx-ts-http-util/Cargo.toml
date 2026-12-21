@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.94.1"
 name = "geiserx_ts_http_util"
-version = "0.63.0"
+version = "0.68.0"
 build = false
 autolib = false
 autobins = false
@@ -72,7 +72,7 @@ version = "2"
 default-features = false
 
 [dependencies.tokio]
-version = "1"
+version = "1.53.3"
 features = [
     "rt-multi-thread",
     "macros",
@@ -91,8 +91,12 @@ version = "0.1"
 features = ["attributes"]
 default-features = false
 
+[dependencies.ts_netns]
+version = "0.68.0"
+package = "geiserx_ts_netns"
+
 [dependencies.ts_tls_util]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_tls_util"
 
 [dependencies.url]
@@ -102,6 +106,11 @@ default-features = false
 [dev-dependencies.tracing-test]
 version = "0.2"
 features = ["no-env-filter"]
+
+[dev-dependencies.ts_netns]
+version = "0.68.0"
+features = ["test-util"]
+package = "geiserx_ts_netns"
 
 [lints.clippy]
 multiple_crate_versions = "allow"

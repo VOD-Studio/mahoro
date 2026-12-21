@@ -4,28 +4,26 @@
 //!
 //! In TUN mode there is no userspace application *transport* netstack: application packets flow
 //! `OS-TUN <-> dataplane <-> overlay`. There IS, however, an in-datapath MagicDNS responder: the UP
-//! pump peels off UDP queries destined to the MagicDNS service IP `100.100.100.100:53`, answers them
-//! in-process via the shared [`magic_dns::decide`](crate::magic_dns::decide) responder, and writes
-//! the reply back into the TUN — mirroring Go's `handleLocalPackets`. No host loopback socket and no
-//! overlay egress is used for the DNS itself (anti-leak). Other netstack-only public APIs surface
+//! pump peels off UDP queries destined to either MagicDNS service IP (`100.100.100.100:53` or
+//! `[fd7a:115c:a1e0::53]:53`), answers them in-process via the shared
+//! [`magic_dns::decide`](crate::magic_dns::decide) responder, and writes the reply back into the
+//! TUN — mirroring Go's `handleLocalPackets`. No host loopback socket and no overlay egress is used
+//! for the DNS itself (anti-leak). Other netstack-only public APIs surface
 //! [`ErrorKind::UnsupportedInTunMode`](crate::ErrorKind::UnsupportedInTunMode).
 //!
-//! The service IP absorbs EVERYTHING, not just DNS. `100.100.100.100` is this node's own address:
-//! no peer owns it, and nothing outside this host may ever see a packet addressed to it. So the UP
-//! pump consumes every quad-100 packet whatever its IP protocol or port ([`classify_service_ip`]) —
-//! UDP/53 goes to the responder, TCP/53 goes to the service netstack that terminates DNS over TCP
-//! ([`spawn_dns_tcp_service`]), any other TCP port is answered with a RST, an ICMP echo request
-//! gets an echo reply, everything else is dropped — and none of them reach the overlay. Mirrors Go `wgengine/netstack`'s
-//! `handleLocalPackets`, which absorbs the service IP unconditionally "so such traffic never reaches
-//! the conntrack / peer-routing layers", plus `acceptTCP`'s split between the `hittingDNS` handler
-//! for port 53 and the `r.Complete(true)` RST for a quad-100 port the node does not serve.
-//!
-//! The IPv6 service IP `fd7a:115c:a1e0::53` is absorbed too, as Go's `handleLocalPackets` absorbs
-//! both, but it is not served beyond an ICMPv6 echo reply: see [`MAGIC_DNS_IP_V6`].
+//! Both service IPs absorb EVERYTHING, not just DNS. `100.100.100.100` and `fd7a:115c:a1e0::53`
+//! are this node's own addresses: no peer owns them, and nothing outside this host may ever see a
+//! packet addressed to them. So the UP pump consumes every service-IP packet whatever its IP
+//! protocol or port ([`classify_service_ip`]) — UDP/53 goes to the responder, TCP/53 goes to the
+//! service netstack that terminates DNS over TCP ([`spawn_dns_tcp_service`]), any other TCP port is
+//! answered with a RST, an ICMP/ICMPv6 echo request gets an echo reply, everything else is dropped
+//! — and none of them reach the overlay. Mirrors Go v1.106.0 `wgengine/netstack/netstack.go`
+//! (`handleLocalPackets` at lines 896-917, `acceptTCP` at lines 1741-1751, `acceptUDP` at lines
+//! 2053-2069).
 
 use core::num::NonZeroU16;
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::Arc,
 };
 
@@ -44,7 +42,7 @@ use tokio::{sync::watch, task::JoinSet};
 // from `ts_host_net` rather than spelled again here: the same range is what
 // `ts_host_net::has_cgnat_interface` scans the host's OTHER interfaces for, and a second copy of
 // the literal is a second thing to keep in step.
-use ts_host_net::CGNAT_RANGE;
+use ts_host_net::{CGNAT_RANGE, TAILSCALE_ULA_RANGE};
 use ts_transport::OverlayTransport;
 use ts_transport_tun::{AsyncTunTransport, Config as TunDeviceConfig};
 
@@ -66,13 +64,10 @@ const MAGIC_DNS_IP: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
 
 /// The IPv6 MagicDNS service IP, Go `tsaddr.TailscaleServiceIPv6` (`fd7a:115c:a1e0::53`).
 ///
-/// The UP pump absorbs every packet to it and answers only an ICMPv6 echo request, as Go's TUN
-/// wrapper does: no DNS reply, no TCP stream, no RST. Nothing in this tree routes DNS to it. The TUN carries an IPv4 prefix only, no IPv6 route is
-/// installed into it ([`host_routes_from_node`]), and the host resolver is given `100.100.100.100`
-/// alone ([`host_dns_from_dns_config`]). Go serves this address because it also registers it with
-/// the host (capability version 133); that registration is not ported. The absorb exists so a
-/// packet to it can never reach the overlay router, where a selected exit node's default route
-/// would match it.
+/// The UP pump serves UDP/53 and TCP/53 MagicDNS, resets unserved TCP ports, answers ICMPv6 echo
+/// requests, and absorbs every other packet to this address (Go v1.106.0
+/// `wgengine/netstack/netstack.go:896-912,1741-1749,2053-2058`). Host route installation and OS
+/// resolver registration for this address are handled separately (not yet published to the OS).
 const MAGIC_DNS_IP_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53);
 
 /// The DNS service port.
@@ -84,9 +79,10 @@ const MAGIC_DNS_PORT: u16 = 53;
 /// is [`should_use_one_cgnat_route`]'s answer, and only down to `1` ([`cgnat_threshold`]).
 const CGNAT_THRESHOLD: usize = 10_000;
 
-/// TTL for a synthesized IPv4 packet written back into the TUN (a MagicDNS reply, or the RST that
-/// answers an unserved quad-100 TCP port). The packet is consumed by the local host one hop away
-/// (the TUN endpoint), so the exact value is immaterial; 64 is the conventional default.
+/// TTL (IPv4) / hop limit (IPv6) for a synthesized packet written back into the TUN (a MagicDNS
+/// reply, echo reply, or the RST that answers an unserved service-IP TCP port). The packet is
+/// consumed by the local host one hop away (the TUN endpoint), so the exact value is immaterial;
+/// 64 is the conventional default.
 const SERVICE_IP_REPLY_TTL: u8 = 64;
 
 /// The TUN transport-mode actor.
@@ -127,21 +123,83 @@ pub struct TunActor {
     /// until the first [`PeerState`].
     peers: Option<Arc<crate::peer_tracker::PeerDb>>,
 
+    /// The host's external LAN subnets from the last scan that succeeded. A failed scan reuses
+    /// them, so a transient error does not drop the LAN routes or exceptions that are in place.
+    last_lan_subnets: Vec<ipnet::IpNet>,
+
     /// The self node from the most recent control `StateUpdate` that carried one. Stored once the
-    /// device is built so the [`PeerState`] re-apply path can rebuild the host route set (self fold
-    /// + peer fold) without a fresh `StateUpdate`. `None` until the device is built.
+    /// device is built (and updated on every subsequent `StateUpdate` that carries a node) so both
+    /// the [`PeerState`] route re-apply path and host DNS reconciliation (which checks self-key
+    /// expiry per Go `ipn/ipnlocal/node_backend.go:1515-1517`) see live self state. `None` until
+    /// the first `StateUpdate` with a node.
     self_node: Option<Arc<ts_control::Node>>,
 
-    /// The built device's interface name. Stored so the [`PeerState`] re-apply path re-applies
-    /// routes under the SAME `if_name` the device was built with (the host-net `apply_routes`
-    /// `debug_assert`s a stable interface name across applies). `None` until the device is built.
+    /// The latest control-pushed DNS config, retained across deltas even if it arrives before the
+    /// first self node (mirrors Go `ms.lastDNSConfig` and `rebuild_dns_view`). Used to compute the
+    /// desired [`ts_host_net::HostDns`] on every state update and preference change.
+    dns_config: Option<ts_control::DnsConfig>,
+
+    /// Reapply peer routes and host DNS on the same interface used at device creation.
     if_name: Option<String>,
 
-    /// Whether MagicDNS was enabled (`--accept-dns` AND the control DNS config's `magic_dns`) as of
-    /// the last build/StateUpdate. Stored so the [`PeerState`] re-apply path keeps the
-    /// `100.100.100.100/32` route present/absent consistently with the resolver programming, without
-    /// a fresh `StateUpdate`. `false` until the first StateUpdate sets it.
-    last_magic_dns: bool,
+    /// Health-warning cell for host DNS apply failures (Go v1.106.0 `net/dns/manager.go:325-333`,
+    /// `wgengine/userspace.go:947-948`). `Some(msg)` while the last `apply_dns` failed; cleared to
+    /// `None` on the next successful apply or clean withdrawal.
+    dns_health_tx: watch::Sender<Option<String>>,
+
+    /// Health-warning cell for host route apply failures (Go v1.106.0
+    /// `wgengine/userspace.go:916-918`, `e.health.SetRouterHealth(routerErr)`). `Some(msg)` while
+    /// the last route apply failed; cleared to `None` on the next successful apply.
+    router_health_tx: watch::Sender<Option<String>>,
+
+    /// The timer that reconciles host DNS when the self key expires with no event to carry it
+    /// (`SelfKeyExpiryWake`). Replaced (and so aborted) whenever the self node changes.
+    self_expiry_wake: Option<AbortOnDrop>,
+
+    /// The last [`PeerState`] was withdrawn: the self key expired, an automatic re-auth is under
+    /// way, or control removed the node. While it is set the host gets no routes into the TUN and
+    /// no DNS, as Go empties the router and DNS config on `NeedsLogin` (v1.106.0
+    /// `ipn/ipnlocal/local.go:7199-7204`). The next snapshot that is not withdrawn restores them.
+    withdrawn: bool,
+
+    /// The routes now in the host are a withdrawn set: the last route apply that went in was
+    /// for a withdrawn snapshot. It differs from [`Self::withdrawn`] after a failed recovery:
+    /// the rollback keeps the withdrawn routes, so nothing routes `100.100.100.100` into the TUN
+    /// and host DNS must stay withdrawn until a route apply for a live snapshot goes in.
+    routes_withdrawn: bool,
+
+    /// The last host route apply returned an error (for example `RouteCleanup` left an obsolete
+    /// route installed, whether withdrawn or live), so `MajorLinkChange` and the bounded-backoff
+    /// retry scheduler must retry the apply until it succeeds (Go v1.106.0
+    /// `ipn/ipnlocal/local.go:1258-1279,7194-7204`, `wgengine/userspace.go:913-951`, and
+    /// `router_linux.go` keeps undeleted routes tracked for retry).
+    route_apply_pending: bool,
+
+    /// Which host DNS operation last failed and still needs a bounded-backoff retry, if any.
+    ///
+    /// Unified retry invariant: each failed host-programming step (route apply/cleanup via
+    /// [`Self::route_apply_pending`], or DNS withdrawal / restoration via
+    /// [`Self::dns_retry_pending`]) stays armed with bounded backoff until it succeeds or is
+    /// superseded, and [`Self::sync_withdrawal_cleanup_retry`] arms iff `host_guard` is installed
+    /// and any of them is pending.
+    dns_retry_pending: Option<PendingDnsRetry>,
+
+    /// Pending bounded-backoff retry task for failed withdrawal route/DNS cleanup or failed live
+    /// recovery from withdrawal; aborted on drop, after recovery/cleanup succeeds, or on mode
+    /// transition.
+    withdrawal_cleanup_retry: Option<AbortOnDrop>,
+
+    /// Whether the currently armed retry task was scheduled for withdrawn cleanup (`Some(true)`)
+    /// or live recovery from withdrawal (`Some(false)`), so a transition between the two cancels
+    /// the old timer, bumps [`Self::withdrawal_cleanup_gen`], and resets backoff.
+    withdrawal_cleanup_for_withdrawn: Option<bool>,
+
+    /// Exponential backoff attempt counter for pending withdrawal cleanup / live-recovery retries.
+    withdrawal_cleanup_attempt: u32,
+
+    /// Generation counter for [`WithdrawalCleanupRetry`] messages so a retry already queued in
+    /// the actor mailbox when cleanup succeeds or the tunnel becomes live is ignored.
+    withdrawal_cleanup_gen: u64,
 
     /// The latest MagicDNS view, shared with the UP pump's in-datapath responder. Built here from
     /// the same control `StateUpdate` / peer `PeerState` the actor already subscribes to, mirroring
@@ -155,33 +213,150 @@ pub struct TunActor {
     /// recursive / split-DNS queries over the overlay (anti-leak: a fresh `0.0.0.0:0` overlay UDP
     /// socket per query, never a host socket). Cloned into the UP pump when the device is built.
     channel: Channel,
+
+    /// Optional deterministic LAN-subnet scan result for unit tests, bypassing `getifaddrs`.
+    #[cfg(test)]
+    lan_subnets_override: Option<Result<Vec<ipnet::IpNet>, String>>,
 }
 
 /// RAII wrapper that reverses host route/DNS programming when the actor dies. Held in
 /// [`TunActor::host_guard`] alongside the device pump tasks in `_joinset`, so when the actor is
 /// dropped the interface is torn down and its host-FIB/resolver state is reversed together.
-struct HostGuard(Box<dyn ts_host_net::HostNet>);
+///
+/// Tracks the last successfully applied and last desired [`ts_host_net::HostDns`] so unchanged
+/// configs are skipped (Go v1.106.0 `wgengine/userspace.go:858`), failed applies are retried on
+/// the next update and surfaced as a health warning (`userspace.go:947-948`,
+/// `net/dns/manager.go:325-333`), and major link changes re-apply the last desired config
+/// (`userspace.go:1183-1215`).
+struct HostGuard {
+    host: Box<dyn ts_host_net::HostNet>,
+    /// The last [`ts_host_net::HostDns`] that `apply_dns` applied without error. Cleared to `None`
+    /// on any apply error so the next update retries even if desired returns to a prior value.
+    last_applied_dns: Option<ts_host_net::HostDns>,
+    /// The last desired [`ts_host_net::HostDns`] handed to [`Self::reconcile_dns`], kept so a
+    /// major link change can re-apply it unconditionally (Go `e.lastDNSConfig`).
+    last_desired_dns: Option<ts_host_net::HostDns>,
+}
+
+/// Which host DNS operation last failed and still needs a bounded-backoff retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingDnsRetry {
+    /// An empty `HostDns` (withdrawal/revert) failed and must be retried.
+    Withdraw,
+    /// A non-empty `HostDns` (install/restore) failed and must be retried once the route gate
+    /// (`!withdrawn && !routes_withdrawn`) allows host DNS.
+    Restore,
+}
 
 impl HostGuard {
-    /// Re-program the host FIB to `routes` against the already-built device, delegating to the inner
-    /// [`HostNet::apply_routes`]. `apply_routes` is an idempotent add-new/remove-gone diff with
-    /// per-call rollback, so re-applying with a fresh set is safe, non-flapping, and fail-closed; it
-    /// `debug_assert`s the interface name is stable across applies, so callers MUST re-apply under
-    /// the same `if_name` the device was built with. Used by the [`PeerState`] handler to re-steer
-    /// the host routing table when the peer set (or a runtime accept-routes / exit-node toggle)
-    /// changes, without rebuilding the device. RAII teardown ([`Drop`]) is unaffected.
+    fn new(host: Box<dyn ts_host_net::HostNet>) -> Self {
+        Self {
+            host,
+            last_applied_dns: None,
+            last_desired_dns: None,
+        }
+    }
+
+    /// Reapply routes on the built device even for identical peer snapshots. The backend
+    /// may need to retry a previous deletion. Dropping this guard still tears down host state.
+    ///
+    /// Records the outcome as router health, as Go does after every `router.Set` (v1.106.0
+    /// `wgengine/userspace.go:916-918`): the error while it lasts, `None` once an apply succeeds.
     fn apply_routes(
         &mut self,
         routes: &ts_host_net::HostRoutes,
+        router_health_tx: &watch::Sender<Option<String>>,
     ) -> Result<(), ts_host_net::HostNetError> {
-        self.0.apply_routes(routes)
+        let result = self.host.apply_routes(routes);
+        set_router_health(router_health_tx, result.as_ref().err());
+        result
+    }
+
+    /// Reconcile host DNS toward `desired`. Applies only when `desired` differs from the last
+    /// successful apply (Go v1.106.0 `wgengine/userspace.go:858`). Passing an empty config
+    /// withdraws host DNS. Returns `None` when `desired` is in place (or already applied), or the
+    /// pending retry kind for the config that failed.
+    fn reconcile_dns(
+        &mut self,
+        desired: ts_host_net::HostDns,
+        dns_health_tx: &watch::Sender<Option<String>>,
+    ) -> Option<PendingDnsRetry> {
+        self.last_desired_dns = Some(desired.clone());
+        if self.last_applied_dns.as_ref() == Some(&desired) {
+            return None;
+        }
+        self.apply_dns_now(desired, dns_health_tx)
+    }
+
+    /// Unconditionally re-apply the last desired host DNS config after a major link change
+    /// (Go v1.106.0 `wgengine/userspace.go:1183-1215`), in case NetworkManager or suspend/resume
+    /// wiped per-link resolver state.
+    ///
+    /// `withdraw` is the live gate (an expired self key or `accept_dns` off): it empties the
+    /// config before the reapply, so a link change that lands between the gate closing and the
+    /// event that reconciles it does not reinstall the enabled config. An explicitly empty
+    /// config stays empty either way. Returns `None` when the reapply succeeded (or nothing was
+    /// desired yet), or the pending retry kind derived from the config actually attempted.
+    fn reapply_dns(
+        &mut self,
+        withdraw: bool,
+        dns_health_tx: &watch::Sender<Option<String>>,
+    ) -> Option<PendingDnsRetry> {
+        let mut desired = self.last_desired_dns.clone()?;
+        if withdraw {
+            desired.nameservers.clear();
+            desired.match_domains.clear();
+            self.last_desired_dns = Some(desired.clone());
+        }
+        self.apply_dns_now(desired, dns_health_tx)
+    }
+
+    fn apply_dns_now(
+        &mut self,
+        desired: ts_host_net::HostDns,
+        dns_health_tx: &watch::Sender<Option<String>>,
+    ) -> Option<PendingDnsRetry> {
+        let is_empty = desired.nameservers.is_empty() && desired.match_domains.is_empty();
+        match self.host.apply_dns(&desired) {
+            Ok(()) => {
+                self.last_applied_dns = Some(desired);
+                dns_health_tx.send_replace(None);
+                None
+            }
+            Err(e) => {
+                // Backend rolled back on error; drop last_applied_dns so the next event retries
+                // even if desired reverts to a previously applied config.
+                self.last_applied_dns = None;
+                tracing::warn!(error = %e, "host dns programming failed (continuing; routes are up)");
+                // Mirrors Go v1.106.0 net/dns/manager.go:325-333 (osConfigurationSetWarnable) and
+                // wgengine/userspace.go:947-948 (e.health.SetDNSHealth(dnsErr)).
+                dns_health_tx.send_replace(Some(format!(
+                    "Tailscale failed to set the DNS configuration of your device: {e}"
+                )));
+                Some(if is_empty {
+                    PendingDnsRetry::Withdraw
+                } else {
+                    PendingDnsRetry::Restore
+                })
+            }
+        }
     }
 }
 
 impl Drop for HostGuard {
     fn drop(&mut self) {
-        self.0.teardown();
+        self.host.teardown();
     }
+}
+
+/// Record a host route apply outcome as router health. The warning is the bare error: Go's legacy
+/// `router` warnable (code `"router"`, no title) shows the error itself as its text (v1.106.0
+/// `health/health.go:182-194,561-569,682-689`).
+fn set_router_health(
+    router_health_tx: &watch::Sender<Option<String>>,
+    error: Option<&ts_host_net::HostNetError>,
+) {
+    router_health_tx.send_replace(error.map(ToString::to_string));
 }
 
 /// Build the device config from the control-supplied [`ts_control::TunConfig`] plus the
@@ -313,9 +488,8 @@ fn one_cgnat_route_for(self_node: &ts_control::Node, tun_if_name: &str) -> bool 
 ///
 /// * the self `/32` is never in the routed set at all — `host_routes_from_node`'s `push_v4` drops
 ///   it, because the TUN device builder owns the on-link prefix;
-/// * the MagicDNS `/32` `100.100.100.100` is inside the CGNAT range, but it is this node's own
-///   service IP, is installed on the MagicDNS gate rather than on any peer, and must stay a
-///   distinct entry — folding it would make the quad-100 route come and go with the peer count.
+/// * `100.100.100.100/32` is the local service route. It must stay distinct regardless of
+///   the number of peers or the host resolver settings.
 fn is_collapsible_cgnat_route(net: ipnet::Ipv4Net) -> bool {
     net.prefix_len() == 32 && CGNAT_RANGE.contains(&net.addr()) && net.addr() != MAGIC_DNS_IP
 }
@@ -358,118 +532,249 @@ fn collapse_cgnat_routes(routed: &mut Vec<ipnet::Ipv4Net>, threshold: usize) {
     });
 }
 
+/// Collapse per-peer Tailscale ULA `/128`s (`fd7a:115c:a1e0::/48`) in `routed_v6` into the single
+/// `fd7a:115c:a1e0::/48` prefix.
+///
+/// Ports Go v1.106.0 `net/routemanager/routemanager.go:881-883,962-965`: unlike CGNAT (which uses
+/// a threshold because another local interface might share `100.64.0.0/10`), Tailscale's private
+/// ULA `/48` is always collapsed into one `/48` route as soon as any peer `/128` inside it is
+/// present. Non-ULA peer/subnet routes, LAN IPv6 subnets, and `::/0` survive untouched.
+fn collapse_ula_routes(routed_v6: &mut Vec<ipnet::Ipv6Net>) {
+    let is_ula_host =
+        |net: ipnet::Ipv6Net| net.prefix_len() == 128 && TAILSCALE_ULA_RANGE.contains(&net.addr());
+    if !routed_v6.iter().any(|net| is_ula_host(*net)) {
+        return;
+    }
+    let mut installed = routed_v6.contains(&TAILSCALE_ULA_RANGE);
+    routed_v6.retain_mut(|net| {
+        if !is_ula_host(*net) {
+            return true;
+        }
+        if installed {
+            return false;
+        }
+        installed = true;
+        *net = TAILSCALE_ULA_RANGE;
+        true
+    });
+}
+
+/// Exit-node host-routing policy for [`host_routes_from_node`].
+///
+/// Mirrors Go v1.106.0 `ipn/ipnlocal/local.go:6959-6998`: whenever an exit node is configured
+/// (`Some`), both `0.0.0.0/0` and `::/0` are routed into the TUN unconditionally, and the host's
+/// external LAN subnets are routed into the TUN when `allow_lan_access` is `false` or recorded in
+/// `local_routes` (staying on the local network) when `allow_lan_access` is `true`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExitNodeHostRoutes<'a> {
+    /// Whether local LAN subnets remain directly reachable (`--exit-node-allow-lan-access`).
+    pub allow_lan_access: bool,
+    /// Host external (non-loopback, non-Tailscale) LAN subnets discovered via
+    /// [`ts_host_net::external_lan_subnets`].
+    pub lan_subnets: &'a [ipnet::IpNet],
+}
+
 /// Translate the self-node's accepted routes **and the union of every peer's AllowedIPs** into the
 /// host-FIB route set to steer into the TUN (the `ts_runtime` boundary, mirroring
 /// [`tun_config_from_control`]).
 ///
-/// IPv4-only by construction: every IPv6 prefix is dropped here (both from the self node and from
-/// each peer), enforcing the fork's v4-only invariant (v6 on the tailnet is gated off) without a
-/// separate `enable_ipv6` flag.
-///
-/// PEER FOLD (the fix for the consumer-blocking bug: a TUN node reached MagicDNS but not its peers
-/// because the OS had no route to any peer). Go's `tailscaled` feeds the host router
-/// `Config.Routes = union of every peer's AllowedIPs`; we mirror that by extending the routed set
-/// with, for every peer, `peer.routes_to_install(accept_routes, exit_id)` — the SAME Go-faithful
-/// per-peer filter the netstack [`RouteUpdater`](crate::route_updater) already uses for the overlay
-/// route table and the source filter. It yields the peer's own host `/32` always, advertised subnet
-/// routes gated on `accept_routes`, and the peer's `/0` ONLY when that peer is the selected
-/// `exit_id`. Using the same filter keeps the host FIB coupled to the overlay route table + source
-/// filter (the anti-leak cryptokey-routing coupling — we do NOT hand-roll a different filter).
-///
-/// The host `/0` is therefore now keyed on the **selected exit peer** (per-peer, via
-/// `routes_to_install`), not a standalone `exit_node_configured` bool — eliminating the former
-/// self-node-`/0` asymmetry (the self node's `accepted_routes` may echo a `/0`, but only the
-/// selected exit peer's `/0` belongs in the host FIB). The self node still contributes its own
-/// non-`/0` accepted routes (subnet routes gated on `accept_routes`); its `/0` is never installed
-/// here (only a peer's, and only the exit peer's). The Linux impl expands `/0` into the
-/// split-default pair; macOS installs `/0` directly.
-///
-/// `accept_routes` and `exit_id` are read live by the caller (from [`Env`]) on every apply — both
-/// the build path and the [`PeerState`] re-apply path — so a runtime `set_accept_routes` /
-/// `set_exit_node` toggle re-steers the host FIB on the next peer republish.
-///
-/// CGNAT COLLAPSE (Go `net/routemanager`). One host route per peer does not scale, so the peer
-/// `/32`s out of `100.64.0.0/10` are folded into that single prefix once there are more than
-/// [`CGNAT_THRESHOLD`] of them. `one_cgnat_route` lowers that threshold to `1` — i.e. fold from
-/// the second peer route onward ([`cgnat_threshold`]). It is the already-resolved
-/// [`should_use_one_cgnat_route`] decision, which the caller computes from control's `one-cgnat`
-/// attribute off the SELF node and then the platform default (the platform half enumerates host
-/// interfaces, which is why it is the caller's job and not this pure function's). It arrives here
-/// as a plain bool for the same reason Go's route manager takes `TailnetConfig.OneCGNAT` as one:
-/// the ceiling itself is not negotiable, so there is nothing a third state could say here. The
-/// fold is the last step and touches only peer CGNAT host routes: the self `/32`, the MagicDNS
-/// `/32` and every advertised subnet route or exit `/0` survive it unchanged
-/// ([`collapse_cgnat_routes`]).
+/// Supports both IPv4 and IPv6 routes (Go v1.106.0 `ipn/ipnlocal/local.go:6937-7012`):
+/// * Self-node non-`/0` accepted routes and peer AllowedIPs (via `peer.routes_to_install`) are
+///   folded into `routed` (IPv4) and `routed_v6` (IPv6).
+/// * Whenever an exit node is configured (`exit_node.is_some()`, i.e.
+///   [`Env::exit_node`](crate::env::Env::exit_node) is `Some`), both `0.0.0.0/0` and `::/0` are
+///   installed into the TUN unconditionally (Go `local.go:6959-6977`) so neither IPv4 nor IPv6
+///   traffic leaks out the local network when the exit selector is unmatched, offline, or expired.
+/// * When an exit node is configured and `allow_lan_access` is `false`, external LAN subnets go
+///   in `lan_routes` / `lan_routes_v6`, routed into the TUN best effort (`local.go:6988-6991`);
+///   when `true`, they go in `local_routes` / `local_routes_v6` and stay on the local network
+///   (`local.go:6985-6986`).
+/// * Peer CGNAT `/32`s collapse into `100.64.0.0/10` past the threshold, and peer Tailscale ULA
+///   `/128`s collapse into `fd7a:115c:a1e0::/48` (Go `net/routemanager/routemanager.go:962-975`).
 pub(crate) fn host_routes_from_node(
     node: &ts_control::Node,
     peers: Option<&crate::peer_tracker::PeerDb>,
     if_name: String,
     accept_routes: bool,
-    exit_id: Option<&ts_control::StableNodeId>,
-    magic_dns: bool,
+    exit_node: Option<ExitNodeHostRoutes<'_>>,
     one_cgnat_route: bool,
 ) -> ts_host_net::HostRoutes {
     let self_v4 = node.tailnet_address.ipv4;
+    let self_v6 = node.tailnet_address.ipv6;
 
-    // Push `net` into `routed` iff it is not the on-link self `/32` and is not already present
-    // (dedup: a prefix advertised by multiple peers, or by both the self node and a peer, installs
-    // exactly once).
+    // Push `net` into `routed` iff it is not the on-link self `/32` and is not already present.
     let push_v4 = |routed: &mut Vec<ipnet::Ipv4Net>, net: ipnet::Ipv4Net| {
         if net != self_v4 && !routed.contains(&net) {
             routed.push(net);
         }
     };
 
+    // Push `net` into `routed_v6` iff it is not the on-link self `/128` and is not already present.
+    let push_v6 = |routed_v6: &mut Vec<ipnet::Ipv6Net>, net: ipnet::Ipv6Net| {
+        if net != self_v6 && !routed_v6.contains(&net) {
+            routed_v6.push(net);
+        }
+    };
+
     // Self-node fold: its own non-`/0` accepted routes. Subnet routes are gated on
-    // `--accept-routes`; non-self host routes (e.g. additional tailnet addrs) are always installed.
-    // Mirrors `routes_to_install`. A self-node `/0` is NOT installed here — only the selected exit
-    // peer's `/0` is (in the peer fold below), so the host default route is keyed on the exit peer.
+    // `--accept-routes`; non-self host routes are always installed. A self-node `/0` is NOT
+    // installed here — host default routes are governed strictly by `exit_node` below.
     let mut routed: Vec<ipnet::Ipv4Net> = Vec::new();
+    let mut routed_v6: Vec<ipnet::Ipv6Net> = Vec::new();
     for route in &node.accepted_routes {
-        // IPv4-only by construction: drop every v6 prefix unconditionally.
-        let ipnet::IpNet::V4(v4) = route else {
-            continue;
-        };
-        if v4.prefix_len() == 0 {
+        if route.prefix_len() == 0 {
             continue;
         }
         if accept_routes || !node.is_subnet_route(route) {
-            push_v4(&mut routed, *v4);
+            match route {
+                ipnet::IpNet::V4(v4) => push_v4(&mut routed, *v4),
+                ipnet::IpNet::V6(v6) => push_v6(&mut routed_v6, *v6),
+            }
         }
     }
 
-    // Peer fold: the union of every peer's AllowedIPs, filtered by the SAME per-peer
-    // `routes_to_install` the overlay route table + source filter use (anti-leak coupling). v4-only;
-    // dedup via `push_v4`. The peer's `/0` lands ONLY when it is the selected `exit_id`.
+    // Peer fold: the union of every peer's non-`/0` AllowedIPs, filtered by `routes_to_install`
+    // (the peer's `/32` and `/128` always, subnets gated on `accept_routes`, expired peers
+    // excluded).
     if let Some(peers) = peers {
         for peer in peers.peers().values() {
-            for route in peer.routes_to_install(accept_routes, exit_id) {
-                if let ipnet::IpNet::V4(v4) = route {
-                    push_v4(&mut routed, *v4);
+            for route in peer.routes_to_install(accept_routes, None) {
+                match route {
+                    ipnet::IpNet::V4(v4) => push_v4(&mut routed, *v4),
+                    ipnet::IpNet::V6(v6) => push_v6(&mut routed_v6, *v6),
                 }
             }
         }
     }
 
-    // Steer the MagicDNS service IP `100.100.100.100/32` into the TUN so the host's quad-100 DNS
-    // queries enter the datapath where the UP pump intercepts them ([`plan_intercept`]). Added
-    // unconditionally when MagicDNS is enabled — it's the device's own service IP, always
-    // routed-to-self — unless control somehow advertised it as the self `/32` (it never is).
-    if magic_dns {
-        let magic_dns_net = ipnet::Ipv4Net::new(MAGIC_DNS_IP, 32).expect("/32 is a valid prefix");
-        push_v4(&mut routed, magic_dns_net);
+    // Go v1.106.0 ipn/ipnlocal/local.go:6953-6998: whenever an exit node is configured, install
+    // both `0.0.0.0/0` and `::/0` into the TUN unconditionally, and route external LAN subnets
+    // into the TUN iff `!allow_lan_access` (otherwise record them in `local_routes`). LAN routes
+    // are best effort (`HostRoutes::lan_routes`): an OS that refuses one keeps that subnet local.
+    let mut lan_routes: Vec<ipnet::Ipv4Net> = Vec::new();
+    let mut lan_routes_v6: Vec<ipnet::Ipv6Net> = Vec::new();
+    let mut local_routes: Vec<ipnet::Ipv4Net> = Vec::new();
+    let mut local_routes_v6: Vec<ipnet::Ipv6Net> = Vec::new();
+    if let Some(exit) = exit_node {
+        let default_v4 =
+            ipnet::Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0).expect("0.0.0.0/0 is a valid prefix");
+        push_v4(&mut routed, default_v4);
+        let default_v6 = ipnet::Ipv6Net::new(core::net::Ipv6Addr::UNSPECIFIED, 0)
+            .expect("::/0 is a valid prefix");
+        push_v6(&mut routed_v6, default_v6);
+
+        let (v4_out, v6_out) = if exit.allow_lan_access {
+            (&mut local_routes, &mut local_routes_v6)
+        } else {
+            (&mut lan_routes, &mut lan_routes_v6)
+        };
+        for lan in exit.lan_subnets {
+            match lan.trunc() {
+                ipnet::IpNet::V4(v4) => {
+                    if !v4_out.contains(&v4) {
+                        v4_out.push(v4);
+                    }
+                }
+                ipnet::IpNet::V6(v6) => {
+                    if !v6_out.contains(&v6) {
+                        v6_out.push(v6);
+                    }
+                }
+            }
+        }
     }
 
-    // CGNAT COLLAPSE. Fold the per-peer `/32`s into the single `100.64.0.0/10` once there are more
-    // of them than the resolved one-CGNAT decision selects. Last, so it sees the whole set — and
-    // after the MagicDNS push, whose `/32` it deliberately leaves alone.
+    // Go v1.106.0 ipn/ipnlocal/local.go:7003-7012 adds the service route for each local
+    // address family. This TUN always has IPv4, even when the host opts out of DNS.
+    let service = ipnet::Ipv4Net::new(MAGIC_DNS_IP, 32).expect("/32 is a valid prefix");
+    push_v4(&mut routed, service);
+
+    // Collapse peer host routes: CGNAT /32s past threshold -> 100.64.0.0/10, and Tailscale ULA
+    // /128s -> fd7a:115c:a1e0::/48.
     collapse_cgnat_routes(&mut routed, cgnat_threshold(one_cgnat_route));
+    collapse_ula_routes(&mut routed_v6);
 
     ts_host_net::HostRoutes {
         if_name,
         self_v4,
         routed,
+        self_v6: Some(self_v6),
+        routed_v6,
+        lan_routes,
+        lan_routes_v6,
+        local_routes,
+        local_routes_v6,
     }
+}
+
+/// The host routes of a withdrawn tunnel: none into the TUN, and no LAN or local exceptions.
+///
+/// Go reconfigures the router with an empty `router.Config` when it blocks on `NeedsLogin`
+/// (v1.106.0 `ipn/ipnlocal/local.go:7199-7204`), so no tailnet, subnet, exit or service route
+/// stays. Host traffic then follows the host's own routes until the block lifts. The interface
+/// keeps its own address, which routes nothing else into it.
+fn withdrawn_host_routes(node: &ts_control::Node, if_name: String) -> ts_host_net::HostRoutes {
+    ts_host_net::HostRoutes {
+        if_name,
+        self_v4: node.tailnet_address.ipv4,
+        self_v6: Some(node.tailnet_address.ipv6),
+        routed: Vec::new(),
+        routed_v6: Vec::new(),
+        lan_routes: Vec::new(),
+        lan_routes_v6: Vec::new(),
+        local_routes: Vec::new(),
+        local_routes_v6: Vec::new(),
+    }
+}
+
+/// Whether quad-100 must be the host's **primary** resolver rather than a split-DNS one.
+///
+/// Ports when Go fills `DefaultResolvers` (v1.106.0 `ipn/ipnlocal/node_backend.go:1674-1730`),
+/// which `net/dns/manager.go:394-400` turns into quad-100 as the OS's only nameserver:
+///
+/// 1. The active exit node proxies DNS over peerAPI DoH (`node_backend.go:1674-1690`).
+/// 2. Control sends global resolvers (`node_backend.go:1695-1696`).
+/// 3. A WireGuard-only exit node advertises resolvers (`node_backend.go:1697-1701`).
+/// 4. An exit node is active and control sends fallback resolvers (`node_backend.go:1715-1729`).
+///
+/// Unlike Go, it also asks whether quad-100 can answer every other name: through the exit node's
+/// DoH proxy, or over an IPv4 recursive upstream (`DnsView::route_for`) that the overlay routes
+/// (`routed`: the selected exit node's default route or an installed peer route covers it). The
+/// responder sends upstream queries only through the overlay, where Go's forwarder may use the
+/// host's own network; it drops non-UDP and IPv6 upstreams and does not use a WireGuard-only exit
+/// node's resolvers yet. A primary resolver that can only answer SERVFAIL would break every lookup
+/// on the host, so in those cases the host keeps its own resolver and quad-100 stays split.
+fn has_default_resolvers(
+    dns: &ts_control::DnsConfig,
+    exit_node: Option<&ts_control::Node>,
+    routed: &dyn Fn(Ipv4Addr) -> bool,
+) -> bool {
+    let exit_doh = exit_node.is_some_and(|n| n.peerapi_doh_addr().is_some());
+    let go_default = exit_doh
+        || !dns.resolvers.is_empty()
+        || exit_node.is_some_and(|n| n.is_wireguard_only && !n.exit_node_dns_resolvers.is_empty())
+        || (exit_node.is_some() && !dns.fallback_resolvers.is_empty());
+    // The same list, in the same order, as `DnsView::route_for` recurses to.
+    let recursive = if dns.fallback_resolvers.is_empty() {
+        &dns.resolvers
+    } else {
+        &dns.fallback_resolvers
+    };
+    go_default
+        && (exit_doh
+            || recursive.iter().any(|r| match r.udp_addr() {
+                SocketAddr::V4(addr) => routed(*addr.ip()),
+                SocketAddr::V6(_) => false,
+            }))
+}
+
+#[cfg(test)]
+pub(crate) fn host_dns_from_dns_config(
+    dns: Option<&ts_control::DnsConfig>,
+    if_name: String,
+    accept_dns: bool,
+) -> ts_host_net::HostDns {
+    host_dns_from_dns_config_with_exit(dns, if_name, accept_dns, None, &|_| false)
 }
 
 /// Translate the control DNS config into the host resolver programming for the TUN (the
@@ -478,126 +783,165 @@ pub(crate) fn host_routes_from_node(
 /// When MagicDNS is enabled the host resolver is pointed at the MagicDNS service IP
 /// `100.100.100.100` — Go's model: the host sends queries to quad-100, the UP pump intercepts them
 /// in the datapath and answers in-process via the shared responder ([`plan_intercept`]). There
-/// is NO host loopback socket. When MagicDNS is disabled, `nameservers` stays empty (a documented
-/// no-op in both the macOS and Linux `apply_dns` impls) so we never point the resolver at a dead
-/// address — fail-closed.
+/// is NO host loopback socket. When MagicDNS is disabled, `nameservers` stays empty so we never
+/// point the resolver at a responder that refuses every query — fail-closed. Go fills
+/// `DefaultResolvers` whether or not MagicDNS is on (`node_backend.go:1695-1696`) and so still
+/// installs quad-100; our responder serves nothing with MagicDNS off (`magic_dns::decide`), so we
+/// do not.
 ///
 /// `accept_dns` (`--accept-dns` / `CorpDNS`) gates this exactly like `magic_dns`: when `false` the
 /// node ignores the tailnet DNS config, so the host resolver is NOT pointed at quad-100 (the
 /// responder would `REFUSED` every query anyway) and no search domains are programmed — fail-closed,
 /// the same empty-config behavior as MagicDNS off.
 ///
-/// `match_domains` carries the suffixes the host resolver is **scoped** to when MagicDNS is enabled
-/// **and** accepted: the tailnet search domains UNION the split-DNS route suffixes (Go
-/// `dns.OSConfig.MatchDomains`, which is the search domains plus the non-global `Routes` keys). The
-/// host layer scopes the MagicDNS resolver to exactly these suffixes; a suffix it lists is sent into
-/// the TUN datapath, everything else stays on the host's normal resolver. The route keys are already
-/// canonicalized and the global `.`/empty route is dropped at `DnsConfig` parse time, so this can
-/// never re-introduce a catch-all scope.
+/// With default resolvers ([`has_default_resolvers`]) quad-100 is the primary resolver:
+/// `match_domains` is the search domains plus [`ts_host_net::PRIMARY_RESOLVER_DOMAIN`] (Go
+/// `OSConfig` with `SearchDomains` and no `MatchDomains`, `net/dns/manager.go:363-367,394-400`).
 ///
-/// When this set is **empty** (MagicDNS on but no search domain and no split-DNS route — a valid
-/// control state), the host layer installs **no** resolver rather than a global one (matching Go
-/// `manager_darwin.go`, which writes zero `/etc/resolver/*` files and never a primary resolver). See
-/// the `match_domains.is_empty()` guard in `ts_host_net`'s macOS `apply_dns`.
-pub(crate) fn host_dns_from_dns_config(
+/// Otherwise `match_domains` carries the suffixes the host resolver is **scoped** to: the tailnet
+/// search domains UNION the split-DNS route suffixes (Go `dns.OSConfig.MatchDomains`, which is the
+/// search domains plus the non-global `Routes` keys). A suffix it lists is sent into the TUN
+/// datapath, everything else stays on the host's normal resolver. The route keys are already
+/// canonicalized and the global `.`/empty route is dropped at `DnsConfig` parse time, so this can
+/// never re-introduce a catch-all scope. When this set is **empty** (MagicDNS on but no search
+/// domain and no split-DNS route — a valid control state), the result is empty and the host layer
+/// installs **no** resolver rather than a global one.
+fn host_dns_from_dns_config_with_exit(
     dns: Option<&ts_control::DnsConfig>,
     if_name: String,
     accept_dns: bool,
+    exit_node: Option<&ts_control::Node>,
+    routed: &dyn Fn(Ipv4Addr) -> bool,
 ) -> ts_host_net::HostDns {
-    let magic_dns = accept_dns && matches!(dns, Some(d) if d.magic_dns);
-    let match_domains = if let Some(d) = dns.filter(|_| magic_dns) {
-        // Search domains first, then any split-DNS route suffix not already covered, deduped while
-        // preserving order (Go `MatchDomains` = SearchDomains ∪ Routes keys). The route keys are
-        // canonicalized and the global `.`/empty route is filtered out at parse time, so no entry
-        // here can scope the resolver globally. ALL route keys are included, incl. a negative route
-        // (empty upstream list): a negative-route suffix is intentionally scoped to the MagicDNS
-        // resolver, which then fail-closes it (NXDOMAIN/REFUSED) rather than leaving it on the host's
-        // normal resolver — this matches Go, whose `MatchDomains` likewise carries negative-route
-        // keys, and keeps such names off the host resolver. Adding a suffix only ever *narrows* what
-        // the tailnet resolver answers to that suffix; it never widens host-DNS capture.
-        let mut domains = d.search_domains.clone();
+    let empty = |if_name| ts_host_net::HostDns {
+        if_name,
+        nameservers: vec![],
+        match_domains: vec![],
+    };
+    let Some(d) = dns.filter(|d| accept_dns && d.magic_dns) else {
+        return empty(if_name);
+    };
+
+    let mut match_domains = d.search_domains.clone();
+    if has_default_resolvers(d, exit_node, routed) {
+        match_domains.push(ts_host_net::PRIMARY_RESOLVER_DOMAIN.to_owned());
+    } else {
+        // Search domains first, then any split-DNS route suffix not already covered, deduped
+        // while preserving order.
         for suffix in d.routes.keys() {
-            if !domains.contains(suffix) {
-                domains.push(suffix.clone());
+            if !match_domains.contains(suffix) {
+                match_domains.push(suffix.clone());
             }
         }
-        domains
-    } else {
-        vec![]
-    };
+        if match_domains.is_empty() {
+            return empty(if_name);
+        }
+    }
 
     ts_host_net::HostDns {
         if_name,
-        // Point the host resolver at the MagicDNS service IP when MagicDNS is enabled; the UP pump
-        // intercepts quad-100/UDP/53 in the datapath and answers in-process. Empty (no-op) when
-        // MagicDNS is off — never point at a dead address.
-        nameservers: if magic_dns {
-            vec![MAGIC_DNS_IP]
-        } else {
-            vec![]
-        },
+        nameservers: vec![MAGIC_DNS_IP],
         match_domains,
     }
 }
 
+/// Compute the desired [`ts_host_net::HostDns`] for the current control DNS config, `accept_dns`
+/// preference, self-node expiry state, active exit peer, and which IPv4 addresses the overlay
+/// routes (`routed`, see [`has_default_resolvers`]).
+///
+/// Mirrors Go v1.106.0 `ipn/ipnlocal/node_backend.go:1515-1517` (an expired self key yields an
+/// empty DNS config so a Tailscale-only resolver cannot break connectivity), `:1587-1589`
+/// (`!CorpDNS` yields no OS DNS settings), and `:1674-1730` + `net/dns/manager.go:394-400`
+/// (split vs primary host resolver).
+pub(crate) fn desired_host_dns(
+    dns: Option<&ts_control::DnsConfig>,
+    if_name: String,
+    accept_dns: bool,
+    self_expired: bool,
+    exit_node: Option<&ts_control::Node>,
+    routed: &dyn Fn(Ipv4Addr) -> bool,
+) -> ts_host_net::HostDns {
+    if self_expired {
+        return ts_host_net::HostDns {
+            if_name,
+            nameservers: vec![],
+            match_domains: vec![],
+        };
+    }
+    host_dns_from_dns_config_with_exit(dns, if_name, accept_dns, exit_node, routed)
+}
+
+/// Whether `self_node`'s key is expired either by control's flag or by its expiry timestamp.
+fn is_self_expired(self_node: Option<&ts_control::Node>, now_unix_secs: i64) -> bool {
+    self_node.is_some_and(|n| n.expired || n.key_expired_at_unix(now_unix_secs))
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
 /// A MagicDNS query peeled off the TUN datapath: the inner DNS payload plus the original query's
 /// source endpoint (so the synthesized reply can be addressed back to it). Returned by
-/// [`classify_service_ip`] when (and only when) an inbound packet is IPv4/UDP destined to
-/// `100.100.100.100:53`.
+/// [`classify_service_ip`] when (and only when) an inbound packet is IPv4/UDP to
+/// `100.100.100.100:53` or IPv6/UDP to `[fd7a:115c:a1e0::53]:53`.
 struct MagicDnsQuery<'a> {
     /// The original query's source `IP:port` (the host stub resolver). The reply's destination.
-    src: SocketAddrV4,
+    src: SocketAddr,
     /// The DNS wire-format query payload (UDP body), fed verbatim to [`decide`].
     dns_payload: &'a [u8],
 }
 
-/// What an inbound TUN packet is, relative to the MagicDNS service IP `100.100.100.100`. Produced
-/// by the pure [`classify_service_ip`].
+/// What an inbound TUN packet is, relative to the MagicDNS service IPs (`100.100.100.100` and
+/// `fd7a:115c:a1e0::53`). Produced by the pure [`classify_service_ip`].
 enum ServiceIpPacket<'a> {
-    /// Not addressed to the service IP: none of our business, forwarded to the overlay unchanged.
+    /// Not addressed to either service IP: none of our business, forwarded to the overlay unchanged.
     Foreign,
-    /// A MagicDNS query: IPv4/UDP to `100.100.100.100:53`. Handed to the in-datapath responder.
+    /// A MagicDNS query: IPv4/UDP to `100.100.100.100:53` or IPv6/UDP to
+    /// `[fd7a:115c:a1e0::53]:53`. Handed to the in-datapath responder.
     DnsQuery(MagicDnsQuery<'a>),
-    /// A segment of a DNS-over-TCP connection: IPv4/TCP to `100.100.100.100:53`. Absorbed like
-    /// everything else addressed to the service IP, but *terminated* rather than dropped — it is
-    /// injected into the service netstack, which runs the TCP state machine and hands the framed
-    /// query to [`dns_over_tcp`](crate::dns_over_tcp). Mirrors upstream's
-    /// `hittingDNS := hittingServiceIP && reqDetails.LocalPort == 53`.
+    /// A segment of a DNS-over-TCP connection: IPv4/TCP to `100.100.100.100:53` or IPv6/TCP to
+    /// `[fd7a:115c:a1e0::53]:53`. Absorbed like everything else addressed to a service IP, but
+    /// *terminated* rather than dropped — it is injected into the service netstack, which runs the
+    /// TCP state machine and hands the framed query to [`dns_over_tcp`](crate::dns_over_tcp).
+    /// Mirrors upstream's `hittingDNS := hittingServiceIP && reqDetails.LocalPort == 53` (Go
+    /// v1.106.0 `wgengine/netstack/netstack.go:1741-1749`).
     DnsStream,
     /// An ICMP or ICMPv6 echo request to either service IP. Answered here with the echo reply this
     /// carries, ready to write back into the TUN, and never forwarded. Go answers both service IPs
     /// the same way (`filterPacketOutboundToWireGuard`, net/tstun/wrap.go).
     EchoReply(Vec<u8>),
-    /// Addressed to the service IP but NOT a MagicDNS query — some other port, some other IP
-    /// protocol. Absorbed here and never forwarded: the service IP is this node's own, no peer owns
-    /// it, and handing it to the overlay would encrypt it to a selected exit node.
+    /// Addressed to a service IP but NOT a MagicDNS query — some other port, some other IP
+    /// protocol. Absorbed here and never forwarded: the service IPs are this node's own, no peer
+    /// owns them, and handing them to the overlay would encrypt them to a selected exit node.
     Absorbed {
         /// A synthesized TCP RST to write back into the TUN, for an inbound TCP segment to an
-        /// unserved quad-100 port. `None` for every non-TCP packet (and for a TCP RST, which is
-        /// never answered with another RST).
+        /// unserved service-IP port (IPv4 or IPv6). `None` for every non-TCP packet (and for a TCP
+        /// RST, which is never answered with another RST).
         reset: Option<Vec<u8>>,
     },
 }
 
-/// Classify an inbound TUN packet against the MagicDNS service IP `100.100.100.100`. Pure (no I/O);
-/// the parse mirrors `ts_dataplane`'s inbound classify.
+/// Classify an inbound TUN packet against the MagicDNS service IPs (`100.100.100.100` and
+/// `fd7a:115c:a1e0::53`). Pure (no I/O); the parse mirrors `ts_dataplane`'s inbound classify.
 ///
-/// A packet NOT addressed to the service IP is [`ServiceIpPacket::Foreign`] and is forwarded to the
-/// overlay unchanged. Everything addressed to the service IP is consumed here whatever its port or
-/// IP protocol — IPv4/UDP to `:53` as a [`ServiceIpPacket::DnsQuery`] for the in-datapath responder,
-/// IPv4/TCP to `:53` as a [`ServiceIpPacket::DnsStream`] for the service netstack to terminate,
-/// anything else as [`ServiceIpPacket::Absorbed`]. This is Go `wgengine/netstack`'s
-/// `handleLocalPackets`, which absorbs the service IP unconditionally rather than for an allow-list
-/// of ports, "so such traffic never reaches the conntrack / peer-routing layers". The absorb is what
-/// keeps a speculative host probe — a stub resolver trying DoT on `100.100.100.100:853` is
+/// A packet NOT addressed to either service IP is [`ServiceIpPacket::Foreign`] and is forwarded to
+/// the overlay unchanged. Everything addressed to either service IP is consumed here whatever its
+/// port or IP protocol — UDP to `:53` as a [`ServiceIpPacket::DnsQuery`] for the in-datapath
+/// responder (Go v1.106.0 `wgengine/netstack/netstack.go:2053-2058`), TCP to `:53` as a
+/// [`ServiceIpPacket::DnsStream`] for the service netstack to terminate (Go v1.106.0
+/// `wgengine/netstack/netstack.go:1741-1749`), anything else as [`ServiceIpPacket::Absorbed`]. This
+/// is Go v1.106.0 `wgengine/netstack/netstack.go:896-917` (`handleLocalPackets`), which absorbs
+/// both service IPs unconditionally rather than for an allow-list of ports, "so such traffic never
+/// reaches the conntrack / peer-routing layers". The absorb is what keeps a speculative host probe
+/// — a stub resolver trying DoT on `100.100.100.100:853` or `[fd7a:115c:a1e0::53]:853` is
 /// upstream's own example — from being routed: `ts_overlay_router`'s outbound table carries a
-/// selected exit node's `0.0.0.0/0` as `RouteAction::Wireguard(peer)`, which matches quad-100, so a
-/// forwarded service-IP packet would be encrypted and sent to that peer.
+/// selected exit node's default route as `RouteAction::Wireguard(peer)`, which matches the service
+/// IPs, so a forwarded service-IP packet would be encrypted and sent to that peer.
 ///
-/// An ICMP echo request to either service IP is answered first, as Go's TUN wrapper answers it
-/// before anything else sees the packet ([`ServiceIpPacket::EchoReply`]). Apart from that, only
-/// quad-100 is served. The IPv6 service IP `fd7a:115c:a1e0::53` absorbs everything else silently
-/// ([`MAGIC_DNS_IP_V6`]).
+/// An ICMP/ICMPv6 echo request to either service IP is answered first, as Go's TUN wrapper answers
+/// it before anything else sees the packet ([`ServiceIpPacket::EchoReply`]).
 ///
 /// The destination is read at the fixed offsets of the base IP header, the same read the overlay
 /// router makes ([`base_header_addrs`]). So a packet to a service IP is absorbed even when what
@@ -609,24 +953,31 @@ fn classify_service_ip(pkt: &[u8]) -> ServiceIpPacket<'_> {
     let Some((src_ip, dst_ip)) = base_header_addrs(pkt) else {
         return ServiceIpPacket::Foreign;
     };
-    // `Some` for quad-100, `None` for the IPv6 service IP.
-    let src_v4 = match (src_ip, dst_ip) {
-        (IpAddr::V4(src), IpAddr::V4(dst)) if dst == MAGIC_DNS_IP => Some(src),
-        (_, IpAddr::V6(dst)) if dst == MAGIC_DNS_IP_V6 => None,
+    match (src_ip, dst_ip) {
+        (IpAddr::V4(_), IpAddr::V4(dst)) if dst == MAGIC_DNS_IP => {}
+        (IpAddr::V6(_), IpAddr::V6(dst)) if dst == MAGIC_DNS_IP_V6 => {}
         _ => return ServiceIpPacket::Foreign,
-    };
+    }
     // Malformed past the base header (an IHL, TCP data offset or UDP length that does not fit):
     // still ours, absorbed silently.
     let Ok(sliced) = etherparse::SlicedPacket::from_ip(pkt) else {
         return ServiceIpPacket::Absorbed { reset: None };
     };
-    // An IPv4 Authentication Header: still ours, absorbed silently. etherparse reads past it to
-    // the transport header; Go's decoder does not (`decode4` takes the protocol byte as is), so Go
-    // neither answers an echo request behind one nor treats the packet as TCP or UDP, and its
-    // netstack has no handler for protocol 51.
-    if let Some(etherparse::NetSlice::Ipv4(ip)) = &sliced.net
-        && ip.extensions().auth.is_some()
-    {
+    // An IPv4 or IPv6 Authentication Header: still ours, absorbed silently. etherparse reads past
+    // it to the transport header; Go's decoder does not (`decode4` takes the protocol byte as is,
+    // and gVisor's `parse.IPv6` does not walk past protocol 51), so Go neither answers an echo
+    // request behind one nor treats the packet as TCP or UDP, and its netstack has no handler for
+    // protocol 51.
+    let has_auth_header = match &sliced.net {
+        Some(etherparse::NetSlice::Ipv4(ip)) => ip.extensions().auth.is_some(),
+        Some(etherparse::NetSlice::Ipv6(ip)) => ip
+            .extensions()
+            .clone()
+            .into_iter()
+            .any(|ext| matches!(ext, etherparse::Ipv6ExtensionSlice::Authentication(_))),
+        _ => false,
+    };
+    if has_auth_header {
         return ServiceIpPacket::Absorbed { reset: None };
     }
     // The echo arm comes first, as in Go: `filterPacketOutboundToWireGuard` answers an echo request
@@ -635,30 +986,46 @@ fn classify_service_ip(pkt: &[u8]) -> ServiceIpPacket<'_> {
         return ServiceIpPacket::EchoReply(reply);
     }
     // A bad IPv4 header checksum: still ours, absorbed silently. Go checks it before a packet
-    // enters its netstack (`RXChecksumOffload`, wgengine/netstack/gro/gro.go), and drops the packet
-    // when it fails.
+    // enters its netstack (`RXChecksumOffload`, wgengine/netstack/gro/gro.go:48), and drops the
+    // packet when it fails.
     if let Some(etherparse::NetSlice::Ipv4(ip)) = &sliced.net
         && !ipv4_header_checksum_ok(ip.header().slice())
     {
         return ServiceIpPacket::Absorbed { reset: None };
     }
-    // The IPv6 service IP answers nothing else.
-    let Some(src_ip) = src_v4 else {
-        return ServiceIpPacket::Absorbed { reset: None };
-    };
-    // A bad TCP or UDP checksum: absorbed silently too. `RXChecksumOffload` checks it, with the
-    // header checksum, for every TCP or UDP packet that is not a fragment (etherparse reads no
-    // transport header from a fragment). This TUN runs without offload, so the host hands over
-    // complete checksums. As in Go, a UDP checksum of zero, which RFC 768 reads as "none", fails
-    // the sum (unless the datagram's own sum happens to be zero) and is dropped too.
-    if let Some(etherparse::NetSlice::Ipv4(ip)) = &sliced.net
-        && matches!(
-            sliced.transport,
-            Some(etherparse::TransportSlice::Tcp(_) | etherparse::TransportSlice::Udp(_))
-        )
-        && !ipv4_transport_checksum_ok(ip)
+    // An IPv6 Payload Length of zero: still ours, absorbed silently. etherparse reads it as a
+    // jumbogram and takes the rest of the slice as payload; Go's netstack caps the packet at the
+    // 40-byte header (gVisor `header/parse.IPv6` `CapLength`), so no transport header is left and
+    // nothing is served.
+    if let Some(etherparse::NetSlice::Ipv6(ip)) = &sliced.net
+        && ip.header().payload_length() == 0
     {
         return ServiceIpPacket::Absorbed { reset: None };
+    }
+    // A bad TCP or UDP checksum: absorbed silently too. `RXChecksumOffload` checks it for every
+    // non-fragmented IPv4 or IPv6 TCP/UDP packet (`wgengine/netstack/gro/gro.go:91-102`;
+    // etherparse reads no transport header from a fragment). This TUN runs without offload, so the
+    // host hands over complete checksums. Over IPv4, as in Go, a UDP checksum of zero (RFC 768
+    // "none") fails the sum unless the datagram's own sum happens to be zero and is dropped too.
+    // Over IPv6, RFC 8200 §8.1 forbids a zero UDP checksum unconditionally.
+    if matches!(
+        sliced.transport,
+        Some(etherparse::TransportSlice::Tcp(_) | etherparse::TransportSlice::Udp(_))
+    ) {
+        let checksum_ok = match &sliced.net {
+            Some(etherparse::NetSlice::Ipv4(ip)) => ipv4_transport_checksum_ok(ip),
+            Some(etherparse::NetSlice::Ipv6(ip)) => {
+                let nonzero_udp = match &sliced.transport {
+                    Some(etherparse::TransportSlice::Udp(udp)) => udp.checksum() != 0,
+                    _ => true,
+                };
+                nonzero_udp && ipv6_transport_checksum_ok(ip)
+            }
+            _ => false,
+        };
+        if !checksum_ok {
+            return ServiceIpPacket::Absorbed { reset: None };
+        }
     }
     // A UDP length of zero is absorbed too: etherparse reads it as "the rest of the slice" (the
     // IPv6 jumbogram rule), while Go's netstack drops a UDP length under 8 (gVisor
@@ -672,24 +1039,25 @@ fn classify_service_ip(pkt: &[u8]) -> ServiceIpPacket<'_> {
     match sliced.transport {
         Some(etherparse::TransportSlice::Udp(udp)) if udp.destination_port() == MAGIC_DNS_PORT => {
             ServiceIpPacket::DnsQuery(MagicDnsQuery {
-                src: SocketAddrV4::new(src_ip, udp.source_port()),
+                src: SocketAddr::new(src_ip, udp.source_port()),
                 // The UDP payload is the DNS wire message.
                 dns_payload: udp.payload(),
             })
         }
         // TCP/53 is the transport a stub resolver retries on when a UDP answer came back truncated
-        // (RFC 1035 §4.2.1), and upstream serves it: `acceptTCP` computes
-        // `hittingDNS := hittingServiceIP && reqDetails.LocalPort == 53` and installs the DNS
-        // handler for it, reaching `r.Complete(true)` — the RST — only for a quad-100 port it does
-        // NOT serve. So the segment is terminated, not reset: it goes to the service netstack.
+        // (RFC 1035 §4.2.1), and upstream serves it on both service IPs: `acceptTCP` computes
+        // `hittingDNS := hittingServiceIP && reqDetails.LocalPort == 53` (Go v1.106.0
+        // `wgengine/netstack/netstack.go:1741-1749`) and installs the DNS handler for it, reaching
+        // `r.Complete(true)` — the RST — only for a service-IP port it does NOT serve. So the
+        // segment is terminated, not reset: it goes to the service netstack.
         Some(etherparse::TransportSlice::Tcp(tcp)) if tcp.destination_port() == MAGIC_DNS_PORT => {
             ServiceIpPacket::DnsStream
         }
-        // Any OTHER quad-100 TCP port is RST rather than dropped: nothing in this tree listens on
+        // Any OTHER service-IP TCP port is RST rather than dropped: nothing in this tree listens on
         // one, so a silent drop would leave the host retransmitting a SYN until its connect
         // timeout. This is upstream's `r.Complete(true)` fallthrough, and it matches what the
-        // netstack transport of this fork already does — there quad-100 is a netstack interface
-        // address, and smoltcp answers a segment no socket accepts with `rst_reply`.
+        // netstack transport of this fork already does — there the service IP is a netstack
+        // interface address, and smoltcp answers a segment no socket accepts with `rst_reply`.
         Some(etherparse::TransportSlice::Tcp(tcp)) => ServiceIpPacket::Absorbed {
             reset: build_tcp_reset(src_ip, &tcp),
         },
@@ -769,6 +1137,103 @@ fn ipv4_transport_checksum_ok(ip: &etherparse::Ipv4Slice<'_>) -> bool {
     rfc1071_sum(segment, pseudo) == 0xFFFF
 }
 
+/// Whether the TCP or UDP segment an IPv6 packet carries has a right checksum over its RFC 8200
+/// §8.1 pseudo-header and bytes, as Go's `RXChecksumOffload` checks it
+/// (`wgengine/netstack/gro/gro.go:91-102`).
+///
+/// The sum covers every byte from the transport header to the end of the IPv6 payload, with that
+/// span as the pseudo-header length, for UDP too: Go sums `buf[csumStart:]` with
+/// `lenForPseudo := len(buf) - csumStart` (`gro.go:92-98`), not the UDP Length, and gVisor then
+/// skips its own check (`pkg/tcpip/stack/nic.go:904`, `RXChecksumValidated`) before
+/// `header/parse.UDP` trims the datagram to its UDP Length.
+fn ipv6_transport_checksum_ok(ip: &etherparse::Ipv6Slice<'_>) -> bool {
+    let header = ip.header();
+    let segment = ip.payload().payload;
+    let Ok(len) = u32::try_from(segment.len()) else {
+        return false;
+    };
+    let mut pseudo: u64 = 0;
+    for pair in header
+        .source()
+        .chunks_exact(2)
+        .chain(header.destination().chunks_exact(2))
+    {
+        pseudo += u64::from(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    pseudo += u64::from(len >> 16);
+    pseudo += u64::from(len & 0xFFFF);
+    pseudo += u64::from(ip.payload().ip_number.0);
+    rfc1071_sum(segment, pseudo) == 0xFFFF
+}
+
+/// Strip any IPv6 atomic Fragment header (Fragment Offset 0 and M flag clear, RFC 6946 / RFC 8200
+/// §4.5) from a packet bound for the DNS-over-TCP service netstack, updating the preceding header's
+/// Next Header field and shrinking the IPv6 Payload Length by 8 bytes per removed header.
+///
+/// `etherparse` exposes the TCP segment behind an atomic Fragment header (as gVisor's IPv6 input
+/// path does in Go via `IPv6FragmentExtHdr.IsAtomic` in `pkg/tcpip/header/ipv6_extension_headers.go`
+/// and `pkg/tcpip/network/ipv6/ipv6.go`), so [`classify_service_ip`] routes it to `DnsStream`.
+/// `smoltcp` 0.14.0 does not unwrap `IpProtocol::Fragment` before TCP dispatch, so handing it the
+/// raw packet would drop the SYN with an ICMPv6 Parameter Problem.
+///
+/// Non-IPv6 packets, packets without a Fragment header, and fragments that still require reassembly
+/// (`fragment_offset != 0 || more_fragments`) are returned unchanged.
+fn normalize_ipv6_atomic_fragment(pkt: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    use std::borrow::Cow;
+
+    if pkt.len() < 40 || (pkt[0] >> 4) != 6 || pkt[6] == etherparse::IpNumber::TCP.0 {
+        return Cow::Borrowed(pkt);
+    }
+    let Ok(ip) = etherparse::Ipv6Slice::from_slice(pkt) else {
+        return Cow::Borrowed(pkt);
+    };
+    let orig_payload_len = ip.header().payload_length();
+    if orig_payload_len == 0 || ip.payload().fragmented {
+        return Cow::Borrowed(pkt);
+    }
+    let mut has_atomic_fragment = false;
+    for ext in ip.extensions().clone() {
+        if let etherparse::Ipv6ExtensionSlice::Fragment(frag) = ext {
+            if frag.is_fragmenting_payload() {
+                return Cow::Borrowed(pkt);
+            }
+            has_atomic_fragment = true;
+        }
+    }
+    if !has_atomic_fragment {
+        return Cow::Borrowed(pkt);
+    }
+
+    let mut new_payload_len = orig_payload_len;
+    let mut out = Vec::with_capacity(pkt.len());
+    out.extend_from_slice(&pkt[..40]);
+    let mut next_hdr_offset = 6usize;
+    for ext in ip.extensions().clone() {
+        match ext {
+            etherparse::Ipv6ExtensionSlice::Fragment(frag) => {
+                let Some(updated) = new_payload_len.checked_sub(8) else {
+                    return Cow::Borrowed(pkt);
+                };
+                new_payload_len = updated;
+                out[next_hdr_offset] = frag.next_header().0;
+            }
+            etherparse::Ipv6ExtensionSlice::HopByHop(ext)
+            | etherparse::Ipv6ExtensionSlice::Routing(ext)
+            | etherparse::Ipv6ExtensionSlice::DestinationOptions(ext) => {
+                next_hdr_offset = out.len();
+                out.extend_from_slice(ext.slice());
+            }
+            etherparse::Ipv6ExtensionSlice::Authentication(ext) => {
+                next_hdr_offset = out.len();
+                out.extend_from_slice(ext.slice());
+            }
+        }
+    }
+    out[4..6].copy_from_slice(&new_payload_len.to_be_bytes());
+    out.extend_from_slice(ip.payload().payload);
+    Cow::Owned(out)
+}
+
 /// Build the echo reply to an ICMP echo request (IPv4) or ICMPv6 echo request, or `None` when the
 /// packet is not one. The reply goes from the address the request was sent to back to its sender,
 /// and keeps the request's identifier, sequence number and payload. Both checksums are computed.
@@ -835,86 +1300,124 @@ fn build_echo_reply(sliced: &etherparse::SlicedPacket<'_>) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Build the TCP RST answering an inbound segment to an unserved quad-100 port, addressed back to
-/// `dst_ip` (the segment's source). Returns the IP packet bytes ready to write into the TUN, or
-/// `None` when no RST may be sent.
+/// Build the TCP RST answering an inbound segment to an unserved service-IP port (IPv4
+/// `100.100.100.100` or IPv6 `fd7a:115c:a1e0::53`), addressed back to `dst_ip` (the segment's
+/// source). Returns the IP packet bytes ready to write into the TUN, or `None` when no RST may be
+/// sent.
 ///
 /// Sequence-number rules are the reset generation in RFC 9293 §3.10.7, CLOSED state (the same ones
 /// smoltcp's `rst_reply` implements): an inbound RST is never answered with another RST; a segment
-/// carrying ACK is answered with a bare
-/// RST whose sequence number is that ACK; a segment without ACK is answered with RST|ACK carrying
-/// `SEG.SEQ + SEG.LEN` (the payload plus one for each of SYN and FIN, which occupy sequence space).
-/// A window of 0 is correct for a RST — the sender is being told to give up, not to send more.
-fn build_tcp_reset(dst_ip: Ipv4Addr, tcp: &etherparse::TcpSlice<'_>) -> Option<Vec<u8>> {
+/// carrying ACK is answered with a bare RST whose sequence number is that ACK; a segment without
+/// ACK is answered with RST|ACK carrying `SEG.SEQ + SEG.LEN` (the payload plus one for each of SYN
+/// and FIN, which occupy sequence space). A window of 0 is correct for a RST — the sender is being
+/// told to give up, not to send more.
+fn build_tcp_reset(dst_ip: IpAddr, tcp: &etherparse::TcpSlice<'_>) -> Option<Vec<u8>> {
     // Never reply to a RST with a RST: that is how two ends ping-pong resets forever.
     if tcp.rst() {
         return None;
     }
 
-    let builder = etherparse::PacketBuilder::ipv4(
-        MAGIC_DNS_IP.octets(),
-        dst_ip.octets(),
-        SERVICE_IP_REPLY_TTL,
-    )
-    .tcp(
-        tcp.destination_port(),
-        tcp.source_port(),
-        // Acknowledged data is where the peer already believes our send sequence is; an
-        // unacknowledged segment gets a reply at sequence 0.
-        if tcp.ack() {
-            tcp.acknowledgment_number()
-        } else {
-            0
-        },
-        0,
-    )
-    .rst();
-    // Only the un-ACKed case carries an ACK of its own (SYN and FIN each consume one sequence
-    // number on top of the payload).
-    let builder = if tcp.ack() {
-        builder
+    // Acknowledged data is where the peer already believes our send sequence is; an unacknowledged
+    // segment gets a reply at sequence 0. Only the un-ACKed case carries an ACK of its own (SYN and
+    // FIN each consume one sequence number on top of the payload).
+    let seq = if tcp.ack() {
+        tcp.acknowledgment_number()
     } else {
-        let seg_len = tcp.payload().len() as u32 + u32::from(tcp.syn()) + u32::from(tcp.fin());
-        builder.ack(tcp.sequence_number().wrapping_add(seg_len))
+        0
     };
+    let ack = (!tcp.ack()).then(|| {
+        let seg_len = tcp.payload().len() as u32 + u32::from(tcp.syn()) + u32::from(tcp.fin());
+        tcp.sequence_number().wrapping_add(seg_len)
+    });
 
-    let mut out = Vec::with_capacity(builder.size(0));
-    // Writing into a `Vec<u8>` is infallible; `PacketBuilder::write` only errors on I/O write
-    // failures, which a `Vec` never produces.
-    builder
-        .write(&mut out, &[])
-        .expect("writing an IPv4+TCP packet into a Vec is infallible");
+    let mut out = Vec::new();
+    match dst_ip {
+        IpAddr::V4(v4) => {
+            let builder = etherparse::PacketBuilder::ipv4(
+                MAGIC_DNS_IP.octets(),
+                v4.octets(),
+                SERVICE_IP_REPLY_TTL,
+            )
+            .tcp(tcp.destination_port(), tcp.source_port(), seq, 0)
+            .rst();
+            let builder = match ack {
+                Some(ack_num) => builder.ack(ack_num),
+                None => builder,
+            };
+            out.reserve(builder.size(0));
+            // Writing into a `Vec<u8>` is infallible; `PacketBuilder::write` only errors on I/O
+            // write failures, which a `Vec` never produces.
+            builder
+                .write(&mut out, &[])
+                .expect("writing an IPv4+TCP packet into a Vec is infallible");
+        }
+        IpAddr::V6(v6) => {
+            let builder = etherparse::PacketBuilder::ipv6(
+                MAGIC_DNS_IP_V6.octets(),
+                v6.octets(),
+                SERVICE_IP_REPLY_TTL,
+            )
+            .tcp(tcp.destination_port(), tcp.source_port(), seq, 0)
+            .rst();
+            let builder = match ack {
+                Some(ack_num) => builder.ack(ack_num),
+                None => builder,
+            };
+            out.reserve(builder.size(0));
+            builder
+                .write(&mut out, &[])
+                .expect("writing an IPv6+TCP packet into a Vec is infallible");
+        }
+    }
     Some(out)
 }
 
-/// Build the IPv4+UDP response packet carrying `dns_response` from `100.100.100.100:53` back to the
-/// original query's source `dst` (the host stub resolver), recomputing IPv4 + UDP checksums.
-/// Pure: the src/dst are swapped relative to the query (we answer FROM the service IP TO the
-/// querier). The returned bytes are an IP packet ready to write into the TUN.
+/// Build the IP+UDP response packet carrying `dns_response` from `100.100.100.100:53` (IPv4) or
+/// `[fd7a:115c:a1e0::53]:53` (IPv6) back to the original query's source `dst` (the host stub
+/// resolver), recomputing IP/UDP checksums. Pure: the src/dst are swapped relative to the query
+/// (we answer FROM the service IP TO the querier). The returned bytes are an IP packet ready to
+/// write into the TUN.
 ///
 /// `None` when `dns_response` does not fit: an IPv4 packet with a 20-byte header has room for at
-/// most 65,507 bytes of UDP payload, and a DNS message can be up to 65,535 bytes long (a DoH body,
-/// or an answer fetched over TCP). [`dns_reply_packet`] turns that case into a truncated reply.
-fn build_dns_response(dst: SocketAddrV4, dns_response: &[u8]) -> Option<Vec<u8>> {
-    let builder = etherparse::PacketBuilder::ipv4(
-        MAGIC_DNS_IP.octets(),
-        dst.ip().octets(),
-        SERVICE_IP_REPLY_TTL,
-    )
-    .udp(MAGIC_DNS_PORT, dst.port());
-
-    let mut out = Vec::with_capacity(builder.size(dns_response.len()));
-    // Writing into a `Vec<u8>` cannot fail on I/O, so the only error left is a payload too large
-    // for the IPv4 and UDP length fields.
-    builder.write(&mut out, dns_response).ok()?;
+/// most 65,507 bytes of UDP payload, an IPv6 non-jumbogram packet has room for at most 65,527
+/// bytes of UDP payload, and a DNS message can be up to 65,535 bytes long (a DoH body, or an
+/// answer fetched over TCP). [`dns_reply_packet`] turns that case into a truncated reply.
+fn build_dns_response(dst: SocketAddr, dns_response: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    match dst {
+        SocketAddr::V4(v4) => {
+            let builder = etherparse::PacketBuilder::ipv4(
+                MAGIC_DNS_IP.octets(),
+                v4.ip().octets(),
+                SERVICE_IP_REPLY_TTL,
+            )
+            .udp(MAGIC_DNS_PORT, v4.port());
+            out.reserve(builder.size(dns_response.len()));
+            // Writing into a `Vec<u8>` cannot fail on I/O, so the only error left is a payload too
+            // large for the IPv4 and UDP length fields.
+            builder.write(&mut out, dns_response).ok()?;
+        }
+        SocketAddr::V6(v6) => {
+            let builder = etherparse::PacketBuilder::ipv6(
+                MAGIC_DNS_IP_V6.octets(),
+                v6.ip().octets(),
+                SERVICE_IP_REPLY_TTL,
+            )
+            .udp(MAGIC_DNS_PORT, v6.port());
+            out.reserve(builder.size(dns_response.len()));
+            // Same for IPv6: fails only when payload exceeds the 16-bit IPv6/UDP length limit.
+            builder.write(&mut out, dns_response).ok()?;
+        }
+    }
     Some(out)
 }
 
-/// The packet answering a UDP query to `100.100.100.100:53` from `dst` with `dns_response`.
+/// The packet answering a UDP query to `100.100.100.100:53` or `[fd7a:115c:a1e0::53]:53` from
+/// `dst` with `dns_response`.
 ///
-/// A response that fits goes out as it is. One too large for an IPv4 UDP packet is replaced by a
-/// short response with the `TC` bit set ([`truncated_response`]): the header and question of
-/// `dns_response` and no records, so the stub resolver retries over TCP, where
+/// A response that fits goes out as it is. One too large for a UDP packet of `dst`'s family is
+/// replaced by a short response with the `TC` bit set ([`truncated_response`]): the header and
+/// question of `dns_response` and no records, so the stub resolver retries over TCP, where
 /// [`spawn_dns_tcp_service`] serves the full answer. Setting `TC` on the full response would leave
 /// it as large as before. `None` only when not even the short response can be built, which a
 /// DNS message never causes.
@@ -923,11 +1426,12 @@ fn build_dns_response(dst: SocketAddrV4, dns_response: &[u8]) -> Option<Vec<u8>>
 /// connection on a longer one, as Go's `maxReqSizeTCP` does, while UDP takes queries up to a full
 /// packet in both. A query that large is a question padded with EDNS options, not one a stub
 /// resolver sends.
-fn dns_reply_packet(dst: SocketAddrV4, dns_response: &[u8]) -> Option<Vec<u8>> {
+fn dns_reply_packet(dst: SocketAddr, dns_response: &[u8]) -> Option<Vec<u8>> {
     build_dns_response(dst, dns_response).or_else(|| {
         tracing::debug!(
             len = dns_response.len(),
-            "magic dns reply does not fit an ipv4 udp packet; sending a truncated reply"
+            family = if dst.is_ipv4() { "ipv4" } else { "ipv6" },
+            "magic dns reply does not fit a udp packet; sending a truncated reply"
         );
         build_dns_response(dst, &truncated_response(dns_response))
     })
@@ -1023,19 +1527,20 @@ enum Intercept {
     /// An ICMP or ICMPv6 echo request to either service IP. The pump writes the reply this carries
     /// back into the TUN. Never forwarded to the overlay.
     EchoReply(Vec<u8>),
-    /// A segment of a DNS-over-TCP connection to `100.100.100.100:53`. The pump injects the packet
-    /// into the service netstack, which terminates the connection and answers through
-    /// [`dns_over_tcp`](crate::dns_over_tcp); the reply segments come back out of that netstack and
-    /// are written into the TUN. Never forwarded to the overlay — quad-100 is ours.
+    /// A segment of a DNS-over-TCP connection to `100.100.100.100:53` or
+    /// `[fd7a:115c:a1e0::53]:53`. The pump injects the packet into the service netstack, which
+    /// terminates the connection and answers through [`dns_over_tcp`](crate::dns_over_tcp); the
+    /// reply segments come back out of that netstack and are written into the TUN. Never forwarded
+    /// to the overlay — both service IPs are ours.
     DnsStream,
     /// An authoritative [`Decision::Reply`] (cache / in-tailnet name): the synthesized reply bytes
     /// are carried out for the pump to write back into the TUN INLINE (the fast path — no overlay
     /// round-trip). The pump must NOT forward the packet to the overlay.
     Reply {
-        /// The DNS wire response to wrap in an IPv4+UDP packet and write back into the TUN.
+        /// The DNS wire response to wrap in an IPv4/IPv6+UDP packet and write back into the TUN.
         response: Vec<u8>,
         /// The reply's destination (the host stub resolver) — the query's source endpoint.
-        src: SocketAddrV4,
+        src: SocketAddr,
     },
     /// A [`Decision::Forward`] (recursive / split-DNS). The slow overlay round-trip must be SPAWNED
     /// by the pump rather than awaited inline (anti-HOL-blocking). Carries the already-resolved
@@ -1059,7 +1564,7 @@ enum Intercept {
         /// same reason the plan is: the spawned forward no longer has the view.
         retry: TcpRetry,
         /// The reply's destination (the host stub resolver) — the query's source endpoint.
-        src: SocketAddrV4,
+        src: SocketAddr,
     },
 }
 
@@ -1142,9 +1647,9 @@ fn plan_intercept(view: &DnsView, pkt: &[u8]) -> Intercept {
 }
 
 /// Write an authoritative MagicDNS reply (the fast path) back into the TUN inline. The synthesized
-/// IPv4+UDP packet goes straight back to the querier via `device` — no host loopback socket and no
-/// overlay egress for the DNS itself (anti-leak).
-async fn send_dns_reply(device: &Arc<AsyncTunTransport>, src: SocketAddrV4, response: &[u8]) {
+/// IPv4/IPv6+UDP packet goes straight back to the querier via `device` — no host loopback socket
+/// and no overlay egress for the DNS itself (anti-leak).
+async fn send_dns_reply(device: &Arc<AsyncTunTransport>, src: SocketAddr, response: &[u8]) {
     if let Some(pkt) = dns_reply_packet(src, response) {
         send_local_reply(device, pkt, "magic dns tun reply").await;
     }
@@ -1222,6 +1727,13 @@ async fn up_pump(
         // is held across the intercept's `await` (the iterator is not `Send`; `PacketMut`
         // is). Then process the batch, peeling off MagicDNS queries.
         let batch: Vec<_> = dev_up.recv().await.into_iter().collect();
+        // Packets bound for the overlay, handed to the dataplane in batches of at most
+        // `EGRESS_BATCH`. The handoff waits for room in the bounded dataplane input, as Go's TUN
+        // read waits for wireguard-go to ask for packets (`net/tstun/wrap.go:868-876`): a stalled
+        // dataplane stops this pump reading the device, and the kernel queue sheds the overflow.
+        // Never a non-blocking send that drops on full: one device read carries many packets, and
+        // only the first would fit the one-batch queue.
+        let mut overlay = Vec::new();
         for pkt in batch {
             match pkt {
                 Ok(p) => {
@@ -1235,7 +1747,10 @@ async fn up_pump(
                     let plan = plan_intercept(&dns_view_rx.borrow(), p.as_ref());
                     match plan {
                         Intercept::NotIntercepted => {
-                            if up.send(vec![p]).is_err() {
+                            overlay.push(p);
+                            if overlay.len() >= crate::netstack_actor::EGRESS_BATCH
+                                && up.send_async(std::mem::take(&mut overlay)).await.is_err()
+                            {
                                 return;
                             }
                         }
@@ -1262,7 +1777,8 @@ async fn up_pump(
                         // that netstack's downlink and are written into the TUN there, so nothing
                         // is written back here. Never forwarded to the overlay.
                         Intercept::DnsStream => {
-                            dns_tcp_tx.send_async(p.as_ref()).await;
+                            let normalized = normalize_ipv6_atomic_fragment(p.as_ref());
+                            dns_tcp_tx.send_async(&normalized).await;
                         }
                         // Authoritative reply (fast path): write it back into the TUN inline.
                         Intercept::Reply { response, src } => {
@@ -1302,6 +1818,9 @@ async fn up_pump(
                 Err(e) => tracing::warn!(error = %e, "tun recv error"),
             }
         }
+        if !overlay.is_empty() && up.send_async(overlay).await.is_err() {
+            return;
+        }
         // Reap finished forward tasks without blocking (mirrors `magic_dns.rs:632`).
         while forwards.try_join_next().is_some() {}
     }
@@ -1314,7 +1833,7 @@ async fn run_forward(
     query: Vec<u8>,
     servfail: Vec<u8>,
     retry: TcpRetry,
-    src: SocketAddrV4,
+    src: SocketAddr,
 ) {
     let response = match plan {
         RecursivePlan::Udp(ups) => {
@@ -1434,30 +1953,194 @@ async fn spawn_dns_tcp_netstack(
         tracing::warn!("magic dns tcp netstack stopped!");
     });
 
-    // Assign the service IP before any segment is pumped in: a stack with no address drops what it
-    // cannot claim, and the run loop is already up so this round-trips.
-    if let Err(e) = channel.set_ips([core::net::IpAddr::V4(MAGIC_DNS_IP)]).await {
+    // Assign both service IPs before any segment is pumped in: a stack with no address drops what
+    // it cannot claim, and the run loop is already up so this round-trips.
+    if let Err(e) = channel
+        .set_ips([
+            core::net::IpAddr::V4(MAGIC_DNS_IP),
+            core::net::IpAddr::V6(MAGIC_DNS_IP_V6),
+        ])
+        .await
+    {
         tracing::error!(error = %e, "magic dns tcp netstack address assignment failed; dns over tcp inert");
         return (up_tx, down_rx);
     }
 
-    // Bind here rather than inside the server task so the listener exists before the pump can hand
-    // this stack its first SYN.
-    let addr = SocketAddr::V4(SocketAddrV4::new(MAGIC_DNS_IP, MAGIC_DNS_PORT));
-    match channel.tcp_listen(addr).await {
-        Ok(listener) => {
-            joinset.spawn(crate::dns_over_tcp::serve(
-                listener,
-                dns_view_rx,
-                forward_channel,
-            ));
-        }
-        Err(e) => {
-            tracing::error!(error = %e, %addr, "magic dns tcp listen failed; dns over tcp inert");
+    // Bind both listeners here rather than inside the server task so both exist before the pump can
+    // hand this stack its first SYN (Go v1.106.0 `wgengine/netstack/netstack.go:1741-1749`,
+    // `net/dns/manager.go:715-821`).
+    for addr in [
+        SocketAddr::V4(SocketAddrV4::new(MAGIC_DNS_IP, MAGIC_DNS_PORT)),
+        SocketAddr::V6(SocketAddrV6::new(MAGIC_DNS_IP_V6, MAGIC_DNS_PORT, 0, 0)),
+    ] {
+        match channel.tcp_listen(addr).await {
+            Ok(listener) => {
+                joinset.spawn(crate::dns_over_tcp::serve(
+                    listener,
+                    dns_view_rx.clone(),
+                    forward_channel.clone(),
+                ));
+            }
+            Err(e) => {
+                tracing::error!(error = %e, %addr, "magic dns tcp listen failed; dns over tcp inert");
+            }
         }
     }
 
     (up_tx, down_rx)
+}
+
+impl TunActor {
+    fn active_exit_peer(&self) -> Option<&ts_control::Node> {
+        let sel = self.env.exit_node()?;
+        let peers = self.peers.as_ref()?;
+        let id = sel.resolve(peers.peers().values())?;
+        peers.peers().values().find(|peer| peer.stable_id == id)
+    }
+
+    /// Compute the desired [`ts_host_net::HostDns`] from the retained DNS config, live
+    /// `accept_dns` preference, self-node expiry state, and active exit peer, and reconcile the
+    /// host resolver.
+    ///
+    /// Mirrors Go v1.106.0 `ipn/ipnlocal/local.go:6455,6539` and
+    /// `wgengine/userspace.go:858,913-951`.
+    fn reconcile_host_dns(&mut self) {
+        let Some(if_name) = self.if_name.clone() else {
+            return;
+        };
+        // A withdrawn tunnel gets no host DNS, like an expired self key (Go v1.106.0
+        // `ipn/ipnlocal/local.go:7204` reconfigures with an empty `dns.Config`).
+        let self_expired = self.withdrawn
+            || self.routes_withdrawn
+            || is_self_expired(self.self_node.as_deref(), now_unix_secs());
+        let exit_node = self.active_exit_peer();
+        // The same per-peer routes the overlay route table installs (`host_routes_from_node`).
+        let accept_routes = self.env.accept_routes();
+        let exit_id = exit_node.map(|n| n.stable_id.clone());
+        let peers = self.peers.as_deref();
+        let routed = |ip: Ipv4Addr| {
+            peers.is_some_and(|peers| {
+                peers.peers().values().any(|peer| {
+                    peer.routes_to_install(accept_routes, exit_id.as_ref())
+                        .any(|route| route.contains(&IpAddr::V4(ip)))
+                })
+            })
+        };
+        let desired = desired_host_dns(
+            self.dns_config.as_ref(),
+            if_name,
+            self.env.accept_dns(),
+            self_expired,
+            exit_node,
+            &routed,
+        );
+        self.reconcile_host_dns_with(desired);
+    }
+
+    /// Reconcile the host resolver toward an explicit `desired` [`ts_host_net::HostDns`].
+    ///
+    /// Passing `HostDns::default()` withdraws host DNS and records the empty config as the last
+    /// desired config (so a subsequent major link change does not resurrect stale settings).
+    /// This is also the hook point for future key-expiry / node-removal engine-block withdrawal
+    /// (Go v1.106.0 `ipn/ipnlocal/local.go:7199-7204`).
+    fn reconcile_host_dns_with(&mut self, desired: ts_host_net::HostDns) {
+        if let Some(guard) = self.host_guard.as_mut() {
+            self.dns_retry_pending = guard.reconcile_dns(desired, &self.dns_health_tx);
+        }
+    }
+
+    /// Discover the host's external LAN subnets when an exit node is configured.
+    ///
+    /// Go logs a failed scan and goes on with none (v1.106.0 `ipn/ipnlocal/local.go:6978-6981`),
+    /// which removes the LAN routes or exceptions in place until the next reconfig. We reuse the
+    /// last successful scan instead, and scan again on the next apply. A successful scan that
+    /// finds nothing still clears them.
+    fn lan_subnets_for_apply(
+        &mut self,
+        if_name: &str,
+        exit_node_configured: bool,
+    ) -> Vec<ipnet::IpNet> {
+        if !exit_node_configured {
+            // Clear the cache when the exit node is turned off so a failed scan after
+            // re-enabling on a different network cannot resurrect an old LAN subnet.
+            self.last_lan_subnets.clear();
+            return Vec::new();
+        }
+        #[cfg(test)]
+        let scan = match &self.lan_subnets_override {
+            Some(overridden) => overridden.clone().map_err(ts_host_net::HostNetError::Route),
+            None => ts_host_net::external_lan_subnets(if_name),
+        };
+        #[cfg(not(test))]
+        let scan = ts_host_net::external_lan_subnets(if_name);
+        match scan {
+            Ok(subnets) => {
+                self.last_lan_subnets.clone_from(&subnets);
+                subnets
+            }
+            Err(e) => {
+                tracing::warn!(
+                    %if_name,
+                    error = %e,
+                    "failed to discover external LAN subnets; keeping the last ones found"
+                );
+                self.last_lan_subnets.clone()
+            }
+        }
+    }
+
+    /// Recompute the host routes from the live preferences and the retained peers, and apply
+    /// them on the built device. `None` before the device is built.
+    ///
+    /// `exit_node_configured` is the caller's snapshot of the exit-node preference, so a handler
+    /// that also feeds DNS sees one configuration.
+    fn apply_host_routes(
+        &mut self,
+        exit_node_configured: bool,
+    ) -> Option<Result<(), ts_host_net::HostNetError>> {
+        let (Some(self_node), Some(if_name)) = (self.self_node.clone(), self.if_name.clone())
+        else {
+            return None;
+        };
+        self.host_guard.as_ref()?;
+        // Even an unchanged snapshot can retry a failed route deletion on this interface.
+        // While withdrawn, construct the empty route set directly from the interface and self
+        // addresses without scanning LAN interfaces or folding peer host routes.
+        let routes = if self.withdrawn {
+            if !exit_node_configured {
+                self.last_lan_subnets.clear();
+            }
+            withdrawn_host_routes(&self_node, if_name)
+        } else {
+            // The one-CGNAT decision is re-resolved on every apply rather than carried over from
+            // the build path, like Go's per-reconfig `shouldUseOneCGNATRoute`: the attribute can
+            // change under a new netmap, and another CGNAT interface may have come or gone since
+            // the device was built.
+            let one_cgnat_route = one_cgnat_route_for(&self_node, &if_name);
+            let lan_subnets = self.lan_subnets_for_apply(&if_name, exit_node_configured);
+            let exit_routes = exit_node_configured.then_some(ExitNodeHostRoutes {
+                allow_lan_access: self.env.exit_node_allow_lan_access(),
+                lan_subnets: &lan_subnets,
+            });
+            host_routes_from_node(
+                &self_node,
+                self.peers.as_deref(),
+                if_name,
+                self.env.accept_routes(),
+                exit_routes,
+                one_cgnat_route,
+            )
+        };
+        let result = self
+            .host_guard
+            .as_mut()?
+            .apply_routes(&routes, &self.router_health_tx);
+        if routes_went_in(&result) {
+            self.routes_withdrawn = self.withdrawn;
+        }
+        self.route_apply_pending = result.is_err();
+        Some(result)
+    }
 }
 
 impl kameo::Actor for TunActor {
@@ -1469,11 +2152,23 @@ impl kameo::Actor for TunActor {
         // The overlay netstack `Channel` (the forwarder netstack's, reused) used by
         // `plan_intercept`/`run_forward` to forward recursive / split-DNS queries over the overlay.
         Channel,
+        // Health-warning cell for host DNS apply failures (Go `osConfigurationSetWarnable`).
+        watch::Sender<Option<String>>,
+        // Health-warning cell for host route apply failures (Go `SetRouterHealth`).
+        watch::Sender<Option<String>>,
     );
     type Error = Error;
 
     async fn on_start(
-        (env, tun_config, overlay_to_dataplane, overlay_from_dataplane, channel): Self::Args,
+        (
+            env,
+            tun_config,
+            overlay_to_dataplane,
+            overlay_from_dataplane,
+            channel,
+            dns_health_tx,
+            router_health_tx,
+        ): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
         // We need the tailnet /32 prefix to build the device, which control only assigns at
@@ -1482,6 +2177,9 @@ impl kameo::Actor for TunActor {
         // Also track peer state so the in-datapath MagicDNS responder can resolve peer names
         // authoritatively — mirrors `MagicDnsActor`'s `PeerState` subscription.
         env.subscribe::<Arc<PeerState>>(&slf).await?;
+        // Re-apply the last desired host DNS config on a major online link change (Go v1.106.0
+        // `wgengine/userspace.go:1183-1215`).
+        env.subscribe::<crate::MajorLinkChange>(&slf).await?;
 
         // Seed the MagicDNS view with the runtime IPv6 gate (default off) + the current accept-dns
         // value; control/peer updates clone-and-modify it (re-reading accept-dns live each time).
@@ -1501,11 +2199,25 @@ impl kameo::Actor for TunActor {
             overlay_from_dataplane: Some(overlay_from_dataplane),
             host_guard: None,
             peers: None,
+            last_lan_subnets: Vec::new(),
             self_node: None,
+            dns_config: None,
             if_name: None,
-            last_magic_dns: false,
+            dns_health_tx,
+            router_health_tx,
+            self_expiry_wake: None,
+            withdrawn: false,
+            routes_withdrawn: false,
+            route_apply_pending: false,
+            dns_retry_pending: None,
+            withdrawal_cleanup_retry: None,
+            withdrawal_cleanup_for_withdrawn: None,
+            withdrawal_cleanup_attempt: 0,
+            withdrawal_cleanup_gen: 0,
             dns_view,
             channel,
+            #[cfg(test)]
+            lan_subnets_override: None,
         })
     }
 }
@@ -1516,16 +2228,41 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
     async fn handle(
         &mut self,
         msg: Arc<ts_control::StateUpdate>,
-        _ctx: &mut Context<Self, Self::Reply>,
+        ctx: &mut Context<Self, Self::Reply>,
     ) {
         // Refresh the MagicDNS view from this control update (DNS config + self node), preserving
         // the peer db and the IPv6 gate. Read by the UP pump's in-datapath responder. Done on EVERY
         // update, including ones with no node (so a DNS-config-only update still lands). The exit
-        // node is re-resolved against the (preserved) peer db so `exit_doh` tracks the active exit.
+        // node is re-resolved against the (preserved) peer db so `exit_doh` tracks the active exit,
+        // except while withdrawn (Go v1.106.0 ipn/ipnlocal/local.go:7199-7204 reconfigures DNS with
+        // an empty `dns.Config{}`).
         let env = &self.env;
+        let withdrawn = self.withdrawn;
         self.dns_view.send_modify(|view| {
-            *view = Arc::new(rebuild_dns_view(env, &msg, view));
+            let mut next = rebuild_dns_view(env, &msg, view);
+            if withdrawn {
+                next.exit_doh = None;
+            }
+            *view = Arc::new(next);
         });
+
+        // Retain the latest DNS config across deltas, even before the first self node arrives.
+        if let Some(cfg) = &msg.dns_config {
+            self.dns_config = Some(cfg.clone());
+        }
+        // Keep self_node live on every update that carries one (e.g. key expiry / renewal).
+        if let Some(node) = &msg.node {
+            self.self_node = Some(Arc::new(node.clone()));
+            self.arm_self_expiry(ctx.actor_ref().downgrade());
+        }
+
+        // If the device is already built, reconcile host DNS on every StateUpdate (Go v1.106.0
+        // ipn/ipnlocal/local.go:6455,6539; wgengine/userspace.go:858,913-951) and return.
+        if self.host_guard.is_some() {
+            self.reconcile_host_dns();
+            self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
+            return;
+        }
 
         let Some(self_node) = &msg.node else {
             return;
@@ -1558,75 +2295,78 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
 
         let if_name = device.name();
 
-        // FAIL-CLOSED host integration: program routes/DNS before any packet flows. If host
-        // programming is unsupported or fails, tear down and stay idle — never pump on an
-        // unrouted TUN (a half-configured host could leak or black-hole). `apply_*`/`teardown` are
-        // synchronous (they shell out via `std::process`); called directly here rather than via
-        // `block_in_place` because the commands are fast (device creation above is likewise
-        // effectively blocking) and `block_in_place` would panic under a current-thread runtime.
+        // Program host routes/DNS before any packet flows. If host programming is unsupported or
+        // fails, tear down and leave the TUN idle rather than pumping on a half-configured
+        // interface. Tearing down the TUN does not block host traffic (it is not fail-closed for
+        // the host): once TUN routes are removed, host traffic stays on the host's existing
+        // routes. `apply_*`/`teardown` are synchronous (they shell out via `std::process`); called
+        // directly here rather than via `block_in_place` because the commands are fast (device
+        // creation above is likewise effectively blocking) and `block_in_place` would panic under
+        // a current-thread runtime.
         let mut host = match ts_host_net::host_net() {
             Ok(h) => h,
             Err(e) => {
-                tracing::error!(error = %e, "host net unsupported; TUN idle (fail-closed)");
+                tracing::error!(
+                    error = %e,
+                    "host net unsupported; TUN idle, host traffic stays on existing routes"
+                );
                 return;
             }
         };
-        // Whether MagicDNS is enabled AND accepted drives both the `100.100.100.100/32` route (so
-        // quad-100 queries enter the TUN) and pointing the host resolver at the MagicDNS IP. With
-        // `--accept-dns` off, the node ignores the tailnet DNS config: neither is programmed (the
-        // responder would `REFUSED` every query anyway), mirroring Go's empty-config behavior.
-        let accept_dns = self.env.accept_dns();
-        let magic_dns = accept_dns && msg.dns_config.as_ref().is_some_and(|d| d.magic_dns);
 
         // Host-route gating read LIVE from `Env` (not a frozen spawn-time snapshot): subnet routes
-        // are gated on `--accept-routes`, and the host `/0` comes only from the selected exit peer.
-        // The exit-node selector is resolved against the live peer set to a stable id, exactly as
-        // the route updater does (`route_updater.rs:219-222`) and the `build_dns_view`/`PeerState`
-        // exit_doh resolution above — so the host FIB picks the SAME exit peer as the overlay route
-        // table + source filter (anti-leak coupling). `None` (no exit node, or an unmatched
-        // selector) ⇒ no peer receives a host `/0` (fail-closed).
+        // are gated on `--accept-routes`, and the host `/0` is installed whenever an exit node is
+        // configured (Go v1.106.0 ipn/ipnlocal/local.go:6953-6977), even before any peer list
+        // arrives or when the selector matches no peer yet, so traffic blackholes in the overlay
+        // router instead of leaking out the host's local network.
         let accept_routes = self.env.accept_routes();
-        let exit_id = self.env.exit_node().as_ref().and_then(|sel| {
-            self.peers
-                .as_ref()
-                .and_then(|peers| sel.resolve(peers.peers().values()))
-        });
-        // One `/10` instead of per-peer `/32`s: control's attribute, else the platform default
-        // (macOS/Android look for another interface already using the CGNAT range). Go
-        // `shouldUseOneCGNATRoute`. The interface probe is deliberately not cached: it runs once
-        // per host-FIB apply, which is a peer/netmap change, and a stale answer would outlive the
-        // interface that justified it.
-        let one_cgnat_route = one_cgnat_route_for(self_node, &if_name);
-        let routes = host_routes_from_node(
-            self_node,
-            self.peers.as_deref(),
-            if_name.clone(),
-            accept_routes,
-            exit_id.as_ref(),
-            magic_dns,
-            one_cgnat_route,
-        );
-        if let Err(e) = host.apply_routes(&routes) {
-            tracing::error!(error = %e, "host route programming failed; TUN idle (fail-closed)");
+        let exit_node_configured = self.env.exit_node().is_some();
+        let routes = if self.withdrawn {
+            if !exit_node_configured {
+                self.last_lan_subnets.clear();
+            }
+            withdrawn_host_routes(self_node, if_name.clone())
+        } else {
+            let lan_subnets = self.lan_subnets_for_apply(&if_name, exit_node_configured);
+            let exit_routes = exit_node_configured.then_some(ExitNodeHostRoutes {
+                allow_lan_access: self.env.exit_node_allow_lan_access(),
+                lan_subnets: &lan_subnets,
+            });
+            // One `/10` instead of per-peer `/32`s: control's attribute, else the platform default
+            // (macOS/Android look for another interface already using the CGNAT range). Go
+            // `shouldUseOneCGNATRoute`. The interface probe is deliberately not cached: it runs once
+            // per host-FIB apply, which is a peer/netmap change, and a stale answer would outlive the
+            // interface that justified it.
+            let one_cgnat_route = one_cgnat_route_for(self_node, &if_name);
+            host_routes_from_node(
+                self_node,
+                self.peers.as_deref(),
+                if_name.clone(),
+                accept_routes,
+                exit_routes,
+                one_cgnat_route,
+            )
+        };
+        let applied = host.apply_routes(&routes);
+        set_router_health(&self.router_health_tx, applied.as_ref().err());
+        // Only a cleanup failure leaves the routes in; a fresh host has nothing to clean up.
+        if let Err(e) = applied.as_ref()
+            && !routes_went_in(&applied)
+        {
+            tracing::error!(
+                error = %e,
+                "host route programming failed; TUN torn down, host traffic stays on existing routes"
+            );
             host.teardown();
             return; // device drops here -> interface torn down; overlay halves already taken -> idle.
         }
-        // Store the bits the `PeerState` re-apply path needs to rebuild the route set without a
-        // fresh `StateUpdate`: the self node, the (stable) interface name, and the MagicDNS bool.
-        self.self_node = Some(Arc::new(self_node.clone()));
-        self.if_name = Some(if_name.clone());
-        self.last_magic_dns = magic_dns;
-        if let Err(e) = host.apply_dns(&host_dns_from_dns_config(
-            msg.dns_config.as_ref(),
-            if_name,
-            accept_dns,
-        )) {
-            // Best-effort: routes are already up. With MagicDNS on, the resolver now points at
-            // `100.100.100.100` (intercepted in the UP pump below); with it off, nameservers are
-            // empty (no-op).
-            tracing::warn!(error = %e, "host dns programming failed (continuing; routes are up)");
-        }
-        self.host_guard = Some(HostGuard(host));
+        self.routes_withdrawn = self.withdrawn;
+        self.route_apply_pending = applied.is_err();
+        // Retain the device identity for route and DNS updates on every `PeerState` / `StateUpdate`.
+        self.if_name = Some(if_name);
+        self.host_guard = Some(HostGuard::new(host));
+        self.reconcile_host_dns();
+        self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
 
         // UP: device -> {in-datapath MagicDNS responder | dataplane}.
         let dev_up = device.clone();
@@ -1668,34 +2408,38 @@ impl Message<Arc<ts_control::StateUpdate>> for TunActor {
 impl Message<Arc<PeerState>> for TunActor {
     type Reply = ();
 
-    async fn handle(&mut self, state: Arc<PeerState>, _ctx: &mut Context<Self, Self::Reply>) {
+    async fn handle(&mut self, state: Arc<PeerState>, ctx: &mut Context<Self, Self::Reply>) {
         // Store the latest peer db so the host-FIB peer-route fold can be (re)computed: on the next
         // device build (if the device isn't up yet) and on this re-apply path (if it is).
         self.peers = Some(state.peers.clone());
+        self.withdrawn = state.withdrawn;
 
-        // Resolve the configured exit node to a stable id ONCE against this peer set, reused for both
-        // the `exit_doh` (MagicDNS) and the host `/0` (route fold) below so they can't disagree within
-        // one handler — mirroring `route_updater.rs:219-222`'s single per-rebuild resolution. The
-        // netstack path learns the active exit node from a separate route-updater-published
-        // `ActiveExitNode` message; the TunActor has no such subscription, so it resolves the selector
-        // against the peer db here (and on every StateUpdate). Fail-closed `None` if unmatched.
-        let exit_id = self
-            .env
-            .exit_node()
-            .as_ref()
-            .and_then(|sel| sel.resolve(state.peers.peers().values()));
+        // Snapshot the live exit-node preference once for this handler so MagicDNS DoH resolution
+        // and the host-FIB default-route decision see the same configuration.
+        let exit_node = self.env.exit_node();
+        let exit_node_configured = exit_node.is_some();
 
         // Feed the peer database into the MagicDNS view so the in-datapath responder resolves peer
         // names authoritatively. Mirrors `MagicDnsActor`'s `PeerState` handler. `exit_doh` is the
-        // resolved exit peer's peerAPI DoH endpoint (fail-closed `None` if it can't proxy DNS).
-        let exit_doh = exit_id.as_ref().and_then(|id| {
-            state
-                .peers
-                .peers()
-                .values()
-                .find(|peer| &peer.stable_id == id)
-                .and_then(|n| n.peerapi_doh_addr())
-        });
+        // resolved exit peer's peerAPI DoH endpoint (fail-closed `None` if it can't proxy DNS, or
+        // while withdrawn: Go v1.106.0 ipn/ipnlocal/local.go:7199-7204, wgengine/userspace.go:947
+        // reconfigures DNS with an empty `dns.Config{}` on withdrawal, so retained peer rows must
+        // not drive exit-node DoH while withdrawn).
+        let exit_doh = if state.withdrawn {
+            None
+        } else {
+            let exit_id = exit_node
+                .as_ref()
+                .and_then(|sel| sel.resolve(state.peers.peers().values()));
+            exit_id.as_ref().and_then(|id| {
+                state
+                    .peers
+                    .peers()
+                    .values()
+                    .find(|peer| &peer.stable_id == id)
+                    .and_then(|n| n.peerapi_doh_addr())
+            })
+        };
         // Re-read the live accept-dns cell on this rebuild (it is runtime-settable): a
         // `Device::set_accept_dns` republish lands here, re-applying the in-datapath `decide` gate.
         let accept_dns = self.env.accept_dns();
@@ -1707,57 +2451,344 @@ impl Message<Arc<PeerState>> for TunActor {
             *view = Arc::new(next);
         });
 
-        // Re-steer the host FIB to reflect the new peer set / a runtime accept-routes / exit-node
-        // toggle (closes the host-FIB re-steer follow-up). Only when the device is already built —
-        // before that, the build path will fold the now-stored peers itself. `set_accept_routes` /
-        // `set_exit_node` re-broadcast `Arc<PeerState>` (via `RepublishState`), so a runtime toggle
-        // lands here too, re-applying with the live `accept_routes`/`exit_id`.
-        if let (Some(guard), Some(self_node), Some(if_name)) = (
-            self.host_guard.as_mut(),
-            self.self_node.as_ref(),
-            self.if_name.as_ref(),
-        ) {
-            // `apply_routes` is an idempotent add-new/remove-gone diff with per-call rollback, so
-            // re-applying a fresh set is safe and non-flapping; re-apply under the SAME `if_name` the
-            // device was built with (the host-net `debug_assert`). `accept_routes` is read live.
-            //
-            // The one-CGNAT decision is re-resolved on every apply rather than carried over from
-            // the build path, like Go's per-reconfig `shouldUseOneCGNATRoute`: the attribute can
-            // change under a new netmap, and another CGNAT interface may have come or gone since
-            // the device was built.
-            let one_cgnat_route = one_cgnat_route_for(self_node, if_name);
-            let routes = host_routes_from_node(
-                self_node,
-                Some(&state.peers),
-                if_name.clone(),
-                self.env.accept_routes(),
-                exit_id.as_ref(),
-                self.last_magic_dns,
-                one_cgnat_route,
-            );
-            if let Err(e) = guard.apply_routes(&routes) {
-                // FAIL-CLOSED, exactly like the build path: drop the host guard so its `Drop`
-                // reverses all host route/DNS state (no half-configured FIB can leak or black-hole);
-                // the actor stays up but the TUN is now unrouted — idle. A subsequent peer/control
-                // update will not re-program (the guard is gone), so this is a terminal idle, the
-                // host-side analogue of the build path's `teardown(); return`.
-                //
-                // Unlike the build path (which returns before the pumps are spawned, so the device
-                // Arc drops and the interface goes fully down), here the pump tasks keep the
-                // interface UP with only its on-link self `/32`. That is still fail-closed: with
-                // every peer/exit/subnet route removed from the host FIB, the OS steers no
-                // peer/internet traffic into the TUN — the surviving on-link `/32` is just the
-                // node's own address. Routes torn down ⟹ no leak, even though the iface lingers.
-                tracing::error!(error = %e, "host route re-steer failed; tearing down host FIB (fail-closed)");
-                self.host_guard = None;
+        // Re-steer the host FIB and reconcile host DNS to reflect the new peer set or a runtime
+        // `set_accept_routes` / `set_accept_dns` / `set_exit_node` toggle. Only when the device is
+        // already built — before that, the build path will fold the now-stored peers and DNS itself.
+        if let Some(result) = self.apply_host_routes(exit_node_configured) {
+            let route_err = result.err();
+
+            // Reconcile host DNS even after a route error (Go v1.106.0
+            // wgengine/userspace.go:913-951), so a route failure never suppresses a DNS
+            // withdrawal or its health warning.
+            self.reconcile_host_dns();
+
+            if let Some(e) = route_err {
+                log_resteer_failure(&e);
             }
         }
+        self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
+    }
+}
+
+impl Message<crate::MajorLinkChange> for TunActor {
+    type Reply = ();
+
+    async fn handle(&mut self, _msg: crate::MajorLinkChange, ctx: &mut Context<Self, Self::Reply>) {
+        // The same live gates `reconcile_host_dns` applies (Go v1.106.0
+        // `ipn/ipnlocal/node_backend.go:1515-1517,1587-1589`).
+        let withdraw = self.withdrawn
+            || self.routes_withdrawn
+            || is_self_expired(self.self_node.as_deref(), now_unix_secs())
+            || !self.env.accept_dns();
+        if let Some(guard) = self.host_guard.as_mut() {
+            self.dns_retry_pending = guard.reapply_dns(withdraw, &self.dns_health_tx);
+        }
+
+        // A new network can bring new LAN subnets. With an exit node and LAN access, re-scan
+        // and re-apply the routes so the new LAN gets its exception and the old one loses it
+        // (Go v1.106.0 `ipn/ipnlocal/local.go:1258-1279`, `linkChange` -> `authReconfig`).
+        // Also retry failed route recovery from withdrawal, or any incomplete route apply (such
+        // as obsolete-route cleanup), on every link change independent of the LAN rescan gate, so
+        // an unchanged continuing map does not stay stuck with stale routes.
+        let exit_node_configured = self.env.exit_node().is_some();
+        let rescan_lan = exit_node_configured && self.env.exit_node_allow_lan_access();
+        let retry_recovery = self.routes_withdrawn && !self.withdrawn;
+        // The last scan found the old network's subnets. Clear the cache on every major link
+        // change (even with LAN access off or no rescan), so a failed scan on the new network
+        // gives no stale LAN exception, as Go does when its scan fails
+        // (`ipn/ipnlocal/local.go:6978-6986`).
+        self.last_lan_subnets.clear();
+        if rescan_lan || retry_recovery || self.route_apply_pending {
+            let routes_were_withdrawn = self.routes_withdrawn;
+            if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
+                log_resteer_failure(&e);
+            }
+            // The routes of a live snapshot went in after a failed recovery: DNS may follow.
+            if routes_were_withdrawn && !self.routes_withdrawn {
+                self.reconcile_host_dns();
+            }
+        }
+        self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
+    }
+}
+
+/// Whether the routes of an apply are in the host: it succeeded, or only the deletion of old
+/// routes failed ([`ts_host_net::HostNetError::RouteCleanup`]).
+fn routes_went_in(result: &Result<(), ts_host_net::HostNetError>) -> bool {
+    matches!(
+        result,
+        Ok(()) | Err(ts_host_net::HostNetError::RouteCleanup(_))
+    )
+}
+
+/// A live route update failed on a device whose routes were already in place.
+///
+/// The guard and its routes stay. `HostNet::apply_routes` rolls back its own partial state on
+/// error, so the host keeps the routes of the last successful apply. The rollback is best
+/// effort: a route it cannot delete is logged and stays tracked, so a later apply or the
+/// teardown removes it. If the last successful apply had an exit node, its default routes keep
+/// internet traffic in the TUN. Dropping the guard instead would remove them, and host traffic
+/// would follow the uplink's default route around the exit node. It would also stop every later
+/// retry. The next peer-state update applies the routes again, and so does a link change while
+/// an exit node with LAN access is set (Go v1.106.0 `ipn/ipnlocal/local.go:1258-1262`).
+///
+/// Go does the same: a failed `router.Set` is logged and recorded as router health, and the
+/// engine keeps its router (v1.106.0 `wgengine/userspace.go:913-921`). `HostGuard::apply_routes`
+/// has already recorded the error in `Status::health`; the next successful apply clears it. The
+/// build path still tears down, because nothing was routed before it.
+fn log_resteer_failure(error: &ts_host_net::HostNetError) {
+    tracing::error!(
+        %error,
+        "host route re-steer failed; keeping the previous host routes and retrying on the next update"
+    );
+}
+
+/// The self key's expiry passed: reconcile host DNS, as Go's netmap expiry timer reruns the
+/// netmap for the self node too (Go v1.106.0 `ipn/ipnlocal/local.go:1980-1988`,
+/// `ipn/ipnlocal/expiry.go` `nextPeerExpiry` includes the self node). Without it, an expiry with
+/// no later map, peer change or block edge (a removed node is already blocked) would leave host DNS
+/// enabled past the expiry.
+struct SelfKeyExpiryWake;
+
+impl Message<SelfKeyExpiryWake> for TunActor {
+    type Reply = ();
+
+    async fn handle(&mut self, _msg: SelfKeyExpiryWake, ctx: &mut Context<Self, Self::Reply>) {
+        self.reconcile_host_dns();
+        // Early (the wall clock stepped back): wait again.
+        if !is_self_expired(self.self_node.as_deref(), now_unix_secs()) {
+            self.arm_self_expiry(ctx.actor_ref().downgrade());
+        }
+    }
+}
+
+/// Bounded backoff for retrying failed withdrawal route cleanup when no link or peer-state event
+/// arrives (initial 1s, doubling up to 60s).
+const WITHDRAWAL_CLEANUP_RETRY_INITIAL: std::time::Duration = std::time::Duration::from_secs(1);
+const WITHDRAWAL_CLEANUP_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Scheduled retry for a withdrawn route apply that previously returned an error (for example
+/// `RouteCleanup` left an exit `/1` installed while the tunnel is withdrawn).
+struct WithdrawalCleanupRetry {
+    generation: u64,
+}
+
+impl Message<WithdrawalCleanupRetry> for TunActor {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: WithdrawalCleanupRetry, ctx: &mut Context<Self, Self::Reply>) {
+        if msg.generation != self.withdrawal_cleanup_gen {
+            return;
+        }
+        self.withdrawal_cleanup_retry = None;
+        self.withdrawal_cleanup_for_withdrawn = None;
+        if !self.withdrawal_retry_needed() {
+            // State changed outside a syncing handler (a self-key expiry wake): reset, so the
+            // next failure arms a fresh timer instead of seeing this finished one.
+            self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
+            return;
+        }
+        if self.withdrawn {
+            if self.route_apply_pending {
+                let exit_node_configured = self.env.exit_node().is_some();
+                if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
+                    log_resteer_failure(&e);
+                }
+            }
+            if self.dns_retry_pending.is_some() {
+                self.reconcile_host_dns();
+            }
+        } else {
+            // Live mode: retry routes only when routes are still withdrawn or a route apply /
+            // obsolete-route cleanup is pending, so a DNS-only retry wake never re-applies healthy
+            // routes. Reconcile DNS once routes leave withdrawal, on any pending DNS withdrawal,
+            // or on a pending DNS restore once the route gate (`!routes_withdrawn`) allows it.
+            let routes_were_withdrawn = self.routes_withdrawn;
+            if self.routes_withdrawn || self.route_apply_pending {
+                let exit_node_configured = self.env.exit_node().is_some();
+                if let Some(Err(e)) = self.apply_host_routes(exit_node_configured) {
+                    log_resteer_failure(&e);
+                }
+            }
+            let dns_restore_ready =
+                self.dns_retry_pending == Some(PendingDnsRetry::Restore) && !self.routes_withdrawn;
+            if (routes_were_withdrawn && !self.routes_withdrawn)
+                || self.dns_retry_pending == Some(PendingDnsRetry::Withdraw)
+                || dns_restore_ready
+            {
+                self.reconcile_host_dns();
+            }
+        }
+        self.sync_withdrawal_cleanup_retry(ctx.actor_ref().downgrade());
+    }
+}
+
+/// Aborts its task when dropped.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl TunActor {
+    /// Arm [`SelfKeyExpiryWake`] for the first second [`is_self_expired`] reads the current self
+    /// node as expired. A self node with no expiry, or one already expired, arms nothing.
+    fn arm_self_expiry(&mut self, slf: kameo::actor::WeakActorRef<Self>) {
+        self.self_expiry_wake = None;
+        let Some(node) = self.self_node.as_deref() else {
+            return;
+        };
+        let now = now_unix_secs();
+        if node.expired || node.key_expired_at_unix(now) {
+            return;
+        }
+        let Some(expiry) = node.key_expiry_unix() else {
+            return;
+        };
+        // `key_expired_at_unix` is `expiry < now`: the first expired second is `expiry + 1`.
+        let delay = std::time::Duration::from_secs(
+            u64::try_from(expiry.saturating_add(1).saturating_sub(now)).unwrap_or(0),
+        );
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if let Some(actor) = slf.upgrade() {
+                actor.tell(SelfKeyExpiryWake).await.ok();
+            }
+        });
+        self.self_expiry_wake = Some(AbortOnDrop(task.abort_handle()));
+    }
+
+    /// Whether any failed host-programming step (route apply/cleanup, DNS withdrawal, or DNS
+    /// restoration) still needs bounded-backoff retries.
+    ///
+    /// Invariant: each failed step stays armed with bounded backoff until it succeeds or is
+    /// superseded, and the scheduler arms iff the host guard is installed and any step is pending.
+    fn withdrawal_retry_needed(&self) -> bool {
+        self.host_guard.is_some() && (self.route_apply_pending || self.dns_retry_pending.is_some())
+    }
+
+    /// Arm or cancel the bounded-backoff retry for pending host route/DNS work.
+    ///
+    /// Arms iff [`Self::withdrawal_retry_needed`] holds. Cancels and bumps
+    /// [`Self::withdrawal_cleanup_gen`] when nothing is pending or when transitioning between
+    /// withdrawn and live modes, so a stale queued retry cannot apply the wrong configuration.
+    fn sync_withdrawal_cleanup_retry(&mut self, slf: kameo::actor::WeakActorRef<Self>) {
+        if !self.withdrawal_retry_needed() {
+            self.withdrawal_cleanup_retry = None;
+            self.withdrawal_cleanup_for_withdrawn = None;
+            self.withdrawal_cleanup_attempt = 0;
+            self.withdrawal_cleanup_gen = self.withdrawal_cleanup_gen.wrapping_add(1);
+            return;
+        }
+        if self.withdrawal_cleanup_retry.is_some() {
+            if self.withdrawal_cleanup_for_withdrawn == Some(self.withdrawn) {
+                return;
+            }
+            self.withdrawal_cleanup_retry = None;
+            self.withdrawal_cleanup_attempt = 0;
+        }
+        let factor = 1u32 << self.withdrawal_cleanup_attempt.min(6);
+        let delay = WITHDRAWAL_CLEANUP_RETRY_INITIAL
+            .saturating_mul(factor)
+            .min(WITHDRAWAL_CLEANUP_RETRY_MAX);
+        self.withdrawal_cleanup_attempt = self.withdrawal_cleanup_attempt.saturating_add(1);
+        self.withdrawal_cleanup_gen = self.withdrawal_cleanup_gen.wrapping_add(1);
+        self.withdrawal_cleanup_for_withdrawn = Some(self.withdrawn);
+        let generation = self.withdrawal_cleanup_gen;
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if let Some(actor) = slf.upgrade() {
+                actor.tell(WithdrawalCleanupRetry { generation }).await.ok();
+            }
+        });
+        self.withdrawal_cleanup_retry = Some(AbortOnDrop(task.abort_handle()));
+    }
+}
+
+#[cfg(test)]
+struct AttachHostForTest {
+    host: Box<dyn ts_host_net::HostNet>,
+    if_name: String,
+    self_node: ts_control::Node,
+}
+
+#[cfg(test)]
+impl Message<AttachHostForTest> for TunActor {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: AttachHostForTest, ctx: &mut Context<Self, Self::Reply>) {
+        drop(self.overlay_to_dataplane.take());
+        drop(self.overlay_from_dataplane.take());
+        self.self_node = Some(Arc::new(msg.self_node));
+        self.arm_self_expiry(ctx.actor_ref().downgrade());
+        self.if_name = Some(msg.if_name);
+        self.host_guard = Some(HostGuard::new(msg.host));
+        self.reconcile_host_dns();
+    }
+}
+
+#[cfg(test)]
+struct ReconcileExplicitDnsForTest(ts_host_net::HostDns);
+
+#[cfg(test)]
+impl Message<ReconcileExplicitDnsForTest> for TunActor {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        msg: ReconcileExplicitDnsForTest,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        self.reconcile_host_dns_with(msg.0);
+    }
+}
+
+#[cfg(test)]
+struct SetLanSubnetsForTest(Vec<ipnet::IpNet>);
+
+#[cfg(test)]
+impl Message<SetLanSubnetsForTest> for TunActor {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: SetLanSubnetsForTest, _ctx: &mut Context<Self, Self::Reply>) {
+        self.lan_subnets_override = Some(Ok(msg.0));
+    }
+}
+
+#[cfg(test)]
+struct DnsViewForTest;
+
+#[cfg(test)]
+impl Message<DnsViewForTest> for TunActor {
+    type Reply = Arc<DnsView>;
+
+    async fn handle(
+        &mut self,
+        _msg: DnsViewForTest,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.dns_view.borrow().clone()
+    }
+}
+
+/// Make the next LAN-subnet scans fail.
+#[cfg(test)]
+struct FailLanScanForTest;
+
+#[cfg(test)]
+impl Message<FailLanScanForTest> for TunActor {
+    type Reply = ();
+
+    async fn handle(&mut self, _msg: FailLanScanForTest, _ctx: &mut Context<Self, Self::Reply>) {
+        self.lan_subnets_override = Some(Err("interface scan failed".to_owned()));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+    use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
     use std::sync::Arc;
 
     use ipnet::Ipv4Net;
@@ -1765,10 +2796,11 @@ mod tests {
     use ts_control::TunConfig;
 
     use super::{
-        CGNAT_THRESHOLD, Intercept, MAGIC_DNS_IP, MAGIC_DNS_IP_V6, MAGIC_DNS_PORT, build_dns_view,
-        cgnat_threshold, collapse_cgnat_routes, host_dns_from_dns_config, host_routes_from_node,
-        one_cgnat_route_for, plan_intercept, rebuild_dns_view, should_use_one_cgnat_route,
-        spawn_dns_tcp_netstack, tun_config_from_control,
+        CGNAT_THRESHOLD, ExitNodeHostRoutes, Intercept, MAGIC_DNS_IP, MAGIC_DNS_IP_V6,
+        MAGIC_DNS_PORT, build_dns_view, cgnat_threshold, collapse_cgnat_routes,
+        host_dns_from_dns_config, host_routes_from_node, one_cgnat_route_for, plan_intercept,
+        rebuild_dns_view, should_use_one_cgnat_route, spawn_dns_tcp_netstack,
+        tun_config_from_control,
     };
     use crate::{
         env::{Env, ForwarderConfig},
@@ -1787,6 +2819,7 @@ mod tests {
                 accept_routes: false,
                 accept_dns: true,
                 exit_node,
+                exit_node_allow_lan_access: false,
                 forward_routes: Vec::new(),
                 forward_tcp_ports: Vec::new(),
                 forward_udp_ports: Vec::new(),
@@ -2021,6 +3054,13 @@ mod tests {
         }
     }
 
+    fn exit_no_lan() -> Option<ExitNodeHostRoutes<'static>> {
+        Some(ExitNodeHostRoutes {
+            allow_lan_access: false,
+            lan_subnets: &[],
+        })
+    }
+
     /// With `accept_routes` set, the routed set carries the self node's advertised subnet `/24` but
     /// never the self `/32` (the device builder owns the on-link prefix) and never the self node's
     /// own `/0` (the host `/0` is now keyed on the selected exit PEER, not the self node — see the
@@ -2029,9 +3069,7 @@ mod tests {
     #[test]
     fn host_routes_includes_self_subnet_excludes_self_and_self_default() {
         let node = fixture_node();
-        // No peers, no exit node: only the self node's own non-`/0` routes contribute.
-        let routes =
-            host_routes_from_node(&node, None, "utun9".to_owned(), true, None, false, false);
+        let routes = host_routes_from_node(&node, None, "utun9".to_owned(), true, None, false);
 
         assert_eq!(routes.if_name, "utun9");
         assert_eq!(routes.self_v4, "100.64.0.1/32".parse::<Ipv4Net>().unwrap());
@@ -2041,7 +3079,7 @@ mod tests {
         );
         assert!(
             !routes.routed.contains(&"0.0.0.0/0".parse().unwrap()),
-            "the self node's own /0 echo must NOT be installed (host /0 is per-exit-peer)"
+            "the self node's own /0 echo must NOT be installed when no exit node is configured"
         );
         assert!(
             !routes.routed.contains(&"100.64.0.1/32".parse().unwrap()),
@@ -2056,15 +3094,8 @@ mod tests {
         let node = fixture_node();
         let peer = tailnet_peer("p", 2, "100.64.0.2", &["10.0.0.0/24"]);
         let db = peer_db_from(&[&peer]);
-        let routes = host_routes_from_node(
-            &node,
-            Some(&db),
-            "utun9".to_owned(),
-            false,
-            None,
-            false,
-            false,
-        );
+        let routes =
+            host_routes_from_node(&node, Some(&db), "utun9".to_owned(), false, None, false);
         assert!(
             !routes.routed.contains(&"192.168.1.0/24".parse().unwrap()),
             "self subnet /24 must be excluded when accept_routes is false"
@@ -2081,39 +3112,45 @@ mod tests {
         );
     }
 
-    /// IPv6 prefixes are dropped by construction (v4-only invariant), from both the self node and
-    /// any peer.
+    /// IPv6 prefixes are routed into `routed_v6` (self/peer non-`/0` subnets gated on
+    /// `accept_routes`, peer Tailscale ULA `/128`s folded into `fd7a:115c:a1e0::/48`, and `::/0`
+    /// gated on exit-node configuration), without affecting the IPv4 `routed` set.
     #[test]
-    fn host_routes_drops_ipv6() {
-        // `HostRoutes.routed` is `Vec<Ipv4Net>`, so v6 cannot even be represented; assert
-        // behaviorally that a v6 subnet route — on the self node OR on a peer — leaves the v4-only
-        // routed set unchanged.
-        let baseline = host_routes_from_node(
-            &fixture_node(),
-            None,
-            "utun9".to_owned(),
-            true,
-            None,
-            false,
-            false,
-        );
+    fn host_routes_routes_ipv6_prefixes_and_collapses_ula() {
+        let baseline =
+            host_routes_from_node(&fixture_node(), None, "utun9".to_owned(), true, None, false);
 
         let mut node_v6 = fixture_node();
+        let self_v6_subnet: ipnet::Ipv6Net = "2001:db8::/32".parse().unwrap();
         node_v6
             .accepted_routes
-            .push("2001:db8::/32".parse().unwrap());
+            .push(ipnet::IpNet::V6(self_v6_subnet));
         let routes_v6 =
-            host_routes_from_node(&node_v6, None, "utun9".to_owned(), true, None, false, false);
+            host_routes_from_node(&node_v6, None, "utun9".to_owned(), true, None, false);
         assert_eq!(
             routes_v6.routed, baseline.routed,
-            "adding a v6 subnet to the self node must not change the v4-only routed set"
+            "adding a v6 subnet to the self node must not change the v4 routed set"
+        );
+        assert!(
+            routes_v6.routed_v6.contains(&self_v6_subnet),
+            "self v6 subnet must appear in routed_v6 when accept_routes is true"
+        );
+        let routes_v6_no_accept =
+            host_routes_from_node(&node_v6, None, "utun9".to_owned(), false, None, false);
+        assert!(
+            !routes_v6_no_accept.routed_v6.contains(&self_v6_subnet),
+            "self v6 subnet must be excluded when accept_routes is false"
         );
 
-        // A peer whose only routes are v6 (beyond its v4 /32) contributes only its v4 /32.
+        // Peer ULA /128 collapses into fd7a:115c:a1e0::/48 (Go routemanager.go:962-965), while
+        // non-ULA v6 subnet routes remain distinct.
         let mut v6_peer = tailnet_peer("v6p", 3, "100.64.0.3", &[]);
+        let peer_ula: ipnet::Ipv6Net = "fd7a:115c:a1e0::3/128".parse().unwrap();
+        let peer_v6_subnet: ipnet::Ipv6Net = "2001:db8:1::/48".parse().unwrap();
+        v6_peer.accepted_routes.push(ipnet::IpNet::V6(peer_ula));
         v6_peer
             .accepted_routes
-            .push("2001:db8:1::/48".parse().unwrap());
+            .push(ipnet::IpNet::V6(peer_v6_subnet));
         let db = peer_db_from(&[&v6_peer]);
         let routes_peer_v6 = host_routes_from_node(
             &fixture_node(),
@@ -2121,7 +3158,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             None,
-            false,
             false,
         );
         assert!(
@@ -2131,23 +3167,96 @@ mod tests {
             "the peer's v4 /32 is installed"
         );
         assert!(
+            routes_peer_v6
+                .routed_v6
+                .contains(&ts_host_net::TAILSCALE_ULA_RANGE),
+            "peer ULA /128 must fold into fd7a:115c:a1e0::/48"
+        );
+        assert!(
+            !routes_peer_v6.routed_v6.contains(&peer_ula),
+            "folded peer ULA /128 must not remain alongside the /48"
+        );
+        assert!(
+            routes_peer_v6.routed_v6.contains(&peer_v6_subnet),
+            "peer v6 subnet must be installed when accept_routes is true"
+        );
+        assert!(
             !routes_peer_v6
-                .routed
-                .iter()
-                .any(|n| n.to_string().contains("2001")),
-            "no v6 prefix can appear in the v4-only routed set"
+                .routed_v6
+                .contains(&"::/0".parse::<ipnet::Ipv6Net>().unwrap()),
+            "no ::/0 may appear when no exit node is configured"
         );
     }
 
-    /// PEER FOLD (the core regression guard for the consumer-blocking bug + the per-peer anti-leak
-    /// `/0` gate): with a self node and a `PeerDb` of multiple peers, the routed set contains EACH
-    /// peer's `/32` (so the OS can route to every peer), an advertised peer subnet ONLY when
-    /// `accept_routes`, the self `/32` excluded, the MagicDNS `/32` present when `magic_dns`, and a
-    /// peer `/0` ONLY when that peer is the resolved `exit_id` (never otherwise).
+    /// Go v1.106.0 `ipn/ipnlocal/local.go:6972-6997`: with an exit node configured, both
+    /// `0.0.0.0/0` and `::/0` are routed into the TUN, and external LAN subnets are routed into
+    /// the TUN iff `allow_lan_access == false` (otherwise kept in `local_routes`).
+    #[test]
+    fn host_routes_lan_access_gating_v4_and_v6() {
+        let node = fixture_node();
+        let lan_v4: Ipv4Net = "192.168.50.0/24".parse().unwrap();
+        let lan_v6: ipnet::Ipv6Net = "2001:db8:50::/64".parse().unwrap();
+        let lan_subnets = [ipnet::IpNet::V4(lan_v4), ipnet::IpNet::V6(lan_v6)];
+        let default_v4: Ipv4Net = "0.0.0.0/0".parse().unwrap();
+        let default_v6: ipnet::Ipv6Net = "::/0".parse().unwrap();
+
+        // allow_lan_access = false: LAN subnets routed into the tunnel.
+        let blocked = host_routes_from_node(
+            &node,
+            None,
+            "utun9".to_owned(),
+            false,
+            Some(ExitNodeHostRoutes {
+                allow_lan_access: false,
+                lan_subnets: &lan_subnets,
+            }),
+            false,
+        );
+        assert!(blocked.routed.contains(&default_v4));
+        assert!(blocked.routed_v6.contains(&default_v6));
+        assert_eq!(blocked.lan_routes, vec![lan_v4]);
+        assert_eq!(blocked.lan_routes_v6, vec![lan_v6]);
+        assert!(!blocked.routed.contains(&lan_v4));
+        assert!(!blocked.routed_v6.contains(&lan_v6));
+        assert!(blocked.local_routes.is_empty());
+        assert!(blocked.local_routes_v6.is_empty());
+
+        // allow_lan_access = true: LAN subnets stay local, NOT in routed / routed_v6.
+        let allowed = host_routes_from_node(
+            &node,
+            None,
+            "utun9".to_owned(),
+            false,
+            Some(ExitNodeHostRoutes {
+                allow_lan_access: true,
+                lan_subnets: &lan_subnets,
+            }),
+            false,
+        );
+        assert!(allowed.routed.contains(&default_v4));
+        assert!(allowed.routed_v6.contains(&default_v6));
+        assert!(!allowed.routed.contains(&lan_v4));
+        assert!(!allowed.routed_v6.contains(&lan_v6));
+        assert!(allowed.lan_routes.is_empty() && allowed.lan_routes_v6.is_empty());
+        assert_eq!(allowed.local_routes, vec![lan_v4]);
+        assert_eq!(allowed.local_routes_v6, vec![lan_v6]);
+
+        // No exit node: neither defaults nor LAN subnets appear.
+        let cleared = host_routes_from_node(&node, None, "utun9".to_owned(), false, None, false);
+        assert!(!cleared.routed.contains(&default_v4));
+        assert!(!cleared.routed_v6.contains(&default_v6));
+        assert!(cleared.lan_routes.is_empty() && cleared.lan_routes_v6.is_empty());
+        assert!(cleared.local_routes.is_empty());
+        assert!(cleared.local_routes_v6.is_empty());
+    }
+
+    /// PEER FOLD + EXIT-NODE DEFAULT ROUTE (Go v1.106.0 `ipn/ipnlocal/local.go:6953-6977`): with a
+    /// self node and a `PeerDb` of multiple peers, the routed set contains EACH peer's `/32` (so
+    /// the OS can route to every peer), an advertised peer subnet ONLY when `accept_routes`, the
+    /// self `/32` excluded, the local service `/32` present, and `0.0.0.0/0` whenever an exit node
+    /// is configured — even before peers arrive or when no peer advertises `/0`.
     #[test]
     fn host_routes_folds_peer_allowed_ips_and_gates_default_on_exit() {
-        use ts_control::StableNodeId;
-
         let node = fixture_node();
         let p1 = tailnet_peer("p1", 2, "100.64.0.2", &[]); // plain peer, /32 only
         let p2 = tailnet_peer("p2", 3, "100.64.0.3", &["10.1.0.0/24"]); // advertises a subnet
@@ -2161,16 +3270,8 @@ mod tests {
         let default: Ipv4Net = "0.0.0.0/0".parse().unwrap();
         let magic: Ipv4Net = "100.100.100.100/32".parse().unwrap();
 
-        // accept_routes = true, NO exit node selected, MagicDNS on.
-        let routes = host_routes_from_node(
-            &node,
-            Some(&db),
-            "utun9".to_owned(),
-            true,
-            None,
-            true,
-            false,
-        );
+        // accept_routes = true, NO exit node configured.
+        let routes = host_routes_from_node(&node, Some(&db), "utun9".to_owned(), true, None, false);
         // Every peer's /32 is present (the bug fix: the OS now has a route to each peer).
         assert!(routes.routed.contains(&p1_32), "peer p1 /32 must be routed");
         assert!(routes.routed.contains(&p2_32), "peer p2 /32 must be routed");
@@ -2185,27 +3286,16 @@ mod tests {
         );
         // The self /32 is never re-routed.
         assert!(!routes.routed.contains(&"100.64.0.1/32".parse().unwrap()));
-        // MagicDNS /32 present.
-        assert!(
-            routes.routed.contains(&magic),
-            "MagicDNS /32 must be present when magic_dns"
-        );
-        // No exit selected ⇒ NO /0 at all (fail-closed; the exit peer's /0 is gated out).
+        assert!(routes.routed.contains(&magic), "missing local service /32");
+        // No exit configured ⇒ NO /0 at all (the exit peer's /0 is gated out).
         assert!(
             !routes.routed.contains(&default),
-            "no /0 may appear when no exit peer is selected (anti-leak)"
+            "no /0 may appear when no exit node is configured"
         );
 
         // accept_routes = false ⇒ the advertised subnet drops, but every peer /32 stays.
-        let no_accept = host_routes_from_node(
-            &node,
-            Some(&db),
-            "utun9".to_owned(),
-            false,
-            None,
-            true,
-            false,
-        );
+        let no_accept =
+            host_routes_from_node(&node, Some(&db), "utun9".to_owned(), false, None, false);
         assert!(no_accept.routed.contains(&p1_32));
         assert!(no_accept.routed.contains(&p2_32));
         assert!(no_accept.routed.contains(&exit_32));
@@ -2214,66 +3304,62 @@ mod tests {
             "peer subnet must drop when accept_routes is false"
         );
 
-        // Select `exit` as the exit node ⇒ ITS /0 (and only its) appears.
-        let exit_id = StableNodeId("exit".to_owned());
+        // Exit node configured with peers present ⇒ 0.0.0.0/0 installed exactly once.
         let with_exit = host_routes_from_node(
             &node,
             Some(&db),
             "utun9".to_owned(),
             true,
-            Some(&exit_id),
-            true,
+            exit_no_lan(),
             false,
         );
-        assert!(
-            with_exit.routed.contains(&default),
-            "the selected exit peer's /0 must be installed"
+        assert_eq!(
+            with_exit.routed.iter().filter(|n| **n == default).count(),
+            1,
+            "configured exit node must install 0.0.0.0/0 once"
         );
         assert!(
             with_exit.routed.contains(&exit_32),
             "the exit peer's /32 stays routed"
         );
 
-        // Select a NON-exit-advertising peer (p1, which has no /0) as the exit ⇒ still no /0 (it
-        // advertises none), proving the /0 comes strictly from the chosen peer's AllowedIPs.
-        let p1_id = StableNodeId("p1".to_owned());
-        let wrong_exit = host_routes_from_node(
-            &node,
-            Some(&db),
-            "utun9".to_owned(),
-            true,
-            Some(&p1_id),
-            true,
-            false,
-        );
-        assert!(
-            !wrong_exit.routed.contains(&default),
-            "a selected peer that advertises no /0 contributes no host /0"
+        // Exit node configured before any peer list arrives (`peers = None`) ⇒ 0.0.0.0/0 is STILL
+        // installed so traffic blackholes instead of leaking out the local network
+        // (Go v1.106.0 ipn/ipnlocal/local.go:6953-6977).
+        let before_peers =
+            host_routes_from_node(&node, None, "utun9".to_owned(), true, exit_no_lan(), false);
+        assert_eq!(
+            before_peers
+                .routed
+                .iter()
+                .filter(|n| **n == default)
+                .count(),
+            1,
+            "configured exit node with no peers yet must still install 0.0.0.0/0"
         );
 
-        // The load-bearing anti-leak gate: the `/0`-advertising peer (`exit`) IS in the db, but a
-        // DIFFERENT peer (`p2`) is the selected exit. `exit`'s advertised `/0` must be gated out —
-        // the host default route is keyed on WHICH peer is selected, never on "some peer advertises
-        // /0 and an exit is configured". A regression here would route all internet traffic through
-        // a non-selected peer = a real egress leak.
-        let p2_id = StableNodeId("p2".to_owned());
-        let other_exit = host_routes_from_node(
+        // Exit node configured when no peer advertises /0 ⇒ 0.0.0.0/0 is STILL installed in the
+        // host FIB (overlay router drops the packets rather than forwarding them).
+        let no_exit_db = peer_db_from(&[&p1, &p2]);
+        let unmatched_exit = host_routes_from_node(
             &node,
-            Some(&db),
+            Some(&no_exit_db),
             "utun9".to_owned(),
             true,
-            Some(&p2_id),
-            true,
+            exit_no_lan(),
             false,
         );
-        assert!(
-            !other_exit.routed.contains(&default),
-            "the /0 advertised by `exit` must NOT be installed when a different peer (p2) is the \
-             selected exit — the default route is keyed on the selected peer only (anti-leak)"
+        assert_eq!(
+            unmatched_exit
+                .routed
+                .iter()
+                .filter(|n| **n == default)
+                .count(),
+            1,
+            "configured exit node with no /0-advertising peer must still install host 0.0.0.0/0"
         );
-        // p2 (the selected exit) advertises no /0, so still none; its own /32 + subnet stay.
-        assert!(other_exit.routed.contains(&p2_32));
-        assert!(other_exit.routed.contains(&p2_subnet));
+        assert!(unmatched_exit.routed.contains(&p2_32));
+        assert!(unmatched_exit.routed.contains(&p2_subnet));
     }
 
     /// DEDUP: two peers advertising the SAME subnet (and a subnet also advertised by the self node)
@@ -2285,15 +3371,7 @@ mod tests {
         let b = tailnet_peer("b", 3, "100.64.0.3", &["10.9.0.0/24", "192.168.1.0/24"]);
         let db = peer_db_from(&[&a, &b]);
 
-        let routes = host_routes_from_node(
-            &node,
-            Some(&db),
-            "utun9".to_owned(),
-            true,
-            None,
-            false,
-            false,
-        );
+        let routes = host_routes_from_node(&node, Some(&db), "utun9".to_owned(), true, None, false);
 
         let shared: Ipv4Net = "10.9.0.0/24".parse().unwrap();
         let self_subnet: Ipv4Net = "192.168.1.0/24".parse().unwrap();
@@ -2360,7 +3438,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             None,
-            true,
             one_cgnat_route_on_linux(&node),
         );
 
@@ -2405,7 +3482,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             None,
-            true,
             one_cgnat_route,
         );
         assert!(
@@ -2435,22 +3511,18 @@ mod tests {
     /// prefix, so the `/10` does not cover it) and the selected exit peer's `/0`.
     #[test]
     fn host_routes_collapse_to_one_cgnat_when_control_asks() {
-        use ts_control::StableNodeId;
-
         let node = node_with_one_cgnat(Some(true));
         let p1 = tailnet_peer("p1", 2, "100.64.0.2", &[]);
         let p2 = tailnet_peer("p2", 3, "100.64.0.3", &["10.1.0.0/24"]);
         let exit = tailnet_peer("exit", 4, "100.64.0.4", &["0.0.0.0/0"]);
         let db = peer_db_from(&[&p1, &p2, &exit]);
-        let exit_id = StableNodeId("exit".to_owned());
 
         let routes = host_routes_from_node(
             &node,
             Some(&db),
             "utun9".to_owned(),
             true,
-            Some(&exit_id),
-            true,
+            exit_no_lan(),
             one_cgnat_route_on_linux(&node),
         );
 
@@ -2513,7 +3585,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             None,
-            true,
             one_cgnat_route_on_linux(&node),
         );
 
@@ -2550,7 +3621,6 @@ mod tests {
                 "utun9".to_owned(),
                 true,
                 None,
-                true,
                 one_cgnat_route_on_linux(&node),
             );
             assert!(
@@ -2600,7 +3670,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             None,
-            true,
             one_cgnat_route,
         );
         assert!(
@@ -2754,7 +3823,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             None,
-            true,
             should_use_one_cgnat_route(node.one_cgnat(), "macos", || Ok(false)),
         );
         assert!(
@@ -2774,7 +3842,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             None,
-            true,
             one_cgnat_route_on_linux(&node),
         );
         assert!(
@@ -2818,7 +3885,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             None,
-            true,
             one_cgnat_route_for(&forced, "utun9"),
         );
         assert!(
@@ -2836,7 +3902,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             None,
-            true,
             one_cgnat_route_for(&declined, "utun9"),
         );
         assert!(
@@ -2855,7 +3920,6 @@ mod tests {
             "utun9".to_owned(),
             true,
             None,
-            true,
             one_cgnat_route_for(&declined, "utun9"),
         );
         assert!(
@@ -2971,27 +4035,117 @@ mod tests {
         );
     }
 
-    /// MagicDNS on but NO search domain and NO route → `match_domains` is empty. The host layer then
-    /// installs no resolver at all (macOS) rather than a global one — verified by the
-    /// `match_domains.is_empty()` path; here we just pin that this config yields the empty set so a
-    /// regression that re-introduced a default suffix would be caught.
+    /// MagicDNS on with NO global resolvers, NO exit node, NO search domain, and NO split route
+    /// yields empty `nameservers` and empty `match_domains` so the host backend withdraws/installs
+    /// nothing rather than installing a primary resolver.
     #[test]
-    fn host_dns_no_domains_yields_empty_match_domains() {
+    fn host_dns_no_domains_yields_empty_config() {
         let cfg = ts_control::DnsConfig {
             magic_dns: true,
             search_domains: vec![],
             ..Default::default()
         };
         let host = host_dns_from_dns_config(Some(&cfg), "utun9".to_owned(), true);
-        assert_eq!(
-            host.nameservers,
-            vec![Ipv4Addr::new(100, 100, 100, 100)],
-            "MagicDNS on still points nameservers at quad-100"
-        );
         assert!(
-            host.match_domains.is_empty(),
-            "no search domain and no route ⇒ empty match_domains (host layer installs no resolver)"
+            host.nameservers.is_empty(),
+            "no global resolvers and no split domains must not install a primary resolver"
         );
+        assert!(host.match_domains.is_empty());
+    }
+
+    // Go v1.106.0 ipn/ipnlocal/node_backend.go:1674-1730 and net/dns/manager.go:363-367,394-400:
+    // default resolvers make quad-100 the primary host resolver, with the search domains kept and
+    // the root added. Split routes no longer matter then, because every name goes to quad-100.
+    #[test]
+    fn host_dns_promotes_to_primary_for_global_resolvers_and_exit_node_dns() {
+        let primary = vec![
+            "tailnet.ts.net".to_owned(),
+            ts_host_net::PRIMARY_RESOLVER_DOMAIN.to_owned(),
+        ];
+        let split = vec!["tailnet.ts.net".to_owned(), "corp.example".to_owned()];
+        let cfg = |resolvers: Vec<ts_control::DnsResolver>,
+                   fallback: Vec<ts_control::DnsResolver>| {
+            ts_control::DnsConfig {
+                magic_dns: true,
+                search_domains: vec!["tailnet.ts.net".to_owned()],
+                routes: [(
+                    "corp.example".to_owned(),
+                    vec![udp_resolver("10.1.0.53:53")],
+                )]
+                .into(),
+                resolvers,
+                fallback_resolvers: fallback,
+                ..Default::default()
+            }
+        };
+        // `subnets` are accepted peer routes; the selected exit node routes everything else.
+        let domains_via = |cfg: &ts_control::DnsConfig,
+                           exit: Option<&ts_control::Node>,
+                           subnets: &[&str]| {
+            let subnets: Vec<ipnet::IpNet> = subnets.iter().map(|r| r.parse().unwrap()).collect();
+            let routed = |ip: Ipv4Addr| {
+                let ip = IpAddr::V4(ip);
+                subnets.iter().any(|net| net.contains(&ip))
+                    || exit.is_some_and(|n| {
+                        n.routes_to_install(false, Some(&n.stable_id))
+                            .any(|net| net.contains(&ip))
+                    })
+            };
+            let dns = super::desired_host_dns(Some(cfg), "tun0".into(), true, false, exit, &routed);
+            assert_eq!(dns.nameservers, vec![MAGIC_DNS_IP]);
+            dns.match_domains
+        };
+        let domains = |cfg: &ts_control::DnsConfig, exit: Option<&ts_control::Node>| {
+            domains_via(cfg, exit, &[])
+        };
+        let doh_exit = exit_peer("exit1", "100.64.0.2", 41234);
+        let plain_exit = tailnet_peer("old-exit", 4, "100.64.0.4", &["0.0.0.0/0"]);
+        let mut wg_exit = tailnet_peer("wg-exit", 3, "100.64.0.3", &["0.0.0.0/0"]);
+        wg_exit.is_wireguard_only = true;
+        wg_exit.exit_node_dns_resolvers = vec![udp_resolver("10.0.0.53:53")];
+
+        // 1. Control-pushed global resolvers the overlay routes: an accepted subnet route, or the
+        // selected exit node's default route.
+        let global = cfg(vec![udp_resolver("1.1.1.1:53")], vec![]);
+        assert_eq!(domains_via(&global, None, &["1.1.1.0/24"]), primary);
+        assert_eq!(domains(&global, Some(&plain_exit)), primary);
+        // 2. An exit node that proxies DNS, even with no resolver configured.
+        assert_eq!(domains(&cfg(vec![], vec![]), Some(&doh_exit)), primary);
+        // 3. A WireGuard-only exit node's resolvers, when quad-100 has a fallback to use.
+        let fallback = cfg(vec![], vec![udp_resolver("9.9.9.9:53")]);
+        assert_eq!(domains(&fallback, Some(&wg_exit)), primary);
+        // 4. Any exit node plus fallback resolvers.
+        assert_eq!(domains(&fallback, Some(&plain_exit)), primary);
+
+        // Split DNS stays when Go would not promote: no exit node, fallback resolvers only.
+        assert_eq!(domains(&fallback, None), split);
+        // ...and when the overlay has no route to the global resolver: the responder sends upstream
+        // queries only through the overlay, so quad-100 could not answer public names.
+        assert_eq!(domains(&global, None), split);
+        assert_eq!(domains_via(&global, None, &["10.0.0.0/8"]), split);
+        // ...and when quad-100 could not answer the other names: the WireGuard-only exit node's
+        // resolvers are not used by the responder, and IPv6 upstreams are dropped.
+        assert_eq!(domains(&cfg(vec![], vec![]), Some(&wg_exit)), split);
+        assert_eq!(
+            domains(
+                &cfg(vec![udp_resolver("[2606:4700::1111]:53")], vec![]),
+                None
+            ),
+            split
+        );
+
+        // accept_dns=false or self_expired=true still withdraws even with global resolvers.
+        for (accept_dns, expired) in [(false, false), (true, true)] {
+            let dns = super::desired_host_dns(
+                Some(&global),
+                "tun0".into(),
+                accept_dns,
+                expired,
+                Some(&doh_exit),
+                &|_| true,
+            );
+            assert!(dns.nameservers.is_empty() && dns.match_domains.is_empty());
+        }
     }
 
     /// The union never emits a global/empty match domain. `DnsConfig`'s parser drops the `.`/empty
@@ -3022,25 +4176,57 @@ mod tests {
         assert_eq!(host.match_domains, vec!["corp.ts.net".to_owned()]);
     }
 
-    /// The MagicDNS service IP `100.100.100.100/32` is steered into the TUN exactly when MagicDNS is
-    /// enabled (so the host's quad-100 queries enter the datapath), and never when it is disabled.
     #[test]
-    fn host_routes_includes_magic_dns_when_enabled() {
+    fn host_routes_keep_service_ip_with_dns_disabled() {
         let node = fixture_node();
-        let magic_dns_net: Ipv4Net = "100.100.100.100/32".parse().unwrap();
+        let routes = host_routes_from_node(&node, None, "utun9".to_owned(), false, None, false);
+        let service: Ipv4Net = "100.100.100.100/32".parse().unwrap();
+        assert_eq!(routes.routed, [service]);
 
-        let with = host_routes_from_node(&node, None, "utun9".to_owned(), true, None, true, false);
-        assert!(
-            with.routed.contains(&magic_dns_net),
-            "100.100.100.100/32 must be routed when MagicDNS is enabled"
-        );
+        // Either DNS opt-out leaves the resolver alone while the service stays reachable.
+        for (accept_dns, magic_dns) in [(false, true), (true, false)] {
+            let config = ts_control::DnsConfig {
+                magic_dns,
+                search_domains: vec!["user.ts.net".to_owned()],
+                ..Default::default()
+            };
+            let dns = host_dns_from_dns_config(Some(&config), routes.if_name.clone(), accept_dns);
+            assert!(dns.nameservers.is_empty());
+            assert!(dns.match_domains.is_empty());
+        }
+    }
 
-        let without =
-            host_routes_from_node(&node, None, "utun9".to_owned(), true, None, false, false);
-        assert!(
-            !without.routed.contains(&magic_dns_net),
-            "100.100.100.100/32 must not be routed when MagicDNS is disabled"
-        );
+    #[test]
+    fn host_routes_keep_one_service_route_across_peer_collapse_and_withdrawal() {
+        let node = fixture_node();
+        let a = tailnet_peer("a", 2, "100.64.0.2", &["100.100.100.100/32"]);
+        let b = tailnet_peer("b", 3, "100.64.0.3", &[]);
+        let service: Ipv4Net = "100.100.100.100/32".parse().unwrap();
+        let cgnat: Ipv4Net = "100.64.0.0/10".parse().unwrap();
+        let routes = |db: &PeerDb| {
+            host_routes_from_node(&node, Some(db), "utun9".to_owned(), true, None, true).routed
+        };
+
+        // The duplicate service advertisement cannot push one peer past the threshold.
+        let mut db = PeerDb::default();
+        let a_id = db.upsert(&a);
+        let subnet: Ipv4Net = "192.168.1.0/24".parse().unwrap();
+        assert_eq!(routes(&db), [subnet, a.tailnet_address.ipv4, service]);
+        let b_id = db.upsert(&b);
+        assert_eq!(routes(&db), [subnet, cgnat, service]);
+
+        // Withdraw the advertising peer, then the last peer. Only peer routes go away.
+        db.remove_peer(a_id).unwrap();
+        assert_eq!(routes(&db), [subnet, b.tailnet_address.ipv4, service]);
+        db.remove_peer(b_id).unwrap();
+        assert_eq!(routes(&db), [subnet, service]);
+    }
+
+    #[test]
+    fn host_routes_exclude_service_ip_when_already_on_link() {
+        let node = tailnet_peer("self", 1, "100.100.100.100", &[]);
+        let routes = host_routes_from_node(&node, None, "utun9".to_owned(), true, None, false);
+        assert!(routes.routed.is_empty());
     }
 
     /// `classify_service_ip` extracts the DNS payload + source endpoint from a quad-100/UDP/53
@@ -3065,12 +4251,13 @@ mod tests {
         let ServiceIpPacket::DnsQuery(q) = classify_service_ip(&query_pkt) else {
             panic!("quad-100/udp/53 is classified as DNS");
         };
-        assert_eq!(q.src, client, "source endpoint extracted");
+        assert_eq!(q.src, SocketAddr::V4(client), "source endpoint extracted");
         assert_eq!(q.dns_payload, payload, "DNS payload extracted");
 
         // Build a response carrying a (different) payload and confirm src/dst swap + payload.
         let resp_payload = b"a-dns-answer";
-        let reply_pkt = build_dns_response(client, resp_payload).expect("a small reply fits");
+        let reply_pkt =
+            build_dns_response(SocketAddr::V4(client), resp_payload).expect("a small reply fits");
         let sliced = etherparse::SlicedPacket::from_ip(&reply_pkt).expect("reply parses");
         match sliced.net {
             Some(etherparse::NetSlice::Ipv4(ip)) => {
@@ -3952,7 +5139,7 @@ mod tests {
 
         match plan_intercept(&view, &pkt) {
             Intercept::Reply { src, response } => {
-                assert_eq!(src, client);
+                assert_eq!(src, SocketAddr::V4(client));
                 assert!(
                     response.len() > 20,
                     "the fixture only works if the answer overflows the advertised 20 bytes"
@@ -4009,7 +5196,8 @@ mod tests {
                 plan, src, query, ..
             } => {
                 assert_eq!(
-                    src, client,
+                    src,
+                    SocketAddr::V4(client),
                     "forward reply is addressed back to the querier"
                 );
                 assert!(
@@ -4036,7 +5224,8 @@ mod tests {
         match plan_intercept(&view, &reply_pkt) {
             Intercept::Reply { src, response } => {
                 assert_eq!(
-                    src, client,
+                    src,
+                    SocketAddr::V4(client),
                     "the inline reply is addressed back to the querier"
                 );
                 assert!(
@@ -4125,24 +5314,27 @@ mod tests {
         // `Intercept::NotIntercepted` is the one and only arm on which the pump calls `up.send`.
         let update = dns_update(vec![udp_resolver("8.8.8.8:53")]);
         let env = test_env(None);
-        let view = build_dns_view(&env, &update, None, true);
-        let forwarded: Vec<PacketMut> = probes
-            .iter()
-            .filter(|pkt| matches!(plan_intercept(&view, pkt), Intercept::NotIntercepted))
-            .cloned()
-            .map(PacketMut::from)
-            .collect();
-        assert!(
-            forwarded.is_empty(),
-            "no quad-100 packet may reach the overlay: {} of {} were still forwarded",
-            forwarded.len(),
-            probes.len()
-        );
-        assert_eq!(
-            router.route(forwarded),
-            ts_overlay_router::outbound::Result::default(),
-            "with the absorb in place the exit peer receives nothing addressed to the service IP"
-        );
+        let mut view = build_dns_view(&env, &update, None, true);
+        for accept_dns in [true, false] {
+            view.accept_dns = accept_dns;
+            let forwarded: Vec<PacketMut> = probes
+                .iter()
+                .filter(|pkt| matches!(plan_intercept(&view, pkt), Intercept::NotIntercepted))
+                .cloned()
+                .map(PacketMut::from)
+                .collect();
+            assert!(
+                forwarded.is_empty(),
+                "no quad-100 packet may reach the overlay: {} of {} were still forwarded",
+                forwarded.len(),
+                probes.len()
+            );
+            assert_eq!(
+                router.route(forwarded),
+                ts_overlay_router::outbound::Result::default(),
+                "service traffic reached the exit peer with accept_dns={accept_dns}"
+            );
+        }
     }
 
     /// The two transports must agree that the service IP is local. The netstack transport gets it
@@ -4335,9 +5527,10 @@ mod tests {
     }
 
     /// Go `wgengine/netstack:TestHandleLocalPackets`'s seven named `ShouldNotLeakQuad100_*` cases:
-    /// each is absorbed by the UP pump, never forwarded to the overlay. An unserved quad-100 TCP
-    /// port is answered with a RST (Go's `acceptTCP` RST). The IPv6 service IP is not served here,
-    /// so its cases are absorbed with no RST.
+    /// each is absorbed by the UP pump, never forwarded to the overlay. An unserved TCP port on
+    /// either service IP (`100.100.100.100` or `fd7a:115c:a1e0::53`) is answered with a RST (Go
+    /// v1.106.0 `wgengine/netstack/netstack.go:896-905,1741`); unserved UDP ports are absorbed
+    /// silently.
     #[tokio::test]
     async fn service_ip_go_leak_cases_are_absorbed() {
         for enable_ipv6 in [false, true] {
@@ -4354,8 +5547,8 @@ mod tests {
                 match plan_intercept(&view, &service_probe(dst, tcp, port)) {
                     Intercept::Absorbed { reset } => assert_eq!(
                         reset.is_some(),
-                        tcp && dst.is_ipv4(),
-                        "{name}: RST for quad-100 TCP only"
+                        tcp,
+                        "{name}: RST for unserved TCP on both service IPs, silent drop for UDP"
                     ),
                     _ => panic!("{name} (enable_ipv6={enable_ipv6}): leaked (not absorbed)"),
                 }
@@ -4364,26 +5557,21 @@ mod tests {
     }
 
     /// Go `TestHandleLocalPackets/ShouldNotLeakQuad100_AllPorts`: every port 1–65535, TCP and UDP,
-    /// on both service IPs, stays in the pump. Quad-100 port 53 is served (the one-byte UDP probe
-    /// is a malformed query and dropped, TCP goes to the DNS-over-TCP netstack); every other
-    /// quad-100 port is absorbed. The IPv6 service IP is absorbed silently on every port, whatever
-    /// `enable_ipv6` says.
+    /// on both service IPs (`100.100.100.100` and `fd7a:115c:a1e0::53`), stays in the pump. Port
+    /// 53 is served on both families (the one-byte UDP probe is a malformed query and dropped, TCP
+    /// goes to the DNS-over-TCP netstack); every other port is absorbed (with a RST for TCP).
     #[tokio::test]
     async fn service_ip_absorbs_every_port_on_both_families() {
         for enable_ipv6 in [true, false] {
             let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, enable_ipv6);
             for dst in [IpAddr::V4(MAGIC_DNS_IP), IpAddr::V6(MAGIC_DNS_IP_V6)] {
-                let served = dst.is_ipv4();
                 for tcp in [true, false] {
                     for port in 1..=u16::MAX {
                         let plan = plan_intercept(&view, &service_probe(dst, tcp, port));
-                        let ok = match (&plan, served, port == MAGIC_DNS_PORT, tcp) {
-                            (Intercept::Absorbed { reset: None }, false, _, _) => true,
-                            (Intercept::DnsStream, true, true, true) => true,
-                            (Intercept::Dropped, true, true, false) => true,
-                            (Intercept::Absorbed { reset }, true, false, _) => {
-                                reset.is_some() == tcp
-                            }
+                        let ok = match (&plan, port == MAGIC_DNS_PORT, tcp) {
+                            (Intercept::DnsStream, true, true) => true,
+                            (Intercept::Dropped, true, false) => true,
+                            (Intercept::Absorbed { reset }, false, _) => reset.is_some() == tcp,
                             _ => false,
                         };
                         assert!(
@@ -4397,54 +5585,168 @@ mod tests {
         }
     }
 
-    /// The IPv6 service IP is absorbed and never answered, even with `Config::enable_ipv6` on: a
-    /// valid UDP/53 query gets no reply and no forward, a TCP/53 SYN is not handed to the
-    /// DNS-over-TCP netstack, and an unserved TCP port gets no RST. Nothing in this tree routes or
-    /// registers the address, so there is no client to answer. The same packets to quad-100 are
-    /// served, and an IPv6 packet to any other address is not the pump's business.
+    /// Whether an IPv6 packet's upper-layer TCP or UDP checksum is valid per RFC 8200 §8.1.
+    fn ipv6_l4_checksum_ok(pkt: &[u8], expected_next_header: u8) -> bool {
+        if pkt.len() < 40 || (pkt[0] >> 4) != 6 {
+            return false;
+        }
+        let payload_len = usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
+        if pkt[6] != expected_next_header || pkt.len() < 40 + payload_len {
+            return false;
+        }
+        let segment = &pkt[40..40 + payload_len];
+        let mut pseudo = Vec::with_capacity(40 + segment.len());
+        pseudo.extend_from_slice(&pkt[8..40]);
+        pseudo.extend_from_slice(&u32::try_from(segment.len()).unwrap().to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, expected_next_header]);
+        pseudo.extend_from_slice(segment);
+        ones_complement_sum(&pseudo) == 0xFFFF
+    }
+
+    /// Both `100.100.100.100` and `fd7a:115c:a1e0::53` serve MagicDNS over UDP/53 and TCP/53,
+    /// reset unserved TCP ports, absorb unserved UDP ports, and leave packets to other IPv6
+    /// addresses untouched (Go v1.106.0 `wgengine/netstack/netstack.go:896-912,1741-1749,2053-2058`).
     #[tokio::test]
-    async fn ipv6_service_ip_is_absorbed_unanswered_even_with_ipv6_on() {
-        let query = build_query(0x6007, &["nope", "user", "ts", "net"]);
+    async fn ipv6_service_ip_serves_udp_dns_and_absorbs_non_dns() {
+        let mut peer = exit_peer("peer", "100.64.0.9", 1080);
+        peer.tailnet = Some("user.ts.net".to_owned());
+        let client_v6: SocketAddrV6 = "[fd7a:115c:a1e0::1]:34567".parse().unwrap();
+        let query = build_query(0x6007, &["peer", "user", "ts", "net"]);
         let udp53 = |dst: IpAddr| {
-            let b = match dst {
+            let mut out = Vec::new();
+            match dst {
                 IpAddr::V4(dst) => {
                     etherparse::PacketBuilder::ipv4([100, 64, 0, 7], dst.octets(), 64)
+                        .udp(34567, 53)
+                        .write(&mut out, &query)
+                        .unwrap()
                 }
-                IpAddr::V6(dst) => etherparse::PacketBuilder::ipv6(
-                    "fd7a:115c:a1e0::1".parse::<Ipv6Addr>().unwrap().octets(),
-                    dst.octets(),
-                    64,
-                ),
-            };
-            let mut out = Vec::new();
-            b.udp(34567, 53).write(&mut out, &query).unwrap();
+                IpAddr::V6(dst) => {
+                    etherparse::PacketBuilder::ipv6(client_v6.ip().octets(), dst.octets(), 64)
+                        .udp(client_v6.port(), 53)
+                        .write(&mut out, &query)
+                        .unwrap()
+                }
+            }
             out
         };
         let v4 = IpAddr::V4(MAGIC_DNS_IP);
         let v6 = IpAddr::V6(MAGIC_DNS_IP_V6);
         let elsewhere = IpAddr::V6("fd7a:115c:a1e0::2".parse().unwrap());
         for enable_ipv6 in [true, false] {
-            let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, enable_ipv6);
+            let view = build_dns_view(
+                &test_env(None),
+                &dns_update(vec![]),
+                Some(peer_db_with(&peer)),
+                enable_ipv6,
+            );
+            // IPv4 regression check.
             assert!(
                 matches!(plan_intercept(&view, &udp53(v4)), Intercept::Reply { .. }),
-                "enable_ipv6={enable_ipv6}: the quad-100 query is answered"
+                "enable_ipv6={enable_ipv6}: quad-100 query is answered"
             );
+
+            // IPv6 UDP/53 query yields a real authoritative reply addressed back to the client.
+            let Intercept::Reply { src, response } = plan_intercept(&view, &udp53(v6)) else {
+                panic!("enable_ipv6={enable_ipv6}: IPv6 service IP query must be answered");
+            };
+            assert_eq!(src, SocketAddr::V6(client_v6));
+            assert_eq!(response[0..2], query[0..2], "transaction id echoed");
+            assert_eq!(response[3] & 0x0F, 0, "NOERROR");
+            assert_eq!(
+                u16::from_be_bytes([response[6], response[7]]),
+                1,
+                "1 answer"
+            );
+            assert_eq!(
+                &response[response.len() - 4..],
+                &[100, 64, 0, 9],
+                "A record for peer.user.ts.net"
+            );
+
+            // Synthesized IPv6+UDP reply packet has swapped addresses, hop limit 64, valid checksum.
+            let reply_pkt = super::dns_reply_packet(src, &response).expect("IPv6 UDP reply fits");
+            assert!(
+                ipv6_l4_checksum_ok(&reply_pkt, 17),
+                "IPv6 UDP checksum is valid"
+            );
+            let sliced = etherparse::SlicedPacket::from_ip(&reply_pkt).expect("reply parses");
+            let (Some(etherparse::NetSlice::Ipv6(ip)), Some(etherparse::TransportSlice::Udp(udp))) =
+                (&sliced.net, &sliced.transport)
+            else {
+                panic!("reply must be IPv6+UDP");
+            };
+            assert_eq!(ip.header().source_addr(), MAGIC_DNS_IP_V6);
+            assert_eq!(ip.header().destination_addr(), *client_v6.ip());
+            assert_eq!(ip.header().hop_limit(), 64);
+            assert_eq!(udp.source_port(), MAGIC_DNS_PORT);
+            assert_eq!(udp.destination_port(), client_v6.port());
+            assert_ne!(udp.checksum(), 0, "RFC 8200 forbids zero UDP checksum");
+            assert_eq!(udp.payload(), response.as_slice());
+
+            // TCP/53 SYN to fd7a:115c:a1e0::53 goes to the service netstack.
             assert!(
                 matches!(
-                    plan_intercept(&view, &udp53(v6)),
-                    Intercept::Absorbed { reset: None }
+                    plan_intercept(&view, &service_probe(v6, true, 53)),
+                    Intercept::DnsStream
                 ),
-                "enable_ipv6={enable_ipv6}: the IPv6 service IP query is absorbed unanswered"
+                "enable_ipv6={enable_ipv6}: IPv6 TCP/53 goes to the service netstack"
             );
-            for (tcp, port) in [(true, 53), (true, 853), (false, 443)] {
-                assert!(
-                    matches!(
-                        plan_intercept(&view, &service_probe(v6, tcp, port)),
-                        Intercept::Absorbed { reset: None }
-                    ),
-                    "enable_ipv6={enable_ipv6} tcp={tcp} port={port}: absorbed silently"
-                );
-            }
+
+            // Unserved TCP port gets an IPv6 TCP RST with valid checksum and RFC 9293 seq/ack.
+            let Intercept::Absorbed {
+                reset: Some(rst_pkt),
+            } = plan_intercept(&view, &service_probe(v6, true, 853))
+            else {
+                panic!("enable_ipv6={enable_ipv6}: unserved IPv6 TCP port must be RST");
+            };
+            assert!(
+                ipv6_l4_checksum_ok(&rst_pkt, 6),
+                "IPv6 TCP RST checksum is valid"
+            );
+            let rst_sliced = etherparse::SlicedPacket::from_ip(&rst_pkt).expect("RST parses");
+            let (Some(etherparse::NetSlice::Ipv6(ip)), Some(etherparse::TransportSlice::Tcp(tcp))) =
+                (&rst_sliced.net, &rst_sliced.transport)
+            else {
+                panic!("RST must be IPv6+TCP");
+            };
+            assert_eq!(ip.header().source_addr(), MAGIC_DNS_IP_V6);
+            assert_eq!(
+                ip.header().destination_addr(),
+                "fd7a:115c:a1e0::1".parse::<Ipv6Addr>().unwrap()
+            );
+            assert_eq!(tcp.source_port(), 853);
+            assert_eq!(tcp.destination_port(), 9999);
+            assert!(tcp.rst() && tcp.ack(), "SYN answered with RST|ACK");
+            assert_eq!(tcp.sequence_number(), 0);
+            assert_eq!(tcp.acknowledgment_number(), 1001, "SYN seq 1000 + 1");
+
+            // Inbound IPv6 RST is absorbed with no RST reply (no reset loop).
+            let inbound_rst = {
+                let mut out = Vec::new();
+                etherparse::PacketBuilder::ipv6(
+                    client_v6.ip().octets(),
+                    MAGIC_DNS_IP_V6.octets(),
+                    64,
+                )
+                .tcp(9999, 853, 1000, 0)
+                .rst()
+                .write(&mut out, &[])
+                .unwrap();
+                out
+            };
+            assert!(matches!(
+                plan_intercept(&view, &inbound_rst),
+                Intercept::Absorbed { reset: None }
+            ));
+
+            // Unserved UDP port is absorbed silently.
+            assert!(matches!(
+                plan_intercept(&view, &service_probe(v6, false, 443)),
+                Intercept::Absorbed { reset: None }
+            ));
+
+            // Another IPv6 address is forwarded untouched.
             for tcp in [true, false] {
                 assert!(
                     matches!(
@@ -4455,6 +5757,673 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Recursive/split-DNS forward over IPv6 preserves the IPv6 client source in `Intercept::Forward`.
+    #[tokio::test]
+    async fn ipv6_service_ip_forward_preserves_ipv6_client() {
+        let client_v6: SocketAddrV6 = "[fd7a:115c:a1e0::1]:54321".parse().unwrap();
+        let update = dns_update(vec![udp_resolver("8.8.8.8:53")]);
+        let view = build_dns_view(&test_env(None), &update, None, true);
+        let query = build_query(0x4243, &["example", "com"]);
+        let mut pkt = Vec::new();
+        etherparse::PacketBuilder::ipv6(client_v6.ip().octets(), MAGIC_DNS_IP_V6.octets(), 64)
+            .udp(client_v6.port(), MAGIC_DNS_PORT)
+            .write(&mut pkt, &query)
+            .unwrap();
+
+        match plan_intercept(&view, &pkt) {
+            Intercept::Forward { src, query: q, .. } => {
+                assert_eq!(src, SocketAddr::V6(client_v6));
+                assert_eq!(q, query);
+            }
+            _ => panic!("public name over IPv6 with global resolver must yield Forward"),
+        }
+    }
+
+    /// Bad IPv6 TCP/UDP checksums, RFC 8200 zero UDP checksum, zero UDP length, and malformed DNS
+    /// payloads to `fd7a:115c:a1e0::53` are absorbed or dropped and never answered or forwarded.
+    #[tokio::test]
+    async fn ipv6_service_ip_bad_checksums_and_malformed_packets() {
+        use super::{ServiceIpPacket, classify_service_ip};
+
+        let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, true);
+        let client_ip: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let query = build_query(0x600b, &["nope", "user", "ts", "net"]);
+
+        let udp6 = {
+            let mut out = Vec::new();
+            etherparse::PacketBuilder::ipv6(client_ip.octets(), MAGIC_DNS_IP_V6.octets(), 64)
+                .udp(34567, 53)
+                .write(&mut out, &query)
+                .unwrap();
+            out
+        };
+        assert!(matches!(
+            plan_intercept(&view, &udp6),
+            Intercept::Reply { .. }
+        ));
+
+        // Corrupt IPv6 UDP checksum (bytes 46..48).
+        let mut bad_udp_csum = udp6.clone();
+        bad_udp_csum[46] ^= 0xFF;
+        assert!(matches!(
+            classify_service_ip(&bad_udp_csum),
+            ServiceIpPacket::Absorbed { reset: None }
+        ));
+
+        // Zero UDP checksum over IPv6 (forbidden by RFC 8200 §8.1).
+        let mut zero_udp_csum = udp6.clone();
+        zero_udp_csum[46..48].copy_from_slice(&[0, 0]);
+        assert!(matches!(
+            classify_service_ip(&zero_udp_csum),
+            ServiceIpPacket::Absorbed { reset: None }
+        ));
+
+        // Zero UDP length over IPv6 (bytes 44..46).
+        let mut zero_udp_len = udp6.clone();
+        zero_udp_len[44..46].copy_from_slice(&[0, 0]);
+        assert!(matches!(
+            classify_service_ip(&zero_udp_len),
+            ServiceIpPacket::Absorbed { reset: None }
+        ));
+
+        // IPv6 Authentication Header (protocol 51) before UDP/53 is absorbed silently.
+        let ah_udp6 = {
+            let mut out = udp6[..40].to_vec();
+            out.extend_from_slice(&[17, 1, 0, 0, 0, 0, 0x10, 0x01, 0, 0, 0, 1]);
+            out.extend_from_slice(&udp6[40..]);
+            out[6] = 51; // Next Header = AH
+            let payload_len = u16::try_from(out.len() - 40).unwrap();
+            out[4..6].copy_from_slice(&payload_len.to_be_bytes());
+            out
+        };
+        assert!(matches!(
+            classify_service_ip(&ah_udp6),
+            ServiceIpPacket::Absorbed { reset: None }
+        ));
+
+        // Valid IPv6+UDP checksum with malformed DNS payload -> Dropped (never forwarded).
+        let bad_dns = {
+            let mut out = Vec::new();
+            etherparse::PacketBuilder::ipv6(client_ip.octets(), MAGIC_DNS_IP_V6.octets(), 64)
+                .udp(34567, 53)
+                .write(&mut out, &[0x00, 0x01])
+                .unwrap();
+            out
+        };
+        assert!(matches!(
+            plan_intercept(&view, &bad_dns),
+            Intercept::Dropped
+        ));
+
+        // Corrupt IPv6 TCP checksum on port 53 (must NOT become DnsStream) and port 853 (no RST).
+        for port in [53u16, 853] {
+            let mut tcp6 = service_probe(IpAddr::V6(MAGIC_DNS_IP_V6), true, port);
+            // TCP checksum is at bytes 56..58 (40-byte IPv6 header + 16-byte offset).
+            tcp6[56] ^= 0xFF;
+            assert!(
+                matches!(
+                    classify_service_ip(&tcp6),
+                    ServiceIpPacket::Absorbed { reset: None }
+                ),
+                "bad IPv6 TCP checksum on port {port} must be absorbed silently"
+            );
+        }
+    }
+
+    /// Rewrite the UDP checksum of an IPv6+UDP packet with no extension headers so it is right for
+    /// the bytes as they now stand (RFC 8200 §8.1 pseudo-header, a computed zero sent as `0xFFFF`).
+    fn reseal_ipv6_udp_checksum(pkt: &mut [u8]) {
+        pkt[46..48].copy_from_slice(&[0, 0]);
+        let segment = &pkt[40..];
+        let mut pseudo = Vec::with_capacity(40 + segment.len());
+        pseudo.extend_from_slice(&pkt[8..40]);
+        pseudo.extend_from_slice(&u32::try_from(segment.len()).unwrap().to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 17]);
+        pseudo.extend_from_slice(segment);
+        let checksum = match !ones_complement_sum(&pseudo) {
+            0 => 0xFFFF,
+            c => c,
+        };
+        pkt[46..48].copy_from_slice(&checksum.to_be_bytes());
+    }
+
+    /// Edge cases of an otherwise valid IPv6 UDP/53 query that the earlier fixtures could only
+    /// reach with a broken checksum, so the checksum check, not the rule under test, absorbed them:
+    /// - an IPv6 Payload Length of 0 (etherparse's jumbogram reading takes the rest of the slice;
+    ///   gVisor `header/parse.IPv6` caps the packet at the 40-byte header, so Go serves nothing);
+    /// - a UDP length of 0 under a right checksum (gVisor `header.UDPValid` drops a length under 8);
+    /// - a zero UDP checksum over bytes whose sum would pass with it (RFC 8200 §8.1).
+    #[tokio::test]
+    async fn ipv6_service_ip_length_and_zero_checksum_rules_hold_under_a_right_checksum() {
+        use super::{ServiceIpPacket, classify_service_ip};
+
+        let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, true);
+        let client_ip: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let query = build_query(0x600c, &["nope", "user", "ts", "net"]);
+        let udp6 = {
+            let mut out = Vec::new();
+            etherparse::PacketBuilder::ipv6(client_ip.octets(), MAGIC_DNS_IP_V6.octets(), 64)
+                .udp(34567, 53)
+                .write(&mut out, &query)
+                .unwrap();
+            out
+        };
+        assert!(
+            matches!(plan_intercept(&view, &udp6), Intercept::Reply { .. }),
+            "the fixture is answered"
+        );
+        let absorbed = |pkt: &[u8], what: &str| {
+            assert!(
+                ipv6_l4_checksum_ok(pkt, 17) || pkt[4..6] == [0, 0],
+                "{what}: the fixture keeps a right UDP checksum"
+            );
+            assert!(
+                matches!(
+                    classify_service_ip(pkt),
+                    ServiceIpPacket::Absorbed { reset: None }
+                ),
+                "{what}: absorbed unanswered"
+            );
+        };
+
+        // IPv6 Payload Length 0 (bytes 4..6). The pseudo-header length is the segment's own, so
+        // the UDP checksum is still right.
+        let mut jumbo = udp6.clone();
+        jumbo[4..6].copy_from_slice(&[0, 0]);
+        absorbed(&jumbo, "IPv6 payload length 0, UDP/53");
+        let mut jumbo_tcp = service_probe(IpAddr::V6(MAGIC_DNS_IP_V6), true, 53);
+        jumbo_tcp[4..6].copy_from_slice(&[0, 0]);
+        absorbed(&jumbo_tcp, "IPv6 payload length 0, TCP/53");
+
+        // UDP length 0 (bytes 44..46) with the checksum resealed over it.
+        let mut zero_len = udp6.clone();
+        zero_len[44..46].copy_from_slice(&[0, 0]);
+        reseal_ipv6_udp_checksum(&mut zero_len);
+        absorbed(&zero_len, "UDP length 0");
+
+        // A zero checksum the sum accepts: choose the DNS id (bytes 48..50) so the sum over the
+        // packet with checksum 0 is `0xFFFF`. The same bytes with `0xFFFF`, the form RFC 768 sends
+        // a computed zero in, are answered, so only the zero rule absorbs the first.
+        let mut zero_csum = udp6.clone();
+        zero_csum[46..48].copy_from_slice(&[0, 0]);
+        let id = (0..=u16::MAX)
+            .find(|id| {
+                zero_csum[48..50].copy_from_slice(&id.to_be_bytes());
+                ipv6_l4_checksum_ok(&zero_csum, 17)
+            })
+            .expect("some DNS id makes the zero checksum sum right");
+        zero_csum[48..50].copy_from_slice(&id.to_be_bytes());
+        absorbed(&zero_csum, "UDP checksum 0");
+        let mut all_ones = zero_csum.clone();
+        all_ones[46..48].copy_from_slice(&[0xFF, 0xFF]);
+        assert!(
+            matches!(classify_service_ip(&all_ones), ServiceIpPacket::DnsQuery(_)),
+            "the same query with checksum 0xFFFF is served"
+        );
+    }
+
+    /// An IPv6 UDP DNS response above 65,527 bytes (IPv6 65,535-byte payload limit minus 8-byte UDP
+    /// header) falls back to a short `TC`-marked reply so the stub resolver retries over TCP.
+    #[test]
+    fn ipv6_dns_reply_too_large_for_udp_is_sent_truncated() {
+        let client: SocketAddr = "[fd7a:115c:a1e0::1]:34567".parse().unwrap();
+        let query = build_query(0x5252, &["big", "example", "com"]);
+        let question = &query[12..];
+        let response_of_len = |len: usize| {
+            let mut resp = query.clone();
+            resp[2] |= 0x80;
+            resp[6..8].copy_from_slice(&1u16.to_be_bytes());
+            resp.resize(len, 0xCD);
+            resp
+        };
+        let udp_payload = |pkt: &[u8]| {
+            assert!(ipv6_l4_checksum_ok(pkt, 17), "valid IPv6 UDP checksum");
+            let sliced = etherparse::SlicedPacket::from_ip(pkt).expect("reply parses");
+            let Some(etherparse::TransportSlice::Udp(udp)) = sliced.transport else {
+                panic!("reply is UDP");
+            };
+            assert_eq!(udp.source_port(), MAGIC_DNS_PORT);
+            assert_eq!(udp.destination_port(), client.port());
+            udp.payload().to_vec()
+        };
+
+        let fits = response_of_len(65_527);
+        let pkt = super::dns_reply_packet(client, &fits).expect("65,527 bytes fits IPv6 UDP");
+        assert_eq!(udp_payload(&pkt), fits);
+
+        let too_big = response_of_len(65_528);
+        let pkt = super::dns_reply_packet(client, &too_big).expect("truncated fallback builds");
+        let short = udp_payload(&pkt);
+        assert_eq!(short[0..2], query[0..2]);
+        assert_ne!(short[2] & 0x80, 0, "QR");
+        assert_ne!(short[2] & 0x02, 0, "TC");
+        assert_eq!(&short[12..], question);
+
+        let max = response_of_len(usize::from(u16::MAX));
+        let pkt = super::dns_reply_packet(client, &max).expect("65,535-byte fallback builds");
+        assert_eq!(udp_payload(&pkt).len(), 12 + question.len());
+    }
+
+    /// End to end over the real service netstack over IPv6: a TCP client opens
+    /// `[fd7a:115c:a1e0::53]:53`, sends a RFC 1035 §4.2.2 length-prefixed query, and gets a valid
+    /// length-prefixed authoritative answer back, with every emitted packet carrying a valid IPv6
+    /// TCP checksum (Go v1.106.0 `wgengine/netstack/netstack.go:1741-1749`,
+    /// `net/dns/manager.go:715-821`). Also checks an IPv4 client on the same dual-stack service
+    /// netstack for IPv4 regression.
+    #[tokio::test]
+    async fn service_netstack_answers_a_dns_query_over_ipv6_tcp() {
+        use netstack::{CreateSocket, HasChannel, netcore::NetstackControl};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let client_v6: SocketAddrV6 = "[fd7a:115c:a1e0::1]:44322".parse().unwrap();
+        let client_v4: SocketAddrV4 = "100.64.0.1:44323".parse().unwrap();
+
+        let mut joinset = tokio::task::JoinSet::new();
+
+        let mut peer = exit_peer("peer", "100.64.0.9", 1080);
+        peer.tailnet = Some("user.ts.net".to_owned());
+        let view = build_dns_view(
+            &test_env(None),
+            &dns_update(vec![]),
+            Some(peer_db_with(&peer)),
+            true,
+        );
+        let (_view_tx, view_rx) = watch::channel(Arc::new(view));
+
+        let (unused_stack, _unused_pipe) = netstack::piped(netstack::netcore::Config::default());
+        let forward_channel = unused_stack.command_channel();
+
+        let (service_tx, mut service_rx) =
+            spawn_dns_tcp_netstack(&mut joinset, 1280, view_rx, forward_channel).await;
+
+        let (mut client_stack, mut client_pipe) = netstack::piped(netstack::netcore::Config {
+            mtu: 1280,
+            ..Default::default()
+        });
+        let client_channel = client_stack.command_channel();
+        joinset.spawn(async move { client_stack.run_tokio().await });
+        client_channel
+            .set_ips([
+                core::net::IpAddr::V6(*client_v6.ip()),
+                core::net::IpAddr::V4(*client_v4.ip()),
+            ])
+            .await
+            .expect("client netstack takes both addresses");
+
+        let v6_checked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bad_checksum = Arc::new(tokio::sync::Notify::new());
+        let (checked, bad_seen) = (v6_checked.clone(), bad_checksum.clone());
+        let client_out = client_pipe.tx.clone();
+        joinset.spawn(async move {
+            while let Some(buf) = service_rx.recv_async().await {
+                let pkt = buf.to_vec();
+                let ok = match pkt.first().map(|b| b >> 4) {
+                    Some(6) => {
+                        checked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        ipv6_l4_checksum_ok(&pkt, 6)
+                    }
+                    Some(4) => ipv4_tcp_checksums_ok(&pkt),
+                    _ => false,
+                };
+                if !ok {
+                    bad_seen.notify_one();
+                    continue;
+                }
+                client_out.send_async(&pkt).await;
+            }
+        });
+        joinset.spawn(async move {
+            while let Some(pkt) = client_pipe.rx.recv_async().await {
+                service_tx.send_async(&pkt).await;
+            }
+        });
+
+        let query = build_query(0x8888, &["peer", "user", "ts", "net"]);
+        let run_exchange = |local: SocketAddr, remote: SocketAddr| {
+            let client_channel = client_channel.clone();
+            let query = query.clone();
+            async move {
+                let mut stream = client_channel
+                    .tcp_connect(local, remote)
+                    .await
+                    .expect("service netstack completes TCP handshake");
+                let len = u16::try_from(query.len()).unwrap();
+                stream.write_all(&len.to_be_bytes()).await.unwrap();
+                stream.write_all(&query).await.unwrap();
+                let mut len_buf = [0u8; 2];
+                stream.read_exact(&mut len_buf).await.unwrap();
+                let mut answer = vec![0u8; usize::from(u16::from_be_bytes(len_buf))];
+                stream.read_exact(&mut answer).await.unwrap();
+                answer
+            }
+        };
+
+        let exchange = async {
+            let ans_v6 = run_exchange(
+                SocketAddr::V6(client_v6),
+                SocketAddr::V6(SocketAddrV6::new(MAGIC_DNS_IP_V6, MAGIC_DNS_PORT, 0, 0)),
+            )
+            .await;
+            let ans_v4 = run_exchange(
+                SocketAddr::V4(client_v4),
+                SocketAddr::V4(SocketAddrV4::new(MAGIC_DNS_IP, MAGIC_DNS_PORT)),
+            )
+            .await;
+            (ans_v6, ans_v4)
+        };
+
+        let (ans_v6, ans_v4) = tokio::select! {
+            () = bad_checksum.notified() => panic!(
+                "the service netstack sent a packet with a bad IPv4/IPv6 TCP checksum"
+            ),
+            res = tokio::time::timeout(std::time::Duration::from_secs(10), exchange) => {
+                res.expect("IPv6 and IPv4 TCP DNS exchanges complete within 10 s")
+            }
+        };
+
+        for (label, answer) in [("IPv6", ans_v6), ("IPv4", ans_v4)] {
+            assert_eq!(answer[0..2], query[0..2], "{label}: transaction id echoed");
+            assert_eq!(answer[3] & 0x0F, 0, "{label}: NOERROR");
+            assert_eq!(
+                u16::from_be_bytes([answer[6], answer[7]]),
+                1,
+                "{label}: 1 answer"
+            );
+            assert_eq!(
+                &answer[answer.len() - 4..],
+                &[100, 64, 0, 9],
+                "{label}: A record for peer.user.ts.net"
+            );
+        }
+        assert!(
+            v6_checked.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "at least one IPv6 TCP packet from the service netstack was checksum-verified"
+        );
+    }
+
+    /// Go checks an IPv6 UDP checksum over the whole IPv6 payload, with that span as the
+    /// pseudo-header length, not over the UDP Length (`wgengine/netstack/gro/gro.go:92-98`), and
+    /// gVisor skips its own check after that (`pkg/tcpip/stack/nic.go:904`) before
+    /// `header/parse.UDP` trims the datagram to its UDP Length. So with bytes after the datagram
+    /// inside the IPv6 payload, a checksum computed over the UDP Length alone is dropped, and one
+    /// computed over the whole payload is served, with the DNS message cut at the UDP Length.
+    #[tokio::test]
+    async fn ipv6_udp_checksum_covers_the_whole_ipv6_payload_as_go_does() {
+        use super::{ServiceIpPacket, classify_service_ip};
+
+        let view = build_dns_view(&test_env(None), &dns_update(vec![]), None, true);
+        let client_ip: Ipv6Addr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let query = build_query(0x6011, &["nope", "user", "ts", "net"]);
+        let udp6 = {
+            let mut out = Vec::new();
+            etherparse::PacketBuilder::ipv6(client_ip.octets(), MAGIC_DNS_IP_V6.octets(), 64)
+                .udp(34568, 53)
+                .write(&mut out, &query)
+                .unwrap();
+            out
+        };
+        let orig_ip_plen = u16::from_be_bytes([udp6[4], udp6[5]]);
+        let trailing = [0xDE, 0xAD, 0xBE, 0xEF];
+
+        // Case 1: checksum computed over the UDP Length only, then 4 bytes after the datagram
+        // inside the IPv6 Payload Length. Go's sum covers those bytes and fails: absorbed.
+        let mut padded_udp_len_sum = udp6.clone();
+        padded_udp_len_sum.extend_from_slice(&trailing);
+        padded_udp_len_sum[4..6].copy_from_slice(&(orig_ip_plen + 4).to_be_bytes());
+        assert!(
+            !ipv6_l4_checksum_ok(&padded_udp_len_sum, 17),
+            "fixture does not sum right over the whole IPv6 payload"
+        );
+        assert!(
+            matches!(
+                classify_service_ip(&padded_udp_len_sum),
+                ServiceIpPacket::Absorbed { reset: None }
+            ),
+            "a checksum over the UDP Length alone fails Go's whole-payload sum"
+        );
+
+        // Case 2: the same packet with its checksum computed over the whole IPv6 payload. Go
+        // accepts it and gVisor trims it to the UDP Length: the query is answered, and the DNS
+        // message excludes the trailing bytes.
+        let mut padded_whole_sum = padded_udp_len_sum.clone();
+        reseal_ipv6_udp_checksum(&mut padded_whole_sum);
+        assert!(
+            ipv6_l4_checksum_ok(&padded_whole_sum, 17),
+            "fixture sums to 0xFFFF over the whole IPv6 payload"
+        );
+        match classify_service_ip(&padded_whole_sum) {
+            ServiceIpPacket::DnsQuery(q) => assert_eq!(q.dns_payload, query.as_slice()),
+            _ => panic!("a checksum over the whole IPv6 payload passes, as in Go"),
+        }
+        assert!(
+            matches!(
+                plan_intercept(&view, &padded_whole_sum),
+                Intercept::Reply { .. }
+            ),
+            "the query is answered"
+        );
+
+        // Case 3: IPv6 TCP continues to validate the full upper-layer payload.
+        let tcp6 = service_probe(IpAddr::V6(MAGIC_DNS_IP_V6), true, 53);
+        assert!(
+            matches!(classify_service_ip(&tcp6), ServiceIpPacket::DnsStream),
+            "valid IPv6 TCP/53 still classifies as DnsStream"
+        );
+        let mut bad_tcp6 = tcp6;
+        bad_tcp6[56] ^= 0x01;
+        assert!(
+            matches!(
+                classify_service_ip(&bad_tcp6),
+                ServiceIpPacket::Absorbed { reset: None }
+            ),
+            "corrupt IPv6 TCP/53 is still absorbed"
+        );
+    }
+
+    /// Wrap a plain IPv6 packet (no extension headers) in an 8-byte IPv6 Fragment header with the
+    /// given fragment offset (13-bit, in 8-byte units), `more_fragments` flag, and identification.
+    fn wrap_ipv6_fragment(
+        pkt: &[u8],
+        frag_offset: u16,
+        more_fragments: bool,
+        ident: u32,
+    ) -> Vec<u8> {
+        let orig_next_hdr = pkt[6];
+        let orig_plen = u16::from_be_bytes([pkt[4], pkt[5]]);
+        let mut out = Vec::with_capacity(pkt.len() + 8);
+        out.extend_from_slice(&pkt[..40]);
+        out[4..6].copy_from_slice(&(orig_plen + 8).to_be_bytes());
+        out[6] = etherparse::IpNumber::IPV6_FRAGMENTATION_HEADER.0;
+        let off_m = (frag_offset << 3) | u16::from(more_fragments);
+        out.push(orig_next_hdr);
+        out.push(0);
+        out.extend_from_slice(&off_m.to_be_bytes());
+        out.extend_from_slice(&ident.to_be_bytes());
+        out.extend_from_slice(&pkt[40..]);
+        out
+    }
+
+    /// An IPv6 TCP/53 SYN behind an atomic Fragment header (offset 0, M=0, RFC 6946 / RFC 8200
+    /// §4.5) classifies as `DnsStream` and must complete a TCP handshake and DNS exchange through
+    /// the service netstack just like an unfragmented packet. Non-atomic fragments (M=1 or
+    /// offset > 0) must NOT be normalized and must remain absorbed (not `DnsStream`).
+    #[tokio::test]
+    async fn service_netstack_handles_ipv6_tcp_dns_with_and_without_atomic_fragment() {
+        use super::{ServiceIpPacket, classify_service_ip, normalize_ipv6_atomic_fragment};
+        use netstack::{CreateSocket, HasChannel, netcore::NetstackControl};
+        use std::borrow::Cow;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Unit checks on non-atomic fragments vs atomic fragment (including behind Hop-by-Hop).
+        let syn = service_probe(IpAddr::V6(MAGIC_DNS_IP_V6), true, 53);
+        let atomic_syn = wrap_ipv6_fragment(&syn, 0, false, 0x1122_3344);
+        assert!(
+            matches!(classify_service_ip(&atomic_syn), ServiceIpPacket::DnsStream),
+            "atomic Fragment TCP/53 SYN classifies as DnsStream"
+        );
+        let norm = normalize_ipv6_atomic_fragment(&atomic_syn);
+        assert!(
+            matches!(norm, Cow::Owned(_)),
+            "atomic Fragment header is stripped"
+        );
+        assert_eq!(norm.as_ref(), syn.as_slice());
+
+        // Hop-by-Hop (next=44) -> atomic Fragment (next=6) -> TCP: only the Fragment header is stripped.
+        let mut hbh_atomic = Vec::with_capacity(syn.len() + 16);
+        let orig_plen = u16::from_be_bytes([syn[4], syn[5]]);
+        hbh_atomic.extend_from_slice(&syn[..40]);
+        hbh_atomic[4..6].copy_from_slice(&(orig_plen + 16).to_be_bytes());
+        hbh_atomic[6] = etherparse::IpNumber::IPV6_HEADER_HOP_BY_HOP.0;
+        // 8-byte Hop-by-Hop header with PadN(4) and next_header = Fragment (44).
+        hbh_atomic.extend_from_slice(&[
+            etherparse::IpNumber::IPV6_FRAGMENTATION_HEADER.0,
+            0,
+            1,
+            4,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        // 8-byte atomic Fragment header with next_header = TCP (6).
+        hbh_atomic.extend_from_slice(&[etherparse::IpNumber::TCP.0, 0, 0, 0, 0, 0, 0, 1]);
+        hbh_atomic.extend_from_slice(&syn[40..]);
+        let norm_hbh = normalize_ipv6_atomic_fragment(&hbh_atomic);
+        assert!(matches!(norm_hbh, Cow::Owned(_)));
+        assert_eq!(norm_hbh[6], etherparse::IpNumber::IPV6_HEADER_HOP_BY_HOP.0);
+        assert_eq!(
+            u16::from_be_bytes([norm_hbh[4], norm_hbh[5]]),
+            orig_plen + 8
+        );
+        assert_eq!(norm_hbh[40], etherparse::IpNumber::TCP.0);
+        assert_eq!(&norm_hbh[48..], &syn[40..]);
+
+        // Non-atomic fragments (M=1, or offset > 0) must NOT be normalized and must stay absorbed.
+        let first_frag = wrap_ipv6_fragment(&syn, 0, true, 0x5566_7788);
+        let later_frag = wrap_ipv6_fragment(&syn, 1, false, 0x5566_7788);
+        for (label, pkt) in [
+            ("more-fragments (M=1)", first_frag),
+            ("offset > 0", later_frag),
+        ] {
+            assert!(
+                matches!(
+                    classify_service_ip(&pkt),
+                    ServiceIpPacket::Absorbed { reset: None }
+                ),
+                "{label}: non-atomic fragment must be absorbed, not DnsStream"
+            );
+            let unchanged = normalize_ipv6_atomic_fragment(&pkt);
+            assert!(
+                matches!(unchanged, Cow::Borrowed(_)),
+                "{label}: non-atomic fragment must not be normalized"
+            );
+            assert_eq!(unchanged.as_ref(), pkt.as_slice());
+        }
+
+        // 2. End-to-end TCP/53 handshake + DNS query through classifier and service netstack,
+        // both without and with an atomic Fragment header on every client->service segment.
+        let client_plain: SocketAddrV6 = "[fd7a:115c:a1e0::1]:45101".parse().unwrap();
+        let client_atomic: SocketAddrV6 = "[fd7a:115c:a1e0::1]:45102".parse().unwrap();
+        let mut joinset = tokio::task::JoinSet::new();
+
+        let mut peer = exit_peer("peer", "100.64.0.9", 1080);
+        peer.tailnet = Some("user.ts.net".to_owned());
+        let view = Arc::new(build_dns_view(
+            &test_env(None),
+            &dns_update(vec![]),
+            Some(peer_db_with(&peer)),
+            true,
+        ));
+        let (_view_tx, view_rx) = watch::channel(view.clone());
+
+        let (unused_stack, _unused_pipe) = netstack::piped(netstack::netcore::Config::default());
+        let forward_channel = unused_stack.command_channel();
+
+        let (service_tx, mut service_rx) =
+            spawn_dns_tcp_netstack(&mut joinset, 1280, view_rx, forward_channel).await;
+
+        let (mut client_stack, mut client_pipe) = netstack::piped(netstack::netcore::Config {
+            mtu: 1280,
+            ..Default::default()
+        });
+        let client_channel = client_stack.command_channel();
+        joinset.spawn(async move { client_stack.run_tokio().await });
+        client_channel
+            .set_ips([core::net::IpAddr::V6(*client_plain.ip())])
+            .await
+            .expect("client netstack takes IPv6 address");
+
+        let wrap_atomic = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wrap_atomic_tx = wrap_atomic.clone();
+        let client_out = client_pipe.tx.clone();
+        joinset.spawn(async move {
+            while let Some(buf) = service_rx.recv_async().await {
+                client_out.send_async(&buf).await;
+            }
+        });
+        let view_for_pump = view.clone();
+        joinset.spawn(async move {
+            let mut ident = 1u32;
+            while let Some(pkt) = client_pipe.rx.recv_async().await {
+                let wire = if wrap_atomic_tx.load(std::sync::atomic::Ordering::SeqCst) {
+                    ident = ident.wrapping_add(1);
+                    wrap_ipv6_fragment(&pkt, 0, false, ident)
+                } else {
+                    pkt.to_vec()
+                };
+                assert!(
+                    matches!(plan_intercept(&view_for_pump, &wire), Intercept::DnsStream),
+                    "client TCP/53 segment must classify as DnsStream"
+                );
+                let injected = normalize_ipv6_atomic_fragment(&wire);
+                service_tx.send_async(&injected).await;
+            }
+        });
+
+        let query = build_query(0x9999, &["peer", "user", "ts", "net"]);
+        let run_exchange = |local: SocketAddrV6| {
+            let client_channel = client_channel.clone();
+            let query = query.clone();
+            async move {
+                let mut stream = client_channel
+                    .tcp_connect(
+                        SocketAddr::V6(local),
+                        SocketAddr::V6(SocketAddrV6::new(MAGIC_DNS_IP_V6, MAGIC_DNS_PORT, 0, 0)),
+                    )
+                    .await
+                    .expect("TCP/53 handshake completes");
+                let len = u16::try_from(query.len()).unwrap();
+                stream.write_all(&len.to_be_bytes()).await.unwrap();
+                stream.write_all(&query).await.unwrap();
+                let mut len_buf = [0u8; 2];
+                stream.read_exact(&mut len_buf).await.unwrap();
+                let mut answer = vec![0u8; usize::from(u16::from_be_bytes(len_buf))];
+                stream.read_exact(&mut answer).await.unwrap();
+                answer
+            }
+        };
+
+        // Without atomic Fragment header:
+        wrap_atomic.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ans_plain = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_exchange(client_plain),
+        )
+        .await
+        .expect("plain IPv6 TCP/53 exchange completes");
+        assert_eq!(&ans_plain[ans_plain.len() - 4..], &[100, 64, 0, 9]);
+
+        // With atomic Fragment header:
+        wrap_atomic.store(true, std::sync::atomic::Ordering::SeqCst);
+        let ans_atomic = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_exchange(client_atomic),
+        )
+        .await
+        .expect("atomic-fragment IPv6 TCP/53 exchange completes");
+        assert_eq!(&ans_atomic[ans_atomic.len() - 4..], &[100, 64, 0, 9]);
     }
 
     /// A UDP length of zero on a quad-100 query is absorbed unanswered. Etherparse reads it as
@@ -4663,11 +6632,12 @@ mod tests {
         };
 
         let fits = response_of_len(65_507);
-        let pkt = super::dns_reply_packet(client, &fits).expect("a reply at the limit fits");
+        let pkt = super::dns_reply_packet(SocketAddr::V4(client), &fits)
+            .expect("a reply at the limit fits");
         assert_eq!(udp_payload(&pkt), fits, "a reply that fits goes out whole");
 
         let too_big = response_of_len(65_508);
-        let pkt = super::dns_reply_packet(client, &too_big)
+        let pkt = super::dns_reply_packet(SocketAddr::V4(client), &too_big)
             .expect("a reply too large for UDP still gets an answer");
         assert!(
             ipv4_tcp_checksums_ok(&pkt),
@@ -4688,7 +6658,2953 @@ mod tests {
 
         // The largest DNS message there is fits too, as a truncated reply.
         let max = response_of_len(usize::from(u16::MAX));
-        let pkt = super::dns_reply_packet(client, &max).expect("a 65,535-byte reply");
+        let pkt =
+            super::dns_reply_packet(SocketAddr::V4(client), &max).expect("a 65,535-byte reply");
         assert_eq!(udp_payload(&pkt).len(), 12 + question.len());
+    }
+
+    mod host_dns_reconcile_tests {
+        use std::{
+            collections::VecDeque,
+            sync::{Arc, Mutex},
+            time::Duration,
+        };
+
+        use kameo::actor::{ActorRef, Spawn};
+        use netstack::HasChannel as _;
+        use tokio::sync::watch;
+        use ts_control::{DnsConfig, StateUpdate, TunConfig};
+        use ts_host_net::{HostDns, HostNet, HostNetError, HostRoutes};
+
+        use super::{
+            super::{AttachHostForTest, ReconcileExplicitDnsForTest, TunActor, desired_host_dns},
+            MAGIC_DNS_IP, fixture_node,
+        };
+        use crate::{
+            MajorLinkChange,
+            dataplane::OverlayToDataplane,
+            env::{Env, ForwarderConfig, RuntimePrefCells},
+            peer_tracker::{PeerDb, PeerState},
+        };
+
+        #[derive(Default)]
+        struct FakeHostLog {
+            dns_calls: Vec<HostDns>,
+            route_calls: Vec<HostRoutes>,
+            teardowns: usize,
+            dns_results: VecDeque<Result<(), String>>,
+            route_results: VecDeque<Result<(), String>>,
+        }
+
+        struct FakeHostNet {
+            log: Arc<Mutex<FakeHostLog>>,
+        }
+
+        impl FakeHostNet {
+            fn pair() -> (Box<dyn HostNet>, Arc<Mutex<FakeHostLog>>) {
+                let log = Arc::new(Mutex::new(FakeHostLog::default()));
+                (Box::new(Self { log: log.clone() }), log)
+            }
+        }
+
+        impl HostNet for FakeHostNet {
+            fn apply_routes(&mut self, routes: &HostRoutes) -> Result<(), HostNetError> {
+                let mut log = self.log.lock().unwrap();
+                log.route_calls.push(routes.clone());
+                match log.route_results.pop_front() {
+                    Some(Err(msg)) => match msg.strip_prefix("cleanup: ") {
+                        Some(cleanup) => Err(HostNetError::RouteCleanup(cleanup.to_owned())),
+                        None => Err(HostNetError::Route(msg)),
+                    },
+                    _ => Ok(()),
+                }
+            }
+
+            fn apply_dns(&mut self, dns: &HostDns) -> Result<(), HostNetError> {
+                let mut log = self.log.lock().unwrap();
+                log.dns_calls.push(dns.clone());
+                match log.dns_results.pop_front() {
+                    Some(Err(msg)) => Err(HostNetError::Dns(msg)),
+                    _ => Ok(()),
+                }
+            }
+
+            fn teardown(&mut self) {
+                self.log.lock().unwrap().teardowns += 1;
+            }
+        }
+
+        fn dns_cfg(search: &[&str]) -> DnsConfig {
+            DnsConfig {
+                magic_dns: true,
+                search_domains: search.iter().map(|s| (*s).to_owned()).collect(),
+                ..DnsConfig::default()
+            }
+        }
+
+        fn state_update(
+            node: Option<ts_control::Node>,
+            dns: Option<DnsConfig>,
+        ) -> Arc<StateUpdate> {
+            Arc::new(StateUpdate {
+                session_handle: None,
+                seq: 0,
+                keep_alive: false,
+                derp: None,
+                node,
+                peer_update: None,
+                peer_patches: Vec::new(),
+                user_profiles: Vec::new(),
+                ping: None,
+                packetfilter: None,
+                cap_grants: None,
+                pop_browser_url: None,
+                dial_plan: None,
+                dns_config: dns,
+                ssh_policy: None,
+                tka: None,
+                online_change: Default::default(),
+                peer_seen_change: Default::default(),
+                control_time: None,
+                netmap_cache: None,
+            })
+        }
+
+        fn empty_peer_state() -> Arc<PeerState> {
+            Arc::new(PeerState {
+                peers: Arc::new(PeerDb::default()),
+                upserts: Default::default(),
+                deletions: Default::default(),
+                silent_disco: false,
+                withdrawn: false,
+                self_key: None,
+            })
+        }
+
+        async fn spawn_tun_actor(
+            accept_dns: bool,
+        ) -> (
+            ActorRef<TunActor>,
+            Env,
+            RuntimePrefCells,
+            watch::Receiver<Option<String>>,
+            watch::Sender<bool>,
+        ) {
+            let (actor, env, prefs, dns_health_rx, _router_health_rx, shutdown_tx) =
+                spawn_tun_actor_with_health(accept_dns).await;
+            (actor, env, prefs, dns_health_rx, shutdown_tx)
+        }
+
+        /// [`spawn_tun_actor`] that also returns the router health receiver.
+        #[allow(clippy::type_complexity)]
+        async fn spawn_tun_actor_with_health(
+            accept_dns: bool,
+        ) -> (
+            ActorRef<TunActor>,
+            Env,
+            RuntimePrefCells,
+            watch::Receiver<Option<String>>,
+            watch::Receiver<Option<String>>,
+            watch::Sender<bool>,
+        ) {
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let (env, prefs) = Env::new_with_runtime_txs(
+                ts_keys::NodeState::generate(),
+                shutdown_rx,
+                ForwarderConfig {
+                    accept_routes: false,
+                    accept_dns,
+                    exit_node: None,
+                    exit_node_allow_lan_access: false,
+                    forward_routes: Vec::new(),
+                    forward_tcp_ports: Vec::new(),
+                    forward_udp_ports: Vec::new(),
+                    forward_all_ports: false,
+                    forward_exit_egress: false,
+                    block_incoming: false,
+                    exit_proxy: None,
+                    exit_node_dns: None,
+                    peerapi_port: None,
+                    taildrop_dir: None,
+                    enable_ipv6: false,
+                    wireguard_listen_port: None,
+                    network_monitor: false,
+                    port_mapper: None,
+                    persistent_keepalive_interval: None,
+                    ingress_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                },
+            );
+            let (up, _up_rx) = OverlayToDataplane::for_test(env.datapath_activity.clone());
+            let (_down_tx, down) = tokio::sync::mpsc::unbounded_channel();
+            let (ns, _pipe) = netstack::piped(netstack::netcore::Config::default());
+            let channel = ns.command_channel();
+            let (dns_health_tx, dns_health_rx) = watch::channel(None);
+            let (router_health_tx, router_health_rx) = watch::channel(None);
+            let actor = TunActor::spawn((
+                env.clone(),
+                TunConfig {
+                    name: None,
+                    mtu: None,
+                },
+                up,
+                down,
+                channel,
+                dns_health_tx,
+                router_health_tx,
+            ));
+            // Wait for on_start subscriptions to complete.
+            actor.wait_for_startup().await;
+            (
+                actor,
+                env,
+                prefs,
+                dns_health_rx,
+                router_health_rx,
+                shutdown_tx,
+            )
+        }
+
+        // Go v1.106.0 ipn/ipnlocal/node_backend.go:1515-1517,1587-1589.
+        #[test]
+        fn desired_host_dns_clears_on_self_expiry_or_disabled_accept_dns() {
+            let cfg = dns_cfg(&["tailnet.ts.net"]);
+            let active = desired_host_dns(Some(&cfg), "tun0".into(), true, false, None, &|_| false);
+            assert_eq!(active.nameservers, vec![MAGIC_DNS_IP]);
+            assert_eq!(active.match_domains, vec!["tailnet.ts.net"]);
+
+            let expired = desired_host_dns(Some(&cfg), "tun0".into(), true, true, None, &|_| false);
+            assert!(expired.nameservers.is_empty());
+            assert!(expired.match_domains.is_empty());
+
+            let declined =
+                desired_host_dns(Some(&cfg), "tun0".into(), false, false, None, &|_| false);
+            assert!(declined.nameservers.is_empty());
+            assert!(declined.match_domains.is_empty());
+        }
+
+        // Go v1.106.0 ipn/ipnlocal/local.go:6455,6539; wgengine/userspace.go:858,947.
+        // accept_dns on -> off -> on with no new map: install(A), withdraw, install(A).
+        #[tokio::test]
+        async fn accept_dns_toggle_on_off_on_reconciles_host_dns() {
+            let (actor, _env, prefs, dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            // Pre-build DNS config arrives before the first self node.
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["alpha.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            // Off via preference cell + PeerState republish (same as Device::set_accept_dns).
+            prefs.accept_dns.send_replace(false);
+            actor.ask(empty_peer_state()).await.unwrap();
+            // Repeated PeerState with unchanged prefs must not re-apply.
+            actor.ask(empty_peer_state()).await.unwrap();
+
+            // On again without a new StateUpdate.
+            prefs.accept_dns.send_replace(true);
+            actor.ask(empty_peer_state()).await.unwrap();
+
+            let dns_calls = log.lock().unwrap().dns_calls.clone();
+            assert_eq!(dns_calls.len(), 3);
+            assert_eq!(dns_calls[0].nameservers, vec![MAGIC_DNS_IP]);
+            assert_eq!(dns_calls[0].match_domains, vec!["alpha.ts.net"]);
+            assert!(dns_calls[1].nameservers.is_empty());
+            assert!(dns_calls[1].match_domains.is_empty());
+            assert_eq!(dns_calls[2], dns_calls[0]);
+            assert!(dns_health_rx.borrow().is_none());
+        }
+
+        // Domain change A -> B by a DNS-only StateUpdate (no self node), then repeated identical
+        // updates and PeerState events: exactly one apply of B, no redundant applies.
+        #[tokio::test]
+        async fn domain_change_without_self_update_applies_once() {
+            let (actor, _env, _prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["a.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            // DNS-only StateUpdate (node: None) changes domain A -> B, and is applied by the
+            // StateUpdate itself, not by a later PeerState.
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["b.ts.net"]))))
+                .await
+                .unwrap();
+            assert_eq!(log.lock().unwrap().dns_calls.len(), 2);
+            // Repeated identical StateUpdate and PeerState must not re-apply.
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["b.ts.net"]))))
+                .await
+                .unwrap();
+            actor.ask(empty_peer_state()).await.unwrap();
+
+            let dns_calls = log.lock().unwrap().dns_calls.clone();
+            assert_eq!(dns_calls.len(), 2);
+            assert_eq!(dns_calls[0].match_domains, vec!["a.ts.net"]);
+            assert_eq!(dns_calls[1].match_domains, vec!["b.ts.net"]);
+        }
+
+        // Self key expiry clears host DNS; renewal installs it again
+        // (Go v1.106.0 ipn/ipnlocal/node_backend.go:1515-1517).
+        #[tokio::test]
+        async fn self_key_expiry_withdraws_and_renewal_restores_host_dns() {
+            let (actor, _env, _prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            // Key expires in a subsequent StateUpdate without resending DNS config.
+            let mut expired_self = fixture_node();
+            expired_self.expired = true;
+            actor
+                .ask(state_update(Some(expired_self), None))
+                .await
+                .unwrap();
+
+            // Key renewed.
+            let renewed_self = fixture_node();
+            actor
+                .ask(state_update(Some(renewed_self), None))
+                .await
+                .unwrap();
+
+            let dns_calls = log.lock().unwrap().dns_calls.clone();
+            assert_eq!(dns_calls.len(), 3);
+            assert_eq!(dns_calls[0].nameservers, vec![MAGIC_DNS_IP]);
+            assert!(dns_calls[1].nameservers.is_empty());
+            assert_eq!(dns_calls[2].nameservers, vec![MAGIC_DNS_IP]);
+            assert_eq!(dns_calls[2].match_domains, vec!["tailnet.ts.net"]);
+        }
+
+        // Major link change re-applies the last desired DNS config unconditionally
+        // (Go v1.106.0 wgengine/userspace.go:1183-1215).
+        #[tokio::test]
+        async fn major_link_change_reapplies_last_desired_dns() {
+            let (actor, _env, _prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            actor.ask(MajorLinkChange).await.unwrap();
+
+            let dns_calls = log.lock().unwrap().dns_calls.clone();
+            assert_eq!(dns_calls.len(), 2);
+            assert_eq!(dns_calls[0], dns_calls[1]);
+            assert_eq!(dns_calls[1].nameservers, vec![MAGIC_DNS_IP]);
+            assert_eq!(dns_calls[1].match_domains, vec!["tailnet.ts.net"]);
+        }
+
+        // Apply failure records a health warning and is retried on the next identical event;
+        // success clears the warning (Go v1.106.0 wgengine/userspace.go:947-948,
+        // net/dns/manager.go:325-333).
+        #[tokio::test]
+        async fn dns_apply_failure_sets_health_warning_and_retries_on_next_event() {
+            let (actor, _env, _prefs, dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            log.lock()
+                .unwrap()
+                .dns_results
+                .push_back(Err("resolvectl failed".into()));
+
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            let warning = dns_health_rx.borrow().clone();
+            assert!(
+                warning
+                    .as_deref()
+                    .is_some_and(|w| w.contains("resolvectl failed")),
+                "expected DNS health warning, got {warning:?}"
+            );
+
+            // Identical PeerState retries the failed DNS apply and clears the warning.
+            actor.ask(empty_peer_state()).await.unwrap();
+            assert_eq!(log.lock().unwrap().dns_calls.len(), 2);
+            assert!(dns_health_rx.borrow().is_none());
+        }
+
+        // Route failure in PeerState must not prevent a DNS withdrawal or suppress a DNS failure
+        // health warning (Go v1.106.0 wgengine/userspace.go:913-951).
+        #[tokio::test]
+        async fn route_failure_does_not_suppress_dns_withdrawal_or_health_warning() {
+            let (actor, _env, prefs, dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            // Inject both a route failure and a DNS withdrawal failure on the same PeerState.
+            {
+                let mut l = log.lock().unwrap();
+                l.route_results.push_back(Err("route busy".into()));
+                l.dns_results.push_back(Err("revert busy".into()));
+            }
+            prefs.accept_dns.send_replace(false);
+            actor.ask(empty_peer_state()).await.unwrap();
+
+            let l = log.lock().unwrap();
+            assert_eq!(l.dns_calls.len(), 2);
+            assert!(
+                l.dns_calls[1].nameservers.is_empty(),
+                "withdrawal must still run after a route failure"
+            );
+            assert_eq!(
+                l.teardowns, 0,
+                "a live route error keeps the previous routes"
+            );
+            assert!(
+                dns_health_rx
+                    .borrow()
+                    .as_deref()
+                    .is_some_and(|w| w.contains("revert busy")),
+                "DNS error must still be recorded as a health warning"
+            );
+        }
+
+        // Explicit empty desired config (future engine-block hook for Go local.go:7199-7204)
+        // withdraws DNS and keeps empty as the last desired config across a major link change.
+        #[tokio::test]
+        async fn explicit_empty_desired_config_withdraws_and_stays_empty_on_link_change() {
+            let (actor, _env, _prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            actor
+                .ask(ReconcileExplicitDnsForTest(HostDns::default()))
+                .await
+                .unwrap();
+            actor.ask(MajorLinkChange).await.unwrap();
+
+            let dns_calls = log.lock().unwrap().dns_calls.clone();
+            assert_eq!(dns_calls.len(), 3);
+            assert!(dns_calls[1].nameservers.is_empty());
+            assert!(
+                dns_calls[2].nameservers.is_empty(),
+                "major link change must not resurrect stale DNS after explicit withdrawal"
+            );
+        }
+
+        // The self key expires with no event after it (a removed node is already blocked, so no
+        // block edge follows, and no map or peer change arrives): the actor's own expiry timer
+        // withdraws host DNS (Go v1.106.0 ipn/ipnlocal/local.go:1980-1988, node_backend.go:1515-1517).
+        #[tokio::test]
+        async fn self_key_expiry_with_no_later_event_withdraws_host_dns() {
+            let (actor, _env, _prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            let mut expiring = fixture_node();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            expiring.node_key_expiry = chrono::DateTime::from_timestamp(now + 1, 0);
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: expiring,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                log.lock().unwrap().dns_calls.len(),
+                1,
+                "installed while live"
+            );
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while log.lock().unwrap().dns_calls.len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the expiry withdraws host DNS with no other event");
+            let dns_calls = log.lock().unwrap().dns_calls.clone();
+            assert_eq!(dns_calls.len(), 2);
+            assert_eq!(dns_calls[0].nameservers, vec![MAGIC_DNS_IP]);
+            assert!(dns_calls[1].nameservers.is_empty());
+            assert!(dns_calls[1].match_domains.is_empty());
+        }
+
+        // A major link change that lands after a live gate closed (accept_dns turned off) but
+        // before the event that reconciles it reapplies the withdrawal, not the cached enabled
+        // config; the withdrawal then stays the last desired config.
+        #[tokio::test]
+        async fn major_link_change_applies_the_live_gates_before_reapplying() {
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            // The preference changes; its PeerState republish has not arrived yet.
+            prefs.accept_dns.send_replace(false);
+            actor.ask(MajorLinkChange).await.unwrap();
+            actor.ask(MajorLinkChange).await.unwrap();
+
+            let dns_calls = log.lock().unwrap().dns_calls.clone();
+            assert_eq!(dns_calls.len(), 3);
+            assert_eq!(dns_calls[0].nameservers, vec![MAGIC_DNS_IP]);
+            for call in &dns_calls[1..] {
+                assert!(call.nameservers.is_empty(), "no enabled config reinstalled");
+                assert!(call.match_domains.is_empty());
+                assert_eq!(call.if_name, "tun0");
+            }
+        }
+
+        // Selecting an exit node with DoH DNS proxy promotes host DNS from split to primary;
+        // clearing the exit node returns it to split DNS
+        // (Go v1.106.0 ipn/ipnlocal/node_backend.go:1674-1690, net/dns/manager.go:394-400).
+        #[tokio::test]
+        async fn exit_node_toggle_switches_between_split_and_primary_host_dns() {
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            let exit = super::exit_peer("exit1", "100.64.0.2", 41234);
+            let peer_state = Arc::new(PeerState {
+                peers: super::peer_db_with(&exit),
+                upserts: Default::default(),
+                deletions: Default::default(),
+                silent_disco: false,
+                withdrawn: false,
+                self_key: None,
+            });
+
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            // Select exit node + republish PeerState -> primary resolver (empty match_domains).
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit1".into()),
+                )));
+            actor.ask(peer_state.clone()).await.unwrap();
+
+            // Clear exit node + republish PeerState -> back to split DNS.
+            prefs.exit_node.send_replace(None);
+            actor.ask(peer_state).await.unwrap();
+
+            let dns_calls = log.lock().unwrap().dns_calls.clone();
+            assert_eq!(dns_calls.len(), 3);
+            assert_eq!(dns_calls[0].nameservers, vec![MAGIC_DNS_IP]);
+            assert_eq!(dns_calls[0].match_domains, vec!["tailnet.ts.net"]);
+            assert_eq!(dns_calls[1].nameservers, vec![MAGIC_DNS_IP]);
+            assert_eq!(
+                dns_calls[1].match_domains,
+                vec!["tailnet.ts.net", ts_host_net::PRIMARY_RESOLVER_DOMAIN]
+            );
+            assert_eq!(dns_calls[2], dns_calls[0]);
+        }
+
+        // Go v1.106.0 ipn/ipnlocal/local.go:7199-7204: on NeedsLogin (an expired key, a re-auth,
+        // a removed node) Go blocks engine updates and reconfigures with an empty router and DNS
+        // config. A withdrawn peer snapshot clears every host route into the TUN and host DNS; a
+        // link change keeps DNS off; the next snapshot that is not withdrawn restores both.
+        #[tokio::test]
+        async fn a_withdrawn_tunnel_clears_host_routes_and_dns_until_recovery() {
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let peer = super::tailnet_peer("peer", 3, "100.64.0.3", &[]);
+            let live = peer_state_with(&[&exit, &peer]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let default_v4: ipnet::Ipv4Net = "0.0.0.0/0".parse().unwrap();
+            let peer_v4: ipnet::Ipv4Net = "100.64.0.3/32".parse().unwrap();
+
+            actor.ask(live.clone()).await.unwrap();
+            {
+                let l = log.lock().unwrap();
+                let routes = l.route_calls.last().unwrap();
+                assert!(routes.routed.contains(&default_v4));
+                assert!(routes.routed.contains(&peer_v4));
+                assert_eq!(l.dns_calls.last().unwrap().nameservers, vec![MAGIC_DNS_IP]);
+            }
+
+            actor.ask(withdrawn.clone()).await.unwrap();
+            actor.ask(MajorLinkChange).await.unwrap();
+            {
+                let l = log.lock().unwrap();
+                let routes = l.route_calls.last().unwrap();
+                assert_eq!(routes.if_name, "tun0");
+                assert!(routes.routed.is_empty(), "{:?}", routes.routed);
+                assert!(routes.routed_v6.is_empty(), "{:?}", routes.routed_v6);
+                assert!(routes.lan_routes.is_empty() && routes.lan_routes_v6.is_empty());
+                assert!(routes.local_routes.is_empty() && routes.local_routes_v6.is_empty());
+                let dns = l.dns_calls.last().unwrap();
+                assert!(dns.nameservers.is_empty() && dns.match_domains.is_empty());
+                assert_eq!(l.teardowns, 0);
+            }
+
+            actor.ask(live).await.unwrap();
+            let l = log.lock().unwrap();
+            let routes = l.route_calls.last().unwrap();
+            assert!(routes.routed.contains(&default_v4));
+            assert!(routes.routed.contains(&peer_v4));
+            assert_eq!(l.dns_calls.last().unwrap().nameservers, vec![MAGIC_DNS_IP]);
+        }
+
+        // Go v1.106.0 ipn/ipnlocal/local.go:7199-7204, wgengine/userspace.go:947: on withdrawal,
+        // Go reconfigures DNS with an empty dns.Config{}, so no exit-node DoH is active even when
+        // the withdrawn PeerState retains peer rows for status. Neither the withdrawn PeerState nor
+        // a StateUpdate arriving while withdrawn may populate `exit_doh` or plan a DoH forward.
+        #[tokio::test]
+        async fn a_withdrawn_tunnel_clears_exit_doh_until_recovery() {
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let update = state_update(None, Some(dns_cfg(&["tailnet.ts.net"])));
+            actor.ask(update.clone()).await.unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::exit_peer("exit", "100.64.0.9", 1080);
+            let expected_doh = exit.peerapi_doh_addr().expect("exit peer has DoH");
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let query = super::build_query(0x1234, &["example", "com"]);
+            let pkt = super::quad100_query_packet("100.64.0.1:53000".parse().unwrap(), &query);
+
+            // Live snapshot: exit_doh is populated and an external query plans a DoH forward.
+            actor.ask(live.clone()).await.unwrap();
+            let live_view = actor.ask(super::super::DnsViewForTest).await.unwrap();
+            assert_eq!(live_view.exit_doh, Some(expected_doh));
+            assert!(
+                matches!(
+                    super::super::plan_intercept(&live_view, &pkt),
+                    super::super::Intercept::Forward {
+                        plan: crate::magic_dns::RecursivePlan::Doh(addr),
+                        ..
+                    } if addr == expected_doh
+                ),
+                "live exit peer plans a DoH forward"
+            );
+
+            // Withdrawn snapshot retaining the exit peer row: exit_doh is cleared and no DoH
+            // forward is planned.
+            actor.ask(withdrawn).await.unwrap();
+            let withdrawn_view = actor.ask(super::super::DnsViewForTest).await.unwrap();
+            assert_eq!(
+                withdrawn_view.exit_doh, None,
+                "withdrawn PeerState must not populate exit_doh"
+            );
+            assert!(
+                matches!(
+                    super::super::plan_intercept(&withdrawn_view, &pkt),
+                    super::super::Intercept::Reply { .. }
+                ),
+                "withdrawn tunnel must not plan an exit-node DoH forward"
+            );
+
+            // A StateUpdate arriving while still withdrawn must not re-populate exit_doh.
+            actor.ask(update.clone()).await.unwrap();
+            let after_update_view = actor.ask(super::super::DnsViewForTest).await.unwrap();
+            assert_eq!(
+                after_update_view.exit_doh, None,
+                "StateUpdate while withdrawn must not re-populate exit_doh"
+            );
+
+            // Recovery: a live snapshot restores exit_doh.
+            actor.ask(live).await.unwrap();
+            let recovered_view = actor.ask(super::super::DnsViewForTest).await.unwrap();
+            assert_eq!(recovered_view.exit_doh, Some(expected_doh));
+
+            // A StateUpdate after recovery keeps exit_doh: the guard holds only while withdrawn.
+            actor.ask(update).await.unwrap();
+            let after_recovery_view = actor.ask(super::super::DnsViewForTest).await.unwrap();
+            assert_eq!(
+                after_recovery_view.exit_doh,
+                Some(expected_doh),
+                "StateUpdate after recovery must keep exit_doh"
+            );
+        }
+
+        // A failed recovery keeps the withdrawn routes (the rollback of HostNet::apply_routes), so
+        // nothing routes 100.100.100.100 into the TUN: host DNS stays withdrawn until the routes of
+        // a live snapshot go in, by a peer update or a link change. A withdrawal whose only
+        // failure is deleting an old route counts as in, and the failure is router health, as Go
+        // returns delete failures from router.Set (v1.106.0
+        // wgengine/router/osrouter/router_linux.go:1901-1918, wgengine/userspace.go:916-918).
+        #[tokio::test]
+        async fn failed_recovery_from_withdrawal_keeps_host_dns_withdrawn() {
+            let (actor, _env, prefs, _dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let dns_on = |log: &Arc<Mutex<FakeHostLog>>| {
+                !log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            };
+
+            actor.ask(live.clone()).await.unwrap();
+            assert!(dns_on(&log));
+
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("cleanup: 0.0.0.0/1: busy".into()));
+            actor.ask(withdrawn).await.unwrap();
+            assert_eq!(
+                router_health_rx.borrow().as_deref(),
+                Some("route cleanup failed: 0.0.0.0/1: busy")
+            );
+            assert!(!dns_on(&log));
+
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("route busy".into()));
+            actor.ask(live.clone()).await.unwrap();
+            assert!(!dns_on(&log), "DNS came back without a route to it");
+            assert_eq!(
+                router_health_rx.borrow().as_deref(),
+                Some("route program command failed: route busy")
+            );
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("route busy".into()));
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert!(
+                !dns_on(&log),
+                "a failing link-change retry brought DNS back"
+            );
+
+            // A link change whose route apply goes in brings DNS back even with LAN access off.
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert!(dns_on(&log));
+            assert!(router_health_rx.borrow().is_none());
+            assert_eq!(log.lock().unwrap().teardowns, 0);
+        }
+
+        #[tokio::test]
+        async fn link_change_retries_withdrawn_route_recovery_without_exit_node() {
+            let (actor, _env, _prefs, _dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let peer = super::tailnet_peer("peer-a", 2, "100.64.0.2", &["10.42.0.0/16"]);
+            let live = peer_state_with(&[&peer]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let dns_on = |log: &Arc<Mutex<FakeHostLog>>| {
+                !log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            };
+
+            actor.ask(live.clone()).await.unwrap();
+            assert!(dns_on(&log));
+            actor.ask(withdrawn).await.unwrap();
+            assert!(!dns_on(&log));
+
+            // Live snapshot fails to restore routes: routes stay withdrawn and DNS stays off.
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("route busy".into()));
+            actor.ask(live).await.unwrap();
+            assert!(!dns_on(&log));
+
+            // A failing link-change retry keeps DNS withdrawn.
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("still busy".into()));
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert!(!dns_on(&log));
+            assert_eq!(
+                router_health_rx.borrow().as_deref(),
+                Some("route program command failed: still busy")
+            );
+
+            // Next link change retries without an exit node or LAN access, passes exit_node=false,
+            // installs the live routes, and restores DNS.
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert!(dns_on(&log));
+            assert!(router_health_rx.borrow().is_none());
+            let l = log.lock().unwrap();
+            let last_routes = l.route_calls.last().unwrap();
+            assert!(!last_routes.routed.contains(&"0.0.0.0/0".parse().unwrap()));
+            assert!(last_routes.local_routes.is_empty());
+            assert!(last_routes.lan_routes.is_empty());
+        }
+
+        // If deleting an old route fails during withdrawal (`RouteCleanup`), `MajorLinkChange`
+        // must retry the empty withdrawal apply even with LAN access off until it succeeds, then
+        // stop issuing redundant applies on later link changes.
+        #[tokio::test]
+        async fn link_change_retries_incomplete_withdrawal_cleanup_until_it_succeeds() {
+            let (actor, _env, prefs, _dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let dns_on = |log: &Arc<Mutex<FakeHostLog>>| {
+                !log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            };
+
+            actor.ask(live.clone()).await.unwrap();
+            assert!(dns_on(&log));
+
+            // Withdrawal fails to delete 0.0.0.0/1 (`RouteCleanup`).
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("cleanup: 0.0.0.0/1: busy".into()));
+            actor.ask(withdrawn.clone()).await.unwrap();
+            assert_eq!(
+                router_health_rx.borrow().as_deref(),
+                Some("route cleanup failed: 0.0.0.0/1: busy")
+            );
+            assert!(!dns_on(&log));
+            let after_withdraw = log.lock().unwrap().route_calls.len();
+
+            // First MajorLinkChange retries the empty withdrawal apply and fails again.
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("cleanup: 0.0.0.0/1: still busy".into()));
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                after_withdraw + 1,
+                "MajorLinkChange must retry incomplete withdrawal cleanup"
+            );
+            assert_eq!(
+                router_health_rx.borrow().as_deref(),
+                Some("route cleanup failed: 0.0.0.0/1: still busy")
+            );
+            assert!(!dns_on(&log));
+
+            // Next MajorLinkChange retries again, succeeds, and clears router health while keeping
+            // DNS withdrawn.
+            actor.ask(MajorLinkChange).await.unwrap();
+            {
+                let l = log.lock().unwrap();
+                assert_eq!(l.route_calls.len(), after_withdraw + 2);
+                let last_routes = l.route_calls.last().unwrap();
+                assert!(last_routes.routed.is_empty());
+                assert!(last_routes.local_routes.is_empty());
+                assert!(last_routes.lan_routes.is_empty());
+            }
+            assert!(router_health_rx.borrow().is_none());
+            assert!(!dns_on(&log));
+
+            // Once withdrawal cleanup has succeeded, another MajorLinkChange must not cause a
+            // redundant route apply.
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                after_withdraw + 2,
+                "clean withdrawal must not trigger redundant route applies on link change"
+            );
+
+            // A fresh clean withdrawal also does not trigger redundant applies on MajorLinkChange.
+            actor.ask(live).await.unwrap();
+            assert!(dns_on(&log));
+            actor.ask(withdrawn).await.unwrap();
+            assert!(!dns_on(&log));
+            let after_clean_withdraw = log.lock().unwrap().route_calls.len();
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert_eq!(log.lock().unwrap().route_calls.len(), after_clean_withdraw);
+        }
+
+        // If a live apply installs the new routes but fails to delete an obsolete route
+        // (`RouteCleanup`), DNS follows the live routes while `MajorLinkChange` still retries the
+        // incomplete apply until cleanup succeeds.
+        #[tokio::test]
+        async fn link_change_retries_incomplete_live_route_cleanup_after_recovery() {
+            let (actor, _env, prefs, _dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let dns_on = |log: &Arc<Mutex<FakeHostLog>>| {
+                !log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            };
+
+            actor.ask(live.clone()).await.unwrap();
+            assert!(dns_on(&log));
+
+            // Withdrawal fails to delete 0.0.0.0/1 (`RouteCleanup`).
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("cleanup: 0.0.0.0/1: busy".into()));
+            actor.ask(withdrawn).await.unwrap();
+            assert!(!dns_on(&log));
+
+            // Stop using the exit node and recover live, but deleting the stale 0.0.0.0/1 fails
+            // again (`RouteCleanup`). Live routes went in so DNS comes back up, yet cleanup is
+            // still pending.
+            prefs.exit_node.send_replace(None);
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("cleanup: 0.0.0.0/1: still busy".into()));
+            actor.ask(live).await.unwrap();
+            assert!(
+                dns_on(&log),
+                "DNS must follow live routes even when obsolete-route cleanup failed"
+            );
+            assert_eq!(
+                router_health_rx.borrow().as_deref(),
+                Some("route cleanup failed: 0.0.0.0/1: still busy")
+            );
+            let after_recovery = log.lock().unwrap().route_calls.len();
+
+            // MajorLinkChange must retry the incomplete live apply even though the tunnel is live
+            // and LAN access is off.
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                after_recovery + 1,
+                "MajorLinkChange must retry pending live route cleanup"
+            );
+            assert!(router_health_rx.borrow().is_none());
+            assert!(dns_on(&log));
+
+            // Once cleanup succeeds, later MajorLinkChange events do not trigger redundant applies.
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert_eq!(log.lock().unwrap().route_calls.len(), after_recovery + 1);
+        }
+
+        // A transient failure deleting a route during withdrawal must retry on a bounded backoff
+        // even without any link or peer-state change, stop once cleanup succeeds, and cancel
+        // without applying withdrawn routes if the tunnel becomes live first.
+        #[tokio::test(start_paused = true)]
+        async fn pending_withdrawal_cleanup_retries_with_bounded_backoff_until_success_or_live() {
+            let (actor, _env, prefs, _dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let dns_on = |log: &Arc<Mutex<FakeHostLog>>| {
+                !log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            };
+
+            actor.ask(live.clone()).await.unwrap();
+            assert!(dns_on(&log));
+
+            // Withdrawal fails to delete 0.0.0.0/1 (`RouteCleanup`), and the first scheduled retry
+            // also fails; the second retry succeeds — with no MajorLinkChange or PeerState.
+            {
+                let mut l = log.lock().unwrap();
+                l.route_results
+                    .push_back(Err("cleanup: 0.0.0.0/1: busy".into()));
+                l.route_results
+                    .push_back(Err("cleanup: 0.0.0.0/1: still busy".into()));
+            }
+            actor.ask(withdrawn.clone()).await.unwrap();
+            assert!(!dns_on(&log));
+            let after_withdraw = log.lock().unwrap().route_calls.len();
+
+            // Before the initial 1s backoff elapses, no retry has fired yet.
+            tokio::time::advance(Duration::from_millis(500)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(log.lock().unwrap().route_calls.len(), after_withdraw);
+
+            // At 1s, the first retry runs and fails.
+            tokio::time::advance(Duration::from_millis(500)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                after_withdraw + 1,
+                "first withdrawal cleanup retry must fire after initial backoff"
+            );
+            assert_eq!(
+                router_health_rx.borrow().as_deref(),
+                Some("route cleanup failed: 0.0.0.0/1: still busy")
+            );
+
+            // Backoff doubles to 2s: 1s later is too early.
+            tokio::time::advance(Duration::from_secs(1)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(log.lock().unwrap().route_calls.len(), after_withdraw + 1);
+
+            // At 2s after the first retry, the second retry runs and succeeds.
+            tokio::time::advance(Duration::from_secs(1)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                after_withdraw + 2,
+                "second withdrawal cleanup retry must fire after doubled backoff"
+            );
+            assert!(router_health_rx.borrow().is_none());
+            assert!(!dns_on(&log));
+
+            // Once cleanup succeeds, advancing time must not schedule further retries.
+            tokio::time::advance(Duration::from_secs(120)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                after_withdraw + 2,
+                "withdrawal cleanup retries must stop after success"
+            );
+
+            // Now arm a withdrawal cleanup retry and transition back to live before it fires:
+            // the retry must be cancelled and never apply withdrawn routes over the live state.
+            actor.ask(live.clone()).await.unwrap();
+            assert!(dns_on(&log));
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("cleanup: 0.0.0.0/1: busy".into()));
+            actor.ask(withdrawn).await.unwrap();
+            assert!(!dns_on(&log));
+
+            actor.ask(live).await.unwrap();
+            assert!(dns_on(&log));
+            let after_live = log.lock().unwrap().route_calls.len();
+
+            tokio::time::advance(Duration::from_secs(120)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            {
+                let l = log.lock().unwrap();
+                assert_eq!(
+                    l.route_calls.len(),
+                    after_live,
+                    "live transition must cancel pending withdrawal cleanup retry"
+                );
+                assert!(
+                    !l.route_calls.last().unwrap().routed.is_empty(),
+                    "live routes must remain intact"
+                );
+            }
+            assert!(dns_on(&log));
+
+            // Even a stale retry message already queued before going live must be ignored.
+            actor
+                .ask(crate::tun_actor::WithdrawalCleanupRetry { generation: 1 })
+                .await
+                .unwrap();
+            assert_eq!(log.lock().unwrap().route_calls.len(), after_live);
+        }
+
+        // Going live while a withdrawal cleanup retry is armed must replace it with a fresh
+        // live-mode retry when the live apply leaves cleanup pending (RouteCleanup), complete
+        // that cleanup once, and still re-arm cleanly on a later failed withdrawal.
+        #[tokio::test(start_paused = true)]
+        async fn live_transition_cancels_withdrawal_retry_so_next_withdrawal_rearms() {
+            let (actor, _env, prefs, _dns_health_rx, _router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            async fn settle(d: Duration) {
+                tokio::time::advance(d).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            actor.ask(live.clone()).await.unwrap();
+
+            // Withdrawal cleanup fails: retry armed.
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("cleanup: 0.0.0.0/1: busy".into()));
+            actor.ask(withdrawn.clone()).await.unwrap();
+            // Live recovery also leaves cleanup pending (RouteCleanup), before the retry fires:
+            // switches to a fresh live-mode cleanup retry (1s initial backoff) that finishes once.
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("cleanup: 0.0.0.0/1: busy".into()));
+            actor.ask(live.clone()).await.unwrap();
+            let after_live = log.lock().unwrap().route_calls.len();
+            settle(Duration::from_secs(1)).await;
+            assert_eq!(log.lock().unwrap().route_calls.len(), after_live + 1);
+            settle(Duration::from_secs(5)).await;
+            assert_eq!(log.lock().unwrap().route_calls.len(), after_live + 1);
+
+            // A new failed withdrawal must arm a fresh retry that fires after the initial backoff.
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("cleanup: 0.0.0.0/1: busy".into()));
+            actor.ask(withdrawn).await.unwrap();
+            let after_withdraw = log.lock().unwrap().route_calls.len();
+            settle(Duration::from_secs(1)).await;
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                after_withdraw + 1,
+                "a withdrawal after a live transition must re-arm the cleanup retry"
+            );
+        }
+
+        // A failed DNS revert while withdrawn must retry with bounded backoff even after route
+        // cleanup succeeds (or when only DNS revert failed), and stop once the revert succeeds or
+        // the tunnel becomes live.
+        #[tokio::test(start_paused = true)]
+        async fn pending_dns_withdrawal_retries_with_bounded_backoff_until_success_or_live() {
+            let (actor, _env, prefs, dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            async fn settle(d: Duration) {
+                tokio::time::advance(d).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
+
+            actor.ask(live.clone()).await.unwrap();
+            assert!(dns_health_rx.borrow().is_none());
+
+            // Case 1: Both route cleanup and DNS revert fail on withdrawal. First retry clears
+            // route cleanup while DNS revert still fails; second retry reverts DNS without
+            // re-applying routes.
+            {
+                let mut l = log.lock().unwrap();
+                l.route_results
+                    .push_back(Err("cleanup: 0.0.0.0/1: busy".into()));
+                l.dns_results.push_back(Err("resolvectl busy".into()));
+                l.dns_results.push_back(Err("resolvectl still busy".into()));
+            }
+            actor.ask(withdrawn.clone()).await.unwrap();
+            assert!(router_health_rx.borrow().is_some());
+            assert!(dns_health_rx.borrow().is_some());
+            let routes_after_withdraw = log.lock().unwrap().route_calls.len();
+            let dns_after_withdraw = log.lock().unwrap().dns_calls.len();
+
+            // First retry at 1s: route cleanup succeeds, DNS revert still fails.
+            settle(Duration::from_secs(1)).await;
+            assert!(router_health_rx.borrow().is_none());
+            assert!(dns_health_rx.borrow().is_some());
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                routes_after_withdraw + 1
+            );
+            assert_eq!(log.lock().unwrap().dns_calls.len(), dns_after_withdraw + 1);
+
+            // Second retry at +2s: DNS revert succeeds; routes are not redundantly re-applied.
+            settle(Duration::from_secs(2)).await;
+            assert!(dns_health_rx.borrow().is_none());
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                routes_after_withdraw + 1
+            );
+            assert_eq!(log.lock().unwrap().dns_calls.len(), dns_after_withdraw + 2);
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            );
+
+            // No more retries once DNS revert succeeded.
+            settle(Duration::from_secs(120)).await;
+            assert_eq!(log.lock().unwrap().dns_calls.len(), dns_after_withdraw + 2);
+
+            // Case 2: Route withdrawal succeeds immediately, but DNS revert alone fails.
+            actor.ask(live.clone()).await.unwrap();
+            log.lock()
+                .unwrap()
+                .dns_results
+                .push_back(Err("resolvectl timeout".into()));
+            actor.ask(withdrawn.clone()).await.unwrap();
+            assert!(router_health_rx.borrow().is_none());
+            assert!(dns_health_rx.borrow().is_some());
+            let dns_before_solo_retry = log.lock().unwrap().dns_calls.len();
+
+            settle(Duration::from_secs(1)).await;
+            assert!(dns_health_rx.borrow().is_none());
+            assert_eq!(
+                log.lock().unwrap().dns_calls.len(),
+                dns_before_solo_retry + 1
+            );
+
+            // Case 3: Going live cancels a pending DNS withdrawal retry.
+            actor.ask(live.clone()).await.unwrap();
+            log.lock()
+                .unwrap()
+                .dns_results
+                .push_back(Err("resolvectl busy".into()));
+            actor.ask(withdrawn).await.unwrap();
+            assert!(dns_health_rx.borrow().is_some());
+
+            actor.ask(live).await.unwrap();
+            assert!(dns_health_rx.borrow().is_none());
+            let dns_after_live = log.lock().unwrap().dns_calls.len();
+            settle(Duration::from_secs(120)).await;
+            assert_eq!(log.lock().unwrap().dns_calls.len(), dns_after_live);
+            assert!(
+                !log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty(),
+                "live DNS must remain intact after cancelling pending DNS withdrawal retry"
+            );
+        }
+
+        // If the first live snapshot after a clean withdrawal fails to add a required route, the
+        // tunnel stays live with withdrawn routes and DNS. Bounded-backoff retries must stay armed
+        // and apply the current live routes until they go in, restoring host DNS only once routes
+        // succeed, while still ignoring stale-generation retry messages.
+        #[tokio::test(start_paused = true)]
+        async fn failed_live_recovery_after_withdrawal_retries_with_bounded_backoff_and_restores_dns()
+         {
+            let (actor, _env, prefs, dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let dns_on = |log: &Arc<Mutex<FakeHostLog>>| {
+                !log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            };
+            async fn settle(d: Duration) {
+                tokio::time::advance(d).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
+
+            // Start live, then perform a clean withdrawal.
+            actor.ask(live.clone()).await.unwrap();
+            assert!(dns_on(&log));
+            actor.ask(withdrawn).await.unwrap();
+            assert!(!dns_on(&log));
+            assert!(router_health_rx.borrow().is_none());
+
+            // Live recovery fails required route add twice (initial + first retry), then succeeds
+            // on the second retry — with no MajorLinkChange or PeerState.
+            {
+                let mut l = log.lock().unwrap();
+                l.route_results.push_back(Err("netlink busy".into()));
+                l.route_results.push_back(Err("netlink still busy".into()));
+            }
+            actor.ask(live).await.unwrap();
+            assert!(!dns_on(&log), "DNS must stay withdrawn while routes fail");
+            assert!(router_health_rx.borrow().is_some());
+            let after_failed_live = log.lock().unwrap().route_calls.len();
+
+            // Before 1s, no retry has fired yet.
+            settle(Duration::from_millis(500)).await;
+            assert_eq!(log.lock().unwrap().route_calls.len(), after_failed_live);
+
+            // At 1s, first retry fires with CURRENT LIVE routes and fails; DNS stays withdrawn.
+            settle(Duration::from_millis(500)).await;
+            {
+                let l = log.lock().unwrap();
+                assert_eq!(
+                    l.route_calls.len(),
+                    after_failed_live + 1,
+                    "first live-recovery retry must fire after initial backoff"
+                );
+                assert!(
+                    !l.route_calls.last().unwrap().routed.is_empty(),
+                    "live-recovery retry must apply current live routes, not withdrawn ones"
+                );
+            }
+            assert!(
+                !dns_on(&log),
+                "DNS must remain withdrawn after a failed live-recovery retry"
+            );
+
+            // Backoff doubles to 2s: 1s later is too early.
+            settle(Duration::from_secs(1)).await;
+            assert_eq!(log.lock().unwrap().route_calls.len(), after_failed_live + 1);
+
+            // At +2s, second retry fires with live routes and succeeds; host DNS is restored.
+            settle(Duration::from_secs(1)).await;
+            {
+                let l = log.lock().unwrap();
+                assert_eq!(
+                    l.route_calls.len(),
+                    after_failed_live + 2,
+                    "second live-recovery retry must fire after doubled backoff"
+                );
+                assert!(!l.route_calls.last().unwrap().routed.is_empty());
+            }
+            assert!(router_health_rx.borrow().is_none());
+            assert!(dns_health_rx.borrow().is_none());
+            assert!(
+                dns_on(&log),
+                "host DNS must be restored once live routes go in"
+            );
+
+            // No further retries once live routes are installed.
+            settle(Duration::from_secs(120)).await;
+            assert_eq!(log.lock().unwrap().route_calls.len(), after_failed_live + 2);
+
+            // Stale-generation retry message is ignored.
+            actor
+                .ask(crate::tun_actor::WithdrawalCleanupRetry { generation: 0 })
+                .await
+                .unwrap();
+            assert_eq!(log.lock().unwrap().route_calls.len(), after_failed_live + 2);
+        }
+
+        // If withdrawal succeeded for routes but DNS revert failed, and the subsequent live
+        // snapshot fails both route recovery and DNS revert, the live-recovery timer must still
+        // reconcile DNS on each wake while `dns_withdraw_pending` is set (even when route recovery
+        // keeps failing), keeping host DNS withdrawn until the live routes go in and then
+        // applying live DNS.
+        #[tokio::test(start_paused = true)]
+        async fn live_recovery_timer_retries_pending_dns_withdrawal_while_routes_fail() {
+            let (actor, _env, prefs, dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let dns_on = |log: &Arc<Mutex<FakeHostLog>>| {
+                !log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            };
+            async fn settle(d: Duration) {
+                tokio::time::advance(d).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
+
+            // Start live (routes + DNS installed).
+            actor.ask(live.clone()).await.unwrap();
+            assert!(dns_on(&log));
+
+            // Withdraw: routes withdraw cleanly, but DNS revert fails.
+            log.lock()
+                .unwrap()
+                .dns_results
+                .push_back(Err("resolvectl busy".into()));
+            actor.ask(withdrawn).await.unwrap();
+            assert!(router_health_rx.borrow().is_none());
+            assert!(dns_health_rx.borrow().is_some());
+
+            // Live snapshot arrives: route recovery fails AND DNS revert fails again.
+            {
+                let mut l = log.lock().unwrap();
+                l.route_results.push_back(Err("netlink busy".into()));
+                l.dns_results.push_back(Err("resolvectl still busy".into()));
+                // Next wake: route recovery still fails, while DNS revert can now succeed.
+                l.route_results.push_back(Err("netlink still busy".into()));
+            }
+            actor.ask(live).await.unwrap();
+            assert!(router_health_rx.borrow().is_some());
+            assert!(dns_health_rx.borrow().is_some());
+            let dns_calls_before_wake = log.lock().unwrap().dns_calls.len();
+
+            // At 1s, live-recovery timer wakes: route retry still fails, but pending DNS
+            // withdrawal must be reconciled now, clearing DNS health while keeping DNS withdrawn.
+            settle(Duration::from_secs(1)).await;
+            assert!(
+                router_health_rx.borrow().is_some(),
+                "route error still persists on first wake"
+            );
+            assert!(
+                log.lock().unwrap().dns_calls.len() > dns_calls_before_wake,
+                "live-recovery timer must retry pending DNS withdrawal even when routes fail"
+            );
+            assert!(
+                !dns_on(&log),
+                "host DNS must stay withdrawn until the live service route is installed"
+            );
+            assert!(
+                dns_health_rx.borrow().is_none(),
+                "DNS health warning must clear once the pending DNS revert succeeds"
+            );
+
+            // At +2s, live-recovery timer wakes again: route retry succeeds and live DNS applies.
+            settle(Duration::from_secs(2)).await;
+            assert!(router_health_rx.borrow().is_none());
+            assert!(dns_health_rx.borrow().is_none());
+            assert!(
+                dns_on(&log),
+                "live host DNS must apply once live routes succeed"
+            );
+        }
+
+        // After a live-recovery wake restores routes, if host DNS withdrawal is still pending
+        // (for example `accept_dns` is off and the DNS revert failed on that wake), the retry
+        // timer must stay armed until the DNS revert succeeds — and that DNS-only wake must not
+        // re-apply already-live routes.
+        #[tokio::test(start_paused = true)]
+        async fn live_recovery_keeps_retrying_pending_dns_withdrawal_without_reapplying_live_routes()
+         {
+            let (actor, _env, prefs, dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let dns_on = |log: &Arc<Mutex<FakeHostLog>>| {
+                !log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            };
+            async fn settle(d: Duration) {
+                tokio::time::advance(d).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
+
+            // Start live (routes + DNS installed).
+            actor.ask(live.clone()).await.unwrap();
+            assert!(dns_on(&log));
+
+            // Withdraw: routes withdraw cleanly, DNS revert fails.
+            log.lock()
+                .unwrap()
+                .dns_results
+                .push_back(Err("resolvectl busy".into()));
+            actor.ask(withdrawn).await.unwrap();
+            assert!(router_health_rx.borrow().is_none());
+            assert!(dns_health_rx.borrow().is_some());
+
+            // Disable accept_dns so DNS must remain withdrawn even once live routes recover.
+            prefs.accept_dns.send_replace(false);
+
+            // Live snapshot: route recovery fails once and DNS revert fails twice (on the live
+            // snapshot and again on the first wake when routes recover), then succeeds on the
+            // second wake.
+            {
+                let mut l = log.lock().unwrap();
+                l.route_results.push_back(Err("netlink busy".into()));
+                l.dns_results.push_back(Err("resolvectl still busy".into()));
+                l.dns_results
+                    .push_back(Err("resolvectl busy after route recovery".into()));
+            }
+            actor.ask(live).await.unwrap();
+            assert!(router_health_rx.borrow().is_some());
+            assert!(dns_health_rx.borrow().is_some());
+
+            // First wake (1s): live routes recover, while DNS revert still fails.
+            settle(Duration::from_secs(1)).await;
+            assert!(
+                router_health_rx.borrow().is_none(),
+                "live routes must recover on the first wake"
+            );
+            assert!(
+                dns_health_rx.borrow().is_some(),
+                "DNS health warning must stay set while DNS withdrawal is still pending"
+            );
+            let route_calls_after_recovery = log.lock().unwrap().route_calls.len();
+            let dns_calls_after_recovery = log.lock().unwrap().dns_calls.len();
+
+            // Second wake (+2s): retry must stay armed for pending DNS withdrawal and succeed
+            // without re-applying already-live routes.
+            settle(Duration::from_secs(2)).await;
+            assert_eq!(
+                log.lock().unwrap().dns_calls.len(),
+                dns_calls_after_recovery + 1,
+                "retry timer must stay armed while dns_withdraw_pending is set after routes recover"
+            );
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                route_calls_after_recovery,
+                "DNS-only retry wake must not re-apply already-live routes"
+            );
+            assert!(
+                dns_health_rx.borrow().is_none(),
+                "DNS health warning must clear once the pending DNS withdrawal succeeds"
+            );
+            assert!(!dns_on(&log));
+
+            // No further retries once DNS withdrawal finishes.
+            settle(Duration::from_secs(120)).await;
+            assert_eq!(
+                log.lock().unwrap().dns_calls.len(),
+                dns_calls_after_recovery + 1
+            );
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                route_calls_after_recovery
+            );
+        }
+
+        // Withdrawal builds the empty route set directly without scanning LAN subnets or folding
+        // peer routes, while still clearing the LAN cache if the exit node is disabled while
+        // withdrawn.
+        #[tokio::test]
+        async fn withdrawn_route_apply_skips_lan_scan_and_still_clears_lan_cache_when_exit_disabled()
+         {
+            let lan_a: ipnet::Ipv4Net = "192.168.77.0/24".parse().unwrap();
+            let lan_b: ipnet::Ipv4Net = "192.168.88.0/24".parse().unwrap();
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let selector =
+                ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId("exit".to_owned()));
+            prefs.exit_node.send_replace(Some(selector.clone()));
+            prefs.exit_node_allow_lan_access.send_replace(true);
+            let exit_peer = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit_peer]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+
+            // Live apply caches lan_a.
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan_a,
+                )]))
+                .await
+                .unwrap();
+            actor.ask(live.clone()).await.unwrap();
+            assert_eq!(
+                log.lock().unwrap().route_calls.last().unwrap().local_routes,
+                vec![lan_a]
+            );
+
+            // Change the mock scan output to lan_b, then withdraw. Withdrawal must not run the
+            // live LAN scan / peer fold, so last_lan_subnets remains lan_a.
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan_b,
+                )]))
+                .await
+                .unwrap();
+            actor.ask(withdrawn.clone()).await.unwrap();
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .route_calls
+                    .last()
+                    .unwrap()
+                    .routed
+                    .is_empty()
+            );
+
+            // Recover with a failing LAN scan: cached lan_a proves withdrawal skipped the scan.
+            actor.ask(super::super::FailLanScanForTest).await.unwrap();
+            actor.ask(live.clone()).await.unwrap();
+            assert_eq!(
+                log.lock().unwrap().route_calls.last().unwrap().local_routes,
+                vec![lan_a],
+                "withdrawal must skip live LAN scanning and preserve the cached LAN subnets"
+            );
+
+            // Disabling the exit node while withdrawn must still invalidate the LAN cache.
+            prefs.exit_node.send_replace(None);
+            actor.ask(withdrawn).await.unwrap();
+            prefs.exit_node.send_replace(Some(selector));
+            actor.ask(live).await.unwrap();
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .route_calls
+                    .last()
+                    .unwrap()
+                    .local_routes
+                    .is_empty(),
+                "disabling exit_node while withdrawn must still clear the LAN cache"
+            );
+        }
+
+        // A self-key expiry wake that completes a pending DNS withdrawal must not
+        // leave a dead retry handle behind, or a later withdrawn route-cleanup failure is never
+        // retried by the timer.
+        #[tokio::test(start_paused = true)]
+        async fn expiry_wake_clearing_dns_pending_keeps_cleanup_retry_armable() {
+            let (actor, _env, prefs, _dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            async fn settle(d: Duration) {
+                tokio::time::advance(d).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            actor.ask(live).await.unwrap();
+
+            // Withdrawal: routes go out, DNS revert fails -> DNS retry armed (1s).
+            log.lock()
+                .unwrap()
+                .dns_results
+                .push_back(Err("resolvectl busy".into()));
+            actor.ask(withdrawn.clone()).await.unwrap();
+
+            // The expiry wake reverts DNS before the timer fires.
+            actor
+                .ask(crate::tun_actor::SelfKeyExpiryWake)
+                .await
+                .unwrap();
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            );
+            // The old timer fires with nothing left to do.
+            settle(Duration::from_secs(1)).await;
+
+            // Still withdrawn, a later route cleanup fails: the timer must retry it.
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("cleanup: 0.0.0.0/1: busy".into()));
+            actor.ask(withdrawn).await.unwrap();
+            assert!(router_health_rx.borrow().is_some());
+            let after = log.lock().unwrap().route_calls.len();
+            settle(Duration::from_secs(120)).await;
+            assert!(
+                log.lock().unwrap().route_calls.len() > after,
+                "withdrawn route cleanup failure must be retried by the timer"
+            );
+            assert!(router_health_rx.borrow().is_none());
+        }
+
+        // Finding 2: a live RouteCleanup failure allows DNS to recover immediately, while keeping
+        // a bounded-backoff retry armed for the obsolete exit-route cleanup until it succeeds.
+        #[tokio::test(start_paused = true)]
+        async fn live_route_cleanup_retries_with_bounded_backoff_without_holding_dns_back() {
+            let (actor, _env, prefs, dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let dns_on = |log: &Arc<Mutex<FakeHostLog>>| {
+                !log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            };
+            async fn settle(d: Duration) {
+                tokio::time::advance(d).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
+
+            actor.ask(live.clone()).await.unwrap();
+            assert!(dns_on(&log));
+
+            // Withdrawal fails to delete 0.0.0.0/1 (`RouteCleanup`).
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("cleanup: 0.0.0.0/1: busy".into()));
+            actor.ask(withdrawn).await.unwrap();
+            assert!(!dns_on(&log));
+
+            // Disable exit node and recover live: required routes go in, stale 0.0.0.0/1 delete
+            // fails again (`RouteCleanup`). DNS recovers at once, while route cleanup stays armed.
+            prefs.exit_node.send_replace(None);
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("cleanup: 0.0.0.0/1: still busy".into()));
+            actor.ask(live).await.unwrap();
+            assert!(
+                dns_on(&log),
+                "live RouteCleanup must not hold DNS recovery back"
+            );
+            assert!(dns_health_rx.borrow().is_none());
+            assert!(router_health_rx.borrow().is_some());
+
+            let route_calls_before = log.lock().unwrap().route_calls.len();
+            let dns_calls_before = log.lock().unwrap().dns_calls.len();
+
+            // First live cleanup wake (1s): retries route cleanup and clears router health without
+            // redundantly re-applying DNS.
+            settle(Duration::from_secs(1)).await;
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                route_calls_before + 1,
+                "live RouteCleanup must stay armed with bounded backoff until obsolete routes clear"
+            );
+            assert_eq!(
+                log.lock().unwrap().dns_calls.len(),
+                dns_calls_before,
+                "route-cleanup wake must not re-apply healthy DNS"
+            );
+            assert!(router_health_rx.borrow().is_none());
+
+            // No further retries once cleanup succeeds.
+            settle(Duration::from_secs(120)).await;
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                route_calls_before + 1
+            );
+        }
+
+        // Finding 4: when control disables MagicDNS while the tunnel stays live and accept_dns is
+        // on, a failed link-change reapply of that empty cached config must keep DNS withdrawal
+        // retries armed even though the link handler's `withdraw` gate is false.
+        #[tokio::test(start_paused = true)]
+        async fn link_change_keeps_dns_withdrawal_retry_armed_for_empty_cached_config() {
+            let (actor, _env, _prefs, dns_health_rx, _router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let dns_on = |log: &Arc<Mutex<FakeHostLog>>| {
+                !log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            };
+            async fn settle(d: Duration) {
+                tokio::time::advance(d).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            assert!(dns_on(&log));
+
+            // Control disables MagicDNS while the tunnel stays live and accept_dns remains on.
+            // First revert fails, arming a DNS withdrawal retry.
+            let mut dns_off = dns_cfg(&["tailnet.ts.net"]);
+            dns_off.magic_dns = false;
+            log.lock()
+                .unwrap()
+                .dns_results
+                .push_back(Err("resolvectl busy".into()));
+            actor.ask(state_update(None, Some(dns_off))).await.unwrap();
+            assert!(dns_health_rx.borrow().is_some());
+
+            // MajorLinkChange arrives before the timer fires and the second revert also fails.
+            log.lock()
+                .unwrap()
+                .dns_results
+                .push_back(Err("resolvectl still busy".into()));
+            actor.ask(crate::MajorLinkChange).await.unwrap();
+            assert!(dns_health_rx.borrow().is_some());
+
+            let dns_calls_before = log.lock().unwrap().dns_calls.len();
+
+            // Retry timer must still be armed and complete the empty DNS revert.
+            settle(Duration::from_secs(1)).await;
+            assert_eq!(
+                log.lock().unwrap().dns_calls.len(),
+                dns_calls_before + 1,
+                "failed link reapply of an empty cached DNS config must keep withdrawal retry armed"
+            );
+            assert!(!dns_on(&log));
+            assert!(dns_health_rx.borrow().is_none());
+
+            // No further retries once the revert succeeds.
+            settle(Duration::from_secs(120)).await;
+            assert_eq!(log.lock().unwrap().dns_calls.len(), dns_calls_before + 1);
+        }
+
+        // Finding 5: after a clean withdrawal, if the recovery wake restores routes cleanly but
+        // the nonempty DNS apply fails, bounded-backoff retries must retry DNS only (without
+        // re-applying healthy routes) until MagicDNS is restored.
+        #[tokio::test(start_paused = true)]
+        async fn live_recovery_retries_failed_dns_restore_without_reapplying_healthy_routes() {
+            let (actor, _env, prefs, dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            let exit = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let live = peer_state_with(&[&exit]);
+            let withdrawn = Arc::new(PeerState {
+                withdrawn: true,
+                ..(*live).clone()
+            });
+            let dns_on = |log: &Arc<Mutex<FakeHostLog>>| {
+                !log.lock()
+                    .unwrap()
+                    .dns_calls
+                    .last()
+                    .unwrap()
+                    .nameservers
+                    .is_empty()
+            };
+            async fn settle(d: Duration) {
+                tokio::time::advance(d).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
+
+            // Start live, then withdraw cleanly.
+            actor.ask(live.clone()).await.unwrap();
+            assert!(dns_on(&log));
+            actor.ask(withdrawn).await.unwrap();
+            assert!(!dns_on(&log));
+            assert!(router_health_rx.borrow().is_none());
+            assert!(dns_health_rx.borrow().is_none());
+
+            // Live snapshot arrives: route apply fails once, keeping routes withdrawn and DNS
+            // gated off.
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("netlink busy".into()));
+            actor.ask(live).await.unwrap();
+            assert!(router_health_rx.borrow().is_some());
+            assert!(!dns_on(&log));
+
+            // First recovery wake (1s): routes succeed, then nonempty DNS apply fails.
+            log.lock()
+                .unwrap()
+                .dns_results
+                .push_back(Err("resolvectl busy on restore".into()));
+            settle(Duration::from_secs(1)).await;
+            assert!(router_health_rx.borrow().is_none());
+            assert!(dns_health_rx.borrow().is_some());
+
+            let route_calls_after_recovery = log.lock().unwrap().route_calls.len();
+            let dns_calls_after_failed_restore = log.lock().unwrap().dns_calls.len();
+
+            // Second wake (+2s): retries DNS only without re-applying healthy routes, and restores
+            // MagicDNS cleanly.
+            settle(Duration::from_secs(2)).await;
+            assert_eq!(
+                log.lock().unwrap().dns_calls.len(),
+                dns_calls_after_failed_restore + 1,
+                "failed DNS restore after route recovery must stay armed for retry"
+            );
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                route_calls_after_recovery,
+                "DNS restore retry must not re-apply healthy routes"
+            );
+            assert!(dns_on(&log));
+            assert!(dns_health_rx.borrow().is_none());
+
+            // No further retries once DNS restore succeeds.
+            settle(Duration::from_secs(120)).await;
+            assert_eq!(
+                log.lock().unwrap().dns_calls.len(),
+                dns_calls_after_failed_restore + 1
+            );
+            assert_eq!(
+                log.lock().unwrap().route_calls.len(),
+                route_calls_after_recovery
+            );
+        }
+
+        // Killing the actor runs teardown exactly once and leaves no dangling host state.
+        #[tokio::test]
+        async fn shutdown_tears_down_host_net_once() {
+            let (actor, _env, _prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            actor
+                .ask(state_update(None, Some(dns_cfg(&["tailnet.ts.net"]))))
+                .await
+                .unwrap();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            actor.kill();
+            actor.wait_for_shutdown().await;
+            assert_eq!(log.lock().unwrap().teardowns, 1);
+        }
+
+        fn peer_state_with(peers: &[&ts_control::Node]) -> Arc<PeerState> {
+            Arc::new(PeerState {
+                peers: Arc::new(super::peer_db_from(peers)),
+                upserts: Default::default(),
+                deletions: Default::default(),
+                silent_disco: false,
+                withdrawn: false,
+                self_key: None,
+            })
+        }
+
+        fn internet_udp_packet() -> ts_packet::PacketMut {
+            let builder =
+                etherparse::PacketBuilder::ipv4([100, 64, 0, 1], [1, 1, 1, 1], 64).udp(40000, 443);
+            let mut buf = Vec::with_capacity(builder.size(4));
+            builder.write(&mut buf, b"ping").unwrap();
+            ts_packet::PacketMut::from(buf)
+        }
+
+        // Go v1.106.0 ipn/ipnlocal/local.go:6953-6977, ipn/prefs.go:1194-1201,
+        // wireguard-go device/send.go:432-457:
+        // A configured-but-unmatched exit node (including the `auto:any` unresolved placeholder)
+        // installs the host default route into TUN so OS traffic does not leak to the LAN, while
+        // the overlay router drops internet packets (even if another peer advertises 0.0.0.0/0).
+        // Clearing the exit node removes the host default route.
+        #[tokio::test]
+        async fn unmatched_exit_node_installs_default_route_and_drops_outbound_until_cleared() {
+            let default: ipnet::Ipv4Net = "0.0.0.0/0".parse().unwrap();
+            let default_v6: ipnet::Ipv6Net = "::/0".parse().unwrap();
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            let other_exit = super::tailnet_peer("other-exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            let peers_with_other = super::peer_db_from(&[&other_exit]);
+
+            for selector in [
+                ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId(
+                    "auto:any".to_owned(),
+                )),
+                ts_control::ExitNodeSelector::Name("missing-exit".to_owned()),
+            ] {
+                prefs.exit_node.send_replace(Some(selector.clone()));
+
+                // Unmatched with empty peer set.
+                actor.ask(empty_peer_state()).await.unwrap();
+                {
+                    let calls = &log.lock().unwrap().route_calls;
+                    let last = calls.last().expect("apply_routes called");
+                    assert_eq!(
+                        last.routed.iter().filter(|n| **n == default).count(),
+                        1,
+                        "unmatched selector {selector:?} with no peers must install 0.0.0.0/0"
+                    );
+                    assert_eq!(
+                        last.routed_v6.iter().filter(|n| **n == default_v6).count(),
+                        1,
+                        "unmatched selector {selector:?} with no peers must install ::/0"
+                    );
+                }
+
+                // Unmatched with another peer advertising 0.0.0.0/0: host still installs 0.0.0.0/0
+                // and ::/0, and overlay router drops outbound internet traffic rather than
+                // forwarding it.
+                actor.ask(peer_state_with(&[&other_exit])).await.unwrap();
+                {
+                    let calls = &log.lock().unwrap().route_calls;
+                    let last = calls.last().expect("apply_routes called");
+                    assert_eq!(
+                        last.routed.iter().filter(|n| **n == default).count(),
+                        1,
+                        "unmatched selector {selector:?} must keep 0.0.0.0/0 in host FIB"
+                    );
+                    assert_eq!(
+                        last.routed_v6.iter().filter(|n| **n == default_v6).count(),
+                        1,
+                        "unmatched selector {selector:?} must keep ::/0 in host FIB"
+                    );
+                }
+
+                let resolved = selector.resolve(peers_with_other.peers().values());
+                assert_eq!(
+                    resolved, None,
+                    "selector {selector:?} must not match other-exit"
+                );
+                let (out_table, has_default) = crate::route_updater::overlay_routes(
+                    &peers_with_other,
+                    false,
+                    resolved.as_ref(),
+                );
+                assert!(
+                    !has_default,
+                    "overlay table must carry no /0 for unmatched exit"
+                );
+                let mut router = ts_overlay_router::outbound::Router::default();
+                router.swap(out_table);
+                let routed = router.route([internet_udp_packet()]);
+                assert!(
+                    routed.to_wireguard.is_empty() && routed.loopback.is_empty(),
+                    "unmatched exit must drop internet traffic instead of forwarding"
+                );
+            }
+
+            // Clearing the exit node removes both 0.0.0.0/0 and ::/0 from the host FIB.
+            prefs.exit_node.send_replace(None);
+            actor.ask(peer_state_with(&[&other_exit])).await.unwrap();
+            let calls = &log.lock().unwrap().route_calls;
+            let cleared = calls.last().expect("apply_routes called on clear");
+            assert!(
+                !cleared.routed.contains(&default),
+                "clearing the exit node must remove 0.0.0.0/0 from the host FIB"
+            );
+            assert!(
+                !cleared.routed_v6.contains(&default_v6),
+                "clearing the exit node must remove ::/0 from the host FIB"
+            );
+        }
+
+        // Go v1.106.0 ipn/ipnlocal/local.go:6953-6977: an offline, expired, or removed exit peer
+        // keeps 0.0.0.0/0 installed in TUN; an expired, removed or withdrawn-default exit drops
+        // internet packets in the overlay router; clearing the exit node removes 0.0.0.0/0.
+        #[tokio::test]
+        async fn offline_exit_node_keeps_default_route_until_cleared() {
+            let default: ipnet::Ipv4Net = "0.0.0.0/0".parse().unwrap();
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+
+            let selector =
+                ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId("exit".to_owned()));
+            prefs.exit_node.send_replace(Some(selector.clone()));
+
+            // 1. Exit peer online and advertising 0.0.0.0/0.
+            let mut exit_peer = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            exit_peer.online = Some(true);
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .route_calls
+                    .last()
+                    .unwrap()
+                    .routed
+                    .contains(&default),
+                "online exit peer installs 0.0.0.0/0"
+            );
+
+            // 2. Exit peer goes offline (`online = Some(false)`): host keeps 0.0.0.0/0. Whether
+            // packets still reach the offline peer is the dataplane's business, not the host
+            // routes'; the overlay rejection cases are in step 3.
+            exit_peer.online = Some(false);
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .route_calls
+                    .last()
+                    .unwrap()
+                    .routed
+                    .contains(&default),
+                "offline exit peer keeps 0.0.0.0/0 in host FIB"
+            );
+
+            // 3. Offline exit peer's /0 is withdrawn, or its key expires, or it leaves the netmap:
+            // host still keeps 0.0.0.0/0 and the overlay router drops internet packets.
+            let mut no_default = exit_peer.clone();
+            no_default.accepted_routes = vec![no_default.tailnet_address.ipv4.into()];
+            let mut expired = exit_peer.clone();
+            expired.expired = true;
+
+            for (label, peers) in [
+                ("withdrawn /0", vec![no_default]),
+                ("expired", vec![expired]),
+                ("removed from netmap", vec![]),
+            ] {
+                let refs: Vec<&ts_control::Node> = peers.iter().collect();
+                actor.ask(peer_state_with(&refs)).await.unwrap();
+                assert_eq!(
+                    log.lock()
+                        .unwrap()
+                        .route_calls
+                        .last()
+                        .unwrap()
+                        .routed
+                        .iter()
+                        .filter(|n| **n == default)
+                        .count(),
+                    1,
+                    "exit peer ({label}) must keep 0.0.0.0/0 in host FIB"
+                );
+
+                let db = super::peer_db_from(&refs);
+                let resolved = selector.resolve(db.peers().values());
+                let (out_table, has_default) =
+                    crate::route_updater::overlay_routes(&db, false, resolved.as_ref());
+                assert!(
+                    !has_default,
+                    "overlay table must drop /0 when exit peer is {label}"
+                );
+                let mut router = ts_overlay_router::outbound::Router::default();
+                router.swap(out_table);
+                let routed = router.route([internet_udp_packet()]);
+                assert!(
+                    routed.to_wireguard.is_empty() && routed.loopback.is_empty(),
+                    "internet traffic must be dropped when exit peer is {label}"
+                );
+            }
+
+            // 4. Clearing the exit node removes 0.0.0.0/0 and ::/0.
+            let default_v6: ipnet::Ipv6Net = "::/0".parse().unwrap();
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .route_calls
+                    .last()
+                    .unwrap()
+                    .routed_v6
+                    .contains(&default_v6),
+                "offline/removed exit must keep ::/0 installed until cleared"
+            );
+            prefs.exit_node.send_replace(None);
+            actor.ask(empty_peer_state()).await.unwrap();
+            {
+                let calls = &log.lock().unwrap().route_calls;
+                let last = calls.last().unwrap();
+                assert!(
+                    !last.routed.contains(&default),
+                    "clearing the exit node must remove 0.0.0.0/0"
+                );
+                assert!(
+                    !last.routed_v6.contains(&default_v6),
+                    "clearing the exit node must remove ::/0"
+                );
+            }
+        }
+
+        // A failed LAN scan keeps the last subnets found instead of dropping the LAN exception;
+        // a successful empty scan still removes it.
+        #[tokio::test]
+        async fn failed_lan_scan_keeps_the_last_lan_subnets() {
+            let lan: ipnet::Ipv4Net = "192.168.77.0/24".parse().unwrap();
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let selector =
+                ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId("exit".to_owned()));
+            prefs.exit_node.send_replace(Some(selector));
+            prefs.exit_node_allow_lan_access.send_replace(true);
+            let exit_peer = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan,
+                )]))
+                .await
+                .unwrap();
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            actor.ask(super::super::FailLanScanForTest).await.unwrap();
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            {
+                let calls = &log.lock().unwrap().route_calls;
+                assert_eq!(calls[calls.len() - 2].local_routes, vec![lan]);
+                assert_eq!(
+                    calls.last().unwrap().local_routes,
+                    vec![lan],
+                    "a failed scan must not drop the LAN exception"
+                );
+            }
+
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![]))
+                .await
+                .unwrap();
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .route_calls
+                    .last()
+                    .unwrap()
+                    .local_routes
+                    .is_empty(),
+                "a successful empty scan removes the exception"
+            );
+
+            // Re-seed the cache, clear the exit node, then re-enable with a failing scan:
+            // the cache must have been cleared when the exit node turned off, so the old LAN
+            // is not resurrected on a potentially different network.
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan,
+                )]))
+                .await
+                .unwrap();
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            prefs.exit_node.send_replace(None);
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            actor.ask(super::super::FailLanScanForTest).await.unwrap();
+            prefs
+                .exit_node
+                .send_replace(Some(ts_control::ExitNodeSelector::StableId(
+                    ts_control::StableNodeId("exit".to_owned()),
+                )));
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .route_calls
+                    .last()
+                    .unwrap()
+                    .local_routes
+                    .is_empty(),
+                "clearing the exit node must clear cached LAN subnets"
+            );
+        }
+
+        // Go v1.106.0 ipn/ipnlocal/local.go:1258-1279: with an exit node and LAN access, a link
+        // change re-scans the LAN and moves the exception to the new network without waiting
+        // for a peer update. Without LAN access the routes are left alone, as in Go.
+        #[tokio::test]
+        async fn link_change_moves_the_lan_exception_to_the_new_network() {
+            let lan_a: ipnet::Ipv4Net = "192.168.77.0/24".parse().unwrap();
+            let lan_b: ipnet::Ipv4Net = "10.20.30.0/24".parse().unwrap();
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let selector =
+                ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId("exit".to_owned()));
+            prefs.exit_node.send_replace(Some(selector));
+            prefs.exit_node_allow_lan_access.send_replace(true);
+            let exit_peer = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan_a,
+                )]))
+                .await
+                .unwrap();
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan_b,
+                )]))
+                .await
+                .unwrap();
+            actor.ask(MajorLinkChange).await.unwrap();
+            {
+                let calls = &log.lock().unwrap().route_calls;
+                assert_eq!(calls.len(), 2);
+                assert_eq!(calls[1].local_routes, vec![lan_b]);
+                assert!(calls[1].routed.contains(&"0.0.0.0/0".parse().unwrap()));
+            }
+
+            // A failed scan after a link change must not carry the old network's LAN over.
+            actor.ask(super::super::FailLanScanForTest).await.unwrap();
+            actor.ask(MajorLinkChange).await.unwrap();
+            {
+                let calls = &log.lock().unwrap().route_calls;
+                assert_eq!(calls.len(), 3);
+                assert!(
+                    calls[2].local_routes.is_empty(),
+                    "a failed scan on a new network must give no LAN exception"
+                );
+                assert!(calls[2].routed.contains(&"0.0.0.0/0".parse().unwrap()));
+            }
+
+            prefs.exit_node_allow_lan_access.send_replace(false);
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert_eq!(log.lock().unwrap().route_calls.len(), 3);
+        }
+
+        // A major link change while LAN access is off must still invalidate the cached LAN
+        // subnets so enabling LAN access later on the new network with a failing scan does not
+        // install throw routes for the previous network's LAN.
+        #[tokio::test]
+        async fn major_link_change_with_lan_access_off_clears_cached_lan_subnets() {
+            let lan_a: ipnet::Ipv4Net = "192.168.77.0/24".parse().unwrap();
+            let lan_b: ipnet::Ipv4Net = "10.20.30.0/24".parse().unwrap();
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let selector =
+                ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId("exit".to_owned()));
+            prefs.exit_node.send_replace(Some(selector));
+            prefs.exit_node_allow_lan_access.send_replace(false);
+            let exit_peer = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan_a,
+                )]))
+                .await
+                .unwrap();
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert_eq!(
+                log.lock().unwrap().route_calls.last().unwrap().lan_routes,
+                vec![lan_a]
+            );
+
+            // Move to a new network while LAN access is off: no rescan runs, but the cached
+            // subnets from the old network must be invalidated.
+            actor.ask(MajorLinkChange).await.unwrap();
+
+            // Enable LAN access on the new network with a failing scan: must not reuse lan_a.
+            prefs.exit_node_allow_lan_access.send_replace(true);
+            actor.ask(super::super::FailLanScanForTest).await.unwrap();
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert!(
+                log.lock()
+                    .unwrap()
+                    .route_calls
+                    .last()
+                    .unwrap()
+                    .local_routes
+                    .is_empty(),
+                "stale LAN subnets from before MajorLinkChange must not become local_routes"
+            );
+
+            // Without a link change, a failed scan still reuses the current network's cache.
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan_b,
+                )]))
+                .await
+                .unwrap();
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            actor.ask(super::super::FailLanScanForTest).await.unwrap();
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert_eq!(
+                log.lock().unwrap().route_calls.last().unwrap().local_routes,
+                vec![lan_b]
+            );
+        }
+
+        // Go v1.106.0 wgengine/userspace.go:913-921: a failed router.Set is logged and the engine
+        // keeps its router. A failed live re-steer (peer state or link change) must not tear down
+        // the exit node's routes, or host traffic follows the uplink around the exit node; the
+        // next update applies the routes again.
+        #[tokio::test]
+        async fn failed_resteer_keeps_the_exit_routes_and_retries() {
+            let lan: ipnet::Ipv4Net = "192.168.77.0/24".parse().unwrap();
+            let (actor, _env, prefs, _dns_health_rx, router_health_rx, _shutdown) =
+                spawn_tun_actor_with_health(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            let selector =
+                ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId("exit".to_owned()));
+            prefs.exit_node.send_replace(Some(selector));
+            prefs.exit_node_allow_lan_access.send_replace(true);
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![ipnet::IpNet::V4(
+                    lan,
+                )]))
+                .await
+                .unwrap();
+            let exit_peer = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert!(router_health_rx.borrow().is_none());
+
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("route busy".into()));
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            // Go v1.106.0 wgengine/userspace.go:916-918: the router error is router health, the
+            // bare error as Go's legacy `router` warnable shows it.
+            assert_eq!(
+                router_health_rx.borrow().as_deref(),
+                Some("route program command failed: route busy")
+            );
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            assert!(
+                router_health_rx.borrow().is_none(),
+                "a successful apply clears the router warning"
+            );
+            log.lock()
+                .unwrap()
+                .route_results
+                .push_back(Err("route busy".into()));
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert_eq!(
+                router_health_rx.borrow().as_deref(),
+                Some("route program command failed: route busy")
+            );
+            assert_eq!(
+                log.lock().unwrap().teardowns,
+                0,
+                "a failed live re-steer must keep the exit routes"
+            );
+
+            actor.ask(peer_state_with(&[&exit_peer])).await.unwrap();
+            actor.ask(MajorLinkChange).await.unwrap();
+            assert!(router_health_rx.borrow().is_none());
+            let l = log.lock().unwrap();
+            assert_eq!(
+                l.route_calls.len(),
+                6,
+                "every later update applies the routes again"
+            );
+            assert!(
+                l.route_calls[5]
+                    .routed
+                    .contains(&"0.0.0.0/0".parse().unwrap())
+            );
+            assert!(
+                l.route_calls[5]
+                    .routed_v6
+                    .contains(&"::/0".parse().unwrap())
+            );
+            assert_eq!(l.teardowns, 0);
+        }
+
+        // Go v1.106.0 ipn/ipnlocal/local.go:6972-6997:
+        // LAN subnets are routed into the TUN iff exit_node_allow_lan_access is false; flipping
+        // it to true moves them out of routed/routed_v6 into local_routes/local_routes_v6.
+        // Flapping the exit peer online <-> offline produces identical HostRoutes (zero churn).
+        #[tokio::test]
+        async fn exit_node_lan_access_and_flapping_without_churn() {
+            let default_v4: ipnet::Ipv4Net = "0.0.0.0/0".parse().unwrap();
+            let default_v6: ipnet::Ipv6Net = "::/0".parse().unwrap();
+            let lan_v4: ipnet::Ipv4Net = "192.168.77.0/24".parse().unwrap();
+            let lan_v6: ipnet::Ipv6Net = "2001:db8:77::/64".parse().unwrap();
+
+            let (actor, _env, prefs, _dns_health_rx, _shutdown) = spawn_tun_actor(true).await;
+            let (host, log) = FakeHostNet::pair();
+            actor
+                .ask(AttachHostForTest {
+                    host,
+                    if_name: "tun0".into(),
+                    self_node: fixture_node(),
+                })
+                .await
+                .unwrap();
+            actor
+                .ask(super::super::SetLanSubnetsForTest(vec![
+                    ipnet::IpNet::V4(lan_v4),
+                    ipnet::IpNet::V6(lan_v6),
+                ]))
+                .await
+                .unwrap();
+
+            let selector =
+                ts_control::ExitNodeSelector::StableId(ts_control::StableNodeId("exit".to_owned()));
+            prefs.exit_node.send_replace(Some(selector));
+            prefs.exit_node_allow_lan_access.send_replace(false);
+
+            // Flap online -> offline -> online: HostRoutes must remain identical (no churn).
+            let mut online_peer = super::tailnet_peer("exit", 2, "100.64.0.2", &["0.0.0.0/0"]);
+            online_peer.online = Some(true);
+            let mut offline_peer = online_peer.clone();
+            offline_peer.online = Some(false);
+
+            actor.ask(peer_state_with(&[&online_peer])).await.unwrap();
+            actor.ask(peer_state_with(&[&offline_peer])).await.unwrap();
+            actor.ask(peer_state_with(&[&online_peer])).await.unwrap();
+            {
+                let calls = &log.lock().unwrap().route_calls;
+                assert_eq!(calls.len(), 3);
+                assert_eq!(
+                    calls[0], calls[1],
+                    "online->offline flap must not churn routes"
+                );
+                assert_eq!(
+                    calls[1], calls[2],
+                    "offline->online flap must not churn routes"
+                );
+                assert!(calls[0].routed.contains(&default_v4));
+                assert!(calls[0].routed_v6.contains(&default_v6));
+                assert_eq!(calls[0].lan_routes, vec![lan_v4]);
+                assert_eq!(calls[0].lan_routes_v6, vec![lan_v6]);
+                assert!(calls[0].local_routes.is_empty());
+                assert!(calls[0].local_routes_v6.is_empty());
+            }
+
+            // Allow LAN access: LAN subnets move out of routed/routed_v6 into local_routes.
+            prefs.exit_node_allow_lan_access.send_replace(true);
+            actor.ask(peer_state_with(&[&online_peer])).await.unwrap();
+            {
+                let calls = &log.lock().unwrap().route_calls;
+                let allowed = calls.last().unwrap();
+                assert!(allowed.routed.contains(&default_v4));
+                assert!(allowed.routed_v6.contains(&default_v6));
+                assert!(!allowed.routed.contains(&lan_v4));
+                assert!(!allowed.routed_v6.contains(&lan_v6));
+                assert!(allowed.lan_routes.is_empty() && allowed.lan_routes_v6.is_empty());
+                assert_eq!(allowed.local_routes, vec![lan_v4]);
+                assert_eq!(allowed.local_routes_v6, vec![lan_v6]);
+            }
+
+            // Clear exit node: defaults and LAN subnets are all removed.
+            prefs.exit_node.send_replace(None);
+            actor.ask(peer_state_with(&[&online_peer])).await.unwrap();
+            {
+                let calls = &log.lock().unwrap().route_calls;
+                let cleared = calls.last().unwrap();
+                assert!(!cleared.routed.contains(&default_v4));
+                assert!(!cleared.routed_v6.contains(&default_v6));
+                assert!(cleared.lan_routes.is_empty() && cleared.lan_routes_v6.is_empty());
+                assert!(cleared.local_routes.is_empty());
+                assert!(cleared.local_routes_v6.is_empty());
+            }
+        }
     }
 }

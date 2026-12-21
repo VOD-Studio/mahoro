@@ -1,6 +1,10 @@
 //! Helpers to simplify sending requests.
 
-use core::borrow::Borrow;
+use alloc::sync::Arc;
+use core::{
+    borrow::Borrow,
+    sync::atomic::{AtomicU8, Ordering},
+};
 
 use smoltcp::iface::SocketHandle;
 
@@ -87,6 +91,59 @@ pub fn request_blocking(
     _request_blocking(ch, handle, command.into())
 }
 
+// A successful send can leave a socket buffered in the reply channel. Only the
+// requester knows whether that reply was actually taken before cancellation.
+const PENDING: u8 = 0;
+const RECEIVED: u8 = 1;
+const CANCELLED: u8 = 2;
+
+#[doc(hidden)]
+pub struct ReplyState(Arc<AtomicU8>);
+
+impl ReplyState {
+    /// None while pending, otherwise whether the requester took the reply.
+    pub(crate) fn received(&self) -> Option<bool> {
+        match self.0.load(Ordering::Acquire) {
+            PENDING => None,
+            RECEIVED => Some(true),
+            _ => Some(false),
+        }
+    }
+}
+
+struct PendingSocket<'a> {
+    sender: &'a flume::Sender<Request>,
+    state: Arc<AtomicU8>,
+    wake: fn() -> Command,
+}
+
+impl<'a> PendingSocket<'a> {
+    fn new(sender: &'a flume::Sender<Request>, wake: fn() -> Command) -> (ReplyState, Self) {
+        let state = Arc::new(AtomicU8::new(PENDING));
+        (
+            ReplyState(state.clone()),
+            Self {
+                sender,
+                state,
+                wake,
+            },
+        )
+    }
+
+    fn received(self) {
+        self.state.store(RECEIVED, Ordering::Release);
+    }
+}
+
+impl Drop for PendingSocket<'_> {
+    fn drop(&mut self) {
+        if self.state.load(Ordering::Relaxed) == PENDING {
+            self.state.store(CANCELLED, Ordering::Release);
+            let _ = request_nonblocking(self.sender, None, (self.wake)());
+        }
+    }
+}
+
 /// Make a request over the given command channel.
 ///
 /// Blocks on command submission and the receipt of a [`Response`].
@@ -99,9 +156,10 @@ pub fn request(
     async fn _request(
         command_tx: &flume::Sender<Request>,
         handle: Option<SocketHandle>,
-        command: Command,
+        mut command: Command,
     ) -> Result<Response, Error> {
         let (resp_tx, resp_rx) = flume::bounded(1);
+        let mut listen = crate::tcp::listen::PendingListen::prepare(command_tx, &mut command);
 
         command_tx
             .send_async(Request {
@@ -111,7 +169,11 @@ pub fn request(
             })
             .await?;
 
-        resp_rx.recv_async().await.map_err(Error::from)
+        let response = resp_rx.recv_async().await?;
+        if let Some(guard) = &mut listen {
+            guard.received = true;
+        }
+        Ok(response)
     }
 
     // impl Future and the returned async block below are required to do this bit of work upgrading
@@ -121,7 +183,34 @@ pub fn request(
 
     async move {
         let ch = ch?;
-        _request(&ch, handle, command).await
+        use crate::{tcp::stream, udp};
+
+        let (command, guard) = match command {
+            Command::Udp(udp::Command::Bind { endpoint }) => {
+                let (state, guard) = PendingSocket::new(&ch, || udp::Command::ReapCancelled.into());
+                (udp::Command::BindPending { endpoint, state }.into(), guard)
+            }
+            Command::TcpStream(stream::Command::Connect {
+                local_endpoint,
+                remote_endpoint,
+            }) if handle.is_none() => {
+                let (state, guard) =
+                    PendingSocket::new(&ch, || stream::Command::ReapCancelled.into());
+                (
+                    stream::Command::ConnectPending {
+                        local_endpoint,
+                        remote_endpoint,
+                        state,
+                    }
+                    .into(),
+                    guard,
+                )
+            }
+            _ => return _request(&ch, handle, command).await,
+        };
+        let response = _request(&ch, handle, command).await?;
+        guard.received();
+        Ok(response)
     }
 }
 

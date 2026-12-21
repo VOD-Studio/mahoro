@@ -2,14 +2,31 @@ use alloc::vec;
 
 use smoltcp::socket::tcp;
 
-use crate::Netstack;
+use crate::{Netstack, TcpBinding};
 
 mod listener;
 mod stream;
 
 pub use listener::{ListenerHandle, TcpListenerState};
 
+pub(crate) const FIRST_DIAL_PORT: u16 = 49152;
+
 impl Netstack {
+    /// Record which local (and, for accepted sockets, remote) endpoint a TCP socket holds.
+    ///
+    /// Precondition: `handle` names a live socket in `socket_registry`. Both callers satisfy it
+    /// within the same command: the dial path passes the handle `Netstack::add_socket` just
+    /// returned, and the accept path passes a socket it has just read from the listener's queue
+    /// and found `Established` or `CloseWait`. A registry entry is only removed when a socket is
+    /// reclaimed, which never happens between those checks and this call.
+    fn register_tcp_binding(&mut self, handle: smoltcp::iface::SocketHandle, binding: TcpBinding) {
+        self.socket_registry
+            .get_mut(&handle)
+            .expect("register_tcp_binding called with a handle that is not registered")
+            .tcp_binding = Some(binding);
+        self.tcp_bindings.insert(binding, handle);
+    }
+
     fn tcp_buffer(&self) -> tcp::SocketBuffer<'static> {
         tcp::SocketBuffer::new(vec![0; self.config.tcp_buffer_size])
     }

@@ -24,6 +24,10 @@ fn status(state: &DeviceState, control: &Url, has_key: bool) -> io::Result<Tails
         DeviceState::NeedsMachineAuth => Ok(TailscaleLogin::NeedsApproval),
         DeviceState::Failed(error) => Err(registration_error(error.clone())),
         DeviceState::Expired => Err(registration_error(tailscale::RegistrationError::KeyExpired)),
+        // 控制端可能重新下发节点映射。当前登录应报错，但不销毁仍在重试的设备。
+        DeviceState::NodeRemoved => Err(registration_error(
+            tailscale::RegistrationError::NodeRemoved,
+        )),
         _ if has_key => Ok(TailscaleLogin::KeyConfigured),
         DeviceState::NeedsLogin(url) => authorize(control, url),
         _ => Ok(TailscaleLogin::Pending),
@@ -170,6 +174,7 @@ mod tests {
         );
         for state in [
             DeviceState::Expired,
+            DeviceState::NodeRemoved,
             DeviceState::Failed(RegistrationError::AuthRejected("secret".into())),
             DeviceState::Failed(RegistrationError::NeedsLogin(url)),
         ] {

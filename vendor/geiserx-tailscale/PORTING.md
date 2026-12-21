@@ -138,7 +138,7 @@ cut with its eyes open. Items already tracked in
   Android's system `dnsproxyd` cache (`86b3cd5aa`), and a `net/netmon` interface-getter fallback plus
   an Android CA-root path for binaries that have no `/etc/resolv.conf`, no bionic libc and no
   `NETLINK_ROUTE` (`60d9c54b6`). `ts_host_net` has Linux and macOS backends only, and
-  `ts_netmon` has no OS backend at all yet, so neither has a target here.
+  the opt-in link monitor also targets Linux and macOS only.
 - `net/connreject`, `feature/connreject` — the opt-in, LRU-bounded aggregator of recent
   connection-rejection events (TSMP rejects received and sent, and pendopen timeouts) behind
   `nodecap.ConnReject` and the `GET /debug/rejects` c2n endpoint, added at `85c1efb46` — the commit
@@ -242,7 +242,7 @@ it, and it had to come from the delta.
 | 140 | 2026-05-27 | Client understands `NodeAttrDisableUDPGRO` / `DisableUDPGSO` / `DisableTUNUDPGRO` / `DisableTUNTCPGRO` | **not applicable** — no GRO/GSO offload on this datapath (`ts_transport_tun` is single-queue, no offload), so there is nothing for control to disable. Its Go tests are Linux batching tests (`net/batching/conn_linux_test.go`) |
 | 141 | 2026-05-28 | Client understands `NodeAttrNeverGSOEqualTail` | **not applicable** — same: the attr is a workaround for kernel GSO batching this port does not do. The receive side is covered: a Go peer on Linux with the attr ends an equal-length GSO batch with a 1-byte `0x07` (`net/batching`, `neverGSOEqualTailSentinelPayload`), which wireguard-go drops silently as shorter than `MinMessageSize` (`device/receive.go`). `ts_tunnel::Endpoint::recv_from` now drops every datagram shorter than 32 bytes the same way, before the handshake bucket and the session lookup; it used to log an error for each one magicsock handed it (a sentinel from an unknown UDP source was already dropped at trace level in magicsock). Tested by `sub_min_message_size_datagrams_are_dropped_silently` (`ts_tunnel/src/endpoint.rs`): `[0x07]` and every length 1–31 |
 | 142 | 2026-07-06 | Client understands c2n `/remoteapi/localapi/*` proxy (`feature/remoteconfig`) | **ported as Go's `tsnet` build: this build understands `Hostinfo.RemoteConfig` and, like Go `tsnet`, omits it from every outgoing request; the c2n proxy is served (status only, a fork-specific difference noted below)** — *changed from "already covered", which missed `Hostinfo.RemoteConfig`; that was "needs port (narrow)" before*: #317 gave the responder the prefix route it lacked. `ts_control/src/tokio/ping.rs` walks Go's own dispatch order (exact method+path, exact path, then prefixes, then the 400), strips `/remoteapi`, and carries all four of `handleC2NRemoteAPI`'s refusals. **`Hostinfo.RemoteConfig`**, the other half of upstream's change (`c1ae2bb1f`), is now in the schema: `ts_control_serde::HostInfo::remote_config` (Go `json:",omitzero"`, between `NoLogsNoSupport` and `WireIngress`; a `null` decodes as `false`). Go documents the field as handing control the management of the node's prefs and LocalAPI (`tailcfg.go:951`, `ipn/prefs.go:303`) and sets it only when the pref is on and `feature/remoteconfig` is linked (`applyPrefsToHostinfoLocked`, `ipn/ipnlocal/local.go:7055-7062`). Here `Config::advertises_remote_config()` is the pref **and** an installed `LocalApi` that declares `LocalApi::supports_remote_config` (default `false`), sent on every register, map request, side update and logout. **No LocalAPI in this tree declares it**, so the field is `false` and `omitzero` leaves it out of every request; no explicit `false` is sent. That is Go's `tsnet` answer: `tsnet` does not link `feature/remoteconfig` (`tsnet/tsnet_test.go:TestDeps`), so `feature.IsRegistered("remoteconfig")` is false, the field stays `false` and is omitted with the pref set, and it still declares 152. Fork-specific: with the pref on, the `tsnet` facade still serves its status-only proxy route (#317), where Go `tsnet`, which has no `/remoteapi/` handler, answers `400 unknown c2n path` (`ipn/ipnlocal/c2n.go:154`); nothing invites that request, and broader remote management would have to revisit it. The `tsnet` facade's LocalAPI serves only `/localapi/v0/status`, so control's management (Go `TestRemoteConfigIntegration` cases 2–4: prefs `GET`, a hostname `PATCH`, turning the pref off) would get `404`; it can also answer `503` before the device is attached, and its status waits for the self node, which the map poll publishes only after the c2n answer. A LocalAPI may declare support only once it serves the prefs routes, refuses proxied calls itself after an opt-out (the proxy gates on the start-up pref), and answers without waiting on the poll; and `ts_control` would first need a trigger that resends Hostinfo after a live pref edit, since it samples the declaration only when it builds a request. Tests: `field_list_matches_go_hostinfo` (field inventory and order against Go v1.106.0, both directions; Go `TestHostinfoEqual`), `remote_config_wire_parity_with_go`, `remote_config_is_advertised_with_the_pref_and_a_managing_local_api` (pref × no LocalAPI / a LocalAPI without the declaration / one with it, through the client's register, streaming map request, post-connect update, a `SetHostname` side update and a reconnect, with a Go-shaped c2n `PingRequest` in the first frame answered on the captured `POST`), `logout_advertises_remote_config_like_register`, `facade_local_api_does_not_advertise_remote_config` (Go `TestDeps`). `TestRemoteConfigIntegration` cases 1 (pref off → `403`) and 5 (`/remoteapi/nope` not served) are rows of `c2n_remote_api_refuses_when_pref_disabled` and `c2n_remote_api_near_miss_paths_still_answer_400`. The first-frame test found that the HTTP/2 client held its lock until a response arrived, so a c2n answer sent while the post-connect update was in flight waited until the poll watchdog restarted the poll; `a_c2n_answer_does_not_wait_for_an_unpolled_request` covers the fix (`ts_http_util/src/http2.rs`), and the c2n answer now keeps the ping URL's query, as Go posts to the URL as sent. Control's version policy decides whether it sends this request; the responder has no local version check, so with 125 declared it would answer a ping that arrived. Not ported: Go's prefs routes, a runtime pref, a percent-encoded `/remoteapi/` path (routed by Go, `400` here) and an HTTP/1.0 c2n payload (Go `http.ReadRequest` accepts it; `http.Request.Write`, which Go's `testcontrol.SendC2N` uses to build the payload, writes HTTP/1.1) |
-| 143 | 2026-07-22 | Client correctly ignores conn25 node attributes when not enabled by environment variable | **not applicable** — no app connector of either generation here, so conn25 attributes are already ignored, as in Go's `ts_omit_conn25` build. Tested with row 150: `app_connector_attributes_change_nothing` (`ts_control/src/tokio/client.rs`) sends, through the client's register and map poll, the self node of every case of Go's `TestAppDNSRoutes` and `TestConfigFromNodeView`, `TestExtraDNSRoutesHook`'s node (also under the pre-150 name `tailscale.com/app-connectors-experimental`) and `TestReconfigureAppConnector`'s two configs, generated by Go (`ts_control/testdata/conn25_self_cap_maps.json`), advertising as an app connector and not. The DNS configuration, the self node apart from its `CapMap` and every request's `Hostinfo` are what they are without the attributes. `app_connector_attributes_add_no_dns_route` (`ts_runtime/src/magic_dns.rs`) checks that MagicDNS answers the app domains as before |
+| 143 | 2026-07-22 | Client correctly ignores conn25 node attributes when not enabled by environment variable | **not applicable** — no app connector of either generation here, so conn25 attributes are already ignored, as in Go's `ts_omit_conn25` and `tsnet` builds (clients built on this engine cannot reach conn25 apps either). `advertise_app_connector = true` is rejected by `Config::validate` before connecting, and register/map requests always send explicit `AppConnector: false`. Tested with row 150: `app_connector_attributes_change_nothing` (`ts_control/src/tokio/client.rs`) sends, through the client's register and map poll, the self node of every case of Go's `TestAppDNSRoutes` and `TestConfigFromNodeView`, `TestExtraDNSRoutesHook`'s node (also under the pre-150 name `tailscale.com/app-connectors-experimental`) and `TestReconfigureAppConnector`'s two configs, generated by Go (`ts_control/testdata/conn25_self_cap_maps.json`), with advertising off. The DNS configuration, the self node apart from its `CapMap` and every request's `Hostinfo` (including `AppConnector: false`) are what they are without the attributes. `app_connector_attributes_add_no_dns_route` (`ts_runtime/src/magic_dns.rs`) checks that MagicDNS answers the app domains as before |
 | 144 | 2026-07-31 | Client sends `packet.TSMPDiscoKeyAdvertisement` around WireGuard handshakes | **already covered** — *changed from "needs port"*: the send half landed in #314 and #318, so both halves are now here. `ts_packet::tsmp` marshals against Go's own `TestTSMPDiscoKeyAdvertisementMarshal` vectors, `ts_tunnel` reports the two moments `wireguard-go` calls `SendPriorityMessage`, and `ts_dataplane` chooses the content (Go `magicsock.Conn.PriorityMessageForPeer`). Unlike 142 this is peer-observable regardless of the declared version — the client sends it unprompted — so it is the one changed row a real Go peer can see |
 | 145 | 2026-08-04 | Client understands `NodeAttrScopeQuad100OnMacOS` | **not applicable** — the attr changes resolver ordering for the *sandboxed* macOS app; `ts_host_net::macos` installs a service-scoped `scutil` DNS dictionary and has no default-resolver behaviour to scope. Its Go tests (`net/dns/manager_test.go:TestManager`'s `scopeQuad100Knobs` cases, `net/dns/manager_apple_test.go:TestManagerAppleDNSModes`) test that macOS manager |
 | 146 | 2026-09-02 | Client understands `NodeAttrConnReject` (`debug-conn-reject`); can handle c2n `GET /debug/rejects` | **not applicable** — *changed from "not applicable (declaration held below it)"*: this is what Go's own `tsnet` and `ts_omit_connreject` builds do, and both declare 152. The attribute (`85c1efb46`) turns on an in-memory, LRU-bounded aggregator of recent connection-rejection events (TSMP rejects received, TSMP rejects sent on ACL-blocked inbound flows, pendopen timeouts) keyed by direction/proto/peer/reason, and exposes it over a LocalAPI route and the c2n `GET /debug/rejects`. `feature/connreject` registers that route, and only `tailscaled` links it (through `feature/condregister`, and only without `ts_omit_connreject`); Go's `tsnet` does not (`tsnet/depaware.txt`). So `tsnet` and the omit build answer it with `handleC2N`'s `400 unknown c2n path` (`ipn/ipnlocal/c2n.go:154`) and ignore the attribute; this tree does both, and its 400 is now Go's bytes (`Connection: close`, `Content-Type: text/plain; charset=utf-8`, `X-Content-Type-Options: nosniff`, trailing newline), asserted by `c2n_debug_endpoints_answer_like_go_tsnet`. The capability version is set by the source tree, not by the build, so control already accepts this answer from a node declaring 146. The attribute is off by default at the control plane. The TSMP rejected-connection messages the aggregator *counts* landed here in #421; the aggregator itself stays out of scope |
@@ -259,30 +259,33 @@ not applicable to an embedded userspace node (138 and 146 among them: each is an
 rate-limit handling on register, the map poll and map updates), and 137 with it, whose register-path
 caveat was 147's widening. The declaration stays 125; §B still holds it below 126.
 
-**Above the pin (148–152): transcription, three rows ported (148, 149 and 151), plus two prerequisites.** `ts_capabilityversion` now
+**Above the pin (148–152).** Three rows are ported (148, 149 and 151). The prerequisites for 152 are described below. `ts_capabilityversion` now
 carries the constants `V134` through `V152`, transcribed from upstream `tailcfg/tailcfg.go` at
 `v1.106.0` (where `CurrentCapabilityVersion = 152`). They document what each version means. None is
-declared, and row 152 is not assessed at this revision.
+declared. The runtime has the handshake selection rule for 152, which stays inactive at 125.
 
 | Version | Date | Upstream adds | Status here |
 |---|---|---|---|
 | 148 | 2026-09-15 | Client understands `Node.StableTailnetID` | **ported** — `ts_control_serde::Node::stable_tailnet_id` decodes it (absent, `""` and `null` are empty; serialized only when non-empty, Go `omitzero`) and `ts_control::Node::stable_tailnet_id` carries it. Control only sends it on the self node (`tailcfg/tailcfg.go:573`), and only the self node's is read. A peer node keeps whatever control sent, as Go stores `Peers`/`PeersChanged` nodes as received and returns them whole from WhoIs (`control/controlclient/map.go:558-592`, `ipn/localapi/localapi.go:597`); Go's `peerChangeDiff` only skips the field when it diffs peers (`map.go:778`). Control that gates on capability version sends it only to clients declaring 148 or later, so it stays empty while this client declares 125. `ts_runtime::Status::current_tailnet` is Go `Status.CurrentTailnet` (`ipn/ipnlocal/local.go:1587`): present once there is a self node, with `stable_id` taken from it (Go `NetworkMap.StableTailnetID`, `types/netmap/netmap.go:303`). It reaches the tsnet LocalAPI `/status` JSON as `current_tailnet.stable_id`, `ts_ffi` as `ts_current_tailnet_stable_id`, Python as `status()["current_tailnet"]` and Elixir as `Tailscale.Status.current_tailnet`. A response without `Node` keeps the last self node, id included (Go `ms.lastNode`); the runtime already did, and `retain_self_node` now names and tests it. Tests port `TestStableTailnetID` (`nil_map` and `invalid_self_node` are one Rust case), `TestStatusStableTailnetID`'s `populated`/`missing` cases, `TestNodeEqual`'s three `StableTailnetID` cases and `TestNetmapForResponse/implicit_node`: `stable_tailnet_id_matches_go`, `status_stable_tailnet_id_matches_go`, `node_equal_compares_stable_tailnet_id` and `response_without_node_keeps_the_last_self_node`, plus `stable_tailnet_id_decodes_and_serializes_like_go`, `self_node_stable_tailnet_id_is_decoded`, `peer_stable_tailnet_id_is_kept_as_sent` and the LocalAPI and binding mirrors. Not ported: the `without_peers` subtests' `StatusWithoutPeers` call path (no such Rust API; the status test checks an empty peer set instead) and `TestPrintWhoIsTailnet` (no CLI). The wire field decodes strictly, like the rest of the wire `Node`: an unpaired surrogate escape or a duplicated key fails the node, where Go's `encoding/json` accepts them (no Go encoder emits either) |
-| 149 | 2026-10-07 | Sentinel version to request that the server send back `NodeAttrCacheNetworkMaps` set to enabled (135 is the opt-in support) | **ported** — *changed from "ported without Tailnet Lock; partial under an active lock"*: what a default-on cache needs is a cache that follows the installed netmap, and it now does (row 135); the runtime tries to remove the cache before it enforces a new lock authority (row 135). Both attributes are honoured, and the log-upload token never reaches the cache (151). `NetmapAggregate` folds full and session-opening netmaps (an opening netmap with no peers empties the peer set), `PeersChanged`/`PeersRemoved`, `PeersChangedPatch` (including `Cap` and `CapMap`, by the field rules of `PeerChange::apply_to`, which the peer tracker uses too), `OnlineChange`/`PeerSeenChange`, self-only frames and the DNS, packet-filter, SSH, DERP-map, TKA and misc fields, with Go's absent/`null`/empty rules. Each map poll calls `begin_stream` with the session handle it asked to resume, so a fresh session, including one without a handle, starts the netmap afresh and a retired session is never resumed onto it. The cache writes that netmap once the runtime has installed each update. Two choices follow Go's `mapSession` rather than this runtime: a frame with a full `Peers` list ignores its other peer fields, and a new map session starts the netmap afresh. A frame the aggregate cannot decode ends its fold of the poll, and its netmap stays as it was; the frame is still installed when the client decodes it, as Go installs every frame it decodes, and the cache is removed once it is. A frame the client cannot decode ends the map poll and is not installed, as Go ends the poll on a frame it cannot decode. After either, and after a frame that leaves the aggregate's netmap different from the client's folded map (`NetmapCacheWriter::check_agrees`, which stops the cache the same way), the client's next poll offers no session handle or sequence number, so control opens a new session, as Go opens one for every poll (`a_refused_frame_drops_the_session_cursor`, `a_disagreement_with_the_fold_opens_a_fresh_session`). Go never resumes a session; should a later poll resume that session anyway, it is refused whole, and only a poll that opens a new session folds again. The netmap cache writes again only once such a poll opens a session (`only_a_poll_opens_a_session_after_a_refused_frame`), also when the refused frame carried a new session's handle that the aggregate never held and control resumes it. One choice follows this runtime rather than Go: a `PeersChanged` node replaces the whole peer, where Go first turns a known peer's node into a patch (`patchifyPeersChanged`, `map.go:210`) and so keeps the old `Online`, `LastSeen`, `Endpoints`, `HomeDERP`, `Cap` and `KeySignature` when the node leaves them out. The aggregate merges `DERPMap` as Go does, removing regions a new map leaves out, and so does the runtime: `Multiderp` parks a region a map drops until a map restores it. **Install.** A continuing map that only changes the endpoints, home DERP region, online state or last-seen time of peers the tracker holds is installed in place, as Go's `tryHandleIncrementally` hands its backend node mutations instead of a whole netmap (`control/controlclient/map.go:277-355`, `types/netmap/nodemut.go:111-138`). The tracker finds those mutations by comparing the folded set with the one it installed last (`PeerTracker::patch_in_place`; `the_incremental_path_installs_what_the_whole_admission_installs` checks it against the whole admission over random frames, with the lock off and on). Every other map runs the whole admission, as a field of Go's `mapResponseContainsNonPatchFields` (`nodemut.go:200-216`) or `disable-delta-updates` (`map.go:278-280`) builds a whole netmap. Three gaps with Go remain. Go also applies `PeersChanged` and `PeersRemoved` as upserts and removals (`nodemut.go:157-164`) and checks only the upserted peers' signatures (`tkaFilterDeltaMutsLocked`, `ipn/ipnlocal/tailnet-lock.go:150-183`); here such a map runs the whole admission, because the rotation check compares peers with each other. A new lock authority, a change of control's clock, a clock that stepped back before the last admission and a key that expired since then also run it, where Go's delta path checks none of them and flags an expired peer only when it next builds a netmap (`ipn/ipnlocal/expiry.go:100-135`). And an in-place install still walks every peer once per frame (the projection's row diff, the expiry timer, the watchers' snapshot, the peer-database copy on the bus and the installed peer ids for the netmap cache), where Go's delta path touches only the mutated peers (`ipn/ipnlocal/node_backend.go:1117`). The declaration stays 125 |
-| 150 | 2026-10-13 | Client handles app connectors with `"mode": "magicip"` as conn25 (ts `d8eae4648`: conn25 reads `tailscale.com/app-connectors`, and the classic app connector skips apps whose mode is not subnet) | **not applicable** — conn25 is not here, as in Go's `ts_omit_conn25` build, and neither is the classic app-connector data path, so a `magicip` app is never read as a subnet app and adds no DNS route. Same tests as row 143. `TestReconfigureAppConnector`'s subnet case is not parity: Go's classic connector configures `example.com` there and this client does not, the app-connector data-path gap `ts_control::Config::advertise_app_connector` records, which predates this row and is not what 150 changes |
+| 149 | 2026-10-07 | Sentinel version to request that the server send back `NodeAttrCacheNetworkMaps` set to enabled (135 is the opt-in support) | **ported** — *changed from "ported without Tailnet Lock; partial under an active lock"*: what a default-on cache needs is a cache that follows the installed netmap, and it now does (row 135); the runtime tries to remove the cache before it enforces a new lock authority (row 135). Both attributes are honoured, and the log-upload token never reaches the cache (151). `NetmapAggregate` folds full and session-opening netmaps (an opening netmap with no peers empties the peer set), `PeersChanged`/`PeersRemoved`, `PeersChangedPatch` (including `Cap` and `CapMap`, by the field rules of `PeerChange::apply_to`, which the peer tracker uses too), `OnlineChange`/`PeerSeenChange`, self-only frames and the DNS, packet-filter, SSH, DERP-map, TKA and misc fields, with Go's absent/`null`/empty rules. Each map poll calls `begin_stream` with the session handle it asked to resume, so a fresh session, including one without a handle, starts the netmap afresh and a retired session is never resumed onto it. The cache writes that netmap once the runtime has installed each update. Two choices follow Go's `mapSession` rather than this runtime: a frame with a full `Peers` list ignores its other peer fields, and a new map session starts the netmap afresh. A frame the aggregate cannot decode ends its fold of the poll, and its netmap stays as it was; the frame is still installed when the client decodes it, as Go installs every frame it decodes, and the cache is removed once it is. A frame the client cannot decode ends the map poll and is not installed, as Go ends the poll on a frame it cannot decode. After either, and after a frame that leaves the aggregate's netmap different from the client's folded map (`NetmapCacheWriter::check_agrees`, which stops the cache the same way), the client's next poll offers no session handle or sequence number, so control opens a new session, as Go opens one for every poll (`a_refused_frame_drops_the_session_cursor`, `a_disagreement_with_the_fold_opens_a_fresh_session`). Go never resumes a session; should a later poll resume that session anyway, it is refused whole, and only a poll that opens a new session folds again. The netmap cache writes again only once such a poll opens a session (`only_a_poll_opens_a_session_after_a_refused_frame`), also when the refused frame carried a new session's handle that the aggregate never held and control resumes it. One choice follows this runtime rather than Go: a `PeersChanged` node replaces the whole peer, where Go first turns a known peer's node into a patch (`patchifyPeersChanged`, `map.go:210`) and so keeps the old `Online`, `LastSeen`, `Endpoints`, `HomeDERP`, `Cap` and `KeySignature` when the node leaves them out. The aggregate merges `DERPMap` as Go does, removing regions a new map leaves out, and so does the runtime: `Multiderp` parks a region a map drops until a map restores it. **Install.** A continuing map that only changes the endpoints, home DERP region, online state or last-seen time of peers the tracker holds is installed in place, as Go's `tryHandleIncrementally` hands its backend node mutations instead of a whole netmap (`control/controlclient/map.go:277-355`, `types/netmap/nodemut.go:111-138`). The tracker finds those mutations by comparing the folded set with the one it installed last (`NodeBackend::update_delta`; `the_incremental_path_installs_what_the_whole_admission_installs` checks it against the whole admission over random frames, with the lock off and on). Every other map runs the whole admission, as a field of Go's `mapResponseContainsNonPatchFields` (`nodemut.go:200-216`) or `disable-delta-updates` (`map.go:278-280`) builds a whole netmap. Three gaps with Go remain. Go also applies `PeersChanged` and `PeersRemoved` as upserts and removals (`nodemut.go:157-164`) and checks only the upserted peers' signatures (`tkaFilterDeltaMutsLocked`, `ipn/ipnlocal/tailnet-lock.go:150-183`); here an added or removed peer, a key change or any change beyond the four mutation fields requires whole admission because the rotation check compares peers with each other. A `PeersChanged` replacement that changes only those four fields can still install in place, like Go's `patchifyPeersChanged` (`map.go:210`). A new lock authority, a change of control's clock, a clock that stepped back before the last admission and a key that expired since then also run it, where Go's delta path checks none of them and flags an expired peer only when it next builds a netmap (`ipn/ipnlocal/expiry.go:100-135`). And an in-place install still walks every peer once per frame (the projection's row diff, the expiry timer, the watchers' snapshot, the peer-database copy on the bus and the installed peer ids for the netmap cache), where Go's delta path touches only the mutated peers (`ipn/ipnlocal/node_backend.go:1117`). The declaration stays 125 |
+| 150 | 2026-10-13 | Client handles app connectors with `"mode": "magicip"` as conn25 (ts `d8eae4648`: conn25 reads `tailscale.com/app-connectors`, and the classic app connector skips apps whose mode is not subnet) | **not applicable** — conn25 is not here, as in Go's `ts_omit_conn25` and `tsnet` builds (so clients built on this engine cannot reach conn25 `magicip` apps), and neither is the classic app-connector data path, so a `magicip` app is never read as a subnet app and adds no DNS route. `Config::validate` rejects `advertise_app_connector = true` before any request reaches control (Go `ipn/ipnlocal/local.go:3303,6298-6306,7111` distinguishes live connector state from requested preferences), and register/map requests never advertise `AppConnector: true`. Same inert-attribute tests as row 143 with advertising off, plus config-rejection tests on `ts_control`, `ts_runtime`, and the `tailscale` facade |
 | 151 | 2026-11-13 | Client understands `nodecap.LogUploadAuth` for authenticated log uploads | **ported (the stripping; there is no log uploader)** — the attribute's `CapMap` value is a bearer token for uploading logs. Go caches it for its logtail uploader and then removes it from the netmap before anything observes it (`stripLogUploadAuth`, called first in `setNetMapLocked`, `ipn/ipnlocal/logauth.go:122`, `local.go:7728`), and strips even in a build without logtail. This port has no logtail, so it only strips. `ts_control::NODE_ATTR_LOG_UPLOAD_AUTH` names it. The map-poll decode builds the self node with `Node::from_self`, which drops it, so no `StateUpdate` carries it: not on a full netmap and not on a self-only frame that refreshes the token. `Status`, the netmap watch and node-attribute gates read that node. The `MapResponse` trace removes it from the self node's `CapMap` and `Capabilities`, and a frame that fails to decode is logged with the error's category and position only, because a `serde_json` message quotes the rejected value. The netmap cache removes it from the frame before writing, including from members that Go's `encoding/json` reads as the self node or its fields under another spelling (it matches field names case-insensitively) and this decoder ignores; a frame with such an object it cannot read is not written. Only the members it changes are re-encoded, so other values keep their exact text, and a frame without the token is cached byte for byte as before. Only the self node is stripped, as in Go. Tests port `TestLogUploadAuthNotPublished`: `from_self_drops_log_upload_auth_and_keeps_other_caps`, `log_upload_auth_is_stripped_before_any_state_update`, `log_upload_auth_not_published_matches_go` (`Status`, and the WhoIs builder) and `status_json_omits_the_log_upload_token` (LocalAPI), plus `decode_error_log_omits_the_rejected_value`, `the_cached_netmap_never_holds_the_log_upload_token`, `case_variant_self_fields_never_reach_the_cache`, `stripping_the_token_keeps_other_values_exactly`, `strip_log_upload_auth_removes_only_the_self_attribute`, `unreadable_self_members_are_never_cached` and `loading_the_cache_never_writes_it`. `TestUpdateLogUploadAuth`, `TestLogAuthCachePutAndToken`, `TestFormatAuthID` and the auth cases of `logtail`'s tests cover the token cache and the uploader, which do not exist here. Differences: this client's WhoIs resolves peers only, so Go's `WhoIs(self)` check is made on the WhoIs built from the self node; the token is not wiped from memory when it is dropped, which Go does not do either; and loading the cache never writes it: no released client wrote the token to disk, since control sends it only to clients declaring 151 or later |
 
-One prerequisite for ever declaring
-152 has landed: a peer whose wire `Node` has no `Cap` now reads as **0**, as in Go
+**Peer versions.** A peer whose wire `Node` has no `Cap` now reads as **0**, as in Go
 (`tailcfg.Node.Cap` is `omitzero`), instead of as this node's own declaration. Before, a peer that
 reported no version (a WireGuard-only peer such as a Mullvad exit node, or any node from an old
 control server) read as 125 and passed Go's `capVerIsRelayCapable` and `peerCanProxyDNS` version
 gates. With 152 declared it would also have passed the hybrid-handshake predicate
 (`ipn/ipnlocal/node_backend.go`: `peer.Cap() >= 152 && !peer.HasCap(nodecap.DisableHybridHandshakes)`)
 and been sent initiations it cannot answer. A `PeersChangedPatch` entry keeps Go's rule that an
-absent or zero `Cap` means "no change", and applies every nonzero value (`control/controlclient/map.go`). The kill switch
-(`nodecap.DisableHybridHandshakes`) gets its constant with the code that reads it.
+absent or zero `Cap` means "no change", and applies every nonzero value (`control/controlclient/map.go`).
 
-A second prerequisite has landed: a retried hybrid handshake is also sent over DERP when the peer
+**Handshake selection.** The runtime applies Go's predicate in `ts_runtime::dataplane::peer_uses_hybrid_handshakes`
+on each peer upsert. Only the peer's `CapMap` carries the switch
+(`ts_control::NODE_ATTR_DISABLE_HYBRID_HANDSHAKES`). Go peers read our advertised version too,
+so we also require our declaration to reach 152. At 125 every handshake stays classic.
+
+**Handshake retries.** A retried hybrid handshake is also sent over DERP when the peer
 is routed over a direct path, as Go does (`wgengine/magicsock/magicsock.go:1545-1584`,
 `endpoint.go:635-652` at `v1.106.0`). Without it, a direct path whose PMTU drops the 1348-byte
 initiation while the small disco pings still pass would stay trusted, and a hybrid peer behind it
@@ -502,11 +505,12 @@ last one.
   relay leg as Go's `PeerStatus.PeerRelay` (`endpoint.go:2274-2279`):
   `StatusNode::peer_relay`, in `epAddr.String` form (`endpoint.go:2065-2070`), for a peer with no
   trusted direct address. Differences kept: Rust holds separate trusted direct and relay paths where
-  Go keeps one `bestAddr`; and promotion and demotion wait for the next route rebuild, which samples
-  readiness on a two-second tick, with actor scheduling and publication time on top. In that window a
-  peer whose last trusted path lapsed has its packets dropped (`Error::NoPath`), where Go sends to
-  the untrusted address and DERP at once (`endpoint.go:649-651`); a direct-only peer had the same
-  window before this change. On a disco-key rotation the old key's relay path is dropped with the
+  Go keeps one `bestAddr`; and promotion waits for the next route rebuild, which samples readiness on
+  a two-second tick. Demotion does not wait for the tick: the first send that finds no trusted path
+  (`Error::NoPath`) drops its packets and raises `Env::send_path_lost`, and the route updater rebuilds
+  at once. Only the packets sent between the lapse and that rebuild's publication (actor scheduling
+  and publication time) are dropped, where Go sends to the untrusted address and DERP at once
+  (`endpoint.go:649-651`). The same holds for a direct-only peer. On a disco-key rotation the old key's relay path is dropped with the
   old key (`retain_peers`), where Go keeps its `bestAddr`, relay or not, untrusted until a new pong
   (`changedActiveDiscoLocked`, `endpoint.go:1721-1724`). The rotated peer needs a new relay
   confirmation, which costs nothing a send could use: an untrusted path carries no data here, and
@@ -831,7 +835,7 @@ last one.
 
 - **The `disable-delta-updates` escape hatch diverts only `PeersChangedPatch`, so control still
   cannot take this node off the delta path** (`control/controlclient/map.go:278`
-  `tryHandleIncrementally`, and `handleNonKeepAliveMapResponse` below it) — **needs port**, and *new
+  `tryHandleIncrementally`, and `handleNonKeepAliveMapResponse` below it) — **closed**: the tracker's patch arms are gone, and the in-place path checks `disable-delta-updates` at dispatch, so a response that carries the attribute is admitted whole. The text below is the finding as filed. It was *new
   at the previous revision from the audit of #442*. Upstream's gate is the **first statement** of
   `tryHandleIncrementally`, and a `false` return there is **not scoped to patches**:
   `handleNonKeepAliveMapResponse` falls through to `ms.netmap()` and `netmapUpdater.UpdateFullNetmap(nm)`
@@ -850,21 +854,15 @@ last one.
 
 - **The `disable-delta-updates` full arm omits the tailnet-lock re-filter upstream runs**
   (`ipn/ipnlocal/local.go`: `tkaFilterNetmapLocked` immediately before `setNetMapLocked`;
-  `tkaFilterDeltaMutsLocked`) — **needs port**, narrow, and *new at the previous revision from the audit of
+  `tkaFilterDeltaMutsLocked`) — **closed**, narrow, and *new at the previous revision from the audit of
   #442*. Upstream reaches the full netmap path through `tkaFilterNetmapLocked(st.NetMap)` (guarded
   only by `envknob.TKASkipSignatureCheck`), so declining the delta path also re-verifies **every**
   peer's node-key signature against the lock; the delta path gets the narrower
   `tkaFilterDeltaMutsLocked` instead, and upstream's comment says that exists precisely to match "the
-  full-netmap behavior of `tkaFilterNetmapLocked`". `rebuild_netmap_with_patches` re-installs every
-  retained peer through `upsert_from_control` without re-running the lock gate, so the only trust
-  check on this arm is the per-patched-node one inside `apply_peer_patches`. A peer that was admitted
-  earlier and whose signature has since stopped verifying is evicted by upstream on this path and
-  retained here. #442's `DECISIONS` section discloses the omission and gives a defensible reason —
-  this tree rewrites an expiry-flagged peer's node key via
-  `ts_keys::node_public_with_bad_old_prefix`, so a whole-database re-filter would evict it and lose
-  the diagnostic — which is why the audit filed this **minor** rather than as a security regression.
-  It is still a divergence on the arm #442 introduced, and the disclosed reason argues for a
-  *narrower* gate (exempt the expiry-flagged rewrite) rather than for no gate.
+  full-netmap behavior of `tkaFilterNetmapLocked`".
+  The old `rebuild_netmap_with_patches` reinstalled retained peers without checking their
+  signatures again. That path is gone. Every map declined by the in-place path now runs
+  the whole lock filter.
 
 #### Read at this revision
 
@@ -1190,8 +1188,8 @@ revision does not re-derive them.
   no signature from control, sends none. What stays open is reading the response's signature and the
   retry. The read decodes `RegisterResponse.NodeKeySignature` with Go's `[]byte` rules when the
   response is decoded, before `Error` is checked (today the field is the raw base64 text). The retry
-  must wait until the engine can take a rotated private node key. A node that rotated on control's
-  request before then would have control advertise a key it cannot use.
+  no longer waits on the engine: a rotated private node key now reaches the tunnel, DERP and disco
+  (`ts_runtime::key_handoff`, see "A node key that changes at runtime reaches the engine" below).
   Upstream's registration is a two-shot loop, and the shape is `doLoginOrRegen`: call `doLogin`; if it
   comes back with `mustRegen`, set `opt.Regen` and `opt.OldNodeKeySignature` from what the first call
   returned and call it exactly once more. Two things in the response set `mustRegen`. **`NodeKeySignature`
@@ -1848,20 +1846,78 @@ revision does not re-derive them.
   A `KeyExpiry` of Go's zero time (`0001-01-01T00:00:00Z`, which control servers on an older
   `tailcfg` send instead of omitting it) decodes to "no expiry", as Go's `IsZero()` check reads it
   (`expiry.go:104`); a `PeersChangedPatch` carrying it clears the peer's expiry (#787).
-  Two fork-local consequences were found and fixed in #410 rather than left to be rediscovered, and
-  both are worth keeping in view because they are consequences of this tree's shape, not Go's. Upstream
-  re-derives its netmap from `controlclient`'s pristine peer store on every pass, so a peer whose key
-  control later extends comes back with its endpoints and DERP home restated; **here the peer db *is*
-  the store**, so flagging destroyed the only copy and a recovered peer came back unroutable. The memo
-  this fork already kept for the pristine node key (`previously_expired`, Go's `previouslyExpired` set)
-  now keeps the endpoints and DERP region alongside it, and the restore is non-clobbering, so an update
-  that extends the expiry *and* restates endpoints keeps control's word. Separately, `Device::send_file`
+  **Timer and clock passes.** Under an unchanged authority, the expiry timer re-judges only the installed peers, as Go's `handleNetmapExpiry` reinstalls `netMapWithPeers` (`local.go:2255-2270`, `nb.go:646-660`). This runtime already ran an immediate pass when control's clock changed, where Go only records the sample (`expiry.go:56-74`); that trigger stays, and what changes is its input: it too re-judges only the installed peers. A peer the lock filtered comes back only with the next map or an authority change. If a pass sees a new authority before its notification arrives, it applies the change to the entire retained map in that pass (`local.go:2106-2131`). A local clock that steps back no longer restores a peer
+  the pass expired (Go's `flagExpiredPeers` has no memo either): it stays expired until the next map or a Tailnet Lock authority change judges the map again. A logout
+  withdraws every installed peer, and no pass judges the old map once the epoch has moved.
+  **Restoration.** The tracker retains the folded map as control sent it. `expired_view`
+  changes only the installed view. A whole admission after renewal takes the key, endpoints
+  and DERP home from the wire row, including any changes control made with the renewal.
+  The runtime uses its expiry memo only to suppress duplicate log messages.
+  Separately, before #410, `Device::send_file`
   read `expired` and `peerapi_addr` off a caller-supplied `NodeInfo` snapshot that could be arbitrarily
   old; it now re-reads the live record at the decision point. When the peer tracker has no row for the
   peer after a netmap (live or cached) arrived, the send is refused with `NotFound` rather than dialing
   the snapshot's address, as Go's `serveFilePut` answers "node not found"
   (`feature/taildrop/localapi.go:108-117`). Go also refuses every send before it is `Running`
   (`feature/taildrop/ext.go:354-356`); here a send before the first netmap still uses the snapshot.
+
+- **The tunnel is withdrawn while the key is expired, while re-authenticating, and while the node is removed**
+  (`ipn/ipnlocal/local.go`: the `NeedsLogin` rules in `nextStateLocked`, `:7251`, `:7277-7284`,
+  `:7311-7314`; `enterStateLocked`, `:7144`, which makes the empty `Reconfig` at `:7199-7205`; the
+  blocked return of `authReconfigLocked` at `:6431-6434`) — **ported**. The runner publishes one `Block` when
+  the backend becomes blocked (an `Expired` or `Reauthenticating` verdict, or a removal) and the
+  tracker stamps every snapshot `withdrawn`; the dataplane then removes every tunnel peer and
+  empties its outbound tables, and recovers only from a snapshot that is not withdrawn and names
+  the key the tunnel runs. The differences below are deliberate, each with the test that holds it.
+  - **Host routes and DNS are emptied while blocked, as in Go** (`local.go:7199-7204`). On a withdrawn
+    snapshot the TUN actor applies no route into the TUN (tailnet, subnet, exit, LAN and quad-100
+    routes all go) and no host DNS, and the next snapshot that is not withdrawn restores both
+    (`a_withdrawn_tunnel_clears_host_routes_and_dns_until_recovery`). Host traffic follows the
+    host's own routes meanwhile, as in Go. One difference: the interface keeps its own address,
+    where Go's empty `router.Config` also drops it; that address routes nothing else into the TUN.
+  - **A removal blocks whatever `WantRunning` is.** Go blocks only a node that wants to run
+    (`local.go:7277-7279`); here a removed node's tunnel is withdrawn either way
+    (`a_removed_node_is_withdrawn_once_and_only_a_map_lifts_it`).
+  - **Only a control map clears a removal.** Go's expiry timer reruns the netmap and can clear the
+    flag (`local.go:2264-2270`, `:2002`); here the timer's verdict judges the self key only and
+    leaves the removal and a shown login URL alone (`the_self_timer_does_not_clear_a_removal`,
+    `a_timer_verdict_keeps_the_removal_and_the_url`).
+  - **A login result does not unblock.** Go unblocks when a login succeeds (`local.go:2010-2017`),
+    which would expose the old peers under the old netmap; here the tunnel stays withdrawn until a
+    map decides (`a_login_result_alone_keeps_the_tunnel_withdrawn`).
+  - **Recovery follows the map's self key.** When the persisted key and the map's self key differ,
+    the tunnel recovers once it runs the key the map names, not the persisted one. Go's engine
+    config is keyless when the persisted key and the netmap's self key disagree
+    (`authReconfigLocked`, `local.go:6486-6489`) and stays so until they agree; here the snapshot
+    is kept until the tunnel's key is the map's, then every live row claims
+    (`a_rotation_with_a_stalled_derp_step_recovers_at_the_tunnel_step`,
+    `recovery_waits_for_the_tunnel_key_and_judges_the_claims_when_it_comes`).
+  - **A new claim is judged against the snapshot's row.** Before a tunnel peer takes a key it did
+    not hold, the dataplane judges the row's `KeyExpiry` at control's time (the local clock and the
+    tracker's offset) when the snapshot is applied; Go reads its peer config at apply time with no
+    queue, so a snapshot cannot wait behind a stalled actor there
+    (`a_new_claim_is_refused_once_its_deadline_has_passed`,
+    `a_queued_claim_is_judged_at_apply_time_and_claims_again_after_a_backward_correction`,
+    `a_queued_claim_is_admitted_when_control_is_behind`). A refused row is kept to claim again with
+    the next snapshot or when control's clock is corrected backwards
+    (`a_refused_claim_claims_again_when_its_key_is_live`,
+    `a_contested_loser_claims_through_the_winners_removal_under_a_correction`,
+    `a_backward_step_an_install_consumed_publishes_a_snapshot_too`). A key the tunnel already holds
+    is kept until the expiry timer's snapshot removes it, as in Go. While withdrawn, the tunnel
+    opens no session and decrypts nothing, and old ciphertext and old initiations stay dead after a
+    recovery under a new key
+    (`a_withdrawn_tunnel_decrypts_and_answers_nothing_and_the_old_key_stays_dead`); an
+    initiation queued across a withdrawal receives a handshake response only after recovery (a cookie reply under load is allowed)
+    (`a_queued_initiation_is_answered_only_under_the_recovered_authority`).
+  - **A held map's self node is judged on arrival, not at release.** A map waiting for a Tailnet
+    Lock sync blocks the tunnel at once when its self node is expired, and the release is stamped
+    with the verdict at release (`a_block_is_not_held_with_the_map_that_causes_it`,
+    `a_held_map_released_after_a_removal_does_not_lift_it`).
+  - **Routes are not judged by the claim check.** The route updater knows nothing of a refused
+    claim and the dataplane installs its tables as given. A route to a refused row can stay until
+    the tracker's expiry snapshot withdraws the row; the tunnel has no peer for it, so its packets
+    are dropped. The latest route update is kept while withdrawn and installed on recovery
+    (`recovery_installs_the_latest_route_update_not_an_earlier_one`).
 
 - **A REFUSED or SERVFAIL from the first upstream ends the forward**
   (`net/dns/resolver/forwarder.go`: `0b4c0f208`) — **already covered**, *changed from "needs port"*:
@@ -2309,9 +2365,8 @@ will otherwise go looking for them:
   trailing dot could miss (and `is_tailnet_name` trims one anyway), and no background renewal to
   de-duplicate. Re-read them if a cert cache is ever added; the trailing-dot rule is an SNI fact
   (RFC 6066 §3) that will apply the moment there is a keyed store.
-- **`net/netmon`: skip `RTM_MISS` route messages on darwin** (`2767100bc`) — **not applicable**, for
-  the same structural reason as `5927c1864` in the older list: `ts_netmon` ships `ManualLinkMonitor`
-  and `NoopLinkMonitor` and no OS backend, so there is no PF_ROUTE reader to filter messages in.
+- **`net/netmon`: skip `RTM_MISS` route messages on darwin** (`2767100bc`) — the opt-in
+  macOS monitor ignores these messages before scheduling an interface snapshot.
 
 #### Not applicable, from older commits read at previous revisions
 
@@ -2511,6 +2566,45 @@ out, from the package the sweep list gained at the previous revision: `sessionre
 `7f3bbc986` (a `net/netutil` helper), `5ef3713c9` (a `cmd/vet` analyzer) and `3ec5be3f5` (the
 `AUTHORS` removal), all three tree-wide commits that touch that package only incidentally; its four
 substantive commits are assessed above.
+- **A node key that changes at runtime reaches the engine** (`wgengine/userspace.go:888-899`,
+  `wgengine/magicsock/magicsock.go:2882-2926`, `ipn/ipnlocal/local.go:6486-6489`) — **ported, with
+  one kept difference**. After a re-auth, the control client's `Persist` carries the new private key
+  (`ts_control::Persist::private`, as Go's `Persist.PrivateNodeKey`). `ts_runtime::key_handoff`
+  takes it for control RPCs when the status arrives. The engine follows Go's `authReconfig` rule:
+  each time the bus accepts a map, the latest `Persist` key is handed off if its public half is the
+  map's self node key (Go's `nm.NodeKey`) and the engine is not on it yet. A map held for a lock-on
+  sync counts when it is released with that sync; maps merged while held count once, with the later
+  self key; a map a logout drops never counts. The engine switches in Go's order: the magicsock key
+  cell (`MagicSock::set_node_key`, written through the socket handle the runner takes when it
+  starts, not the direct manager's mailbox), then the DERP configuration, then the tunnel (`Endpoint::set_private_key`). The runner
+  writes every region's DERP configuration before it switches the tunnel, but does not wait for the
+  old connections to close. Each region worker drops its connection when it sees the change; the
+  home region then dials under the new key at once, and the others on their next send, as Go's
+  `SetPrivateKey` closes every DERP connection and reconnects the home region
+  (`startDerpHomeConnectLocked`). A withdrawn region takes the key for when it is restored. A failed
+  DERP or tunnel step stops the switch without undoing the steps before it, and the next matching
+  map runs all three again; Go logs a failed step and goes on, but here a step fails only when its
+  actor has stopped. **Kept difference.** When the latest `Persist` key is not the map's self key Go
+  makes the engine keyless (`local.go:6487`); this tree keeps the last applied key, since the tunnel
+  has no keyless state. Restart after a rotation: see the next row.
+- **The node key control accepted is committed, and a cache is replayed only under it**
+  (`ipn/ipnlocal/local.go:2039-2043`, `:2083`, `:6486-6497`, `netmapcache/netmapcache.go:270-281`) —
+  **ported, with two kept differences**. `KeyHandoff::adopt` publishes each changed `Persist` (a new
+  node key, or only a cleared rotation anchor) on `Device::watch_key_state`, where Go calls
+  `SetPrefs`. `tsnet::Server` commits the latest value to its `store` or `dir`; `Server::close`
+  waits, within its timeout, for the writer to handle the latest identity published (intermediate
+  rotations may be coalesced by the watch, and a failed write is only logged). The cold start boots
+  the committed key and, when the cached netmap has a self node, replays its peers only if that
+  node's key is the boot key (`load_cached_netmap`); a cache with no self node has its peers
+  withheld by the existing no-self-node gate. The self node, DERP map and home region always replay. **Differences.** (1) The embedder
+  writes asynchronously, from a task that reads the watch; Go writes synchronously before the TKA
+  sync (`local.go:2083` before `:2107`), so a crash in the window loses the write. (2) A cache
+  whose self node has another key has its peers cleared. Go zeroes the engine key instead
+  (`local.go:6486-6497`); this tree has no keyless engine, so withholding the peers is the same
+  effect. **Shared with Go:** an identity control accepted but no map has carried yet is not
+  persisted, because Go also stores it only with the first status that carries the new `Persist`
+  (`control/controlclient/auto.go:428-430`, `:730-741`).
+
 `tsnet` has over a hundred commits in the window and is **not** re-derived here: that facade has its
 own line-by-line parity matrix in [`docs/TSNET_PARITY.md`](docs/TSNET_PARITY.md), and duplicating it
 into this ledger would create two records that disagree. Only `tsnet` changes that alter behaviour a

@@ -81,6 +81,16 @@ impl core::fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
+impl From<ts_control::ConfigError> for Error {
+    fn from(err: ts_control::ConfigError) -> Self {
+        Self {
+            kind: ErrorKind::InvalidConfig(err),
+            message_ty: None,
+            target_actor: None,
+        }
+    }
+}
+
 impl<M, E> From<SendError<M, E>> for Error {
     fn from(err: SendError<M, E>) -> Self {
         Self {
@@ -186,6 +196,9 @@ pub enum ErrorKind {
     /// ([`netmap_cache_dir`](ts_control::Config::netmap_cache_dir)) for the whole start-up wait:
     /// one runtime owns a directory at a time. Retry once the other runtime has stopped.
     ProfileBusy,
+
+    /// The caller supplied an invalid or unsupported configuration.
+    InvalidConfig(ts_control::ConfigError),
 }
 
 impl core::fmt::Display for ErrorKind {
@@ -205,6 +218,7 @@ impl core::fmt::Display for ErrorKind {
             ),
             Self::NetworkMonitorStart(kind) => write!(f, "network monitor startup failed: {kind}"),
             Self::ProfileBusy => write!(f, "the profile directory is held by another runtime"),
+            Self::InvalidConfig(err) => write!(f, "invalid configuration: {err}"),
         }
     }
 }

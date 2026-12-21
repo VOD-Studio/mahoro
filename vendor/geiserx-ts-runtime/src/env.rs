@@ -50,6 +50,11 @@ pub struct ForwarderConfig {
     /// selector) means no exit node — internet-bound traffic is dropped (fail-closed).
     pub exit_node: Option<ts_control::ExitNodeSelector>,
 
+    /// Whether local LAN subnets remain accessible directly when an exit node is configured
+    /// (`--exit-node-allow-lan-access` / Go `Prefs.ExitNodeAllowLANAccess`,
+    /// `ipn/ipnlocal/local.go:6978-6997`). Defaults to `false`.
+    pub exit_node_allow_lan_access: bool,
+
     /// The set of prefixes the inbound forwarder accepts and dials to real OS sockets.
     ///
     /// This is exactly [`Config::advertised_routes`](ts_control::Config::advertised_routes): we
@@ -182,6 +187,7 @@ impl ForwarderConfig {
             accept_routes: config.accept_routes,
             accept_dns: config.accept_dns,
             exit_node: config.exit_node.clone(),
+            exit_node_allow_lan_access: config.exit_node_allow_lan_access,
             forward_routes: config.advertised_routes(),
             forward_tcp_ports: config.forward_tcp_ports.clone(),
             forward_udp_ports: config.forward_udp_ports.clone(),
@@ -277,6 +283,10 @@ fn exit_proxy_to_forwarder(cfg: &ts_control::ExitProxyConfig) -> ts_forwarder::P
 pub struct RuntimePrefCells {
     /// Sender for the exit-node selector cell; mutated by `Device::set_exit_node`.
     pub exit_node: watch::Sender<Option<ts_control::ExitNodeSelector>>,
+    /// Host resolver used for new exit-node DNS requests.
+    pub exit_node_dns: watch::Sender<Option<core::net::SocketAddr>>,
+    /// Sender for the exit-node LAN access cell; toggled by `Device::set_exit_node_allow_lan_access`.
+    pub exit_node_allow_lan_access: watch::Sender<bool>,
     /// Sender for the accept-routes preference cell; toggled by `Device::set_accept_routes`.
     pub accept_routes: watch::Sender<bool>,
     /// Sender for the accept-dns preference cell; toggled by `Device::set_accept_dns`.
@@ -319,6 +329,11 @@ pub struct Env {
     /// while the mutation capability stays narrowed to the runtime. See [`ForwarderConfig::exit_node`].
     pub exit_node_rx: watch::Receiver<Option<ts_control::ExitNodeSelector>>,
 
+    /// Whether local LAN subnets remain accessible directly when an exit node is configured
+    /// (`ExitNodeAllowLANAccess`, Go `ipn/ipnlocal/local.go:6978-6997`). Re-read live by
+    /// `TunActor` on every host-route apply.
+    pub exit_node_allow_lan_access_rx: watch::Receiver<bool>,
+
     /// The set of prefixes the inbound forwarder accepts and dials to real OS sockets.
     ///
     /// See [`ForwarderConfig::forward_routes`].
@@ -351,9 +366,8 @@ pub struct Env {
     /// See [`ForwarderConfig::exit_proxy`].
     pub exit_proxy: Option<ts_forwarder::ProxyConfig>,
 
-    /// Resolver for exit-node DNS aimed at unreachable resolvers. See
-    /// [`Config::exit_node_dns`](ts_control::Config::exit_node_dns).
-    pub exit_node_dns: Option<core::net::SocketAddr>,
+    /// Read via [`Env::exit_host_resolver`] to enforce the egress policy on every update.
+    exit_node_dns_rx: watch::Receiver<Option<core::net::SocketAddr>>,
 
     /// The IPv4 peerAPI port this node binds to serve exit-node DoH to peers, if any.
     ///
@@ -446,6 +460,26 @@ pub struct Env {
         watch::Receiver<crate::DeviceState>,
     )>,
 
+    /// Raised by the direct underlay when a send to a peer it carries finds no trusted path: the
+    /// peer's direct or peer-relay trust lapsed since the last route rebuild. The route updater
+    /// rebuilds at once instead of at its next periodic tick, so the peer moves back to DERP
+    /// without waiting up to the full interval. A [`Notify`](tokio::sync::Notify) holds one
+    /// permit, so a burst of failed sends asks for one rebuild.
+    pub send_path_lost: Arc<tokio::sync::Notify>,
+
+    /// Orders the bus inputs the peer tracker takes against one another: a map's legacy
+    /// `StateUpdate` and its `Install` are published under it as a pair, and the TSMP and observed
+    /// disco keys one at a time, so no disco key lands between a map's two messages. The tracker
+    /// then meets a disco key on the same side of a map as the map's `StateUpdate`, the one bus
+    /// position the map had when the tracker installed from that update. See
+    /// [`Env::tracker_input_order`].
+    pub(crate) tracker_inputs: Arc<tokio::sync::Mutex<()>>,
+
+    /// Control's clock minus ours, as the peer tracker's expiry manager holds it: the tracker is
+    /// the only writer, and the dataplane adds it to the local clock when it judges a new claim on
+    /// a node key ([`dataplane::apply_peer_state`](crate::dataplane::apply_peer_state)).
+    pub(crate) clock_offset: Arc<watch::Sender<chrono::TimeDelta>>,
+
     /// Whether the runtime is shutdown.
     ///
     /// This is provided so that actors can check whether a message send has failed because
@@ -462,6 +496,12 @@ impl Env {
     /// `Device::set_exit_node`). Callers resolve it against the live peer set each time.
     pub fn exit_node(&self) -> Option<ts_control::ExitNodeSelector> {
         self.exit_node_rx.borrow().clone()
+    }
+
+    /// Whether local LAN subnets remain directly reachable while an exit node is configured
+    /// (`ExitNodeAllowLANAccess`, Go v1.106.0 `ipn/ipnlocal/local.go:6978-6997`).
+    pub fn exit_node_allow_lan_access(&self) -> bool {
+        *self.exit_node_allow_lan_access_rx.borrow()
     }
 
     /// Whether peer-advertised subnet routes are currently accepted (`--accept-routes` / `RouteAll`),
@@ -482,23 +522,26 @@ impl Env {
         *self.accept_dns_rx.borrow()
     }
 
-    /// The host resolver exit-node DNS may use, or `None`.
+    /// Live host resolver for exit-node DNS. A permanently disabled receiver is returned if
+    /// this node's egress policy disallows host lookups, even for later resolver changes.
     ///
     /// A lookup on it leaves from this host's real IP, so it is offered only when exit traffic
     /// leaves from there too: exit egress on and no [`exit_proxy`](Env::exit_proxy). Behind a proxy
     /// it would show a resolver the very IP the proxy hides, so exit-node DNS stays off host sockets
     /// (fail-closed). The forwarder applies the same rule by wrapping only its host-exit dialer. See
     /// [`Config::exit_node_dns`](ts_control::Config::exit_node_dns).
-    pub fn exit_host_resolver(&self) -> Option<core::net::SocketAddr> {
-        self.exit_node_dns
-            .filter(|_| self.forward_exit_egress && self.exit_proxy.is_none())
+    pub fn exit_host_resolver(&self) -> watch::Receiver<Option<core::net::SocketAddr>> {
+        if self.forward_exit_egress && self.exit_proxy.is_none() {
+            self.exit_node_dns_rx.clone()
+        } else {
+            watch::channel(None).1
+        }
     }
 
     /// Build an [`Env`] and the runtime-mutable preference [`watch::Sender`]s separately, so each
     /// `Sender` (the mutation capability) can be retained privately by the runtime while only the
-    /// read sides (`exit_node_rx`, `accept_routes_rx`, `accept_dns_rx`) are cloned into the many
-    /// actors that subscribe to `Env`. The senders are seeded from [`ForwarderConfig::exit_node`] /
-    /// [`ForwarderConfig::accept_routes`] / [`ForwarderConfig::accept_dns`] and returned grouped in a
+    /// read sides are cloned into the many actors that subscribe to `Env`. The senders are
+    /// seeded from [`ForwarderConfig`] and returned grouped in a
     /// [`RuntimePrefCells`] (a named struct rather than a positional tuple, so adding a future
     /// preference cell is an additive field and the same-typed `bool` senders can't be transposed).
     /// The runtime uses this; callers that never mutate these (e.g. tests) use [`Env::new`], which
@@ -509,6 +552,9 @@ impl Env {
         forwarding: ForwarderConfig,
     ) -> (Self, RuntimePrefCells) {
         let (exit_node_tx, exit_node_rx) = watch::channel(forwarding.exit_node.clone());
+        let (exit_node_dns_tx, exit_node_dns_rx) = watch::channel(forwarding.exit_node_dns);
+        let (exit_node_allow_lan_access_tx, exit_node_allow_lan_access_rx) =
+            watch::channel(forwarding.exit_node_allow_lan_access);
         let (accept_routes_tx, accept_routes_rx) = watch::channel(forwarding.accept_routes);
         let (accept_dns_tx, accept_dns_rx) = watch::channel(forwarding.accept_dns);
 
@@ -522,6 +568,9 @@ impl Env {
             // Already consumed above to seed the `watch` channel; the `Sender` is returned so the
             // runtime can hold it privately, narrowing mutation away from the cloned `Env`.
             exit_node: _,
+            // Already consumed above to seed the `watch` channel; the `Sender` is returned so the
+            // runtime can hold it privately, narrowing mutation away from the cloned `Env`.
+            exit_node_allow_lan_access: _,
             forward_routes,
             forward_tcp_ports,
             forward_udp_ports,
@@ -529,7 +578,7 @@ impl Env {
             forward_exit_egress,
             block_incoming,
             exit_proxy,
-            exit_node_dns,
+            exit_node_dns: _,
             peerapi_port,
             taildrop_dir,
             enable_ipv6,
@@ -566,6 +615,7 @@ impl Env {
             accept_routes_rx,
             accept_dns_rx,
             exit_node_rx,
+            exit_node_allow_lan_access_rx,
             forward_routes: Arc::new(forward_routes),
             forward_tcp_ports: Arc::new(forward_tcp_ports),
             forward_udp_ports: Arc::new(forward_udp_ports),
@@ -573,7 +623,7 @@ impl Env {
             forward_exit_egress,
             block_incoming,
             exit_proxy,
-            exit_node_dns,
+            exit_node_dns_rx,
             peerapi_port,
             taildrop_store,
             enable_ipv6,
@@ -593,12 +643,17 @@ impl Env {
             udp_binder: None,
             #[cfg(feature = "network-monitor")]
             interface_addrs: None,
+            send_path_lost: Arc::default(),
+            tracker_inputs: Arc::default(),
+            clock_offset: Arc::new(watch::Sender::new(chrono::TimeDelta::zero())),
         };
 
         (
             env,
             RuntimePrefCells {
                 exit_node: exit_node_tx,
+                exit_node_dns: exit_node_dns_tx,
+                exit_node_allow_lan_access: exit_node_allow_lan_access_tx,
                 accept_routes: accept_routes_tx,
                 accept_dns: accept_dns_tx,
             },
@@ -631,6 +686,13 @@ impl Env {
         Ok(())
     }
 
+    /// Hold while publishing a peer-tracker bus input (a map's two messages, a TSMP or observed
+    /// disco key), so the inputs reach the bus in an order no other such publisher splits; see
+    /// [`Env::tracker_inputs`]. Held only across bus sends, which never wait for a subscriber.
+    pub(crate) async fn tracker_input_order(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.tracker_inputs.lock().await
+    }
+
     pub async fn publish<M>(&self, msg: M) -> Result<(), Error>
     where
         M: Clone + Send + 'static,
@@ -654,6 +716,7 @@ mod tests {
             accept_routes,
             accept_dns: true,
             exit_node: None,
+            exit_node_allow_lan_access: false,
             forward_routes: vec![],
             forward_tcp_ports: vec![],
             forward_udp_ports: vec![],
@@ -695,7 +758,7 @@ mod tests {
                 scheme: ts_forwarder::ProxyScheme::Socks5,
                 auth: None,
             });
-            Env::new(
+            Env::new_with_runtime_txs(
                 ts_keys::NodeState::generate(),
                 shutdown_rx,
                 ForwarderConfig {
@@ -707,17 +770,20 @@ mod tests {
             )
         };
 
-        assert_eq!(env_for(true, false).exit_host_resolver(), Some(dns));
-        assert_eq!(
-            env_for(true, true).exit_host_resolver(),
-            None,
-            "an exit proxy keeps exit-node DNS off host sockets"
-        );
-        assert_eq!(
-            env_for(false, false).exit_host_resolver(),
-            None,
-            "no exit egress, no host lookups"
-        );
+        for (egress, proxy, allowed) in [
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+        ] {
+            let (env, prefs) = env_for(egress, proxy);
+            let resolver = env.exit_host_resolver();
+            assert_eq!(*resolver.borrow(), allowed.then_some(dns));
+            prefs.exit_node_dns.send_replace(None);
+            assert_eq!(*resolver.borrow(), None);
+            let next = "192.0.2.54:53".parse().unwrap();
+            prefs.exit_node_dns.send_replace(Some(next));
+            assert_eq!(*resolver.borrow(), allowed.then_some(next));
+        }
     }
 
     /// The WireGuard listen port threads from `ForwarderConfig` onto the `Env` the direct manager

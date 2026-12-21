@@ -47,7 +47,7 @@ pub use command::{
 pub use config::Config;
 pub use pipe::{Pipe, PipeDev};
 use pipeline_metrics::{Metric, Metrics};
-use registry::{RegisteredSocket, SocketEntry, SocketKind};
+use registry::{RegisteredSocket, SocketEntry, SocketKind, TcpBinding};
 pub use socket_impl::tcp::ListenerHandle as TcpListenerHandle;
 pub use stack_control_impl::NetstackControl;
 use util::NoopCapDev;
@@ -66,6 +66,9 @@ pub struct Netstack {
     config: Config,
 
     iface: smoltcp::iface::Interface,
+    /// Optional explicit allowlist of node-owned addresses for automatic outbound source selection.
+    /// `None` means fall back to `iface.ip_addrs()` (legacy `set_ips` callers).
+    dial_sources: Option<alloc::vec::Vec<IpAddr>>,
     socket_set: smoltcp::iface::SocketSet<'static>,
 
     command_rx: flume::Receiver<Request>,
@@ -108,6 +111,16 @@ pub struct Netstack {
     /// Connects awaiting a result: reset connects retain prompt reclamation without a full sweep.
     connecting_tcp_sockets: BTreeSet<SocketHandle>,
 
+    tcp_bindings: BTreeMap<TcpBinding, SocketHandle>,
+    next_tcp_dial_port: u16,
+    /// Attached on add and detached on removal, including when a slot is recycled.
+    pending_tcp_connects: BTreeMap<SocketHandle, tcp::stream::ConnectState>,
+
+    /// Live UDP endpoints by port. A wildcard (None) covers both address families.
+    udp_bindings: BTreeSet<(u16, Option<IpAddr>)>,
+    next_udp_port: u16,
+    pending_udp_binds: BTreeMap<SocketHandle, udp::BindState>,
+
     /// Active TCP listeners.
     ///
     /// These are registered here so that they can be polled to accept incoming connections
@@ -116,6 +129,7 @@ pub struct Netstack {
     /// ready one.
     tcp_listeners: BTreeMap<socket_impl::tcp::ListenerHandle, socket_impl::tcp::TcpListenerState>,
     next_tcp_listener_id: usize,
+    next_tcp_listener_port: u16,
 }
 
 impl Netstack {
@@ -155,6 +169,7 @@ impl Netstack {
             metrics: Metrics::new(),
             targeted_replay: targeted_replay::TargetedReplay::from_env(now),
             iface,
+            dial_sources: None,
             socket_set: smoltcp::iface::SocketSet::new(vec![]),
             command_tx: tx,
             command_rx: rx,
@@ -162,11 +177,18 @@ impl Netstack {
             blocked_commands: Default::default(),
             socket_registry: BTreeMap::new(),
             next_gen: 0,
+            next_tcp_listener_port: 0,
             tcp_socket_count: 0,
             next_orphan_sweep: now + ORPHAN_SWEEP_INTERVAL,
             orphan_sweep_armed: false,
             pending_tcp_closes: Default::default(),
             connecting_tcp_sockets: Default::default(),
+            tcp_bindings: BTreeMap::new(),
+            next_tcp_dial_port: socket_impl::tcp::FIRST_DIAL_PORT,
+            pending_tcp_connects: BTreeMap::new(),
+            udp_bindings: BTreeSet::new(),
+            pending_udp_binds: BTreeMap::new(),
+            next_udp_port: socket_impl::udp::FIRST_EPHEMERAL,
             tcp_listeners: Default::default(),
             next_tcp_listener_id: 0,
         }
@@ -192,6 +214,7 @@ impl Netstack {
             SocketEntry {
                 generation: g,
                 kind: T::KIND,
+                tcp_binding: None,
             },
         );
         if T::KIND == SocketKind::Tcp {
@@ -208,16 +231,25 @@ impl Netstack {
     /// re-added with a new generation.
     pub(crate) fn remove_socket(&mut self, handle: SocketHandle) {
         self.remove_targeted_queue(handle);
-        if self
-            .socket_registry
-            .remove(&handle)
-            .is_some_and(|entry| entry.kind == SocketKind::Tcp)
+        if let Some(entry) = self.socket_registry.remove(&handle)
+            && entry.kind == SocketKind::Tcp
         {
             self.tcp_socket_count -= 1;
+            self.pending_tcp_connects.remove(&handle);
+            if let Some(binding) = entry.tcp_binding
+                && self.tcp_bindings.get(&binding) == Some(&handle)
+            {
+                self.tcp_bindings.remove(&binding);
+            }
         }
         self.pending_tcp_closes.remove(&handle);
         self.connecting_tcp_sockets.remove(&handle);
-        self.socket_set.remove(handle);
+        if let smoltcp::socket::Socket::Udp(sock) = self.socket_set.remove(handle) {
+            self.pending_udp_binds.remove(&handle);
+            let local = sock.endpoint();
+            self.udp_bindings
+                .remove(&(local.port, local.addr.map(Into::into)));
+        }
     }
 
     /// Current generation of `handle`, or `None` if no live socket occupies that slot.
@@ -321,6 +353,7 @@ impl Netstack {
             if is_ipv4 { 32 } else { 128 }
         }
 
+        self.dial_sources = None;
         let mut ok = true;
 
         self.iface.update_ip_addrs(|stored_ips| {
@@ -343,8 +376,61 @@ impl Netstack {
         ok
     }
 
+    /// Set the IP addresses for this interface and restrict automatic outbound dial source
+    /// selection to `dial_sources`.
+    ///
+    /// Addresses installed on the interface that are not in `dial_sources` (such as service IPs
+    /// like `100.100.100.100` or hosted VIPs) remain reachable and explicitly bindable, but are
+    /// never picked when dialing from an unspecified local address.
+    ///
+    /// Returns `false` when the addresses do not all fit in smoltcp's storage, as
+    /// [`Self::direct_set_ips`] does. The dial sources are recorded either way.
+    pub fn direct_set_ips_with_dial_sources(
+        &mut self,
+        ips: impl IntoIterator<Item = IpAddr>,
+        dial_sources: impl IntoIterator<Item = IpAddr>,
+    ) -> bool {
+        // Record the dial sources even when the address list overflows: `direct_set_ips` keeps
+        // the addresses that fit, and dropping the allowlist would let a dial pick a service IP.
+        let ok = self.direct_set_ips(ips);
+        let installed = self.iface.ip_addrs();
+        let filtered = dial_sources
+            .into_iter()
+            .filter(|ip| {
+                !ip.is_unspecified()
+                    && installed
+                        .iter()
+                        .any(|cidr| IpAddr::from(cidr.address()) == *ip)
+            })
+            .collect();
+        self.dial_sources = Some(filtered);
+        ok
+    }
+
+    // Go v1.106.0 tsnet/tsnet.go:972-995 selects only the node's own TailscaleIPs for outbound
+    // TCP and UDP dials, never falling back to service IPs (100.100.100.100) or VIP aliases.
+    pub(crate) fn dial_source_ip(&self, is_ipv4: bool) -> Option<IpAddr> {
+        if let Some(sources) = &self.dial_sources {
+            sources
+                .iter()
+                .copied()
+                .find(|ip| ip.is_ipv4() == is_ipv4 && !ip.is_unspecified())
+        } else {
+            self.iface
+                .ip_addrs()
+                .iter()
+                .map(|cidr| IpAddr::from(cidr.address()))
+                .find(|ip| ip.is_ipv4() == is_ipv4 && !ip.is_unspecified())
+        }
+    }
+
     /// Process a single command.
     pub fn process_one_cmd(&mut self, req: Request) {
+        // A full bounded queue may lose the cancellation wakeup. In that case
+        // the already queued command provides the opportunity to clean up.
+        if self.config.command_channel_capacity.is_some() && !self.pending_udp_binds.is_empty() {
+            self.reap_udp_binds();
+        }
         self.execute_cmd(req);
     }
 
@@ -374,6 +460,12 @@ impl Netstack {
         tracing::trace!(?cmd_resp, "command processed");
 
         match cmd_resp {
+            Response::TcpListen(tcp::listen::Response::Listening { handle }) => {
+                if resp.send(cmd_resp).is_err() {
+                    self.process_tcp_listen(tcp::listen::Command::Close { handle }, None);
+                }
+                true
+            }
             Response::WouldBlock { command, handle } => {
                 // Capture the generation of the handle *in the returned `WouldBlock`*, not the
                 // incoming one: a fresh `Connect` adds its socket inside the match arm above and
@@ -412,6 +504,7 @@ impl Netstack {
     ///
     /// - A receive would take data off the socket and lose it. It is dropped; the data stays for
     ///   the next receive.
+    /// - A `Listen` would reserve a port for a caller that cannot close it.
     /// - An `Accept` would dequeue a connection nobody serves. It is dropped; the connection stays
     ///   queued for the next `Accept`.
     /// - A `Connect` that already opened a socket would complete a connection nobody owns. The
@@ -428,11 +521,16 @@ impl Netstack {
                 tracing::trace!(?handle, "dropping abandoned receive");
                 true
             }
+            Command::TcpListen(
+                tcp::listen::Command::Listen { .. } | tcp::listen::Command::ListenPending { .. },
+            ) => true,
             Command::TcpListen(tcp::listen::Command::Accept { handle: listener }) => {
                 tracing::trace!(?listener, "dropping abandoned accept");
                 true
             }
-            Command::TcpStream(tcp::stream::Command::Connect { .. }) => {
+            Command::TcpStream(
+                tcp::stream::Command::Connect { .. } | tcp::stream::Command::ConnectPending { .. },
+            ) => {
                 tracing::trace!(?handle, "aborting abandoned connect");
                 if let Some(handle) = handle {
                     self.abort_and_reclaim_tcp(handle);
@@ -444,15 +542,17 @@ impl Netstack {
     }
 
     /// The caller went away between the check in [`Netstack::execute_cmd`] and the reply. A
-    /// connection in an undelivered reply has no owner, so it is aborted and reclaimed rather than
-    /// left open until its idle timeout.
+    /// socket in an undelivered reply has no owner. UDP has no idle timeout, so release its
+    /// endpoint immediately. TCP needs to abort the connection first.
     fn reclaim_undelivered(&mut self, resp: &Response) {
-        let handle = match resp {
+        match resp {
+            Response::Udp(udp::Response::Bound { handle, .. }) => self.remove_socket(*handle),
             Response::TcpListen(tcp::listen::Response::Accepted { handle, .. })
-            | Response::TcpStream(tcp::stream::Response::Connected { handle }) => *handle,
-            _ => return,
-        };
-        self.abort_and_reclaim_tcp(handle);
+            | Response::TcpStream(tcp::stream::Response::Connected { handle, .. }) => {
+                self.abort_and_reclaim_tcp(*handle);
+            }
+            _ => {}
+        }
     }
 
     /// Abort a TCP socket, which sends the peer a RST on the next egress, and queue it for
@@ -498,6 +598,7 @@ impl Netstack {
         // Unfortunately poll_egress is O(n) in the number of sockets, but that's an unavoidable
         // cost of correctness given the design of smoltcp.
 
+        self.reap_tcp_connects();
         self.service_replay_deadline(now);
         let mut changed = false;
 
@@ -850,6 +951,7 @@ where
             ..
         } = self.get_mut();
 
+        stack.reap_tcp_connects();
         stack.service_replay_deadline(*now);
         stack.ingress_budget_exhausted = false;
         stack.metrics.record(Metric::IoPolls, 1);

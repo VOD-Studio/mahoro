@@ -80,6 +80,8 @@
 //! | `ListenPacket(network, addr)` | [`Server::listen_packet`] | [`netstack::UdpSocket`] |
 //! | `ListenFunnel(…)` | [`Server::listen_funnel`] | a Funnel accept receiver |
 //! | `ListenService(name, mode)` | [`Server::listen_service`] | [`ServiceListener`] |
+//! | `RegisterFallbackTCPHandler(cb)` | [`Server::register_fallback_tcp_handler`] | [`FallbackTcpHandle`](crate::FallbackTcpHandle) |
+//! | `CapturePcap(ctx, …)` | [`Server::capture_pcap`] / [`Server::stop_capture`] | `()` |
 //! | `Loopback()` | [`Server::loopback`] | [`Loopback`] |
 //! | `LocalClient()` | [`Server::local_client`] | [`LocalClient`] |
 //! | `HTTPClient()` | `Server::http_client` (feature `hyper`) | a `hyper` client |
@@ -142,6 +144,12 @@ pub trait StateStore: Send + Sync {
     fn read_state(&self, id: &str) -> std::io::Result<Option<Vec<u8>>>;
     /// Durably write `value` for `id`.
     fn write_state(&self, id: &str, value: &[u8]) -> std::io::Result<()>;
+
+    /// The fixed absolute identity path for a file-backed store. By default the server
+    /// identifies a store by its shared `Arc` allocation.
+    fn identity_path(&self) -> std::io::Result<Option<&std::path::Path>> {
+        Ok(None)
+    }
 }
 
 /// An on-disk JSON [`StateStore`] rooted at a single file (Go `store.FileStore`).
@@ -151,39 +159,55 @@ pub trait StateStore: Send + Sync {
 /// `FileStore`/custom [`StateStore`] only for a non-default location or a bespoke backend.
 pub struct FileStore {
     path: PathBuf,
+    resolved: std::sync::OnceLock<PathBuf>,
 }
 
 impl FileStore {
     /// A file store writing to `dir/`[`STATE_FILE`].
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self {
-            path: dir.into().join(STATE_FILE),
-        }
+        Self::at(dir.into().join(STATE_FILE))
     }
 
     /// A file store writing to an exact file path.
     pub fn at(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            resolved: std::sync::OnceLock::new(),
+        }
+    }
+
+    // Bind a relative path on first use, so the asynchronous writer always updates
+    // the same file the server read at boot, even if the working directory changes.
+    fn path(&self) -> std::io::Result<&std::path::Path> {
+        if let Some(path) = self.resolved.get() {
+            return Ok(path);
+        }
+        let path = std::path::absolute(&self.path)?;
+        Ok(self.resolved.get_or_init(|| path))
     }
 }
 
 impl StateStore for FileStore {
+    fn identity_path(&self) -> std::io::Result<Option<&std::path::Path>> {
+        self.path().map(Some)
+    }
+
     fn read_state(&self, _id: &str) -> std::io::Result<Option<Vec<u8>>> {
-        match std::fs::read(&self.path) {
+        match std::fs::read(self.path()?) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    /// Go `FileStore.WriteState`: the directory is created owner-only (`paths.MkStateDir`) and the
-    /// file is replaced atomically and owner-only (`atomicfile.WriteFile(path, bs, 0600)`), so a
-    /// crash mid-write leaves the previous identity rather than a truncated one.
+    /// Replace the file atomically as in Go's `FileStore.WriteState`. Unix files use mode
+    /// `0600`. On Windows the file inherits access permissions from its parent directory.
     fn write_state(&self, _id: &str, value: &[u8]) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent() {
+        let path = self.path()?;
+        if let Some(parent) = path.parent() {
             crate::state_file::mk_state_dir(parent)?;
         }
-        crate::state_file::write_atomic(&self.path, value)
+        crate::state_file::write_atomic(path, value)
     }
 }
 
@@ -577,16 +601,18 @@ pub type ConfigureHook = Box<dyn Fn(&mut Config) + Send + Sync>;
 /// engine surface with [`Server::device`].
 #[derive(Default)]
 pub struct Server {
-    /// Hostname to present to control (Go `Hostname`) → [`Config::requested_hostname`]. Empty ⇒
-    /// engine default.
+    /// Hostname to present to control (Go `Hostname`) → [`Config::requested_hostname`]. When
+    /// `None` or empty, defaults to the lowercased executable basename with any trailing `.exe`
+    /// stripped (Go `tsnet/tsnet.go:844-872`).
     pub hostname: Option<String>,
 
-    /// Auth key to register with (Go `AuthKey`) → [`Config::auth_key`] and the `auth_key` arg of
-    /// [`Device::new`]. Falls back to `TS_AUTH_KEY`.
+    /// Auth key to register with (Go `AuthKey`) → [`Config::auth_key`], which [`Device::new`] uses.
+    /// `None` or empty falls back to `TS_AUTHKEY`, then `TS_AUTH_KEY`; an empty variable counts as
+    /// unset (Go `tsnet/tsnet.go:795-803`).
     pub auth_key: Option<String>,
 
-    /// Coordination server URL (Go `ControlURL`) → [`Config::control_server_url`]. `None` ⇒ the
-    /// fork's default control server.
+    /// Coordination server URL (Go `ControlURL`) → [`Config::control_server_url`]. Falls back to
+    /// `TS_CONTROL_URL` (Go `tsnet/tsnet.go:805-810`), then the fork's default control server.
     pub control_url: Option<String>,
 
     /// Register as an ephemeral node (Go `Ephemeral`) → [`Config::ephemeral`]. **Defaults to
@@ -603,17 +629,22 @@ pub struct Server {
     /// is carried but no embedded web client runs (see `docs/TSNET_PARITY.md`).
     pub run_web_client: bool,
 
-    /// OAuth/WIF client id (Go `ClientID`) → [`Config::client_id`].
+    /// OAuth/WIF client id (Go `ClientID`) → [`Config::client_id`]. Falls back to `TS_CLIENT_ID`
+    /// (Go `tsnet/tsnet.go:819-824`).
     pub client_id: Option<String>,
-    /// OAuth client secret (Go `ClientSecret`) → [`Config::client_secret`].
+    /// OAuth client secret (Go `ClientSecret`) → [`Config::client_secret`]. Falls back to
+    /// `TS_CLIENT_SECRET` (Go `tsnet/tsnet.go:812-817`).
     pub client_secret: Option<String>,
-    /// IdP-issued OIDC token (Go `IDToken`) → [`Config::id_token`].
+    /// IdP-issued OIDC token (Go `IDToken`) → [`Config::id_token`]. Falls back to `TS_ID_TOKEN`
+    /// (Go `tsnet/tsnet.go:826-831`).
     pub id_token: Option<String>,
-    /// Audience for a requested ID token (Go `Audience`) → [`Config::audience`].
+    /// Audience for a requested ID token (Go `Audience`) → [`Config::audience`]. Falls back to
+    /// `TS_AUDIENCE` (Go `tsnet/tsnet.go:833-838`).
     pub audience: Option<String>,
 
     /// State directory (Go `Dir`). Persists node **identity keys** to `dir/`[`STATE_FILE`] via the
     /// engine's key-file format. Absent `store`, this is the standard on-disk identity.
+    /// Use a private directory. On Windows the key file inherits the directory's permissions.
     pub dir: Option<PathBuf>,
 
     /// A pluggable state store (Go `Store`). Takes precedence over [`Server::dir`]. `None` + no
@@ -637,6 +668,151 @@ pub struct Server {
     /// first [`Server::loopback`]/[`Server::local_client`] and torn down on [`Server::close`]
     /// (mirrors Go's `s.loopbackListener` living for the server's lifetime).
     loopback_rt: OnceCell<LoopbackRt>,
+
+    /// The task that commits each node key control accepts to `dir` or `store`, spawned with the
+    /// device. [`Server::close`] drains it.
+    key_writer: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+// Go v1.106.0 tsnet/tsnet.go:241-250 requires distinct state directories. Its
+// ipn/store/stores.go:200-226 locks a single FileStore. Here a timed-out close can
+// leave an independent writer behind, so reserve the destination before the boot read.
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+enum KeyId {
+    File(PathBuf),
+    Store(usize),
+}
+
+static OWNED_KEYS: std::sync::Mutex<std::collections::BTreeSet<KeyId>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+struct KeyLease(KeyId);
+
+impl KeyLease {
+    fn acquire(id: KeyId) -> Result<Arc<Self>, Error> {
+        let mut owned = OWNED_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        if !owned.insert(id.clone()) {
+            return Err(Error::Store(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "another tsnet server still owns this identity",
+            )));
+        }
+        Ok(Arc::new(Self(id)))
+    }
+
+    // Both load (creation/migration) and save can start blocking writes inside config.
+    // Drive them independently of the caller's task, even if its runtime shuts down.
+    // Waiting on the same blocking pool here could deadlock a single-threaded pool.
+    async fn file_io<T: Send + 'static>(
+        self: Arc<Self>,
+        op: impl Future<Output = Result<T, crate::Error>> + Send + 'static,
+    ) -> Result<T, Error> {
+        let runtime = tokio::runtime::Handle::current();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let result = runtime.block_on(op);
+                drop(self);
+                drop(tx.send(result));
+            })
+            .map_err(Error::Store)?;
+        Ok(rx
+            .await
+            .map_err(|e| Error::Store(std::io::Error::other(e)))??)
+    }
+}
+
+impl Drop for KeyLease {
+    fn drop(&mut self) {
+        OWNED_KEYS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// Where the identity is committed: resolved once, so the boot read and every later write use the
+/// same place even if the working directory changes.
+enum KeyDest {
+    Store(Arc<dyn StateStore>, Arc<KeyLease>),
+    File(PathBuf, Arc<KeyLease>),
+}
+
+impl KeyDest {
+    /// Write `state` in the format the boot path reads from this destination.
+    async fn write(&self, state: PersistState) -> Result<(), Error> {
+        match self {
+            KeyDest::File(path, lease) => {
+                lease
+                    .clone()
+                    .file_io(crate::config::save_key_file(path.clone(), state))
+                    .await
+            }
+            KeyDest::Store(store, lease) => {
+                let bytes = serde_json::to_vec(&state).map_err(Error::State)?;
+                let store = store.clone();
+                let lease = lease.clone();
+                tokio::task::spawn_blocking(move || {
+                    // Aborting the async writer cannot cancel an admitted blocking write.
+                    let _lease = lease;
+                    store.write_state(STATE_KEY, &bytes)
+                })
+                .await
+                .map_err(|e| Error::Store(std::io::Error::other(e)))?
+                .map_err(Error::Store)
+            }
+        }
+    }
+
+    /// Commit each value of `keys` until its sender is gone, then the last unseen one. One task, so
+    /// an older value never lands after a newer one; a failed write is logged and the next value
+    /// retries, as Go only logs a failed `SetPrefs`.
+    fn spawn_writer(
+        self,
+        mut keys: tokio::sync::watch::Receiver<PersistState>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while keys.changed().await.is_ok() {
+                let state = keys.borrow_and_update().clone();
+                if let Err(e) = self.write(state).await {
+                    // The kind only: a custom store's error text is its own and could carry the value.
+                    let kind = if let Error::Store(io) = &e {
+                        Some(io.kind())
+                    } else {
+                        None
+                    };
+                    tracing::warn!(
+                        ?kind,
+                        "committing the node key failed; the next change retries"
+                    );
+                }
+            }
+        })
+    }
+}
+
+/// Derive the Go `tsnet` default program name from an executable path:
+/// `strings.TrimSuffix(strings.ToLower(filepath.Base(exe)), ".exe")` (Go `tsnet/tsnet.go:867`).
+///
+/// `None` when nothing is left (a bare `.exe`, or a path with no file name). Go would then send an
+/// empty hostname and let the backend use the OS hostname; `None` gives the same result here.
+fn prog_name_from_exe(exe: &std::path::Path) -> Option<String> {
+    let base = exe.file_name()?.to_string_lossy().to_lowercase();
+    let prog = base.strip_suffix(".exe").unwrap_or(&base);
+    (!prog.is_empty()).then(|| prog.to_owned())
+}
+
+/// The hostname for an unset or empty [`Server::hostname`] (Go `tsnet/tsnet.go:844-872`).
+///
+/// Go falls back to `"tsnet"` when `os.Executable` fails on js, wasip1, iOS and macOS, and fails
+/// `Start` on other systems, because it also needs the path for its default state directory. This
+/// facade has no default state directory (no [`Server::dir`] means no persistence), so the path is
+/// only a hostname hint here: it falls back to `"tsnet"` everywhere instead of refusing to start.
+fn default_prog_name() -> Option<String> {
+    match std::env::current_exe() {
+        Ok(exe) => prog_name_from_exe(&exe),
+        Err(_) => Some("tsnet".to_owned()),
+    }
 }
 
 impl Server {
@@ -648,6 +824,10 @@ impl Server {
     /// Register a hook to customize the derived [`Config`] just before the device is built — the
     /// escape hatch to fork capabilities that have no Go `tsnet` field. Ignored if the server has
     /// already started.
+    ///
+    /// If the hook replaces the machine, network-lock, node or ACME account key, the server runs with
+    /// that identity but leaves subsequent rotations out of the original store or file.
+    /// Use [`Device::watch_key_state`] to persist a substituted identity explicitly.
     pub fn configure<F>(&mut self, f: F) -> &mut Self
     where
         F: Fn(&mut Config) + Send + Sync + 'static,
@@ -676,11 +856,85 @@ impl Server {
     }
 
     /// Map the Go-`tsnet.Server`-parity fields onto a fresh [`Config`].
+    #[cfg(test)]
     async fn build_config(&self) -> Result<Config, Error> {
+        Ok(self.build_config_at(self.key_dest()?).await?.0)
+    }
+
+    /// Map the Go-`tsnet.Server`-parity fields onto a fresh [`Config`] using an injected env lookup.
+    #[cfg(test)]
+    async fn build_config_with_env(
+        &self,
+        get_env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Config, Error> {
+        Ok(self
+            .build_config_at_with_env(self.key_dest()?, get_env)
+            .await?
+            .0)
+    }
+
+    /// Resolve a field with an env fallback, treating empty strings as unset (Go `tsnet/tsnet.go:795-838`).
+    fn field_or_env(
+        field: &Option<String>,
+        var: &str,
+        get_env: &impl Fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        field
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .or_else(|| get_env(var).filter(|v| !v.is_empty()))
+    }
+
+    /// Resolve `AuthKey` -> `TS_AUTHKEY` -> `TS_AUTH_KEY` (Go `tsnet/tsnet.go:795-803`).
+    fn resolve_auth_key(&self, get_env: &impl Fn(&str) -> Option<String>) -> Option<String> {
+        Self::field_or_env(&self.auth_key, crate::config::AUTHKEY_PRIMARY_VAR, get_env)
+            .or_else(|| get_env(crate::config::AUTHKEY_VAR).filter(|v| !v.is_empty()))
+    }
+
+    /// The identity destination: the store, else `dir/`[`STATE_FILE`] made absolute.
+    fn key_dest(&self) -> Result<Option<KeyDest>, Error> {
+        Ok(match (&self.store, &self.dir) {
+            (Some(store), _) => {
+                let id = match store.identity_path().map_err(Error::Store)? {
+                    Some(path) => KeyId::File(path.to_owned()),
+                    None => KeyId::Store(Arc::as_ptr(store).cast::<()>() as usize),
+                };
+                Some(KeyDest::Store(store.clone(), KeyLease::acquire(id)?))
+            }
+            (None, Some(dir)) => {
+                let path = std::path::absolute(dir.join(STATE_FILE)).map_err(Error::Store)?;
+                let lease = KeyLease::acquire(KeyId::File(path.clone()))?;
+                Some(KeyDest::File(path, lease))
+            }
+            _ => None,
+        })
+    }
+
+    /// [`Server::build_config`] over the identity destination `dest`.
+    async fn build_config_at(
+        &self,
+        dest: Option<KeyDest>,
+    ) -> Result<(Config, Option<KeyDest>), Error> {
+        self.build_config_at_with_env(dest, crate::config::non_empty_env)
+            .await
+    }
+
+    /// [`Server::build_config_at`] with an injectable environment lookup (for deterministic tests).
+    async fn build_config_at_with_env(
+        &self,
+        mut dest: Option<KeyDest>,
+        get_env: impl Fn(&str) -> Option<String>,
+    ) -> Result<(Config, Option<KeyDest>), Error> {
         // Base: reuse the engine's own key-file load-or-init when a `dir` is set and no custom store
         // is in play; otherwise start from `Config::default` and overlay any resolved identity.
-        let mut config = match (&self.store, &self.dir) {
-            (None, Some(dir)) => Config::default_with_key_file(dir.join(STATE_FILE)).await?,
+        let mut config = match &dest {
+            Some(KeyDest::File(path, lease)) => {
+                lease
+                    .clone()
+                    .file_io(Config::default_with_key_file(path.clone()))
+                    .await?
+            }
             _ => {
                 let mut c = Config::default();
                 if let Some(ks) = self.resolve_key_state().await? {
@@ -692,15 +946,24 @@ impl Server {
 
         // Ephemeral defaults to Go's `false` here even though bare `Config::default` is `true`.
         config.ephemeral = self.ephemeral;
-        config.requested_hostname = self.hostname.clone();
+        // Empty hostname defaults to the lowercased executable basename (Go `tsnet/tsnet.go:844-872`).
+        config.requested_hostname = match self.hostname.as_deref().filter(|h| !h.is_empty()) {
+            Some(h) => Some(h.to_owned()),
+            None => default_prog_name(),
+        };
         config.requested_tags = self.advertise_tags.clone();
         config.wireguard_listen_port = self.port;
         config.run_web_client = self.run_web_client;
-        config.auth_key = self.auth_key.clone();
-        config.client_id = self.client_id.clone();
-        config.client_secret = self.client_secret.clone();
-        config.id_token = self.id_token.clone();
-        config.audience = self.audience.clone();
+        config.auth_key = self.resolve_auth_key(&get_env);
+        config.client_id =
+            Self::field_or_env(&self.client_id, crate::config::CLIENT_ID_VAR, &get_env);
+        config.client_secret = Self::field_or_env(
+            &self.client_secret,
+            crate::config::CLIENT_SECRET_VAR,
+            &get_env,
+        );
+        config.id_token = Self::field_or_env(&self.id_token, crate::config::ID_TOKEN_VAR, &get_env);
+        config.audience = Self::field_or_env(&self.audience, crate::config::AUDIENCE_VAR, &get_env);
 
         // Cold-start netmap cache (Go `nodecap.CacheNetworkMaps`): a state directory is what makes
         // persistence possible, exactly as Go gates its cache on the profile having a writable
@@ -708,25 +971,46 @@ impl Server {
         // node whose tailnet never asks for caching nothing at all — no file is ever created.
         // Its own subdirectory, not `dir` itself, so discarding the cache can never touch the
         // identity keys sharing that root.
+        // Reuse the absolute root reserved before boot I/O, even across a chdir.
+        // An explicit store leaves the cache rooted independently at Server::dir.
         if let Some(dir) = &self.dir {
-            config.netmap_cache_dir = Some(dir.join(NETMAP_CACHE_DIR));
+            config.netmap_cache_dir = Some(match &dest {
+                Some(KeyDest::File(path, _)) => path.with_file_name(NETMAP_CACHE_DIR),
+                _ => std::path::absolute(dir.join(NETMAP_CACHE_DIR)).map_err(Error::Store)?,
+            });
         }
 
-        if let Some(raw) = &self.control_url {
+        if let Some(raw) =
+            Self::field_or_env(&self.control_url, crate::config::CONTROL_URL_VAR, &get_env)
+        {
             config.control_server_url = raw.parse().map_err(Error::InvalidControlUrl)?;
         }
         if let Some(tun) = &self.tun {
             config = config.use_tun(tun.name.clone(), tun.mtu);
         }
         if let Some(hook) = &self.configure {
+            // Write-back persists the entire identity, including the ACME account.
+            // Compare before startup so genuine rotations after startup still persist.
+            let identity = |keys: &PersistState| {
+                (
+                    keys.machine_key.public_key(),
+                    keys.network_lock_key.public_key(),
+                    keys.node_key.public_key(),
+                    keys.acme_account_key.clone(),
+                )
+            };
+            let loaded = dest.as_ref().map(|_| identity(&config.key_state));
             hook(&mut config);
+            if loaded.is_some_and(|keys| keys != identity(&config.key_state)) {
+                dest = None;
+            }
         }
-        Ok(config)
+        Ok((config, dest))
     }
 
     /// Build + start the wrapped device from the current fields.
     async fn build_and_start(&self) -> Result<Arc<Device>, Error> {
-        let mut config = self.build_config().await?;
+        let (mut config, dest) = self.build_config_at(self.key_dest()?).await?;
 
         // Install this facade's LocalAPI as the target of control's c2n `/remoteapi/localapi/*`
         // proxy, so the route table the loopback listener serves is the one control reaches. The
@@ -738,9 +1022,24 @@ impl Server {
         let c2n_local_api = Arc::new(C2nLocalApi::default());
         config.c2n_local_api = Some(c2n_local_api.clone());
 
-        let device = Arc::new(Device::new(&config, self.auth_key.clone()).await?);
+        let device = Arc::new(Device::new(&config, self.device_auth_key()).await?);
         c2n_local_api.attach(&device);
+        if let Some(dest) = dest {
+            let writer = dest.spawn_writer(device.watch_key_state());
+            *self.key_writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
+        }
         Ok(device)
+    }
+
+    /// The explicit `auth_key` argument [`Self::build_and_start`] passes to [`Device::new`].
+    ///
+    /// Always `None`. `config.auth_key` already holds the resolved key: the field, else
+    /// `TS_AUTHKEY`, else `TS_AUTH_KEY`, empty values skipped (Go `getAuthKey`,
+    /// `tsnet/tsnet.go:795-803`), and then whatever the `configure` hook set. [`Device::new`] lets
+    /// an explicit argument win, so passing the raw field would let `Some("")` override the
+    /// environment and register with an empty key.
+    fn device_auth_key(&self) -> Option<String> {
+        None
     }
 
     /// Get the wrapped device (as the shared [`Arc`]), starting it on first call (Go's lazy
@@ -750,6 +1049,12 @@ impl Server {
     }
 
     /// Connect to the tailnet (Go `Start`). Idempotent — subsequent calls are no-ops.
+    ///
+    /// A server reserves its identity before reading it. While another server or draining
+    /// writer owns it, startup returns [`Error::Store`] with [`std::io::ErrorKind::WouldBlock`].
+    /// Retry once the old writer finishes. This covers equal absolute paths (`dir` and
+    /// [`FileStore`]) and clones of one custom store `Arc` in this process. Callers must
+    /// coordinate filesystem aliases, separate store wrappers and other processes.
     pub async fn start(&self) -> Result<(), Error> {
         self.started().await.map(|_| ())
     }
@@ -911,7 +1216,7 @@ impl Server {
         let fqdn = dev
             .self_node()
             .await
-            .map(|n| n.fqdn(false))
+            .map(|n| ts_control::service_fqdn(&n, name))
             .unwrap_or_default();
         Ok(ServiceListener { inner, fqdn })
     }
@@ -1042,11 +1347,11 @@ impl Server {
     ///
     /// The `name` is checked at the facade boundary first — a non-tailnet (`*.ts.net`) name is
     /// [`ts_control::CertError::NotTailnetName`] before any device start (anti-leak: this fork never
-    /// mints certs for off-tailnet names). `min_validity` is accepted for Go signature parity but does
-    /// not change behavior: this fork keeps no cert cache and always issues fresh, so a freshly issued
-    /// (full-lifetime) cert satisfies any `min_validity` (see [`Device::cert_pair`]). The second tuple
-    /// element is **secret key material** — persist it to a `0600` file and never log it. Fail-closed
-    /// and ring-only, like [`Server::listen_tls`].
+    /// mints certs for off-tailnet names). `min_validity` honors Go's `CertPairWithValidity`
+    /// semantics (`feature/acme/cert.go:175-181`): returns the cached pair when it has at least
+    /// `min_validity` left, or renews synchronously otherwise (see [`Device::cert_pair`]). The
+    /// second tuple element is **secret key material** — persist it to a `0600` file and never log
+    /// it. Fail-closed and ring-only, like [`Server::listen_tls`].
     #[cfg(feature = "acme")]
     pub async fn cert_pair(
         &self,
@@ -1075,6 +1380,50 @@ impl Server {
         Ok(self.started().await?.cert_domains().await?)
     }
 
+    /// Register a fallback TCP handler for inbound flows that match no explicit listener
+    /// (Go `tsnet.Server.RegisterFallbackTCPHandler`, `tsnet/tsnet.go:1526-1535`).
+    ///
+    /// Lazily starts the server if it has not been started yet and delegates to
+    /// [`Device::register_fallback_tcp_handler`](crate::Device::register_fallback_tcp_handler).
+    /// Go only records the callback and works before `Start`; here the handler table lives on the
+    /// running device, so registering starts the node, as [`Server::listen`] does.
+    /// Drop the returned [`FallbackTcpHandle`](crate::FallbackTcpHandle) to deregister the
+    /// callback.
+    pub async fn register_fallback_tcp_handler<F>(
+        &self,
+        cb: F,
+    ) -> Result<crate::FallbackTcpHandle, Error>
+    where
+        F: Fn(SocketAddr, SocketAddr) -> crate::FallbackDecision + Send + Sync + 'static,
+    {
+        Ok(self.started().await?.register_fallback_tcp_handler(cb)?)
+    }
+
+    /// Stream a debug pcap of packets crossing the dataplane to `writer`
+    /// (Go `tsnet.Server.CapturePcap`, `tsnet/tsnet.go:2340-2359`).
+    ///
+    /// Lazily starts the server if it has not been started yet and delegates to
+    /// [`Device::capture_pcap`](crate::Device::capture_pcap). Call [`Server::stop_capture`] to
+    /// stop streaming and drop `writer`.
+    pub async fn capture_pcap<W>(&self, writer: W) -> Result<(), Error>
+    where
+        W: std::io::Write + Send + 'static,
+    {
+        Ok(self.started().await?.capture_pcap(writer).await?)
+    }
+
+    /// Stop a debug packet capture started by [`Server::capture_pcap`]. Go has no counterpart: its
+    /// capture runs until the process exits.
+    ///
+    /// Delegates to [`Device::stop_capture`](crate::Device::stop_capture). Idempotent: calling on
+    /// a never-started server is a no-op and does not start the server.
+    pub async fn stop_capture(&self) -> Result<(), Error> {
+        if let Some(dev) = self.device.get() {
+            dev.stop_capture().await?;
+        }
+        Ok(())
+    }
+
     // --- folded LocalClient surface (Go `LocalClient().X`); the rest live on `Device`) ---
 
     /// Node + peer status (Go `LocalClient().Status`).
@@ -1094,20 +1443,52 @@ impl Server {
     /// Tears down the loopback surface first (aborting the SOCKS5 and LocalAPI accept loops), then
     /// gracefully shuts the wrapped device down. The LocalAPI server holds only a [`Weak`] to the
     /// device, so this reclaims the sole strong reference for the graceful shutdown.
+    ///
+    /// The shutdown and the identity writer's drain share the one `timeout`. `true` means the device
+    /// shut down and the writer handled the latest identity the device published: intermediate
+    /// rotations may have been coalesced, and a write that failed was only logged. On `false` a write
+    /// still pending may finish later. The writer keeps the identity reserved until it drains
+    /// (see [`Server::start`]). Logout publishes no key, but an earlier write can still finish.
     pub async fn close(self, timeout: Option<Duration>) -> bool {
         // Abort the SOCKS5 + LocalAPI accept loops (and drop their `Weak` device refs) before
         // reclaiming the device by value.
         drop(self.loopback_rt);
-        match self.device.into_inner() {
-            None => true,
-            Some(arc) => match Arc::into_inner(arc) {
-                Some(dev) => dev.shutdown(timeout).await,
-                // A LocalAPI request raced `close` and briefly holds the last strong ref; it is
-                // released the instant that request returns, and the device tears down then — we
-                // just could not reclaim it by value for a graceful shutdown.
-                None => false,
-            },
-        }
+        let device = self.device.into_inner();
+        let shutdown = async move {
+            match device {
+                None => true,
+                Some(arc) => match Arc::into_inner(arc) {
+                    Some(dev) => dev.shutdown(timeout).await,
+                    // A LocalAPI request raced `close` and briefly holds the last strong ref; it is
+                    // released the instant that request returns, and the device tears down then — we
+                    // just could not reclaim it by value for a graceful shutdown.
+                    None => false,
+                },
+            }
+        };
+        let writer = self.key_writer.into_inner();
+        close_within(timeout, shutdown, writer.unwrap_or_else(|e| e.into_inner())).await
+    }
+}
+
+/// Run `shutdown`, then wait for the identity `writer` to drain, both within the one `timeout`
+/// measured from now. A writer is only waited for after a completed shutdown: the runner, and with
+/// it the last sender, is gone then, so the writer ends once it has handled the last unseen value.
+async fn close_within(
+    timeout: Option<Duration>,
+    shutdown: impl std::future::Future<Output = bool>,
+    writer: Option<tokio::task::JoinHandle<()>>,
+) -> bool {
+    let deadline = timeout.and_then(|t| tokio::time::Instant::now().checked_add(t));
+    let stopped = shutdown.await;
+    let Some(writer) = writer.filter(|_| stopped) else {
+        return stopped;
+    };
+    match deadline {
+        None => writer.await.is_ok(),
+        Some(at) => tokio::time::timeout_at(at, writer)
+            .await
+            .is_ok_and(|r| r.is_ok()),
     }
 }
 
@@ -1981,6 +2362,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn register_fallback_tcp_handler_fails_fast_on_bad_config() {
+        let mut s = Server::new();
+        s.control_url = Some("not a url".into());
+        let err = s
+            .register_fallback_tcp_handler(|_src, _dst| (None, false))
+            .await
+            .err()
+            .expect("bad control_url must fail lazy start");
+        assert!(matches!(err, Error::InvalidControlUrl(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn capture_pcap_fails_fast_on_bad_config() {
+        let mut s = Server::new();
+        s.control_url = Some("not a url".into());
+        let err = s
+            .capture_pcap(Vec::new())
+            .await
+            .expect_err("bad control_url must fail lazy start");
+        assert!(matches!(err, Error::InvalidControlUrl(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn stop_capture_on_never_started_server_is_noop() {
+        let mut s = Server::new();
+        s.control_url = Some("not a url".into());
+        s.stop_capture()
+            .await
+            .expect("stop_capture on a never-started server must be an idempotent no-op");
+    }
+
+    #[tokio::test]
     async fn listen_funnel_reports_a_start_failure_not_a_funnel_denial() {
         // Regression for the skeleton's lossy `.map_err(|_| FunnelError::NotAllowed)`: a node that
         // never registered must NOT be reported as lacking the "funnel"/"https" attributes. It must
@@ -2154,8 +2567,12 @@ mod tests {
         // (no fields set) must map to the matching `Config` *defaults* — the None/empty passthrough
         // direction of the §5 table — never a stale or invented value. (`ephemeral` has its own
         // Go-parity override, asserted separately in `build_config_forces_go_default_ephemeral`.)
-        let cfg = Server::new().build_config().await.unwrap();
-        assert!(cfg.requested_hostname.is_none(), "unset hostname ⇒ None");
+        let cfg = Server::new().build_config_with_env(|_| None).await.unwrap();
+        assert_eq!(
+            cfg.requested_hostname.as_deref(),
+            default_prog_name().as_deref(),
+            "unset hostname defaults to program name (Go tsnet/tsnet.go:844-872)"
+        );
         assert!(cfg.requested_tags.is_empty(), "no advertise_tags ⇒ empty");
         assert!(cfg.wireguard_listen_port.is_none(), "unset port ⇒ None");
         assert!(!cfg.run_web_client, "run_web_client defaults off");
@@ -2173,6 +2590,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn build_config_defaults_empty_hostname_to_program_name() {
+        let exe = std::env::current_exe().unwrap();
+        let expected = exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap()
+            .to_lowercase();
+        let expected = expected.strip_suffix(".exe").unwrap_or(&expected);
+
+        let cfg = Server::new().build_config().await.unwrap();
+        assert_eq!(
+            cfg.requested_hostname.as_deref(),
+            Some(expected),
+            "unset hostname must default to program name (Go tsnet/tsnet.go:844-872)"
+        );
+
+        let mut empty = Server::new();
+        empty.hostname = Some(String::new());
+        let cfg = empty.build_config().await.unwrap();
+        assert_eq!(
+            cfg.requested_hostname.as_deref(),
+            Some(expected),
+            "empty hostname must also default to program name"
+        );
+    }
+
+    #[test]
+    fn prog_name_from_exe_lowercases_and_strips_exe_suffix() {
+        let prog = |p: &str| prog_name_from_exe(std::path::Path::new(p));
+        assert_eq!(prog("/usr/local/bin/MyApp").as_deref(), Some("myapp"));
+        // Go lowercases first, then trims, so an upper-case `.EXE` goes too.
+        assert_eq!(prog("/opt/MyService.EXE").as_deref(), Some("myservice"));
+        assert_eq!(prog("/opt/tool.exe").as_deref(), Some("tool"));
+        // Only one trailing `.exe` goes, and only at the end (Go `strings.TrimSuffix`).
+        assert_eq!(prog("/opt/a.exe.exe").as_deref(), Some("a.exe"));
+        assert_eq!(prog("/opt/exe.sh").as_deref(), Some("exe.sh"));
+        // Go sends the name as is: no client-side sanitizing.
+        assert_eq!(prog("/opt/my_tool-1.2").as_deref(), Some("my_tool-1.2"));
+        // Nothing left: no hostname, so the engine uses the OS hostname as Go's backend does.
+        assert_eq!(prog("/opt/.exe"), None);
+        assert_eq!(prog(""), None);
+    }
+
+    #[tokio::test]
     async fn build_config_forces_go_default_ephemeral() {
         // Go's zero-value Server is a *persistent* node, yet a bare Config::default() is ephemeral.
         // build_config must force Go's default by always writing config.ephemeral = self.ephemeral.
@@ -2180,7 +2641,7 @@ mod tests {
             Config::default().ephemeral,
             "precondition: a bare Config defaults to ephemeral=true"
         );
-        let cfg = Server::new().build_config().await.unwrap();
+        let cfg = Server::new().build_config_with_env(|_| None).await.unwrap();
         assert!(
             !cfg.ephemeral,
             "a default tsnet::Server maps to a non-ephemeral Config (Go parity)"
@@ -2189,13 +2650,161 @@ mod tests {
         // …and an explicit opt-in is honored.
         let mut srv = Server::new();
         srv.ephemeral = true;
-        assert!(srv.build_config().await.unwrap().ephemeral);
+        assert!(srv.build_config_with_env(|_| None).await.unwrap().ephemeral);
     }
 
     #[tokio::test]
     async fn build_config_none_control_url_keeps_engine_default() {
-        let cfg = Server::new().build_config().await.unwrap();
+        let cfg = Server::new().build_config_with_env(|_| None).await.unwrap();
         assert_eq!(cfg.control_server_url, Config::default().control_server_url);
+    }
+
+    #[tokio::test]
+    async fn empty_server_auth_key_passes_resolved_env_key_to_device_boundary() {
+        let mut srv = Server::new();
+        srv.auth_key = Some(String::new());
+        let cfg = srv
+            .build_config_with_env(|k| (k == "TS_AUTHKEY").then(|| "tskey-from-env".to_owned()))
+            .await
+            .unwrap();
+        // `build_and_start` passes `device_auth_key()` to `Device::new`, which lets an explicit
+        // argument win over `config.auth_key`. Registration must get the resolved env key, not the
+        // raw `Server.auth_key` (`Some("")`).
+        assert_eq!(
+            crate::effective_device_auth_key(&cfg, srv.device_auth_key()).as_deref(),
+            Some("tskey-from-env")
+        );
+        assert_eq!(
+            crate::effective_device_auth_key(&cfg, srv.auth_key.clone()).as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn build_config_reads_go_env_fallbacks() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "tsnet::tests::build_config_reads_go_env_fallbacks_child",
+                "--nocapture",
+            ])
+            .env("TS_AUTHKEY", "tskey-from-env")
+            .env("TS_AUTH_KEY", "tskey-legacy-env")
+            .env("TS_CONTROL_URL", "https://headscale.example.com")
+            .env("TS_CLIENT_ID", "cid-env")
+            .env("TS_CLIENT_SECRET", "csecret-env")
+            .env("TS_ID_TOKEN", "idtok-env")
+            .env("TS_AUDIENCE", "aud-env")
+            .output()
+            .unwrap();
+        let report = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{report}");
+        assert!(
+            report.contains("test result: ok. 1 passed; 0 failed"),
+            "{report}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn build_config_reads_go_env_fallbacks_child() {
+        let cfg = Server::new().build_config().await.unwrap();
+        assert_eq!(cfg.auth_key.as_deref(), Some("tskey-from-env"));
+        assert_eq!(
+            cfg.control_server_url.as_str(),
+            "https://headscale.example.com/"
+        );
+        assert_eq!(cfg.client_id.as_deref(), Some("cid-env"));
+        assert_eq!(cfg.client_secret.as_deref(), Some("csecret-env"));
+        assert_eq!(cfg.id_token.as_deref(), Some("idtok-env"));
+        assert_eq!(cfg.audience.as_deref(), Some("aud-env"));
+    }
+
+    #[tokio::test]
+    async fn build_config_env_precedence_and_empty_handling() {
+        let env = |pairs: &[(&str, &str)]| {
+            let map: std::collections::HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            move |k: &str| map.get(k).cloned()
+        };
+
+        // Explicit fields beat env vars.
+        let mut srv = Server::new();
+        srv.auth_key = Some("tskey-field".into());
+        srv.control_url = Some("https://field.example.com".into());
+        srv.client_id = Some("cid-field".into());
+        srv.client_secret = Some("csecret-field".into());
+        srv.id_token = Some("idtok-field".into());
+        srv.audience = Some("aud-field".into());
+        let cfg = srv
+            .build_config_with_env(env(&[
+                ("TS_AUTHKEY", "tskey-env"),
+                ("TS_AUTH_KEY", "tskey-legacy"),
+                ("TS_CONTROL_URL", "https://env.example.com"),
+                ("TS_CLIENT_ID", "cid-env"),
+                ("TS_CLIENT_SECRET", "csecret-env"),
+                ("TS_ID_TOKEN", "idtok-env"),
+                ("TS_AUDIENCE", "aud-env"),
+            ]))
+            .await
+            .unwrap();
+        assert_eq!(cfg.auth_key.as_deref(), Some("tskey-field"));
+        assert_eq!(
+            cfg.control_server_url.as_str(),
+            "https://field.example.com/"
+        );
+        assert_eq!(cfg.client_id.as_deref(), Some("cid-field"));
+        assert_eq!(cfg.client_secret.as_deref(), Some("csecret-field"));
+        assert_eq!(cfg.id_token.as_deref(), Some("idtok-field"));
+        assert_eq!(cfg.audience.as_deref(), Some("aud-field"));
+
+        // Empty field and empty TS_AUTHKEY fall through to TS_AUTH_KEY.
+        let mut srv = Server::new();
+        srv.auth_key = Some(String::new());
+        srv.control_url = Some(String::new());
+        let cfg = srv
+            .build_config_with_env(env(&[
+                ("TS_AUTHKEY", ""),
+                ("TS_AUTH_KEY", "tskey-legacy"),
+                ("TS_CONTROL_URL", ""),
+                ("TS_CLIENT_ID", ""),
+            ]))
+            .await
+            .unwrap();
+        assert_eq!(cfg.auth_key.as_deref(), Some("tskey-legacy"));
+        assert_eq!(cfg.control_server_url, Config::default().control_server_url);
+        assert_eq!(cfg.client_id, None);
+
+        // Invalid TS_CONTROL_URL returns InvalidControlUrl.
+        let err = Server::new()
+            .build_config_with_env(env(&[("TS_CONTROL_URL", "not a url")]))
+            .await
+            .err()
+            .expect("invalid TS_CONTROL_URL must fail");
+        assert!(matches!(err, Error::InvalidControlUrl(_)), "{err:?}");
+    }
+
+    #[cfg(feature = "identity-federation")]
+    #[tokio::test]
+    async fn explicit_auth_key_ignores_ambient_ts_client_id() {
+        let mut srv = Server::new();
+        srv.auth_key = Some("tskey-auth-explicit".into());
+        let cfg = srv
+            .build_config_with_env(|k| (k == "TS_CLIENT_ID").then(|| "cid-env".to_owned()))
+            .await
+            .unwrap();
+        let auth_key = crate::effective_device_auth_key(&cfg, srv.device_auth_key());
+        let resolved = crate::resolve_auth_key(&cfg, auth_key)
+            .await
+            .expect("explicit auth key must take precedence over ambient TS_CLIENT_ID");
+        assert_eq!(resolved.as_deref(), Some("tskey-auth-explicit"));
     }
 
     #[tokio::test]
@@ -2995,5 +3604,771 @@ mod tests {
         assert_ne!(cloned.proxy_cred, cloned.local_api_cred);
         assert_ne!(cloned.address, cloned.local_api_address);
         assert!(format!("{cloned:?}").contains("local_api_cred"));
+    }
+}
+
+/// The identity a node commits when control accepts another node key, and the restart that
+/// reads it back. No network: the writer is driven by a test-owned key-state channel, as the
+/// runner drives the device's.
+#[cfg(test)]
+mod key_commit_tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::sync::watch;
+    use ts_keys::NodeKeyPair;
+
+    use super::*;
+
+    /// A store that records every write attempt. The first `fail` attempts return an error; the
+    /// first attempt blocks until `gate` is signalled, when one is set.
+    #[derive(Default)]
+    struct RecordingStore {
+        inner: MemStore,
+        /// The node public key of each attempt, in order, failed ones included.
+        attempts: Mutex<Vec<ts_keys::NodePublicKey>>,
+        fail: AtomicUsize,
+        reads: AtomicUsize,
+        /// How many writes have started, counted before the gate is waited on.
+        entered: AtomicUsize,
+        gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl StateStore for RecordingStore {
+        fn read_state(&self, id: &str) -> std::io::Result<Option<Vec<u8>>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.read_state(id)
+        }
+
+        fn write_state(&self, id: &str, value: &[u8]) -> std::io::Result<()> {
+            let state: PersistState = serde_json::from_slice(value).expect("a PersistState");
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.recv().ok();
+            }
+            self.attempts
+                .lock()
+                .unwrap()
+                .push(state.node_key.public_key());
+            if self
+                .fail
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(std::io::Error::other("the store is down"));
+            }
+            self.inner.write_state(id, value)
+        }
+    }
+
+    impl RecordingStore {
+        fn attempts(&self) -> Vec<ts_keys::NodePublicKey> {
+            self.attempts.lock().unwrap().clone()
+        }
+    }
+
+    /// Whether two keys are equal, compared as serialized. An assertion on this never prints one.
+    fn same_key<K: serde::Serialize>(a: &K, b: &K) -> bool {
+        serde_json::to_vec(a).unwrap() == serde_json::to_vec(b).unwrap()
+    }
+
+    /// `boot` with `pair` as the node key and no anchor.
+    fn rotated(boot: &PersistState, pair: &NodeKeyPair) -> PersistState {
+        let mut state = boot.clone();
+        state.node_key = pair.private.clone();
+        state
+    }
+
+    fn server_on(store: &Arc<RecordingStore>) -> Server {
+        let mut srv = Server::new();
+        let store: Arc<dyn StateStore> = store.clone();
+        srv.store = Some(store);
+        srv
+    }
+
+    fn scratch(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tsnet-rs-key-commit-{}-{label}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        dir
+    }
+
+    /// Wait until `cond` holds, or fail after 10 s.
+    async fn until(what: &str, cond: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !cond() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+
+    #[tokio::test]
+    async fn only_a_hook_that_keeps_the_loaded_keys_preserves_write_back() {
+        let store = Arc::new(RecordingStore::default());
+        for which in ["machine", "lock", "node", "acme", "unrelated"] {
+            let mut srv = server_on(&store);
+            srv.configure(move |config| {
+                let other = PersistState::default();
+                match which {
+                    "machine" => config.key_state.machine_key = other.machine_key,
+                    "lock" => config.key_state.network_lock_key = other.network_lock_key,
+                    "node" => config.key_state.node_key = other.node_key,
+                    "acme" => config.key_state.acme_account_key = Some(vec![7; 32].into()),
+                    _ => config.accept_routes = true,
+                }
+            });
+            let (_, dest) = srv.build_config_at(srv.key_dest().unwrap()).await.unwrap();
+            assert_eq!(dest.is_some(), which == "unrelated", "{which}");
+        }
+        assert_eq!(store.attempts().len(), 1, "only the creation write");
+    }
+
+    /// A boot reads the stored identity and writes nothing; an empty store gets exactly one
+    /// write, the created identity. A writer with no published change writes nothing either.
+    #[tokio::test]
+    async fn boot_writes_only_to_create_the_identity() {
+        let store = Arc::new(RecordingStore::default());
+        let srv = server_on(&store);
+        let boot = srv.build_config().await.unwrap().key_state;
+        assert_eq!(store.attempts(), [boot.node_key.public_key()], "creation");
+        srv.build_config().await.unwrap();
+        assert_eq!(
+            store.attempts().len(),
+            1,
+            "a boot on a stored identity writes nothing"
+        );
+
+        let (tx, rx) = watch::channel(boot);
+        let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
+        drop(tx);
+        writer.await.unwrap();
+        assert_eq!(store.attempts().len(), 1, "nothing was published");
+    }
+
+    /// K2 is published before the writer subscribes and the sender drops
+    /// with no further map. The writer, on a clone of the untouched receiver, still commits it,
+    /// once, and a second `build_config` on the same store boots K2.
+    #[tokio::test]
+    async fn a_rotation_published_before_the_writer_subscribed_is_committed_and_reloaded() {
+        let store = Arc::new(RecordingStore::default());
+        let srv = server_on(&store);
+        let boot = srv.build_config().await.unwrap().key_state;
+        let k2 = NodeKeyPair::new();
+
+        let (tx, untouched) = watch::channel(boot.clone());
+        tx.send_replace(rotated(&boot, &k2));
+        let writer = srv
+            .key_dest()
+            .unwrap()
+            .unwrap()
+            .spawn_writer(untouched.clone());
+        drop(tx);
+        writer.await.unwrap();
+
+        assert_eq!(store.attempts()[1..], [k2.public], "exactly one write: K2");
+        let again = server_on(&store).build_config().await.unwrap();
+        assert_eq!(again.key_state.node_key.public_key(), k2.public);
+        assert!(
+            same_key(&again.key_state.machine_key, &boot.machine_key),
+            "the machine key is the boot one"
+        );
+    }
+
+    /// The key file at the resolved path holds K2 and the boot machine key, in
+    /// the format `load_key_file` reads, with mode `0600` on Unix. A second `build_config` boots K2.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rotation_is_committed_to_the_key_file_and_reloaded() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = scratch("dir");
+        let mut srv = Server::new();
+        srv.dir = Some(dir.clone());
+        let boot = srv.build_config().await.unwrap().key_state;
+        let k2 = NodeKeyPair::new();
+
+        let (tx, rx) = watch::channel(boot.clone());
+        let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
+        tx.send_replace(rotated(&boot, &k2));
+        drop(tx);
+        writer.await.unwrap();
+
+        let path = dir.join(STATE_FILE);
+        // Before the reader, which repairs a wrongly permissive file.
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "owner-only");
+        let on_disk = crate::config::load_key_file(&path, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(on_disk.node_key.public_key(), k2.public);
+        assert!(same_key(&on_disk.machine_key, &boot.machine_key));
+        let again = srv.build_config().await.unwrap();
+        assert_eq!(again.key_state.node_key.public_key(), k2.public);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A relative `dir` resolves to one absolute file, the one the boot read and every later
+    /// write use, so a change of working directory cannot send K2 elsewhere.
+    #[test]
+    fn a_relative_dir_resolves_to_an_absolute_key_file() {
+        let mut srv = Server::new();
+        srv.dir = Some(PathBuf::from("relative-state"));
+        let Some(KeyDest::File(path, _lease)) = srv.key_dest().unwrap() else {
+            panic!("a dir gives a file destination");
+        };
+        assert!(path.is_absolute(), "{path:?}");
+        assert_eq!(
+            path,
+            std::env::current_dir()
+                .unwrap()
+                .join("relative-state")
+                .join(STATE_FILE)
+        );
+    }
+
+    /// K2 then K3 before the writer runs: only K3 is written.
+    #[tokio::test]
+    async fn only_the_latest_of_two_unseen_rotations_is_written() {
+        let store = Arc::new(RecordingStore::default());
+        let srv = server_on(&store);
+        let boot = srv.build_config().await.unwrap().key_state;
+        let (k2, k3) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let (tx, rx) = watch::channel(boot.clone());
+        tx.send_replace(rotated(&boot, &k2));
+        tx.send_replace(rotated(&boot, &k3));
+        let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
+        drop(tx);
+        writer.await.unwrap();
+        assert_eq!(store.attempts()[1..], [k3.public]);
+    }
+
+    /// A failed write is logged and nothing is committed; the next value retries. The restart
+    /// after the successful K3 write boots K3.
+    #[tokio::test]
+    async fn a_failed_write_commits_nothing_and_the_next_value_lands() {
+        let store = Arc::new(RecordingStore::default());
+        let srv = server_on(&store);
+        let boot = srv.build_config().await.unwrap().key_state;
+        let (k2, k3) = (NodeKeyPair::new(), NodeKeyPair::new());
+        store.fail.store(1, Ordering::SeqCst);
+        let (tx, rx) = watch::channel(boot.clone());
+        let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
+        tx.send_replace(rotated(&boot, &k2));
+        until("the failed K2 attempt", || store.attempts().len() == 2).await;
+        let saved = store.read_state(STATE_KEY).unwrap().unwrap();
+        let saved: PersistState = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(
+            saved.node_key.public_key(),
+            boot.node_key.public_key(),
+            "the failed write left K stored"
+        );
+
+        tx.send_replace(rotated(&boot, &k3));
+        drop(tx);
+        writer.await.unwrap();
+        assert_eq!(store.attempts()[1..], [k2.public, k3.public]);
+        let restart = server_on(&store).build_config().await.unwrap();
+        assert_eq!(restart.key_state.node_key.public_key(), k3.public);
+    }
+
+    /// The shutdown and the writer's drain share one budget, on a paused clock: 5 s, a shutdown of
+    /// 3 s, and a writer that ends 6 s after the start. It misses the deadline, though it would fit
+    /// a fresh 5 s granted after the shutdown (until 8 s). No scheduling delay can move it.
+    #[tokio::test(start_paused = true)]
+    async fn the_writer_drain_uses_what_the_shutdown_left_of_the_budget() {
+        let writer = tokio::spawn(tokio::time::sleep(Duration::from_secs(6)));
+        let shutdown = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            true
+        };
+        let budget = Some(Duration::from_secs(5));
+        assert!(!close_within(budget, shutdown, Some(writer)).await);
+    }
+
+    /// A budget too large for the clock means no deadline instead of a panic.
+    #[tokio::test]
+    async fn a_budget_that_overflows_the_clock_is_no_deadline() {
+        assert!(close_within(Some(Duration::MAX), async { true }, None).await);
+    }
+
+    /// A server with no device and a writer on `rx`, as `build_and_start` leaves one.
+    fn closing(store: &Arc<RecordingStore>, rx: watch::Receiver<PersistState>) -> Server {
+        let srv = server_on(store);
+        let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
+        *srv.key_writer.lock().unwrap() = Some(writer);
+        srv
+    }
+
+    /// Whether `close` is still pending after one poll.
+    async fn pending(close: &mut std::pin::Pin<Box<impl Future<Output = bool>>>) -> bool {
+        std::future::poll_fn(|cx| std::task::Poll::Ready(close.as_mut().poll(cx).is_pending()))
+            .await
+    }
+
+    /// K2 is blocked in the store and K3 is unseen when the runner (the sender) ends. An
+    /// unbounded `close` waits for K3 to be written and returns `true`.
+    #[tokio::test]
+    async fn close_waits_for_the_last_unseen_rotation() {
+        let store = Arc::new(RecordingStore::default());
+        let boot = server_on(&store).build_config().await.unwrap().key_state;
+        let (k2, k3) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let (release, gate) = std::sync::mpsc::channel();
+        *store.gate.lock().unwrap() = Some(gate);
+        let entered = store.entered.load(Ordering::SeqCst);
+        let (tx, rx) = watch::channel(boot.clone());
+        let srv = closing(&store, rx);
+        tx.send_replace(rotated(&boot, &k2));
+        until("K2 to reach the store", || {
+            store.entered.load(Ordering::SeqCst) > entered
+        })
+        .await;
+        tx.send_replace(rotated(&boot, &k3));
+        drop(tx);
+
+        let mut close = Box::pin(srv.close(None));
+        assert!(
+            pending(&mut close).await,
+            "close waits for the blocked write"
+        );
+        release.send(()).unwrap();
+        assert!(close.await);
+        assert_eq!(store.attempts()[1..], [k2.public, k3.public]);
+    }
+
+    /// A timed-out K2 must finish before a replacement boots and commits K3.
+    #[tokio::test]
+    async fn close_returns_false_when_the_writer_misses_the_deadline() {
+        let store = Arc::new(RecordingStore::default());
+        let boot = server_on(&store).build_config().await.unwrap().key_state;
+        let (k2, k3) = (NodeKeyPair::new(), NodeKeyPair::new());
+        let (release, gate) = std::sync::mpsc::channel();
+        *store.gate.lock().unwrap() = Some(gate);
+        let entered = store.entered.load(Ordering::SeqCst);
+        let (tx, rx) = watch::channel(boot.clone());
+        let srv = closing(&store, rx);
+        let old = srv
+            .key_writer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .abort_handle();
+        tx.send_replace(rotated(&boot, &k2));
+        until("K2 to reach the store", || {
+            store.entered.load(Ordering::SeqCst) > entered
+        })
+        .await;
+        drop(tx);
+        // An outer, real-time bound: a close that dropped the writer's deadline fails here
+        // instead of hanging the test.
+        let closed = tokio::time::timeout(
+            Duration::from_secs(10),
+            srv.close(Some(Duration::from_millis(100))),
+        )
+        .await;
+        assert_eq!(closed, Ok(false), "close returned within its budget");
+
+        // A stale boot could commit K3 before the detached writer resumes and overwrites it.
+        let mut replacement = server_on(&store);
+        replacement.control_url = Some("invalid".into()); // keep a regression offline
+        assert!(
+            matches!(replacement.start().await, Err(Error::Store(e)) if e.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        assert_eq!(store.reads.load(Ordering::SeqCst), 1, "no stale boot read");
+        server_on(&Arc::new(RecordingStore::default()))
+            .build_config()
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+        until("the detached writer", || old.is_finished()).await;
+        assert_eq!(store.attempts()[1..], [k2.public]);
+
+        replacement.control_url = None;
+        let restart = replacement.build_config().await.unwrap().key_state;
+        assert_eq!(restart.node_key.public_key(), k2.public);
+        let (tx, rx) = watch::channel(restart.clone());
+        let writer = replacement.key_dest().unwrap().unwrap().spawn_writer(rx);
+        tx.send_replace(rotated(&restart, &k3));
+        drop(tx);
+        writer.await.unwrap();
+        let saved = server_on(&store).build_config().await.unwrap().key_state;
+        assert_eq!(saved.node_key.public_key(), k3.public);
+    }
+
+    #[tokio::test]
+    async fn aborting_the_writer_does_not_release_a_blocked_store() {
+        let store = Arc::new(RecordingStore::default());
+        let srv = server_on(&store);
+        let boot = srv.build_config().await.unwrap().key_state;
+        let (release, gate) = std::sync::mpsc::channel();
+        *store.gate.lock().unwrap() = Some(gate);
+        let (tx, rx) = watch::channel(boot.clone());
+        let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
+        tx.send_replace(rotated(&boot, &NodeKeyPair::new()));
+        until("the blocked write", || {
+            store.entered.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        assert!(
+            matches!(srv.key_dest(), Err(Error::Store(e)) if e.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        release.send(()).unwrap();
+        until("the blocking write to release ownership", || {
+            srv.key_dest().is_ok()
+        })
+        .await;
+        assert_eq!(store.attempts().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelled_file_io_keeps_the_path_until_the_blocking_call_returns() {
+        let mut srv = Server::new();
+        srv.dir = Some("cancelled-io".into());
+        let Some(KeyDest::File(_, lease)) = srv.key_dest().unwrap() else {
+            panic!("expected file destination");
+        };
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let task = tokio::spawn(lease.file_io(async move {
+            tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                gate.recv().ok();
+            })
+            .await
+            .unwrap();
+            Ok(())
+        }));
+        started.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(
+            matches!(srv.key_dest(), Err(Error::Store(e)) if e.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        release.send(()).unwrap();
+        until("file I/O to release ownership", || srv.key_dest().is_ok()).await;
+    }
+
+    #[test]
+    fn dir_and_file_stores_reserve_the_same_absolute_path() {
+        let dir = PathBuf::from("shared-state");
+        let mut srv = Server::new();
+        srv.dir = Some(dir.clone());
+        let mut file = Server::new();
+        file.store = Some(Arc::new(FileStore::new(&dir)));
+        let mut exact = Server::new();
+        exact.store = Some(Arc::new(FileStore::at(
+            std::path::absolute(dir.join(STATE_FILE)).unwrap(),
+        )));
+        let owner = srv.key_dest().unwrap().unwrap();
+        for other in [&srv, &file, &exact] {
+            assert!(
+                matches!(other.key_dest(), Err(Error::Store(e)) if e.kind() == std::io::ErrorKind::WouldBlock)
+            );
+        }
+        drop(owner);
+        let _owner = file.key_dest().unwrap().unwrap();
+        assert!(
+            matches!(exact.key_dest(), Err(Error::Store(e)) if e.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    }
+
+    /// The cache the live node wrote: the self node under `self_key` and one peer.
+    async fn write_cache(dir: &std::path::Path, self_key: ts_keys::NodePublicKey) {
+        let writer = ts_control::NetmapCacheWriter::new(ts_control::NetmapCache::new(dir));
+        let frame = r#"{
+            "Node": {"ID": 1, "StableID": "self-1", "Addresses": ["100.64.0.1/32"],
+                     "Key": "SELF_KEY", "CapMap": {"cache-network-maps": null}},
+            "Peers": [{"ID": 2, "StableID": "peer-2", "Name": "peer-2.example.ts.net.",
+                       "Addresses": ["100.64.0.2/32"],
+                       "Key": "nodekey:0202020202020202020202020202020202020202020202020202020202020202"}],
+            "DERPMap": {"Regions": {"3": {"RegionID": 3, "RegionCode": "tst", "RegionName": "Test",
+                                          "Nodes": []}}}
+        }"#
+        .replace("SELF_KEY", &self_key.to_string());
+        writer
+            .fold(frame.as_bytes(), chrono::DateTime::UNIX_EPOCH)
+            .expect("an acknowledgement")
+            .installed()
+            .await;
+    }
+
+    /// Tests that start a real `Device`. The experiment opt-in is an environment variable, and
+    /// setting one in this shared test binary is unsound while other threads read the environment.
+    /// So `real_device_scenarios_run_in_their_own_process` re-runs the ignored
+    /// `real_device_scenarios` as a child whose environment is set before it starts, and nothing
+    /// here touches the parent's. The control URL is a loopback listener that accepts connections and
+    /// never answers, and the port mapper is off; the cached DERP map has no nodes, so nothing else is dialled.
+    mod real_device {
+        use super::*;
+
+        /// Printed by the child after its last scenario; the parent requires it.
+        const CHILD_DONE: &str = "real_device_scenarios: every scenario finished";
+
+        /// The environment variable naming the scratch directory the parent owns and removes.
+        const SCENARIO_DIR: &str = "TSNET_KEY_COMMIT_SCENARIO_DIR";
+
+        #[test]
+        fn real_device_scenarios_run_in_their_own_process() {
+            // Output goes to files, so a full pipe cannot stall the child, and is read back for
+            // the verdict. The child gets a deadline and is killed past it.
+            let dir = scratch("real-device-child");
+            std::fs::create_dir_all(&dir).unwrap();
+            /// Removes the directory on every path out of the test, a panic included.
+            struct Remove(PathBuf);
+            impl Drop for Remove {
+                fn drop(&mut self) {
+                    std::fs::remove_dir_all(&self.0).ok();
+                }
+            }
+            let _remove = Remove(dir.clone());
+            let file = |name| std::fs::File::create(dir.join(name)).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "tsnet::key_commit_tests::real_device::real_device_scenarios",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env("TS_RS_EXPERIMENT", "this_is_unstable_software")
+                .env("TS_DISABLE_PORTMAPPER", "1")
+                .env(SCENARIO_DIR, dir.join("scenarios"))
+                .stdout(file("stdout"))
+                .stderr(file("stderr"))
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(120);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break Some(status);
+                }
+                if std::time::Instant::now() >= deadline {
+                    child.kill().ok();
+                    child.wait().ok();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            let read = |name| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+            let (stdout, stderr) = (read("stdout"), read("stderr"));
+            let report = format!("{stdout}\n{stderr}");
+            let status = status.unwrap_or_else(|| panic!("the child ran past 120 s:\n{report}"));
+            assert!(status.success(), "{report}");
+            // Positive evidence that its one test ran its scenarios to the end: a renamed or
+            // filtered-out test would run nothing and still exit 0.
+            assert!(
+                stdout.contains("test result: ok. 1 passed; 0 failed"),
+                "{report}"
+            );
+            assert!(
+                stdout.contains(CHILD_DONE),
+                "the scenarios did not finish:\n{report}"
+            );
+        }
+
+        /// A loopback control URL whose server accepts connections and never answers, so a device
+        /// stays registering instead of failing and tearing itself down mid-test.
+        fn silent_control() -> String {
+            static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            URL.get_or_init(|| {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                std::thread::spawn(move || {
+                    let held: Vec<_> = listener.incoming().flatten().collect();
+                    drop(held);
+                });
+                url
+            })
+            .clone()
+        }
+
+        /// A server on `store` with its cache under `dir`, control silent, the port mapper off.
+        fn offline(store: &Arc<RecordingStore>, dir: &std::path::Path) -> Server {
+            let mut srv = server_on(store);
+            srv.dir = Some(dir.to_path_buf());
+            srv.control_url = Some(silent_control());
+            srv.auth_key = Some("tskey-auth-test".into());
+            srv.configure(|c| c.disable_port_mapper = true);
+            srv
+        }
+
+        /// The restart: a store holding K2 (the write committed) and a cache written under K2
+        /// boots K2 and replays its peer. A store still holding K (the K2 write failed) with the
+        /// same cache supplies no peer.
+        async fn restart_replays_a_cache_only_under_the_committed_key(dir: &std::path::Path) {
+            for committed in [true, false] {
+                let store = Arc::new(RecordingStore::default());
+                let boot = server_on(&store).build_config().await.unwrap().key_state;
+                let k2 = NodeKeyPair::new();
+                let stored = if committed {
+                    rotated(&boot, &k2)
+                } else {
+                    boot.clone()
+                };
+                store
+                    .inner
+                    .write_state(STATE_KEY, &serde_json::to_vec(&stored).unwrap())
+                    .unwrap();
+                std::fs::remove_dir_all(dir).ok();
+                write_cache(&dir.join(NETMAP_CACHE_DIR), k2.public).await;
+
+                let srv = offline(&store, dir);
+                let want = if committed {
+                    k2.public
+                } else {
+                    boot.node_key.public_key()
+                };
+                let config = srv.build_config().await.unwrap();
+                assert_eq!(
+                    config.key_state.node_key.public_key(),
+                    want,
+                    "registration key"
+                );
+                // Hold the child runtime's only blocking worker so tokio::fs cannot
+                // read the cache before we subscribe. Registration only tells us the
+                // runner queued the replay, not that the tracker processed it.
+                let (ready, occupied) = tokio::sync::oneshot::channel();
+                let (release, gate) = tokio::sync::oneshot::channel::<()>();
+                let worker = tokio::task::spawn_blocking(move || {
+                    ready.send(()).unwrap();
+                    let _ = gate.blocking_recv();
+                });
+                occupied.await.unwrap();
+                let dev = srv.device().await.expect("the device starts offline");
+                let mut peers = dev.watch_netmap().await.unwrap();
+                release.send(()).unwrap();
+                worker.await.unwrap();
+                // The tracker publishes even when a mismatched key withholds all
+                // peers. In that case route lookups wait for a live map.
+                tokio::time::timeout(Duration::from_secs(10), peers.changed())
+                    .await
+                    .expect("the tracker processed the replay")
+                    .expect("the tracker is alive");
+                assert_eq!(peers.borrow().len(), usize::from(committed));
+                if committed {
+                    let route = std::net::IpAddr::from([100, 64, 0, 2]);
+                    assert!(!dev.peers_with_route(route).await.unwrap().is_empty());
+                }
+                assert!(srv.close(Some(Duration::from_secs(10))).await);
+            }
+        }
+
+        /// A configure hook may supply its own identity. A later rotation belongs to
+        /// that identity, never to the store from which the server originally booted.
+        async fn hook_identity_does_not_get_the_store_writer(dir: &std::path::Path) {
+            let store = Arc::new(RecordingStore::default());
+            let original = server_on(&store).build_config().await.unwrap().key_state;
+            let mut srv = offline(&store, dir);
+            srv.configure(|config| {
+                config.disable_port_mapper = true;
+                config.key_state = PersistState::default();
+            });
+            srv.start().await.expect("the hook identity starts offline");
+            assert!(
+                srv.key_writer.lock().unwrap().is_none(),
+                "no writer for the substituted identity"
+            );
+            let restored = server_on(&store).build_config().await.unwrap().key_state;
+            assert!(same_key(&restored, &original));
+            assert!(srv.close(Some(Duration::from_secs(10))).await);
+        }
+
+        /// The runner owns every sender of the key-state watch, so `close` ends the writer of a
+        /// started device and returns `true` with no key published.
+        async fn close_ends_the_writer_of_a_started_device(dir: &std::path::Path) {
+            let store = Arc::new(RecordingStore::default());
+            let srv = offline(&store, dir);
+            srv.start().await.expect("the device starts offline");
+            assert!(srv.key_writer.lock().unwrap().is_some(), "a writer runs");
+            assert!(srv.close(Some(Duration::from_secs(10))).await);
+            assert_eq!(store.attempts().len(), 1, "only the creation write");
+        }
+
+        /// A device that cannot be reclaimed (a retained handle) makes `close` return `false`
+        /// without waiting for its writer, even with no timeout.
+        async fn close_does_not_wait_when_the_device_cannot_be_reclaimed(dir: &std::path::Path) {
+            let store = Arc::new(RecordingStore::default());
+            let srv = offline(&store, dir);
+            let retained = srv
+                .started()
+                .await
+                .expect("the device starts offline")
+                .clone();
+            let closed = tokio::time::timeout(Duration::from_secs(10), srv.close(None))
+                .await
+                .expect("close returned");
+            assert!(!closed);
+            drop(retained);
+        }
+
+        /// Change the working directory only in this isolated child. A relative FileStore
+        /// must commit a rotation to the file it read at boot, even after a directory change.
+        async fn relative_file_store_keeps_its_boot_path(dir: &std::path::Path) {
+            let original = std::env::current_dir().unwrap();
+            let later = dir.join("later");
+            std::fs::create_dir_all(&later).unwrap();
+            std::env::set_current_dir(dir).unwrap();
+            let root = std::env::current_dir().unwrap();
+            let mut srv = Server::new();
+            srv.dir = Some(PathBuf::from("profile"));
+            let dest = srv.key_dest().unwrap();
+            std::env::set_current_dir(&later).unwrap();
+            let (cfg, _) = srv.build_config_at(dest).await.unwrap();
+            assert_eq!(
+                cfg.netmap_cache_dir,
+                Some(root.join("profile").join(NETMAP_CACHE_DIR))
+            );
+            assert!(root.join("profile").join(STATE_FILE).exists());
+            std::env::set_current_dir(&root).unwrap();
+
+            srv.store = Some(Arc::new(FileStore::new("state")));
+            srv.dir = Some(PathBuf::from("separate"));
+            let cfg = srv.build_config().await.unwrap();
+            assert_eq!(
+                cfg.netmap_cache_dir,
+                Some(root.join("separate").join(NETMAP_CACHE_DIR))
+            );
+            let boot = cfg.key_state;
+            let (tx, rx) = watch::channel(boot.clone());
+            let writer = srv.key_dest().unwrap().unwrap().spawn_writer(rx);
+            std::env::set_current_dir(&later).unwrap();
+            let k2 = NodeKeyPair::new();
+            tx.send_replace(rotated(&boot, &k2));
+            drop(tx);
+            writer.await.unwrap();
+            std::env::set_current_dir(original).unwrap();
+
+            assert!(!later.join("state").join(STATE_FILE).exists());
+            let mut restart = Server::new();
+            restart.store = Some(Arc::new(FileStore::new(dir.join("state"))));
+            let reloaded = restart.build_config().await.unwrap().key_state;
+            assert_eq!(reloaded.node_key.public_key(), k2.public);
+        }
+
+        #[test]
+        #[ignore = "run by its parent, in a process with the experiment opt-in"]
+        fn real_device_scenarios() {
+            let dir = PathBuf::from(std::env::var_os(SCENARIO_DIR).expect("run by its parent"));
+            tokio::runtime::Builder::new_multi_thread()
+                .max_blocking_threads(1)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    relative_file_store_keeps_its_boot_path(&dir).await;
+                    restart_replays_a_cache_only_under_the_committed_key(&dir).await;
+                    hook_identity_does_not_get_the_store_writer(&dir).await;
+                    close_ends_the_writer_of_a_started_device(&dir).await;
+                    close_does_not_wait_when_the_device_cannot_be_reclaimed(&dir).await;
+                });
+            println!("{CHILD_DONE}");
+        }
     }
 }

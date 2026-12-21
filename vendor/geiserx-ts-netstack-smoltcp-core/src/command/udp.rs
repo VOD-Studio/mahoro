@@ -17,9 +17,19 @@ pub enum Command {
     Bind {
         /// The endpoint to bind to.
         ///
-        /// The port on this endpoint may not be unspecified.
+        /// Port zero requests an available port, returned in [`Response::Bound`].
         endpoint: SocketAddr,
     },
+
+    /// Internal form of an async bind until the requester takes its reply.
+    #[doc(hidden)]
+    BindPending {
+        endpoint: SocketAddr,
+        state: BindState,
+    },
+    /// Wake the stack after an async bind was cancelled.
+    #[doc(hidden)]
+    ReapCancelled,
 
     /// Send a message to the given endpoint.
     Send {
@@ -56,7 +66,10 @@ pub enum Command {
 impl Debug for Command {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Bind { endpoint } => f.debug_struct("Bind").field("endpoint", endpoint).finish(),
+            Self::ReapCancelled => f.write_str("ReapCancelled"),
+            Self::Bind { endpoint } | Self::BindPending { endpoint, .. } => {
+                f.debug_struct("Bind").field("endpoint", endpoint).finish()
+            }
             Self::Send {
                 endpoint,
                 local,
@@ -78,6 +91,9 @@ impl From<Command> for command::Command {
         command::Command::Udp(value)
     }
 }
+
+#[doc(hidden)]
+pub use super::request::ReplyState as BindState;
 
 /// UDP response messages.
 pub enum Response {

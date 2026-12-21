@@ -7,12 +7,14 @@
 //! ([`DnsView::subdomain_host_for`]). For names it is *not* authoritative for, it brings tsnet-style
 //! split-DNS and recursive resolution:
 //!
+//! - Non-PTR queries below `.onion` get a local NXDOMAIN before any record or route lookup.
 //! - **Split DNS** ([`DnsConfig::routes`]): the longest matching suffix route forwards the query
 //!   to one of that route's upstream resolvers. A route with an **empty** upstream list is a
 //!   negative route — names under it are `NXDOMAIN` (Go keeps them on the built-in resolver; for
 //!   us that means fail-closed unless an overlay/extra record matched first).
 //! - **Recursive** ([`DnsConfig::fallback_resolvers`] / [`DnsConfig::resolvers`]): names matching
-//!   no route are forwarded to the fallback resolvers, else the global resolvers.
+//!   no route are forwarded to the fallback resolvers, else the global resolvers, else the active
+//!   exit node's DoH proxy.
 //! - **Fail closed**: if no route and no resolver is configured, an unknown name is `NXDOMAIN`.
 //! - **A refusing upstream does not end a forward**: a `REFUSED` or `SERVFAIL` from one upstream is
 //!   a *soft* error — the next upstream on the route (or in the fallback list) is tried. A refusal
@@ -85,7 +87,10 @@ use tokio::{
     time::timeout,
 };
 use ts_control::{DnsConfig, DnsResolver, Node};
-use ts_dns_wire::{Name, QType, RData, Rcode, SoaZone, decode_query, encode_response};
+use ts_dns_wire::{
+    Name, QType, Question, RData, Rcode, SoaZone, decode_query, encode_response_with_query_flags,
+    same_question,
+};
 
 use crate::{
     Error,
@@ -355,6 +360,12 @@ impl DnsView {
         if !self.cfg.resolvers.is_empty() {
             return Upstreams::Recursive(&self.cfg.resolvers);
         }
+        // An active exit node that proxies DNS is itself the default resolver when nothing else
+        // is configured (Go v1.106.0 ipn/ipnlocal/node_backend.go:1674-1690 adds its DoH URL to
+        // `DefaultResolvers`). `recursive_plan` delegates the empty list to it.
+        if self.exit_doh.is_some() {
+            return Upstreams::Recursive(&[]);
+        }
         Upstreams::None
     }
 
@@ -558,27 +569,52 @@ fn soa_serial() -> u32 {
 /// reads no state but `view` and the wall clock (the SOA SERIAL of a negative answer, which nothing
 /// consumes — see [`soa_serial`]). It never panics and fails closed: an unknown, unroutable, or
 /// tailnet-suffix name resolves to NXDOMAIN rather than leaking to an upstream resolver.
+/// Build a 12-byte FORMERR header (no question section) echoing `id` and `query_flags` as Go
+/// v1.106.0 `net/dns/resolver/tsdns.go:1233-1275,1488-1510` (`marshalResponse` with `Question.Type
+/// == 0` and `RCode == RCodeFormatError`) does.
+fn encode_formerr_header(query_flags: u16, id: u16) -> Vec<u8> {
+    let empty_q = Question {
+        name: Name(Vec::new()),
+        qtype: QType::Other(0),
+        qclass: 0,
+    };
+    encode_response_with_query_flags(query_flags, id, &empty_q, Rcode::FormErr, &[], None)
+}
+
 pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
-    // Malformed / non-query input is dropped: we never answer something we can't parse.
-    let query = decode_query(buf).ok()?;
+    // Shorter than a 12-byte DNS header: no header ID or flags to echo, so drop silently.
+    if buf.len() < DNS_HEADER_LEN {
+        return None;
+    }
+    let id = u16::from_be_bytes([buf[0], buf[1]]);
+    let query_flags = u16::from_be_bytes([buf[2], buf[3]]);
+    // Any packet with a 12-byte header whose question fails to parse (QR=1, QDCOUNT=0, truncated
+    // question, bad name/pointer) gets a 12-byte FORMERR echoing the header ID and flags with no
+    // question section, matching Go v1.106.0 net/dns/resolver/tsdns.go:1050-1063,1233-1275,1488-1501.
+    let Ok(query) = decode_query(buf) else {
+        return Some(Decision::Reply(encode_formerr_header(query_flags, id)));
+    };
     let q = &query.question;
-    let id = query.id;
-    // Echo the query's RD bit (and set RA when set) on the response — Go derives the response header
-    // from the query header.
-    let rd = query.recursion_desired;
 
     let reply = |rcode, answers: &[RData]| {
-        Decision::Reply(encode_response(id, q, rd, rcode, answers, None))
+        Decision::Reply(encode_response_with_query_flags(
+            query_flags,
+            id,
+            q,
+            rcode,
+            answers,
+            None,
+        ))
     };
     // A negative answer (NXDOMAIN, or NODATA) for a name inside a zone we serve carries that zone's
     // SOA in the authority section, which bounds how long a downstream resolver may cache the
     // nonexistence (RFC 2308). `soa_for` returns `None` when we are not authoritative for the name,
     // in which case this is exactly `reply`.
     let reply_negative = |rcode, canon: &str| {
-        Decision::Reply(encode_response(
+        Decision::Reply(encode_response_with_query_flags(
+            query_flags,
             id,
             q,
-            rd,
             rcode,
             &[],
             soa_for(view, &q.name, canon).as_ref(),
@@ -594,7 +630,22 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
         return Some(reply(Rcode::Refused, &[]));
     }
 
+    // A literal dot inside a wire label is not a suffix boundary. Before joining labels,
+    // follow x/net v0.62.0 dns/dnsmessage/message.go:2072-2078 and Go v1.106.0
+    // net/dns/resolver/tsdns.go:1233-1239,1252-1262,1487-1500. The question failed
+    // to parse, so FORMERR has no question section and never goes upstream.
+    if q.name.0.iter().any(|label| label.contains('.')) {
+        return Some(Decision::Reply(encode_formerr_header(query_flags, id)));
+    }
+
     let canon = q.name.to_canon();
+
+    // Go v1.106.0 net/dns/resolver/tsdns.go:1513-1520 handles PTR separately. For every
+    // other type, resolveLocal rejects .onion before looking up hosts (lines 757-761,
+    // RFC 7686). The leading dot excludes bare "onion" (util/dnsname/dnsname.go:207-213).
+    if canon.ends_with(".onion") && !matches!(q.qtype, QType::Ptr) {
+        return Some(reply_negative(Rcode::NxDomain, &canon));
+    }
 
     // We only serve the internet (IN) class authoritatively. A non-IN class (CHAOS, HESIOD, the
     // ANY/255 class, ...) is NOT refused outright: Go's local resolver does no class check and
@@ -603,14 +654,14 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
     // diagnostic or a `qclass=ANY` probe reaches upstream instead of getting REFUSED.
     const CLASS_IN: u16 = 1;
     if q.qclass != CLASS_IN {
-        return Some(forward_or_nodata(view, &canon, buf, id, q, rd));
+        return Some(forward_or_nodata(view, &canon, buf, id, q, query_flags));
     }
 
     Some(match &q.qtype {
         QType::A => match view.resolve_addr(&canon, true) {
             Some(IpAddr::V4(v4)) => reply(Rcode::NoError, &[RData::A(v4.octets())]),
             // No overlay/extra-record answer: try split-DNS / recursive upstreams.
-            _ => forward_or_nxdomain(view, &canon, buf, id, q, rd),
+            _ => forward_or_nxdomain(view, &canon, buf, id, q, query_flags),
         },
         QType::Aaaa => match view.resolve_addr(&canon, false) {
             // A tailnet/overlay/self (or extra-record) AAAA match. Gate on IPv6: with IPv6 OFF
@@ -628,8 +679,14 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
             Some(IpAddr::V6(_)) => reply_negative(Rcode::NoError, &canon),
             // No overlay/extra-record answer: split-DNS / recursive upstreams (off-tailnet names);
             // tailnet names fail closed to NXDOMAIN inside `forward_or_nxdomain`.
-            _ => forward_or_nxdomain(view, &canon, buf, id, q, rd),
+            _ => forward_or_nxdomain(view, &canon, buf, id, q, query_flags),
         },
+        QType::Ptr if has_rdns_bonjour_prefix(&canon) => {
+            // Go v1.106.0 net/dns/resolver/tsdns.go:1447-1450 delegates Bonjour PTR queries out
+            // of `respondReverse` to `forwarder.forward`, which answers them locally with
+            // NXDOMAIN (`forwarder.go:1370-1382`).
+            Decision::Reply(nxdomain_for_query(buf, id, q))
+        }
         QType::Ptr => match q.name.ptr_to_ipv4() {
             Some(octets) => {
                 let v4: Ipv4Addr = octets.into();
@@ -645,7 +702,7 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
                     // closed to NXDOMAIN rather than leaking the probed tailnet IP upstream. Only
                     // genuinely off-tailnet reverse queries are forwarded.
                     None if is_tailnet_cgnat(v4) => reply_negative(Rcode::NxDomain, &canon),
-                    None => forward_or_nxdomain(view, &canon, buf, id, q, rd),
+                    None => forward_or_nxdomain(view, &canon, buf, id, q, query_flags),
                 }
             }
             // Anti-leak / IPv4-only-tailnet: an IPv6 reverse (`ip6.arpa`) PTR must never be
@@ -654,7 +711,7 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
             // this blanket refusal is anti-leak, not a claim to serve `ip6.arpa` (see
             // [`authoritative_zone_for`]).
             None if is_ip6_arpa(&canon) => reply(Rcode::NxDomain, &[]),
-            None => forward_or_nxdomain(view, &canon, buf, id, q, rd),
+            None => forward_or_nxdomain(view, &canon, buf, id, q, query_flags),
         },
         // Anything else (TXT, SRV, MX, HTTPS/SVCB, CNAME, ...): we hold no authoritative record of
         // that type, so — like Go's resolver — forward it to upstream for an off-tailnet name and
@@ -662,7 +719,7 @@ pub(crate) fn decide(view: &DnsView, buf: &[u8]) -> Option<Decision> {
         // REFUSED as "this server won't serve me" and abandons the resolver, which would break
         // ordinary client lookups (notably HTTPS/SVCB type 65, issued routinely by browsers for
         // HTTP/3 + ECH) for the same off-tailnet names whose A/AAAA already forward.
-        QType::Other(_) => forward_or_nodata(view, &canon, buf, id, q, rd),
+        QType::Other(_) => forward_or_nodata(view, &canon, buf, id, q, query_flags),
     })
 }
 
@@ -690,17 +747,17 @@ fn forward_or_nxdomain(
     buf: &[u8],
     id: u16,
     q: &ts_dns_wire::Question,
-    rd: bool,
+    query_flags: u16,
 ) -> Decision {
     // NXDOMAIN for authoritative-absent names; SERVFAIL for an off-tailnet name we can't forward.
     // An authoritative NXDOMAIN carries the zone's SOA so a downstream cache bounds how long it
     // remembers the nonexistence (RFC 2308); a SERVFAIL never does — it asserts nothing to cache,
     // and we are not authoritative for the name we failed to forward.
     let nxdomain = |canon: &str| {
-        encode_response(
+        encode_response_with_query_flags(
+            query_flags,
             id,
             q,
-            rd,
             Rcode::NxDomain,
             &[],
             soa_for(view, &q.name, canon).as_ref(),
@@ -712,7 +769,18 @@ fn forward_or_nxdomain(
         return Decision::Reply(nxdomain(canon));
     }
 
-    let (resolvers, recursive) = match view.route_for(canon) {
+    let route = view.route_for(canon);
+
+    // Go v1.106.0 net/dns/resolver/forwarder.go:1366-1382: the forwarder answers a Bonjour browse
+    // query with NXDOMAIN before it looks for an upstream, so the name never leaves the node, not
+    // even to an exit node's DoH proxy. A name under a negative route is the exception: Go's
+    // `resolveLocal` answers a name under a local domain itself (tsdns.go:803-810, the
+    // authoritative NXDOMAIN with SOA below), so it never reaches the forwarder.
+    if has_rdns_bonjour_prefix(canon) && !matches!(route, Upstreams::Block) {
+        return Decision::Reply(nxdomain_for_query(buf, id, q));
+    }
+
+    let (resolvers, recursive) = match route {
         Upstreams::Route(resolvers) => (resolvers, false),
         Upstreams::Recursive(resolvers) => (resolvers, true),
         // A negative split-DNS route is authoritative-absent (Go answers it from Hosts): NXDOMAIN.
@@ -729,7 +797,9 @@ fn forward_or_nxdomain(
         // Anti-leak / IPv6-off: only forward over IPv4 upstreams; never open a v6 socket.
         .filter(SocketAddr::is_ipv4)
         .collect();
-    if upstreams.is_empty() {
+    // A recursive forward with an active exit-node DoH proxy needs no local upstream:
+    // `recursive_plan` delegates it to the exit node.
+    if upstreams.is_empty() && !(recursive && view.exit_doh.is_some()) {
         // We had a route but every resolver was filtered out (IPv6-only): we cannot forward this
         // off-tailnet name, so soft-fail rather than assert non-existence.
         Decision::Reply(servfail)
@@ -758,12 +828,49 @@ fn forward_or_nxdomain(
 /// `dnsmessage.Header` has no field to carry it. The question is echoed and nothing else is added
 /// — no OPT record, as in Go.
 fn servfail_for_query(buf: &[u8], id: u16, q: &ts_dns_wire::Question) -> Vec<u8> {
-    let mut resp = encode_response(id, q, false, Rcode::ServFail, &[], None);
+    // Go's forwarder always writes the question back (forwarder.go `servfailResponse`), even for
+    // QTYPE 0, where the local resolver's error reply omits it. So start from the query encoding,
+    // which always carries the question, and set the response flags below.
+    let mut resp = ts_dns_wire::encode_query(id, &q.name, &q.qtype, q.qclass);
     if let ([_, _, hi, lo, ..], [_, _, query_hi, query_lo, ..]) = (resp.as_mut_slice(), buf) {
         // QR | opcode (0x78) | AA | TC and RD (0x03) as sent.
         *hi = 0x80 | (query_hi & 0x78) | 0x04 | (query_hi & 0x03);
         // RA (0x80), AD (0x20) and CD (0x10) as sent; Z (0x40) dropped; RCODE = SERVFAIL.
         *lo = (query_lo & 0xB0) | RCODE_SERVFAIL;
+    }
+    resp
+}
+
+/// Whether `canon` (lowercased, no trailing dot) carries one of the five RFC 6763 Bonjour
+/// service-discovery prefixes (`b`, `db`, `r`, `dr`, `lb` followed by `._dns-sd._udp.`).
+///
+/// Matches Go v1.106.0 `net/dns/resolver/tsdns.go:1324-1347` (`hasRDNSBonjourPrefix`).
+fn has_rdns_bonjour_prefix(canon: &str) -> bool {
+    let Some((base, rest)) = canon.split_once('.') else {
+        return false;
+    };
+    if !matches!(base, "b" | "db" | "r" | "dr" | "lb") {
+        return false;
+    }
+    rest == "_dns-sd._udp" || rest.starts_with("_dns-sd._udp.")
+}
+
+/// The NXDOMAIN the forwarder synthesizes for Bonjour browse queries (`_dns-sd._udp.*`).
+///
+/// Go v1.106.0 `net/dns/resolver/forwarder.go:1631-1652` (`nxDomainResponse`) builds it from the
+/// query's parsed header: ID, opcode, AA, TC, RD, AD and CD stay as the client sent them, QR is
+/// set, RA mirrors RD, Z is cleared (no `dnsmessage.Header` field), RCODE is NXDOMAIN (3), and
+/// the question is echoed with no answers or SOA (`TestNXDOMAINIncludesQuestion`,
+/// `forwarder_test.go:2165-2203`).
+fn nxdomain_for_query(buf: &[u8], id: u16, q: &ts_dns_wire::Question) -> Vec<u8> {
+    const RCODE_NXDOMAIN: u8 = 3;
+    let mut resp = ts_dns_wire::encode_query(id, &q.name, &q.qtype, q.qclass);
+    if let ([_, _, hi, lo, ..], [_, _, query_hi, query_lo, ..]) = (resp.as_mut_slice(), buf) {
+        // QR | opcode (0x78) | AA, TC and RD (0x07) as sent.
+        *hi = 0x80 | (query_hi & 0x7F);
+        // RA mirrors RD; AD (0x20) and CD (0x10) as sent; Z (0x40) dropped; RCODE = NXDOMAIN.
+        let ra = if query_hi & 0x01 != 0 { 0x80 } else { 0 };
+        *lo = ra | (query_lo & 0x30) | RCODE_NXDOMAIN;
     }
     resp
 }
@@ -799,7 +906,7 @@ fn forward_or_nodata(
     buf: &[u8],
     id: u16,
     q: &ts_dns_wire::Question,
-    rd: bool,
+    query_flags: u16,
 ) -> Decision {
     // Authoritative tailnet name. For most unsupported types we answer NODATA (empty NOERROR) — the
     // name exists, we just hold no record of that type. But a small set of types Go's resolver
@@ -817,7 +924,14 @@ fn forward_or_nodata(
         };
         // No SOA. Go sets `SOAZone` on a no-data answer only for an A/AAAA/ALL question; a TXT or
         // SRV miss on a name we serve — and the NOTIMP types — go back bare, as they do upstream.
-        return Decision::Reply(encode_response(id, q, rd, rcode, &[], None));
+        return Decision::Reply(encode_response_with_query_flags(
+            query_flags,
+            id,
+            q,
+            rcode,
+            &[],
+            None,
+        ));
     }
     // Anti-leak parity with the `QType::Ptr` arm: a reverse query for a tailnet CGNAT IPv4
     // (100.64.0.0/10) or ANY `ip6.arpa` name must NEVER egress to an upstream resolver, regardless
@@ -827,17 +941,24 @@ fn forward_or_nodata(
     // the forward path below. Fail closed to NXDOMAIN, matching the PTR arm's disposition.
     if is_ip6_arpa(canon) {
         // No SOA: see the matching guard in [`decide`]'s PTR arm.
-        return Decision::Reply(encode_response(id, q, rd, Rcode::NxDomain, &[], None));
+        return Decision::Reply(encode_response_with_query_flags(
+            query_flags,
+            id,
+            q,
+            Rcode::NxDomain,
+            &[],
+            None,
+        ));
     }
     if let Some(octets) = q.name.ptr_to_ipv4()
         && is_tailnet_cgnat(octets.into())
     {
         // Authoritative for the CGNAT reverse zone, so this NXDOMAIN carries its SOA — same
         // disposition as the PTR arm, whatever the qtype or class that got us here.
-        return Decision::Reply(encode_response(
+        return Decision::Reply(encode_response_with_query_flags(
+            query_flags,
             id,
             q,
-            rd,
             Rcode::NxDomain,
             &[],
             soa_for(view, &q.name, canon).as_ref(),
@@ -847,7 +968,7 @@ fn forward_or_nodata(
     // non-tailnet names and soft-fails (SERVFAIL) when no upstream is configured/routable; reuse it
     // (the tailnet branch above is already handled, so its tailnet→NXDOMAIN and negative-route paths
     // are unreachable here — this only exercises its off-tailnet forward / SERVFAIL dispositions).
-    forward_or_nxdomain(view, canon, buf, id, q, rd)
+    forward_or_nxdomain(view, canon, buf, id, q, query_flags)
 }
 
 /// Client-side plan for a *recursive* forward: keep resolving over local UDP upstreams, or delegate
@@ -1014,9 +1135,9 @@ const OPT_FIXED_BYTES: usize = 11;
 /// It runs on every path that returns an answer to a client, exactly as upstream does: the UDP and
 /// DoH forwards (via [`cap_response`] / `forward_doh`, Go's `forwarder.send`) **and** the answers
 /// this node builds itself (Go calls it in `Resolver.Query` right after `respond` succeeds). The
-/// local path is not exempt: `ts_dns_wire` caps an authoritative response at 512 bytes, which only
-/// bounds it below a *default* client limit — a client that advertised less than that can still be
-/// overflowed by an answer we composed.
+/// local path is not exempt: like Go's `marshalResponse`, [`decide`] does not cap the answers it
+/// builds at 512 bytes, so a long name with a long zone's SOA, or a client that advertised a smaller
+/// buffer, is told to retry over TCP here.
 pub(crate) fn check_response_size_and_set_tc(
     query: &[u8],
     mut resp: Vec<u8>,
@@ -1051,9 +1172,13 @@ pub(crate) fn truncated_response(resp: &[u8]) -> Vec<u8> {
     out[..header_len].copy_from_slice(&resp[..header_len]);
     out[2] |= 0x02;
     out[4..12].fill(0);
-    if let Some(question) = question_range(resp) {
+    // Decode the question (following compression pointers safely) and re-encode it uncompressed so
+    // any pointer into the stripped answer/additional sections cannot dangle in the truncated copy.
+    if let Some(question) = ts_dns_wire::decode_first_question(resp) {
         out[4..6].copy_from_slice(&1u16.to_be_bytes());
-        out.extend_from_slice(&resp[question]);
+        let encoded =
+            ts_dns_wire::encode_query(0, &question.name, &question.qtype, question.qclass);
+        out.extend_from_slice(&encoded[DNS_HEADER_LEN..]);
     }
     out
 }
@@ -1117,38 +1242,9 @@ fn find_opt_record(packet: &[u8]) -> Option<u16> {
 /// The byte length of a fixed DNS header.
 const DNS_HEADER_LEN: usize = 12;
 
-/// Return the byte range of the first question section (QNAME + QTYPE + QCLASS) within `msg`,
-/// starting just after the 12-byte header. Returns [`None`] if the name is malformed, uses a
-/// compression pointer (illegal in a question), or runs past the buffer. Used to byte-compare a
-/// forwarded query's question against the upstream response's question.
-fn question_range(msg: &[u8]) -> Option<std::ops::Range<usize>> {
-    let mut off = DNS_HEADER_LEN;
-    // Walk the QNAME label sequence to the terminating root label (0x00).
-    loop {
-        let len = *msg.get(off)? as usize;
-        // A compression pointer (top two bits set) is not valid in a question section.
-        if len & 0xC0 != 0 {
-            return None;
-        }
-        off += 1;
-        if len == 0 {
-            break; // root label: QNAME complete.
-        }
-        off = off.checked_add(len)?;
-        if off > msg.len() {
-            return None;
-        }
-    }
-    // QTYPE (2) + QCLASS (2) follow the name.
-    let end = off.checked_add(4)?;
-    if end > msg.len() {
-        return None;
-    }
-    Some(DNS_HEADER_LEN..end)
-}
-
 /// Whether `resp` is a plausible DNS response to `query`: same 16-bit transaction id, the QR
-/// (response) bit set, and a byte-identical question section (QNAME + QTYPE + QCLASS). Both buffers
+/// (response) bit set, and the same first question (QNAME without regard to ASCII case, QTYPE and
+/// QCLASS, compared after decoding, so a compressed question matches). Both buffers
 /// carry the DNS header in the first 12 bytes (id at [0..2], flags at [2..4], QR is the high bit of
 /// byte 2). Used to reject off-path/forged datagrams before relaying them back to the stub resolver
 /// as authoritative: matching only the id + QR lets an injector that guesses the id swap in an
@@ -1162,12 +1258,9 @@ fn response_matches_query(query: &[u8], resp: &[u8]) -> bool {
     if !id_matches || !is_response {
         return false;
     }
-    // The response must echo the exact question we asked. Parse both question sections and compare
-    // their bytes; a parse failure on either side is treated as a non-match (fail closed).
-    match (question_range(query), question_range(resp)) {
-        (Some(q), Some(r)) => query[q] == resp[r],
-        _ => false,
-    }
+    // The response must echo the question we asked. Both questions are decoded (pointers followed)
+    // and compared; a decode failure on either side is a non-match (fail closed).
+    same_question(query, resp)
 }
 
 /// SERVFAIL (RCODE 2): the upstream could not process the query. A *soft* error to a forwarder — the
@@ -1903,8 +1996,10 @@ async fn serve(
             Some(Decision::Reply(resp)) => {
                 // Upstream runs the same size check on a locally-composed answer as on a forwarded
                 // one (Go `Resolver.Query` calls `checkResponseSizeAndSetTC` right after `respond`).
-                // An authoritative answer is capped at 512 bytes, but a client that advertised less
-                // than that is still owed the `TC` bit.
+                // A local answer is not capped (Go `marshalResponse`), so one larger than the
+                // client's limit goes out whole with `TC` set, as Go sends it. It stays below
+                // the overlay MTU: one question plus one answer or one SOA, names <= 255 bytes, so
+                // at most about 1,070 bytes.
                 let resp = check_response_size_and_set_tc(&buf, resp, ClientTransport::Udp);
                 if let Err(e) = socket.send_to(src, &resp).await {
                     tracing::warn!(error = %e, %src, "magic dns response send failed");
@@ -2035,16 +2130,23 @@ pub struct DnsQueryResult {
 }
 
 impl kameo::Actor for MagicDnsActor {
-    type Args = (Env, Channel, crate::packetfilter::LiveFilterRx);
+    type Args = (
+        Env,
+        Channel,
+        crate::packetfilter::LiveFilterRx,
+        watch::Receiver<crate::packetfilter::CapGrants>,
+    );
     type Error = Error;
 
     /// `filter_rx` is the live compiled packet filter for the peerAPI DoH source gate
-    /// (`peerapi_doh::dns_source_allowed`, Go `isPeerAPIDNSAllowed`), handed in from
-    /// `Runtime::spawn` rather than subscribed to here. It is deliberately not part of [`DnsView`]:
-    /// it is not DNS data and it updates on its own cadence (a netmap can carry a new filter without
-    /// a new DNS config, and the other way round).
+    /// (`peerapi_doh::dns_source_allowed`, Go `isPeerAPIDNSAllowed`), and `cap_grants_rx` is the
+    /// live retained application-rule peer-capability grants for the peerAPI handler gates
+    /// (`peerapi::gate_taildrop`, `peerapi::gate_ingress`, Go `nodeBackend.PeerCaps`), handed in
+    /// from `Runtime::spawn` rather than subscribed to here. Neither is part of [`DnsView`]: they
+    /// are not DNS data and update on their own cadence (a netmap can carry a new filter without a
+    /// new DNS config, and the other way round).
     async fn on_start(
-        (env, channel, filter_rx): Self::Args,
+        (env, channel, filter_rx, cap_grants_rx): Self::Args,
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
@@ -2083,21 +2185,38 @@ impl kameo::Actor for MagicDnsActor {
         // `forward_exit_egress`, see `peerapi_doh`) and `/v0/put/<name>` to the Taildrop receive
         // handler when a store is configured (access-gated, fail-closed, see `peerapi`).
         if let Some(port) = env.peerapi_port {
-            let channel = channel.clone();
-            let view_rx = view_rx.clone();
-            let forward_exit_egress = env.forward_exit_egress;
-            let taildrop = env.taildrop_store.clone();
-            let funnel_ingress = env.funnel_ingress.clone();
-            joinset.spawn(crate::peerapi::serve(
-                channel,
-                port,
+            // Runtime::spawn awaits this actor before spawning control. Keep the bind inside
+            // that barrier so a failed listen cannot leave a dead service in Hostinfo.
+            let listener = crate::peerapi::bind(&channel, port).await.map_err(|e| {
+                tracing::error!(error = %e, port, "peerapi: overlay TCP listen failed");
+                Error {
+                    kind: crate::ErrorKind::ReplyErr,
+                    target_actor: Some((&slf).into()),
+                    message_ty: None,
+                }
+            })?;
+            let server = crate::peerapi::serve(
+                channel.clone(),
+                listener,
                 view_rx,
                 filter_rx,
-                forward_exit_egress,
+                cap_grants_rx,
+                env.forward_exit_egress,
                 env.exit_host_resolver(),
-                taildrop,
-                funnel_ingress,
-            ));
+                env.taildrop_store.clone(),
+                env.funnel_ingress.clone(),
+            );
+            // A terminal accept error must also reach the runtime's supervisor.
+            let actor = slf.downgrade();
+            let shutdown = env.shutdown.clone();
+            joinset.spawn(async move {
+                server.await;
+                if !*shutdown.borrow()
+                    && let Some(actor) = actor.upgrade()
+                {
+                    actor.kill();
+                }
+            });
         }
 
         Ok(Self {
@@ -2669,11 +2788,18 @@ mod tests {
     }
 
     #[test]
-    fn malformed_query_is_dropped() {
-        // A response (QR bit set) is not a query; we drop it (no answer).
+    fn malformed_query_with_header_answers_formerr_and_short_packet_is_dropped() {
+        // A response (QR bit set) has a 12-byte header: Go v1.106.0 tsdns.go:1058-1060,1488-1501
+        // answers FORMERR echoing the header ID with no question section.
         let mut buf = build_query(0x1, &["host"], 1, 1);
         buf[2] = 0x80; // set QR bit
-        assert!(answer(&view_with_peer(), &buf).is_none());
+        let resp = answer(&view_with_peer(), &buf).expect("FORMERR");
+        assert_eq!(resp.len(), 12);
+        assert_eq!(parse_header(&resp), (0x1, 1, 0));
+        assert_eq!(u16::from_be_bytes([resp[4], resp[5]]), 0, "QDCOUNT=0");
+
+        // Shorter than a 12-byte DNS header: no header to echo, so dropped.
+        assert!(answer(&view_with_peer(), &[0x00, 0x01]).is_none());
     }
 
     #[test]
@@ -2920,8 +3046,8 @@ mod tests {
 
     #[test]
     fn extra_record_matches_query_case_insensitively() {
-        // The query name is canonicalized (lowercased) at decode time, so a mixed-case query
-        // matches a lowercase extra record.
+        // Name::to_canon lowercases the lookup key. The question and answer owner
+        // keep the original spelling (Go net/dns/resolver/tsdns.go:1258-1293,1503).
         let mut view = view_with_peer();
         view.cfg.extra_records = vec![ts_control::ExtraRecord {
             name: "static.user.ts.net".to_string(),
@@ -2933,6 +3059,9 @@ mod tests {
         let (_, rcode, ancount) = parse_header(&resp);
         assert_eq!(rcode, 0, "NoError: case-insensitive match");
         assert_eq!(ancount, 1);
+        assert_eq!(&resp[12..buf.len()], &buf[12..]);
+        let owner = &buf[12..buf.len() - 4];
+        assert_eq!(&resp[buf.len()..buf.len() + owner.len()], owner);
         let tail = &resp[resp.len() - 4..];
         assert_eq!(tail, &[100, 64, 0, 9]);
     }
@@ -3250,6 +3379,62 @@ mod tests {
         DnsResolver {
             transport: ts_control::ResolverTransport::Udp(addr.parse().unwrap()),
             use_with_exit_node: false,
+        }
+    }
+
+    #[test]
+    fn onion_queries_are_rejected_before_local_records_or_forwarding() {
+        let mut view = view_with_peer();
+        view.cfg.resolvers = vec![udp("192.0.2.53:53")];
+        view.cfg.extra_records.push(ts_control::ExtraRecord {
+            name: "footest.onion".to_string(),
+            addr: "192.0.2.1".parse().unwrap(),
+        });
+
+        // Go net/dns/resolver/tsdns_test.go:395, plus other types and classes.
+        for (qtype, class) in [(1, 1), (28, 1), (65, 1), (16, 3)] {
+            let query = build_query(42, &["footest", "OnIoN"], qtype, class);
+            let response = answer(&view, &query).expect("local reply");
+            assert_eq!(parse_header(&response), (42, 3, 0));
+            assert_eq!(nscount(&response), 0, "no authoritative zone");
+        }
+    }
+
+    #[test]
+    fn literal_dots_in_wire_labels_are_format_errors_before_suffix_matching() {
+        let mut view = view_with_peer();
+        view.cfg.resolvers = vec![udp("192.0.2.53:53")];
+        for labels in [
+            &["foo.onion"][..],
+            &["host", "foo.onion"][..],
+            &["foo.bar", "example"][..],
+        ] {
+            let mut query = build_query(42, labels, 16, 1);
+            for rd in [false, true] {
+                query[2] = u8::from(rd);
+                let response = answer(&view, &query).expect("local format error");
+                assert_eq!(parse_header(&response), (42, 1, 0));
+                assert_eq!(&response[4..], &[0; 8]); // Empty sections, no question echoed.
+                assert_eq!(&response[2..4], if rd { &[0x85, 0x81] } else { &[0x84, 1] });
+            }
+        }
+    }
+
+    #[test]
+    fn onion_rule_only_applies_to_non_ptr_queries_below_the_suffix() {
+        let mut view = view_with_peer();
+        view.cfg.resolvers = vec![udp("192.0.2.53:53")];
+        for (labels, qtype) in [
+            (&["onion"][..], 1),
+            (&["notonion"][..], 1),
+            (&["foo", "onion", "example"][..], 1),
+            (&["foo", "onion"][..], 12),
+        ] {
+            let query = build_query(42, labels, qtype, 1);
+            assert!(matches!(
+                decide(&view, &query),
+                Some(Decision::Forward { .. })
+            ));
         }
     }
 
@@ -4139,6 +4324,34 @@ mod tests {
                 );
             }
             Decision::Forward { .. } => panic!("must not forward when all upstreams are filtered"),
+        }
+    }
+
+    #[test]
+    fn a_synthesized_servfail_echoes_a_qtype_zero_question_as_go_does() {
+        // Go's forwarder `servfailResponse` always writes the question, QTYPE 0 included.
+        let mut buf = build_query(0x10B, &["example", "com"], 0, 1);
+        buf[2] = 0x01; // RD
+        let check = |resp: &[u8], what: &str| {
+            assert_eq!(&resp[..2], &buf[..2], "{what}: the query's id");
+            assert_eq!(resp[3] & 0x0F, RCODE_SERVFAIL, "{what}: RCODE = SERVFAIL");
+            assert_eq!(&resp[4..6], &[0, 1], "{what}: one question, echoed");
+            assert_eq!(&resp[6..12], &[0; 6], "{what}: no other records");
+            assert_eq!(&resp[12..], &buf[12..], "{what}: the question as asked");
+        };
+        let view = view_with_routes(std::collections::BTreeMap::new(), vec![], vec![]);
+        match decide(&view, &buf).expect("decides") {
+            Decision::Reply(resp) => check(&resp, "no upstream"),
+            Decision::Forward { .. } => panic!("must not forward with no resolvers"),
+        }
+        let view = view_with_routes(
+            std::collections::BTreeMap::new(),
+            vec![udp("192.0.2.53:53")],
+            vec![],
+        );
+        match decide(&view, &buf).expect("decides") {
+            Decision::Forward { servfail, .. } => check(&servfail, "forward fallback"),
+            Decision::Reply(_) => panic!("an off-tailnet name with a resolver is forwarded"),
         }
     }
 
@@ -5722,9 +5935,8 @@ mod tests {
     }
 
     /// Upstream runs the size check on answers the resolver builds itself, not only on forwarded
-    /// ones (`Resolver.Query` calls `checkResponseSizeAndSetTC` right after `respond` succeeds). An
-    /// authoritative answer is capped at 512 bytes, which says nothing about a client that
-    /// advertised less than that.
+    /// ones (`Resolver.Query` calls `checkResponseSizeAndSetTC` right after `respond` succeeds), so a
+    /// client that advertised less than the answer's size is owed `TC`.
     #[test]
     fn an_authoritative_answer_over_the_advertised_size_is_marked() {
         let view = view_with_peer();
@@ -5777,6 +5989,49 @@ mod tests {
         assert!(
             response_matches_query(&query, &good),
             "matching question accepted"
+        );
+    }
+
+    #[test]
+    fn response_matches_query_accepts_compressed_and_recased_question() {
+        // A query whose QNAME uses a forward compression pointer ("host" then a pointer to "ts"
+        // after QCLASS). `decode_query` accepts it as Go does, so it can reach the forwarder; the
+        // upstream's echo of it, or of the same question re-encoded uncompressed in another case,
+        // must match. Go matches by transaction id only (net/dns/resolver/forwarder.go getTxID).
+        let query: Vec<u8> = vec![
+            0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, b'h',
+            b'o', b's', b't', 0xC0, 0x17, 0x00, 0x01, 0x00, 0x01, 0x02, b't', b's', 0x00,
+        ];
+        assert!(
+            decode_query(&query).is_ok(),
+            "the query reaches the forwarder"
+        );
+
+        let mut echoed = query.clone();
+        echoed[2] |= 0x80;
+        assert!(
+            response_matches_query(&query, &echoed),
+            "a verbatim echo of a compressed question must match"
+        );
+
+        let mut recased = build_query(0x0001, &["HOST", "Ts"], 1, 1);
+        recased[2] |= 0x80;
+        assert!(
+            response_matches_query(&query, &recased),
+            "the same question, uncompressed and in another case, must match"
+        );
+
+        let mut other = build_query(0x0001, &["host", "tt"], 1, 1);
+        other[2] |= 0x80;
+        assert!(
+            !response_matches_query(&query, &other),
+            "a different name must still be rejected"
+        );
+        let mut other_class = build_query(0x0001, &["host", "ts"], 1, 3);
+        other_class[2] |= 0x80;
+        assert!(
+            !response_matches_query(&query, &other_class),
+            "a different QCLASS must still be rejected"
         );
     }
 
@@ -5900,6 +6155,36 @@ mod tests {
             recursive_plan(&view, vec!["8.8.8.8:53".parse().unwrap()]),
             RecursivePlan::Doh(doh)
         );
+    }
+
+    // Go v1.106.0 ipn/ipnlocal/node_backend.go:1674-1690: an exit node that proxies DNS is the
+    // default resolver even when control sends no resolver of its own. Without it the name has
+    // nowhere to go and is a SERVFAIL.
+    #[test]
+    fn exit_node_doh_is_the_default_resolver_without_configured_resolvers() {
+        let mut view = view_with_routes(std::collections::BTreeMap::new(), vec![], vec![]);
+        let global = build_query(0x502, &["example", "com"], 1, 1);
+        assert!(
+            matches!(decide(&view, &global), Some(Decision::Reply(_))),
+            "no resolver and no exit node: nothing to forward to"
+        );
+
+        let doh: SocketAddr = "100.64.0.5:8080".parse().unwrap();
+        view.exit_doh = Some(doh);
+        match decide(&view, &global).expect("decides") {
+            Decision::Forward {
+                upstreams,
+                recursive,
+                ..
+            } => {
+                assert!(recursive);
+                assert_eq!(
+                    forward_plan(&view, upstreams, recursive),
+                    RecursivePlan::Doh(doh)
+                );
+            }
+            Decision::Reply(_) => panic!("expected a forward to the exit node"),
+        }
     }
 
     #[test]
@@ -6173,12 +6458,12 @@ mod tests {
         );
     }
 
-    /// When the zone is so long that its SOA no longer fits under the 512-byte cap, the SOA is
-    /// dropped rather than the answer being truncated: the NXDOMAIN goes back complete, with an
-    /// empty authority section, TC clear, and still within a client's UDP limit. Losing the SOA
-    /// only means a resolver falls back to its own negative-cache policy.
+    /// When the zone is so long that the NXDOMAIN + SOA exceeds 512 bytes, `decide` keeps the SOA
+    /// (Go v1.106.0 `marshalResponse` does not truncate local answers at 512 bytes). A TCP client
+    /// receives the full reply with TC clear, while a UDP client without EDNS gets TC set by
+    /// `check_response_size_and_set_tc` so it retries over TCP.
     #[test]
-    fn an_soa_that_will_not_fit_is_dropped_and_the_nxdomain_still_answers() {
+    fn an_soa_over_512_is_kept_for_tcp_and_marked_tc_for_udp() {
         let long = "a".repeat(63);
         let zone = [long.as_str(), long.as_str(), long.as_str()].join(".");
         let mut view = view_with_peer();
@@ -6188,13 +6473,22 @@ mod tests {
         let resp = answer(&view, &buf).expect("answers");
 
         assert_eq!(parse_header(&resp).1, 3, "NXDOMAIN");
-        assert_eq!(nscount(&resp), 0, "the SOA did not fit and was dropped");
-        assert!(resp.len() <= 512, "response stays within the UDP limit");
-        let marked = check_response_size_and_set_tc(&buf, resp.clone(), ClientTransport::Udp);
+        assert_eq!(nscount(&resp), 1, "SOA is kept in the un-capped reply");
+        assert!(
+            resp.len() > 512,
+            "response exceeds classic 512-byte UDP limit"
+        );
+        let tcp = check_response_size_and_set_tc(&buf, resp.clone(), ClientTransport::Tcp);
         assert_eq!(
-            u16::from_be_bytes([marked[2], marked[3]]) & 0x0200,
+            u16::from_be_bytes([tcp[2], tcp[3]]) & 0x0200,
             0,
-            "a dropped SOA must not set TC: the fork cannot serve the TCP retry it would ask for"
+            "TCP client gets full NXDOMAIN+SOA with TC clear"
+        );
+        let udp = check_response_size_and_set_tc(&buf, resp, ClientTransport::Udp);
+        assert_ne!(
+            u16::from_be_bytes([udp[2], udp[3]]) & 0x0200,
+            0,
+            "UDP client without EDNS gets TC set to retry over TCP"
         );
     }
 
@@ -6227,5 +6521,283 @@ mod tests {
         let (_, rcode, ancount) = parse_header(&resp);
         assert_eq!((rcode, ancount), (0, 0), "NODATA");
         assert_eq!(nscount(&resp), 0, "no zone contains a single-label name");
+    }
+
+    // ---- S6: Bonjour browse names (_dns-sd._udp.*) ----
+
+    #[test]
+    fn bonjour_browse_names_return_local_nxdomain_and_never_forward() {
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert("example.org".to_string(), vec![udp("192.0.2.53:53")]);
+        let view = view_with_routes(routes, vec![udp("192.0.2.54:53")], vec![]);
+
+        // Go v1.106.0 net/dns/resolver/tsdns_test.go:1232-1251 + forwarder_test.go:2165-2203.
+        for prefix in ["b", "db", "r", "dr", "lb", "LB"] {
+            for (domain, qtype) in [
+                (
+                    &[
+                        prefix, "_dns-sd", "_udp", "0", "10", "20", "172", "in-addr", "arpa",
+                    ][..],
+                    12,
+                ),
+                (&[prefix, "_dns-sd", "_udp", "example", "org"][..], 12),
+                (&[prefix, "_dns-sd", "_udp", "example", "org"][..], 1),
+                (&[prefix, "_dns-sd", "_udp", "example", "org"][..], 16),
+                (&[prefix, "_dns-sd", "_udp", "user", "ts", "net"][..], 12),
+            ] {
+                let mut query = build_query(0x710, domain, qtype, 1);
+                query[2] |= 0x01; // RD=1
+                let resp = match decide(&view, &query).expect("decides") {
+                    Decision::Reply(resp) => resp,
+                    Decision::Forward { .. } => {
+                        panic!("Bonjour browse query {domain:?} qtype={qtype} must not forward")
+                    }
+                };
+                let (id, rcode, ancount) = parse_header(&resp);
+                assert_eq!(id, 0x710);
+                assert_eq!(rcode, 3, "NXDOMAIN for {domain:?}");
+                assert_eq!(ancount, 0);
+                assert_eq!(nscount(&resp), 0, "forwarder NXDOMAIN carries no SOA");
+                assert_eq!(
+                    u16::from_be_bytes([resp[4], resp[5]]),
+                    1,
+                    "NXDOMAIN must echo the question (Go #13511)"
+                );
+                // Go forwarder.go:1639-1642: QR=1, AA=0, RD=1, RA=1, RCODE=3.
+                assert_eq!(resp[2] & 0x85, 0x81, "QR=1, AA=0, RD=1");
+                assert_eq!(resp[3] & 0x8F, 0x83, "RA=1, RCODE=NXDOMAIN");
+            }
+        }
+
+        // With RD=0, RA stays 0 (matches Go forwarder_test.go:2165-2203).
+        let rd0 = build_query(0x713, &["lb", "_dns-sd", "_udp", "example", "org"], 12, 1);
+        let Decision::Reply(resp) = decide(&view, &rd0).expect("decides") else {
+            panic!("must not forward");
+        };
+        assert_eq!(resp[2], 0x80, "QR=1, AA=0, RD=0");
+        assert_eq!(resp[3], 0x03, "RA=0, RCODE=NXDOMAIN");
+    }
+
+    #[test]
+    fn bonjour_browse_names_return_nxdomain_even_without_upstream_resolvers() {
+        let view = view_with_routes(std::collections::BTreeMap::new(), vec![], vec![]);
+        let query = build_query(0x711, &["lb", "_dns-sd", "_udp", "example", "org"], 12, 1);
+        let resp = match decide(&view, &query).expect("decides") {
+            Decision::Reply(resp) => resp,
+            Decision::Forward { .. } => panic!("must not forward"),
+        };
+        assert_eq!(
+            parse_header(&resp).1,
+            3,
+            "NXDOMAIN (not SERVFAIL) before upstream lookup, matching Go forwarder.go:1370-1399"
+        );
+    }
+
+    /// A Bonjour name under a negative split-DNS route is answered by Go's `resolveLocal`
+    /// (net/dns/resolver/tsdns.go:803-810) before the forwarder's Bonjour drop: an authoritative
+    /// NXDOMAIN with the zone's SOA. A Bonjour PTR skips `resolveLocalReverse` instead
+    /// (tsdns.go:1446-1450), so it still gets the forwarder's bare NXDOMAIN.
+    #[test]
+    fn bonjour_name_under_a_negative_route_is_answered_by_the_local_zone() {
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert("corp.example".to_string(), vec![]);
+        let view = view_with_routes(routes, vec![udp("192.0.2.54:53")], vec![]);
+
+        let a = build_query(0x720, &["b", "_dns-sd", "_udp", "corp", "example"], 1, 1);
+        let Decision::Reply(resp) = decide(&view, &a).expect("decides") else {
+            panic!("a name under a negative route must not forward");
+        };
+        assert_eq!(parse_header(&resp).1, 3, "NXDOMAIN");
+        assert_ne!(resp[2] & 0x04, 0, "AA: answered by the local zone");
+        assert_eq!(nscount(&resp), 1, "with the zone's SOA");
+
+        let ptr = build_query(0x721, &["b", "_dns-sd", "_udp", "corp", "example"], 12, 1);
+        let Decision::Reply(resp) = decide(&view, &ptr).expect("decides") else {
+            panic!("a Bonjour PTR must not forward");
+        };
+        assert_eq!(parse_header(&resp).1, 3, "NXDOMAIN");
+        assert_eq!(resp[2] & 0x04, 0, "AA clear: the forwarder's reply");
+        assert_eq!(nscount(&resp), 0, "no SOA");
+    }
+
+    /// Go's forwarder matches the lowercased name (forwarder.go:1622-1623 `rawNameToLower`), takes
+    /// the root domain too (`b._dns-sd._udp.`, tsdns.go:1335-1346), ignores the class, and echoes
+    /// the question exactly as sent (forwarder.go:1646-1647).
+    #[test]
+    fn bonjour_match_is_case_blind_covers_the_root_and_echoes_the_question() {
+        let view = view_with_routes(
+            std::collections::BTreeMap::new(),
+            vec![udp("192.0.2.54:53")],
+            vec![],
+        );
+        for (labels, qclass) in [
+            (&["DB", "_DNS-SD", "_UDP", "Example", "ORG"][..], 1),
+            (&["b", "_dns-sd", "_udp"][..], 1),
+            (&["lb", "_dns-sd", "_udp", "example", "org"][..], 255),
+        ] {
+            let query = build_query(0x722, labels, 12, qclass);
+            let Decision::Reply(resp) = decide(&view, &query).expect("decides") else {
+                panic!("Bonjour name {labels:?} class {qclass} must not forward");
+            };
+            assert_eq!(parse_header(&resp).1, 3, "NXDOMAIN for {labels:?}");
+            assert_eq!(resp[12..], query[12..], "question echoed byte for byte");
+        }
+    }
+
+    #[test]
+    fn non_bonjour_dns_sd_names_still_forward() {
+        let view = view_with_routes(
+            std::collections::BTreeMap::new(),
+            vec![udp("192.0.2.54:53")],
+            vec![],
+        );
+        for domain in [
+            &[
+                "qq", "_dns-sd", "_udp", "0", "10", "20", "172", "in-addr", "arpa",
+            ][..],
+            &["b", "_dns-sd", "_tcp", "example", "org"][..],
+            &["_dns-sd", "_udp", "example", "org"][..],
+            &["b", "_dns-sd", "_udpx", "example", "org"][..],
+        ] {
+            let query = build_query(0x712, domain, 12, 1);
+            assert!(
+                matches!(decide(&view, &query), Some(Decision::Forward { .. })),
+                "non-Bonjour name {domain:?} must still forward"
+            );
+        }
+    }
+
+    // ---- C22: header flag echo, un-capped local answers, FORMERR, compressed truncated QNAME ----
+
+    #[test]
+    fn c22_decide_echoes_query_header_flags_like_go() {
+        let view = view_with_peer();
+        // Query with OPCODE=2 (0x1000), RD=1 (0x0100), Z=1 (0x0040), AD=1 (0x0020), CD=1 (0x0010).
+        let mut buf = build_query(0x901, &["host", "user", "ts", "net"], 1, 1);
+        buf[2] = 0x11; // OPCODE=2, RD=1
+        buf[3] = 0x70; // Z=1, AD=1, CD=1
+
+        let resp = answer(&view, &buf).expect("answers");
+        let flags = u16::from_be_bytes([resp[2], resp[3]]);
+        // Go tsdns.go:1233-1240: QR=1, AA=1, RA=1 (from RD), OPCODE/RD/AD/CD echoed, Z dropped.
+        assert_eq!(
+            flags, 0x95B0,
+            "expected QR|OPCODE=2|AA|RD|RA|AD|CD, Z clear"
+        );
+    }
+
+    #[test]
+    fn c22_long_local_answer_is_not_truncated_at_512_for_tcp() {
+        // A long name (~230+ wire bytes) whose A record pushes the reply past 512 bytes when
+        // combined with a long zone SOA: Go does not cap local answers at 512 bytes in
+        // marshalResponse; check_response_size_and_set_tc sets TC only for UDP.
+        let long = "a".repeat(63);
+        let zone = [long.as_str(), long.as_str(), long.as_str()].join(".");
+        let mut view = view_with_peer();
+        view.cfg.search_domains = vec![zone];
+
+        let buf = build_query(0x902, &["x", &long, &long, &long], 1, 1);
+        let resp = answer(&view, &buf).expect("answers");
+        assert_eq!(parse_header(&resp).1, 3, "NXDOMAIN");
+        assert_eq!(
+            nscount(&resp),
+            1,
+            "SOA must not be dropped by a 512-byte cap"
+        );
+        assert!(resp.len() > 512, "reply exceeds 512 bytes");
+
+        let tcp = check_response_size_and_set_tc(&buf, resp.clone(), ClientTransport::Tcp);
+        assert_eq!(
+            u16::from_be_bytes([tcp[2], tcp[3]]) & 0x0200,
+            0,
+            "TCP client gets full reply without TC"
+        );
+        let udp = check_response_size_and_set_tc(&buf, resp, ClientTransport::Udp);
+        assert_ne!(
+            u16::from_be_bytes([udp[2], udp[3]]) & 0x0200,
+            0,
+            "UDP client without EDNS gets TC set"
+        );
+    }
+
+    #[test]
+    fn c22_malformed_query_with_header_returns_formerr_with_id_and_no_question() {
+        let view = view_with_peer();
+
+        // 1. QDCOUNT == 0
+        let mut no_q = vec![0u8; 12];
+        no_q[0..2].copy_from_slice(&0x1234u16.to_be_bytes());
+        no_q[2] = 0x01; // RD=1
+        no_q[3] = 0x20; // AD=1
+        let resp = answer(&view, &no_q).expect("QDCOUNT=0 must answer FORMERR");
+        assert_eq!(resp.len(), 12, "no question section");
+        assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0x1234);
+        assert_eq!(u16::from_be_bytes([resp[2], resp[3]]), 0x85A1); // QR|AA|RD|RA|AD|FORMERR
+        assert_eq!(u16::from_be_bytes([resp[4], resp[5]]), 0, "QDCOUNT=0");
+
+        // 2. Truncated QNAME (header present, label length exceeds buffer)
+        let mut trunc = no_q.clone();
+        trunc[0..2].copy_from_slice(&0x5678u16.to_be_bytes());
+        trunc[5] = 1; // QDCOUNT=1
+        trunc.extend_from_slice(&[10, b'a', b'b']);
+        let resp = answer(&view, &trunc).expect("truncated QNAME must answer FORMERR");
+        assert_eq!(resp.len(), 12);
+        assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0x5678);
+        assert_eq!(parse_header(&resp).1, 1, "FORMERR");
+        assert_eq!(u16::from_be_bytes([resp[4], resp[5]]), 0, "QDCOUNT=0");
+
+        // 3. QR=1 (not a query) with valid header
+        let mut not_q = build_query(0x9ABC, &["host"], 1, 1);
+        not_q[2] = 0x81; // QR=1, RD=1
+        let resp = answer(&view, &not_q).expect("QR=1 must answer FORMERR");
+        assert_eq!(resp.len(), 12);
+        assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0x9ABC);
+        assert_eq!(parse_header(&resp).1, 1, "FORMERR");
+        assert_eq!(u16::from_be_bytes([resp[4], resp[5]]), 0, "QDCOUNT=0");
+
+        // 4. Literal dot in label also echoes AD/CD flags on FORMERR
+        let mut dot_q = build_query(0xDEF0, &["a.b", "example", "com"], 1, 1);
+        dot_q[2] = 0x01; // RD=1
+        dot_q[3] = 0x30; // AD=1, CD=1
+        let resp = answer(&view, &dot_q).expect("dot in label must answer FORMERR");
+        assert_eq!(resp.len(), 12);
+        assert_eq!(u16::from_be_bytes([resp[2], resp[3]]), 0x85B1); // QR|AA|RD|RA|AD|CD|FORMERR
+
+        // 5. Shorter than a 12-byte DNS header: dropped (None)
+        assert!(answer(&view, &[0xFF, 0x00]).is_none());
+    }
+
+    #[cfg(feature = "tun")]
+    #[test]
+    fn c22_truncated_response_preserves_compressed_question_uncompressed() {
+        // Build a DNS response whose QNAME at offset 12 is a compression pointer to offset 20
+        // (inside the answer/trailing bytes).
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&0x4321u16.to_be_bytes()); // ID
+        resp.extend_from_slice(&0x8180u16.to_be_bytes()); // QR|RD|RA
+        resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        resp.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1
+        resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
+        resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
+        // Question at offset 12: pointer to offset 18 (0xC0 0x12), QTYPE=1 (A), QCLASS=1 (IN)
+        resp.extend_from_slice(&[0xC0, 0x12, 0x00, 0x01, 0x00, 0x01]);
+        // At offset 18: uncompressed "host.example.com."
+        resp.extend_from_slice(&[
+            4, b'h', b'o', b's', b't', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o',
+            b'm', 0,
+        ]);
+
+        let trunc = truncated_response(&resp);
+        assert_eq!(
+            u16::from_be_bytes([trunc[4], trunc[5]]),
+            1,
+            "compressed question must be preserved, not dropped"
+        );
+        assert_ne!(trunc[2] & 0x02, 0, "TC bit set");
+        assert_eq!(u16::from_be_bytes([trunc[6], trunc[7]]), 0, "ANCOUNT=0");
+        assert!(
+            same_question(&resp, &trunc),
+            "truncated response must decode to the same question without dangling pointers"
+        );
     }
 }

@@ -44,9 +44,11 @@ pub mod fallback_tcp;
 mod forwarder_actor;
 /// Client-side Funnel ingress termination (`tsnet`'s `ListenFunnel` data path).
 pub mod funnel;
+pub mod health;
 /// Unified IPN notification bus ([`Notify`] / [`watch_ipn_bus`](Runtime::watch_ipn_bus)), mirroring
 /// Go `ipn` `LocalBackend.WatchNotifications` / the `WatchIPNBus` LocalAPI.
 pub mod ipn_bus;
+mod key_handoff;
 mod magic_dns;
 pub use magic_dns::DnsQueryResult;
 /// What the crate's benches reach inside it. Not API: see the module docs.
@@ -87,7 +89,12 @@ pub use device_state::{DeviceState, RegistrationError};
 pub(crate) use env::Env;
 pub use error::{Error, ErrorKind};
 pub use exit_node_suggest::{ExitNodeSuggestion, SuggestExitNodeError};
-pub use ipn_bus::{IpnBusWatcher, Notify, NotifyWatchOpt};
+pub use health::{
+    HealthState, HealthTracker, Severity, UnhealthyState, UnhealthyStateAction, WarnableCode,
+};
+pub use ipn_bus::{
+    IpnBusResumeHandle, IpnBusWatcher, Notify, NotifyWatchOpt, PeerPatch, WatchError,
+};
 pub use status::{
     FileTarget, NetcheckReport, RegionLatency, Status, StatusNode, TailnetStatus, WhoIs,
 };
@@ -120,6 +127,16 @@ fn freeze_profile_dir(config: &mut ts_control::Config) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Bus signal published by `NetmonSupervisor` on a major online link change (Go v1.106.0
+/// `wgengine/userspace.go:1183-1215`). `TunActor` subscribes to re-apply the last host DNS config
+/// in case NetworkManager or suspend/resume wiped per-link resolver state.
+#[cfg_attr(
+    not(any(feature = "tun", feature = "network-monitor")),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MajorLinkChange;
+
 /// The runtime for a tailscale device.
 pub struct Runtime {
     /// Reference to the control actor.
@@ -151,12 +168,21 @@ pub struct Runtime {
     /// updater) and the region-code map would be unreachable.
     multiderp: ActorRef<Multiderp>,
     env: Env,
+    /// Shared live VIP-service registry, cloned from `ts_control::Config::hosted_services` so
+    /// `Device::listen_service` can advertise and withdraw service ports dynamically.
+    hosted_services: Arc<ts_control::HostedServices>,
     shutdown: watch::Sender<bool>,
     _security: security::SecurityGuard,
     /// Sender side of the exit-node selector `watch` cell. Held privately here (not on the cloned
     /// `Env`, which keeps only the read side) so that only `Runtime::set_exit_node` can mutate the
     /// selection; the route updater and source filter re-read it via [`Env::exit_node`].
     exit_node_tx: watch::Sender<Option<ts_control::ExitNodeSelector>>,
+    /// Updated independently of the control-provided DNS view.
+    exit_node_dns_tx: watch::Sender<Option<core::net::SocketAddr>>,
+    /// Sender side of the exit-node LAN access `watch` cell. Held privately here so that only
+    /// [`Runtime::set_exit_node_allow_lan_access`] can toggle it; `TunActor` re-reads it via
+    /// [`Env::exit_node_allow_lan_access`].
+    exit_node_allow_lan_access_tx: watch::Sender<bool>,
     /// Sender side of the accept-routes preference `watch` cell. Held privately here (same rationale
     /// as [`exit_node_tx`](Self::exit_node_tx)) so that only [`Runtime::set_accept_routes`] can
     /// toggle it; the route updater and source filter re-read it via [`Env::accept_routes`].
@@ -187,12 +213,18 @@ pub struct Runtime {
     /// [`Runtime::watch_state`] and [`Runtime::wait_until_running`].
     state_rx: watch::Receiver<DeviceState>,
     browser_rx: watch::Receiver<Option<url::Url>>,
+    /// Receiver for the node's identity, fed by the control runner's key handoff. Read by
+    /// [`Runtime::watch_key_state`].
+    key_rx: watch::Receiver<ts_keys::PersistState>,
     /// Receiver for the retained peer-capability grants, fed by the packet-filter updater. Read by
     /// [`Runtime::whois`] to resolve the flow-scoped cap map (Go `apitype.WhoIsResponse.CapMap`).
     cap_grants_rx: watch::Receiver<packetfilter::CapGrants>,
     /// Receiver for the invalid-packet-filter health flag, fed by the packet-filter updater. Read by
-    /// [`Runtime::status`] to fill [`Status::health`].
+    /// [`Runtime::whois`] and sampled by [`health`](Self::health).
     invalid_filter_rx: packetfilter::InvalidPacketFilterRx,
+    /// Structured, non-blocking health tracker (Go `health.Tracker`). Read by [`Runtime::health`],
+    /// [`Runtime::health_state`], [`Runtime::is_node_removed`], and [`Runtime::status`].
+    health: health::HealthTracker,
     /// Live advertised-route preference (explicit subnet routes + the exit-node flag), seeded from
     /// the startup config. [`Runtime::set_advertise_routes`] and [`set_advertise_exit_node`] each
     /// mutate their part under this lock then re-send the composed set, so the two compose.
@@ -322,6 +354,28 @@ impl Runtime {
             });
         }
 
+        config.validate()?;
+
+        // PeerAPI runs only on the userspace netstack (`MagicDnsActor`), which TUN mode does not
+        // spawn, yet control advertises `peerapi4` from the config alone. Go advertises only
+        // listeners that bound (`ipn/ipnlocal/local.go:6026-6046,6852-6888`), so refuse the
+        // combination up front: before the profile lease, any actor or any registration. Builds
+        // without the `tun` feature still report `TunUnavailable` from the transport match below.
+        #[cfg(feature = "tun")]
+        if config.peerapi_port.is_some()
+            && matches!(config.transport_mode, ts_control::TransportMode::Tun(_))
+        {
+            tracing::error!(
+                port = config.peerapi_port,
+                "peerapi_port needs the userspace netstack transport; TUN mode has no PeerAPI listener"
+            );
+            return Err(Error {
+                kind: ErrorKind::UnsupportedInTunMode,
+                target_actor: None,
+                message_ty: None,
+            });
+        }
+
         // The Tailnet-Lock chain's lease comes first, before any actor starts, so a start that
         // cannot own the profile replays no cached netmap and never reaches control (design F2a-3).
         let lease_error = |kind, e: &dyn core::fmt::Display| {
@@ -370,6 +424,7 @@ impl Runtime {
         // so they are retained privately on the `Runtime`, while only the `Receiver`s (the readers'
         // contract) live on the cloned `Env`. Initial values come from `ForwarderConfig`.
         // Environment knobs are read once, here (Go caches its `envknob`s too).
+        let hosted_services = config.hosted_services.clone();
         let mut forwarding = env::ForwarderConfig::from_control_config(&config);
         forwarding.apply_env_knobs(|k| std::env::var(k).ok());
         let (mut env, pref_cells) = Env::new_with_runtime_txs(keys, shutdown_rx, forwarding);
@@ -379,6 +434,20 @@ impl Runtime {
         let mut security = security::SecurityGuard::new(shutdown_tx.clone());
         security.watch(&env.bus);
         security.ready(&env.bus).await?;
+
+        // Go v1.106.0 cmd/tailscaled/tailscaled.go:880-882 turns underlay socket bypass off in
+        // userspace-networking mode: there are no host routes to bypass, and a root netstack
+        // process must not mark or interface-bind its sockets. The setting is process-wide, and a
+        // TUN runtime started earlier in this process keeps it on. Decide before any underlay
+        // socket (magicsock, DERP) is created below. A TUN start in a build without the `tun`
+        // feature fails with `TunUnavailable` below, and one that asks for the network monitor in
+        // a build without `network-monitor` fails with `NetworkMonitorUnavailable`, so neither may
+        // latch the bypass on for later netstack runtimes.
+        configure_underlay_bypass(
+            wants_underlay_bypass(&config.transport_mode, config.network_monitor),
+            &NETNS_TUN_SEEN,
+            ts_netns::set_enabled,
+        );
 
         // Both userspace netstacks (application + forwarder) share one netstack config. Honor the
         // per-deployment TCP buffer knob, and set the netstack MTU to the overlay/tunnel MTU so the
@@ -493,6 +562,10 @@ impl Runtime {
         // `packetfilter::LiveFilterRx`).
         let (live_filter_tx, live_filter_rx) = watch::channel(None);
         let (invalid_filter_tx, invalid_filter_rx) = watch::channel(false);
+        let (dns_health_tx, dns_health_rx) = watch::channel::<Option<String>>(None);
+        let (router_health_tx, router_health_rx) = watch::channel::<Option<String>>(None);
+        #[cfg(not(feature = "tun"))]
+        drop((dns_health_tx, router_health_tx));
         let packetfilter = packetfilter::PacketfilterUpdater::spawn((
             env.clone(),
             cap_grants_tx,
@@ -515,8 +588,8 @@ impl Runtime {
         // The control runner forwards control's clock (Go `onControlTime`) to the peer tracker,
         // which judges peer expiry against it.
         let (control_time_tx, control_time_rx) = watch::channel(None);
-        // The control runner's epoch (Go's `b.cc`), which a logout moves: the peer tracker
-        // re-admits a retained peer set only within the epoch that offered it.
+        // The control runner's epoch (Go's `b.cc`), which a logout moves: the peer tracker judges
+        // its installed map again only within the epoch that offered it.
         let (control_epoch_tx, control_epoch_rx) = watch::channel(ts_control::Epoch::initial());
         let peer_tracker = PeerTracker::spawn((
             env.clone(),
@@ -559,8 +632,12 @@ impl Runtime {
                 // that carries the embedder's explicit `Device::tcp_listen` sockets — so a
                 // fallback handler sees exactly the inbound flows no explicit listener matched.
                 let fallback_tcp = fallback_tcp::FallbackTcpManager::new(channel.clone());
-                let magic_dns =
-                    magic_dns::MagicDnsActor::spawn((env.clone(), channel, live_filter_rx));
+                let magic_dns = magic_dns::MagicDnsActor::spawn((
+                    env.clone(),
+                    channel,
+                    live_filter_rx,
+                    cap_grants_rx.clone(),
+                ));
                 security.watch(&magic_dns);
                 security.ready(&magic_dns).await?;
 
@@ -593,6 +670,8 @@ impl Runtime {
                     // `set_accept_routes` / `set_exit_node` toggle re-broadcasts the peer state, so the
                     // host routing table is re-steered live (no device rebuild needed).
                     forwarder_channel.clone(),
+                    dns_health_tx,
+                    router_health_tx,
                 ));
                 security.watch(&tun);
                 security.ready(&tun).await?;
@@ -611,6 +690,9 @@ impl Runtime {
         };
 
         let (browser_tx, browser_rx) = watch::channel(None);
+        // The identity the node runs under, republished when control accepts another; the runtime
+        // keeps this receiver, which has already seen the start-up value.
+        let (key_tx, key_rx) = watch::channel(ts_keys::PersistState::from(&*env.keys));
 
         // Seed the live advertised-route preference from the startup config before `config` moves
         // into the control runner, so the runtime setters compose against the configured baseline.
@@ -631,6 +713,11 @@ impl Runtime {
         // Control self-messages (stream pump and TKA sync results), so keep its mailbox
         // unbounded too. Publishers never wait for broker handling or subscriber capacity.
         // A stalled handler can accumulate inputs; supervision covers death, not stalls.
+        let health = health::HealthTracker::new();
+        health.attach_invalid_filter(invalid_filter_rx.clone());
+        health.attach_dns_health(dns_health_rx);
+        health.attach_router_health(router_health_rx);
+
         let control = ControlRunner::spawn_with_mailbox(
             control_runner::Params {
                 config,
@@ -638,11 +725,18 @@ impl Runtime {
                 env: env.clone(),
                 state_tx,
                 browser_tx,
+                key_tx,
                 tka_authority: tka_authority_tx,
                 home_region: home_region_tx,
                 control_time: control_time_tx,
                 epoch: control_epoch_tx,
                 tka_store,
+                direct: direct.clone(),
+                multiderp: multiderp.clone(),
+                dataplane: dataplane.clone(),
+                health: health.clone(),
+                #[cfg(test)]
+                registered: None,
             },
             kameo::mailbox::unbounded(),
         );
@@ -669,16 +763,21 @@ impl Runtime {
             multiderp,
             netstack,
             env,
+            hosted_services,
             shutdown: shutdown_tx,
             _security: security,
             exit_node_tx: pref_cells.exit_node,
+            exit_node_dns_tx: pref_cells.exit_node_dns,
+            exit_node_allow_lan_access_tx: pref_cells.exit_node_allow_lan_access,
             accept_routes_tx: pref_cells.accept_routes,
             accept_dns_tx: pref_cells.accept_dns,
             active_exit_rx,
             state_rx,
             browser_rx,
+            key_rx,
             cap_grants_rx,
             invalid_filter_rx,
+            health,
             advertise,
             prev_suggestion: std::sync::Mutex::new(None),
             taildrop_reaper,
@@ -739,6 +838,13 @@ impl Runtime {
                 message_ty: None,
             })?
             .register(cb))
+    }
+
+    /// Shared live VIP-service registry, mirroring `ts_control::Config::hosted_services`.
+    /// `Device::listen_service` registers each bound `(service, port)` here and withdraws it on
+    /// listener drop.
+    pub fn hosted_services(&self) -> Arc<ts_control::HostedServices> {
+        Arc::clone(&self.hosted_services)
     }
 
     /// Get a channel to send commands to the netstack.
@@ -883,20 +989,11 @@ impl Runtime {
 
         let peers = peer_path_state(&self.direct, &self.multiderp, peers_with_ids).await;
 
-        let control_connected = self.control.ask(control_runner::ControlConnected).await?;
-        let status_behind = self
-            .control
-            .ask(control_runner::ControlStatusBehind)
-            .await?;
         Ok(Status::from_parts(
             self_node_domain.as_ref(),
             peers,
             self.active_exit_node(),
-            status::health_warnings(
-                *self.invalid_filter_rx.borrow(),
-                control_connected,
-                status_behind,
-            ),
+            self.health.strings(),
         ))
     }
 
@@ -915,8 +1012,25 @@ impl Runtime {
     /// Returns `Ok(None)` when no peer is an eligible candidate (Go's empty response), and
     /// `Err(`[`SuggestExitNodeError::NoPreferredDerp`]`)` when there is no netcheck report yet (Go's
     /// `ErrNoPreferredDERP`, "try again later").
+    ///
+    /// To restrict eligible peers by `AllowedSuggestedExitNodes`, use
+    /// [`suggest_exit_node_allowed`](Self::suggest_exit_node_allowed).
     pub async fn suggest_exit_node(
         &self,
+    ) -> Result<Result<Option<ExitNodeSuggestion>, SuggestExitNodeError>, Error> {
+        self.suggest_exit_node_allowed(None).await
+    }
+
+    /// Suggest an exit node using the stable IDs permitted by `AllowedSuggestedExitNodes`.
+    ///
+    /// `None` allows every eligible peer, as in [`suggest_exit_node`](Self::suggest_exit_node).
+    /// An empty set permits none. The picker filters candidates before ranking them and
+    /// considering the previous suggestion (Go v1.106.0 `ipn/ipnlocal/local.go:9353-9359`).
+    ///
+    /// Both methods share the previous suggestion. The policy applies only to this call.
+    pub async fn suggest_exit_node_allowed(
+        &self,
+        allowed: Option<&std::collections::HashSet<ts_control::StableNodeId>>,
     ) -> Result<Result<Option<ExitNodeSuggestion>, SuggestExitNodeError>, Error> {
         use ts_control::NODE_ATTR_SUGGEST_EXIT_NODE;
 
@@ -954,7 +1068,7 @@ impl Runtime {
         // inside the pure function, so every peer is passed (self is naturally absent from the peer
         // set). `derp_region`/`online`/`cap_map`/`accepted_routes` map straight off the domain node;
         // the exit-route check is the fork's family-agnostic `prefix_len == 0` (IPv4-only parity —
-        // see `exit_node_suggest::suggest_exit_node`).
+        // see `exit_node_suggest::suggest_exit_node_allowed`).
         let candidates: Vec<exit_node_suggest::ExitNodeCandidate> = peers
             .iter()
             .map(|peer| exit_node_suggest::ExitNodeCandidate {
@@ -980,13 +1094,14 @@ impl Runtime {
         // CLEARS it (a peer that dropped out of candidacy stops being preferred), and only an `Err`
         // (`NoPreferredDerp` — no netcheck yet) returns before the assignment and leaves it untouched.
         let prev = self.prev_suggestion.lock().unwrap().clone();
-        let outcome = exit_node_suggest::suggest_exit_node(
+        let outcome = exit_node_suggest::suggest_exit_node_allowed(
             report.preferred_derp,
             &region_latency,
             &candidates,
             prev.as_ref(),
             &exit_node_suggest::random_region,
             &exit_node_suggest::random_node,
+            allowed,
         );
         *self.prev_suggestion.lock().unwrap() = exit_node_suggest::next_sticky(prev, &outcome);
         Ok(outcome)
@@ -1043,6 +1158,20 @@ impl Runtime {
     /// `None`).
     pub fn active_exit_node(&self) -> Option<ts_control::StableNodeId> {
         self.active_exit_rx.borrow().clone()
+    }
+
+    /// Long-poll one SSH check action on control's Noise channel. Dropping
+    /// this future cancels the request (Go ssh/tailssh/tailssh.go:537-547).
+    pub async fn fetch_ssh_action(&self, target: &str) -> std::io::Result<(u16, Vec<u8>)> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.control
+            .tell(control_runner::FetchSshAction {
+                target: target.to_owned(),
+                reply,
+            })
+            .await
+            .map_err(|_| std::io::Error::other("control runner unavailable"))?;
+        result.await.map_err(std::io::Error::other)?
     }
 
     /// Request an OIDC ID token from control scoped to `audience` (workload-identity federation).
@@ -1133,6 +1262,23 @@ impl Runtime {
             .map_err(flatten_tka_send_err)
     }
 
+    /// Forcibly disable Tailnet Lock locally and denylist the current authority's StateID so
+    /// subsequent syncs refuse to re-bootstrap the same lock (Go `TailnetLockForceLocalDisable`,
+    /// `ipn/ipnlocal/tailnet-lock.go:811-835`).
+    ///
+    /// Publishes the updated `PersistState` on [`watch_key_state`](Self::watch_key_state), removes
+    /// the stored chain, and clears enforcement. Returns an `io::ErrorKind::NotFound` error when
+    /// no verified lock is active.
+    pub async fn tka_force_local_disable(&self) -> Result<(), std::io::Error> {
+        self.control
+            .ask(control_runner::TkaForceLocalDisable)
+            .await
+            .map_err(|e| match e {
+                kameo::error::SendError::HandlerError(io) => io,
+                other => std::io::Error::other(other.to_string()),
+            })
+    }
+
     /// Initialize Tailnet Lock with this node as the sole initial trusted key, gated by
     /// `disablement_secret` (Go `tka` init → `/machine/tka/init/{begin,finish}`).
     ///
@@ -1182,23 +1328,31 @@ impl Runtime {
             .map_err(flatten_cert_send_err)
     }
 
-    /// Issue a real Let's Encrypt certificate for this node's MagicDNS `name` and return the
-    /// **PEM pair** `(cert_chain_pem, key_pem)` — the analog of Go's
+    /// Issue (or reuse from cache) a real Let's Encrypt certificate for this node's MagicDNS
+    /// `name` and return a dynamic [`ts_control::DomainCertResolver`] backed by the shared
+    /// [`ts_control::CertCache`]. Every TLS handshake resolves the latest cached certificate, so
+    /// background renewals take effect on new connections without restarting the listener. `acme`
+    /// feature.
+    #[cfg(feature = "acme")]
+    pub async fn listen_tls_resolver(
+        &self,
+        name: String,
+    ) -> Result<std::sync::Arc<ts_control::DomainCertResolver>, ts_control::CertError> {
+        self.control
+            .ask(control_runner::ListenTlsResolver { name })
+            .await
+            .map_err(flatten_cert_send_err)
+    }
+
+    /// Issue (or reuse from cache) a real Let's Encrypt certificate for this node's MagicDNS
+    /// `name` and return the **PEM pair** `(cert_chain_pem, key_pem)` — the analog of Go's
     /// `LocalClient.CertPairWithValidity`, for writing the daemon's on-disk `.crt` + `.key`
     /// (`tnet cert`). `acme` feature.
     ///
-    /// Same issuance as [`get_certificate`](Self::get_certificate) (one client-side ACME DNS-01
-    /// order, challenge published via the node's set-dns RPC) — only the result shape differs: this
-    /// returns the leaf+chain PEM and the leaf-key PEM instead of the opaque
-    /// [`CertifiedKey`](ts_control::tls::CertifiedKey). The second element is the **leaf private
-    /// key** PEM; it is never logged anywhere on this path.
-    ///
-    /// **`min_validity` (honest "always fresh").** Go's `CertPairWithValidity` reuses a cached cert
-    /// when it has at least `min_validity` of its lifetime left, and re-issues otherwise. This fork
-    /// has **no cert cache** — every call performs a fresh issuance — so `min_validity` is accepted
-    /// for signature compatibility but does not change behavior: a freshly issued cert (full
-    /// lifetime) trivially satisfies any `min_validity`. A reuse cache is separate future work; this
-    /// does NOT fake one.
+    /// Honors `min_validity` matching Go `feature/acme/cert.go:175-181`: returns the cached PEM
+    /// pair when it has at least `min_validity` remaining, or renews synchronously when remaining
+    /// validity is shorter. The second element is the **leaf private key** PEM; it is never logged
+    /// anywhere on this path.
     ///
     /// Mirrors [`get_certificate`](Self::get_certificate)'s error handling: the kameo
     /// delegated-reply send error is flattened — a handler error carries the real
@@ -1210,26 +1364,24 @@ impl Runtime {
         name: String,
         min_validity: Option<Duration>,
     ) -> Result<(String, String), ts_control::CertError> {
-        // No cert cache exists in this fork (every issuance is fresh), so `min_validity` is honored
-        // trivially by always issuing a full-lifetime cert. Bound (unused beyond this contract) so
-        // the parameter is explicitly accounted for rather than silently ignored.
-        let _ = min_validity;
         self.control
-            .ask(control_runner::GetCertPair { name })
+            .ask(control_runner::GetCertPair { name, min_validity })
             .await
             .map_err(flatten_cert_send_err)
     }
 
     /// Resolve which node owns a tailnet source address.
     ///
-    /// Maps the destination IP of `addr` to its owning node. Mirrors tsnet's `LocalClient::WhoIs`.
-    /// Returns `None` if no peer holds that tailnet IP.
+    /// Maps the IP of `addr` to its owning node, a peer or this node itself. Mirrors tsnet's
+    /// `LocalClient::WhoIs`. Returns `None` if no node holds that tailnet IP.
     ///
     /// The returned [`WhoIs`] additionally carries the **flow-scoped** peer-capability grants
     /// ([`WhoIs::cap_map`], Go `apitype.WhoIsResponse.CapMap`): the caps control's packet-filter
-    /// application rules authorize for traffic from THIS node (the flow source) to `addr` (the
-    /// destination). Empty when no grant matches. (The node-level cap map rides
-    /// [`WhoIs::capabilities`].)
+    /// application rules authorize for traffic from the looked-up node (the flow source) to THIS
+    /// node (the destination), as Go's `PeerCaps` computes them. The first address of the
+    /// looked-up node determines the source IP, even for a query using its other address.
+    /// Empty when no grant matches, this node lacks that address family, shields are up, or
+    /// the packet filter was rejected. Node attributes are in [`WhoIs::capabilities`].
     pub async fn whois(&self, addr: core::net::SocketAddr) -> Result<Option<WhoIs>, Error> {
         let whois = self
             .peer_tracker
@@ -1246,22 +1398,14 @@ impl Runtime {
             return Ok(None);
         };
 
-        // Fill the flow-scoped cap map: src = this node's own tailnet IP (of the dst's family),
-        // dst = the queried address. A grant applies when its source matches the flow source — `src`
-        // ∈ its src prefixes OR this node holds one of its source node-caps — AND `dst` ∈ its dst
-        // prefixes (Go `Filter.CapsWithValues`). Resolve our own IP + cap map from the self node; if
-        // it isn't known yet, leave the map empty (no grants resolvable without a source).
-        let dst = addr.ip();
-        if let Some(self_node) = self.control.ask(control_runner::SelfNode).await? {
-            let src: core::net::IpAddr = if dst.is_ipv6() {
-                self_node.tailnet_address.ipv6.addr().into()
-            } else {
-                self_node.tailnet_address.ipv4.addr().into()
-            };
+        // The updater retains grants even when the active filter denies all. Go installs
+        // a filter with no grants in both cases (ipn/ipnlocal/local.go:3636-3639,3719-3726).
+        if !self.env.block_incoming
+            && let Some(self_node) = self.control.ask(control_runner::SelfNode).await?
+            && !*self.invalid_filter_rx.borrow()
+        {
             let grants = self.cap_grants_rx.borrow();
-            whois.cap_map = ts_packetfilter_state::caps_for(&grants, src, dst, |cap| {
-                self_node.has_node_attr(cap)
-            });
+            whois.cap_map = status::whois_cap_map(&grants, &whois.node, &self_node);
         }
 
         Ok(Some(whois))
@@ -1427,6 +1571,46 @@ impl Runtime {
         self.env.accept_routes()
     }
 
+    /// Set the host resolver for new exit-node DNS flows and peerAPI DoH requests.
+    pub fn set_exit_node_dns(&self, resolver: Option<core::net::SocketAddr>) {
+        self.exit_node_dns_tx.send_replace(resolver);
+    }
+
+    /// Toggle whether local LAN subnets stay reachable directly while an exit node is configured
+    /// (`--exit-node-allow-lan-access` / Go `Prefs.ExitNodeAllowLANAccess`,
+    /// `ipn/ipnlocal/local.go:6978-6997`), without recreating the device.
+    ///
+    /// `Ok` means the preference is stored and the peer state was republished to the actors
+    /// that apply it; an error means the republish failed and the previous preference is kept. It
+    /// does not confirm the host routes: in TUN mode the TUN actor applies them afterwards. If the
+    /// host refuses a required route, it logs the error, keeps the previous host routes, and tries
+    /// again on the next update, as on every other route change. Individual LAN routes
+    /// (`allow = false`) and Linux throw routes (`allow = true`) are best effort: if the host
+    /// refuses one, it is logged and skipped without failing the rest of the apply, so a refused
+    /// LAN route leaves that subnet local.
+    pub async fn set_exit_node_allow_lan_access(&self, allow: bool) -> Result<(), Error> {
+        let peer_tracker = self.peer_tracker.upgrade().ok_or(Error {
+            kind: ErrorKind::ActorGone,
+            target_actor: None,
+            message_ty: None,
+        })?;
+        let previous = self.exit_node_allow_lan_access_tx.send_replace(allow);
+        let result = peer_tracker
+            .ask(peer_tracker::RepublishState)
+            .await
+            .map_err(Into::into);
+        if result.is_err() {
+            self.exit_node_allow_lan_access_tx.send_replace(previous);
+        }
+        result
+    }
+
+    /// The LAN-access preference last set (see [`Self::set_exit_node_allow_lan_access`]). It
+    /// reports the preference, not whether the host routes currently match it.
+    pub fn exit_node_allow_lan_access(&self) -> bool {
+        self.env.exit_node_allow_lan_access()
+    }
+
     /// Toggle whether this node accepts the tailnet's DNS configuration at runtime (the equivalent of
     /// Go `tsnet`'s `LocalClient.EditPrefs(CorpDNS)` / `tailscale set --accept-dns`), without
     /// recreating the device.
@@ -1558,6 +1742,32 @@ impl Runtime {
         self.state_rx.borrow().clone()
     }
 
+    /// Visible health warning texts (Go `health.Tracker.Strings`, `health/health.go:999-1046`).
+    ///
+    /// Non-blocking: reads the shared [`HealthTracker`] directly without awaiting any actor
+    /// mailbox, so it can be called in every [`DeviceState`] including during startup registration.
+    pub fn health(&self) -> Vec<String> {
+        self.health.strings()
+    }
+
+    /// Structured snapshot of all visible, non-dependency-suppressed health warnings
+    /// (Go `health.Tracker.CurrentState`, `health/state.go:123-170`).
+    ///
+    /// Non-blocking: reads the shared [`HealthTracker`] directly without awaiting any actor
+    /// mailbox.
+    pub fn health_state(&self) -> health::HealthState {
+        self.health.current_state()
+    }
+
+    /// Whether control has reported this node as removed and no subsequent netmap has cleared it
+    /// (Go `ipn/ipnlocal/local.go:1912-1934,1954-1958,2002`).
+    ///
+    /// Non-blocking. Remains `true` even while [`device_state`](Self::device_state) transitions to
+    /// [`DeviceState::NeedsLogin`] with a fresh interactive login URL.
+    pub fn is_node_removed(&self) -> bool {
+        self.health.is_unhealthy(health::codes::NODE_REMOVED)
+    }
+
     /// Watch the device connection-[`DeviceState`] (`Connecting` → `Running` / `NeedsLogin` /
     /// `Expired` / `Failed`).
     ///
@@ -1578,6 +1788,19 @@ impl Runtime {
         rx
     }
 
+    /// Watch the node's identity as control last accepted it.
+    ///
+    /// The initial value is the start-up keys. Each time a map's `Persist` names another node key,
+    /// or only clears the rotation anchor, the new [`PersistState`](ts_keys::PersistState) is
+    /// published here, before that map's tailnet-lock sync. The machine, network-lock and ACME keys
+    /// are the start-up ones. Persist each value to restart on the key control holds; the runtime
+    /// does not wait for the write. The receiver starts with the start-up value already seen, so
+    /// a rotation published before the first [`changed`](watch::Receiver::changed) is not lost, and
+    /// after the runtime stops, the last value is still delivered.
+    pub fn watch_key_state(&self) -> watch::Receiver<ts_keys::PersistState> {
+        self.key_rx.clone()
+    }
+
     /// Wait until the device finishes registering, returning a typed outcome.
     ///
     /// Resolves `Ok(())` once the device reaches [`DeviceState::Running`]. Returns a typed
@@ -1589,6 +1812,7 @@ impl Runtime {
     ///   the URL. An **auth-key** caller should treat this as a failure; an **interactive** caller
     ///   should ignore this return and instead drive the flow via [`watch_state`](Self::watch_state)
     ///   (this method returns the URL eagerly rather than blocking for the whole login).
+    /// - `NodeRemoved` — control removed the node. The runner keeps retrying.
     /// - `NetworkUnreachable` — control unreachable. **Transient** (retry).
     /// - `Timeout` — no settled state within `timeout`.
     ///
@@ -1616,10 +1840,10 @@ impl Runtime {
     /// [`watch_netmap`](Self::watch_netmap), and `pop_browser_url` — one source of truth, so the
     /// merged feed cannot diverge from those narrow views. Besides the registration-time login URL
     /// (carried by `NeedsLogin`), `browse_to_url` also streams the mid-session
-    /// `MapResponse.PopBrowserURL` (re-auth / consent on an already-running node). Delivery is
-    /// best-effort/lossy (a bounded per-watcher buffer; a notification is dropped rather than
-    /// blocking the runtime if a slow consumer's buffer fills), matching Go's bus. The stream ends
-    /// (`next` returns `None`) on runtime shutdown or when the watcher is dropped.
+    /// `MapResponse.PopBrowserURL` (re-auth / consent on an already-running node). If the queue fills,
+    /// the watcher discards pending notifications and closes. [`recv`](IpnBusWatcher::recv)
+    /// reports lag once before closure. [`next`](IpnBusWatcher::next) returns `None` for
+    /// both overflow and shutdown.
     pub async fn watch_ipn_bus(&self, mask: NotifyWatchOpt) -> Result<IpnBusWatcher, Error> {
         // The peer-set cell lives on the peer-tracker actor; obtain a receiver the same way
         // `watch_netmap` does. State + shutdown cells are held here.
@@ -1784,6 +2008,48 @@ const _: () = assert!(
     DEFAULT_OVERLAY_MTU as usize + 32 + 8 + 20 <= 1500,
     "inner overlay MTU + WireGuard(32) + UDP(8) + outer-IP(20) must fit a 1500-byte physical path"
 );
+
+/// Whether `mode` starts a TUN that this build can run, so underlay sockets need the bypass.
+/// A start that asks for the network monitor in a build without it fails before it is up.
+fn wants_underlay_bypass(mode: &ts_control::TransportMode, network_monitor: bool) -> bool {
+    cfg!(feature = "tun")
+        && (cfg!(feature = "network-monitor") || !network_monitor)
+        && matches!(mode, ts_control::TransportMode::Tun(_))
+}
+
+/// Set once a TUN-mode runtime has started in this process; see [`configure_underlay_bypass`].
+/// The mutex also serializes the decision with the [`ts_netns::set_enabled`] call it makes.
+static NETNS_TUN_SEEN: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+/// Turn the process-wide underlay socket bypass ([`ts_netns::set_enabled`]) on for a TUN-mode
+/// runtime and off for a netstack-mode one, as Go v1.106.0 `cmd/tailscaled/tailscaled.go:880-882`
+/// does (`netns.SetEnabled(!onlyNetstack)`, `net/netns/netns.go:29-35`).
+///
+/// Go has one engine per process, so the setting is one process-wide decision. Here an embedder can
+/// start several runtimes, so TUN mode is absorbing: once any TUN runtime has started in the
+/// process, the bypass stays on for the life of the process, even after that runtime stops. A
+/// later netstack runtime must not turn it off, or the TUN runtime's next magicsock rebind or DERP
+/// dial would route into its own tunnel. The bypass is not per runtime: netstack runtimes that
+/// share the process with a TUN runtime also mark or bind their underlay sockets, and sockets
+/// created before the first TUN start are not changed.
+///
+/// The decision and the setter run under one lock, so concurrent starts cannot interleave a
+/// netstack "off" after a TUN "on".
+fn configure_underlay_bypass(
+    tun: bool,
+    tun_seen: &std::sync::Mutex<bool>,
+    set_enabled: impl FnOnce(bool),
+) {
+    let mut seen = tun_seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if tun {
+        *seen = true;
+        set_enabled(true);
+    } else if !*seen {
+        set_enabled(false);
+    }
+}
 
 /// Build the netstack config shared by both userspace netstacks (application + forwarder) from the
 /// per-deployment `tcp_buffer_size` and `mtu` knobs.
@@ -2003,6 +2269,93 @@ async fn peer_path_state(
 mod tests {
     use super::*;
 
+    /// Go v1.106.0 cmd/tailscaled/tailscaled.go:880-882: netstack mode turns the bypass off, TUN
+    /// mode turns it on, and (our multi-runtime rule) a netstack runtime started after a TUN one
+    /// leaves it on.
+    #[test]
+    fn underlay_bypass_follows_transport_mode_and_never_drops_under_tun() {
+        let seen = std::sync::Mutex::new(false);
+        let mut calls = Vec::new();
+        configure_underlay_bypass(false, &seen, |on| calls.push(on));
+        configure_underlay_bypass(true, &seen, |on| calls.push(on));
+        configure_underlay_bypass(false, &seen, |on| calls.push(on));
+        assert_eq!(calls, [false, true]);
+    }
+
+    /// A TUN start in a build without the `tun` feature fails with `TunUnavailable`, so it must
+    /// not latch the bypass on for netstack runtimes started after it.
+    #[test]
+    fn tun_start_without_tun_support_does_not_want_the_bypass() {
+        let tun = ts_control::TransportMode::Tun(ts_control::TunConfig {
+            name: None,
+            mtu: None,
+        });
+        assert_eq!(wants_underlay_bypass(&tun, false), cfg!(feature = "tun"));
+        assert!(!wants_underlay_bypass(
+            &ts_control::TransportMode::Netstack,
+            false
+        ));
+    }
+
+    /// A TUN start that asks for the network monitor in a build without `network-monitor` fails
+    /// with `NetworkMonitorUnavailable`, so it must not latch the bypass on either.
+    #[test]
+    fn tun_start_without_network_monitor_support_does_not_want_the_bypass() {
+        let tun = ts_control::TransportMode::Tun(ts_control::TunConfig {
+            name: None,
+            mtu: None,
+        });
+        assert_eq!(
+            wants_underlay_bypass(&tun, true),
+            cfg!(all(feature = "tun", feature = "network-monitor"))
+        );
+        assert!(!wants_underlay_bypass(
+            &ts_control::TransportMode::Netstack,
+            true
+        ));
+    }
+
+    /// A netstack start that has decided "off" but not yet applied it must not land after a
+    /// concurrent TUN start's "on". The netstack setter lets the TUN start run, then waits for it;
+    /// unserialized, the TUN start finishes first and the netstack "off" wins.
+    #[test]
+    fn concurrent_netstack_start_cannot_turn_bypass_off_under_tun() {
+        use std::sync::{
+            Arc, Barrier, Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        use std::time::Duration;
+
+        let seen = Arc::new(Mutex::new(false));
+        let enabled = Arc::new(AtomicBool::new(false));
+        let go = Arc::new(Barrier::new(2));
+        let (tun_done_tx, tun_done_rx) = mpsc::channel::<()>();
+
+        let tun = {
+            let (seen, enabled, go) = (seen.clone(), enabled.clone(), go.clone());
+            std::thread::spawn(move || {
+                go.wait(); // the netstack start is inside its setter
+                configure_underlay_bypass(true, &seen, |on| enabled.store(on, Ordering::SeqCst));
+                let _ = tun_done_tx.send(());
+            })
+        };
+
+        configure_underlay_bypass(false, &seen, |on| {
+            go.wait();
+            // Serialized, the TUN start is blocked on the lock and this times out.
+            let _ = tun_done_rx.recv_timeout(Duration::from_millis(500));
+            enabled.store(on, Ordering::SeqCst);
+        });
+        tun.join().unwrap();
+
+        assert!(*seen.lock().unwrap());
+        assert!(
+            enabled.load(Ordering::SeqCst),
+            "a TUN start must leave the bypass on"
+        );
+    }
+
     /// Design F2a-3: a start whose profile directory another runtime holds fails with
     /// [`ErrorKind::ProfileBusy`] before any actor starts, so it replays nothing and never dials
     /// control.
@@ -2038,6 +2391,48 @@ mod tests {
             "a held directory is busy"
         );
         assert!(!dialled, "control was never dialled");
+    }
+
+    #[tokio::test]
+    async fn advertise_app_connector_stops_the_start_before_control() {
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = control.local_addr().unwrap();
+        let connections = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let counter = connections.clone();
+        let accept_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = control.accept().await {
+                counter.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+
+        let config = ts_control::Config {
+            server_url: format!("http://{addr}").parse().unwrap(),
+            allow_http_key_fetch: true,
+            advertise_app_connector: true,
+            ..Default::default()
+        };
+        let res = Runtime::spawn(config, None, ts_keys::NodeState::generate()).await;
+        tokio::task::yield_now().await;
+        accept_task.abort();
+
+        let err = match res {
+            Ok(_) => panic!("Runtime::spawn must reject advertise_app_connector = true"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.kind,
+            ErrorKind::InvalidConfig(ts_control::ConfigError::AppConnectorUnsupported)
+        );
+        assert!(
+            err.to_string().contains("advertise_app_connector"),
+            "error should be actionable: {err}"
+        );
+        assert_eq!(
+            connections.load(core::sync::atomic::Ordering::SeqCst),
+            0,
+            "control was never dialled"
+        );
     }
 
     /// CodeRabbit on #740: a profile path that cannot be made absolute (here an empty one) stays
@@ -2627,5 +3022,151 @@ mod tests {
             flatten_tka_send_err(e),
             ts_control::TkaSyncError::Unsupported
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_exit_node_allow_lan_access_keeps_previous_preference_on_error() {
+        let refused = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let config = ts_control::Config {
+            server_url: format!("http://{refused}").parse().unwrap(),
+            disable_port_mapper: true,
+            ..Default::default()
+        };
+        let runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+            .await
+            .expect("the runtime starts");
+        assert!(!runtime.exit_node_allow_lan_access());
+
+        let pt = runtime.peer_tracker.upgrade().expect("peer_tracker alive");
+        pt.kill();
+        pt.wait_for_shutdown().await;
+
+        let err = runtime.set_exit_node_allow_lan_access(true).await;
+        assert!(
+            err.is_err(),
+            "republish must fail when peer_tracker is gone"
+        );
+        assert!(
+            !runtime.exit_node_allow_lan_access(),
+            "a failed setter must not leave the new preference stored"
+        );
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(5)))
+            .await;
+    }
+
+    /// TUN mode spawns no `MagicDnsActor` / PeerAPI listener, so setting `peerapi_port` together
+    /// with a TUN transport must fail startup with `UnsupportedInTunMode` before any device open
+    /// or control registration, rather than advertising an unbound `peerapi4` service.
+    #[cfg(feature = "tun")]
+    #[tokio::test]
+    async fn tun_mode_rejects_peerapi_port() {
+        let config = ts_control::Config {
+            server_url: "http://127.0.0.1:0".parse().unwrap(),
+            disable_port_mapper: true,
+            transport_mode: ts_control::TransportMode::Tun(ts_control::TunConfig {
+                name: None,
+                mtu: None,
+            }),
+            peerapi_port: Some(41641),
+            ..Default::default()
+        };
+        let err = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+            .await
+            .err()
+            .expect("TUN transport with peerapi_port must fail startup");
+        assert_eq!(err.kind, ErrorKind::UnsupportedInTunMode);
+    }
+
+    /// The refusal is a config check, so it runs before the start takes the profile's
+    /// Tailnet-Lock lease: a refused start leaves no lock entry behind.
+    #[cfg(all(feature = "tun", unix))]
+    #[tokio::test]
+    async fn tun_mode_peerapi_refusal_takes_no_profile_lease() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("ts-rs-tun-peerapi-lease-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = ts_control::Config {
+            server_url: "http://127.0.0.1:0".parse().unwrap(),
+            disable_port_mapper: true,
+            transport_mode: ts_control::TransportMode::Tun(ts_control::TunConfig {
+                name: None,
+                mtu: None,
+            }),
+            peerapi_port: Some(41641),
+            netmap_cache_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        let err = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+            .await
+            .err()
+            .expect("TUN transport with peerapi_port must fail startup");
+        assert_eq!(err.kind, ErrorKind::UnsupportedInTunMode);
+        assert!(
+            !dir.join("tka-chain.lock").exists(),
+            "a refused start must not take the profile lease"
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Local Taildrop inbox access (`taildrop_dir` without `peerapi_port`) does not depend on a
+    /// PeerAPI listener and must continue to start in TUN mode.
+    #[cfg(feature = "tun")]
+    #[tokio::test]
+    async fn tun_mode_allows_taildrop_dir_without_peerapi_port() {
+        let dir =
+            std::env::temp_dir().join(format!("ts-rs-tun-taildrop-inbox-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let config = ts_control::Config {
+            server_url: "http://127.0.0.1:0".parse().unwrap(),
+            disable_port_mapper: true,
+            transport_mode: ts_control::TransportMode::Tun(ts_control::TunConfig {
+                name: None,
+                mtu: None,
+            }),
+            peerapi_port: None,
+            taildrop_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        let runtime = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+            .await
+            .expect("TUN transport with taildrop_dir and no peerapi_port must succeed");
+        assert!(
+            runtime.taildrop_store().is_some(),
+            "local Taildrop store must be initialized in TUN mode"
+        );
+        runtime
+            .graceful_shutdown(Some(Duration::from_secs(3)))
+            .await;
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Builds without the `tun` feature must keep reporting `TunUnavailable` first, even when
+    /// `peerapi_port` is also set.
+    #[cfg(not(feature = "tun"))]
+    #[tokio::test]
+    async fn tun_without_feature_returns_tun_unavailable_with_peerapi_port() {
+        let config = ts_control::Config {
+            server_url: "http://127.0.0.1:0".parse().unwrap(),
+            disable_port_mapper: true,
+            transport_mode: ts_control::TransportMode::Tun(ts_control::TunConfig {
+                name: None,
+                mtu: None,
+            }),
+            peerapi_port: Some(41641),
+            ..Default::default()
+        };
+        let err = Runtime::spawn(config, None, ts_keys::NodeState::generate())
+            .await
+            .err()
+            .expect("TUN transport without the tun feature must fail startup");
+        assert_eq!(err.kind, ErrorKind::TunUnavailable);
     }
 }

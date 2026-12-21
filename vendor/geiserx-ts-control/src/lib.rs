@@ -28,6 +28,8 @@ pub mod acme;
 mod browser_url;
 #[cfg(feature = "async_tokio")]
 mod cert;
+#[cfg(feature = "async_tokio")]
+mod cert_cache;
 mod config;
 mod control_dialer;
 mod derp;
@@ -64,10 +66,17 @@ pub use cert::{
 pub use cert::{
     PublishTxt, SetDnsPublisher, issue_cert_pair_via_setdns, issue_certificate_via_setdns,
 };
+#[cfg(feature = "async_tokio")]
+pub use cert_cache::{
+    CERT_REFRESH_INTERVAL, CachedCertStatus, CertBundle, CertCache, CertClock, CertIssuer,
+    CertRenewalHandle, CertValidity, DomainCertResolver, INITIAL_RETRY_BACKOFF, MAX_RETRY_BACKOFF,
+    SystemClock, parse_cert_validity, retry_backoff_delay,
+};
 #[doc(inline)]
 pub use config::{
-    Config, DEFAULT_CONTROL_SERVER, DEFAULT_PERSISTENT_KEEPALIVE, ExitProxyConfig, ExitProxyScheme,
-    LocalApi, PortMapperOptions, TransportMode, TunConfig, exit_node_routes, services_hash,
+    Config, ConfigError, DEFAULT_CONTROL_SERVER, DEFAULT_PERSISTENT_KEEPALIVE, ExitProxyConfig,
+    ExitProxyScheme, LocalApi, PortMapperOptions, TransportMode, TunConfig, exit_node_routes,
+    services_hash,
 };
 pub use control_dialer::{ControlDialer, TcpDialer, complete_connection, complete_connection_with};
 pub use derp::{Map as DerpMap, Region as DerpRegion, convert_derp_map};
@@ -80,9 +89,9 @@ pub use expiry::{
 };
 pub use net_facets::{PortMapFacets, StunFacts};
 pub use node::{
-    ExitNodeSelector, Id as NodeId, NODE_ATTR_LOG_UPLOAD_AUTH, Node, NodeCapMap, NodeExtra,
-    PeerChange, StableId as StableNodeId, StableTailnetId, TailnetAddress, UserProfile,
-    is_tailscale_ip, validate_service_name,
+    ExitNodeSelector, Id as NodeId, NODE_ATTR_DISABLE_HYBRID_HANDSHAKES, NODE_ATTR_LOG_UPLOAD_AUTH,
+    Node, NodeCapMap, NodeExtra, PeerChange, StableId as StableNodeId, StableTailnetId,
+    TailnetAddress, UserProfile, is_tailscale_ip, validate_service_name,
 };
 pub use rate_limit::{MAX_RETRY_WINDOW, RateLimitError};
 #[cfg(feature = "async_tokio")]
@@ -90,9 +99,15 @@ pub use serve::{
     FunnelError, FunnelOptions, HostPort, HttpHandler, MISSING_FUNNEL_RELAY, PlannedPort,
     ServeConfig, ServeConfigError, ServeState, ServeTarget, ServiceConfig, TcpPortHandler,
     WebServerConfig, accept_tls, expand_proxy_arg, funnel_access, listen_funnel, listen_tls,
-    parse_redirect_with_code, tls_acceptor, validate_serve_config_update,
+    parse_redirect_with_code, tls_acceptor, tls_acceptor_with_resolver,
+    validate_serve_config_update,
 };
-pub use service::{ServiceError, ServiceMode, resolve_service_listen};
+#[cfg(feature = "async_tokio")]
+pub use service::advertise_and_resolve_service_listen;
+pub use service::{
+    HostedServiceGuard, HostedServices, ServiceError, ServiceMode, resolve_service_listen,
+    service_fqdn, service_port_ranges,
+};
 pub use ssh_policy::{
     SshAccept, SshAction, SshConnIdentity, SshDecision, SshDenyReason, SshPolicy, SshPrincipal,
     SshRecorderFailureAction, SshRule,
@@ -116,7 +131,11 @@ pub use wif::{WifConfig, WifError, resolve_auth_key};
 /// direct `tokio-rustls` dependency (and risking a second, mismatched crypto provider).
 #[cfg(feature = "async_tokio")]
 pub mod tls {
-    pub use tokio_rustls::{TlsAcceptor, rustls::sign::CertifiedKey, server::TlsStream};
+    pub use tokio_rustls::{
+        TlsAcceptor,
+        rustls::{server::ResolvesServerCert, sign::CertifiedKey},
+        server::TlsStream,
+    };
 }
 
 // Unstable benchmark seam for `benches/netmap_decode.rs`.
@@ -133,9 +152,10 @@ pub use crate::tokio::{
     NetmapCache, NetmapCacheAck, NetmapCacheWriter, PacketFilterRules, PeerMap, PeerUpdate,
     Persist, SessionId, SessionOpen, SetDnsError, SetDnsInternalErrorKind, Sideband, StateUpdate,
     Status, StatusError, StatusReceiver, StatusSource, SubmitError, TKA_CHAIN_CACHE_FILE,
-    TkaSyncError, TkaSyncInternalErrorKind, fetch_id_token, logout, netmap_caching_enabled,
-    resolve_peer_overlap, set_dns, tka_bootstrap, tka_disable, tka_init_begin, tka_init_finish,
-    tka_submit_signature, tka_sync_offer, tka_sync_send, wait_retry_after,
+    TkaSyncError, TkaSyncInternalErrorKind, fetch_id_token, fetch_ssh_action, logout,
+    netmap_caching_enabled, resolve_peer_overlap, set_dns, tka_bootstrap, tka_disable,
+    tka_init_begin, tka_init_finish, tka_submit_signature, tka_sync_offer, tka_sync_send,
+    wait_retry_after,
 };
 
 /// An error which occurred while connecting to the control server or control plane.
@@ -154,6 +174,10 @@ pub enum Error {
     /// [`MachineNotAuthorized`](Self::MachineNotAuthorized) which carries a URL for interactive login.
     #[error("machine awaiting admin approval to join tailnet (no interactive auth URL)")]
     NeedsMachineAuth,
+
+    /// The caller supplied an invalid or unsupported configuration.
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(#[from] ConfigError),
 
     /// The user supplied an invalid URL.
     #[error("invalid control URL")]
@@ -194,7 +218,7 @@ impl fmt::Debug for Error {
 }
 
 impl Error {
-    fn io_error(err: std::io::Error, op: Operation) -> Self {
+    pub(crate) fn io_error(err: std::io::Error, op: Operation) -> Self {
         if crate::is_network_error(&err) {
             Error::NetworkError(op)
         } else {
@@ -213,6 +237,8 @@ pub enum InternalErrorKind {
     Url,
     /// An unsuccessful HTTP request or upgrade.
     Http,
+    /// The map poll returned 404 (Go control/controlclient/direct.go:1221-1223).
+    NodeRemoved,
     /// An error in serialization or deserialization.
     SerDe,
     /// An error in I/O.
@@ -228,6 +254,8 @@ pub enum InternalErrorKind {
     /// The user's machine was not authorized to register with a Tailnet and there is no URL for
     /// the user to authorize at.
     MachineAuthorization,
+    /// Control answered a login with `NodeKeyExpired` and the client may not make another node key.
+    NodeKeyExpired,
 }
 
 impl fmt::Display for InternalErrorKind {
@@ -235,6 +263,7 @@ impl fmt::Display for InternalErrorKind {
         match self {
             InternalErrorKind::Url => write!(f, "URL parsing error"),
             InternalErrorKind::Http => write!(f, "unsuccessful HTTP request or upgrade"),
+            InternalErrorKind::NodeRemoved => write!(f, "node removed by control"),
             InternalErrorKind::SerDe => write!(f, "serialization/deserialization error"),
             InternalErrorKind::Io => write!(f, "I/O error"),
             InternalErrorKind::MessageFormat => write!(f, "message format error"),
@@ -244,6 +273,7 @@ impl fmt::Display for InternalErrorKind {
             InternalErrorKind::MachineAuthorization => {
                 write!(f, "machine not authorized to register with Tailnet")
             }
+            InternalErrorKind::NodeKeyExpired => write!(f, "node key expired"),
         }
     }
 }

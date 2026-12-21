@@ -95,7 +95,7 @@ use tokio::{
     sync::watch,
     time::timeout,
 };
-use ts_dns_wire::{Rcode, decode_query, encode_response};
+use ts_dns_wire::{Rcode, decode_query, encode_response_with_query_flags};
 use ts_packetfilter::FilterExt;
 
 use crate::{
@@ -442,10 +442,9 @@ pub(crate) fn dns_source_allowed(
         },
     };
 
-    // Node capabilities are not threaded into the ACL match anywhere in this fork yet (the
-    // dataplane's rule match passes an empty set too, `ts_dataplane::inbound_filter_verdict`), so a
-    // policy that grants internet access by capability rather than by source prefix will refuse
-    // here. Fail-closed, and it moves in step with the dataplane when caps are wired in.
+    // No capabilities from here: the published filter resolves the source's node capabilities
+    // itself (`ts_packetfilter::NodeCapsFilter`, Go `LocalBackend.srcIPHasCapForFilter`), so a
+    // policy that grants internet access by capability is honoured exactly as in the dataplane.
     let caps = [];
     filter.can_access(&info, caps)
 }
@@ -601,20 +600,27 @@ fn server_decide(
     };
 
     let canon = decoded.question.name.to_canon();
-
-    // Server-side: a name in control's ExitNodeFilteredSet must never be answered by an exit-node
-    // DNS proxy.
-    if view.cfg.exit_node_filters(&canon) {
-        return ServerDecision::Reply(encode_response(
+    // Go answers a REFUSED through `marshalResponse` over the query's parsed header
+    // (net/dns/resolver/tsdns.go:516-520), so OPCODE, TC, RD, AD and CD come back as sent, with
+    // QR and AA set and RA mirroring RD. `decode_query` succeeded, so the header is there.
+    let query_flags = u16::from_be_bytes([query[2], query[3]]);
+    let refused = || {
+        encode_response_with_query_flags(
+            query_flags,
             decoded.id,
             &decoded.question,
-            decoded.recursion_desired,
             Rcode::Refused,
             &[],
             // No SOA: REFUSED asserts nothing about the name, so there is nothing to bound the
             // caching of, and we are not authoritative for a name we are declining to answer.
             None,
-        ));
+        )
+    };
+
+    // Server-side: a name in control's ExitNodeFilteredSet must never be answered by an exit-node
+    // DNS proxy.
+    if view.cfg.exit_node_filters(&canon) {
+        return ServerDecision::Reply(refused());
     }
 
     match decide(view, query) {
@@ -648,14 +654,7 @@ fn server_decide(
             // the TCP exit path: a node that hasn't opted into exit egress must NOT resolve a
             // peer's public name through its own resolver (would expose its real IP). Fail-closed.
             if !forward_exit_egress {
-                return ServerDecision::Reply(encode_response(
-                    decoded.id,
-                    &decoded.question,
-                    decoded.recursion_desired,
-                    Rcode::Refused,
-                    &[],
-                    None,
-                ));
+                return ServerDecision::Reply(refused());
             }
             // Go's `HandlePeerDNSQuery` sends every allowed name to the exit host's own resolver,
             // split-DNS names included, and uses the tailnet's resolvers only when the host has
@@ -1003,6 +1002,34 @@ mod tests {
         match server_decide(&v, &q, true, None) {
             ServerDecision::Reply(resp) => assert_eq!(rcode(&resp), 5, "REFUSED"),
             ServerDecision::Forward { .. } => panic!("filtered name must not forward"),
+        }
+    }
+
+    /// Go builds both REFUSED replies from the query's header (net/dns/resolver/tsdns.go:516-520
+    /// `marshalResponse`): OPCODE, RD, AD and CD as sent, QR and AA set, RA from RD, Z dropped.
+    #[test]
+    fn refused_replies_echo_the_query_header_flags() {
+        let filtered = view(&["blocked.example.com"]);
+        let open = view(&[]);
+        for (v, labels, egress) in [
+            (&filtered, &["blocked", "example", "com"][..], true),
+            (&open, &["example", "com"][..], false),
+        ] {
+            let mut q = query_for(0x7, labels);
+            q[2] = 0x11; // OPCODE=2, RD=1
+            q[3] = 0x70; // Z, AD, CD
+            match server_decide(v, &q, egress, None) {
+                ServerDecision::Reply(resp) => {
+                    assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0x7);
+                    assert_eq!(
+                        u16::from_be_bytes([resp[2], resp[3]]),
+                        0x95B5,
+                        "QR|OPCODE=2|AA|RD|RA|AD|CD|REFUSED for {labels:?}, Z clear"
+                    );
+                    assert_eq!(resp[12..], q[12..], "question echoed for {labels:?}");
+                }
+                ServerDecision::Forward { .. } => panic!("{labels:?} must be refused"),
+            }
         }
     }
 
@@ -1463,6 +1490,7 @@ mod tests {
             accept_routes: false,
             accept_dns: true,
             exit_node: None,
+            exit_node_allow_lan_access: false,
             forward_routes: vec![],
             forward_tcp_ports: vec![],
             forward_udp_ports: vec![],

@@ -1,19 +1,20 @@
-use core::fmt;
+use core::{fmt, net::SocketAddr};
 
 use crypto_box::aead::{Aead, AeadCore, AeadMutInPlace, OsRng};
 use futures::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf},
-    sync::Mutex,
+    sync::{Mutex, oneshot},
+    time,
 };
-use tokio_util::codec::{FramedRead, FramedWrite};
+use tokio_util::codec::{Decoder, FramedRead, FramedWrite};
 use ts_http_util::Client as _;
 use ts_keys::{NodeKeyPair, NodePublicKey};
 use ts_packet::PacketMut;
 use ts_transport::{BatchRecvIter, BatchSendIter, UnderlayTransport};
 use url::Url;
 
-use std::time::Instant;
+use std::{collections::HashMap, io, time::Instant};
 
 use crate::{
     Error, ServerConnInfo, frame,
@@ -29,9 +30,77 @@ type DefaultIo = ts_http_util::Upgraded;
 /// Type alias for the default derp client over upgraded HTTP on a tokio executor.
 pub type DefaultClient = Client<DefaultIo>;
 
+type DecodedFrame = <frame::Codec as Decoder>::Item;
+
+// The public codec skips complete unknown frames internally. Surface that progress to
+// the deadline loop even if no known frame followed (Go derp/derp_client.go:644-646).
+struct ClientDecoder;
+
+impl Decoder for ClientDecoder {
+    type Item = Option<DecodedFrame>;
+    type Error = io::Error;
+
+    fn decode(&mut self, src: &mut bytes::BytesMut) -> io::Result<Option<Self::Item>> {
+        let before = src.len();
+        let frame = frame::Codec.decode(src)?;
+        // The codec never consumes a partial frame.
+        Ok((src.len() != before).then_some(frame))
+    }
+}
+
+struct Reader<Io> {
+    frames: FramedRead<ReadHalf<Io>, ClientDecoder>,
+    // Keep the deadline across cancellations by the region loop's outbound select arms.
+    deadline: Option<time::Instant>,
+    failed: Option<io::ErrorKind>,
+}
+
+impl<Io: AsyncRead + AsyncWrite> Reader<Io> {
+    fn new(frames: FramedRead<ReadHalf<Io>, frame::Codec>) -> Self {
+        Self {
+            frames: frames.map_decoder(|_| ClientDecoder),
+            deadline: None,
+            failed: None,
+        }
+    }
+
+    async fn next_frame(&mut self) -> io::Result<DecodedFrame> {
+        // Go v1.106.0 derp/derp_client.go:585-605,616-642. A read error is terminal.
+        // The deadline covers the whole frame, including both header and body.
+        const READ_TIMEOUT: time::Duration = time::Duration::from_secs(120);
+        if let Some(kind) = self.failed {
+            return Err(kind.into());
+        }
+        loop {
+            let deadline = *self
+                .deadline
+                .get_or_insert_with(|| time::Instant::now() + READ_TIMEOUT);
+            let error = match time::timeout_at(deadline, self.frames.next()).await {
+                // Tokio polls the inner future first. After cancellation it may be
+                // ready even though the original deadline has already passed.
+                Ok(Some(Ok(_))) if time::Instant::now() >= deadline => {
+                    io::Error::new(io::ErrorKind::TimedOut, "DERP frame read timed out")
+                }
+                Ok(Some(Ok(frame))) => {
+                    self.deadline = None;
+                    if let Some(frame) = frame {
+                        return Ok(frame);
+                    }
+                    continue;
+                }
+                Ok(Some(Err(e))) => e,
+                Ok(None) => io::Error::new(io::ErrorKind::UnexpectedEof, "derp stream ended"),
+                Err(_) => io::Error::new(io::ErrorKind::TimedOut, "DERP frame read timed out"),
+            };
+            self.failed = Some(error.kind());
+            return Err(error);
+        }
+    }
+}
+
 /// Single-region DERP client.
 pub struct Client<Io> {
-    read_conn: Mutex<FramedRead<ReadHalf<Io>, frame::Codec>>,
+    read_conn: Mutex<Reader<Io>>,
     write_conn: Mutex<FramedWrite<WriteHalf<Io>, frame::Codec>>,
     /// Send rate-limiter from the server's `ServerInfo` token-bucket advertisement, or `None` when
     /// the server advertised no limit. Gates the data-packet send path ([`send_one`](Self::send_one))
@@ -48,27 +117,71 @@ pub struct Client<Io> {
     ///
     /// [`allow_n`]: crate::rate_limit::RateLimiter::allow_n
     rate_limiter: std::sync::Mutex<Option<RateLimiter>>,
+    /// Local TCP socket address captured at dial time, if this client was created over TCP
+    /// (Go v1.106.0 `derphttp.Client.LocalAddr`, derp/derphttp/derphttp_client.go:1095-1105).
+    local_addr: Option<SocketAddr>,
+    /// In-flight client-initiated DERP pings keyed by their 8-byte payload, resolved when
+    /// [`recv_one`](Self::recv_one) reads the matching `FrameType::Pong`
+    /// (Go v1.106.0 `derphttp.Client.Ping`, derp/derphttp/derphttp_client.go:1053-1074).
+    pending_pings: std::sync::Mutex<HashMap<[u8; 8], oneshot::Sender<()>>>,
 }
 
-/// Establish and upgrade a http connection to the derp region.
-#[cfg(test)]
+/// Unregisters an in-flight DERP ping from [`Client::pending_pings`] on drop so timeouts, errors,
+/// and cancellations never leak entries.
+struct PendingPingGuard<'a> {
+    pending: &'a std::sync::Mutex<HashMap<[u8; 8], oneshot::Sender<()>>>,
+    payload: [u8; 8],
+}
+
+impl Drop for PendingPingGuard<'_> {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.payload);
+    }
+}
+
+/// The longest a DERP connect may take, from the first DNS lookup through TCP, TLS, the HTTP
+/// upgrade and the DERP key exchange. Go v1.106.0 `connectLocked` uses the same bound for the same
+/// steps (derp/derphttp/derphttp_client.go:414-419,505-527).
+pub const CONNECT_TIMEOUT: time::Duration = time::Duration::from_secs(10);
+
+async fn connect_step<T>(
+    deadline: Option<time::Instant>,
+    step: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    let Some(deadline) = deadline else {
+        return step.await;
+    };
+    crate::dial::before_deadline(deadline, step)
+        .await
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "derp connect timed out"))?
+}
+
+/// Establish and upgrade a http connection to the derp region, failing with
+/// [`io::ErrorKind::TimedOut`] at `deadline`.
+///
+/// Each server gets [`DIAL_NODE_TIMEOUT`](crate::dial::DIAL_NODE_TIMEOUT) to accept a TCP
+/// connection before the next one is tried.
 #[tracing::instrument(skip_all, err)]
-pub async fn connect<'c>(
+async fn connect_until<'c>(
     region: impl IntoIterator<Item = &'c ServerConnInfo>,
-) -> Result<Option<DefaultIo>, Error> {
-    connect_with(region, &crate::NetUnderlay::default()).await
+    deadline: time::Instant,
+    underlay: &crate::NetUnderlay,
+) -> Result<Option<(DefaultIo, Option<SocketAddr>)>, Error> {
+    connect_step(Some(deadline), connect_unbounded(region, underlay)).await
 }
 
-/// Establish and upgrade an HTTP connection to the DERP region using `underlay`.
-#[tracing::instrument(skip_all, err)]
-pub async fn connect_with<'c>(
+async fn connect_unbounded<'c>(
     region: impl IntoIterator<Item = &'c ServerConnInfo>,
     underlay: &crate::NetUnderlay,
-) -> Result<Option<DefaultIo>, Error> {
+) -> Result<Option<(DefaultIo, Option<SocketAddr>)>, Error> {
     // A TLS-setup failure is a transient (`dial::Error::Io`); propagate it as `Err` so the caller's
     // reconnect loop retries, rather than `.unwrap()`-panicking and killing the region task. A
     // reachable-but-unconnectable region is still `Ok(None)`.
-    let Some((conn, server, addr)) = crate::dial::dial_region_tls_with(region, underlay).await?
+    let Some((conn, server, addr, local_addr)) =
+        crate::dial::dial_region_tls_with_local(region, underlay).await?
     else {
         return Ok(None);
     };
@@ -96,7 +209,7 @@ pub async fn connect_with<'c>(
         .map_err(tokio::io::Error::other)
         .map_err(Error::from)?;
 
-    Ok(Some(upgraded))
+    Ok(Some((upgraded, local_addr)))
 }
 
 impl<Io> Client<Io>
@@ -106,17 +219,34 @@ where
     /// Perform a derp handshake over the given transport and return a [`Client`].
     #[tracing::instrument(skip_all)]
     pub async fn handshake(conn: Io, node_keypair: &NodeKeyPair) -> Result<Self, Error> {
+        Self::handshake_until(conn, node_keypair, None, None).await
+    }
+
+    /// [`handshake`](Self::handshake), with the server key read and the client info write failing
+    /// with [`io::ErrorKind::TimedOut`] at `deadline`. Go bounds the same two steps
+    /// (`derp.NewClient`'s `recvServerKey` and `sendClientKey`) by the connect timeout
+    /// (derp/derphttp/derphttp_client.go:505-527,640, derp/derp_client.go:165-174). The
+    /// `ServerInfo` read after them is Go's first `Recv`, under the 120 s read deadline.
+    async fn handshake_until(
+        conn: Io,
+        node_keypair: &NodeKeyPair,
+        deadline: Option<time::Instant>,
+        local_addr: Option<SocketAddr>,
+    ) -> Result<Self, Error> {
         let (read_conn, write_conn) = tokio::io::split(conn);
 
         let mut fw = FramedWrite::new(write_conn, frame::Codec);
         let mut fr = FramedRead::new(read_conn, frame::Codec);
 
-        let frame = fr.next().await.ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "stream ended before server key",
-            )
-        })??;
+        let frame = connect_step(deadline, async {
+            Ok(fr.next().await.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "stream ended before server key",
+                )
+            })??)
+        })
+        .await?;
         let (sk, _rest) = frame
             .get()
             .as_type::<ServerKey>()
@@ -132,20 +262,17 @@ where
         let (client_info, encrypted) = make_clientinfo(node_keypair, &sk.key)?;
         tracing::trace!(?client_info);
 
-        fw.send((
-            RawFrame::from_body(&client_info, encrypted.len())?,
-            encrypted.as_ref(),
-        ))
+        let client_info = RawFrame::from_body(&client_info, encrypted.len())?;
+        connect_step(deadline, async {
+            Ok(fw.send((client_info, encrypted.as_ref())).await?)
+        })
         .await?;
 
         tracing::trace!("sent client info");
 
-        let frame = fr.next().await.ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "stream ended before server info",
-            )
-        })??;
+        // ServerInfo is the first frame read by Go's Recv (derp/derp_client.go:647-663).
+        let mut fr = Reader::new(fr);
+        let frame = fr.next_frame().await?;
         let (si, payload) = frame
             .get()
             .as_type::<ServerInfo>()
@@ -169,7 +296,55 @@ where
             read_conn: Mutex::new(fr),
             write_conn: Mutex::new(fw),
             rate_limiter: std::sync::Mutex::new(rate_limiter),
+            local_addr,
+            pending_pings: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    /// The local TCP address of the underlying connection, if captured at dial time
+    /// (Go v1.106.0 `derphttp.Client.LocalAddr`, derp/derphttp/derphttp_client.go:1095-1105).
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.local_addr
+    }
+
+    /// Attach a local socket address to this client (for custom transports or tests).
+    pub fn with_local_addr(mut self, local_addr: Option<SocketAddr>) -> Self {
+        self.local_addr = local_addr;
+        self
+    }
+
+    /// Send a DERP `Ping` frame and wait up to `timeout` for the server's matching `Pong`
+    /// (Go v1.106.0 `derphttp.Client.Ping`, derp/derphttp/derphttp_client.go:1053-1074).
+    ///
+    /// Another task must be concurrently calling [`recv_one`](Self::recv_one) (or
+    /// `UnderlayTransport::recv`) on this client to read incoming frames and resolve the pong.
+    pub async fn ping(&self, timeout: time::Duration) -> Result<(), Error> {
+        let deadline = time::Instant::now() + timeout;
+        let nonce = crypto_box::SalsaBox::generate_nonce(&mut OsRng);
+        let payload: [u8; 8] = nonce[..8].try_into().expect("nonce is 24 bytes");
+
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pending = self
+                .pending_pings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.insert(payload, tx);
+        }
+        let _guard = PendingPingGuard {
+            pending: &self.pending_pings,
+            payload,
+        };
+
+        connect_step(Some(deadline), self.send_frame(&Ping { payload })).await?;
+
+        match crate::dial::before_deadline(deadline, rx).await {
+            Some(Ok(())) => Ok(()),
+            Some(Err(_)) => {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "derp ping waiter closed").into())
+            }
+            None => Err(io::Error::new(io::ErrorKind::TimedOut, "derp ping timed out").into()),
+        }
     }
 
     /// Send a data packet to a nodekey on the derp server.
@@ -230,19 +405,12 @@ where
 
     /// Waits for a single data packet from a peer to arrive via this DERP server and returns it.
     /// DERP control messages (KeepAlive, Ping, etc) are handled inline and are not returned.
+    ///
+    /// Each complete frame renews the 120-second read deadline. After a read error,
+    /// including a timeout, reconnect before receiving more packets.
     pub async fn recv_one(&self) -> Result<(NodePublicKey, PacketMut), Error> {
-        // DERP exchanges control messages (KeepAlives, Pings, etc) in-band with data messages
-        // (SendPacket, RecvPacket, etc). The caller only cares about the payloads of data
-        // messages, so we recv_one_raw() in a loop to handle any control messages while waiting
-        // for data messages.
-
         loop {
-            let frame = {
-                let mut r = self.read_conn.lock().await;
-                r.next().await.ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "derp stream ended")
-                })??
-            };
+            let frame = self.read_conn.lock().await.next_frame().await?;
             let frame = frame.get();
 
             match frame.header.typ {
@@ -250,8 +418,7 @@ where
                 // TODO (dylan): handle other data message types (ForwardPacket, etc)
                 #[allow(deprecated)]
                 FrameType::KeepAlive => {
-                    // TODO (dylan): do we need to do anything on KeepAlive other than reset a timer?
-                    // TODO (dylan): handle KeepAlive timer
+                    // Reading the frame renewed the deadline. No reply (derp_client.go:664-668).
                     tracing::trace!("received KeepAlive frame");
                 }
                 FrameType::Ping => {
@@ -266,6 +433,24 @@ where
                     self.send_frame(&pong).await?;
 
                     tracing::trace!(payload = ?pong.payload, "pong");
+                }
+                FrameType::Pong => {
+                    // Go v1.106.0 derp/derp_client.go:750-758, derphttp_client.go:1053-1074.
+                    let Some((&pong, _)) = frame.as_type::<frame::Pong>() else {
+                        tracing::warn!("dropping short derp pong frame");
+                        continue;
+                    };
+
+                    tracing::trace!(payload = ?pong.payload, "received pong");
+
+                    let waiter = self
+                        .pending_pings
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&pong.payload);
+                    if let Some(tx) = waiter {
+                        let _ = tx.send(());
+                    }
                 }
                 FrameType::PeerGone => {
                     // Wire body: a 32-byte peer key, optionally followed by a 1-byte reason code.
@@ -349,9 +534,7 @@ where
                     // Go's DERP client (`recvTimeout` has a `default: continue`). Treating it as an
                     // error (the old behavior) tore down and reconnected the connection on benign
                     // control frames the server legitimately sends, flapping the home-DERP relay that
-                    // DERP-only peers depend on. (A *truly unknown* wire byte never reaches here: the
-                    // codec's `FrameType::try_from` rejects it at decode time — widening that to a
-                    // skip too would be a separate codec change.)
+                    // DERP-only peers depend on. Unknown types are skipped by the codec.
                     tracing::debug!(frame_type = ?t, "ignoring unhandled derp frame type");
                 }
             }
@@ -377,14 +560,17 @@ impl Client<DefaultIo> {
         // `connect` returns `Ok(None)` when no server in the region was reachable. This method must
         // yield a `Client`, so a `None` is a (retryable) connection failure, not a success — surface
         // it as an `Err` for the caller's reconnect loop rather than `.unwrap()`-panicking.
-        let conn = connect_with(region, underlay).await?.ok_or_else(|| {
+        // One deadline for the dial, TLS, the HTTP upgrade and the key exchange, as Go's
+        // `connectLocked` has (derp/derphttp/derphttp_client.go:414-419).
+        let deadline = time::Instant::now() + CONNECT_TIMEOUT;
+        let (conn, local_addr) = connect_until(region, deadline, underlay).await?.ok_or_else(|| {
             Error::IoFailure(std::io::Error::new(
                 std::io::ErrorKind::ConnectionRefused,
                 "no derp server in region was reachable",
             ))
         })?;
 
-        Client::handshake(conn, node_keypair).await
+        Client::handshake_until(conn, node_keypair, Some(deadline), local_addr).await
     }
 }
 
@@ -479,6 +665,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use tokio::io::AsyncWriteExt;
     use tokio_util::codec::{FramedRead, FramedWrite};
 
@@ -488,11 +676,25 @@ mod tests {
         frame::{self, Header, RawFrame},
     };
 
+    fn client_pair() -> (Client<tokio::io::DuplexStream>, tokio::io::DuplexStream) {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (read_conn, write_conn) = tokio::io::split(client_io);
+        let client = Client {
+            read_conn: Mutex::new(Reader::new(FramedRead::new(read_conn, frame::Codec))),
+            write_conn: Mutex::new(FramedWrite::new(write_conn, frame::Codec)),
+            // These recv/control-frame tests don't exercise the send rate-limit; no limiter.
+            rate_limiter: std::sync::Mutex::new(None),
+            local_addr: None,
+            pending_pings: std::sync::Mutex::new(HashMap::new()),
+        };
+        (client, server_io)
+    }
+
     /// Build a `Client` over an in-memory duplex whose server side has already been fed `frames`
     /// (each `(FrameType, body)`), then closed. Lets `recv_one` be driven against synthetic
     /// server→client frames without a real DERP server.
     async fn client_fed(frames: &[(FrameType, &[u8])]) -> Client<tokio::io::DuplexStream> {
-        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let (client, mut server_io) = client_pair();
 
         // Encode each frame onto the server side using the wire Codec, then EOF. The body lives in
         // `raw_body`; pass it as the extra-payload tuple element (the `(RawFrame, &[u8])` encoder)
@@ -514,13 +716,220 @@ mod tests {
             .expect("flush");
         server_io.shutdown().await.expect("close server side");
 
-        let (read_conn, write_conn) = tokio::io::split(client_io);
-        Client {
-            read_conn: Mutex::new(FramedRead::new(read_conn, frame::Codec)),
-            write_conn: Mutex::new(FramedWrite::new(write_conn, frame::Codec)),
-            // These recv/control-frame tests don't exercise the send rate-limit; no limiter.
-            rate_limiter: std::sync::Mutex::new(None),
+        client
+    }
+
+    async fn send_server_key(server: &mut tokio::io::DuplexStream) {
+        let key = ServerKey {
+            magic: frame::Magic::MAGIC,
+            key: ts_keys::DerpServerPublicKey::from([7; 32]),
+        };
+        FramedWrite::new(server, frame::Codec)
+            .send(RawFrame::from_body(&key, 0).unwrap())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recv_deadline_covers_server_info() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        send_server_key(&mut server).await;
+        let keys = NodeKeyPair::new();
+        let start = time::Instant::now();
+        let result = time::timeout(
+            Duration::from_secs(121),
+            Client::handshake_until(client, &keys, Some(start + CONNECT_TIMEOUT), None),
+        )
+        .await
+        .expect("server stopped responding after the greeting");
+        assert_eq!(start.elapsed(), Duration::from_secs(120));
+        assert!(matches!(result, Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+    }
+
+    /// A server that upgrades and then never sends its key fails the handshake at the connect
+    /// deadline, as Go's `recvServerKey` does under `connectLocked`'s 10 s context
+    /// (derp/derphttp/derphttp_client.go:414-419,505-527).
+    #[tokio::test(start_paused = true)]
+    async fn connect_deadline_covers_the_server_key() {
+        let (client, _server) = tokio::io::duplex(4096);
+        let keys = NodeKeyPair::new();
+        let start = time::Instant::now();
+        let result = time::timeout(
+            Duration::from_secs(60),
+            Client::handshake_until(client, &keys, Some(start + CONNECT_TIMEOUT), None),
+        )
+        .await
+        .expect("a silent server must not hang the handshake");
+        assert!(matches!(result, Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+        assert_eq!(start.elapsed(), CONNECT_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_deadline_covers_a_blocked_client_info_write() {
+        // Enough space for ServerKey (45 bytes), too little for ClientInfo.
+        let (client, mut server) = tokio::io::duplex(48);
+        let keys = NodeKeyPair::new();
+        let start = time::Instant::now();
+        let deadline = start + CONNECT_TIMEOUT;
+        let mut handshake = Box::pin(Client::handshake_until(client, &keys, Some(deadline), None));
+        assert!(futures::poll!(&mut handshake).is_pending());
+        time::advance(Duration::from_secs(9)).await;
+        send_server_key(&mut server).await;
+        let result = time::timeout(Duration::from_secs(20), handshake)
+            .await
+            .expect("a blocked write must time out");
+        assert!(matches!(result, Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_buffered_server_key_cannot_revive_an_expired_connect() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let keys = NodeKeyPair::new();
+        let deadline = time::Instant::now() + CONNECT_TIMEOUT;
+        let mut handshake = Box::pin(Client::handshake_until(client, &keys, Some(deadline), None));
+        assert!(futures::poll!(&mut handshake).is_pending());
+        time::advance(CONNECT_TIMEOUT + Duration::from_secs(1)).await;
+        send_server_key(&mut server).await;
+        let result = time::timeout(Duration::from_secs(1), handshake)
+            .await
+            .expect("a late key must not start the 120 s ServerInfo wait");
+        assert!(matches!(result, Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+    }
+
+    /// A server that accepts TCP and never answers the TLS ClientHello (a captive portal, a broken
+    /// middlebox) fails the connect at its deadline instead of hanging the region. Go closes the
+    /// TCP connection when `connectLocked`'s context ends (derp/derphttp/derphttp_client.go:505-527).
+    /// Loopback only; a short deadline stands in for [`CONNECT_TIMEOUT`].
+    #[tokio::test]
+    async fn connect_deadline_covers_a_stalled_tls_handshake() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind((core::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut byte = [0u8; 1];
+            conn.read_exact(&mut byte).await.unwrap();
+            assert_eq!(byte[0], 0x16, "expected a TLS handshake record");
+            // Never answer. The timeout must close the socket and let us read EOF.
+            tokio::io::copy(&mut conn, &mut tokio::io::sink())
+                .await
+                .unwrap();
+        });
+        let region = [ServerConnInfo {
+            hostname: "derp.invalid".to_owned(),
+            ipv4: IpUsage::FixedAddr(core::net::Ipv4Addr::LOCALHOST),
+            ipv6: IpUsage::Disable,
+            tls_validation_config: TlsValidationConfig::CommonName {
+                common_name: "derp.invalid".to_owned(),
+            },
+            https_port: port,
+            stun_port: None,
+            stun_only: false,
+            supports_port_80: false,
+        }];
+
+        let deadline = time::Instant::now() + Duration::from_secs(1);
+        let result = time::timeout(
+            Duration::from_secs(30),
+            super::connect_until(&region, deadline, &crate::NetUnderlay::default()),
+        )
+        .await
+        .expect("a stalled TLS handshake must not hang the connect");
+        assert!(
+            matches!(&result, Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut),
+            "expected a timeout, got {:?}",
+            result.map(|_| ())
+        );
+        assert!(time::Instant::now() >= deadline);
+        time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("timed-out TLS client kept its socket open")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recv_deadline_disconnects_silent_relay() {
+        let (client, _server) = client_pair();
+        let start = time::Instant::now();
+        let result = time::timeout(Duration::from_secs(121), client.recv_one())
+            .await
+            .expect("read must time out");
+        assert!(matches!(result, Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+        assert!(start.elapsed() >= Duration::from_secs(120));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recv_deadline_survives_cancellation_and_partial_frames() {
+        let (client, mut server) = client_pair();
+        // The region loop cancels recv whenever an outgoing packet wins its select.
+        assert!(futures::poll!(Box::pin(client.recv_one())).is_pending());
+        time::advance(Duration::from_secs(90)).await;
+        server
+            .write_all(&[FrameType::RecvPacket as u8, 0, 0, 0, 32, 1])
+            .await
+            .unwrap();
+        let mut recv = Box::pin(client.recv_one());
+        assert!(futures::poll!(&mut recv).is_pending());
+        time::advance(Duration::from_secs(29)).await;
+        assert!(futures::poll!(&mut recv).is_pending());
+        let result = time::timeout(Duration::from_secs(2), recv)
+            .await
+            .expect("120s read deadline");
+        assert!(matches!(result, Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+
+        // A late completion cannot revive a connection that already timed out.
+        server.write_all(&[1; 31]).await.unwrap();
+        let retry = time::timeout(Duration::from_secs(1), client.recv_one())
+            .await
+            .unwrap();
+        assert!(matches!(retry, Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut));
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(deprecated)]
+    async fn buffered_packet_cannot_revive_an_expired_read() {
+        let (client, mut server) = client_pair();
+        assert!(futures::poll!(Box::pin(client.recv_one())).is_pending());
+        time::advance(Duration::from_secs(121)).await;
+        server
+            .write_all(&[FrameType::RecvPacket as u8, 0, 0, 0, 33])
+            .await
+            .unwrap();
+        server.write_all(&[7; 33]).await.unwrap();
+        for _ in 0..2 {
+            let result = client.recv_one().await;
+            assert!(
+                matches!(result, Err(Error::IoFailure(e)) if e.kind() == io::ErrorKind::TimedOut)
+            );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(deprecated)]
+    async fn recv_deadline_renews_on_keepalive_and_skipped_frames() {
+        let (client, mut server) = client_pair();
+        let mut recv = Box::pin(client.recv_one());
+        assert!(futures::poll!(&mut recv).is_pending());
+        for typ in [FrameType::KeepAlive as u8, 0x7f] {
+            time::advance(Duration::from_secs(90)).await;
+            assert!(futures::poll!(&mut recv).is_pending());
+            server.write_all(&[typ, 0, 0, 0, 0]).await.unwrap();
+            assert!(futures::poll!(&mut recv).is_pending());
+        }
+        time::advance(Duration::from_secs(90)).await;
+        assert!(futures::poll!(&mut recv).is_pending());
+        server
+            .write_all(&[FrameType::RecvPacket as u8, 0, 0, 0, 33])
+            .await
+            .unwrap();
+        server.write_all(&[7; 33]).await.unwrap();
+        let (src, packet) = recv.await.expect("still receiving after 270 seconds");
+        assert_eq!(src, NodePublicKey::from([7; 32]));
+        assert_eq!(packet.as_ref(), &[7]);
     }
 
     /// Wiring guard for the server-advertised send rate-limit: `send_one` must DROP (silently, as
@@ -535,19 +944,13 @@ mod tests {
     async fn send_one_honors_server_rate_limit() {
         use crate::rate_limit::{RateLimiter, send_packet_wire_len};
 
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let (read_conn, write_conn) = tokio::io::split(client_io);
+        let (mut client, server_io) = client_pair();
 
         // A 4-byte payload's wire size, and a burst that admits exactly ONE such packet (rate 0 so
         // no refill within the test — `from_server_info` rejects rate 0, so build directly).
         let payload = [1u8, 2, 3, 4];
         let one_packet = send_packet_wire_len(payload.len());
-        let client = Client {
-            read_conn: Mutex::new(FramedRead::new(read_conn, frame::Codec)),
-            write_conn: Mutex::new(FramedWrite::new(write_conn, frame::Codec)),
-            // burst == one packet, rate 1 byte/s (negligible refill across the back-to-back sends).
-            rate_limiter: std::sync::Mutex::new(Some(RateLimiter::new(1, one_packet))),
-        };
+        client.rate_limiter = std::sync::Mutex::new(Some(RateLimiter::new(1, one_packet)));
 
         let dest = NodePublicKey::from([0x42u8; 32]);
         // First send fits the full burst → delivered. Second (same instant, bucket drained) → dropped.
@@ -588,13 +991,7 @@ mod tests {
         for len in [1348usize, 1196] {
             let msg: Vec<u8> = (0..len).map(|i| i as u8).collect();
 
-            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-            let (read_conn, write_conn) = tokio::io::split(client_io);
-            let client = Client {
-                read_conn: Mutex::new(FramedRead::new(read_conn, frame::Codec)),
-                write_conn: Mutex::new(FramedWrite::new(write_conn, frame::Codec)),
-                rate_limiter: std::sync::Mutex::new(None),
-            };
+            let (client, server_io) = client_pair();
             let dest = NodePublicKey::from([0x42u8; 32]);
             client.send_one(dest, &msg).await.expect("send");
             drop(client);
@@ -650,9 +1047,7 @@ mod tests {
 
     /// Regression for the forward-compatible catch-all: a known-but-unhandled server frame type
     /// (here `Pong`, 0x13, which the client never special-cases) must hit the `t => skip` arm and be
-    /// ignored, not tear down the connection. (A *truly unknown* wire byte is rejected earlier by the
-    /// codec's `FrameType::try_from`, so it can't reach `recv_one`; a known-but-unhandled variant is
-    /// what actually exercises the catch-all — the arm most likely to silently regress.)
+    /// ignored. The codec skips unknown wire types before this match.
     #[tokio::test]
     async fn unhandled_known_frame_type_is_skipped_not_fatal() {
         let client = client_fed(&[(FrameType::Pong, &[0u8; 8])]).await;
@@ -798,13 +1193,17 @@ mod tests {
         }]
     }
 
-    /// Regression for `tsr-u6i`: the free `connect` must report an unreachable region as `Ok(None)`,
+    /// Regression for `tsr-u6i`: the region connect must report an unreachable region as `Ok(None)`,
     /// never `.unwrap()`-panic. (The bug `.unwrap()`'d the `dial_region_tls` result, which panics on
     /// a TLS-setup `Err`; this also pins that the no-reachable-server path stays a clean `Ok(None)`.)
     #[tokio::test]
     async fn connect_unreachable_region_is_none_not_panic() {
         let region = unreachable_region();
-        let got = super::connect(&region).await;
+        let got = super::connect_until(
+            &region,
+            time::Instant::now() + CONNECT_TIMEOUT,
+            &crate::NetUnderlay::default(),
+        ).await;
         assert!(
             matches!(got, Ok(None)),
             "an unreachable region must be Ok(None), got {got:?}"
@@ -823,6 +1222,101 @@ mod tests {
         assert!(
             got.is_err(),
             "Client::connect on an unreachable region must be Err, not a panic or Ok"
+        );
+    }
+
+    /// Client-initiated `ping` resolves `Ok(())` when the server echoes the matching 8-byte
+    /// `Pong` while `recv_one` is reading (Go v1.106.0 `derphttp.Client.Ping`,
+    /// derp/derphttp/derphttp_client.go:1053-1074).
+    #[tokio::test(start_paused = true)]
+    async fn ping_succeeds_when_matching_pong_arrives() {
+        let (client, server_io) = client_pair();
+        let client = std::sync::Arc::new(client);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let mut server_fr = FramedRead::new(server_read, frame::Codec);
+        let mut server_fw = FramedWrite::new(server_write, frame::Codec);
+
+        let reader = tokio::spawn({
+            let client = client.clone();
+            async move {
+                drop(client.recv_one().await);
+            }
+        });
+
+        let server = tokio::spawn(async move {
+            let frame = server_fr.next().await.unwrap().unwrap();
+            let (ping, _) = frame
+                .get()
+                .as_type::<Ping>()
+                .expect("client must send a Ping frame");
+            let pong: frame::Pong = (*ping).into();
+            server_fw
+                .send(RawFrame::from_body(&pong, 0).unwrap())
+                .await
+                .unwrap();
+        });
+
+        client
+            .ping(Duration::from_secs(3))
+            .await
+            .expect("matching pong must resolve ping");
+        server.await.unwrap();
+        reader.abort();
+        assert!(
+            client.pending_pings.lock().unwrap().is_empty(),
+            "completed ping must not leave an entry in pending_pings"
+        );
+    }
+
+    /// A `Pong` with a different payload must not satisfy an in-flight `ping`, which times out
+    /// at the deadline and cleans up its waiter.
+    #[tokio::test(start_paused = true)]
+    async fn ping_ignores_mismatched_pong_and_times_out() {
+        let (client, server_io) = client_pair();
+        let client = std::sync::Arc::new(client);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let mut server_fr = FramedRead::new(server_read, frame::Codec);
+        let mut server_fw = FramedWrite::new(server_write, frame::Codec);
+
+        let reader = tokio::spawn({
+            let client = client.clone();
+            async move {
+                drop(client.recv_one().await);
+            }
+        });
+
+        let server = tokio::spawn(async move {
+            let frame = server_fr.next().await.unwrap().unwrap();
+            let (ping, _) = frame
+                .get()
+                .as_type::<Ping>()
+                .expect("client must send a Ping frame");
+            let mut wrong = ping.payload;
+            wrong[0] ^= 0xff;
+            let pong = frame::Pong { payload: wrong };
+            server_fw
+                .send(RawFrame::from_body(&pong, 0).unwrap())
+                .await
+                .unwrap();
+            // Keep the server half open until the ping times out.
+            std::future::pending::<()>().await;
+        });
+
+        let start = time::Instant::now();
+        let err = client
+            .ping(Duration::from_secs(3))
+            .await
+            .expect_err("mismatched pong must not resolve ping");
+        assert!(
+            matches!(err, Error::IoFailure(ref io) if io.kind() == io::ErrorKind::TimedOut),
+            "expected TimedOut, got {err:?}"
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+        server.abort();
+        reader.abort();
+        assert!(
+            client.pending_pings.lock().unwrap().is_empty(),
+            "timed-out ping must clean up pending_pings"
         );
     }
 }

@@ -161,7 +161,9 @@ pub use ts_control::UserProfile;
 #[doc(inline)]
 pub use ts_control::tls::{CertifiedKey, TlsAcceptor, TlsStream};
 #[doc(inline)]
-pub use ts_control::{CertError, MISSING_CERT_RPC, ServeConfig, ServeState, ServeTarget};
+pub use ts_control::{
+    CertError, ConfigError, MISSING_CERT_RPC, ServeConfig, ServeState, ServeTarget,
+};
 /// The netmap DNS configuration returned by [`Device::dns_config`] (Go `netmap.NetworkMap.DNS`).
 #[doc(inline)]
 pub use ts_control::{DnsConfig, DnsResolver, ExtraRecord};
@@ -193,15 +195,17 @@ use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
 pub use ts_runtime::fallback_tcp::{
     FallbackConnFuture, FallbackConnHandler, FallbackDecision, FallbackTcpHandle,
 };
+#[doc(inline)]
+pub use ts_runtime::health;
 use ts_runtime::peer_tracker::PeerRefresh;
 #[doc(inline)]
 pub use ts_runtime::taildrop::WaitingFile;
 #[doc(inline)]
 pub use ts_runtime::{
-    BoundUdpSocket, DeviceState, DnsQueryResult, ExitNodeSuggestion, FileTarget, IpnBusWatcher,
-    NetcheckReport, Notify, NotifyWatchOpt, PacketSocket, PortMapFacets, PortMapStatus,
-    RegionLatency, RegistrationError, Status, StatusNode, TailnetStatus, TkaLogEntry,
-    UdpSocketBinder, WhoIs,
+    BoundUdpSocket, DeviceState, DnsQueryResult, ExitNodeSuggestion, FileTarget, HealthState, IpnBusResumeHandle,
+    IpnBusWatcher, NetcheckReport, Notify, NotifyWatchOpt, PacketSocket, PeerPatch, PortMapFacets, PortMapStatus,
+    RegionLatency, RegistrationError, Severity, Status, StatusNode, TailnetStatus, TkaLogEntry,
+    UdpSocketBinder, UnhealthyState, UnhealthyStateAction, WarnableCode, WatchError, WhoIs,
 };
 #[cfg(feature = "network-monitor")]
 #[doc(inline)]
@@ -239,6 +243,9 @@ pub use loopback::LoopbackHandle;
 /// construction-time.
 pub struct Device {
     runtime: ts_runtime::Runtime,
+    /// Authority allowed in an SSH check URL.
+    #[cfg(feature = "ssh")]
+    control_server_url: url::Url,
     /// Command channel to the application netstack. `None` in TUN transport mode, where there is
     /// no userspace application netstack; the channel-driven socket APIs ([`Device::udp_bind`],
     /// [`Device::tcp_listen`], [`Device::tcp_connect`], [`Device::ping`]) are unsupported there.
@@ -255,8 +262,8 @@ pub struct Device {
     serve: std::sync::Mutex<Option<ts_runtime::serve::ServeManager>>,
     /// The live Funnel ingress manager (`tsnet`'s `ListenFunnel` data path), built on
     /// [`Device::listen_funnel`](crate::Device::listen_funnel). Held here so its TLS-termination pump and the installed peerAPI
-    /// ingress sink stay alive for the device's life (and tear down when a new `listen_funnel`
-    /// replaces it, or the `Device` drops). `None` until the first `listen_funnel`.
+    /// ingress sink stay alive until the receiver closes, a new listener replaces it or
+    /// the `Device` drops. `None` until the first `listen_funnel`.
     funnel: std::sync::Mutex<Option<ts_runtime::funnel::FunnelManager>>,
 }
 
@@ -276,6 +283,17 @@ fn taildrop_err(e: ts_runtime::taildrop::TaildropError) -> Error {
         }
         TaildropError::Io(_) => Error::Internal(InternalErrorKind::Io),
     }
+}
+
+// Go returns ErrNoTaildrop when the manager is unavailable (feature/taildrop/retrieve.go:65-68).
+async fn await_taildrop_files(
+    store: Option<&ts_runtime::taildrop::TaildropStore>,
+) -> Result<Vec<WaitingFile>, Error> {
+    store
+        .ok_or(Error::Internal(InternalErrorKind::BadRequest))?
+        .await_waiting_files()
+        .await
+        .map_err(|_| Error::Internal(InternalErrorKind::Actor))
 }
 
 /// Map a [`ts_runtime::taildrop_send::TaildropSendError`] (the Taildrop *sender*) to the
@@ -315,13 +333,13 @@ fn taildrop_send_err(e: ts_runtime::taildrop_send::TaildropSendError) -> Error {
 /// address to another peer). The tracker decides this in one step, so the lookups and the netmap
 /// check cannot see two different netmaps.
 ///
-/// [`PeerRefresh::Withdrawn`] means a netmap (live or replayed from the disk cache) arrived without
-/// the peer: control withdrew it, and may have given its address to another node. The upload checks
+/// [`PeerRefresh::Withdrawn`] means a live map or a cache replay under the boot key arrived
+/// without the peer. Control may have given its address to another node. The upload checks
 /// neither node id nor node key, so dialing the snapshot could hand the file to that node; the send
 /// is refused with [`InternalErrorKind::NotFound`], as Go answers a send to a peer missing from its
-/// netmap with "node not found" (`feature/taildrop/localapi.go:108-117`). Before the first netmap
-/// ([`PeerRefresh::NoNetmap`]) the snapshot is all there is; using it keeps the pre-existing
-/// behaviour, and the CGNAT assertion still bounds where the send can go.
+/// netmap with "node not found" (`feature/taildrop/localapi.go:108-117`). A cache replay under
+/// another key leaves the peer set unknown ([`PeerRefresh::NoNetmap`]) until a live map arrives.
+/// In that case the snapshot is all there is, and the CGNAT assertion still bounds the send.
 fn taildrop_dst(snapshot: &NodeInfo, refresh: &PeerRefresh) -> Result<SocketAddr, Error> {
     let peer = match refresh {
         PeerRefresh::Current(current) => current.as_ref(),
@@ -341,6 +359,15 @@ fn taildrop_dst(snapshot: &NodeInfo, refresh: &PeerRefresh) -> Result<SocketAddr
     }
 
     Ok(dst)
+}
+
+/// Resolve the effective auth key at the [`Device::new`] boundary: an explicit `auth_key` argument
+/// takes precedence over [`Config::auth_key`].
+pub(crate) fn effective_device_auth_key(
+    config: &Config,
+    auth_key: Option<String>,
+) -> Option<String> {
+    auth_key.or_else(|| config.auth_key.clone())
 }
 
 /// Resolve the effective registration auth key from `auth_key` plus the config's
@@ -402,13 +429,14 @@ impl Device {
     /// ```
     pub async fn new(config: &Config, auth_key: Option<String>) -> Result<Self, Error> {
         check_magic_env()?;
+        config.validate()?;
 
         // Resolve the effective registration auth key. The explicit `auth_key` argument wins; if it
         // is `None`, fall back to `config.auth_key` (Go `tsnet.Server.AuthKey`). When the
         // `identity-federation` feature is enabled, the resolved key is further passed through the
         // WIF / OAuth-client bootstrap, which exchanges an OAuth client secret (`tskey-client-…`) or
         // an IdP-issued OIDC token for a Tailscale auth key before registration (SaaS-only).
-        let auth_key = auth_key.or_else(|| config.auth_key.clone());
+        let auth_key = effective_device_auth_key(config, auth_key);
         let auth_key = resolve_auth_key(config, auth_key).await?;
 
         #[cfg(not(feature = "network-monitor"))]
@@ -440,6 +468,8 @@ impl Device {
 
         Ok(Self {
             runtime: rt,
+            #[cfg(feature = "ssh")]
+            control_server_url: config.control_server_url.clone(),
             channel,
             enable_ipv6: config.enable_ipv6,
             serve: std::sync::Mutex::new(None),
@@ -528,12 +558,7 @@ impl Device {
     /// node yet), matching Go returning invalid addresses before the node has joined.
     pub async fn tailscale_ips(&self) -> Result<(Ipv4Addr, Option<Ipv6Addr>), Error> {
         let me = self.self_node().await?;
-        let v4 = me.tailnet_address.ipv4.addr();
-        let v6 = me.tailnet_address.ipv6.addr();
-        // The decoder synthesizes the unspecified `::` placeholder on an IPv4-only tailnet; surface
-        // a real v6 only when IPv6 is enabled AND a non-placeholder address was assigned.
-        let v6 = (self.enable_ipv6 && !v6.is_unspecified()).then_some(v6);
-        Ok((v4, v6))
+        Ok(tailscale_ips_from_node(&me, self.enable_ipv6))
     }
 
     /// Bind a UDP socket to the specified [`SocketAddr`].
@@ -584,29 +609,37 @@ impl Device {
             .map_err(Into::into)
     }
 
+    /// Look up a tailnet node (peer first, then self) by MagicDNS name.
+    async fn node_by_name(&self, name: &str) -> Result<Option<NodeInfo>, Error> {
+        if let Some(peer) = self.peer_by_name(name).await? {
+            return Ok(Some(peer));
+        }
+
+        // tsnet's dnsMap also resolves our own name; fall back to self when no peer matches.
+        let me = self.self_node().await?;
+        if me.matches_name(name) {
+            return Ok(Some(me));
+        }
+
+        Ok(None)
+    }
+
     /// Resolve a tailnet peer (or this node) by MagicDNS name to its tailnet IPv4 address.
     ///
     /// This is an in-process lookup against the netmap we already hold — like `tsnet`'s in-memory
     /// `dnsMap`, it does not query any DNS server (there is no `100.100.100.100` resolver). The
     /// `name` may be a bare hostname or a fully-qualified MagicDNS name, with or without a trailing
     /// dot, in any case (matching is case-insensitive). Returns `Ok(None)` if no tailnet node has
-    /// that name.
+    /// that name, or if the matching node has no IPv4 address (e.g. an IPv6-only peer).
     ///
     /// Only MagicDNS names are resolved; names outside the tailnet are not looked up here, so the
-    /// caller's system resolver remains responsible for them. IPv6 is intentionally not resolved —
-    /// this fork operates IPv4-only on the tailnet.
+    /// caller's system resolver remains responsible for them. For family-aware IPv4/IPv6 dialing,
+    /// use [`Device::dial`], [`Device::dial_tcp`], or [`Device::dial_udp`].
     pub async fn resolve(&self, name: &str) -> Result<Option<Ipv4Addr>, Error> {
-        if let Some(peer) = self.peer_by_name(name).await? {
-            return Ok(Some(peer.tailnet_address.ipv4.addr()));
-        }
-
-        // tsnet's dnsMap also resolves our own name; fall back to self when no peer matches.
-        let me = self.self_node().await?;
-        if me.matches_name(name) {
-            return Ok(Some(me.tailnet_address.ipv4.addr()));
-        }
-
-        Ok(None)
+        let Some(node) = self.node_by_name(name).await? else {
+            return Ok(None);
+        };
+        Ok(select_node_ipv4(&node))
     }
 
     /// Run a real DNS query through the tailnet's MagicDNS responder (the `100.100.100.100`
@@ -653,36 +686,39 @@ impl Device {
     }
 
     /// Resolve a `host:port` string to a tailnet [`SocketAddr`], honoring the family forced by a
-    /// `network` suffix. The host may be an IP literal (parsed directly) or a MagicDNS name
-    /// (resolved via [`Device::resolve`], which yields a tailnet IPv4). Shared by [`Device::dial`]
-    /// and [`Device::dial_tcp`]. The IPv4-only invariant is enforced here: a `…6` network, or any v6
-    /// destination, requires `Config::enable_ipv6` and otherwise returns
+    /// `network` suffix (`tcp4`/`udp4` → IPv4, `tcp6`/`udp6` → IPv6, `tcp`/`udp` → IPv4 preferred
+    /// with IPv6 fallback when `enable_ipv6` is set). The host may be an IP literal (parsed
+    /// directly, unmapping IPv4-mapped IPv6 `::ffff:a.b.c.d`) or a MagicDNS name (resolved from the
+    /// netmap). Unspecified remotes (`0.0.0.0`/`[::]`) and port `0` are rejected at dial time.
+    /// Shared by [`Device::dial`], [`Device::dial_tcp`], and [`Device::dial_udp`]. A `…6` network,
+    /// or any v6 destination, requires `Config::enable_ipv6` and otherwise returns
     /// [`InternalErrorKind::BadRequest`] (a clean typed error rather than a downstream actor error).
     async fn resolve_dial_addr(
         &self,
         network: dial::Network,
         addr: &str,
     ) -> Result<SocketAddr, Error> {
-        let (host, port) = dial::split_host_port(addr)?;
+        resolve_dial_addr_with(network, addr, self.enable_ipv6, async |host| {
+            self.node_by_name(&host).await
+        })
+        .await
+    }
 
-        // An IP literal is used directly; otherwise resolve the MagicDNS name (IPv4 only).
-        let ip: IpAddr = if let Ok(ip) = host.parse::<IpAddr>() {
-            ip
-        } else {
-            self.resolve(host)
-                .await?
-                .ok_or(Error::Internal(InternalErrorKind::BadRequest))?
-                .into()
-        };
+    /// Pick this node's local source IP for a destination (or unspecified bind) of the requested
+    /// address family, routing through [`Device::tailscale_ips`] so `enable_ipv6` and unspecified
+    /// placeholders (`0.0.0.0`/`::`) are enforced before touching the netstack.
+    async fn local_ip_for_family(&self, want_ipv6: bool) -> Result<IpAddr, Error> {
+        let ips = self.tailscale_ips().await?;
+        select_local_ip(ips, want_ipv6)
+    }
 
-        dial::check_family(network.family, ip)?;
-
-        // IPv4-only invariant: a v6 destination is only reachable when IPv6 is provisioned.
-        if ip.is_ipv6() && !self.enable_ipv6 {
-            return Err(Error::Internal(InternalErrorKind::BadRequest));
-        }
-
-        Ok((ip, port).into())
+    /// Bind an ephemeral local UDP socket on this node's tailnet address of the same family as
+    /// `remote` and wrap it as a [`ConnectedUdpSocket`] (Go `tsnet/tsnet.go:984-995`).
+    async fn udp_connect(&self, remote: SocketAddr) -> Result<ConnectedUdpSocket, Error> {
+        let channel = self.channel()?;
+        let local_ip = self.local_ip_for_family(remote.is_ipv6()).await?;
+        let sock = channel.udp_bind((local_ip, 0).into()).await?;
+        Ok(ConnectedUdpSocket::new(sock, remote))
     }
 
     /// Connect to a tailnet address over TCP or UDP, the Rust analog of Go
@@ -690,9 +726,9 @@ impl Device {
     ///
     /// `network` is one of `"tcp"`, `"tcp4"`, `"tcp6"`, `"udp"`, `"udp4"`, `"udp6"`; `addr` is a
     /// `host:port` string where `host` is a MagicDNS name, an IPv4 literal, or a bracketed IPv6
-    /// literal (`[2001:db8::1]:443`). The host is resolved in-process via [`Device::resolve`] (no DNS
-    /// server). Returns a [`DialConn`] whose arm matches the transport — use [`Device::dial_tcp`]
-    /// when you want the TCP stream directly.
+    /// literal (`[2001:db8::1]:443`). The host is resolved in-process from the netmap (no DNS
+    /// server), honoring the requested address family. Returns a [`DialConn`] whose arm matches the
+    /// transport — use [`Device::dial_tcp`] when you want the TCP stream directly.
     ///
     /// Differences from Go (documented for parity): ports must be **numeric** (Go's `LookupPort`
     /// also resolves named ports like `"http"`; this fork avoids a services-file dependency), and
@@ -700,28 +736,15 @@ impl Device {
     ///
     /// # Errors
     /// [`InternalErrorKind::BadRequest`] for an unsupported `network`, a malformed/portless `addr`,
-    /// an unresolvable name, or a v6 destination while IPv6 is disabled; otherwise the transport's
-    /// own connect error.
+    /// an unspecified remote or port `0`, an unresolvable name, or a v6 destination while IPv6 is
+    /// disabled or unassigned; otherwise the transport's own connect error.
     pub async fn dial(&self, network: &str, addr: &str) -> Result<DialConn, Error> {
         let net = dial::parse_network(network)?;
         let remote = self.resolve_dial_addr(net, addr).await?;
 
         match net.transport {
             dial::Transport::Tcp => Ok(DialConn::Tcp(self.tcp_connect(remote).await?)),
-            dial::Transport::Udp => {
-                // Bind an ephemeral local UDP socket on this node's tailnet address of the SAME
-                // family as the remote, then connect it (Go's `Dial("udp", …)` returns a connected
-                // UDP `net.Conn`, with the local source picked by `IfElse(dst.Is6(), v6, v4)`). A v4
-                // local socket cannot send to a v6 peer, so the family must match `remote`. (TCP gets
-                // this for free: `tcp_connect` already picks the source family from `remote`.)
-                let local_ip: IpAddr = if remote.is_ipv6() {
-                    self.ipv6_addr().await?.into()
-                } else {
-                    self.ipv4_addr().await?.into()
-                };
-                let sock = self.udp_bind((local_ip, 0).into()).await?;
-                Ok(DialConn::Udp(ConnectedUdpSocket::new(sock, remote)))
-            }
+            dial::Transport::Udp => Ok(DialConn::Udp(self.udp_connect(remote).await?)),
         }
     }
 
@@ -769,13 +792,7 @@ impl Device {
                 addr,
             )
             .await?;
-        let local_ip: IpAddr = if remote.is_ipv6() {
-            self.ipv6_addr().await?.into()
-        } else {
-            self.ipv4_addr().await?.into()
-        };
-        let sock = self.udp_bind((local_ip, 0).into()).await?;
-        Ok(ConnectedUdpSocket::new(sock, remote))
+        self.udp_connect(remote).await
     }
 
     /// Bind a UDP socket from a `host:port` string, the Rust analog of Go
@@ -788,44 +805,18 @@ impl Device {
     ///
     /// # Errors
     /// [`InternalErrorKind::BadRequest`] for a non-UDP/unsupported `network`, a malformed addr, a
-    /// non-IP host, a family mismatch, or a v6 bind while IPv6 is disabled.
+    /// non-IP host, a family mismatch, or a v6 bind while IPv6 is disabled or unassigned.
     pub async fn listen_packet(
         &self,
         network: &str,
         addr: &str,
     ) -> Result<netstack::UdpSocket, Error> {
-        let net = dial::parse_network(network)?;
-        if net.transport != dial::Transport::Udp {
-            return Err(Error::Internal(InternalErrorKind::BadRequest));
-        }
-        let (host, port) = dial::split_host_port(addr)?;
-
-        // ListenPacket requires a valid IP host (Go rejects a name here).
-        let ip: IpAddr = host
-            .parse()
-            .map_err(|_| Error::Internal(InternalErrorKind::BadRequest))?;
-        dial::check_family(net.family, ip)?;
-
-        // A v6 bind (whether an explicit literal or an unspecified `[::]`) requires IPv6 to be
-        // provisioned — enforce the gate for BOTH cases (the unspecified `[::]` path used to skip it).
-        if ip.is_ipv6() && !self.enable_ipv6 {
-            return Err(Error::Internal(InternalErrorKind::BadRequest));
-        }
-
-        // An unspecified bind host (`0.0.0.0` / `[::]`) means "this node's tailnet address" — of the
-        // SAME family as the requested address, so a `udp6` `[::]:0` binds a v6 socket (it used to
-        // fall through to the v4 address regardless, silently yielding an IPv4 socket for a v6 listen).
-        let bind_ip: IpAddr = if ip.is_unspecified() {
-            if ip.is_ipv6() {
-                self.ipv6_addr().await?.into()
-            } else {
-                self.ipv4_addr().await?.into()
-            }
-        } else {
-            ip
-        };
-
-        self.udp_bind((bind_ip, port).into()).await
+        let bind_addr =
+            resolve_listen_packet_addr_with(network, addr, self.enable_ipv6, async |want_ipv6| {
+                self.local_ip_for_family(want_ipv6).await
+            })
+            .await?;
+        self.udp_bind(bind_addr).await
     }
 
     /// Connect to a TCP socket at the remote address.
@@ -834,16 +825,12 @@ impl Device {
     pub async fn tcp_connect(&self, remote: SocketAddr) -> Result<netstack::TcpStream, Error> {
         let channel = self.channel()?;
 
-        let ip: IpAddr = match remote.is_ipv4() {
-            true => self.ipv4_addr().await?.into(),
-            false => self.ipv6_addr().await?.into(),
-        };
-
-        // TODO(npry): collision checking
-        let ephemeral_port = rand::random_range(49152..=u16::MAX);
-
+        // As in Go v1.106.0 tsnet/tsnet.go:972-982, pick this node's source IP via
+        // `tailscale_ips()` (enforcing `enable_ipv6` and rejecting unspecified placeholders) and
+        // let the stack reserve an available source port.
+        let ip = self.local_ip_for_family(remote.is_ipv6()).await?;
         channel
-            .tcp_connect((ip, ephemeral_port).into(), remote)
+            .tcp_connect((ip, 0).into(), remote)
             .await
             .map_err(Into::into)
     }
@@ -895,7 +882,7 @@ impl Device {
                     .await
                     .map_err(ts_runtime::Error::from)?;
                 if let Some(peer) = peer {
-                    return Ok(Some(peer.tailnet_address.ipv4.addr()));
+                    return Ok(select_node_ipv4(&peer));
                 }
                 // tsnet's dnsMap also resolves our own name; fall back to self.
                 let me = control
@@ -904,7 +891,7 @@ impl Device {
                     .map_err(ts_runtime::Error::from)?
                     .ok_or(Error::Internal(InternalErrorKind::Actor))?;
                 if me.matches_name(&name) {
-                    Ok(Some(me.tailnet_address.ipv4.addr()))
+                    Ok(select_node_ipv4(&me))
                 } else {
                     Ok(None)
                 }
@@ -1058,6 +1045,23 @@ impl Device {
         self.runtime.suggest_exit_node().await?.map_err(Into::into)
     }
 
+    /// Suggest an exit node using the stable IDs permitted by `AllowedSuggestedExitNodes`.
+    ///
+    /// `None` allows every eligible peer, as in [`suggest_exit_node`](Self::suggest_exit_node).
+    /// An empty set permits none. The picker filters peers before ranking them, so it can
+    /// suggest the best permitted alternative even if the previous choice is now excluded.
+    ///
+    /// Both methods share the previous suggestion. The policy applies only to this call.
+    pub async fn suggest_exit_node_allowed(
+        &self,
+        allowed: Option<&std::collections::HashSet<StableNodeId>>,
+    ) -> Result<Option<ExitNodeSuggestion>, Error> {
+        self.runtime
+            .suggest_exit_node_allowed(allowed)
+            .await?
+            .map_err(Into::into)
+    }
+
     /// This node's key-expiry instant as Unix seconds (`Node.KeyExpiry` in Go), or `Ok(None)` if
     /// the key never expires.
     ///
@@ -1178,6 +1182,22 @@ impl Device {
         store
             .waiting_files()
             .map_err(|_| Error::Internal(InternalErrorKind::Actor))
+    }
+
+    /// Wait until this device has at least one fully-received Taildrop file, then return the
+    /// waiting files, sorted by name (Go `AwaitWaitingFiles`, `feature/taildrop/ext.go:293-328`,
+    /// which serves LocalAPI `GET /localapi/v0/files/?waitsec=N`).
+    ///
+    /// Returns at once when a file is already waiting; otherwise it wakes when a transfer
+    /// completes. A partial (unfinished) transfer never ends the wait. There is no built-in
+    /// deadline: bound it by dropping the future, for example with `tokio::time::timeout` or in a
+    /// `select!` against a client disconnect. Dropping it at any point is safe.
+    ///
+    /// Returns [`InternalErrorKind::BadRequest`] at once when Taildrop is disabled
+    /// (`Config::taildrop_dir` unset or the store failed to initialize), and
+    /// [`InternalErrorKind::Actor`] for a filesystem error while listing.
+    pub async fn taildrop_await_waiting_files(&self) -> Result<Vec<WaitingFile>, Error> {
+        await_taildrop_files(self.runtime.taildrop_store().as_deref()).await
     }
 
     /// Open a received Taildrop file by name for reading, returning the handle and its size (Go
@@ -1427,6 +1447,21 @@ impl Device {
         self.runtime.tka_disable(disablement_secret).await
     }
 
+    /// Forcibly disable Tailnet Lock locally and denylist the current authority's StateID so
+    /// subsequent syncs refuse to re-bootstrap the same lock (Go `TailnetLockForceLocalDisable`,
+    /// `ipn/ipnlocal/tailnet-lock.go:811-835`).
+    ///
+    /// Records `"{state_id1}:{state_id2}"` in [`PersistState::disallowed_tka_state_ids`](ts_keys::PersistState::disallowed_tka_state_ids)
+    /// (published via [`watch_key_state`](Device::watch_key_state) so the embedder persists it),
+    /// removes the local chain from storage, and clears enforcement.
+    ///
+    /// # Errors
+    /// [`std::io::ErrorKind::NotFound`] when Tailnet Lock is not active on this node;
+    /// another [`std::io::Error`] if removing the stored chain fails.
+    pub async fn tka_force_local_disable(&self) -> Result<(), std::io::Error> {
+        self.runtime.tka_force_local_disable().await
+    }
+
     /// Initialize Tailnet Lock for this tailnet with this node as the sole initial trusted key — the
     /// Rust analog of Go `LocalClient.NetworkLockInit` for the single-node "lock yourself in" case.
     ///
@@ -1562,6 +1597,31 @@ impl Device {
         self.runtime.exit_node()
     }
 
+    /// Toggle whether local LAN subnets remain directly reachable while an exit node is configured
+    /// (`--exit-node-allow-lan-access` / Go `Prefs.ExitNodeAllowLANAccess`), without recreating
+    /// the [`Device`].
+    ///
+    /// `Ok` means the preference is stored and republished to the runtime; an error means the
+    /// republish failed and the previous preference is kept. It does not confirm the host routes:
+    /// in TUN mode they are applied right after. If the host refuses a required route, the error
+    /// is logged, the previous host routes stay, and the next update tries again, as for every
+    /// other route change. Individual LAN routes (`allow = false`) and Linux throw routes
+    /// (`allow = true`) are best effort: if the host refuses one, it is logged and skipped
+    /// without failing the rest of the apply, so a refused LAN route leaves that subnet local.
+    pub async fn set_exit_node_allow_lan_access(&self, allow: bool) -> Result<(), Error> {
+        self.runtime
+            .set_exit_node_allow_lan_access(allow)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// The LAN-access preference last set with
+    /// [`set_exit_node_allow_lan_access`](Self::set_exit_node_allow_lan_access). It reports the
+    /// preference, not whether the host routes currently match it.
+    pub fn exit_node_allow_lan_access(&self) -> bool {
+        self.runtime.exit_node_allow_lan_access()
+    }
+
     /// Toggle whether this node accepts peer-advertised subnet routes at runtime, without recreating
     /// the [`Device`] — the equivalent of Go `tsnet`'s `LocalClient.EditPrefs(RouteAll)` /
     /// `tailscale set --accept-routes`.
@@ -1589,6 +1649,15 @@ impl Device {
         self.runtime.accept_routes()
     }
 
+    /// Update [`Config::exit_node_dns`] for new redirected DNS flows and peerAPI DoH requests.
+    /// Use a trusted, operator-selected resolver. Host lookups remain disabled with an exit
+    /// proxy or without exit egress. `None` restores the default refusal of private DNS
+    /// destinations and the usual peerAPI fallback to tailnet resolvers. Existing sockets,
+    /// host DNS settings and the control connection are unaffected.
+    pub fn set_exit_node_dns(&self, resolver: Option<SocketAddr>) {
+        self.runtime.set_exit_node_dns(resolver);
+    }
+
     /// Toggle whether this node accepts the tailnet's DNS configuration at runtime, without
     /// recreating the [`Device`] — the equivalent of Go `tsnet`'s `LocalClient.EditPrefs(CorpDNS)` /
     /// `tailscale set --accept-dns`.
@@ -1602,9 +1671,9 @@ impl Device {
     /// (the config is only gated at the read site, never destroyed), so the OFF→ON restore is
     /// automatic.
     ///
-    /// In TUN transport mode the in-datapath responder honors the toggle immediately, but the host
-    /// resolver/route programming (which points the host at `100.100.100.100`) is applied once at
-    /// device build and is not re-steered until the device is rebuilt.
+    /// In TUN mode the in-datapath responder honors this setting immediately. The host
+    /// resolver uses the setting from device creation until the device is rebuilt.
+    /// The IPv4 service route to `100.100.100.100/32` stays in place either way.
     pub async fn set_accept_dns(&self, accept: bool) -> Result<(), Error> {
         self.runtime
             .set_accept_dns(accept)
@@ -1731,6 +1800,31 @@ impl Device {
         self.runtime.device_state()
     }
 
+    /// Visible health warning texts (Go `health.Tracker.Strings`, `health/health.go:999-1046`).
+    ///
+    /// Non-blocking: reads the engine's health tracker directly without awaiting the control actor,
+    /// so it works in every [`DeviceState`] including before registration completes.
+    pub fn health(&self) -> Vec<String> {
+        self.runtime.health()
+    }
+
+    /// Structured snapshot of all visible, non-dependency-suppressed health warnings
+    /// (Go `health.Tracker.CurrentState`, `health/state.go:123-170`).
+    ///
+    /// Serializes to Go's `health.State` JSON shape (`{"Warnings": ...}`). Non-blocking.
+    pub fn health_state(&self) -> HealthState {
+        self.runtime.health_state()
+    }
+
+    /// Whether control has reported this node as removed and no subsequent netmap has cleared it
+    /// (Go `ipn/ipnlocal/local.go:1912-1934,1954-1958,2002`).
+    ///
+    /// Non-blocking. Remains `true` even while [`device_state`](Self::device_state) transitions to
+    /// [`DeviceState::NeedsLogin`] with a fresh interactive login URL.
+    pub fn is_node_removed(&self) -> bool {
+        self.runtime.is_node_removed()
+    }
+
     /// Watch the device connection-[`DeviceState`], reacting push-style to control connection
     /// transitions instead of polling [`status`](Self::status).
     ///
@@ -1746,6 +1840,24 @@ impl Device {
         self.runtime.watch_browser_url()
     }
 
+    /// Watch the node's identity as control last accepted it, for the embedder to persist.
+    ///
+    /// The initial value is the keys the device started with. Each time control accepts another node
+    /// key (a re-authentication after expiry), or clears the rotation anchor, the new
+    /// [`PersistState`](ts_keys::PersistState) is published, so a restart can register with the key control holds instead of
+    /// the one on disk. Await [`changed`](tokio::sync::watch::Receiver::changed), then write
+    /// [`borrow_and_update`](tokio::sync::watch::Receiver::borrow_and_update) without holding the
+    /// borrow across I/O. A rotation published before the first `changed` is not lost, and after
+    /// shutdown the last value is still delivered. The device never waits on the write.
+    ///
+    /// `tsnet::Server` (the `tsnet` feature) does this for its `dir` and `store`. A plain [`Device`]
+    /// built from [`Config::default_with_key_file`] should persist changes with
+    /// [`config::save_key_file`] so it restarts with the latest identity.
+    /// The value holds private keys: store it owner-only and never log it.
+    pub fn watch_key_state(&self) -> tokio::sync::watch::Receiver<ts_keys::PersistState> {
+        self.runtime.watch_key_state()
+    }
+
     /// Subscribe to the unified IPN notification bus (Go `ipn`'s `WatchIPNBus`).
     ///
     /// Returns an [`IpnBusWatcher`]; await [`next`](IpnBusWatcher::next) to receive [`Notify`]
@@ -1755,8 +1867,9 @@ impl Device {
     /// [`watch_state`](Self::watch_state) and [`watch_netmap`](Self::watch_netmap) by hand. `mask`
     /// ([`NotifyWatchOpt`]) front-loads the current state as an initial snapshot on subscribe
     /// (`INITIAL_STATE` / `INITIAL_NETMAP`), mirroring Go's `NotifyInitialState` /
-    /// `NotifyInitialNetMap`. Delivery is best-effort (a slow consumer drops notifications rather
-    /// than stalling the runtime); the stream ends when the device shuts down.
+    /// `NotifyInitialNetMap`. A full queue ends the watch and discards stale notifications.
+    /// Use [`recv`](IpnBusWatcher::recv) to distinguish lag from shutdown. In either case,
+    /// [`next`](IpnBusWatcher::next) returns `None`.
     pub async fn watch_ipn_bus(&self, mask: NotifyWatchOpt) -> Result<IpnBusWatcher, Error> {
         self.runtime.watch_ipn_bus(mask).await.map_err(Into::into)
     }
@@ -1772,6 +1885,8 @@ impl Device {
     ///   **not permanent** (the runtime keeps retrying and reaches `Running` once the user
     ///   authorizes). Auth-key callers treat this as failure; interactive callers should ignore it
     ///   and drive the flow via [`watch_state`](Self::watch_state).
+    /// - [`NodeRemoved`](RegistrationError::NodeRemoved) — control removed the node.
+    ///   The runner keeps retrying. Watch for a new map via [`watch_state`](Self::watch_state).
     /// - [`NetworkUnreachable`](RegistrationError::NetworkUnreachable) — **transient** (retry).
     /// - [`Timeout`](RegistrationError::Timeout) — no settled state within `timeout` (`None` waits
     ///   indefinitely).
@@ -1873,11 +1988,11 @@ impl Device {
     /// **secret key material**: it is never logged anywhere on this path — persist it to a `0600`
     /// file and never trace it.
     ///
-    /// **`min_validity` (honest "always fresh").** Go's `CertPairWithValidity` reuses a cached cert
-    /// when it has at least `min_validity` of its lifetime remaining, re-issuing otherwise. This
-    /// fork keeps **no cert cache** — every call issues fresh — so `min_validity` is accepted for
-    /// signature compatibility but does not alter behavior: a freshly issued (full-lifetime) cert
-    /// satisfies any `min_validity`. A reuse cache is separate future work; this does NOT fake one.
+    /// **`min_validity`.** Matches Go's `CertPairWithValidity` (`feature/acme/cert.go:175-181`):
+    /// reuses the cached certificate when it has at least `min_validity` of its lifetime
+    /// remaining, or renews synchronously otherwise. When `min_validity` is `None` (or zero),
+    /// returns the cached valid certificate and triggers background renewal if it is past 2/3 of
+    /// its lifetime.
     ///
     /// Fail-closed: returns a [`ts_control::CertError`] (never a self-signed or partial pair) on any
     /// ACME/HTTP failure. SaaS-only: a self-hosted control plane may 501 on set-dns, surfaced as
@@ -1894,21 +2009,28 @@ impl Device {
     /// Build a [`TlsAcceptor`] terminating TLS for `cfg.name` on the overlay (like `tsnet`'s
     /// `ListenTLS`).
     ///
-    /// Obtains the certificate via [`Device::get_certificate`] — so with the `acme` feature this
-    /// issues a real Let's Encrypt cert (when the control plane answers `set-dns`), and without it
-    /// (or when issuance is unavailable) it surfaces the same fail-closed
-    /// [`ts_control::CertError`] rather than ever serving a self-signed cert or downgrading to
-    /// plaintext. Terminate accepted overlay streams with [`ts_control::accept_tls`].
+    /// With the `acme` feature, obtains (or reuses from cache) a real Let's Encrypt cert and
+    /// backs the acceptor with a dynamic [`ts_control::DomainCertResolver`], so background
+    /// renewals at 2/3 of lifetime take effect for new handshakes without restarting the listener
+    /// (matching Go `tsnet/tsnet.go:1515` `GetCertificate`). Without `acme` (or when issuance is
+    /// unavailable), surfaces the same fail-closed [`ts_control::CertError`] rather than ever
+    /// serving a self-signed cert or downgrading to plaintext. Terminate accepted overlay streams
+    /// with [`ts_control::accept_tls`].
     pub async fn listen_tls(
         &self,
         cfg: &ts_control::ServeConfig,
     ) -> Result<TlsAcceptor, ts_control::CertError> {
-        // Route through Device::get_certificate (the acme-aware issuance path) rather than
-        // ts_control::listen_tls, which only knows the non-acme stub. Validate the serve config
-        // first (same fail-closed checks ts_control::listen_tls applies), then assemble the acceptor.
         cfg.validate()?;
-        let cert = self.get_certificate(&cfg.name).await?;
-        ts_control::tls_acceptor(cert)
+        #[cfg(feature = "acme")]
+        {
+            let resolver = self.runtime.listen_tls_resolver(cfg.name.clone()).await?;
+            ts_control::tls_acceptor_with_resolver(resolver)
+        }
+        #[cfg(not(feature = "acme"))]
+        {
+            let cert = self.get_certificate(&cfg.name).await?;
+            ts_control::tls_acceptor(cert)
+        }
     }
 
     /// The currently-stored Serve config (like `tsnet`'s `GetServeConfig`).
@@ -2008,8 +2130,9 @@ impl Device {
         // now, under the lock that the store happens under.
         let stored = slot.as_ref().map(|mgr| mgr.get()).unwrap_or_default();
         ts_control::validate_serve_config_update(&stored, &state).map_err(refuse)?;
-        let mgr =
-            slot.get_or_insert_with(|| ts_runtime::serve::ServeManager::new(channel, self_ipv4));
+        let mgr = slot.get_or_insert_with(|| {
+            ts_runtime::serve::ServeManager::new(channel, self_ipv4).with_whois(&self.runtime)
+        });
         Ok(mgr.set(state, resolved))
     }
 
@@ -2043,6 +2166,11 @@ impl Device {
     /// arrives on the overlay peerAPI listener), never a host socket; there is no self-signed or
     /// plaintext fallback. A new `listen_funnel` replaces the previous manager (its pump + sink tear
     /// down); dropping the `Device` tears it down too.
+    ///
+    /// **Turning Funnel off.** Drop the returned receiver (Go: close the `ListenFunnel` listener).
+    /// When the pump observes the close it removes the `/v0/ingress` route and clears
+    /// `HostInfo.IngressEnabled` for the next Hostinfo update to control. Calling
+    /// `listen_funnel` again turns it back on.
     pub async fn listen_funnel(
         &self,
         cfg: &ts_control::ServeConfig,
@@ -2057,34 +2185,29 @@ impl Device {
         ts_control::funnel_access(&me, cfg.port)?;
 
         // Gate 2 (fail-closed): obtain the node's `*.ts.net` cert via the ACME-aware path and build
-        // the TLS acceptor. A cert failure surfaces as FunnelError::Cert — never a plaintext listener.
-        let cert = self
-            .get_certificate(&cfg.name)
+        // a dynamically-renewing TLS acceptor. A cert failure surfaces as FunnelError::Cert — never
+        // a plaintext listener.
+        let acceptor = self
+            .listen_tls(cfg)
             .await
             .map_err(ts_control::FunnelError::Cert)?;
-        let acceptor = ts_control::tls_acceptor(cert).map_err(ts_control::FunnelError::Cert)?;
 
         // `opts.funnel_only` (reject tailnet-internal connections) is accepted for surface stability;
         // the ingress data path only ever carries relay-delivered public traffic, so there is no
         // tailnet-internal leg on this listener to reject. Documented as a no-op here for now.
         let _ = opts;
 
-        // Build the funnel manager + its ingress sink + the hand-back receiver, install the sink into
-        // the runtime's shared peerAPI `/v0/ingress` slot (making the route live), and flip the
-        // IngressEnabled map signal. Hold the manager on the device so its pump/sink live as long as
-        // the listener; replacing a prior manager tears the old one down on drop at end of scope.
-        let (manager, sink, receiver) = ts_runtime::funnel::FunnelManager::new(acceptor);
-        {
-            let slot = self.runtime.funnel_ingress_slot();
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
-        }
-        self.runtime
-            .ingress_active_flag()
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-
-        let old = {
+        // Serialize publication and manager replacement. Otherwise concurrent listens could
+        // publish A then B, store B then A, and drop B while its sink is the current one.
+        // Take the manager lock before the ingress slot and drop the old manager outside both.
+        let (old, receiver) = {
             let mut held = self.funnel.lock().unwrap_or_else(|e| e.into_inner());
-            held.replace(manager)
+            let (manager, receiver) = ts_runtime::funnel::FunnelManager::advertise(
+                acceptor,
+                self.runtime.funnel_ingress_slot(),
+                self.runtime.ingress_active_flag(),
+            );
+            (held.replace(manager), receiver)
         };
         drop(old);
 
@@ -2096,32 +2219,63 @@ impl Device {
     ///
     /// **Fail-closed.** Mirrors Go `tsnet.Server.ListenService`'s preconditions, enforced from this
     /// node's own netmap state ([`ts_control::resolve_service_listen`]): the `name` must be a valid
-    /// `svc:<dns-label>`, this node must be **tagged** (Go `ErrUntaggedServiceHost`), and control
-    /// must have assigned the service a VIP address on this node (delivered via the `service-host`
-    /// node-capability — see [`ts_control::Node::service_addresses`]). Any unmet precondition
-    /// returns a typed [`ts_control::ServiceError`] before binding anything.
+    /// `svc:<dns-label>`, the port must not be 0, and this node must be **tagged** (Go
+    /// `ErrUntaggedServiceHost`). A failed precondition returns a typed
+    /// [`ts_control::ServiceError`] before anything is advertised or bound.
     ///
-    /// When all hold, this binds a [`tcp_listen`][Device::tcp_listen] on the service VIP and the
-    /// configured `mode` port over the **overlay netstack** (never a host socket) and returns the
-    /// listener. The netstack already accepts packets for control-assigned VIPs (they are injected
-    /// alongside the node's own tailnet address), so the listener is reachable by tailnet peers.
+    /// When they hold, this first advertises `(name, mode.port())` in the node's VIP services (Go
+    /// `advertiseService` plus `ServeConfig.Services[name].TCP`, `tsnet/tsnet.go:1983-2067`,
+    /// `ipn/ipnlocal/serve.go:529-559`) and queues a non-streaming Hostinfo map update carrying the
+    /// new `ServicesHash`, sent as soon as a control map stream is live (Go
+    /// `maybeSentHostinfoIfChangedLocked` / `maybeUpdateHostinfoServicesHashLocked`,
+    /// `ipn/ipnlocal/local.go:8048-8066`, `ipn/ipnlocal/serve.go:1884-1891`). Control fetches
+    /// c2n `/vip-services` when `ServicesHash` changes and assigns the service a VIP (the
+    /// `service-host` node capability, [`ts_control::Node::service_addresses`]), so this then
+    /// **waits** for that VIP when it is not there yet. It has no deadline: wrap the call in a
+    /// timeout if you need one. To host several ports of one service, start the `listen_service`
+    /// calls concurrently, because control may wait for all of a service's ports before it assigns
+    /// the VIP. Once the VIP is known, this binds a [`tcp_listen`][Device::tcp_listen] on the VIP
+    /// and port over the **overlay netstack** (never a host socket) and returns the listener.
+    ///
+    /// Dropping the listener, or the future before it resolves, withdraws its port (and the
+    /// service when it was the last listener for it; Go `ServiceListener.Close`,
+    /// `tsnet/tsnet.go:1836-1936`) and queues another non-streaming Hostinfo map update with the
+    /// updated `ServicesHash`. A second listener on the same service and port while the first is
+    /// live is refused (`tsnet/tsnet.go:2017-2023`) without sending an update.
     ///
     /// The `Tun`/L3 service mode is unsupported (a TODO in upstream tsnet); only TCP/HTTP modes
     /// (which bind the same VIP:port at the listen layer) are offered. Returns an error in TUN
-    /// transport mode (there is no application netstack to bind on).
+    /// transport mode (there is no application netstack to bind on), before anything is
+    /// advertised and without waiting for a VIP.
     pub async fn listen_service(
         &self,
         name: &str,
         mode: ts_control::ServiceMode,
     ) -> Result<netstack::TcpListener, ts_control::ServiceError> {
-        let me = self
-            .self_node()
+        // TUN transport mode has no application netstack to bind on: fail before advertising the
+        // service, so the call neither publishes a port it can never serve nor waits for a VIP.
+        let channel = self
+            .channel()
+            .map_err(|e| ts_control::ServiceError::Listen(e.to_string()))?;
+        let mut self_node = self
+            .runtime
+            .control
+            .ask(ts_runtime::control_runner::WatchSelfNode)
             .await
             .map_err(|e| ts_control::ServiceError::Listen(e.to_string()))?;
-        let listen_addr = ts_control::resolve_service_listen(&me, name, mode, self.enable_ipv6)?;
-        self.tcp_listen(listen_addr)
+        let (listen_addr, guard) = ts_control::advertise_and_resolve_service_listen(
+            &mut self_node,
+            &self.runtime.hosted_services(),
+            name,
+            mode,
+            self.enable_ipv6,
+        )
+        .await?;
+        let listener = channel
+            .tcp_listen(listen_addr)
             .await
-            .map_err(|e| ts_control::ServiceError::Listen(e.to_string()))
+            .map_err(|e| ts_control::ServiceError::Listen(Error::from(e).to_string()))?;
+        Ok(listener.with_on_drop(move || drop(guard)))
     }
 
     /// Attempt to gracefully shut down this device's runtime.
@@ -2207,6 +2361,159 @@ guarantees.
     Ok(())
 }
 
+fn tailscale_ips_from_node(me: &NodeInfo, enable_ipv6: bool) -> (Ipv4Addr, Option<Ipv6Addr>) {
+    let v4 = me.tailnet_address.ipv4.addr();
+    let v6 = me.tailnet_address.ipv6.addr();
+    // The decoder synthesizes the unspecified `::` placeholder on an IPv4-only tailnet; surface
+    // a real v6 only when IPv6 is enabled AND a non-placeholder address was assigned.
+    let v6 = (enable_ipv6 && !v6.is_unspecified()).then_some(v6);
+    (v4, v6)
+}
+
+/// Extract a node's real IPv4 tailnet address, ignoring the synthesized `0.0.0.0` placeholder
+/// (`ts_control/src/node.rs:1319`) for IPv6-only nodes.
+fn select_node_ipv4(node: &NodeInfo) -> Option<Ipv4Addr> {
+    let v4 = node.tailnet_address.ipv4.addr();
+    (!v4.is_unspecified()).then_some(v4)
+}
+
+/// Select the best tailnet IP from `node` for the requested dial `family`, honoring `enable_ipv6`
+/// and ignoring synthesized unspecified placeholders (`0.0.0.0` / `::`).
+///
+/// Mirrors Go v1.106.0 `ipn/ipnlocal/resolve.go:114-143` (`nodeAddrForNetwork`):
+/// - `Family::V4` (`tcp4`/`udp4`): IPv4 only.
+/// - `Family::V6` (`tcp6`/`udp6`): IPv6 only (requires `enable_ipv6`).
+/// - `Family::Any` (`tcp`/`udp`): prefers IPv4, falls back to IPv6 when `enable_ipv6` is set.
+fn select_node_ip(node: &NodeInfo, family: dial::Family, enable_ipv6: bool) -> Option<IpAddr> {
+    let v4 = select_node_ipv4(node).map(IpAddr::V4);
+    let v6 = node.tailnet_address.ipv6.addr();
+    let v6 = (enable_ipv6 && !v6.is_unspecified()).then_some(IpAddr::V6(v6));
+
+    match family {
+        dial::Family::V4 => v4,
+        dial::Family::V6 => v6,
+        dial::Family::Any => v4.or(v6),
+    }
+}
+
+/// Select this node's local source IP for a destination or unspecified bind of the requested
+/// family, mirroring Go v1.106.0 `tsnet/tsnet.go:976-977,988-989` (`s.TailscaleIPs()`).
+///
+/// Rejects unspecified placeholders (`0.0.0.0` / `::`) and rejects IPv6 when disabled or
+/// unassigned, returning [`InternalErrorKind::BadRequest`] before touching the netstack.
+fn select_local_ip(ips: (Ipv4Addr, Option<Ipv6Addr>), want_ipv6: bool) -> Result<IpAddr, Error> {
+    if want_ipv6 {
+        ips.1
+            .filter(|ip| !ip.is_unspecified())
+            .map(IpAddr::V6)
+            .ok_or(Error::Internal(InternalErrorKind::BadRequest))
+    } else {
+        (!ips.0.is_unspecified())
+            .then_some(IpAddr::V4(ips.0))
+            .ok_or(Error::Internal(InternalErrorKind::BadRequest))
+    }
+}
+
+/// Resolve a dial `host:port` string against an in-process node lookup, honoring `network.family`
+/// and `enable_ipv6`.
+///
+/// Mirrors Go v1.106.0 `net/tsdial/tsdial.go:421-435` (`resolveAddr`),
+/// `ipn/ipnlocal/resolve.go:59-76,114-143` (`resolveMagicDNS`, `nodeAddrForNetwork`), and
+/// `tsnet/dns_lookup.go:37-57` (trim, IPv4-mapped IPv6 unmapping, family check).
+async fn resolve_dial_addr_with<F, Fut>(
+    network: dial::Network,
+    addr: &str,
+    enable_ipv6: bool,
+    lookup_node: F,
+) -> Result<SocketAddr, Error>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: core::future::Future<Output = Result<Option<NodeInfo>, Error>>,
+{
+    let (host, port) = dial::split_host_port(addr)?;
+    if port == 0 {
+        return Err(Error::Internal(InternalErrorKind::BadRequest));
+    }
+
+    let host = host.trim();
+    if host.is_empty() {
+        return Err(Error::Internal(InternalErrorKind::BadRequest));
+    }
+
+    if network.family == dial::Family::V6 && !enable_ipv6 {
+        return Err(Error::Internal(InternalErrorKind::BadRequest));
+    }
+
+    // Parse IP literals directly, unmapping IPv4-mapped IPv6 (`::ffff:a.b.c.d` -> `a.b.c.d`)
+    // before checking family (Go v1.106.0 `tsnet/dns_lookup.go:51-57`).
+    let literal = host.strip_suffix('.').unwrap_or(host);
+    let ip: IpAddr = if let Ok(ip) = literal.parse::<IpAddr>() {
+        ip.to_canonical()
+    } else {
+        let node = lookup_node(host.to_owned())
+            .await?
+            .ok_or(Error::Internal(InternalErrorKind::BadRequest))?;
+        select_node_ip(&node, network.family, enable_ipv6)
+            .ok_or(Error::Internal(InternalErrorKind::BadRequest))?
+    };
+
+    if ip.is_unspecified() {
+        return Err(Error::Internal(InternalErrorKind::BadRequest));
+    }
+
+    dial::check_family(network.family, ip)?;
+
+    if ip.is_ipv6() && !enable_ipv6 {
+        return Err(Error::Internal(InternalErrorKind::BadRequest));
+    }
+
+    Ok((ip, port).into())
+}
+
+/// Resolve a `listen_packet` `host:port` string to the concrete bind [`SocketAddr`].
+async fn resolve_listen_packet_addr_with<F, Fut>(
+    network: &str,
+    addr: &str,
+    enable_ipv6: bool,
+    local_ip: F,
+) -> Result<SocketAddr, Error>
+where
+    F: FnOnce(bool) -> Fut,
+    Fut: core::future::Future<Output = Result<IpAddr, Error>>,
+{
+    let net = dial::parse_network(network)?;
+    if net.transport != dial::Transport::Udp {
+        return Err(Error::Internal(InternalErrorKind::BadRequest));
+    }
+    let (host, port) = dial::split_host_port(addr)?;
+
+    // ListenPacket requires a valid IP host (Go rejects a name here).
+    let trimmed = host.trim();
+    let ip: IpAddr = trimmed
+        .strip_suffix('.')
+        .unwrap_or(trimmed)
+        .parse::<IpAddr>()
+        .map_err(|_| Error::Internal(InternalErrorKind::BadRequest))?
+        .to_canonical();
+    dial::check_family(net.family, ip)?;
+
+    // A v6 bind (whether an explicit literal or an unspecified `[::]`) requires IPv6 to be
+    // provisioned — enforce the gate for BOTH cases.
+    if ip.is_ipv6() && !enable_ipv6 {
+        return Err(Error::Internal(InternalErrorKind::BadRequest));
+    }
+
+    // An unspecified bind host (`0.0.0.0` / `[::]`) means "this node's tailnet address" — of the
+    // SAME family as the requested address.
+    let bind_ip: IpAddr = if ip.is_unspecified() {
+        local_ip(ip.is_ipv6()).await?
+    } else {
+        ip
+    };
+
+    Ok((bind_ip, port).into())
+}
+
 #[cfg(test)]
 mod tests {
     use secrecy::ExposeSecret as _;
@@ -2234,6 +2541,94 @@ mod tests {
         assert_eq!(
             none_secret.map(|s| s.expose_secret().to_string()),
             None::<String>
+        );
+    }
+
+    #[test]
+    fn taildrop_wait_without_a_store_fails_on_first_poll() {
+        let wait = std::pin::pin!(await_taildrop_files(None));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            wait.poll(&mut cx),
+            std::task::Poll::Ready(Err(Error::Internal(InternalErrorKind::BadRequest)))
+        ));
+    }
+
+    /// `Device::new` checks the experimental opt-in before it validates the config, so this test
+    /// re-runs itself in a child process that has the opt-in set. The parent test process keeps
+    /// its own environment untouched, since other tests run in parallel with it.
+    #[test]
+    fn device_new_rejects_advertise_app_connector_before_control() {
+        const CHILD: &str = "TS_RS_TEST_APP_CONNECTOR_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(app_connector_rejected_before_control());
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::device_new_rejects_advertise_app_connector_before_control",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env(ENV_MAGIC_VAR, ENV_MAGIC_VALUE)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "child test failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "child test did not run:\n{stdout}"
+        );
+    }
+
+    async fn app_connector_rejected_before_control() {
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = control.local_addr().unwrap();
+        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = connections.clone();
+        let accept_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = control.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+
+        let config = Config {
+            control_server_url: format!("http://{addr}").parse().unwrap(),
+            allow_http_key_fetch: true,
+            advertise_app_connector: true,
+            ..Default::default()
+        };
+        let res = Device::new(&config, None).await;
+        tokio::task::yield_now().await;
+        accept_task.abort();
+
+        let err = match res {
+            Ok(_) => panic!("Device::new must reject advertise_app_connector = true"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err,
+            Error::InvalidConfig(ConfigError::AppConnectorUnsupported)
+        );
+        assert!(
+            err.to_string().contains("advertise_app_connector"),
+            "error should be actionable: {err}"
+        );
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "control was never dialled"
         );
     }
 
@@ -2398,5 +2793,322 @@ mod tests {
         // resolved key is the input verbatim; assert that too to pin the default-build behavior.
         #[cfg(not(feature = "identity-federation"))]
         assert_eq!(via_secret, Some(SAMPLE_KEY.to_string()));
+    }
+
+    fn node_with_addrs(hostname: &str, v4: Ipv4Addr, v6: Ipv6Addr) -> NodeInfo {
+        let mut node = peer_snapshot();
+        node.hostname = hostname.to_string();
+        node.tailnet_address = ts_control::TailnetAddress {
+            ipv4: ipnet::Ipv4Net::new(v4, 32).unwrap(),
+            ipv6: ipnet::Ipv6Net::new(v6, 128).unwrap(),
+        };
+        let mut addrs = Vec::new();
+        if !v4.is_unspecified() {
+            addrs.push(ipnet::IpNet::V4(node.tailnet_address.ipv4));
+        }
+        if !v6.is_unspecified() {
+            addrs.push(ipnet::IpNet::V6(node.tailnet_address.ipv6));
+        }
+        node.addresses = addrs;
+        node
+    }
+
+    fn dual_stack_peer() -> NodeInfo {
+        node_with_addrs(
+            "peer1",
+            Ipv4Addr::new(100, 64, 0, 2),
+            "fd7a:115c:a1e0::2".parse().unwrap(),
+        )
+    }
+
+    fn v6_only_peer() -> NodeInfo {
+        // Mirrors ts_control/src/node.rs:1319 synthesizing 0.0.0.0/32 when no v4 is on the wire.
+        node_with_addrs(
+            "v6only",
+            Ipv4Addr::UNSPECIFIED,
+            "fd7a:115c:a1e0::3".parse().unwrap(),
+        )
+    }
+
+    fn v4_only_peer() -> NodeInfo {
+        // Mirrors ts_control/src/node.rs:1327 synthesizing ::/128 when no v6 is on the wire.
+        node_with_addrs(
+            "v4only",
+            Ipv4Addr::new(100, 64, 0, 4),
+            Ipv6Addr::UNSPECIFIED,
+        )
+    }
+
+    #[tokio::test]
+    async fn resolve_dial_addr_named_dual_stack_peer_respects_family() {
+        let peer = dual_stack_peer();
+
+        // tcp6 / udp6 with enable_ipv6 = true -> IPv6 (Go v1.106.0 ipn/ipnlocal/resolve.go:127-129).
+        for net_str in ["tcp6", "udp6"] {
+            let net = dial::parse_network(net_str).unwrap();
+            let peer_clone = peer.clone();
+            let resolved =
+                resolve_dial_addr_with(net, "peer1:443", true, async |_| Ok(Some(peer_clone)))
+                    .await;
+            assert_eq!(
+                resolved,
+                Ok("[fd7a:115c:a1e0::2]:443".parse().unwrap()),
+                "{net_str} should resolve dual-stack peer to IPv6"
+            );
+        }
+
+        // tcp / udp / tcp4 / udp4 -> IPv4 preferred (Go v1.106.0 ipn/ipnlocal/resolve.go:124-126,130-133).
+        for net_str in ["tcp", "udp", "tcp4", "udp4"] {
+            let net = dial::parse_network(net_str).unwrap();
+            let peer_clone = peer.clone();
+            let resolved =
+                resolve_dial_addr_with(net, "peer1:443", true, async |_| Ok(Some(peer_clone)))
+                    .await;
+            assert_eq!(
+                resolved,
+                Ok("100.64.0.2:443".parse().unwrap()),
+                "{net_str} should prefer IPv4 on dual-stack peer"
+            );
+        }
+
+        // tcp6 / udp6 with enable_ipv6 = false -> BadRequest without touching node lookup.
+        for net_str in ["tcp6", "udp6"] {
+            let net = dial::parse_network(net_str).unwrap();
+            let resolved = resolve_dial_addr_with(net, "peer1:443", false, async |_| {
+                panic!("v6 dial with enable_ipv6=false should fail before node lookup");
+            })
+            .await;
+            assert_eq!(
+                resolved,
+                Err(Error::Internal(InternalErrorKind::BadRequest)),
+                "{net_str} with enable_ipv6=false must fail BadRequest"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_dial_addr_v6_only_peer_never_resolves_to_unspecified_v4() {
+        let peer = v6_only_peer();
+
+        // select_node_ipv4 (Device::resolve) must return None, never Some(0.0.0.0).
+        assert_eq!(select_node_ipv4(&peer), None);
+
+        // tcp / udp with enable_ipv6 = true -> falls back to IPv6 (Go v1.106.0 ipn/ipnlocal/resolve.go:134-141).
+        for net_str in ["tcp", "udp", "tcp6", "udp6"] {
+            let net = dial::parse_network(net_str).unwrap();
+            let peer_clone = peer.clone();
+            let resolved =
+                resolve_dial_addr_with(net, "v6only:443", true, async |_| Ok(Some(peer_clone)))
+                    .await;
+            assert_eq!(
+                resolved,
+                Ok("[fd7a:115c:a1e0::3]:443".parse().unwrap()),
+                "{net_str} on v6-only peer with enable_ipv6=true should resolve to IPv6"
+            );
+        }
+
+        // tcp4 / udp4 (any enable_ipv6) and tcp / udp with enable_ipv6 = false -> BadRequest.
+        for (net_str, v6_enabled) in [
+            ("tcp4", true),
+            ("udp4", true),
+            ("tcp4", false),
+            ("udp4", false),
+            ("tcp", false),
+            ("udp", false),
+        ] {
+            let net = dial::parse_network(net_str).unwrap();
+            let peer_clone = peer.clone();
+            let resolved = resolve_dial_addr_with(net, "v6only:443", v6_enabled, async |_| {
+                Ok(Some(peer_clone))
+            })
+            .await;
+            assert_eq!(
+                resolved,
+                Err(Error::Internal(InternalErrorKind::BadRequest)),
+                "{net_str} (enable_ipv6={v6_enabled}) on v6-only peer must fail BadRequest, not 0.0.0.0"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_dial_addr_v4_only_peer_never_resolves_to_unspecified_v6() {
+        let peer = v4_only_peer();
+
+        for net_str in ["tcp6", "udp6"] {
+            let net = dial::parse_network(net_str).unwrap();
+            let peer_clone = peer.clone();
+            let resolved =
+                resolve_dial_addr_with(net, "v4only:443", true, async |_| Ok(Some(peer_clone)))
+                    .await;
+            assert_eq!(
+                resolved,
+                Err(Error::Internal(InternalErrorKind::BadRequest)),
+                "{net_str} on v4-only peer must fail BadRequest, not [::]"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_dial_addr_unmaps_ipv4_mapped_v6_literals() {
+        // Go v1.106.0 tsnet/dns_lookup.go:51-57: unmap ::ffff:a.b.c.d before family check.
+        for (net_str, v6_enabled) in [
+            ("tcp", false),
+            ("tcp", true),
+            ("tcp4", false),
+            ("tcp4", true),
+            ("udp", false),
+            ("udp4", true),
+        ] {
+            let net = dial::parse_network(net_str).unwrap();
+            let resolved =
+                resolve_dial_addr_with(net, "[::ffff:100.64.0.1]:443", v6_enabled, async |_| {
+                    panic!("literal should not trigger node lookup")
+                })
+                .await;
+            assert_eq!(
+                resolved,
+                Ok("100.64.0.1:443".parse().unwrap()),
+                "{net_str} (enable_ipv6={v6_enabled}) should unmap ::ffff:100.64.0.1"
+            );
+        }
+
+        for net_str in ["tcp6", "udp6"] {
+            let net = dial::parse_network(net_str).unwrap();
+            let resolved =
+                resolve_dial_addr_with(net, "[::ffff:100.64.0.1]:443", true, async |_| {
+                    panic!("literal should not trigger node lookup")
+                })
+                .await;
+            assert_eq!(
+                resolved,
+                Err(Error::Internal(InternalErrorKind::BadRequest)),
+                "{net_str} must reject unmapped IPv4 literal ::ffff:100.64.0.1"
+            );
+        }
+
+        // Trailing dot and surrounding whitespace on literal hosts (Go tsnet/dns_lookup.go:37,51).
+        let net = dial::parse_network("tcp4").unwrap();
+        let resolved = resolve_dial_addr_with(net, " 100.64.0.1. :443", false, async |_| {
+            panic!("literal should not trigger node lookup")
+        })
+        .await;
+        assert_eq!(resolved, Ok("100.64.0.1:443".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn resolve_dial_addr_rejects_unspecified_remotes_and_port_zero() {
+        for (net_str, addr) in [
+            ("udp", "0.0.0.0:80"),
+            ("udp4", "0.0.0.0:80"),
+            ("udp", "[::]:80"),
+            ("udp6", "[::]:80"),
+            ("udp", "[::ffff:0.0.0.0]:80"),
+            ("udp", "100.64.0.2:0"),
+            ("tcp", "0.0.0.0:80"),
+            ("tcp", "100.64.0.2:0"),
+            ("tcp6", "[fd7a:115c:a1e0::2]:0"),
+            ("tcp", " :80"),
+        ] {
+            let net = dial::parse_network(net_str).unwrap();
+            let resolved = resolve_dial_addr_with(net, addr, true, async |_| {
+                panic!("literal should not trigger node lookup")
+            })
+            .await;
+            assert_eq!(
+                resolved,
+                Err(Error::Internal(InternalErrorKind::BadRequest)),
+                "{net_str} {addr} must be rejected at dial time"
+            );
+        }
+    }
+
+    #[test]
+    fn select_local_ip_enforces_enable_ipv6_and_rejects_placeholders() {
+        let dual_self = dual_stack_peer();
+        let v4_only_self = v4_only_peer();
+        let v6_only_self = v6_only_peer();
+
+        // Direct tcp_connect(v6_remote) with enable_ipv6 = false on a dual-stack self node must
+        // fail BadRequest instead of handing an unconfigured v6 source IP to netstack.
+        assert_eq!(
+            select_local_ip(tailscale_ips_from_node(&dual_self, false), true),
+            Err(Error::Internal(InternalErrorKind::BadRequest))
+        );
+        assert_eq!(
+            select_local_ip(tailscale_ips_from_node(&dual_self, false), false),
+            Ok(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)))
+        );
+
+        // Self node with synthesized `::` placeholder and enable_ipv6 = true must fail BadRequest
+        // for v6 dials/binds instead of binding wildcard `::`.
+        assert_eq!(
+            select_local_ip(tailscale_ips_from_node(&v4_only_self, true), true),
+            Err(Error::Internal(InternalErrorKind::BadRequest))
+        );
+        assert_eq!(
+            select_local_ip(tailscale_ips_from_node(&v4_only_self, true), false),
+            Ok(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 4)))
+        );
+
+        // Self node with synthesized `0.0.0.0` placeholder must fail BadRequest for v4 dials/binds.
+        assert_eq!(
+            select_local_ip(tailscale_ips_from_node(&v6_only_self, true), false),
+            Err(Error::Internal(InternalErrorKind::BadRequest))
+        );
+        assert_eq!(
+            select_local_ip(tailscale_ips_from_node(&v6_only_self, true), true),
+            Ok(IpAddr::V6("fd7a:115c:a1e0::3".parse().unwrap()))
+        );
+
+        // Dual-stack self with enable_ipv6 = true serves both families.
+        assert_eq!(
+            select_local_ip(tailscale_ips_from_node(&dual_self, true), true),
+            Ok(IpAddr::V6("fd7a:115c:a1e0::2".parse().unwrap()))
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_listen_packet_addr_enforces_local_family_and_unmapping() {
+        let v4_only_self = v4_only_peer();
+        let dual_self = dual_stack_peer();
+
+        // udp6 [::]:0 on an IPv4-only self node with enable_ipv6 = true must fail BadRequest,
+        // never bind wildcard `::`.
+        let res = resolve_listen_packet_addr_with("udp6", "[::]:0", true, async |want_v6| {
+            select_local_ip(tailscale_ips_from_node(&v4_only_self, true), want_v6)
+        })
+        .await;
+        assert_eq!(res, Err(Error::Internal(InternalErrorKind::BadRequest)));
+
+        // udp6 [::]:0 on a dual-stack self node with enable_ipv6 = true resolves to self's v6.
+        let res = resolve_listen_packet_addr_with("udp6", "[::]:5353", true, async |want_v6| {
+            select_local_ip(tailscale_ips_from_node(&dual_self, true), want_v6)
+        })
+        .await;
+        assert_eq!(res, Ok("[fd7a:115c:a1e0::2]:5353".parse().unwrap()));
+
+        // udp6 [::]:0 with enable_ipv6 = false fails BadRequest before querying local IP.
+        let res = resolve_listen_packet_addr_with("udp6", "[::]:0", false, async |_| {
+            panic!("should fail before local_ip lookup")
+        })
+        .await;
+        assert_eq!(res, Err(Error::Internal(InternalErrorKind::BadRequest)));
+
+        // IPv4-mapped IPv6 literal is unmapped before family check.
+        let res = resolve_listen_packet_addr_with(
+            "udp4",
+            "[::ffff:100.64.0.2]:5353",
+            false,
+            async |_| panic!("explicit IP should not query local_ip"),
+        )
+        .await;
+        assert_eq!(res, Ok("100.64.0.2:5353".parse().unwrap()));
+
+        let res =
+            resolve_listen_packet_addr_with("udp6", "[::ffff:100.64.0.2]:5353", true, async |_| {
+                panic!("should reject unmapped v4 on udp6")
+            })
+            .await;
+        assert_eq!(res, Err(Error::Internal(InternalErrorKind::BadRequest)));
     }
 }

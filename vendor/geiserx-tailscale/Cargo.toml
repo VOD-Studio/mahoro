@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.94.1"
 name = "geiserx_tailscale"
-version = "0.63.0"
+version = "0.68.0"
 build = false
 autolib = false
 autobins = false
@@ -101,6 +101,10 @@ required-features = ["tsnet"]
 [[test]]
 name = "basic"
 path = "tests/basic.rs"
+
+[[test]]
+name = "key_file"
+path = "tests/key_file.rs"
 
 [[test]]
 name = "tailnet_e2e_campaign"
@@ -192,7 +196,7 @@ version = "2"
 default-features = false
 
 [dependencies.tokio]
-version = "1"
+version = "1.53.3"
 features = [
     "rt-multi-thread",
     "macros",
@@ -213,38 +217,38 @@ features = ["attributes"]
 default-features = false
 
 [dependencies.ts_control]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_control"
 
 [dependencies.ts_http_util]
-version = "0.63.0"
+version = "0.68.0"
 optional = true
 package = "geiserx_ts_http_util"
 
 [dependencies.ts_keys]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_keys"
 
 [dependencies.ts_metrics]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_metrics"
 
 [dependencies.ts_netstack_smoltcp]
-version = "0.63.0"
+version = "0.68.0"
 features = ["tokio"]
 package = "geiserx_ts_netstack_smoltcp"
 
 [dependencies.ts_packet]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_packet"
 
 [dependencies.ts_runtime]
-version = "0.63.0"
+version = "0.68.0"
 default-features = false
 package = "geiserx_ts_runtime"
 
 [dependencies.ts_tka]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_tka"
 
 [dependencies.url]
@@ -290,11 +294,12 @@ version = "0.14"
 version = "2.0"
 
 [dev-dependencies.tokio]
-version = "1"
+version = "1.53.3"
 features = [
     "rt-multi-thread",
     "macros",
     "full",
+    "test-util",
 ]
 default-features = false
 
@@ -314,11 +319,11 @@ features = ["env-filter"]
 version = "0.2"
 
 [dev-dependencies.ts_keys]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_keys"
 
 [dev-dependencies.ts_portmapper]
-version = "0.63.0"
+version = "0.68.0"
 package = "geiserx_ts_portmapper"
 
 [target."cfg(windows)".dependencies.windows-sys]

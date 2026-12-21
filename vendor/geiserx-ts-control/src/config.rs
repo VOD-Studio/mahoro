@@ -131,9 +131,8 @@ fn default_true() -> bool {
 
 /// Default WireGuard persistent-keepalive interval: 25s.
 ///
-/// A deliberate divergence: upstream sets no WireGuard persistent keepalive on any peer
-/// (wgengine/wgcfg/config.go:16-25); 25s is WireGuard's conventional value. 25s sits just under the ~30s lower bound for UDP NAT/firewall mapping
-/// timeouts, so the mapping (and any DERP relay path) is refreshed before it can expire.
+/// Go Tailscale v1.106.0 leaves this option unset (`wgengine/wgcfg/config.go:28-39`).
+/// This fork enables it to refresh idle relay paths.
 pub const DEFAULT_PERSISTENT_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// Default for [`Config::persistent_keepalive_interval`]: `Some(25s)`
@@ -334,11 +333,18 @@ pub struct Config {
     /// The IPv4 peerAPI port this node binds to serve exit-node DoH (DNS-over-HTTPS) proxying for
     /// peers that select it as their exit node (`peerapi4` + `peerapi-dns-proxy` services).
     ///
-    /// When `Some(port)`, the runtime binds a peerAPI DoH server on this host's overlay IPv4
-    /// address at `port`, and registration / map requests advertise both the `peerapi4` service
-    /// (at `port`) and the `peerapi-dns-proxy` service (Go quirk: its advertised port is always
-    /// `1`) so peers know they can delegate DNS to us. When `None` (the default, fail-closed), no
-    /// peerAPI is run and no services are advertised — this node never offers DNS proxying.
+    /// Supported with the userspace netstack transport only ([`TransportMode::Netstack`]).
+    /// Combining `Some(port)` with [`TransportMode::Tun`] is rejected at runtime startup with
+    /// `UnsupportedInTunMode` so the node never advertises a peerAPI port that has no listener.
+    /// (Local Taildrop inbox access via [`taildrop_dir`](Config::taildrop_dir) without
+    /// `peerapi_port` still works in TUN mode.)
+    ///
+    /// When `Some(port)` in netstack mode, the runtime binds a peerAPI DoH server on this host's
+    /// overlay IPv4 address at `port`, and registration / map requests advertise both the
+    /// `peerapi4` service (at `port`) and the `peerapi-dns-proxy` service (Go quirk: its
+    /// advertised port is always `1`) so peers know they can delegate DNS to us. When `None` (the
+    /// default, fail-closed), no peerAPI is run and no services are advertised — this node never
+    /// offers DNS proxying.
     ///
     /// The DoH server always answers authoritative/overlay records (MagicDNS peer names,
     /// `ExtraRecords`, PTR); *recursive* resolution to real upstream resolvers is gated separately
@@ -453,18 +459,15 @@ pub struct Config {
     #[serde(default)]
     pub port_mapper: PortMapperOptions,
 
-    /// WireGuard persistent-keepalive interval applied to every peer, or `None` to disable persistent
-    /// keepalives (`PersistentKeepalive`; Tailscale uses 25s).
+    /// WireGuard persistent keepalive for established peers. This fork defaults to 25 seconds.
+    /// Set to `None` to disable it. Go Tailscale leaves this WireGuard option unset.
     ///
-    /// When `Some(interval)`, each peer emits an empty authenticated keepalive every `interval` of
-    /// outbound silence, holding the (typically DERP-relayed) path/NAT mapping warm so an idle
-    /// session doesn't age past expiry and wedge the next dial — the failure this fork's primary
-    /// userspace-netstack deployment hits, where the relay is the only path to a peer. Unlike the
-    /// reactive WireGuard §6.5 keepalive (armed only by inbound traffic), this re-arms unconditionally
-    /// and fires on a fully idle tunnel; the empty packet does not advance the session's
-    /// rotation/expiry timers, so a genuinely dead peer is still detected. Defaults to `Some(25s)`
-    /// ([`DEFAULT_PERSISTENT_KEEPALIVE`]). Like the other dataplane fields it is not read inside
-    /// `ts_control`; it is carried here only to be threaded into the runtime's dataplane actor.
+    /// After a full interval without authenticated traffic in either direction, send an empty
+    /// packet to keep an idle path warm. Received keepalives, data and rekey messages postpone
+    /// the next send. A busy inbound path can therefore defer outbound keepalives indefinitely.
+    /// Only received data arms the separate reactive keepalive.
+    ///
+    /// The runtime passes this value to the dataplane. See [`DEFAULT_PERSISTENT_KEEPALIVE`].
     #[serde(default = "default_persistent_keepalive")]
     pub persistent_keepalive_interval: Option<std::time::Duration>,
 
@@ -522,17 +525,30 @@ pub struct Config {
     #[serde(default)]
     pub advertise_services: Vec<String>,
 
-    /// Whether to advertise this node as an **app connector** (Go `Prefs.AppConnector.Advertise` /
-    /// `tailscale set --advertise-connector`). When `true`, this *is* read inside `ts_control`: it
-    /// sets `HostInfo.AppConnector = Some(true)` on registration and every map request, mirroring Go's
-    /// `applyPrefsToHostinfoLocked` (`hi.AppConnector.Set(prefs.AppConnector().Advertise)`).
+    /// Live registry of VIP services hosted via `Device::listen_service`, shared (`Arc`) with the
+    /// runtime (mirroring Go's `tsnet.Server.advertiseService` + `ServeConfig.Services`,
+    /// `tsnet/tsnet.go:1870-1936`, `ipn/ipnlocal/serve.go:529-559`).
     ///
-    /// Advertising the bool is the **faithful engine minimum** — exactly the boundary Go draws. The
-    /// actual app-connector *data path* (control pushing the connector's domain routes, the 4via6
-    /// domain→route mapping, the per-domain DNS observation that learns target IPs) is a separate
-    /// subsystem this fork does not implement; advertising the capability without that data path is
-    /// identical in effect to Go advertising it before control has assigned any domains. Defaults to
-    /// `false` (fail-closed): a node offers itself as an app connector only when explicitly opted in.
+    /// Merged into [`Self::advertised_vip_services`] alongside [`Self::advertise_services`] so
+    /// listening on a service advertises it with its real TCP ports and closing the last listener
+    /// withdraws it. Not serialized — process-local runtime state, not persisted configuration.
+    #[serde(skip, default)]
+    pub hosted_services: std::sync::Arc<crate::HostedServices>,
+
+    /// Whether to advertise this node as an **app connector** (Go `Prefs.AppConnector.Advertise` /
+    /// `tailscale set --advertise-connector`). Defaults to `false`.
+    ///
+    /// **Unsupported:** setting this to `true` is rejected by [`Config::validate`] (and every
+    /// client, runtime, and facade entry point) with [`ConfigError::AppConnectorUnsupported`]
+    /// before any request is sent to control. Go distinguishes live connector state from requested
+    /// preferences (`ipn/ipnlocal/local.go:3303,6298-6306,7111`) and only advertises
+    /// `HostInfo.AppConnector = true` when a connector is running (`b.appConnector != nil`). This
+    /// engine does not implement the app-connector data path (classic or conn25), so register and
+    /// map requests never advertise `true` and always send explicit `AppConnector: false`.
+    ///
+    /// Note that conn25 (`"mode": "magicip"`) client routing is selected separately from this
+    /// setting (Go `feature/conn25/conn25.go:787-809`); because this engine omits `conn25` (as Go
+    /// `tsnet` does), clients built on it cannot reach conn25 apps either.
     #[serde(default)]
     pub advertise_app_connector: bool,
 
@@ -693,6 +709,12 @@ pub struct Config {
     /// after deserialization.
     #[serde(skip, default)]
     pub underlay: ts_tls_util::NetUnderlay,
+
+    /// Shared per-domain TLS certificate cache read by c2n `GET /tls-cert-status`
+    /// (`feature/acme/c2n.go:28-83`), or `None` when no cache is attached.
+    #[cfg(feature = "async_tokio")]
+    #[serde(skip, default)]
+    pub cert_cache: Option<std::sync::Arc<crate::cert_cache::CertCache>>,
 }
 
 /// This node's LocalAPI, as reachable by the control plane through the c2n
@@ -756,6 +778,21 @@ pub trait LocalApi: Send + Sync {
 }
 
 impl Config {
+    /// Validate this configuration before connecting to control.
+    ///
+    /// Rejects [`advertise_app_connector`](Self::advertise_app_connector) `= true` with
+    /// [`ConfigError::AppConnectorUnsupported`]. Go distinguishes live connector state from
+    /// requested preferences (`ipn/ipnlocal/local.go:3303,6298-6306,7111`) and only advertises
+    /// `Hostinfo.AppConnector = true` when a connector is running (`b.appConnector != nil`). This
+    /// engine has no app-connector data path (classic or conn25), so it refuses the unsupported
+    /// request before sending any traffic to control.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.advertise_app_connector {
+            return Err(ConfigError::AppConnectorUnsupported);
+        }
+        Ok(())
+    }
+
     /// Whether this node advertises `Hostinfo.RemoteConfig` (capability version 142): the
     /// [`remote_config`](Config::remote_config) pref is on **and** the [`LocalApi`] installed on
     /// [`local_api`](Config::local_api) declares
@@ -855,54 +892,58 @@ impl Config {
         ]
     }
 
-    /// The validated set of VIP services this node advertises that it hosts, derived from
-    /// [`advertise_services`](Config::advertise_services).
+    /// The validated set of VIP services this node advertises that it hosts, combining static
+    /// [`advertise_services`](Config::advertise_services) and live
+    /// [`hosted_services`](Config::hosted_services) (`Device::listen_service`), mirroring Go's
+    /// `vipServicesFromPrefsLocked` (`ipn/ipnlocal/serve.go:529-559`).
     ///
-    /// Each configured name is validated with
+    /// Every entry in [`Self::advertise_services`] is validated through
     /// [`validate_service_name`](crate::validate_service_name) (fail-closed: a name that is not a
-    /// well-formed `svc:<dns-label>` is dropped with a warning, never advertised). Each surviving
-    /// service is advertised on **all ports** (a single `0/0..=65535`
-    /// [`ProtoPortRange`](ts_control_serde::ProtoPortRange), matching
-    /// Go's default `ServicePortRange()` when no explicit ports are configured) and marked active.
-    /// The result is the canonical input to both [`services_hash`] and the c2n `/vip-services`
-    /// response. An empty config yields an empty `Vec` (advertise nothing — the hash is `""`).
+    /// well-formed `svc:<dns-label>` is dropped with a warning, never advertised). Live listeners
+    /// in [`Self::hosted_services`] contribute their coalesced TCP port ranges
+    /// (`ipn/serve.go:971-1003`); static-only entries keep empty `ports` (serializing as
+    /// `"Ports":null` like Go's nil `[]ProtoPortRange` slice). Surviving entries are deduplicated,
+    /// sorted by name, and marked active. The result is the canonical input to both
+    /// [`services_hash`] and the c2n `/vip-services` response. An empty config with no live
+    /// listeners yields an empty `Vec` (advertise nothing — the hash is `""`).
     pub fn advertised_vip_services(&self) -> Vec<ts_control_serde::VipServiceOwned> {
+        use alloc::collections::BTreeMap;
         use ts_control_serde::{ProtoPortRange, VipServiceOwned};
 
-        self.advertise_services
-            .iter()
-            .filter_map(|name| {
-                if crate::validate_service_name(name).is_none() {
-                    tracing::warn!(
-                        service = %name,
-                        "dropping invalid advertise_services name (expected svc:<dns-label>)"
-                    );
-                    return None;
-                }
-                Some(VipServiceOwned {
-                    name: name.clone(),
-                    // All ports: proto 0 (all protocols), full 0..=65535 span — Go's default
-                    // ServicePortRange() for a service with no explicit port restriction.
-                    ports: vec![ProtoPortRange {
-                        proto: 0,
-                        first: 0,
-                        last: 65535,
-                    }],
-                    active: true,
-                })
+        let mut services: BTreeMap<String, Vec<ProtoPortRange>> = BTreeMap::new();
+        for name in &self.advertise_services {
+            if crate::validate_service_name(name).is_none() {
+                tracing::warn!(
+                    service = %name,
+                    "dropping invalid advertise_services name (expected svc:<dns-label>)"
+                );
+                continue;
+            }
+            services.entry(name.clone()).or_default();
+        }
+
+        for (name, ports) in self.hosted_services.snapshot() {
+            services.insert(name, ports);
+        }
+
+        services
+            .into_iter()
+            .map(|(name, ports)| VipServiceOwned {
+                name,
+                ports,
+                active: true,
             })
             .collect()
     }
 }
 
-/// Compute the `HostInfo.ServicesHash` for a node's advertised VIP services, mirroring Go's
-/// `vipServiceHash`.
+/// Compute the `HostInfo.ServicesHash` for a node's advertised VIP services, byte-equal to Go's
+/// `vipServiceHash` (`ipn/ipnlocal/serve.go:1917-1930`).
 ///
-/// The services are sorted by name, serialized to canonical (whitespace-free) JSON as a
-/// [`ts_control_serde::VipServiceOwned`] list, SHA-256'd, and hex-encoded. An empty list hashes to
-/// the empty string `""` (the "no services advertised" sentinel, which omits/clears the wire
-/// field). The hash is byte-stable and order-independent: the same set in any input order yields the
-/// same value, so control reliably refetches only on a genuine change.
+/// The services are sorted by name, serialized to compact JSON with a trailing `\n` (matching Go's
+/// `json.NewEncoder(h).Encode(services)`), SHA-256'd, and lowercase hex-encoded. An empty list
+/// hashes to the empty string `""` (the "no services advertised" sentinel, which omits/clears the
+/// wire field).
 ///
 /// Uses `ring`'s SHA-256 (the same crypto backend the rest of the stack links — no aws-lc-rs /
 /// openssl is introduced).
@@ -914,8 +955,9 @@ pub fn services_hash(services: &[ts_control_serde::VipServiceOwned]) -> String {
     let mut sorted = services.to_vec();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
 
-    // Canonical, whitespace-free JSON so the digest is byte-stable across builds.
-    let json = serde_json::to_vec(&sorted).expect("VipServiceOwned list always serializes");
+    // Match Go's `json.NewEncoder(h).Encode(services)`: compact JSON followed by `\n`.
+    let mut json = serde_json::to_vec(&sorted).expect("VipServiceOwned list always serializes");
+    json.push(b'\n');
     let digest = ring::digest::digest(&ring::digest::SHA256, &json);
 
     let mut hex = String::with_capacity(digest.as_ref().len() * 2);
@@ -967,6 +1009,7 @@ impl Default for Config {
             wire_ingress: false,
             ingress_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             advertise_services: Vec::new(),
+            hosted_services: std::sync::Arc::new(crate::HostedServices::new()),
             advertise_app_connector: false,
             auto_update_apply: None,
             auto_update_check: false,
@@ -978,10 +1021,24 @@ impl Default for Config {
             remote_config: false,
             local_api: None,
             underlay: ts_tls_util::NetUnderlay::default(),
+            #[cfg(feature = "async_tokio")]
+            cert_cache: None,
             reauth_on_expiry: default_true(),
             allow_http_key_fetch: false,
         }
     }
+}
+
+/// Configuration validation error returned before connecting to control.
+#[non_exhaustive]
+#[derive(Debug, thiserror::Error, Clone, Copy, Eq, PartialEq)]
+pub enum ConfigError {
+    /// `advertise_app_connector = true` was configured, but this engine does not implement an
+    /// app connector (classic or conn25) and refuses to advertise a connector it cannot serve.
+    #[error(
+        "advertise_app_connector = true is not supported: this engine does not implement an app connector (classic or conn25); set advertise_app_connector = false"
+    )]
+    AppConnectorUnsupported,
 }
 
 /// The default-route pair an exit node advertises: `0.0.0.0/0` and `::/0`.
@@ -1154,11 +1211,21 @@ mod tests {
         let svcs = cfg.advertised_vip_services();
         assert_eq!(svcs.len(), 1);
         assert_eq!(svcs[0].name, "svc:good");
-        // All-ports default range, active.
-        assert_eq!(svcs[0].ports.len(), 1);
-        assert_eq!(svcs[0].ports[0].first, 0);
-        assert_eq!(svcs[0].ports[0].last, 65535);
+        // Go `vipServicesFromPrefsLocked` (`ipn/ipnlocal/serve.go:541-549`) leaves `Ports` nil
+        // (empty) for services advertised from `Prefs.AdvertiseServices` and marks them active.
+        assert!(svcs[0].ports.is_empty());
         assert!(svcs[0].active);
+    }
+
+    #[test]
+    fn advertised_vip_services_deduplicates_and_sorts_like_go() {
+        let cfg = Config {
+            advertise_services: vec!["svc:b".to_owned(), "svc:a".to_owned(), "svc:b".to_owned()],
+            ..Default::default()
+        };
+        let svcs = cfg.advertised_vip_services();
+        let names: Vec<&str> = svcs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["svc:a", "svc:b"]);
     }
 
     #[test]
@@ -1200,32 +1267,204 @@ mod tests {
 
     #[test]
     fn services_hash_known_answer() {
-        // KAT: pin the hash of a single all-ports `svc:samba` so a future serialization change
-        // (field order, whitespace) that would silently break the node's own change-detection fails
-        // this test. The hash is a SELF-CONSISTENCY TOKEN: this node computes it, sends it in
-        // `HostInfo.ServicesHash`, and echoes the same value in `C2NVIPServicesResponse.ServicesHash`;
-        // control treats it as opaque and only refetches when it CHANGES — control never recomputes
-        // it, so the node only needs to be internally consistent (it is — one `services_hash`).
+        // Go v1.106.0 `vipServiceHash` (`ipn/ipnlocal/serve.go:1917-1930`) hashes
+        // `json.NewEncoder(sha256).Encode(services)` (compact JSON + trailing `\n`), where
+        // `vipServicesFromPrefsLocked` (`ipn/ipnlocal/serve.go:541-558`) leaves `Ports` nil
+        // (`"Ports":null`) for `Prefs.AdvertiseServices` entries and sorts by `Name`.
         //
-        // It is NOT byte-equal to Go `vipServiceHash` and is not meant to be: Go does
-        // `json.NewEncoder(sha256).Encode(services)` which (a) appends a trailing `\n` that
-        // `serde_json::to_vec` here does not, and (b) Go's advertise path (`vipServicesFromPrefsLocked`)
-        // leaves `Ports` nil → `"Ports":null`, whereas this fork injects an explicit all-ports
-        // `ProtoPortRange` → `"Ports":["*"]`. (The element form IS now Go-correct — `ProtoPortRange`
-        // serializes as the TextMarshaler string `"*"`, not a `{Proto,First,Last}` object — which is
-        // what moved this value from the old object-form hash.) Full Go-faithful ServicesHash is
-        // tracked separately; benign because the token is opaque to control.
+        // Every value below was computed with Go v1.106.0's own `tailcfg.VIPService` and
+        // `json.NewEncoder(sha256.New()).Encode(services)`.
+        //
+        // KAT 1: `[{"Name":"svc:samba","Ports":null,"Active":true}]\n`
         let cfg = Config {
             advertise_services: vec!["svc:samba".to_owned()],
             ..Default::default()
         };
         let hash = services_hash(&cfg.advertised_vip_services());
-        // 64 hex chars = SHA-256.
         assert_eq!(hash.len(), 64);
         assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_eq!(
             hash,
-            "9593a969d3df19c81e5c47a5caeca701ab60b732b99004f15aa00384d922c40c"
+            "e022ad6e10a34b07ddc56b124071ec8bb5673ff055b3da005353f929d97b7ac5"
+        );
+
+        // KAT 2: `[{"Name":"svc:a","Ports":null,"Active":true},{"Name":"svc:b","Ports":null,"Active":true}]\n`
+        let pair = Config {
+            advertise_services: vec!["svc:b".to_owned(), "svc:a".to_owned()],
+            ..Default::default()
+        };
+        assert_eq!(
+            services_hash(&pair.advertised_vip_services()),
+            "a76b0316d1807eb36b8adf7fd522bbd17b095fc2a6656a158544749014a393fa"
+        );
+
+        // KAT 3: explicit port range `[{"Name":"svc:samba","Ports":["tcp:445"],"Active":true}]\n`
+        let with_port = vec![ts_control_serde::VipServiceOwned {
+            name: "svc:samba".to_owned(),
+            ports: vec![ts_control_serde::ProtoPortRange {
+                proto: 6,
+                first: 445,
+                last: 445,
+            }],
+            active: true,
+        }];
+        assert_eq!(
+            services_hash(&with_port),
+            "b3948d106a676095000b3b6ec50f488780ffa6285e3732ea194fb7d0206b2681"
+        );
+
+        // KAT 4: the all-ports range `[{"Name":"svc:web","Ports":["*"],"Active":true}]\n`, which
+        // is what this node hashed before it matched Go's nil `Ports`.
+        let all_ports = vec![ts_control_serde::VipServiceOwned {
+            name: "svc:web".to_owned(),
+            ports: vec![ts_control_serde::ProtoPortRange {
+                proto: 0,
+                first: 0,
+                last: 65535,
+            }],
+            active: true,
+        }];
+        assert_eq!(
+            services_hash(&all_ports),
+            "a17c3dcb697d63312f9f345dfb6c0642014e5c3ac38eaf49b48e990fe12c5409"
+        );
+
+        // KAT 5: two ranges, inactive (a served but not advertised service in Go):
+        // `[{"Name":"svc:web","Ports":["tcp:80","tcp:8000-8100"],"Active":false}]\n`
+        let ranges = vec![ts_control_serde::VipServiceOwned {
+            name: "svc:web".to_owned(),
+            ports: vec![
+                ts_control_serde::ProtoPortRange {
+                    proto: 6,
+                    first: 80,
+                    last: 80,
+                },
+                ts_control_serde::ProtoPortRange {
+                    proto: 6,
+                    first: 8000,
+                    last: 8100,
+                },
+            ],
+            active: false,
+        }];
+        assert_eq!(
+            services_hash(&ranges),
+            "da148e3c34d8beec888343fb485afb2de8dbb78d54da854bfc81e13039e6e873"
+        );
+    }
+
+    #[test]
+    fn advertised_vip_services_tracks_live_hosted_services_and_ports() {
+        let cfg = Config::default();
+        assert!(cfg.advertised_vip_services().is_empty());
+        assert_eq!(services_hash(&cfg.advertised_vip_services()), "");
+
+        // Registering a live listener advertises the service with its real TCP port, matching Go's
+        // known-answer ServicesHash for `[{"Name":"svc:samba","Ports":["tcp:445"],"Active":true}]\n`.
+        let g_samba = cfg.hosted_services.register("svc:samba", 445).unwrap();
+        let svcs = cfg.advertised_vip_services();
+        assert_eq!(
+            svcs,
+            vec![ts_control_serde::VipServiceOwned {
+                name: "svc:samba".to_owned(),
+                ports: vec![ts_control_serde::ProtoPortRange {
+                    proto: 6,
+                    first: 445,
+                    last: 445,
+                }],
+                active: true,
+            }]
+        );
+        assert_eq!(
+            services_hash(&svcs),
+            "b3948d106a676095000b3b6ec50f488780ffa6285e3732ea194fb7d0206b2681"
+        );
+
+        // Contiguous ports coalesce into a single TCP range (`ipn/serve.go:989-1001`).
+        let g_446 = cfg.hosted_services.register("svc:samba", 446).unwrap();
+        assert_eq!(
+            cfg.advertised_vip_services()[0].ports,
+            vec![ts_control_serde::ProtoPortRange {
+                proto: 6,
+                first: 445,
+                last: 446,
+            }]
+        );
+
+        // Closing one listener keeps the remaining port advertised; closing the last withdraws it.
+        drop(g_446);
+        assert_eq!(
+            cfg.advertised_vip_services()[0].ports,
+            vec![ts_control_serde::ProtoPortRange {
+                proto: 6,
+                first: 445,
+                last: 445,
+            }]
+        );
+        drop(g_samba);
+        assert!(cfg.advertised_vip_services().is_empty());
+        assert_eq!(services_hash(&cfg.advertised_vip_services()), "");
+    }
+
+    #[test]
+    fn advertised_vip_services_merges_static_and_dynamic() {
+        let cfg = Config {
+            advertise_services: vec!["svc:web".to_owned(), "svc:static".to_owned()],
+            ..Default::default()
+        };
+        let g_web = cfg.hosted_services.register("svc:web", 443).unwrap();
+        let g_dyn = cfg.hosted_services.register("svc:dyn", 8080).unwrap();
+
+        let svcs = cfg.advertised_vip_services();
+        assert_eq!(
+            svcs,
+            vec![
+                ts_control_serde::VipServiceOwned {
+                    name: "svc:dyn".to_owned(),
+                    ports: vec![ts_control_serde::ProtoPortRange {
+                        proto: 6,
+                        first: 8080,
+                        last: 8080,
+                    }],
+                    active: true,
+                },
+                ts_control_serde::VipServiceOwned {
+                    name: "svc:static".to_owned(),
+                    ports: vec![],
+                    active: true,
+                },
+                ts_control_serde::VipServiceOwned {
+                    name: "svc:web".to_owned(),
+                    ports: vec![ts_control_serde::ProtoPortRange {
+                        proto: 6,
+                        first: 443,
+                        last: 443,
+                    }],
+                    active: true,
+                },
+            ]
+        );
+
+        // Dropping the listener on a statically advertised service drops its ports back to empty
+        // (`null`) while keeping the static advertisement; dropping a dynamic-only service
+        // withdraws it completely.
+        drop(g_web);
+        drop(g_dyn);
+        let after = cfg.advertised_vip_services();
+        assert_eq!(
+            after,
+            vec![
+                ts_control_serde::VipServiceOwned {
+                    name: "svc:static".to_owned(),
+                    ports: vec![],
+                    active: true,
+                },
+                ts_control_serde::VipServiceOwned {
+                    name: "svc:web".to_owned(),
+                    ports: vec![],
+                    active: true,
+                },
+            ]
         );
     }
 
@@ -1248,48 +1487,47 @@ mod tests {
         assert!(!cfg.exit_node_allow_lan_access);
     }
 
-    /// End-to-end: a `Config` with `advertise_app_connector` / `auto_update_apply` set drives the
-    /// `HostInfo.AppConnector` / `HostInfo.AllowsUpdate` wire fields through the SAME expressions the
-    /// streaming map request (`client.rs`) and registration (`register.rs`) use. Guards that the
-    /// advertise fields reach the wire, and that the default config omits both keys.
+    /// End-to-end: `Config` drives `HostInfo.AppConnector` (always explicit `false`) and
+    /// `HostInfo.AllowsUpdate` through the SAME expressions the streaming map request (`client.rs`)
+    /// and registration (`register.rs`) use.
     #[test]
     fn advertise_prefs_drive_host_info_wire_fields() {
         use crate::map_request_builder::MapRequestBuilder;
 
         let node_state = ts_keys::NodeState::generate();
 
-        // Advertising config: mirrors `.app_connector(config.advertise_app_connector)` and
-        // `.allows_update(config.auto_update_apply == Some(true))` from client.rs.
+        // Auto-update advertising config (app connector stays off, validated Ok).
         let cfg = Config {
-            advertise_app_connector: true,
+            advertise_app_connector: false,
             auto_update_apply: Some(true),
             ..Default::default()
         };
+        assert_eq!(cfg.validate(), Ok(()));
         let req = MapRequestBuilder::new(&node_state)
-            .app_connector(cfg.advertise_app_connector)
+            .app_connector(false)
             .allows_update(cfg.auto_update_apply == Some(true))
             .build();
         let hi = req.host_info.unwrap();
-        assert_eq!(hi.app_connector, Some(true));
+        assert_eq!(hi.app_connector, Some(false));
         assert!(hi.allows_update);
         let v = serde_json::to_value(&hi).unwrap();
         assert_eq!(
             v.get("AppConnector").and_then(serde_json::Value::as_bool),
-            Some(true)
+            Some(false)
         );
         assert_eq!(
             v.get("AllowsUpdate").and_then(serde_json::Value::as_bool),
             Some(true)
         );
 
-        // Default config (advertise off): `AppConnector` is sent as `false` (Go calls
-        // `hi.AppConnector.Set(advertise)` unconditionally, and `.Set(false)` marshals to `false`, not
-        // omitted), while `AllowsUpdate` (a plain `omitzero` bool) IS omitted when false. This
-        // asymmetry matches Go's wire bytes exactly: a default node sends `AppConnector:false` but no
-        // `AllowsUpdate` key.
+        // Default config (advertise off): `AppConnector` is sent as `false` (Go's `.Set(false)`
+        // marshals to `false`, not omitted), while `AllowsUpdate` (a plain `omitzero` bool) IS
+        // omitted when false. This asymmetry matches Go's wire bytes exactly: a default node sends
+        // `AppConnector:false` but no `AllowsUpdate` key.
         let cfg = Config::default();
+        assert_eq!(cfg.validate(), Ok(()));
         let req = MapRequestBuilder::new(&node_state)
-            .app_connector(cfg.advertise_app_connector)
+            .app_connector(false)
             .allows_update(cfg.auto_update_apply == Some(true))
             .build();
         let hi = req.host_info.unwrap();
@@ -1356,6 +1594,30 @@ mod tests {
         assert_eq!(
             cfg.advertised_routes(),
             vec![v4("0.0.0.0/0"), v4("10.0.0.0/24"), v6("::/0")]
+        );
+    }
+
+    #[test]
+    fn validate_rejects_advertise_app_connector() {
+        // Default (unset) and explicit false stay allowed.
+        assert_eq!(Config::default().validate(), Ok(()));
+        let explicit_false = Config {
+            advertise_app_connector: false,
+            ..Default::default()
+        };
+        assert_eq!(explicit_false.validate(), Ok(()));
+
+        // Explicit true is rejected with an actionable error.
+        let enabled = Config {
+            advertise_app_connector: true,
+            ..Default::default()
+        };
+        let err = enabled.validate().unwrap_err();
+        assert_eq!(err, ConfigError::AppConnectorUnsupported);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("advertise_app_connector"),
+            "error message should name the offending field: {msg}"
         );
     }
 }

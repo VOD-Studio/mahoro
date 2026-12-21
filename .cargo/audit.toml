@@ -23,6 +23,6 @@ ignore = [
     "RUSTSEC-2026-0550",
     "RUSTSEC-2026-0551",
 
-    # --- Vendored transitive: geiserx-ts-derp 0.63.0 -> crypto_box 0.9.1 -> curve25519-dalek 4.1.3 ---
+    # --- Vendored transitive: geiserx-ts-derp 0.68.0 -> crypto_box 0.9.1 -> curve25519-dalek 4.1.3 ---
     "RUSTSEC-2026-0620",
 ]

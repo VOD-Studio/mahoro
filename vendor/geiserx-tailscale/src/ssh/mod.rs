@@ -28,11 +28,87 @@
 
 pub extern crate russh;
 
-use std::{fmt::Debug, net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashMap,
+    fmt::Debug,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex},
+};
 
 /// Upper bound on concurrent SSH connections served by [`Device::serve_ssh`]. The accept loop
 /// back-pressures past this cap (defense-in-depth beside the per-connection channel cap).
 const MAX_SSH_CONNECTIONS: usize = 64;
+
+/// Upper bound on concurrent SSH connections held in `holdAndDelegate` across all peers.
+///
+/// A held check can stay open for up to 30 minutes per hop (Go `delegateFetchTimeout`,
+/// `ssh/tailssh/tailssh.go:972-973`). Bounding held checks to a fraction of
+/// [`MAX_SSH_CONNECTIONS`] prevents check-mode peers from starving other SSH connections.
+const MAX_HELD_CHECKS: usize = 16;
+
+/// Upper bound on concurrent `holdAndDelegate` checks from a single peer IP.
+const MAX_HELD_CHECKS_PER_PEER: usize = 4;
+
+/// Bounds concurrent `holdAndDelegate` checks globally and per peer IP so held checks cannot
+/// exhaust [`MAX_SSH_CONNECTIONS`].
+#[derive(Debug)]
+pub(crate) struct HeldCheckLimiter {
+    max_total: usize,
+    max_per_peer: usize,
+    state: Mutex<HeldCheckState>,
+}
+
+#[derive(Debug, Default)]
+struct HeldCheckState {
+    total: usize,
+    per_peer: HashMap<IpAddr, usize>,
+}
+
+pub(crate) struct HeldCheckPermit {
+    limiter: Arc<HeldCheckLimiter>,
+    peer_ip: IpAddr,
+}
+
+impl HeldCheckLimiter {
+    pub(crate) fn new(max_total: usize, max_per_peer: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_total,
+            max_per_peer,
+            state: Mutex::new(HeldCheckState::default()),
+        })
+    }
+
+    pub(crate) fn default_limits() -> Arc<Self> {
+        Self::new(MAX_HELD_CHECKS, MAX_HELD_CHECKS_PER_PEER)
+    }
+
+    pub(crate) fn try_acquire(self: &Arc<Self>, peer_ip: IpAddr) -> Option<HeldCheckPermit> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let peer_count = state.per_peer.get(&peer_ip).copied().unwrap_or(0);
+        if state.total >= self.max_total || peer_count >= self.max_per_peer {
+            return None;
+        }
+        state.total += 1;
+        *state.per_peer.entry(peer_ip).or_insert(0) += 1;
+        Some(HeldCheckPermit {
+            limiter: self.clone(),
+            peer_ip,
+        })
+    }
+}
+
+impl Drop for HeldCheckPermit {
+    fn drop(&mut self) {
+        let mut state = self.limiter.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.total = state.total.saturating_sub(1);
+        if let Some(count) = state.per_peer.get_mut(&self.peer_ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.per_peer.remove(&self.peer_ip);
+            }
+        }
+    }
+}
 
 use russh::server::Handler;
 use ts_control::SshConnIdentity;
@@ -44,7 +120,10 @@ mod ratatui;
 pub mod recording;
 mod shell;
 
-pub use channel_server::{ChannelContext, ChannelEvent, ChannelHandler, ChannelServer};
+pub use channel_server::{
+    ChannelContext, ChannelEvent, ChannelHandler, ChannelServer, SshActionFetcher,
+    SshActionResponse,
+};
 pub use ratatui::{RatatuiApp, RatatuiEnv, RatatuiTerm};
 pub use shell::ShellHandler;
 
@@ -69,16 +148,27 @@ impl crate::Device {
         remote: SocketAddr,
         requested_user: &str,
     ) -> Result<SshDecision, crate::Error> {
+        self.ssh_decision(remote, requested_user)
+            .await
+            .map(|(decision, _)| decision)
+    }
+
+    // Keep the same peer snapshot for authorization and $SRC_NODE_ID.
+    async fn ssh_decision(
+        &self,
+        remote: SocketAddr,
+        requested_user: &str,
+    ) -> Result<(SshDecision, Option<crate::NodeInfo>), crate::Error> {
         use ts_control::SshDenyReason;
 
         let Some(peer) = self.peer_by_tailnet_ip(remote.ip()).await? else {
             tracing::warn!(remote = %remote, "ssh: source IP does not match a known tailnet peer");
-            return Ok(SshDecision::Deny(SshDenyReason::NoRuleMatched));
+            return Ok((SshDecision::Deny(SshDenyReason::NoRuleMatched), None));
         };
 
         let Some(policy) = self.ssh_policy().await? else {
             tracing::warn!(remote = %remote, "ssh: no SSH policy pushed by control; deny-all");
-            return Ok(SshDecision::Deny(SshDenyReason::NoRuleMatched));
+            return Ok((SshDecision::Deny(SshDenyReason::NoRuleMatched), None));
         };
 
         let id = SshConnIdentity {
@@ -88,7 +178,8 @@ impl crate::Device {
             user_login: None,
         };
 
-        Ok(policy.evaluate_at_unix(&id, requested_user, now_unix_secs()))
+        let decision = policy.evaluate_at_unix(&id, requested_user, now_unix_secs());
+        Ok((decision, Some(peer)))
     }
 }
 
@@ -160,6 +251,113 @@ pub(crate) fn new_conn_id(now_unix: i64) -> String {
 pub trait TailnetServer {
     /// Construct a new handler.
     fn new_client(dev: Arc<crate::Device>, addr: SocketAddr) -> Self;
+
+    /// Retain the sender to enable bounded read-ahead. Set it to true only
+    /// while holding authentication for control. Its receiver closes on
+    /// EOF, a read error, or a read-ahead overflow during that hold.
+    fn set_transport(&mut self, _local: SocketAddr, _held: tokio::sync::watch::Sender<bool>) {}
+}
+
+// russh awaits auth callbacks inside its read loop. Keep reading a bounded
+// amount independently so EOF (including a queued disconnect packet) can
+// cancel a pending check. Writes still go straight to the original stream.
+// While held, also enforce the global and per-peer held-check slot caps so a
+// peer matching a check rule cannot exhaust `MAX_SSH_CONNECTIONS`.
+fn read_ahead<T>(
+    conn: T,
+    mut held: tokio::sync::watch::Receiver<bool>,
+    peer_ip: IpAddr,
+    held_limiter: Arc<HeldCheckLimiter>,
+) -> (
+    impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    impl Future<Output = ()>,
+)
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let (input, output) = tokio::io::split(conn);
+    let mut input = BufReader::new(input);
+    let (reader, mut writer) = tokio::io::duplex(16 * 1024);
+    let pump = async move {
+        let mut hold_permit: Option<HeldCheckPermit> = None;
+        if *held.borrow_and_update() {
+            match held_limiter.try_acquire(peer_ip) {
+                Some(permit) => hold_permit = Some(permit),
+                None => {
+                    tracing::warn!(%peer_ip, "ssh: held check slot limit reached; refusing hold");
+                    drop(held);
+                    return;
+                }
+            }
+        }
+        loop {
+            let data = tokio::select! {
+                biased;
+                changed = held.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    if *held.borrow_and_update() {
+                        if hold_permit.is_none() {
+                            match held_limiter.try_acquire(peer_ip) {
+                                Some(permit) => hold_permit = Some(permit),
+                                None => {
+                                    tracing::warn!(
+                                        %peer_ip,
+                                        "ssh: held check slot limit reached; refusing hold"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        hold_permit = None;
+                    }
+                    continue;
+                }
+                res = input.fill_buf() => match res {
+                    Ok([]) => break,
+                    Ok(data) => data,
+                    Err(error) => {
+                        tracing::debug!(%error, "ssh: read-ahead stopped");
+                        break;
+                    }
+                }
+            };
+            // During a hold russh cannot drain the duplex. If a write
+            // blocks, cancel the check even if the hold began after the
+            // write stalled. Otherwise keep normal stream backpressure.
+            tokio::select! {
+                biased;
+                written = writer.write(data) => match written {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => input.consume(n),
+                },
+                Ok(_) = held.wait_for(|holding| *holding) => break,
+            }
+        }
+        drop(hold_permit);
+        drop(held);
+    };
+    (tokio::io::join(reader, output), pump)
+}
+
+async fn run_session<H, T>(config: Arc<russh::server::Config>, conn: T, handler: H)
+where
+    H: Handler + Send + 'static,
+    H::Error: Debug,
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    match russh::server::run_stream(config, conn, handler).await {
+        Ok(session) => {
+            if let Err(error) = session.await {
+                tracing::error!(?error, "running ssh session");
+            }
+        }
+        Err(error) => tracing::error!(?error, "establishing session"),
+    }
 }
 
 impl crate::Device {
@@ -188,6 +386,7 @@ impl crate::Device {
         // so dropping the `serve_ssh` future (the caller's cancellation model) both stops accepting
         // and aborts in-flight sessions instead of leaking them.
         let sem = Arc::new(tokio::sync::Semaphore::new(MAX_SSH_CONNECTIONS));
+        let held_limiter = HeldCheckLimiter::default_limits();
         let mut sessions = tokio::task::JoinSet::new();
 
         loop {
@@ -199,27 +398,29 @@ impl crate::Device {
                 return Ok(());
             };
             let conn = listener.accept().await?;
+            let remote = conn.remote_addr();
 
-            let handler = H::new_client(self.clone(), conn.remote_addr());
+            let mut handler = H::new_client(self.clone(), remote);
+            let (held, rx) = tokio::sync::watch::channel(false);
+            handler.set_transport(conn.local_addr(), held);
             let config = config.clone();
+            let held_limiter = held_limiter.clone();
 
             sessions.spawn(async move {
                 // Hold the permit for the connection's lifetime; dropping it on task end frees the
                 // slot for the next accept.
                 let _permit = permit;
-                let sess = match russh::server::run_stream(config, conn, handler).await {
-                    Ok(sess) => sess,
-                    Err(e) => {
-                        tracing::error!(error = ?e, "establishing session");
-                        return;
-                    }
-                };
-
-                match sess.await {
-                    Ok(()) => {}
-                    Err(e) => {
-                        tracing::error!(error = ?e, "running ssh session");
-                    }
+                if rx.has_changed().is_err() {
+                    run_session(config, conn, handler).await;
+                    return;
+                }
+                let (stream, pump) = read_ahead(conn, rx, remote.ip(), held_limiter);
+                let session = run_session(config, stream, handler);
+                tokio::pin!(session);
+                // No detached pump. On EOF, let russh drain any queued bytes.
+                tokio::select! {
+                    () = pump => session.await,
+                    () = &mut session => {}
                 }
             });
         }
@@ -269,6 +470,106 @@ impl crate::Device {
 #[cfg(all(test, feature = "ssh"))]
 mod tests {
     use super::{basic_date_t_time, new_conn_id};
+
+    #[tokio::test(start_paused = true)]
+    async fn read_ahead_resumes_after_a_hold_without_losing_data() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let data = vec![42; 64 * 1024];
+        let (mut peer, conn) = tokio::io::duplex(data.len());
+        let (held, rx) = tokio::sync::watch::channel(true);
+        let peer_ip: std::net::IpAddr = "100.64.0.1".parse().unwrap();
+        let (mut stream, pump) =
+            super::read_ahead(conn, rx, peer_ip, super::HeldCheckLimiter::default_limits());
+        held.send(false).unwrap();
+        peer.write_all(&data).await.unwrap();
+        drop(peer);
+        tokio::pin!(pump);
+        tokio::select! {
+            biased;
+            () = &mut pump => panic!("must backpressure after authentication"),
+            () = std::future::ready(()) => {}
+        }
+        let mut received = Vec::new();
+        let ((), n) = tokio::join!(pump, stream.read_to_end(&mut received));
+        assert_eq!(n.unwrap(), data.len());
+        assert_eq!(received, data);
+    }
+
+    #[test]
+    fn held_check_limiter_enforces_per_peer_and_global_caps() {
+        let limiter = super::HeldCheckLimiter::new(3, 2);
+        let peer_a: std::net::IpAddr = "100.64.0.1".parse().unwrap();
+        let peer_b: std::net::IpAddr = "100.64.0.2".parse().unwrap();
+
+        let a1 = limiter.try_acquire(peer_a).expect("peer A slot 1");
+        let a2 = limiter.try_acquire(peer_a).expect("peer A slot 2");
+        assert!(
+            limiter.try_acquire(peer_a).is_none(),
+            "peer A must be capped at max_per_peer=2"
+        );
+
+        let b1 = limiter.try_acquire(peer_b).expect("peer B slot 1");
+        assert!(
+            limiter.try_acquire(peer_b).is_none(),
+            "global cap max_total=3 must stop peer B's second hold"
+        );
+
+        drop(a1);
+        let b2 = limiter
+            .try_acquire(peer_b)
+            .expect("dropping a permit must free both global and per-peer capacity");
+        drop((a2, b1, b2));
+
+        let state = limiter.state.lock().unwrap();
+        assert_eq!(state.total, 0);
+        assert!(
+            state.per_peer.is_empty(),
+            "peer entries must be cleaned up when their count returns to zero"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_ahead_cancels_excess_held_check_and_releases_slot_when_hold_ends() {
+        let limiter = super::HeldCheckLimiter::new(2, 1);
+        let peer_ip: std::net::IpAddr = "100.64.0.1".parse().unwrap();
+
+        // First connection enters a hold and acquires the single per-peer slot.
+        let (_peer1, conn1) = tokio::io::duplex(1024);
+        let (held1, rx1) = tokio::sync::watch::channel(false);
+        let (_stream1, pump1) = super::read_ahead(conn1, rx1, peer_ip, limiter.clone());
+        let pump1_task = tokio::spawn(pump1);
+        held1.send(true).unwrap();
+        tokio::task::yield_now().await;
+        assert!(!held1.is_closed(), "first hold must be admitted");
+
+        // Second connection from the same peer exceeds the per-peer cap: pump exits and closes
+        // `held2` immediately so `resolve_hold` aborts without holding a connection slot.
+        let (_peer2, conn2) = tokio::io::duplex(1024);
+        let (held2, rx2) = tokio::sync::watch::channel(false);
+        let (_stream2, pump2) = super::read_ahead(conn2, rx2, peer_ip, limiter.clone());
+        let pump2_task = tokio::spawn(pump2);
+        held2.send(true).unwrap();
+        pump2_task.await.unwrap();
+        assert!(
+            held2.is_closed(),
+            "excess held check must be cancelled immediately"
+        );
+
+        // Ending the first hold releases the slot while the connection stays open.
+        held1.send(false).unwrap();
+        tokio::task::yield_now().await;
+        assert!(
+            !held1.is_closed(),
+            "ending the hold must keep the established session open"
+        );
+        let _permit = limiter
+            .try_acquire(peer_ip)
+            .expect("ending the hold must release the held-check slot");
+
+        drop(held1);
+        pump1_task.await.unwrap();
+    }
 
     /// The connection id's timestamp is ISO 8601 basic format in UTC, Go
     /// `tstime.BasicDateTTime`.

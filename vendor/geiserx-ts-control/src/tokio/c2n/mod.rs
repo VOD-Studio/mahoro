@@ -1,0 +1,599 @@
+//! The c2n routes this engine answers beyond `/echo`, `GET /vip-services` and the
+//! `/remoteapi/localapi/` prefix, which [`super`] handles itself.
+//!
+//! Each one is a port of a Go v1.106.0 handler that a `tsnet` node registers:
+//!
+//! | Route | Go source | Answer here |
+//! |---|---|---|
+//! | `POST /logtail/flush` | `ipn/ipnlocal/c2n.go:48`, `:170` | `500 no log flusher wired up`: this engine uploads no logs, as a `tsnet` server without logtail (`tsnet/tsnet.go:1017`) |
+//! | `POST /sockstats` | `c2n.go:51`, `:320` | `500 no sockstatLogger`: this engine keeps no socket statistics |
+//! | `/debug/pprof/heap`, `/debug/pprof/allocs` | `c2n.go:55-56`, `:307` | `501 not implemented`: Go's answer where `c2n_pprof.go` is not built (js, wasm); a Rust process has no Go heap profile |
+//! | `/debug/metrics` | `c2n.go:60`, `:265-272` | `200 OK` (`text/plain`) with `ts_metrics::write_prometheus()`, matching Go `clientmetric.WritePrometheusExpositionFormat` (`util/clientmetric/clientmetric.go:296-306`) |
+//! | `/debug/logheap` | `c2n.go:62`, `:296` | `501 not implemented`, for the same reason |
+//! | `GET /tls-cert-status` | `ipn/ipnlocal/cert.go:81`, `feature/acme/c2n.go:28` | with the `acme` feature, Go's ACME handler reading [`crate::Config::cert_cache`] (reporting `Valid` + `NotBefore`/`NotAfter`, `Expired`, or `Missing`); without it, Go's `ts_omit_acme` answer `{"Missing":true}` |
+//!
+//! Go routes this engine leaves out answer `400 unknown c2n path`, like any path Go does not
+//! register:
+//!
+//! - `/debug/goroutines`, `/debug/prefs`, `/debug/component-logging`,
+//!   `/debug/netmap` and `/debug/health` (`c2n.go:58-59,61,63-64`) need state the c2n responder
+//!   cannot reach (live prefs, a health tracker, Go's netmap struct, a runtime log-level switch)
+//!   or have no Rust meaning (goroutines). A body with made-up or empty values would read as fact.
+//! - `POST /netfilter-kind` (`c2n.go:67`, Linux only) edits a pref for the OS router. This engine
+//!   runs in user space and has no netfilter to switch.
+//! - `/ssh/usernames`, `GET /posture/identity`, `GET /conn25/state`,
+//!   `GET /appconnector/routes`, `GET /debug/rejects`, `/debug/tka/log`, `POST /wol` and
+//!   `GET|POST /update` are registered by packages that Go's `tsnet` does not link
+//!   (`tsnet/depaware.txt` lists none of `ssh/tailssh`, `feature/posture`, `feature/conn25`,
+//!   `feature/appconnectors`, `feature/connreject`, `feature/tailnetlock`, `feature/wakeonlan`,
+//!   `feature/clientupdate`). A Go `tsnet` node answers each with the same `400`.
+
+use alloc::string::String;
+#[cfg(any(feature = "acme", test))]
+use alloc::vec::Vec;
+
+use ts_http_util::{Method, Request};
+
+/// One exact-path c2n route: Go's `methodAndPath` key with its handler.
+struct Route {
+    /// `None` is Go's no-method registration (`req("/path")`), which serves every method.
+    method: Option<Method>,
+    /// The URL path, without the query string.
+    path: &'static str,
+    /// Builds the whole HTTP/1.1 response posted back to control.
+    handler: fn(&Request<String>, Option<&crate::cert_cache::CertCache>) -> String,
+}
+
+const TLS_CERT_STATUS: &str = "/tls-cert-status";
+
+/// The routes in this module, in Go's registration form.
+const ROUTES: &[Route] = &[
+    Route {
+        method: Some(Method::POST),
+        path: "/logtail/flush",
+        handler: |_, _| NO_LOG_FLUSHER.into(),
+    },
+    Route {
+        method: Some(Method::POST),
+        path: "/sockstats",
+        handler: |_, _| NO_SOCKSTAT_LOGGER.into(),
+    },
+    Route {
+        method: None,
+        path: "/debug/pprof/heap",
+        handler: |_, _| NOT_IMPLEMENTED.into(),
+    },
+    Route {
+        method: None,
+        path: "/debug/pprof/allocs",
+        handler: |_, _| NOT_IMPLEMENTED.into(),
+    },
+    Route {
+        method: None,
+        path: "/debug/metrics",
+        handler: debug_metrics,
+    },
+    Route {
+        method: None,
+        path: "/debug/logheap",
+        handler: |_, _| NOT_IMPLEMENTED.into(),
+    },
+    Route {
+        method: Some(Method::GET),
+        path: TLS_CERT_STATUS,
+        handler: tls_cert_status,
+    },
+];
+
+/// Go `handleC2NLogtailFlush` when `TryFlushLogs` reports no flusher (`ipn/ipnlocal/c2n.go:174`).
+const NO_LOG_FLUSHER: &str = go_http_error!("500 Internal Server Error", "no log flusher wired up");
+/// Go `handleC2NSockStats` with a nil `sockstatLogger` (`ipn/ipnlocal/c2n.go:323`). The handler
+/// sets `Content-Type: text/plain` first, but `http.Error` replaces it, so the bytes are a plain
+/// `http.Error`.
+const NO_SOCKSTAT_LOGGER: &str = go_http_error!("500 Internal Server Error", "no sockstatLogger");
+/// Go `handleC2NPprof` and `handleC2NDebugLogHeap` where no profiler is built in
+/// (`ipn/ipnlocal/c2n.go:300` and `:311`).
+const NOT_IMPLEMENTED: &str = go_http_error!("501 Not Implemented", "not implemented");
+
+/// Answer `request` if one of this module's routes serves its path and method, following Go
+/// `handleC2N`: an exact method-and-path entry first, then a no-method entry for the path. `None`
+/// means no route here serves it, so the caller goes on to the prefix routes and the refusals.
+pub(super) fn answer(
+    request: &Request<String>,
+    cert_cache: Option<&crate::cert_cache::CertCache>,
+) -> Option<String> {
+    let path = request.uri().path();
+    let method = request.method();
+    ROUTES
+        .iter()
+        .find(|route| route.path == path && route.method.as_ref() == Some(method))
+        .or_else(|| {
+            ROUTES
+                .iter()
+                .find(|route| route.path == path && route.method.is_none())
+        })
+        .map(|route| {
+            tracing::trace!(c2n_request_path = path, "handling c2n route");
+            (route.handler)(request, cert_cache)
+        })
+}
+
+/// Go takes a snapshot of the registered paths in `ipn/ipnlocal/c2n.go:127-131`.
+/// `cert.go:81` registers the TLS route later, so it never enters the 405 set.
+pub(super) fn in_bad_method_set(path: &str) -> bool {
+    path != TLS_CERT_STATUS && ROUTES.iter().any(|route| route.path == path)
+}
+
+/// `/debug/metrics` (any method): Go `handleC2NDebugMetrics` (`ipn/ipnlocal/c2n.go:265-272`).
+/// Sets `Content-Type: text/plain` and writes the process-global client metric registry in
+/// Prometheus text exposition format (`util/clientmetric/clientmetric.go:296-306`).
+fn debug_metrics(_: &Request<String>, _: Option<&crate::cert_cache::CertCache>) -> String {
+    let body = ts_metrics::write_prometheus();
+    format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n{body}")
+}
+
+/// `GET /tls-cert-status` without the `acme` feature: Go `ipn/ipnlocal/cert.go:81-88` with no ACME
+/// hook writes this minimal `tailcfg.C2NTLSCertInfo` itself, with no trailing newline.
+#[cfg(not(feature = "acme"))]
+fn tls_cert_status(_: &Request<String>, _: Option<&crate::cert_cache::CertCache>) -> String {
+    String::from(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{\"Missing\":true}",
+    )
+}
+
+/// `GET /tls-cert-status` with the `acme` feature: Go `feature/acme/c2n.go:28-83`
+/// (`handleC2NTLSCertStatus` and `certStatus`). Reads only the in-memory [`CertCache`] and never
+/// triggers ACME issuance.
+#[cfg(feature = "acme")]
+fn tls_cert_status(
+    request: &Request<String>,
+    cert_cache: Option<&crate::cert_cache::CertCache>,
+) -> String {
+    let domain = form_value(request.uri().query().unwrap_or(""), "domain");
+    if domain.is_empty() {
+        return go_http_error!("400 Bad Request", "no 'domain'").into();
+    }
+    // `getCertPEMCached` (`feature/acme/certstore.go:302`): an invalid-looking domain is an error
+    // before the cache is read.
+    let body = if !valid_looking_cert_domain(&domain) {
+        let error = format!("invalid domain {}", go_quote(&domain));
+        format!("{{\"Error\":{}}}\n", go_json_string(&error))
+    } else {
+        let domain_str = core::str::from_utf8(&domain).ok();
+        match (cert_cache, domain_str) {
+            (Some(cache), Some(name)) => match cache.status(name) {
+                crate::cert_cache::CachedCertStatus::Missing => {
+                    String::from("{\"Error\":\"no certificate\",\"Missing\":true}\n")
+                }
+                crate::cert_cache::CachedCertStatus::Expired => {
+                    String::from("{\"Error\":\"cert expired\",\"Expired\":true}\n")
+                }
+                crate::cert_cache::CachedCertStatus::NotYetValid => {
+                    String::from("{\"Error\":\"cert not yet valid\"}\n")
+                }
+                crate::cert_cache::CachedCertStatus::Valid {
+                    not_before,
+                    not_after,
+                } => {
+                    let nb = format_rfc3339_utc(not_before);
+                    let na = format_rfc3339_utc(not_after);
+                    format!("{{\"Valid\":true,\"NotBefore\":\"{nb}\",\"NotAfter\":\"{na}\"}}\n")
+                }
+            },
+            _ => String::from("{\"Error\":\"no certificate\",\"Missing\":true}\n"),
+        }
+    };
+    format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}")
+}
+
+/// Format a UTC timestamp as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`), matching Go `time.RFC3339`
+/// (`feature/acme/c2n.go:80-81`) without requiring `chrono`'s `alloc`/formatting feature.
+#[cfg(feature = "acme")]
+fn format_rfc3339_utc(dt: chrono::DateTime<chrono::Utc>) -> String {
+    use chrono::{Datelike as _, Timelike as _};
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        dt.year(),
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+    )
+}
+
+/// Go `Request.FormValue(key)` for a request with no form body: the first value of `key` in the
+/// query, or empty. Go `net/url` `parseQuery` rules: more than 10000 parameters parse to nothing;
+/// pairs split on `&`; a pair containing `;` or with a bad `%` escape is dropped; an empty pair is
+/// skipped; `+` decodes to a space. The value is bytes, as a Go string is.
+#[cfg(any(feature = "acme", test))]
+fn form_value(query: &str, key: &str) -> Vec<u8> {
+    // `urlParamsWithinMax(strings.Count(query, "&") + 1)` with Go's `defaultMaxParams`.
+    if query.matches('&').count() + 1 > 10_000 {
+        return Vec::new();
+    }
+    for pair in query.split('&') {
+        if pair.contains(';') || pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let (Some(k), Some(v)) = (query_unescape(k), query_unescape(v)) else {
+            continue;
+        };
+        if k == key.as_bytes() {
+            return v;
+        }
+    }
+    Vec::new()
+}
+
+/// Go `url.QueryUnescape`: `+` is a space and `%` must start two hex digits, else `None`.
+#[cfg(any(feature = "acme", test))]
+fn query_unescape(s: &str) -> Option<Vec<u8>> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let hi = bytes.get(i + 1).and_then(|b| (*b as char).to_digit(16))?;
+                let lo = bytes.get(i + 2).and_then(|b| (*b as char).to_digit(16))?;
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Go `validLookingCertDomain` (`feature/acme/cert.go:709`), on bytes as Go does.
+#[cfg(any(feature = "acme", test))]
+fn valid_looking_cert_domain(name: &[u8]) -> bool {
+    let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+    if name.is_empty()
+        || contains(name, b"..")
+        || name.iter().any(|b| b":/\\\0".contains(b))
+        || !name.contains(&b'.')
+    {
+        return false;
+    }
+    match name.strip_prefix(b"*.") {
+        Some(rest) => !rest.contains(&b'*') && rest.contains(&b'.'),
+        None => !name.contains(&b'*'),
+    }
+}
+
+/// Go `strconv.Quote` (the `%q` verb) over bytes that may not be UTF-8.
+///
+/// Exact for ASCII, for invalid UTF-8 and for every assigned code point. Go's `IsPrint` also
+/// treats unassigned code points as unprintable; Rust's standard library has no Unicode category
+/// table, so those are written literally here where Go would write `\u` escapes.
+#[cfg(any(feature = "acme", test))]
+fn go_quote(bytes: &[u8]) -> String {
+    let mut out = String::from("\"");
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '"' | '\\' => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                _ if go_is_print(c) => out.push(c),
+                '\u{7}' => out.push_str("\\a"),
+                '\u{8}' => out.push_str("\\b"),
+                '\u{c}' => out.push_str("\\f"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\u{b}' => out.push_str("\\v"),
+                _ if c < ' ' || c == '\u{7f}' => {
+                    out.push_str(&format!("\\x{:02x}", c as u32));
+                }
+                _ if (c as u32) < 0x1_0000 => {
+                    out.push_str(&format!("\\u{:04x}", c as u32));
+                }
+                _ => {
+                    out.push_str(&format!("\\U{:08x}", c as u32));
+                }
+            }
+        }
+        for b in chunk.invalid() {
+            out.push_str(&format!("\\x{b:02x}"));
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Go `strconv.IsPrint`: letters, marks, numbers, punctuation, symbols and the ASCII space. So
+/// controls (Cc), format characters (Cf), private use (Co) and every separator but `' '` (Z*) are
+/// not printable. See [`go_quote`] for the unassigned code points.
+#[cfg(any(feature = "acme", test))]
+fn go_is_print(c: char) -> bool {
+    if c == ' ' {
+        return true;
+    }
+    let cp = c as u32;
+    // Every Cf (format) code point in Unicode 15.
+    let format = matches!(
+        cp,
+        0xAD | 0x600..=0x605
+            | 0x61C
+            | 0x6DD
+            | 0x70F
+            | 0x890..=0x891
+            | 0x8E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    );
+    let private_use = matches!(cp, 0xE000..=0xF8FF | 0xF_0000..=0xF_FFFD | 0x10_0000..=0x10_FFFD);
+    !(c.is_control() || c.is_whitespace() || format || private_use)
+}
+
+/// A string as Go `encoding/json` writes it with HTML escaping on (the `json.Encoder` default):
+/// `<`, `>` and `&` as `\u003c`, `\u003e` and `\u0026`, U+2028 and U+2029 escaped, and the short
+/// escapes Go uses for controls.
+#[cfg(any(feature = "acme", test))]
+fn go_json_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            _ if c < ' ' => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Go `strconv.Quote` output for each input (Go 1.27.4, the toolchain of v1.106.0).
+    #[test]
+    fn go_quote_matches_strconv_quote() {
+        for (input, want) in [
+            (&b"plain.example"[..], "\"plain.example\""),
+            (b"a\"b\\c", "\"a\\\"b\\\\c\""),
+            (b"\x07\x08\x0b\x0c\r\n\t", "\"\\a\\b\\v\\f\\r\\n\\t\""),
+            (b"\x00\x1f\x7f", "\"\\x00\\x1f\\x7f\""),
+            (b"\xff.x", "\"\\xff.x\""),
+            (b"caf\xc3\xa9", "\"café\""),
+            (b"\xc2\xa0\xc2\xad", "\"\\u00a0\\u00ad\""),
+            (b"\xe2\x80\x8b\xe2\x80\xa8", "\"\\u200b\\u2028\""),
+            (b"\xee\x80\x80", "\"\\ue000\""),
+            (b"\xf3\xb0\x80\x80", "\"\\U000f0000\""),
+            (b"\xf0\x9f\x98\x80", "\"😀\""),
+            (b"\xe3\x80\x80", "\"\\u3000\""),
+            (b"<>&", "\"<>&\""),
+        ] {
+            assert_eq!(go_quote(input), want, "{input:?}");
+        }
+    }
+
+    /// Go `json.Marshal` of a string, HTML escaping on.
+    #[test]
+    fn go_json_string_matches_encoding_json() {
+        for (input, want) in [
+            ("a\"b\\c", "\"a\\\"b\\\\c\""),
+            ("<>&", "\"\\u003c\\u003e\\u0026\""),
+            ("\u{2028}\u{2029}", "\"\\u2028\\u2029\""),
+            ("\u{1}\u{8}\u{c}\n\r\t", "\"\\u0001\\b\\f\\n\\r\\t\""),
+            ("é😀\u{7f}", "\"é😀\u{7f}\""),
+        ] {
+            assert_eq!(go_json_string(input), want, "{input:?}");
+        }
+    }
+
+    /// Go `url.ParseQuery` then `Values.Get`, case by case.
+    #[test]
+    fn form_value_follows_go_parse_query() {
+        for (query, want) in [
+            ("domain=a.b", &b"a.b"[..]),
+            ("domain=a.b&domain=c.d", b"a.b"),
+            ("domain=%zz&domain=c.d", b"c.d"),
+            ("domain=a;b&domain=c.d", b"c.d"),
+            ("domain&domain=c.d", b""),
+            ("domain=a+b%20c", b"a b c"),
+            ("d%6Fmain=x", b"x"),
+            ("domain=%4", b""),
+            ("domain=%ff", b"\xff"),
+            ("&&domain=x", b"x"),
+            ("Domain=x", b""),
+            ("", b""),
+        ] {
+            assert_eq!(form_value(query, "domain"), want, "{query:?}");
+        }
+    }
+
+    /// Go `validLookingCertDomain`, both ways.
+    #[test]
+    fn valid_looking_cert_domain_matches_go() {
+        for ok in [
+            &b"a.b"[..],
+            b"*.a.b",
+            b"node.tail1.ts.net",
+            b"a b.c",
+            b"\"<>.x",
+        ] {
+            assert!(valid_looking_cert_domain(ok), "{ok:?}");
+        }
+        for bad in [
+            &b""[..],
+            b"nodot",
+            b"a..b",
+            b"a:b.c",
+            b"a/b.c",
+            b"a\\b.c",
+            b"a\0.b",
+            b"*.x",
+            b"*.a.b*",
+            b"a.*.b",
+            b"**.a.b",
+        ] {
+            assert!(!valid_looking_cert_domain(bad), "{bad:?}");
+        }
+    }
+
+    /// A route registered for one method is not served for another, and a no-method route serves
+    /// every method. Only the earlier registrations are in the 405 set.
+    #[test]
+    fn answer_and_bad_method_set_follow_go_method_rules() {
+        let get = |path: &str| {
+            ts_http_util::http1::parse_request(
+                format!("GET {path} HTTP/1.1\r\nHost: c2n\r\n\r\n").as_bytes(),
+            )
+            .unwrap()
+        };
+        assert!(answer(&get("/logtail/flush"), None).is_none());
+        assert!(in_bad_method_set("/logtail/flush"));
+        assert!(!in_bad_method_set("/tls-cert-status"));
+        assert!(answer(&get("/debug/pprof/heap"), None).is_some());
+        assert!(answer(&get("/debug/metrics"), None).is_some());
+        assert!(answer(&get("/debug/pprof/goroutine"), None).is_none());
+        assert!(!in_bad_method_set("/debug/pprof/goroutine"));
+        assert!(!in_bad_method_set("/echo"), "the caller owns /echo");
+    }
+
+    /// `/debug/metrics` is registered without a method (`ipn/ipnlocal/c2n.go:60`) and writes the
+    /// process-global `ts_metrics` registry in Go's Prometheus exposition format
+    /// (`ipn/ipnlocal/c2n.go:265-272`, `util/clientmetric/clientmetric.go:296-306`).
+    #[tokio::test]
+    async fn debug_metrics_exports_prometheus_for_every_method() {
+        let counter = ts_metrics::Metric::new_counter("c2n_debug_metrics_test_counter");
+        let gauge = ts_metrics::Metric::new_gauge("c2n_debug_metrics_test_gauge");
+        counter.add(7);
+        gauge.set(-3);
+
+        let config = crate::Config::default();
+        let expected_preamble =
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n";
+
+        for raw in [
+            "GET /debug/metrics HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "POST /debug/metrics HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "HEAD /debug/metrics HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "PUT /debug/metrics HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "DELETE /debug/metrics HTTP/1.1\r\nHost: c2n\r\n\r\n",
+            "GET /debug/metrics?ignored=1 HTTP/1.1\r\nHost: c2n\r\n\r\n",
+        ] {
+            let req = ts_http_util::http1::parse_request(raw.as_bytes()).unwrap();
+            let resp = super::super::build_c2n_response(&req, &config).await;
+            let body = resp
+                .strip_prefix(expected_preamble)
+                .unwrap_or_else(|| panic!("unexpected headers for {raw:?}: {resp:?}"));
+            let counter_block =
+                "# TYPE c2n_debug_metrics_test_counter counter\nc2n_debug_metrics_test_counter 7\n";
+            let gauge_block =
+                "# TYPE c2n_debug_metrics_test_gauge gauge\nc2n_debug_metrics_test_gauge -3\n";
+            let counter_pos = body
+                .find(counter_block)
+                .unwrap_or_else(|| panic!("missing counter in {body:?}"));
+            let gauge_pos = body
+                .find(gauge_block)
+                .unwrap_or_else(|| panic!("missing gauge in {body:?}"));
+            assert!(
+                counter_pos < gauge_pos,
+                "metrics must be sorted by name: {body:?}"
+            );
+        }
+
+        // Subpaths under `/debug/metrics` are not registered and stay 400.
+        let subpath_req = ts_http_util::http1::parse_request(
+            b"GET /debug/metrics/extra HTTP/1.1\r\nHost: c2n\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::super::build_c2n_response(&subpath_req, &config).await,
+            super::super::C2N_PATH_UNKNOWN
+        );
+    }
+
+    #[cfg(feature = "acme")]
+    #[test]
+    fn tls_cert_status_reports_not_yet_valid_without_valid_or_expired() {
+        use std::sync::Arc;
+
+        use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
+
+        use crate::cert_cache::{CertBundle, CertCache, CertClock};
+
+        #[derive(Debug)]
+        struct FixedClock(DateTime<Utc>);
+        impl CertClock for FixedClock {
+            fn now(&self) -> DateTime<Utc> {
+                self.0
+            }
+        }
+
+        let domain = "node.tail1.ts.net";
+        let not_before = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+        let not_after = not_before + TimeDelta::days(90);
+        let mut params = rcgen::CertificateParams::new(vec![domain.to_string()]).unwrap();
+        let epoch = rcgen::date_time_ymd(1970, 1, 1);
+        params.not_before = epoch + std::time::Duration::from_secs(not_before.timestamp() as u64);
+        params.not_after = epoch + std::time::Duration::from_secs(not_after.timestamp() as u64);
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert_chain_pem = params.self_signed(&key_pair).unwrap().pem();
+        let key_pem = key_pair.serialize_pem();
+        let certified = Arc::new(
+            crate::cert::certified_key_from_pem(cert_chain_pem.as_bytes(), key_pem.as_bytes())
+                .unwrap(),
+        );
+        let bundle = CertBundle {
+            certified,
+            cert_chain_pem,
+            key_pem,
+        };
+
+        // Clock is 1 hour before `not_before`.
+        let cache = CertCache::with_clock(Arc::new(FixedClock(not_before - TimeDelta::hours(1))));
+        cache.insert(domain, bundle).unwrap();
+
+        let req = ts_http_util::http1::parse_request(
+            format!("GET /tls-cert-status?domain={domain} HTTP/1.1\r\nHost: c2n\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        let resp = tls_cert_status(&req, Some(&cache));
+        assert!(
+            resp.ends_with("\r\n\r\n{\"Error\":\"cert not yet valid\"}\n"),
+            "{resp}"
+        );
+        assert!(!resp.contains("\"Valid\""));
+        assert!(!resp.contains("\"Expired\""));
+    }
+}

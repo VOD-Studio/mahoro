@@ -8,7 +8,8 @@
 //!   interrupted transfer never exposes a truncated file under its real name, and can be resumed
 //!   from an offset.
 //! - On successful completion the partial is **atomically renamed** to the final base name. If the
-//!   final name already exists, a non-clobbering ` (n)` suffix is chosen (Go `nextFilename`).
+//!   final name already exists, advance the ` (n)` suffix before any extensions (Go `nextFilename`).
+//!   If all ten candidates are occupied, keep the partial and report an I/O error.
 //! - File names are strictly validated ([`validate_base_name`](crate::taildrop::validate_base_name)) to defeat path traversal and
 //!   reserved-suffix abuse before any path is constructed — this is the security boundary.
 //!
@@ -130,35 +131,53 @@ pub fn validate_base_name(name: &str) -> Option<&str> {
     }
 }
 
-/// Choose a non-clobbering final name for `base` within `dir`, mirroring Go `nextFilename`:
-/// `foo.txt` -> `foo (1).txt` -> `foo (2).txt` ... inserting ` (n)` before the extension. Returns
-/// the first candidate (incl. `base` itself) whose path does not yet exist. Bounded to avoid an
-/// unbounded loop on a pathological directory.
-fn next_available_name(dir: &Path, base: &str) -> String {
-    if !path_present(&dir.join(base)) {
-        return base.to_string();
+/// Advance a conflict name as in Go v1.106.0 feature/taildrop/taildrop.go:271-292.
+fn next_filename(name: &str) -> String {
+    // Keep the entire chain of extensions, ignoring a leading dot. Each segment must
+    // contain an ASCII letter with at most three ASCII alphanumerics on either side.
+    let mut stem = name;
+    while let Some((prefix, segment)) = stem.rsplit_once('.') {
+        if prefix.is_empty()
+            || !segment.bytes().all(|b| b.is_ascii_alphanumeric())
+            || !segment
+                .bytes()
+                .enumerate()
+                .any(|(i, b)| b.is_ascii_alphabetic() && i <= 3 && i + 4 >= segment.len())
+        {
+            break;
+        }
+        stem = prefix;
     }
-    let (stem, ext) = match base.rsplit_once('.') {
-        // Keep the dot with the extension; an empty stem (dotfile like ".bashrc") has no split.
-        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
-        _ => (base, String::new()),
-    };
-    for n in 1..=10_000u32 {
-        let candidate = format!("{stem} ({n}){ext}");
-        if !path_present(&dir.join(&candidate)) {
-            return candidate;
+    let ext = &name[stem.len()..];
+
+    if let Some((prefix, digits)) = stem.strip_suffix(')').and_then(|s| s.rsplit_once(" ("))
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        // Go's ParseUint saturates on overflow, then the uint64 increment wraps.
+        let n = digits.parse::<u64>().unwrap_or(u64::MAX);
+        if n > 0 {
+            return format!("{prefix} ({}){ext}", n.wrapping_add(1));
         }
     }
-    // Pathological fallback: suffix with a high counter; extremely unlikely to be reached.
-    format!("{stem} (overflow){ext}")
+    format!("{stem} (1){ext}")
 }
 
-/// Whether a path is present, treating a symlink (even a dangling one) as present. Unlike
-/// `Path::exists()` (which follows the link and returns `false` for a dangling symlink), this uses
-/// `symlink_metadata` so a planted symlink can never be mistaken for a free name in
-/// [`next_available_name`] — we must not select, then rename onto, a symlink.
-fn path_present(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok()
+/// Probe up to ten destinations as in Go v1.106.0 feature/taildrop/fileops_fs.go:103-151.
+/// Count even dangling symlinks as occupied, and never rename onto an unchecked fallback.
+fn next_available_name(dir: &Path, base: &str) -> io::Result<String> {
+    let mut candidate = base.to_owned();
+    for _ in 0..10 {
+        match std::fs::symlink_metadata(dir.join(&candidate)) {
+            Ok(_) => candidate = next_filename(&candidate),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "too many retries trying to rename taildrop file",
+    ))
 }
 
 /// Reject a path that is (or whose final component is) a symlink. This is hardening **beyond**
@@ -234,6 +253,12 @@ pub struct TaildropStore {
     /// corrupt the shared `.partial`. Shared (`Arc`) so it survives `TaildropStore::clone()` — the
     /// store is handed around as `Arc<TaildropStore>` but cloning it must not fork the guard set.
     in_flight: Arc<Mutex<HashSet<String>>>,
+    /// Woken (`notify_waiters`) each time `put_file` commits a received file under its final name,
+    /// so [`await_waiting_files`](Self::await_waiting_files) can wait without polling. This is Go's
+    /// `fileWaiters` set, woken after a completed put (`feature/taildrop/send.go:163`,
+    /// `ext.go:257-260`). Clones share the same waiters. A commit with no live waiter leaves
+    /// no permit for a later one.
+    arrivals: Arc<tokio::sync::Notify>,
 }
 
 /// RAII claim on an in-flight transfer name; releasing it (on drop) frees the name for the next
@@ -261,6 +286,7 @@ impl TaildropStore {
         Ok(Self {
             root,
             in_flight: Arc::new(Mutex::new(HashSet::new())),
+            arrivals: Arc::new(tokio::sync::Notify::new()),
         })
     }
 
@@ -418,7 +444,7 @@ impl TaildropStore {
         // `write(true)` and needs this lock. The guard frees the name on drop (incl. early return /
         // error / panic). Held across the await — it is a cheap `HashSet` membership marker, not a
         // lock held during I/O, so it never blocks the runtime.
-        let _claim = self.claim_in_flight(base)?;
+        let claim = self.claim_in_flight(base)?;
 
         // Refuse to follow a symlink planted in the store root (fork hardening, no upstream-Go
         // equivalent): the partial must be a regular file we create/own, never a pre-existing
@@ -499,21 +525,21 @@ impl TaildropStore {
         // Finalize off the async runtime: `sync_all` (fsync) and `rename` are the dominant blocking
         // operations, so run them on a blocking thread. The `File` and both paths are owned by the
         // closure (`Send + 'static`), and `next_available_name` (which `stat`s candidates) goes with
-        // them. Fail-closed: any I/O error — or a join failure — propagates without ever publishing
-        // the final name, leaving the `.partial` in place for a later resume.
+        // them. An I/O error before publication leaves the partial available for a later resume.
         let root = self.root.clone();
         let base = base.to_string();
+        let arrivals = self.arrivals.clone();
         tokio::task::spawn_blocking(move || -> io::Result<()> {
             file.flush()?;
             file.sync_all()?;
             drop(file);
 
-            // Atomically publish under a non-clobbering final name. `next_available_name` probes
-            // candidates with `symlink_metadata` (not `exists`, which follows symlinks), so it will
-            // not treat a planted symlink as "free" and rename onto it; and we refuse to rename onto
-            // an existing symlink target outright (fork hardening, beyond Go). The `_claim` guard (held
-            // by the caller for the whole transfer) keeps this name serialized against other PUTs.
-            let final_name = next_available_name(&root, &base);
+            // Distinct uploads like "a.txt" and "a (1).txt" can converge on the same candidate.
+            // Serialize the probe and rename across stores, after fsync, like Go v1.106.0
+            // feature/taildrop/fileops_fs.go:22,103-123.
+            static RENAME_MU: Mutex<()> = Mutex::new(());
+            let rename_guard = RENAME_MU.lock().unwrap_or_else(|p| p.into_inner());
+            let final_name = next_available_name(&root, &base)?;
             let final_path = root.join(&final_name);
             if let Err(e) = refuse_symlink(&final_path) {
                 return Err(match e {
@@ -522,12 +548,19 @@ impl TaildropStore {
                 });
             }
             std::fs::rename(&partial, &final_path)?;
+            drop(rename_guard);
+            // The blocking task can outlive a cancelled put. Keep the name claimed until rename
+            // so a concurrent resume cannot truncate the partial during finalization.
+            drop(claim);
+            // Broadcast from this task even if the caller has gone away. Release the rename
+            // lock first, before calling arbitrary wakers (Go feature/taildrop/fileops_fs.go:111-116,
+            // send.go:155-163 and ext.go:257-260). A failed put never reaches this point.
+            arrivals.notify_waiters();
             Ok(())
         })
         .await
         .map_err(|join_err| {
-            // A panicked/cancelled finalize task: surface as I/O so the caller maps it to a 500 and
-            // the partial is left untouched (never publishes the final name).
+            // Surface a panicked or cancelled finalize task as I/O so the caller maps it to a 500.
             TaildropError::Io(io::Error::other(format!(
                 "taildrop finalize task failed: {join_err}"
             )))
@@ -538,27 +571,38 @@ impl TaildropStore {
 
     /// List fully-received (non-partial) files, sorted by name (Go `WaitingFiles`).
     pub fn waiting_files(&self) -> Result<Vec<WaitingFile>, TaildropError> {
-        let mut out = Vec::new();
         let entries = match std::fs::read_dir(&self.root) {
             Ok(e) => e,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e.into()),
         };
+        Self::collect_waiting_files(entries)
+    }
+
+    fn collect_waiting_files(
+        entries: impl IntoIterator<Item = io::Result<std::fs::DirEntry>>,
+    ) -> Result<Vec<WaitingFile>, TaildropError> {
+        let mut out = Vec::new();
         for entry in entries {
             let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.ends_with(PARTIAL_SUFFIX) || name.ends_with(DELETED_SUFFIX) {
+                continue;
+            }
             // `entry.metadata()` does NOT follow symlinks (it is `lstat`-based), so a planted
             // symlink has `is_file() == false` here and is skipped — a symlink in the store root is
             // never reported as a waiting file (fork hardening, beyond Go), even one pointing at a real
             // regular file elsewhere.
-            let meta = entry.metadata()?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                continue;
-            }
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
+            // A competing consumer may drain a file between read_dir and metadata. Skip that
+            // entry just as Go does (feature/taildrop/retrieve.go:77-88), leaving other errors visible.
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
             };
-            // Skip in-progress / tombstoned files.
-            if name.ends_with(PARTIAL_SUFFIX) || name.ends_with(DELETED_SUFFIX) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
                 continue;
             }
             out.push(WaitingFile {
@@ -568,6 +612,57 @@ impl TaildropStore {
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
+    }
+
+    /// Wait until at least one fully-received file is waiting, then return the waiting files, sorted
+    /// by name (Go `AwaitWaitingFiles`, `feature/taildrop/ext.go:293-328`).
+    ///
+    /// Returns at once when a file is already waiting. Otherwise it waits for `put_file` to commit
+    /// a file, then lists the inbox again; if another consumer took the file first, it keeps
+    /// waiting. On return the list is non-empty, or the error from listing the inbox.
+    ///
+    /// There is no built-in deadline. Go passes a `context.Context`; here the caller bounds the
+    /// wait by dropping the future, for example with `tokio::time::timeout` or in a `select!`
+    /// against a client disconnect. Dropping it is safe at any point: the waiter deregisters
+    /// itself and leaves no state behind.
+    ///
+    /// Each pass registers for the wakeup *before* it lists the inbox, so a file committed between
+    /// the listing and the wait is never missed (the race Go closes at `ext.go:306-317`). Go also
+    /// lists once before it registers (`ext.go:299-301`); here every listing already follows a
+    /// registration, so that extra pass is not needed.
+    ///
+    /// The listing is a synchronous `read_dir`, like [`waiting_files`](Self::waiting_files).
+    /// Only commits through this store or its clones wake a pending wait. Changes made by other
+    /// writers are visible on the next listing.
+    pub async fn await_waiting_files(&self) -> Result<Vec<WaitingFile>, TaildropError> {
+        self.await_waiting_files_inner(|| {}).await
+    }
+
+    /// [`await_waiting_files`](Self::await_waiting_files) with a hook that runs after each empty
+    /// listing and before the wait, so a test can commit a file exactly in that gap.
+    async fn await_waiting_files_inner(
+        &self,
+        mut after_empty_check: impl FnMut(),
+    ) -> Result<Vec<WaitingFile>, TaildropError> {
+        loop {
+            // Register first (ext.go:306-310). `enable` puts this waiter on the list now, so a
+            // `notify_waiters` that runs after this line and before the `.await` below still
+            // completes it. Dropping `notified` (each loop pass, or when the caller drops the
+            // future) removes it from the list.
+            let notified = self.arrivals.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+
+            // Then check (ext.go:299-301, 312-317, 321-323).
+            let files = self.waiting_files()?;
+            if !files.is_empty() {
+                return Ok(files);
+            }
+            after_empty_check();
+
+            // Then wait (ext.go:319-326); loop to check again.
+            notified.await;
+        }
     }
 
     /// Delete a fully-received file by base name (Go `DeleteFile`). The name is validated first, so a
@@ -858,6 +953,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn put_file_continues_numbering_before_compound_extension() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+        std::fs::write(root.join("backup (7).tar.gz"), b"one").unwrap();
+        std::fs::write(root.join("backup (8).tar.gz"), b"two").unwrap();
+
+        store
+            .put_file("backup (7).tar.gz", &b"three"[..], 0, 5)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read(root.join("backup (7).tar.gz")).unwrap(),
+            b"one"
+        );
+        assert_eq!(
+            std::fs::read(root.join("backup (8).tar.gz")).unwrap(),
+            b"two"
+        );
+        assert_eq!(
+            std::fs::read(root.join("backup (9).tar.gz")).unwrap(),
+            b"three"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
     async fn put_file_in_progress_partial_is_conflict() {
         let root = tmp_root();
         let store = TaildropStore::new(&root).unwrap();
@@ -1115,18 +1237,81 @@ mod tests {
         std::fs::remove_dir_all(&outside).ok();
     }
 
-    #[test]
-    fn next_available_name_inserts_before_extension() {
+    #[tokio::test]
+    async fn put_file_converging_names_keep_both_uploads() {
         let root = tmp_root();
-        std::fs::create_dir_all(&root).unwrap();
-        assert_eq!(next_available_name(&root, "a.txt"), "a.txt");
-        std::fs::write(root.join("a.txt"), b"x").unwrap();
-        assert_eq!(next_available_name(&root, "a.txt"), "a (1).txt");
-        std::fs::write(root.join("a (1).txt"), b"x").unwrap();
-        assert_eq!(next_available_name(&root, "a.txt"), "a (2).txt");
-        // Dotfile (no real extension) appends at end.
-        std::fs::write(root.join(".env"), b"x").unwrap();
-        assert_eq!(next_available_name(&root, ".env"), ".env (1)");
+        let store = TaildropStore::new(&root).unwrap();
+        std::fs::write(root.join("a.txt"), b"old").unwrap();
+
+        let (first, second) = tokio::join!(
+            store.put_file("a.txt", &b"one"[..], 0, 3),
+            store.put_file("a (1).txt", &b"two"[..], 0, 3),
+        );
+        first.unwrap();
+        second.unwrap();
+
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"old");
+        let mut bodies = [
+            std::fs::read(root.join("a (1).txt")).unwrap(),
+            std::fs::read(root.join("a (2).txt")).unwrap(),
+        ];
+        bodies.sort();
+        assert_eq!(bodies, [b"one", b"two"]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // Go v1.106.0 feature/taildrop/taildrop_test.go:11-39, plus suffix boundaries.
+    #[test]
+    fn next_filename_preserves_extensions_and_advances_existing_numbers() {
+        for (name, want) in [
+            ("foo", "foo (1)"),
+            ("foo(1)", "foo(1) (1)"),
+            ("foo.tar.gz", "foo (1).tar.gz"),
+            ("foo (1).tar.gz", "foo (2).tar.gz"),
+            (".bashrc", ".bashrc (1)"),
+            (".env.local", ".env (1).local"),
+            ("fizz buzz.torrent", "fizz buzz (1).torrent"),
+            ("rawr 2023.12.15.txt", "rawr 2023.12.15 (1).txt"),
+            ("IMG_7934.JPEG", "IMG_7934 (1).JPEG"),
+            ("my song.mp3", "my song (1).mp3"),
+            ("archive.7z", "archive (1).7z"),
+            ("文法.pdf", "文法 (1).pdf"),
+            ("file.123a456", "file (1).123a456"),
+            ("file.a1234", "file.a1234 (1)"),
+            ("file.1234a", "file.1234a (1)"),
+            ("file (0).txt", "file (0) (1).txt"),
+            ("file (009).txt", "file (10).txt"),
+            ("file (18446744073709551616)", "file (0)"),
+        ] {
+            assert_eq!(next_filename(name), want, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn put_file_leaves_partial_when_all_ten_names_are_taken() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+        std::fs::write(root.join("full.txt"), b"old").unwrap();
+        for n in 1..10 {
+            std::fs::write(root.join(format!("full ({n}).txt")), b"old").unwrap();
+        }
+
+        let mut notified = std::pin::pin!(store.arrivals.notified());
+        notified.as_mut().enable();
+        let err = store
+            .put_file("full.txt", &b"new"[..], 0, 3)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TaildropError::Io(e) if e.kind() == io::ErrorKind::AlreadyExists));
+        assert_eq!(
+            std::fs::read(root.join("full.txt.partial")).unwrap(),
+            b"new"
+        );
+        assert_eq!(store.waiting_files().unwrap().len(), 10);
+        assert!(
+            poll_once(notified).is_pending(),
+            "failed rename must not wake"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -1253,5 +1438,354 @@ mod tests {
             .expect("a reaper spawned post-shutdown must exit promptly, not wait the 1h interval")
             .expect("reaper task must not panic");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    // --- Waiting for files (Go v1.106.0 feature/taildrop/ext.go:293-328 `AwaitWaitingFiles`) ---
+    //
+    // Most tests poll by hand to fix the order of registration, commit and recheck.
+
+    /// Poll a pinned future exactly once.
+    fn poll_once<F: Future>(fut: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        fut.poll(&mut cx)
+    }
+
+    fn names(files: &[WaitingFile]) -> Vec<&str> {
+        files.iter().map(|f| f.name.as_str()).collect()
+    }
+
+    /// ext.go:299-301: a file already waiting is returned at once, without waiting.
+    #[tokio::test]
+    async fn await_returns_a_file_already_waiting_at_once() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+        std::fs::write(root.join("ready.txt"), b"abc").unwrap();
+
+        let fut = std::pin::pin!(store.await_waiting_files());
+        match poll_once(fut) {
+            std::task::Poll::Ready(Ok(files)) => {
+                assert_eq!(
+                    files,
+                    vec![WaitingFile {
+                        name: "ready.txt".into(),
+                        size: 3
+                    }]
+                );
+            }
+            other => panic!("a waiting file must be returned on the first poll, got {other:?}"),
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Capture the file at wake time. Manually polling again alone would miss a broken waker
+    /// or a broadcast that runs before the rename.
+    struct ArrivalProbe {
+        path: PathBuf,
+        observed: Mutex<Vec<u8>>,
+    }
+
+    impl std::task::Wake for ArrivalProbe {
+        fn wake(self: Arc<Self>) {
+            *self.observed.lock().unwrap() = std::fs::read(&self.path).unwrap();
+        }
+    }
+
+    /// One commit wakes all live waiters (Go ext.go:257-260), including on a store clone.
+    #[tokio::test]
+    async fn await_wakes_every_live_waiter_after_rename() {
+        use std::task::{Context, Waker};
+
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+        let clone = store.clone();
+        let probe = || {
+            Arc::new(ArrivalProbe {
+                path: root.join("a.txt"),
+                observed: Mutex::default(),
+            })
+        };
+        let (first, second, cancelled) = (probe(), probe(), probe());
+        let mut a = std::pin::pin!(store.await_waiting_files());
+        let mut b = std::pin::pin!(clone.await_waiting_files());
+        for (wait, observer) in [(a.as_mut(), &first), (b.as_mut(), &second)] {
+            let waker = Waker::from(observer.clone());
+            assert!(wait.poll(&mut Context::from_waker(&waker)).is_pending());
+        }
+        {
+            let waker = Waker::from(cancelled.clone());
+            let wait = std::pin::pin!(store.await_waiting_files());
+            assert!(wait.poll(&mut Context::from_waker(&waker)).is_pending());
+        }
+
+        store.put_file("a.txt", &b"hi"[..], 0, 2).await.unwrap();
+        assert!(cancelled.observed.lock().unwrap().is_empty());
+        for observer in [first, second] {
+            assert_eq!(*observer.observed.lock().unwrap(), b"hi");
+        }
+        // The late waiter missed the broadcast. Its first listing must see the commit.
+        let late = std::pin::pin!(store.await_waiting_files());
+        for wait in [a.as_mut(), b.as_mut(), late] {
+            match poll_once(wait) {
+                std::task::Poll::Ready(Ok(files)) => {
+                    assert_eq!(names(&files), ["a.txt"]);
+                    assert_eq!(files[0].size, 2);
+                }
+                other => panic!("each waiter must see the commit, got {other:?}"),
+            }
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Queue finalization behind a blocked worker, then drop the put future. The detached
+    /// finalizer must retain its claim and wake the waiter once it publishes the file.
+    #[test]
+    fn await_survives_cancellation_of_a_queued_put() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let root = tmp_root();
+            let store = TaildropStore::new(&root).unwrap();
+            let mut wait = std::pin::pin!(store.await_waiting_files());
+            assert!(poll_once(wait.as_mut()).is_pending());
+
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                blocked.recv()
+            });
+            ready.await.unwrap();
+            {
+                let put = std::pin::pin!(store.put_file("a.txt", &b"hi"[..], 0, 2));
+                assert!(poll_once(put).is_pending());
+            }
+            assert!(matches!(
+                store.claim_in_flight("a.txt"),
+                Err(TaildropError::FileExists)
+            ));
+            assert!(poll_once(wait.as_mut()).is_pending());
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            let files = tokio::time::timeout(Duration::from_secs(30), wait)
+                .await
+                .expect("detached commit must wake the waiter")
+                .unwrap();
+            assert_eq!(names(&files), ["a.txt"]);
+            assert!(store.claim_in_flight("a.txt").is_ok());
+            std::fs::remove_dir_all(&root).ok();
+        });
+    }
+
+    /// Unix DirEntry::metadata performs a separate lookup. Reproduce a concurrent drain
+    /// between enumeration and that lookup without a scheduling race.
+    #[cfg(unix)]
+    #[test]
+    fn waiting_files_skips_a_file_drained_during_listing() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+        std::fs::write(root.join("gone"), b"1").unwrap();
+        std::fs::write(root.join("kept"), b"2").unwrap();
+        let entries: Vec<_> = std::fs::read_dir(&root).unwrap().collect();
+        store.delete_file("gone").unwrap();
+        let files = TaildropStore::collect_waiting_files(entries).unwrap();
+        assert_eq!(names(&files), ["kept"]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Make the spawned waiter confirm registration before the put. The timeout only guards
+    /// against a broken wait hanging the test.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn await_in_a_spawned_task_wakes_on_commit() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+        let (registered, ready) = tokio::sync::oneshot::channel();
+        let waiter = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let mut registered = Some(registered);
+                store
+                    .await_waiting_files_inner(|| {
+                        if let Some(tx) = registered.take() {
+                            tx.send(()).unwrap();
+                        }
+                    })
+                    .await
+            })
+        };
+        let files = tokio::time::timeout(Duration::from_secs(30), async {
+            ready.await.unwrap();
+            store.put_file("b.bin", &b"xyz"[..], 0, 3).await.unwrap();
+            waiter.await.unwrap().unwrap()
+        })
+        .await
+        .expect("waiter must wake on commit");
+        assert_eq!(names(&files), ["b.bin"]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A short transfer leaves only `<name>.partial`. It must neither notify existing waiters nor
+    /// appear in a fresh listing (Go feature/taildrop/retrieve.go:77-80).
+    #[tokio::test]
+    async fn await_ignores_a_partial_file() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+
+        let mut fut = std::pin::pin!(store.await_waiting_files());
+        assert!(poll_once(fut.as_mut()).is_pending());
+
+        // Also watch the notification itself: a short transfer must not fire it at all.
+        let notified = store.arrivals.notified();
+        let mut notified = std::pin::pin!(notified);
+        notified.as_mut().enable();
+
+        let err = store
+            .put_file("big.iso", &b"only"[..], 0, 100)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TaildropError::Io(_)), "{err:?}");
+        assert!(root.join("big.iso.partial").exists());
+        assert!(poll_once(std::pin::pin!(store.await_waiting_files())).is_pending());
+
+        assert!(
+            poll_once(notified.as_mut()).is_pending(),
+            "a partial file must not notify"
+        );
+        assert!(
+            poll_once(fut.as_mut()).is_pending(),
+            "a partial file must not end the wait"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The lost-wakeup race that ext.go:306-317 closes by registering before it rechecks: a file
+    /// committed after the inbox check but before the wait sleeps must still end the wait. The
+    /// hook runs exactly in that gap and commits a file the way `put_file` does (final name on
+    /// disk, then notify).
+    #[tokio::test]
+    async fn await_sees_a_commit_between_the_check_and_the_wait() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+
+        let mut hook_runs = 0;
+        let fut = store.await_waiting_files_inner(|| {
+            hook_runs += 1;
+            if hook_runs == 1 {
+                std::fs::write(root.join("late.txt"), b"z").unwrap();
+                store.arrivals.notify_waiters();
+            }
+        });
+        let fut = std::pin::pin!(fut);
+        match poll_once(fut) {
+            std::task::Poll::Ready(Ok(files)) => assert_eq!(names(&files), ["late.txt"]),
+            other => panic!("a commit in the check-to-wait gap was lost: {other:?}"),
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// ext.go:319-323: after a wake the inbox is checked again, and an empty inbox means wait
+    /// again. Covers a wake with nothing new and a file another consumer took first.
+    #[tokio::test]
+    async fn await_keeps_waiting_after_a_wake_that_finds_nothing() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+
+        let mut fut = std::pin::pin!(store.await_waiting_files());
+        assert!(poll_once(fut.as_mut()).is_pending());
+
+        // A wake with an empty inbox.
+        store.arrivals.notify_waiters();
+        assert!(
+            poll_once(fut.as_mut()).is_pending(),
+            "an empty inbox after a wake must not return"
+        );
+
+        // A file arrives, but another consumer deletes it before this waiter runs.
+        store.put_file("gone.txt", &b"1"[..], 0, 1).await.unwrap();
+        store.delete_file("gone.txt").unwrap();
+        assert!(
+            poll_once(fut.as_mut()).is_pending(),
+            "a file taken by another consumer must not end the wait"
+        );
+
+        // The waiter is still registered and wakes for the next file.
+        store.put_file("kept.txt", &b"2"[..], 0, 1).await.unwrap();
+        match poll_once(fut.as_mut()) {
+            std::task::Poll::Ready(Ok(files)) => assert_eq!(names(&files), ["kept.txt"]),
+            other => panic!("the waiter must still wake after looping, got {other:?}"),
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Dropping a waiting future (a client that went away) leaves nothing behind: no stored
+    /// wakeup that would end a later wait early, and a later waiter still wakes normally.
+    #[tokio::test]
+    async fn dropping_a_wait_leaves_no_stale_state() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+
+        {
+            let mut fut = std::pin::pin!(store.await_waiting_files());
+            assert!(poll_once(fut.as_mut()).is_pending());
+        } // dropped while waiting
+
+        // A commit with no live waiter must not leave a stored wakeup behind.
+        store.put_file("x.txt", &b"x"[..], 0, 1).await.unwrap();
+        store.delete_file("x.txt").unwrap();
+
+        let notified = store.arrivals.notified();
+        let mut notified = std::pin::pin!(notified);
+        assert!(
+            poll_once(notified.as_mut()).is_pending(),
+            "no wakeup may be stored for a later waiter"
+        );
+
+        let mut fut = std::pin::pin!(store.await_waiting_files());
+        assert!(poll_once(fut.as_mut()).is_pending());
+        store.put_file("y.txt", &b"y"[..], 0, 1).await.unwrap();
+        match poll_once(fut.as_mut()) {
+            std::task::Poll::Ready(Ok(files)) => assert_eq!(names(&files), ["y.txt"]),
+            other => panic!("a later waiter must still wake, got {other:?}"),
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The daemon wraps the wait in a deadline, as Go wraps it in `context.WithDeadline`
+    /// (localapi.go:428-433). With the clock paused, the deadline fires without real waiting and
+    /// the store keeps working afterwards.
+    #[tokio::test(start_paused = true)]
+    async fn await_under_a_timeout_returns_cleanly() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+
+        let res =
+            tokio::time::timeout(Duration::from_secs(3600), store.await_waiting_files()).await;
+        assert!(res.is_err(), "an empty inbox must hit the deadline");
+
+        store.put_file("after.txt", &b"ok"[..], 0, 2).await.unwrap();
+        let files = tokio::time::timeout(Duration::from_secs(3600), store.await_waiting_files())
+            .await
+            .expect("a waiting file must return before the deadline")
+            .unwrap();
+        assert_eq!(names(&files), ["after.txt"]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// ext.go:299-301, 312-317: an error listing the inbox ends the wait with that error.
+    #[tokio::test]
+    async fn await_returns_a_listing_error() {
+        let root = tmp_root();
+        let store = TaildropStore::new(&root).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::write(&root, b"not a directory").unwrap();
+
+        let fut = std::pin::pin!(store.await_waiting_files());
+        match poll_once(fut) {
+            std::task::Poll::Ready(Err(TaildropError::Io(_))) => {}
+            other => panic!("a listing error must end the wait, got {other:?}"),
+        }
+        std::fs::remove_file(&root).ok();
     }
 }

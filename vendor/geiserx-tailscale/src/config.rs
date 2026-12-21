@@ -11,13 +11,19 @@ use crate::keys::NodeState;
 /// The port mapper's options (see [`Config::port_mapper`]).
 pub use ts_control::PortMapperOptions;
 
-const CONTROL_URL_VAR: &str = "TS_CONTROL_URL";
+pub(crate) const CONTROL_URL_VAR: &str = "TS_CONTROL_URL";
 const HOSTNAME_VAR: &str = "TS_HOSTNAME";
-const AUTHKEY_VAR: &str = "TS_AUTH_KEY";
-const CLIENT_ID_VAR: &str = "TS_CLIENT_ID";
-const CLIENT_SECRET_VAR: &str = "TS_CLIENT_SECRET";
-const ID_TOKEN_VAR: &str = "TS_ID_TOKEN";
-const AUDIENCE_VAR: &str = "TS_AUDIENCE";
+pub(crate) const AUTHKEY_PRIMARY_VAR: &str = "TS_AUTHKEY";
+pub(crate) const AUTHKEY_VAR: &str = "TS_AUTH_KEY";
+pub(crate) const CLIENT_ID_VAR: &str = "TS_CLIENT_ID";
+pub(crate) const CLIENT_SECRET_VAR: &str = "TS_CLIENT_SECRET";
+pub(crate) const ID_TOKEN_VAR: &str = "TS_ID_TOKEN";
+pub(crate) const AUDIENCE_VAR: &str = "TS_AUDIENCE";
+
+/// Read a non-empty environment variable, treating empty strings as unset (Go `os.Getenv` parity).
+pub(crate) fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
 
 /// Config for connecting to Tailscale.
 pub struct Config {
@@ -187,11 +193,15 @@ pub struct Config {
 
     /// Port of this node's peerAPI on its tailnet IPv4 address, or `None` (default) for none.
     ///
-    /// With a port set, the node advertises the `peerapi4` and `peerapi-dns-proxy` services. Go
-    /// clients using this node as their exit node then send all their DNS to its peerAPI DoH
-    /// endpoint (`/dns-query`); they assume any node of this capability version can do that, so an
-    /// exit node needs it for its users' DNS to work. Recursive answers require
-    /// [`forward_exit_egress`](Config::forward_exit_egress) and go to
+    /// Supported with the userspace netstack transport only. Setting `peerapi_port` together with
+    /// a TUN transport fails startup with `InternalErrorKind::UnsupportedInTunMode` so an unbound
+    /// port is never advertised.
+    ///
+    /// With a port set in netstack mode, the node advertises the `peerapi4` and
+    /// `peerapi-dns-proxy` services. Go clients using this node as their exit node then send all
+    /// their DNS to its peerAPI DoH endpoint (`/dns-query`); they assume any node of this
+    /// capability version can do that, so an exit node needs it for its users' DNS to work.
+    /// Recursive answers require [`forward_exit_egress`](Config::forward_exit_egress) and go to
     /// [`exit_node_dns`](Config::exit_node_dns) when set.
     pub peerapi_port: Option<u16>,
 
@@ -207,24 +217,16 @@ pub struct Config {
     /// netstacks.
     pub tcp_buffer_size: Option<usize>,
 
-    /// WireGuard persistent-keepalive interval applied to every peer, or `None` to disable
-    /// (`PersistentKeepalive`; this is the equivalent of Tailscale setting `PersistentKeepalive=25`
-    /// on a peer when control marks it `KeepAlive=true`).
+    /// WireGuard persistent keepalive for established peers. This fork defaults to 25 seconds.
+    /// Set to `None` to disable it. Go Tailscale leaves this WireGuard option unset.
     ///
-    /// When `Some(interval)` (the default, `Some(25s)`), each peer emits an empty authenticated
-    /// keepalive after `interval` of outbound silence, holding the path/NAT mapping warm. This is the
-    /// load-bearing fix for **idle DERP-relayed sessions wedging**: on a userspace-netstack node whose
-    /// only path to a peer is the relay, an idle session otherwise ages past expiry with no traffic to
-    /// keep it warm and no timer to refresh it, so the next dial rehandshakes over a cold path and
-    /// loops forever. The persistent keepalive re-arms unconditionally (unlike the reactive WireGuard
-    /// §6.5 keepalive, which is armed only by inbound traffic and dies ~10s after the last inbound
-    /// packet) and the empty packet deliberately does **not** advance the session's rotation/expiry
-    /// timers, so a genuinely dead peer is still detected and rekey still fires on schedule.
+    /// After a full interval without authenticated traffic in either direction, send an empty
+    /// packet to keep an idle path warm. Received keepalives, data and rekey messages postpone
+    /// the next send. A busy inbound path can therefore defer outbound keepalives indefinitely.
+    /// Only received data arms the separate reactive keepalive.
     ///
-    /// Set to `None` to opt out (e.g. an embedder that has its own keepalive strategy or only ever
-    /// runs over a direct, always-warm path). The default is on because this fork's primary
-    /// deployment is the relayed case the wedge bites. An interval above 65535 seconds, the most
-    /// WireGuard accepts, is capped at 65535 seconds.
+    /// A persistent keepalive cannot initiate a session. Intervals above 65535 seconds are
+    /// capped at 65535 seconds.
     pub persistent_keepalive_interval: Option<std::time::Duration>,
 
     /// Whether to enable IPv6 **on the tailnet overlay** (peer-to-peer reachability over the node's
@@ -244,21 +246,17 @@ pub struct Config {
     /// dual-stack overlay bind simply fails and the node stays inert on IPv6 rather than panicking.
     pub enable_ipv6: bool,
 
-    /// Whether to run an internal OS network-link monitor that automatically re-binds the underlay
-    /// socket and re-probes connectivity (re-ping, re-STUN, re-netcheck) on a link change — a Wi-Fi
-    /// switch, sleep/wake, or default-route change. Defaults to `false`.
+    /// Watch Linux or macOS network changes. Defaults to `false`. Minor changes
+    /// refresh endpoints, while major changes with a usable route rebind the socket
+    /// and recheck connectivity. Poll if the OS notification source fails.
     ///
-    /// Off by default to preserve this fork's pure-engine posture (per `AGENTS.md` this is a pure
-    /// engine, not a daemon): the embedder normally owns OS network-monitoring and calls
-    /// [`Device::rebind`](crate::Device::rebind) itself. When `false`, the runtime starts **zero**
-    /// extra monitor threads or sockets and behaves byte-for-byte as before; the manual
-    /// `Device::rebind` path is always available regardless of this flag.
-    ///
-    /// Enabling it requires the crate to be built with the `network-monitor` feature; setting this
-    /// `true` without that feature is a hard error at device startup (never a silent no-op).
+    /// Enabling this without the `network-monitor` feature fails at startup.
+    /// On unsupported platforms the monitor logs a warning and remains inactive.
+    /// With monitoring off, no monitor tasks or sockets are created. Embedders
+    /// can always call [`Device::rebind`](crate::Device::rebind) directly.
     pub network_monitor: bool,
 
-    /// 仅在 `network_monitor` 开启时订阅。未提供时可手动重绑，显式订阅失败会阻止设备启动。
+    /// 仅在 `network_monitor` 开启时订阅。未提供时使用系统监听器，显式订阅失败会阻止设备启动。
     /// 订阅归设备所有；若使用 `ManualLinkMonitor`，每台设备须创建独立实例。
     #[cfg(feature = "network-monitor")]
     pub link_monitor: Option<std::sync::Arc<dyn crate::LinkMonitor>>,
@@ -339,14 +337,18 @@ pub struct Config {
     /// Whether to advertise this node as an **app connector** (`tailscale set --advertise-connector`,
     /// Go `Prefs.AppConnector.Advertise`). Defaults to `false`.
     ///
-    /// When `true`, registration and every map request set `HostInfo.AppConnector = Some(true)`,
-    /// mirroring Go's `applyPrefsToHostinfoLocked` (`hi.AppConnector.Set(prefs.AppConnector().Advertise)`).
-    /// This advertises only the *capability* to control — the faithful engine minimum, exactly the
-    /// boundary Go draws between advertising and the data path. The app-connector data path itself
-    /// (control-pushed connector domain routes, the 4via6 domain→route mapping, the per-domain DNS
-    /// observation that learns target IPs) is a separate subsystem this fork does not implement, so a
-    /// node advertising this serves no connector traffic until that layer exists — identical in effect
-    /// to Go advertising the bool before control has assigned any domains.
+    /// **Unsupported:** setting this to `true` is rejected by [`Config::validate`] and
+    /// [`Device::new`](crate::Device::new) with
+    /// [`Error::InvalidConfig`](crate::Error::InvalidConfig)`(`[`ConfigError::AppConnectorUnsupported`](crate::ConfigError::AppConnectorUnsupported)`)`
+    /// before any request is sent to control. Go distinguishes live connector state from requested
+    /// preferences (`ipn/ipnlocal/local.go:3303,6298-6306,7111`) and only advertises
+    /// `HostInfo.AppConnector = true` when a connector is running (`b.appConnector != nil`). This
+    /// engine does not implement the app-connector data path (classic or conn25), so register and
+    /// map requests never advertise `true` and always send explicit `AppConnector: false`.
+    ///
+    /// Clients built on this engine also cannot reach conn25 (`"mode": "magicip"`) apps: Go
+    /// selects `magicip` apps separately in `feature/conn25/conn25.go:787-809`, and Go `tsnet`
+    /// omits `feature/conn25` too.
     pub advertise_app_connector: bool,
 
     /// Whether this node opts in to admin-console-triggered auto-updates
@@ -491,7 +493,7 @@ pub struct Config {
     /// Pre-auth key for non-interactive registration (Go `tsnet.Server.AuthKey`). When set, used as
     /// the registration auth key. If it is an OAuth client secret (prefix `tskey-client-`) and the
     /// `identity-federation` feature is enabled, it is exchanged for an auth key before registration.
-    /// Falls back to the `TS_AUTH_KEY` env var (see [`auth_key_from_env`]). Defaults to `None`.
+    /// Falls back to `TS_AUTHKEY`, then `TS_AUTH_KEY` (see [`auth_key_from_env`]). Defaults to `None`.
     pub auth_key: Option<String>,
 
     /// OAuth client ID for workload-identity federation (Go `tsnet.Server.ClientID`). SaaS-only;
@@ -566,38 +568,40 @@ impl Config {
     ///
     /// - `control_server_url` from `TS_CONTROL_URL`
     /// - `requested_hostname` from `TS_HOSTNAME`
-    /// - `auth_key` from `TS_AUTH_KEY`
+    /// - `auth_key` from `TS_AUTHKEY`, falling back to `TS_AUTH_KEY`
     /// - `client_id` from `TS_CLIENT_ID`
     /// - `client_secret` from `TS_CLIENT_SECRET`
     /// - `id_token` from `TS_ID_TOKEN`
     /// - `audience` from `TS_AUDIENCE`
+    ///
+    /// Empty environment variables are treated as unset, matching Go's `tsnet/tsnet.go:795-838`.
     pub fn default_from_env() -> Config {
         let mut config = Config::default();
 
-        if let Ok(u) = std::env::var(CONTROL_URL_VAR) {
+        if let Some(u) = non_empty_env(CONTROL_URL_VAR) {
             match u.parse() {
                 Ok(u) => config.control_server_url = u,
                 Err(e) => {
                     tracing::error!(error = %e, "parsing {CONTROL_URL_VAR} (fall back to default value)");
                 }
             }
-        };
+        }
 
-        config.requested_hostname = std::env::var(HOSTNAME_VAR).ok();
+        config.requested_hostname = non_empty_env(HOSTNAME_VAR);
 
         if let Some(auth_key) = auth_key_from_env() {
             config.auth_key = Some(auth_key);
         }
-        if let Ok(client_id) = std::env::var(CLIENT_ID_VAR) {
+        if let Some(client_id) = non_empty_env(CLIENT_ID_VAR) {
             config.client_id = Some(client_id);
         }
-        if let Ok(client_secret) = std::env::var(CLIENT_SECRET_VAR) {
+        if let Some(client_secret) = non_empty_env(CLIENT_SECRET_VAR) {
             config.client_secret = Some(client_secret);
         }
-        if let Ok(id_token) = std::env::var(ID_TOKEN_VAR) {
+        if let Some(id_token) = non_empty_env(ID_TOKEN_VAR) {
             config.id_token = Some(id_token);
         }
-        if let Ok(audience) = std::env::var(AUDIENCE_VAR) {
+        if let Some(audience) = non_empty_env(AUDIENCE_VAR) {
             config.audience = Some(audience);
         }
 
@@ -617,11 +621,22 @@ impl Config {
     pub fn rotate_node_key(&mut self) {
         self.key_state.rotate_node_key();
     }
+
+    /// Validate this configuration before connecting to control.
+    ///
+    /// Delegates to [`ts_control::Config::validate`], rejecting unsupported settings such as
+    /// [`advertise_app_connector`](Self::advertise_app_connector) `= true` before any request is
+    /// sent to control.
+    pub fn validate(&self) -> Result<(), ts_control::ConfigError> {
+        ts_control::Config::from(self).validate()
+    }
 }
 
-/// Load an auth key from the `TS_AUTH_KEY` environment variable.
+/// Load an auth key from `TS_AUTHKEY`, falling back to `TS_AUTH_KEY` (Go `tsnet/tsnet.go:799-802`).
+///
+/// Empty values are treated as unset.
 pub fn auth_key_from_env() -> Option<String> {
-    std::env::var(AUTHKEY_VAR).ok()
+    non_empty_env(AUTHKEY_PRIMARY_VAR).or_else(|| non_empty_env(AUTHKEY_VAR))
 }
 
 /// Load key state from a path on the filesystem, or create a file with a new key state if
@@ -633,12 +648,18 @@ pub async fn load_key_file(
     p: impl AsRef<Path>,
     bad_format: BadFormatBehavior,
 ) -> Result<PersistState, crate::Error> {
-    let p = p.as_ref();
+    load_key_file_guarded(p.as_ref(), bad_format, None).await
+}
 
+async fn load_key_file_guarded(
+    p: &Path,
+    bad_format: BadFormatBehavior,
+    guard: Option<std::sync::Arc<KeyFileLeaseGuard>>,
+) -> Result<PersistState, crate::Error> {
     tracing::trace!("loading key file");
 
     let key_file = load_or_init::<KeyFile>(
-        &p,
+        p,
         Default::default,
         |x| match x {
             #[allow(deprecated)]
@@ -648,6 +669,7 @@ pub async fn load_key_file(
             _ => None,
         },
         bad_format,
+        guard,
     )
     .await?;
     Ok(key_file.key_state())
@@ -736,6 +758,7 @@ impl From<&Config> for ts_control::Config {
             // `Device::listen_funnel` starts a listener. Not derived from the embedder config.
             ingress_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             advertise_services: value.advertise_services.clone(),
+            hosted_services: std::sync::Arc::new(ts_control::HostedServices::new()),
             advertise_app_connector: value.advertise_app_connector,
             auto_update_apply: value.auto_update_apply,
             auto_update_check: value.auto_update_check,
@@ -748,6 +771,7 @@ impl From<&Config> for ts_control::Config {
             remote_config: value.remote_config,
             local_api: value.c2n_local_api.clone(),
             underlay: value.net_underlay.clone(),
+            cert_cache: None,
         }
     }
 }
@@ -1004,6 +1028,25 @@ mod tests {
     }
 
     #[test]
+    fn validate_rejects_advertise_app_connector() {
+        assert_eq!(Config::default().validate(), Ok(()));
+        let explicit_false = Config {
+            advertise_app_connector: false,
+            ..Default::default()
+        };
+        assert_eq!(explicit_false.validate(), Ok(()));
+
+        let enabled = Config {
+            advertise_app_connector: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            enabled.validate(),
+            Err(ts_control::ConfigError::AppConnectorUnsupported)
+        );
+    }
+
+    #[test]
     fn from_config_default_is_netstack_transport() {
         // The unprivileged userspace netstack is the safe default; opting into a kernel TUN
         // interface (which needs root) must be explicit.
@@ -1109,6 +1152,52 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn env_authkey_and_empty_var_parity() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "config::tests::env_authkey_and_empty_var_child",
+                "--nocapture",
+            ])
+            .env("TS_AUTHKEY", "tskey-primary")
+            .env("TS_AUTH_KEY", "tskey-legacy")
+            .env("TS_CONTROL_URL", "https://headscale.example.com")
+            .env("TS_CLIENT_ID", "")
+            .env("TS_CLIENT_SECRET", "csecret-env")
+            .env("TS_ID_TOKEN", "idtok-env")
+            .env("TS_AUDIENCE", "aud-env")
+            .output()
+            .unwrap();
+        let report = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{report}");
+        assert!(
+            report.contains("test result: ok. 1 passed; 0 failed"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn env_authkey_and_empty_var_child() {
+        assert_eq!(auth_key_from_env().as_deref(), Some("tskey-primary"));
+        let cfg = Config::default_from_env();
+        assert_eq!(cfg.auth_key.as_deref(), Some("tskey-primary"));
+        assert_eq!(
+            cfg.control_server_url.as_str(),
+            "https://headscale.example.com/"
+        );
+        assert_eq!(cfg.client_id, None, "empty TS_CLIENT_ID must be unset");
+        assert_eq!(cfg.client_secret.as_deref(), Some("csecret-env"));
+        assert_eq!(cfg.id_token.as_deref(), Some("idtok-env"));
+        assert_eq!(cfg.audience.as_deref(), Some("aud-env"));
+    }
 }
 
 /// What to do if the key file can't be parsed.
@@ -1154,6 +1243,7 @@ async fn load_or_init<KeyState>(
     default: impl FnOnce() -> KeyState,
     migrate: impl FnOnce(&KeyState) -> Option<KeyState>,
     bad_format_behavior: BadFormatBehavior,
+    guard: Option<std::sync::Arc<KeyFileLeaseGuard>>,
 ) -> Result<KeyState, crate::Error>
 where
     KeyState: serde::Serialize + serde::de::DeserializeOwned,
@@ -1161,13 +1251,20 @@ where
     let path = path.as_ref();
 
     // Go `paths.MkStateDir`: the directory holding the key file is created owner-only.
-    let dir = path.parent().unwrap().to_owned();
-    blocking(move || crate::state_file::mk_state_dir(&dir))
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "creating parent dirs for key file");
-            crate::Error::KeyFileWrite
-        })?;
+    let Some(dir) = path.parent().map(Path::to_owned) else {
+        tracing::error!("key file path has no parent directory");
+        return Err(crate::Error::KeyFileWrite);
+    };
+    let dir_guard = guard.clone();
+    blocking(move || {
+        let _guard = dir_guard;
+        crate::state_file::mk_state_dir(&dir)
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "creating parent dirs for key file");
+        crate::Error::KeyFileWrite
+    })?;
 
     #[cfg(unix)]
     restrict_existing_key_file(path).await;
@@ -1176,7 +1273,7 @@ where
         Ok(contents) => match serde_json::from_slice::<KeyState>(&contents) {
             Ok(state) => {
                 if let Some(migrated) = migrate(&state) {
-                    match try_write(path, &migrated).await {
+                    match try_write_guarded(path, &migrated, guard.clone()).await {
                         Ok(_) => {
                             tracing::info!("migrated key file to new disco-less format");
                             return Ok(migrated);
@@ -1211,13 +1308,36 @@ where
     }
 
     let value = default();
-    try_write(path, &value).await?;
+    try_write_guarded(path, &value, guard).await?;
     Ok(value)
+}
+
+/// Atomically replace a key file with the identity returned by
+/// [`Device::watch_key_state`](crate::Device::watch_key_state).
+///
+/// Use the same path as [`load_key_file`] or [`Config::default_with_key_file`]. The parent
+/// directory must already exist. On Unix the file is written with mode `0600`. On Windows
+/// the file inherits permissions from its parent directory, so use a private directory.
+/// Serialize writes for each path so an older identity cannot replace a newer one. A timed-out
+/// save may still finish in the background. Wait for completion before reusing the path.
+pub async fn save_key_file(
+    path: impl AsRef<Path>,
+    key_state: PersistState,
+) -> Result<(), crate::Error> {
+    try_write(path, &KeyFileNew { key_state }).await
 }
 
 async fn try_write(
     path: impl AsRef<Path>,
     value: &impl serde::Serialize,
+) -> Result<(), crate::Error> {
+    try_write_guarded(path, value, None).await
+}
+
+async fn try_write_guarded(
+    path: impl AsRef<Path>,
+    value: &impl serde::Serialize,
+    guard: Option<std::sync::Arc<KeyFileLeaseGuard>>,
 ) -> Result<(), crate::Error> {
     let path = path.as_ref().to_owned();
     let bytes = serde_json::to_vec(value).map_err(|e| {
@@ -1229,12 +1349,17 @@ async fn try_write(
     // into a temporary file that is renamed over the old one, so a crash mid-write leaves the old
     // keys intact instead of a truncated file that forces a re-registration. The rename also
     // replaces an older file written with the process umask by an owner-only one.
-    blocking(move || crate::state_file::write_atomic(&path, &bytes))
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "saving key state");
-            crate::Error::KeyFileWrite
-        })
+    blocking(move || {
+        // Hold any active lease guard until the blocking write finishes, even if the async caller
+        // timed out or was dropped.
+        let _guard = guard;
+        crate::state_file::write_atomic(&path, &bytes)
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "saving key state");
+        crate::Error::KeyFileWrite
+    })
 }
 
 /// Run a blocking filesystem call off the async runtime, as `tokio::fs` does.
@@ -1244,11 +1369,293 @@ async fn blocking(f: impl FnOnce() -> std::io::Result<()> + Send + 'static) -> s
         .unwrap_or_else(|e| Err(std::io::Error::other(e)))
 }
 
+// Go v1.106.0 `tsnet/tsnet.go:241-250` requires distinct state directories per instance and
+// `ipn/store/stores.go:211-227` serializes `FileStore.WriteState` behind a mutex. Reserve each
+// resolved key-file path in-process before boot I/O and hold the lease until the writer task and
+// every admitted blocking write finish.
+static OWNED_KEY_FILES: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+struct KeyFileLeaseGuard {
+    path: std::path::PathBuf,
+}
+
+impl Drop for KeyFileLeaseGuard {
+    fn drop(&mut self) {
+        OWNED_KEY_FILES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.path);
+    }
+}
+
+/// Exclusive in-process reservation of a resolved key-file path.
+///
+/// Resolving the path once prevents a later working-directory change from redirecting writes, and
+/// retaining the lease until the writer and every admitted blocking write complete prevents two
+/// device instances from overwriting the same key file out of order.
+// Support for the language bindings (ts_ffi, ts_elixir, ts_python), not a stable API.
+#[doc(hidden)]
+pub struct KeyFileLease {
+    guard: std::sync::Arc<KeyFileLeaseGuard>,
+}
+
+impl KeyFileLease {
+    /// Resolve `path` to an absolute path and reserve it for exclusive use by one device.
+    ///
+    /// Returns [`crate::Error::KeyFileWrite`] when `path` is empty or has no parent directory,
+    /// [`crate::Error::KeyFileRead`] if the absolute path cannot be resolved, and
+    /// [`crate::Error::ProfileBusy`] if another device or in-flight writer still owns the path.
+    pub fn acquire(path: impl AsRef<Path>) -> Result<Self, crate::Error> {
+        let path = path.as_ref();
+        if path.as_os_str().is_empty() || path.parent().is_none() {
+            tracing::error!("key file path has no parent directory");
+            return Err(crate::Error::KeyFileWrite);
+        }
+        let abs_path = std::path::absolute(path).map_err(|e| {
+            tracing::error!(kind = ?e.kind(), "resolving key file path");
+            crate::Error::KeyFileRead
+        })?;
+        let mut owned = OWNED_KEY_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        if !owned.insert(abs_path.clone()) {
+            return Err(crate::Error::ProfileBusy);
+        }
+        Ok(Self {
+            guard: std::sync::Arc::new(KeyFileLeaseGuard { path: abs_path }),
+        })
+    }
+
+    /// The resolved absolute path owned by this lease.
+    pub fn path(&self) -> &Path {
+        &self.guard.path
+    }
+
+    /// Load (or initialize) the key file at the leased absolute path, retaining the lease through
+    /// any admitted blocking filesystem writes.
+    pub async fn load(&self, bad_format: BadFormatBehavior) -> Result<PersistState, crate::Error> {
+        load_key_file_guarded(&self.guard.path, bad_format, Some(self.guard.clone())).await
+    }
+
+    /// Atomically persist `key_state` to the leased absolute path, retaining the lease until the
+    /// blocking write completes.
+    pub async fn save(&self, key_state: PersistState) -> Result<(), crate::Error> {
+        try_write_guarded(
+            &self.guard.path,
+            &KeyFileNew { key_state },
+            Some(self.guard.clone()),
+        )
+        .await
+    }
+
+    /// Spawn a serial background writer that commits each rotated identity published on `keys` to
+    /// the leased path until the sender closes.
+    ///
+    /// Mirrors Go `tsnet`'s default file store (`tsnet/tsnet.go:997-1004`,
+    /// `ipn/ipnlocal/profiles.go:563-572`, `ipn/store/stores.go:211-227`): one writer owns the
+    /// path, retries a failed save within a bounded budget without waiting for another update,
+    /// drops stale retries when a newer update supersedes them, and reports a final write failure
+    /// through [`shutdown_and_drain`].
+    pub fn spawn_writer(self, keys: tokio::sync::watch::Receiver<PersistState>) -> KeyFileWriter {
+        let failures = std::sync::Arc::new((
+            std::sync::atomic::AtomicU64::new(0),
+            tokio::sync::Notify::new(),
+        ));
+        let handle = tokio::spawn(run_key_file_writer(self, keys, failures.clone()));
+        KeyFileWriter { handle, failures }
+    }
+}
+
+/// Handle to a background key-file writer spawned by [`KeyFileLease::spawn_writer`].
+// Support for the language bindings (ts_ffi, ts_elixir, ts_python), not a stable API.
+#[doc(hidden)]
+pub struct KeyFileWriter {
+    handle: tokio::task::JoinHandle<Result<(), crate::Error>>,
+    failures: std::sync::Arc<(std::sync::atomic::AtomicU64, tokio::sync::Notify)>,
+}
+
+impl KeyFileWriter {
+    /// Wait until at least one key-file save attempt has failed.
+    #[doc(hidden)]
+    pub async fn wait_for_failure(&self) {
+        loop {
+            let notified = self.failures.1.notified();
+            if self.failures.0.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+const KEY_FILE_MAX_RETRIES: u32 = 5;
+const KEY_FILE_INITIAL_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+
+async fn run_key_file_writer(
+    lease: KeyFileLease,
+    mut keys: tokio::sync::watch::Receiver<PersistState>,
+    failures: std::sync::Arc<(std::sync::atomic::AtomicU64, tokio::sync::Notify)>,
+) -> Result<(), crate::Error> {
+    let mut pending: Option<PersistState> = None;
+    let mut retry_count: u32 = 0;
+    let mut channel_closed = false;
+
+    loop {
+        if let Some(state) = pending.take() {
+            match lease.save(state.clone()).await {
+                Ok(()) => {
+                    retry_count = 0;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        attempt = retry_count + 1,
+                        "committing the rotated node key failed"
+                    );
+                    failures
+                        .0
+                        .fetch_add(1, std::sync::atomic::Ordering::Release);
+                    failures.1.notify_waiters();
+                    retry_count += 1;
+
+                    // If a newer update arrived while this save was in flight, supersede the
+                    // failed state immediately instead of retrying stale keys.
+                    if !channel_closed && keys.has_changed().unwrap_or(false) {
+                        pending = Some(keys.borrow_and_update().clone());
+                        retry_count = 0;
+                        continue;
+                    }
+
+                    if retry_count <= KEY_FILE_MAX_RETRIES {
+                        let shift = (retry_count - 1).min(4);
+                        let delay = KEY_FILE_INITIAL_RETRY_DELAY * (1u32 << shift);
+                        if channel_closed {
+                            tokio::time::sleep(delay).await;
+                            pending = Some(state);
+                        } else {
+                            tokio::select! {
+                                changed = keys.changed() => {
+                                    match changed {
+                                        Ok(()) => {
+                                            pending = Some(keys.borrow_and_update().clone());
+                                            retry_count = 0;
+                                        }
+                                        Err(_) => {
+                                            channel_closed = true;
+                                            pending = Some(state);
+                                        }
+                                    }
+                                }
+                                () = tokio::time::sleep(delay) => {
+                                    pending = Some(state);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Retry budget exhausted for this state.
+                    if channel_closed {
+                        return Err(e);
+                    }
+
+                    // Park until either a newer update supersedes this state or the sender closes
+                    // (giving one final commit attempt on shutdown in case access returned).
+                    match keys.changed().await {
+                        Ok(()) => {
+                            pending = Some(keys.borrow_and_update().clone());
+                            retry_count = 0;
+                        }
+                        Err(_) => {
+                            channel_closed = true;
+                            pending = Some(state);
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if channel_closed {
+            return Ok(());
+        }
+
+        match keys.changed().await {
+            Ok(()) => {
+                pending = Some(keys.borrow_and_update().clone());
+                retry_count = 0;
+            }
+            Err(_) => {
+                channel_closed = true;
+            }
+        }
+    }
+}
+
+/// Run `shutdown`, then drain `writer` within the shared `timeout`.
+///
+/// The writer is only awaited after a completed shutdown so the runtime's key sender is already
+/// dropped and the writer exits after committing the final unseen rotation. Returns `false` if
+/// shutdown fails, if draining times out (leaving the writer's lease held until any admitted write
+/// completes), or if the final key-file save could not be committed.
+// Support for the language bindings (ts_ffi, ts_elixir, ts_python), not a stable API.
+#[doc(hidden)]
+pub async fn shutdown_and_drain(
+    shutdown: impl std::future::Future<Output = bool>,
+    writer: Option<KeyFileWriter>,
+    timeout: Option<std::time::Duration>,
+) -> bool {
+    let deadline = timeout.and_then(|t| tokio::time::Instant::now().checked_add(t));
+    let stopped = shutdown.await;
+    let Some(writer) = writer.filter(|_| stopped) else {
+        return stopped;
+    };
+    let join = match deadline {
+        None => writer.handle.await,
+        Some(at) => match tokio::time::timeout_at(at, writer.handle).await {
+            Ok(res) => res,
+            Err(_) => return false,
+        },
+    };
+    matches!(join, Ok(Ok(())))
+}
+
 #[cfg(all(test, unix))]
 mod key_file_permission_tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn empty_key_file_path_returns_error_not_panic() {
+        assert!(
+            load_key_file("", BadFormatBehavior::Error).await.is_err(),
+            "empty path must return an error instead of panicking"
+        );
+        assert!(
+            KeyFileLease::acquire("").is_err(),
+            "empty path must be rejected by KeyFileLease::acquire"
+        );
+    }
+
+    #[tokio::test]
+    async fn key_file_lease_resolves_relative_path_and_serializes_owners() {
+        let cwd = std::env::current_dir().expect("current dir");
+        let name = format!("ts-lease-rel-{}.json", std::process::id());
+        let rel = Path::new(&name);
+        let expected_abs = cwd.join(rel);
+
+        let lease = KeyFileLease::acquire(rel).expect("acquire relative lease");
+        assert_eq!(lease.path(), expected_abs.as_path());
+        assert_eq!(
+            KeyFileLease::acquire(&expected_abs).err(),
+            Some(crate::Error::ProfileBusy),
+            "absolute alias for the same leased file must be rejected"
+        );
+        drop(lease);
+
+        let lease2 = KeyFileLease::acquire(&expected_abs).expect("reacquire after drop");
+        drop(lease2);
+    }
 
     /// The key file holds private keys, so it must be owner-only regardless of the umask, and an
     /// existing world-readable file from an older version must be tightened on load and on write.

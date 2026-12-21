@@ -9,7 +9,7 @@
 //! [`Env::enable_ipv6`] is set, keeping the default posture byte-for-byte the IPv4-only path.
 
 use core::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use kameo::{
     actor::ActorRef,
@@ -51,6 +51,36 @@ pub(crate) const INGRESS_QUEUE_PACKETS: usize = 4096;
 /// Most packets a netstack egress pump hands the dataplane at once.
 pub(crate) const EGRESS_BATCH: usize = 64;
 
+/// The most packets a netstack's output queue holds before what the netstack emits next is
+/// dropped.
+///
+/// Go gives each netstack outbound queue 512 slots (wgengine/netstack/netstack.go:435) and drops
+/// the new packet when one is full (link_endpoint.go:67-85). Before this bound a reader that fell
+/// behind (a stalled dataplane, a slow encryption path) let a netstack queue its output without
+/// limit.
+pub(crate) const EGRESS_QUEUE_PACKETS: usize = 512;
+
+/// Process-wide queue-full drops, using Go's client metric name
+/// (wgengine/netstack/netstack.go:508-518). The registry retains the count across stack
+/// restarts. Each pipe also has its own [`netstack::WakingPipeReceiver::dropped_full`].
+fn metric_outbound_queue_full_dropped() -> &'static ts_metrics::Metric {
+    static M: OnceLock<&'static ts_metrics::Metric> = OnceLock::new();
+    M.get_or_init(|| {
+        ts_metrics::Metric::new_counter("netstack_outbound_queue_full_dropped_packets")
+    })
+}
+
+fn lossy_egress(mtu: usize) -> netstack::LossyEgress {
+    // Register before the first packet so zero is visible and drops never lock the registry.
+    metric_outbound_queue_full_dropped();
+    let mut egress = netstack::LossyEgress::new(
+        EGRESS_QUEUE_PACKETS,
+        EGRESS_QUEUE_PACKETS.saturating_mul(mtu),
+    );
+    egress.on_drop = Some(|| metric_outbound_queue_full_dropped().inc());
+    egress
+}
+
 /// A packet the netstack emitted, as a [`PacketMut`]: zero-copy when the pipe's buffer is uniquely
 /// owned (it always is: the pipe copies each packet in), a copy otherwise.
 pub(crate) fn into_packet(buf: bytes::Bytes) -> PacketMut {
@@ -60,12 +90,53 @@ pub(crate) fn into_packet(buf: bytes::Bytes) -> PacketMut {
     }
 }
 
-/// Build a netstack whose ingress queue holds at most [`INGRESS_QUEUE_PACKETS`] packets and that
-/// many MTU-sized packets' worth of bytes.
+/// Move packets emitted by a netstack into the bounded dataplane input queue, batching up to
+/// [`EGRESS_BATCH`] packets and `max_batch_bytes` payload bytes per handoff.
 ///
-/// The byte cap is separate from the count because a packet from a peer is not limited to this
+/// Only this dedicated pump awaits bounded admission into the dataplane (Go
+/// `wgengine/netstack/netstack.go:1088-1111`, `net/tstun/wrap.go:313,494-523`). When the
+/// dataplane stalls, waiting here holds at most one batch in the channel plus one pending batch
+/// per pump, while backpressuring the netstack's lossy output pipe so smoltcp keeps receiving and
+/// sheds overflow instead of growing memory without limit. Aborting the task on shutdown cancels
+/// the wait immediately without leaking permits or closing the shared dataplane receiver.
+pub(crate) async fn pump_egress(
+    mut from_netstack: netstack::WakingPipeReceiver,
+    to_dataplane: OverlayToDataplane,
+    max_batch_bytes: usize,
+    netstack_name: &'static str,
+) {
+    while let Some(first) = from_netstack.recv_async().await {
+        // Hand the dataplane whatever is already queued as one batch, so encryption and the
+        // underlay send can work per batch rather than per packet.
+        let mut batch = Vec::with_capacity(EGRESS_BATCH);
+        let mut batch_bytes = first.len();
+        batch.push(into_packet(first));
+        while batch.len() < EGRESS_BATCH
+            && batch_bytes < max_batch_bytes
+            && let Some(more) = from_netstack.try_recv()
+        {
+            batch_bytes = batch_bytes.saturating_add(more.len());
+            batch.push(into_packet(more));
+        }
+        if to_dataplane.send_async(batch).await.is_err() {
+            break;
+        }
+    }
+
+    tracing::warn!(netstack = netstack_name, "netstack downlink shut down!");
+}
+
+/// Build a netstack whose ingress queue holds at most [`INGRESS_QUEUE_PACKETS`] packets and that
+/// many MTU-sized packets' worth of bytes, and whose output queue holds at most
+/// [`EGRESS_QUEUE_PACKETS`] packets and that many MTUs.
+///
+/// The ingress byte cap is separate because a packet from a peer is not limited to this
 /// stack's MTU — over DERP it can be up to 64 KiB — so the count alone would not cap memory. With
-/// the default 1280-byte overlay MTU the cap is 5 MiB per netstack.
+/// the default 1280-byte overlay MTU each stack allows 5 MiB in and 640 KiB out.
+///
+/// The output queue sheds load instead of waiting: a packet the netstack emits while it is full is
+/// dropped and counted, and the netstack keeps receiving. TCP retransmits what was dropped and UDP
+/// is lossy by contract, as in Go.
 pub(crate) fn piped_ingress_bounded(
     config: netstack::netcore::Config,
 ) -> (
@@ -73,13 +144,18 @@ pub(crate) fn piped_ingress_bounded(
     netstack::WakingPipe,
 ) {
     let max_bytes = INGRESS_QUEUE_PACKETS.saturating_mul(config.mtu);
-    let (mut stack, pipe) =
-        netstack::piped_ingress_bounded(config, INGRESS_QUEUE_PACKETS, max_bytes);
+    let egress = lossy_egress(config.mtu);
+    let (mut stack, pipe) = netstack::piped_ingress_bounded_lossy_egress(
+        config,
+        INGRESS_QUEUE_PACKETS,
+        max_bytes,
+        egress,
+    );
     if ts_netstack_smoltcp::netcore::experiment::enabled(
         ts_netstack_smoltcp::netcore::experiment::RX_BATCH,
     ) {
-        // A continuously refilled pipe must not monopolise the driver. Egress is deliberately
-        // unbounded here: a single TCP socket emits only one segment per smoltcp egress pass.
+        // A continuously refilled pipe must not monopolise the driver. Egress needs no budget
+        // here: a single TCP socket emits only one segment per smoltcp egress pass.
         stack.set_ingress_budget(Some(128));
     }
     (stack, pipe)
@@ -182,12 +258,22 @@ pub(crate) async fn pump_ingress_with_batch_wake(
 /// (`100.100.100.100`, which lets the in-netstack DNS responder bind `:53`). The IPv6 tailnet
 /// address is included **only** when `enable_ipv6` is `true`; when `false` (the default) it is
 /// dropped, keeping the assigned set byte-for-byte the historical IPv4-only path.
+///
+/// The decoder synthesizes `0.0.0.0` / `::` for a family control did not assign; those
+/// placeholders are never put on the interface (Go v1.106.0 `tsnet/tsnet.go:976-977,988-989`
+/// binds only the addresses `TailscaleIPs()` reports as valid).
 pub(crate) fn overlay_addresses(self_node: &ts_control::Node, enable_ipv6: bool) -> Vec<IpAddr> {
     let tailnet_address = &self_node.tailnet_address;
-    let mut addrs = vec![tailnet_address.ipv4.addr().into()];
+    let mut addrs = Vec::new();
 
-    if enable_ipv6 {
-        addrs.push(tailnet_address.ipv6.addr().into());
+    let v4 = tailnet_address.ipv4.addr();
+    if !v4.is_unspecified() {
+        addrs.push(v4.into());
+    }
+
+    let v6 = tailnet_address.ipv6.addr();
+    if enable_ipv6 && !v6.is_unspecified() {
+        addrs.push(v6.into());
     }
 
     // MagicDNS service IP (100.100.100.100) — lets the in-netstack DNS responder bind :53.
@@ -210,6 +296,27 @@ pub(crate) fn overlay_addresses(self_node: &ts_control::Node, enable_ipv6: bool)
     addrs
 }
 
+/// Assemble the node's own tailnet addresses eligible as automatic outbound dial sources.
+///
+/// Mirrors Go `tsnet.Server.TailscaleIPs` (`tsnet/tsnet.go:972-995`): excludes the MagicDNS
+/// service IP (`100.100.100.100`), VIP service addresses, and unspecified placeholders so an
+/// IPv6-only (or IPv4-only) node never dials out from a service address.
+pub(crate) fn node_dial_sources(self_node: &ts_control::Node, enable_ipv6: bool) -> Vec<IpAddr> {
+    let tailnet_address = &self_node.tailnet_address;
+    let mut sources = Vec::new();
+    let v4 = tailnet_address.ipv4.addr();
+    if !v4.is_unspecified() {
+        sources.push(v4.into());
+    }
+    if enable_ipv6 {
+        let v6 = tailnet_address.ipv6.addr();
+        if !v6.is_unspecified() {
+            sources.push(v6.into());
+        }
+    }
+    sources
+}
+
 impl kameo::Actor for NetstackActor {
     type Args = (
         Env,
@@ -229,10 +336,11 @@ impl kameo::Actor for NetstackActor {
         // IPv6 is enabled on the tailnet overlay (default `false`, IPv4-only).
         let enable_ipv6 = env.enable_ipv6;
 
+        let max_batch_bytes = EGRESS_BATCH.saturating_mul(config.mtu);
         let (
             mut netstack,
             netstack::WakingPipe {
-                rx: mut netstack_down_rx,
+                rx: netstack_down_rx,
                 tx: netstack_down_tx,
             },
         ) = piped_ingress_bounded(config);
@@ -244,24 +352,12 @@ impl kameo::Actor for NetstackActor {
             netstack.run_tokio().await;
         });
 
-        joinset.spawn(async move {
-            while let Some(first) = netstack_down_rx.recv_async().await {
-                // Hand the dataplane whatever is already queued as one batch, so encryption and the
-                // underlay send can work per batch rather than per packet.
-                let mut batch = Vec::with_capacity(EGRESS_BATCH);
-                batch.push(crate::netstack_actor::into_packet(first));
-                while batch.len() < EGRESS_BATCH
-                    && let Some(more) = netstack_down_rx.try_recv()
-                {
-                    batch.push(crate::netstack_actor::into_packet(more));
-                }
-                if netstack_up.send(batch).is_err() {
-                    break;
-                }
-            }
-
-            tracing::warn!("netstack downlink shut down!");
-        });
+        joinset.spawn(pump_egress(
+            netstack_down_rx,
+            netstack_up,
+            max_batch_bytes,
+            "application",
+        ));
 
         joinset.spawn(async move {
             let batching = ts_netstack_smoltcp::netcore::experiment::enabled(
@@ -320,8 +416,13 @@ impl Message<Arc<ts_control::StateUpdate>> for NetstackActor {
         tracing::debug!(self.enable_ipv6, "updated tailnet addresses");
 
         let ips = overlay_addresses(self_node, self.enable_ipv6);
+        let dial_sources = node_dial_sources(self_node, self.enable_ipv6);
 
-        if let Err(e) = self.channel.set_ips(ips).await {
+        if let Err(e) = self
+            .channel
+            .set_ips_with_dial_sources(ips, dial_sources)
+            .await
+        {
             tracing::error!(error = %e, "setting netstack ips");
         }
     }
@@ -390,6 +491,31 @@ mod tests {
             unsigned_peer_api_only: false,
             extra: Default::default(),
         }
+    }
+
+    /// A family control did not assign is decoded as the `0.0.0.0` / `::` placeholder; neither may
+    /// reach the netstack interface, even with IPv6 enabled.
+    #[test]
+    fn unassigned_family_placeholders_are_not_overlay_addresses() {
+        let mut v4_only = self_node(vec![]);
+        v4_only.tailnet_address.ipv6 = Ipv6Net::new(core::net::Ipv6Addr::UNSPECIFIED, 128).unwrap();
+        assert_eq!(
+            overlay_addresses(&v4_only, true),
+            vec![
+                IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+                IpAddr::V4(Ipv4Addr::new(100, 100, 100, 100)),
+            ],
+        );
+
+        let mut v6_only = self_node(vec![]);
+        v6_only.tailnet_address.ipv4 = Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 32).unwrap();
+        assert_eq!(
+            overlay_addresses(&v6_only, true),
+            vec![
+                IpAddr::V6(tailnet_address().ipv6.addr()),
+                IpAddr::V4(Ipv4Addr::new(100, 100, 100, 100)),
+            ],
+        );
     }
 
     /// Gate OFF (the default IPv4-only posture): the assembled address list must contain NO IPv6
@@ -470,6 +596,78 @@ mod tests {
         let node = self_node(vec![vip6]);
         let ips = overlay_addresses(&node, true);
         assert!(ips.contains(&vip6));
+    }
+
+    // Go v1.106.0 tsnet/tsnet.go:972-995: dial sources include only the node's own
+    // non-unspecified TailscaleIPs, never 100.100.100.100 or hosted VIP service addresses.
+    #[test]
+    fn node_dial_sources_excludes_service_and_unspecified_ips() {
+        let vip4 = IpAddr::V4(Ipv4Addr::new(100, 65, 32, 1));
+        let vip6: IpAddr = "fd7a:115c:a1e0::1234".parse().unwrap();
+
+        let mut v6_only = self_node(vec![vip4, vip6]);
+        v6_only.tailnet_address.ipv4 = Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 32).unwrap();
+        assert_eq!(
+            super::node_dial_sources(&v6_only, true),
+            vec![IpAddr::V6(v6_only.tailnet_address.ipv6.addr())]
+        );
+
+        let mut v4_only = self_node(vec![vip4, vip6]);
+        v4_only.tailnet_address.ipv6 = Ipv6Net::new(core::net::Ipv6Addr::UNSPECIFIED, 128).unwrap();
+        assert_eq!(
+            super::node_dial_sources(&v4_only, true),
+            vec![IpAddr::V4(v4_only.tailnet_address.ipv4.addr())]
+        );
+        assert_eq!(
+            super::node_dial_sources(&v4_only, false),
+            vec![IpAddr::V4(v4_only.tailnet_address.ipv4.addr())]
+        );
+    }
+
+    // End-to-end actor wiring check: an IPv6-only node configured with overlay_addresses +
+    // node_dial_sources rejects both IPv4 TCP dials and wildcard IPv4 UDP sends immediately
+    // with unaddressable instead of picking 100.100.100.100 or a hosted IPv4 VIP.
+    #[tokio::test]
+    async fn ipv6_only_actor_netstack_rejects_ipv4_tcp_and_udp_dials() {
+        use netstack::{
+            CreateSocket, HasChannel,
+            netcore::{Error, NetstackControl},
+        };
+
+        let vip4 = IpAddr::V4(Ipv4Addr::new(100, 65, 32, 1));
+        let mut node = self_node(vec![vip4]);
+        node.tailnet_address.ipv4 = Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 32).unwrap();
+
+        let (mut stack, _pipe) = super::piped_ingress_bounded(netstack::netcore::Config::default());
+        let ch = stack.command_channel();
+        let driver = tokio::spawn(async move { stack.run_tokio().await });
+
+        ch.set_ips_with_dial_sources(
+            overlay_addresses(&node, true),
+            super::node_dial_sources(&node, true),
+        )
+        .await
+        .unwrap();
+
+        let tcp_err = ch
+            .tcp_connect(
+                "0.0.0.0:0".parse().unwrap(),
+                "100.64.0.2:80".parse().unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(tcp_err, Error::unaddressable());
+
+        let udp = ch.udp_bind("0.0.0.0:0".parse().unwrap()).await.unwrap();
+        let udp_err = udp
+            .send_to("100.64.0.2:53".parse().unwrap(), b"query")
+            .await
+            .unwrap_err();
+        assert_eq!(udp_err, Error::unaddressable());
+
+        drop(udp);
+        drop(ch);
+        driver.abort();
     }
 
     /// A dataplane feeding a netstack that is not draining: the pump keeps the ring's worth and
@@ -628,5 +826,544 @@ mod tests {
             dropped > 0,
             "the ingress queue overflowed, so the transfer exercised retransmission"
         );
+    }
+
+    #[test]
+    fn output_byte_limit_tracks_the_configured_mtu() {
+        for mtu in [1280, 1500] {
+            let egress = super::lossy_egress(mtu);
+            assert_eq!(egress.max_packets, 512);
+            assert_eq!(egress.max_bytes, 512 * mtu);
+        }
+    }
+
+    /// Serialize tests that cause drops in the process-wide counter.
+    static EGRESS_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    const LOCAL: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 2);
+    const PEER: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
+
+    /// An ACK to an unbound port generates a synchronous reset on the receive path
+    /// (Go `queueTestACK`, wgengine/netstack/queue_liveness_test.go:63-79).
+    fn ack(src_port: u16) -> [u8; 40] {
+        use netstack::netcore::smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket, TcpSeqNumber};
+
+        let mut frame = [0; 40];
+        let mut ip = Ipv4Packet::new_unchecked(&mut frame[..]);
+        ip.set_version(4);
+        ip.set_header_len(20);
+        ip.set_total_len(40);
+        ip.set_hop_limit(64);
+        ip.set_next_header(IpProtocol::Tcp);
+        ip.set_src_addr(PEER);
+        ip.set_dst_addr(LOCAL);
+        ip.fill_checksum();
+
+        let mut tcp = TcpPacket::new_unchecked(ip.payload_mut());
+        tcp.set_src_port(src_port);
+        tcp.set_dst_port(54321);
+        tcp.set_header_len(20);
+        tcp.set_ack(true);
+        tcp.set_ack_number(TcpSeqNumber(1));
+        tcp.set_window_len(u16::MAX);
+        tcp.fill_checksum(&PEER.into(), &LOCAL.into());
+        frame
+    }
+
+    fn is_reset_to(frame: &[u8], port: u16) -> bool {
+        frame.len() >= 40
+            && frame[9] == 6
+            && frame[22..24] == port.to_be_bytes()
+            && frame[33] & 0x04 != 0
+    }
+
+    /// Wait for an observed state, failing after 30 s. The stacks run on other worker threads, so
+    /// a stack blocked on a full queue cannot stop this check from failing.
+    async fn until(what: &str, mut cond: impl FnMut() -> bool) {
+        let end = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !cond() {
+            assert!(
+                tokio::time::Instant::now() < end,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Start a factory-built stack (the application and forwarder netstacks both come from it) on
+    /// its own task, owning `LOCAL`.
+    async fn running_stack(joinset: &mut tokio::task::JoinSet<()>) -> netstack::WakingPipe {
+        use netstack::{HasChannel, netcore::NetstackControl};
+
+        let config = netstack::netcore::Config {
+            mtu: 1280,
+            ..Default::default()
+        };
+        let (mut stack, pipe) = super::piped_ingress_bounded(config);
+        let channel = stack.command_channel();
+        joinset.spawn(async move { stack.run_tokio().await });
+        channel.set_ips([IpAddr::V4(LOCAL)]).await.unwrap();
+        pipe
+    }
+
+    /// Each netstack holds at most 512 output packets while nobody reads them: the oldest stay, in
+    /// order, and every newer one is dropped and counted, per pipe and in the process-wide total.
+    /// Before the bound every reply stayed queued.
+    ///
+    /// Go: 512 slots per outbound queue (wgengine/netstack/netstack.go:435), each drop counted
+    /// (link_endpoint.go:408-419) and summed over stacks (netstack.go:508-518).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn output_queue_holds_512_and_counts_each_overflow() {
+        let _serial = EGRESS_TESTS.lock().await;
+        let mut joinset = tokio::task::JoinSet::new();
+        let mut pipes = vec![
+            running_stack(&mut joinset).await,
+            running_stack(&mut joinset).await,
+        ];
+
+        // Read the public export before causing a drop, without initializing the metric
+        // from the test. Also check that both stacks registered a single counter.
+        const NAME: &str = "netstack_outbound_queue_full_dropped_packets";
+        let exported = || {
+            let text = ts_metrics::write_prometheus();
+            assert!(text.contains(&format!("# TYPE {NAME} counter\n")));
+            let prefix = format!("{NAME} ");
+            let mut values = text.lines().filter_map(|line| line.strip_prefix(&prefix));
+            let value = values.next().expect("registered before overflow");
+            assert!(values.next().is_none());
+            value.parse::<i64>().unwrap()
+        };
+        let before = exported();
+        let sent = 513;
+        for pipe in &pipes {
+            for i in 0..sent {
+                assert!(pipe.tx.try_send(&ack(1000 + i as u16)));
+            }
+        }
+        for pipe in &pipes {
+            until("one reply dropped per stack", || {
+                pipe.rx.dropped_full() >= 1
+            })
+            .await;
+        }
+
+        // A pipe's count can become visible just before its callback runs. Both drops
+        // must reach the export while the queues are still full, before shutdown.
+        until("both queue-full callbacks", || {
+            super::metric_outbound_queue_full_dropped().value() >= before + 2
+        })
+        .await;
+        assert_eq!(exported() - before, 2);
+        tokio::time::timeout(std::time::Duration::from_secs(10), joinset.shutdown())
+            .await
+            .expect("both drivers stop with their queues full");
+        for pipe in &mut pipes {
+            assert_eq!(pipe.rx.dropped_full(), 1, "exactly one reply did not fit");
+            for i in 0..512 {
+                let frame = pipe.rx.try_recv().expect("the oldest 512 replies are kept");
+                assert!(
+                    is_reset_to(&frame, 1000 + i as u16),
+                    "reply {i} out of order"
+                );
+            }
+            assert!(pipe.rx.try_recv().is_none(), "nothing past 512 was kept");
+        }
+        assert_eq!(exported() - before, 2);
+    }
+
+    /// A TCP connection survives a loss forced by a full output queue: with the server's queue full
+    /// of other replies, its SYN-ACK is dropped; once the reader resumes, retransmission completes
+    /// the transfer byte for byte, and the stack kept receiving all along.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tcp_recovers_from_a_reply_dropped_on_a_full_output_queue() {
+        let _serial = EGRESS_TESTS.lock().await;
+        // The production factory uses std::time::Instant, so advancing Tokio time cannot
+        // expire smoltcp's retransmission timer. Bound setup, loss and recovery together.
+        tokio::time::timeout(std::time::Duration::from_secs(60), tcp_recovery())
+            .await
+            .expect("the transfer completes after the forced loss");
+    }
+
+    async fn tcp_recovery() {
+        use core::net::{SocketAddr, SocketAddrV4};
+
+        use netstack::{CreateSocket, HasChannel, netcore::NetstackControl};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const CLIENT: SocketAddrV4 = SocketAddrV4::new(PEER, 40000);
+        const SERVER: SocketAddrV4 = SocketAddrV4::new(LOCAL, 8080);
+        const LEN: usize = 100_000;
+
+        // The server comes from the production factory; the test keeps its command channel.
+        let config = netstack::netcore::Config {
+            mtu: 1280,
+            ..Default::default()
+        };
+        let (mut server_stack, server_pipe) = super::piped_ingress_bounded(config.clone());
+        let server_channel = server_stack.command_channel();
+        let mut joinset = tokio::task::JoinSet::new();
+        joinset.spawn(async move { server_stack.run_tokio().await });
+        server_channel
+            .set_ips([IpAddr::V4(*SERVER.ip())])
+            .await
+            .unwrap();
+        let listener = server_channel
+            .tcp_listen(SocketAddr::V4(SERVER))
+            .await
+            .unwrap();
+
+        // Fill the server's output queue with resets nobody reads, plus one that overflows.
+        for i in 0..=super::EGRESS_QUEUE_PACKETS {
+            assert!(server_pipe.tx.try_send(&ack(1000 + i as u16)));
+        }
+        until("the server's output queue to fill", || {
+            server_pipe.rx.dropped_full() == 1
+        })
+        .await;
+
+        let (mut client_stack, client_pipe) = netstack::piped(config);
+        let client_channel = client_stack.command_channel();
+        joinset.spawn(async move { client_stack.run_tokio().await });
+        client_channel
+            .set_ips([IpAddr::V4(*CLIENT.ip())])
+            .await
+            .unwrap();
+
+        // Client -> server: through the dataplane-shaped channel into the production pump.
+        let (to_pump, from_dataplane) = tokio::sync::mpsc::unbounded_channel();
+        let mut client_rx = client_pipe.rx;
+        joinset.spawn(async move {
+            while let Some(pkt) = client_rx.recv_async().await {
+                if to_pump
+                    .send(vec![ts_packet::PacketMut::from(pkt.to_vec())])
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let server_tx = server_pipe.tx;
+        joinset.spawn(async move {
+            super::pump_ingress(from_dataplane, server_tx, "test").await;
+        });
+
+        let reader = tokio::spawn(async move {
+            let mut stream = listener.accept().await.unwrap();
+            let mut got = Vec::with_capacity(LEN);
+            stream.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        let sent: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+        let client = {
+            let sent = sent.clone();
+            tokio::spawn(async move {
+                let mut stream = client_channel
+                    .tcp_connect(SocketAddr::V4(CLIENT), SocketAddr::V4(SERVER))
+                    .await
+                    .unwrap();
+                stream.write_all(&sent).await.unwrap();
+                stream.shutdown().await.unwrap();
+            })
+        };
+
+        // The server answers the SYN into its full queue: that reply is lost.
+        let mut server_rx = server_pipe.rx;
+        until("the server's SYN-ACK to be dropped", || {
+            server_rx.dropped_full() >= 2
+        })
+        .await;
+
+        // Resume reading: server -> client, unbounded.
+        let client_tx = client_pipe.tx;
+        joinset.spawn(async move {
+            while let Some(pkt) = server_rx.recv_async().await {
+                client_tx.send_async(&pkt).await;
+            }
+        });
+
+        client.await.unwrap();
+        let got = reader.await.unwrap();
+        assert!(got == sent, "the server receives exactly what was sent");
+        joinset.shutdown().await;
+    }
+
+    /// Parking the dataplane reader while both the application and forwarder egress pumps are
+    /// driven bounds the dataplane input queue to one batch, lets backpressure reach the lossy
+    /// netstack pipes, keeps actor commands responsive, cancels a parked pump promptly, and
+    /// delivers packets again once the reader resumes (Go `wgengine/netstack/netstack.go:1088-1111`,
+    /// `net/tstun/wrap.go:313,494-523`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stalled_dataplane_bounds_both_egress_pumps_and_cancels_cleanly() {
+        use netstack::{HasChannel, netcore::NetstackControl};
+
+        let _serial = EGRESS_TESTS.lock().await;
+        let activity =
+            crate::dataplane::DatapathActivity::idle_for(std::time::Duration::from_secs(60));
+        let (up, mut rx) = crate::dataplane::OverlayToDataplane::for_test(activity);
+
+        let config = netstack::netcore::Config {
+            mtu: 1280,
+            ..Default::default()
+        };
+        let max_batch_bytes = super::EGRESS_BATCH.saturating_mul(config.mtu);
+        let (mut stack_a, pipe_a) = super::piped_ingress_bounded(config.clone());
+        let (mut stack_b, pipe_b) = super::piped_ingress_bounded(config);
+        let channel_a = stack_a.command_channel();
+        let channel_b = stack_b.command_channel();
+
+        let mut joinset = tokio::task::JoinSet::new();
+        joinset.spawn(async move { stack_a.run_tokio().await });
+        joinset.spawn(async move { stack_b.run_tokio().await });
+        channel_a.set_ips([IpAddr::V4(LOCAL)]).await.unwrap();
+        channel_b.set_ips([IpAddr::V4(LOCAL)]).await.unwrap();
+
+        let pump_a = tokio::spawn(super::pump_egress(
+            pipe_a.rx,
+            up.clone(),
+            max_batch_bytes,
+            "application",
+        ));
+        let pump_b = tokio::spawn(super::pump_egress(
+            pipe_b.rx,
+            up.clone(),
+            max_batch_bytes,
+            "forwarder",
+        ));
+
+        // Park the dataplane reader (`rx`) and drive both stacks past their pipe + batch capacity.
+        let before = super::metric_outbound_queue_full_dropped().value();
+        let burst = super::EGRESS_QUEUE_PACKETS + super::EGRESS_BATCH * 3;
+        for i in 0..burst {
+            assert!(pipe_a.tx.try_send(&ack(2000 + i as u16)));
+            assert!(pipe_b.tx.try_send(&ack(4000 + i as u16)));
+        }
+
+        until(
+            "the bounded dataplane input to fill and backpressure both netstack pipes",
+            || {
+                up.capacity() == 0
+                    && super::metric_outbound_queue_full_dropped().value() >= before + 2
+            },
+        )
+        .await;
+
+        assert_eq!(
+            rx.len(),
+            ts_dataplane::async_tokio::BOUNDED_OVERLAY_INPUT_CAPACITY,
+            "a stalled dataplane must hold at most one queued batch"
+        );
+
+        // Both netstack command channels keep making progress while the egress pumps are parked.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            channel_a.set_ips([IpAddr::V4(LOCAL)]),
+        )
+        .await
+        .expect("stack A command responds while dataplane is stalled")
+        .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            channel_b.set_ips([IpAddr::V4(LOCAL)]),
+        )
+        .await
+        .expect("stack B command responds while dataplane is stalled")
+        .unwrap();
+
+        // Cancelling a parked pump finishes promptly and leaves the shared receiver usable.
+        pump_b.abort();
+        let aborted = tokio::time::timeout(std::time::Duration::from_secs(5), pump_b)
+            .await
+            .expect("parked pump cancels promptly");
+        assert!(aborted.unwrap_err().is_cancelled());
+
+        // Resume reading: drain what is queued and verify a fresh reply from stack A arrives.
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("queued batch is readable after release")
+            .expect("shared receiver stays open");
+        assert!(!first.is_empty());
+
+        const PROBE_PORT: u16 = 55555;
+        assert!(pipe_a.tx.try_send(&ack(PROBE_PORT)));
+        let found = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(batch) = rx.recv().await {
+                if batch.iter().any(|p| is_reset_to(p.as_ref(), PROBE_PORT)) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("fresh reply arrives once dataplane drains");
+        assert!(found);
+
+        pump_a.abort();
+        drop(pump_a.await);
+        joinset.shutdown().await;
+    }
+
+    /// The shared egress pump preserves the 64-packet fast path when bytes permit, and splits
+    /// batches when the byte budget is tighter.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pump_egress_preserves_64_packet_fast_path_and_caps_batch_bytes() {
+        let _serial = EGRESS_TESTS.lock().await;
+
+        // 1. 64-packet fast path: fill the pipe's 512-slot output queue before starting the pump,
+        //    so the first batch sees >64 ready packets and hands off exactly EGRESS_BATCH.
+        {
+            let mut joinset = tokio::task::JoinSet::new();
+            let pipe = running_stack(&mut joinset).await;
+            for i in 0..=super::EGRESS_QUEUE_PACKETS {
+                assert!(pipe.tx.try_send(&ack(1000 + i as u16)));
+            }
+            until("pipe output queue full", || pipe.rx.dropped_full() >= 1).await;
+
+            let (up, mut rx) = crate::dataplane::OverlayToDataplane::for_test(
+                crate::dataplane::DatapathActivity::new(),
+            );
+            let pump = tokio::spawn(super::pump_egress(
+                pipe.rx,
+                up,
+                super::EGRESS_BATCH * 1280,
+                "fast-path",
+            ));
+            let batch = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("first batch delivered")
+                .expect("channel open");
+            assert_eq!(batch.len(), super::EGRESS_BATCH);
+
+            pump.abort();
+            drop(pump.await);
+            joinset.shutdown().await;
+        }
+
+        // 2. Byte cap: each TCP reset is 40 bytes; with max_batch_bytes = 80, the pump caps each
+        //    batch at 2 packets even when 512 are queued.
+        {
+            let mut joinset = tokio::task::JoinSet::new();
+            let pipe = running_stack(&mut joinset).await;
+            for i in 0..=super::EGRESS_QUEUE_PACKETS {
+                assert!(pipe.tx.try_send(&ack(3000 + i as u16)));
+            }
+            until("pipe output queue full", || pipe.rx.dropped_full() >= 1).await;
+
+            let (up, mut rx) = crate::dataplane::OverlayToDataplane::for_test(
+                crate::dataplane::DatapathActivity::new(),
+            );
+            let pump = tokio::spawn(super::pump_egress(pipe.rx, up, 80, "byte-cap"));
+            let batch = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("byte-capped batch delivered")
+                .expect("channel open");
+            assert_eq!(batch.len(), 2);
+
+            pump.abort();
+            drop(pump.await);
+            joinset.shutdown().await;
+        }
+    }
+
+    /// The two ways into the bounded dataplane input. `try_send` (inline rejections) reports a
+    /// full queue without waiting and a closed dataplane apart from it (Go `TryInjectOutbound`,
+    /// `net/tstun/wrap.go:1524-1538,535-547`). `send_async` (the netstack, forwarder and TUN
+    /// pumps) waits for room instead of dropping (Go `InjectOutboundContext`,
+    /// `net/tstun/wrap.go:494-523`), and waiting senders are admitted in arrival order, so no pump
+    /// starves another. Activity is recorded only when a batch is admitted.
+    #[tokio::test]
+    async fn overlay_input_waits_in_order_drops_only_best_effort_and_reports_closed() {
+        use futures::FutureExt as _;
+
+        let activity =
+            crate::dataplane::DatapathActivity::idle_for(std::time::Duration::from_secs(60));
+        let (up, mut rx) = crate::dataplane::OverlayToDataplane::for_test(activity.clone());
+        let pkt = |tag: u8| vec![ts_packet::PacketMut::from(vec![tag; 20])];
+
+        // Fill the single slot.
+        up.try_send(pkt(1)).expect("first batch fits");
+        assert!(
+            activity.idle_duration() < std::time::Duration::from_secs(5),
+            "admitted batch records datapath activity"
+        );
+
+        // A best-effort reply is refused at once while the queue is full.
+        assert!(matches!(
+            up.try_send(pkt(2)),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+        ));
+
+        // Two pumps wait for room; neither is dropped and neither resolves while the slot is held.
+        let a = tokio::spawn({
+            let up = up.clone();
+            async move { up.send_async(pkt(10)).await.is_ok() }
+        });
+        tokio::task::yield_now().await;
+        let b = tokio::spawn({
+            let up = up.clone();
+            async move { up.send_async(pkt(20)).await.is_ok() }
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(rx.len(), 1, "waiting senders do not grow the queue");
+        // Each freed slot goes to the oldest waiter; a best-effort reply cannot take it first.
+        let mut order = Vec::new();
+        for waiters_left in [2, 1] {
+            let got = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("a waiting sender is admitted once the slot frees")
+                .expect("receiver open");
+            order.push(got[0].as_ref()[0]);
+            assert!(
+                matches!(
+                    up.try_send(pkt(99)),
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+                ),
+                "the freed slot belongs to a waiting sender ({waiters_left} left)"
+            );
+        }
+        let got = rx.recv().await.expect("receiver open");
+        order.push(got[0].as_ref()[0]);
+        assert_eq!(
+            order,
+            [1, 10, 20],
+            "waiters are admitted in arrival order, none dropped"
+        );
+        assert!(a.await.unwrap() && b.await.unwrap());
+
+        // Once the dataplane receiver is gone, both ways report it, without recording activity.
+        let closed_activity =
+            crate::dataplane::DatapathActivity::idle_for(std::time::Duration::from_secs(60));
+        let (closed_up, closed_rx) =
+            crate::dataplane::OverlayToDataplane::for_test(closed_activity.clone());
+        drop(closed_rx);
+        assert!(matches!(
+            closed_up.try_send(pkt(4)),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+        ));
+        assert!(matches!(
+            closed_up.send_async(pkt(6)).now_or_never(),
+            Some(Err(_))
+        ));
+        assert!(
+            closed_activity.idle_duration() >= std::time::Duration::from_secs(60),
+            "failed send must not record datapath activity"
+        );
+    }
+
+    /// `DataPlane::step` drains the bounded runtime overlay input queue and frees its slot.
+    #[tokio::test]
+    async fn dataplane_step_drains_bounded_overlay_input() {
+        let dp = ts_dataplane::async_tokio::DataPlane::new(ts_tunnel::NodeKeyPair::new());
+        let (_id, tx, _rx) = dp.new_bounded_overlay_transport().await;
+        let batch = || vec![ts_packet::PacketMut::from(vec![0x45, 0, 0, 20])];
+
+        tx.try_send(batch()).expect("first batch fits");
+        assert!(matches!(
+            tx.try_send(batch()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+        ));
+
+        dp.step().await;
+
+        tx.try_send(batch()).expect("step drained the bounded slot");
     }
 }

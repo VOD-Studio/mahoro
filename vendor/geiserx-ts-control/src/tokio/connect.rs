@@ -434,4 +434,34 @@ mod tests {
         conn.read_to_end(&mut out).await.unwrap();
         assert_eq!(out, payload);
     }
+
+    /// The control HTTP client (`/key` bootstrap and the h1 upgrade) dials around a TUN exit-node
+    /// route through `ts_netns`, for both schemes, as Go dials control over `SystemDial`
+    /// (control/controlclient/direct.go:358-360).
+    #[tokio::test]
+    async fn connect_h1_dials_through_netns() {
+        use std::{
+            net::{Ipv4Addr, SocketAddr},
+            sync::{Arc, Mutex},
+        };
+
+        // TEST-NET-1: never reached, the hook fails the dial first.
+        let target = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 7), 18080));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec = Arc::clone(&recorded);
+        let _guard = ts_netns::test_hooks::install_bypass_hook(move |addr| {
+            if addr == target {
+                rec.lock().unwrap().push(addr);
+                return Err(std::io::Error::other("intercepted"));
+            }
+            Ok(())
+        })
+        .await;
+
+        for scheme in ["http", "https"] {
+            let u = Url::parse(&format!("{scheme}://192.0.2.7:18080/key")).unwrap();
+            assert!(connect_h1_with(&u, &Default::default()).await.is_err(), "{scheme}");
+        }
+        assert_eq!(*recorded.lock().unwrap(), vec![target, target]);
+    }
 }

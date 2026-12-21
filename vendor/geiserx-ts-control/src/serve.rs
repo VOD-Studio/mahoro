@@ -206,12 +206,18 @@ impl ResolvesServerCert for SingleCert {
     }
 }
 
-/// Build a [`TlsAcceptor`] for an already-obtained [`CertifiedKey`].
+/// Build a [`TlsAcceptor`] backed by a dynamic [`ResolvesServerCert`].
+///
+/// Mirrors Go `tsnet/tsnet.go:1515` (`tls.Config{GetCertificate: s.getCert}`): every TLS
+/// handshake resolves the current certificate from `resolver`, so background certificate renewals
+/// take effect on new connections without restarting the listener.
 ///
 /// Pins the `ring` provider explicitly (matching [`ts_tls_util`]); never
 /// auto-detects the process-default provider, which panics under ring+aws-lc
 /// feature unification.
-pub fn tls_acceptor(cert: CertifiedKey) -> Result<TlsAcceptor, CertError> {
+pub fn tls_acceptor_with_resolver(
+    resolver: Arc<dyn ResolvesServerCert>,
+) -> Result<TlsAcceptor, CertError> {
     #[expect(
         deprecated,
         reason = "ring backend keeps cross-compilation portable without CMake"
@@ -221,9 +227,17 @@ pub fn tls_acceptor(cert: CertifiedKey) -> Result<TlsAcceptor, CertError> {
         .with_safe_default_protocol_versions()
         .map_err(CertError::Rustls)?
         .with_no_client_auth()
-        .with_cert_resolver(Arc::new(SingleCert(Arc::new(cert))));
+        .with_cert_resolver(resolver);
 
     Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+/// Build a [`TlsAcceptor`] for a single static [`CertifiedKey`].
+///
+/// Prefer [`tls_acceptor_with_resolver`] with [`crate::DomainCertResolver`] for long-running
+/// listeners so renewed certificates are picked up automatically without restarting the listener.
+pub fn tls_acceptor(cert: CertifiedKey) -> Result<TlsAcceptor, CertError> {
+    tls_acceptor_with_resolver(Arc::new(SingleCert(Arc::new(cert))))
 }
 
 /// Terminate TLS on a single already-accepted overlay stream.

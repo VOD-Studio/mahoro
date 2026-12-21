@@ -19,6 +19,8 @@ pub enum MapStreamError {
     SerDe,
     #[error("unsuccessful HTTP request or upgrade")]
     Http,
+    #[error("node removed by control")]
+    NodeRemoved,
     #[error("Network error")]
     NetworkError,
     /// Control rate-limited the map request: HTTP 429, or 503 with a `Retry-After` (Go
@@ -51,6 +53,10 @@ impl From<MapStreamError> for crate::Error {
         match e {
             MapStreamError::SerDe => crate::Error::Internal(
                 crate::InternalErrorKind::SerDe,
+                crate::Operation::MapRequest,
+            ),
+            MapStreamError::NodeRemoved => crate::Error::Internal(
+                crate::InternalErrorKind::NodeRemoved,
                 crate::Operation::MapRequest,
             ),
             MapStreamError::Http => {
@@ -425,6 +431,82 @@ async fn read_exact_observed(
     Ok(true)
 }
 
+/// Upper bound on a control-requested `MapResponse.Debug.SleepSeconds` pause
+/// (Go `sleepAsRequested`, `control/controlclient/direct.go:1698`: `const maxSleep = 5 * time.Minute`).
+const MAX_DEBUG_SLEEP: core::time::Duration = core::time::Duration::from_secs(5 * 60);
+
+/// How often [`sleep_as_requested`] rearms [`MapPollWatchdog`] during a long backpressure pause
+/// so the 120s watchdog does not kill a stream that is sleeping on control's own instruction
+/// (Go `sleepAsRequested`, `control/controlclient/direct.go:1693-1696`).
+const DEBUG_SLEEP_REARM_INTERVAL: core::time::Duration =
+    core::time::Duration::from_secs(MAP_READ_WATCHDOG.as_secs() / 2);
+
+/// Minimal projection of a `MapResponse` frame for reading `Debug.SleepSeconds` before delivering
+/// the frame (Go `control/controlclient/direct.go:1340-1343`, `1415-1419`; `map.go:168-172`).
+/// `Debug` is the same type the full decode uses, so both read `SleepSeconds` the same way.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DebugSleepHeader {
+    #[serde(default)]
+    keep_alive: Option<bool>,
+    #[serde(default)]
+    debug: Option<ts_control_serde::Debug>,
+}
+
+/// Extract control's requested `Debug.SleepSeconds` pause from a decoded `MapResponse` frame.
+///
+/// Returns `Some((duration, capped))` when the frame is a non-`KeepAlive` response with
+/// `Debug.SleepSeconds > 0`, clamping durations above [`MAX_DEBUG_SLEEP`] to [`MAX_DEBUG_SLEEP`].
+/// Keep-alive frames and non-positive values return `None`.
+fn debug_sleep_duration(decoded: &[u8]) -> Option<(core::time::Duration, bool)> {
+    let header: DebugSleepHeader = serde_json::from_slice(decoded).ok()?;
+    if header.keep_alive.unwrap_or(false) {
+        return None;
+    }
+    let d = header.debug?.sleep_seconds;
+    if d.is_zero() {
+        None
+    } else if d > MAX_DEBUG_SLEEP {
+        Some((MAX_DEBUG_SLEEP, true))
+    } else {
+        Some((d, false))
+    }
+}
+
+/// Sleep for a server-requested `Debug.SleepSeconds` pause, periodically rearming the poll
+/// watchdog so long pauses (up to 5 minutes) do not trip the 120s watchdog timer.
+async fn sleep_as_requested(
+    d: core::time::Duration,
+    capped: bool,
+    watchdog: Option<&MapPollWatchdog>,
+) {
+    if capped {
+        tracing::info!(
+            sleep_secs = d.as_secs_f64(),
+            "sleeping for server-requested debug duration (capped at 5m)"
+        );
+    } else {
+        tracing::info!(
+            sleep_secs = d.as_secs_f64(),
+            "sleeping for server-requested debug duration"
+        );
+    }
+
+    // Go stops the watchdog once a message is decoded and restarts it at the next read
+    // (`direct.go:1272-1288`), so the sleep never counts against it. Rearm before every chunk,
+    // the first included: the deadline still runs from the previous delivered response, which
+    // can be close to 120s old by the time this frame finished arriving.
+    let mut remaining = d;
+    while !remaining.is_zero() {
+        if let Some(wd) = watchdog {
+            wd.rearm();
+        }
+        let chunk = remaining.min(DEBUG_SLEEP_REARM_INTERVAL);
+        tokio::time::sleep(chunk).await;
+        remaining = remaining.saturating_sub(chunk);
+    }
+}
+
 fn map_stream_inner(
     reader: impl AsyncRead + Unpin,
     watchdog: Option<MapPollWatchdog>,
@@ -435,7 +517,12 @@ fn map_stream_inner(
         async |state| {
             let (mut reader, watchdog, mut zstd) = state?;
             match next_frame(&mut reader, watchdog.as_ref(), &mut zstd).await {
-                Ok(Some(update)) => Some((Ok(update), Some((reader, watchdog, zstd)))),
+                Ok(Some(update)) => {
+                    if let Some((sleep, capped)) = debug_sleep_duration(&update) {
+                        sleep_as_requested(sleep, capped, watchdog.as_ref()).await;
+                    }
+                    Some((Ok(update), Some((reader, watchdog, zstd))))
+                }
                 Ok(None) => None,
                 Err(e) => Some((Err(e), None)),
             }
@@ -649,10 +736,8 @@ pub(crate) fn state_update_from_frame(decoded: &[u8]) -> Option<StateUpdate> {
             .as_ref()
             .map(crate::TkaStatus::from_serde),
         // Online/last-seen delta maps (channels C/D). `NodeId` is the control node id
-        // (`Id`), so these copy across directly. The peer tracker applies them on every
-        // update — including responses that carry NO peer_update — so a standalone online
-        // flip (the common case) isn't lost. (Control sends these on their own, never
-        // alongside a `peers*` set for the same node, so apply-order vs the peer set is moot.)
+        // (`Id`), so these copy across directly. The runtime folds them into its map with the
+        // rest of the frame (`FoldedMap`), which its peer tracker installs.
         online_change: map_response.online_change.clone(),
         peer_seen_change: map_response.peer_seen_change.clone(),
         // Control's clock, when this response carried it. The consumer keeps the delta against the
@@ -727,14 +812,18 @@ pub async fn send_map_request(
     tracing::trace!(?status, "received map response");
 
     // A rate limit is a typed error carrying control's delay, so the caller waits that long
-    // instead of its own backoff (Go `sendMapRequest`, `control/controlclient/direct.go`). Any other
-    // failure stays the generic one, including a 503 without a `Retry-After`.
+    // instead of its own backoff (Go `sendMapRequest`, `control/controlclient/direct.go`).
     if super::rate_limit::is_rate_limited_response(&resp) {
         let rle = super::rate_limit::parse_rate_limit_error(resp).await;
         tracing::warn!(status = status.as_u16(), error = %rle, "control rate-limited the map request");
         return Err(MapStreamError::RateLimited(rle));
     }
 
+    // Go control/controlclient/direct.go:1219-1224 classifies the status alone.
+    // A 500 can carry exactly the same body as a 404.
+    if status == ts_http_util::StatusCode::NOT_FOUND {
+        return Err(MapStreamError::NodeRemoved);
+    }
     if !status.is_success() {
         tracing::error!(
             status = status.as_u16(),
@@ -990,6 +1079,89 @@ mod tests {
 
         assert_eq!(update.session_handle.as_deref(), Some("sess-xyz"));
         assert_eq!(update.seq, 12);
+    }
+
+    /// Go keeps `PingRequest.Types` as a string and ignores unknown entries
+    /// (`control/controlclient/direct.go:1661-1667`). An unknown entry must not fail the whole
+    /// `MapResponse`, end the poll, or hide the known entries alongside it.
+    #[tokio::test]
+    async fn unknown_ping_type_does_not_end_map_poll() {
+        let buf = frame(&[
+            r#"{
+                "Seq": 1,
+                "PingRequest": {
+                    "URL": "https://controlplane.example.com/ping/abc123",
+                    "Types": "disco,unknownthing",
+                    "IP": "100.64.0.9"
+                }
+            }"#,
+            r#"{"Seq": 2}"#,
+        ]);
+
+        let updates: Vec<StateUpdate> = map_stream(&buf[..]).collect().await;
+
+        assert_eq!(updates.len(), 2, "the poll must reach the next frame");
+        let ping = updates[0].ping.as_ref().expect("the ping must survive");
+        assert_eq!(
+            ping.types,
+            [
+                ts_control_serde::PingType::Disco,
+                ts_control_serde::PingType::Unknown
+            ]
+        );
+        assert_eq!(updates[1].seq, 2);
+    }
+
+    /// Go answers c2n only when `Types` is exactly "c2n" (`control/controlclient/direct.go:1648`).
+    /// In a longer list, "c2n" and unknown entries are logged and skipped
+    /// (`direct.go:1661-1667`), so nothing is posted back.
+    #[tokio::test]
+    async fn c2n_is_answered_only_when_it_is_the_only_ping_type() {
+        use ts_control_serde::PingType::{C2N, Unknown};
+
+        let cases = [
+            (alloc::vec![C2N], true),
+            (alloc::vec![Unknown, C2N], false),
+            (alloc::vec![C2N, Unknown], false),
+            (alloc::vec![C2N, C2N], false),
+            (alloc::vec![Unknown], false),
+        ];
+        for (types, answered) in cases {
+            let ping = PingRequest {
+                url: Url::parse("https://control.example/c2n/s1/n/abc").unwrap(),
+                url_is_noise: true,
+                log: false,
+                types: types.clone(),
+                ip: None,
+                payload: Some("GET /echo HTTP/1.1\r\nHost: c2n\r\n\r\n".into()),
+            };
+            let (h2_client, mut received) = crate::tokio::fake_control::connect().await;
+            let control_url = Url::parse("http://control.example/").unwrap();
+
+            super::super::ping::handle_ping(
+                &ping,
+                &control_url,
+                &h2_client,
+                &crate::Config::default(),
+            )
+            .await
+            .expect("the ping is handled");
+
+            let sent: Vec<_> = core::iter::from_fn(|| received.try_recv().ok()).collect();
+            if answered {
+                assert_eq!(sent.len(), 1, "{types:?}: one c2n answer");
+                let (path, body, _) = &sent[0];
+                assert_eq!(path, "/c2n/s1/n/abc");
+                assert!(
+                    body.as_str()
+                        .expect("a textual HTTP response")
+                        .starts_with("HTTP/1.1 200 OK"),
+                    "{types:?}"
+                );
+            } else {
+                assert!(sent.is_empty(), "{types:?}: no answer, as in Go");
+            }
+        }
     }
 
     /// `MapResponse.UserProfiles` is the owner identity for the netmap's nodes, and its `Groups`
@@ -1767,5 +1939,158 @@ mod tests {
             stream.next().await.is_none(),
             "a malformed zstd frame must end the stream cleanly"
         );
+    }
+
+    /// Control backpressure (`MapResponse.Debug.SleepSeconds`) must pause before delivering the
+    /// non-keepalive frame (Go `control/controlclient/map.go:168-172`, `direct.go:1415-1419`,
+    /// `1697-1714`).
+    #[tokio::test(start_paused = true)]
+    async fn debug_sleep_seconds_pauses_before_delivering_frame() {
+        let buf = frame(&[r#"{"Seq":1,"Debug":{"SleepSeconds":12.5}}"#]);
+        let start = tokio::time::Instant::now();
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
+        let update = stream
+            .next()
+            .await
+            .expect("frame must be delivered after the requested sleep");
+        assert_eq!(update.seq, 1);
+        assert_eq!(start.elapsed(), core::time::Duration::from_millis(12_500));
+    }
+
+    /// A `Debug.SleepSeconds` above Go's 5-minute ceiling (`const maxSleep = 5 * time.Minute`,
+    /// `control/controlclient/direct.go:1698`) must clamp to 5 minutes and periodically rearm the
+    /// 120s `MapPollWatchdog` so a long backpressure pause does not trigger a false watchdog kill.
+    #[tokio::test(start_paused = true)]
+    async fn debug_sleep_seconds_caps_at_five_minutes_and_keeps_watchdog_alive() {
+        let buf = frame(&[r#"{"Seq":2,"Debug":{"SleepSeconds":900}}"#]);
+        let (connected_tx, _connected_rx) = tokio::sync::watch::channel(true);
+        let watchdog = MapPollWatchdog::new(connected_tx);
+        let start = tokio::time::Instant::now();
+        let mut stream = core::pin::pin!(map_stream_with_watchdog(&buf[..], watchdog.clone()));
+
+        // Poll the stream alongside the watchdog deadline the way `Client`'s run loop does:
+        // if `stream` fails to rearm the watchdog before 120s, the deadline branch fires first.
+        let mut deadline = Box::pin(tokio::time::sleep_until(watchdog.deadline()));
+        let frame_bytes = core::future::poll_fn(|cx| {
+            let current = watchdog.deadline();
+            if deadline.deadline() != current {
+                deadline.as_mut().reset(current);
+            }
+            assert!(
+                deadline.as_mut().poll(cx).is_pending(),
+                "watchdog must not expire during a server-requested Debug.SleepSeconds pause"
+            );
+            stream.as_mut().poll_next(cx)
+        })
+        .await
+        .expect("stream must yield the frame")
+        .expect("frame must succeed");
+
+        assert_eq!(start.elapsed(), core::time::Duration::from_secs(5 * 60));
+        let update = state_update_from_frame(&frame_bytes).expect("decodable MapResponse");
+        assert_eq!(update.seq, 2);
+    }
+
+    /// Keep-alive frames skip `HandleNonKeepAliveMapResponse` (Go `direct.go:1340-1343`) and
+    /// zero/omitted `SleepSeconds` do not sleep (`direct.go:1415`).
+    #[tokio::test(start_paused = true)]
+    async fn debug_sleep_seconds_ignored_on_keepalive_and_zero() {
+        let buf = frame(&[
+            r#"{"KeepAlive":true,"Debug":{"SleepSeconds":30}}"#,
+            r#"{"Seq":3,"Debug":{"SleepSeconds":0}}"#,
+            r#"{"Seq":4,"Debug":{}}"#,
+        ]);
+        let start = tokio::time::Instant::now();
+        let mut stream = core::pin::pin!(map_stream(&buf[..]));
+
+        let ka = stream.next().await.expect("keepalive frame");
+        assert!(ka.keep_alive);
+        let zero = stream.next().await.expect("zero-sleep frame");
+        assert_eq!(zero.seq, 3);
+        let empty = stream.next().await.expect("empty-debug frame");
+        assert_eq!(empty.seq, 4);
+        assert_eq!(start.elapsed(), core::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn debug_sleep_duration_bounds_and_edge_cases() {
+        assert_eq!(debug_sleep_duration(br#"{"Seq":1}"#), None);
+        assert_eq!(
+            debug_sleep_duration(br#"{"Seq":1,"Debug":{"SleepSeconds":0}}"#),
+            None
+        );
+        assert_eq!(
+            debug_sleep_duration(br#"{"Seq":1,"Debug":{"SleepSeconds":-5}}"#),
+            None
+        );
+        assert_eq!(
+            debug_sleep_duration(br#"{"KeepAlive":true,"Debug":{"SleepSeconds":10}}"#),
+            None
+        );
+        assert_eq!(
+            debug_sleep_duration(br#"{"Seq":1,"Debug":{"SleepSeconds":2.5}}"#),
+            Some((core::time::Duration::from_millis(2_500), false))
+        );
+        assert_eq!(
+            debug_sleep_duration(br#"{"Seq":1,"Debug":{"SleepSeconds":300}}"#),
+            Some((MAX_DEBUG_SLEEP, false))
+        );
+        assert_eq!(
+            debug_sleep_duration(br#"{"Seq":1,"Debug":{"SleepSeconds":301}}"#),
+            Some((MAX_DEBUG_SLEEP, true))
+        );
+        assert_eq!(
+            debug_sleep_duration(br#"{"Seq":1,"Debug":{"SleepSeconds":1e300}}"#),
+            Some((MAX_DEBUG_SLEEP, true))
+        );
+        assert_eq!(
+            debug_sleep_duration(br#"{"Seq":1,"Debug":{"SleepSeconds":null}}"#),
+            None
+        );
+        assert_eq!(debug_sleep_duration(b"not json"), None);
+    }
+
+    /// The watchdog deadline runs from the previous delivered response. A sleep that starts when
+    /// that response is already 100s old must rearm at once, not after its first 60s chunk, or the
+    /// run loop's 120s watchdog kills a poll that is sleeping on control's own instruction.
+    #[tokio::test(start_paused = true)]
+    async fn debug_sleep_rearms_watchdog_before_first_chunk() {
+        let buf = frame(&[r#"{"Seq":5,"Debug":{"SleepSeconds":90}}"#]);
+        let (connected_tx, _connected_rx) = tokio::sync::watch::channel(true);
+        let watchdog = MapPollWatchdog::new(connected_tx);
+        // The last response was 100s ago when this frame arrives.
+        tokio::time::advance(core::time::Duration::from_secs(100)).await;
+        let start = tokio::time::Instant::now();
+        let mut stream = core::pin::pin!(map_stream_with_watchdog(&buf[..], watchdog.clone()));
+
+        let mut deadline = Box::pin(tokio::time::sleep_until(watchdog.deadline()));
+        let frame_bytes = core::future::poll_fn(|cx| {
+            let polled = stream.as_mut().poll_next(cx);
+            let current = watchdog.deadline();
+            if deadline.deadline() != current {
+                deadline.as_mut().reset(current);
+            }
+            assert!(
+                deadline.as_mut().poll(cx).is_pending(),
+                "watchdog must not expire while sleeping on Debug.SleepSeconds"
+            );
+            polled
+        })
+        .await
+        .expect("stream must yield the frame")
+        .expect("frame must succeed");
+
+        assert_eq!(start.elapsed(), core::time::Duration::from_secs(90));
+        let update = state_update_from_frame(&frame_bytes).expect("decodable MapResponse");
+        assert_eq!(update.seq, 5);
+    }
+
+    /// Go ignores a negative `SleepSeconds` (`direct.go:1415`). It must not fail the decode of the
+    /// whole frame, which would end the poll and reconnect.
+    #[test]
+    fn negative_debug_sleep_does_not_reject_the_frame() {
+        let update = state_update_from_frame(br#"{"Seq":7,"Debug":{"SleepSeconds":-5}}"#)
+            .expect("a negative SleepSeconds decodes");
+        assert_eq!(update.seq, 7);
     }
 }
