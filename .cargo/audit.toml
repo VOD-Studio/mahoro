@@ -4,6 +4,10 @@
 
 [advisories]
 ignore = [
-    # --- Vendored transitive: geiserx-ts-derp 0.68.0 -> crypto_box 0.9.1 -> curve25519-dalek 4.1.3 ---
+    # curve25519-dalek 4.1.3: the affected AVX-512 backend requires nightly.
+    # rust-toolchain.toml, CI and releases use stable (RustSec's workaround).
+    # EasyTier and boringtun use unaffected X25519; optional Tailscale also
+    # pulls in crypto_box, ed25519-dalek and ed25519-zebra, which require 4.x.
+    # Reassess on toolchain or version changes; remove when all paths use >=5.1.0.
     "RUSTSEC-2026-0620",
 ]
