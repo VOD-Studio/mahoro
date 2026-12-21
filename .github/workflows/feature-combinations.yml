@@ -1,0 +1,133 @@
+name: Feature combinations
+
+on:
+  schedule:
+    - cron: '17 1 * * 3'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/feature-combinations.yml'
+      - 'tests/*feature-combinations.py'
+      - '**/Cargo.toml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  PYTHONUTF8: '1'
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Validate coverage and failure reporting
+        run: python tests/test-feature-combinations.py
+      - name: List normalized combinations and exclusions
+        id: plan
+        run: |
+          python tests/feature-combinations.py
+          matrix=$(python tests/feature-combinations.py --matrix)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  check:
+    if: github.event_name != 'pull_request'
+    needs: plan
+    name: ${{ matrix.name }} (${{ matrix.count }} checks)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      SHARD: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: feature-registry-${{ matrix.target }}
+          cache-targets: false
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: '23.4'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch locked dependencies for offline checks
+        run: |
+          rustc -Vv
+          cargo -V
+          python --version
+          protoc --version
+          cargo fetch --locked --target "$TARGET"
+      - name: Configure Android arm64 NDK (API 26)
+        if: matrix.name == 'android'
+        run: |
+          ndk=27.2.12479018
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ndk"
+          bin="$ANDROID_HOME/ndk/$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          {
+            echo "CC_aarch64_linux_android=$bin/aarch64-linux-android26-clang"
+            echo "CXX_aarch64_linux_android=$bin/aarch64-linux-android26-clang++"
+            echo "AR_aarch64_linux_android=$bin/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android26-clang"
+          } >> "$GITHUB_ENV"
+      # Reuse the controller-ech gate's pinned build and cache key.
+      - uses: actions/cache@v6
+        if: matrix.name == 'ech'
+        id: openssl
+        with:
+          path: ~/.local/openssl-4.1.1
+          key: openssl-4.1.1-linux-x86_64-v1
+      - name: Build OpenSSL 4.1.1
+        if: matrix.name == 'ech' && steps.openssl.outputs.cache-hit != 'true'
+        run: |
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          cd "$tmpdir"
+          curl -fsSL -o openssl.tar.gz https://github.com/openssl/openssl/releases/download/openssl-4.1.1/openssl-4.1.1.tar.gz
+          echo 'cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62  openssl.tar.gz' | sha256sum -c -
+          tar -xzf openssl.tar.gz
+          cd openssl-4.1.1
+          ./Configure linux-x86_64 "--prefix=$HOME/.local/openssl-4.1.1" --libdir=lib no-tests no-docs
+          make -j2
+          make install_sw
+      - name: Select ECH libraries
+        if: matrix.name == 'ech'
+        run: |
+          prefix="$HOME/.local/openssl-4.1.1"
+          {
+            echo "OPENSSL_DIR=$prefix"
+            echo "LD_LIBRARY_PATH=$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          } >> "$GITHUB_ENV"
+          LD_LIBRARY_PATH="$prefix/lib" "$prefix/bin/openssl" version
+      - name: Check all cases and report failures
+        run: python tests/feature-combinations.py --check --shard "$SHARD"

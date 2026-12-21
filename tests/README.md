@@ -179,6 +179,27 @@ a reader pinning the previous generation. RSS and private dirty are process
 measurements after reclamation; RSS high water is cumulative. The JSON also
 preserves per-stage counters, fixture digests and worker identities.
 
+## Cargo feature combinations
+
+[Feature combinations](../.github/workflows/feature-combinations.yml) validates
+the generator on relevant PRs. Weekly and manual runs check 323 combinations:
+six Linux shards of 43, ECH (20), Android (35), macOS and Windows (5 each).
+Allow three waves of up to 60 minutes each plus queue time (four concurrent
+shards, two Cargo workers each). The generator uses Python 3.13 and Cargo
+metadata. CI logs the exact stable toolchain and pins protoc 23.4, OpenSSL
+4.1.1 and Android NDK 27.2.12479018 (API 26). CMFA requires Android JNI;
+the two ECH pairs require OpenSSL 4 unavailable in the NDK.
+
+```sh
+python3 tests/feature-combinations.py --matrix
+python3 tests/feature-combinations.py --shard linux-1
+cargo fetch --locked --target x86_64-unknown-linux-gnu
+python3 tests/feature-combinations.py --check --case x86_64-unknown-linux-gnu:mahoro-cli:low-memory,mitm
+```
+
+Reproduce with the normalized case key or exact command in the job summary.
+For Android and ECH first reproduce the workflow's matching toolchain setup.
+
 ## Protocol and platform checks
 
 `python3 -B tests/parity/workspace-ignored-parity.py` builds local peers, then
