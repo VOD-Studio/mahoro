@@ -116,6 +116,7 @@ async fn splice_one_way<F>(
     src: &TcpStream,
     dst: &TcpStream,
     prefix: &[u8],
+    download: bool,
     mut on_bytes: F,
 ) -> io::Result<()>
 where
@@ -150,6 +151,8 @@ where
     let pipe_wr = pipe.write.as_raw_fd();
     let src_fd = src.as_raw_fd();
     let dst_fd = dst.as_raw_fd();
+    let burst = if download { WRITE_BURST } else { SPLICE_CHUNK };
+    let mut tune_queue = download;
     loop {
         let mut buffered = match src.try_io(Interest::READABLE, || {
             splice_fd(src_fd, pipe_wr, SPLICE_CHUNK)
@@ -170,9 +173,18 @@ where
             }
         };
 
+        // Only tune sustained downloads. Small replies and interactive flows
+        // should neither pay the socket-option calls nor change queue policy.
+        if tune_queue && buffered > WRITE_BURST {
+            tune_queue = false;
+            let client = socket2::SockRef::from(dst);
+            if matches!(client.tcp_notsent_lowat(), Ok(0)) {
+                let _ = client.set_tcp_notsent_lowat((2 * SPLICE_CHUNK) as u32);
+            }
+        }
         while buffered > 0 {
             match dst.try_io(Interest::WRITABLE, || {
-                splice_fd(pipe_rd, dst_fd, buffered.min(WRITE_BURST))
+                splice_fd(pipe_rd, dst_fd, buffered.min(burst))
             }) {
                 Ok(0) => {
                     // Drop pipe with unread bytes rather than returning it to the pool.
@@ -235,16 +247,10 @@ where
     FD: FnMut(usize),
     P: std::future::Future<Output = io::Result<()>>,
 {
-    let up = splice_one_way(a, b, prefix, on_upload);
+    let up = splice_one_way(a, b, prefix, false, on_upload);
     let down = async {
         download_prelude.await?;
-        // Bound queued, unsent downloads to two pipe windows without
-        // capping bytes in flight or replacing an explicit socket setting.
-        let client = socket2::SockRef::from(a);
-        if matches!(client.tcp_notsent_lowat(), Ok(0)) {
-            let _ = client.set_tcp_notsent_lowat((2 * SPLICE_CHUNK) as u32);
-        }
-        splice_one_way(b, a, &[], on_download).await
+        splice_one_way(b, a, &[], true, on_download).await
     };
     tokio::select! {
         _ = cancel.notified() => Ok(()),
