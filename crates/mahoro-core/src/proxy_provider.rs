@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use chrono::{DateTime, FixedOffset, Local};
 use hickory_proto::op::Message;
 use indexmap::IndexMap;
+use mahoro_common::local_time;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::singledo::Single;
 use mahoro_common::structure::{DynValue, StructureDecoder};
@@ -30,6 +30,7 @@ use mahoro_outbound::provider::{
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
 use tokio::sync::watch;
 
 use crate::config::ConfigError;
@@ -76,7 +77,7 @@ enum Source {
 #[derive(Clone)]
 pub struct ProxyProviderSnapshot {
     pub proxies: ProxySnapshot,
-    pub updated_at: DateTime<FixedOffset>,
+    pub updated_at: OffsetDateTime,
     pub subscription_info: Option<SubscriptionInfo>,
     hash: Option<[u8; 32]>,
 }
@@ -197,7 +198,7 @@ impl ProxyProvider {
             "inline" => (
                 Source::Inline,
                 parser.nodes(name, payload)?,
-                Local::now().fixed_offset(),
+                local_time::now(),
             ),
             "file" | "http" => {
                 let proxies = if payload.is_empty() {
@@ -220,7 +221,7 @@ impl ProxyProvider {
                         parser,
                     }
                 };
-                (source, proxies, zero_time())
+                (source, proxies, local_time::GO_ZERO)
             }
             _ => return Err(format!("unsupport vehicle type: {vehicle}").into()),
         };
@@ -252,7 +253,7 @@ impl ProxyProvider {
             source: Source::Compatible,
             state: RwLock::new(ProxyProviderSnapshot {
                 proxies: group.proxies,
-                updated_at: zero_time(),
+                updated_at: local_time::GO_ZERO,
                 hash: None,
                 subscription_info: None,
             }),
@@ -397,7 +398,7 @@ impl ProxyProvider {
 
     async fn refresh_local(&self) -> Result<bool, String> {
         match &self.source {
-            Source::Inline => self.set_updated_at(Local::now().fixed_offset()),
+            Source::Inline => self.set_updated_at(local_time::now()),
             Source::File { file, parser } => return self.load_file(file, parser, false).await,
             Source::Compatible | Source::Http { .. } => {}
         }
@@ -546,11 +547,11 @@ impl ProxyProvider {
         update: Option<crate::resource::http::Prepared<ProxySnapshot>>,
     ) -> Result<bool, String> {
         let Some(update) = update else {
-            self.set_updated_at(Local::now().fixed_offset());
+            self.set_updated_at(local_time::now());
             return Ok(false);
         };
         update.file.commit()?;
-        self.replace(update.content, update.hash, Local::now().fixed_offset());
+        self.replace(update.content, update.hash, local_time::now());
         Ok(true)
     }
 
@@ -572,7 +573,7 @@ impl ProxyProvider {
         true
     }
 
-    fn set_updated_at(&self, stamp: DateTime<FixedOffset>) {
+    fn set_updated_at(&self, stamp: OffsetDateTime) {
         self.state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -600,14 +601,11 @@ impl ProxyProvider {
         })
         .await
         .map_err(|error| error.to_string())??;
-        let updated_at = if initial {
-            modified
-                .map(DateTime::<Local>::from)
-                .unwrap_or_else(Local::now)
+        let updated_at = if initial && let Some(modified) = modified {
+            local_time::to_local(modified.into())
         } else {
-            Local::now()
-        }
-        .fixed_offset();
+            local_time::now()
+        };
         if initial && proxies.is_err() {
             self.set_updated_at(updated_at);
         }
@@ -620,7 +618,7 @@ impl ProxyProvider {
         }
     }
 
-    fn replace(&self, proxies: ProxySnapshot, hash: [u8; 32], updated_at: DateTime<FixedOffset>) {
+    fn replace(&self, proxies: ProxySnapshot, hash: [u8; 32], updated_at: OffsetDateTime) {
         let mut state = self
             .state
             .write()
@@ -758,12 +756,6 @@ impl ProxyProvider {
         }
         while futures_util::StreamExt::next(&mut pending).await.is_some() {}
     }
-}
-
-fn zero_time() -> DateTime<FixedOffset> {
-    DateTime::from_timestamp(-62_135_596_800, 0)
-        .unwrap_or_default()
-        .fixed_offset()
 }
 
 impl WatchedProvider for ProxyProvider {

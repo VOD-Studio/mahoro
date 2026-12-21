@@ -926,10 +926,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
  "iana-time-zone",
- "js-sys",
  "num-traits",
  "serde",
- "wasm-bindgen",
  "windows-link 0.2.1",
 ]
 
@@ -4180,7 +4178,6 @@ version = "1.19.35"
 dependencies = [
  "axum",
  "base64 0.23.1",
- "chrono",
  "flate2",
  "futures-util",
  "hickory-proto",
@@ -4209,7 +4206,6 @@ version = "1.19.35"
 dependencies = [
  "axum-server",
  "base64 0.23.1",
- "chrono",
  "crabtables",
  "flate2",
  "getrandom 0.4.4",
@@ -4235,6 +4231,7 @@ dependencies = [
  "sha2 0.11.3",
  "system-configuration",
  "tempfile",
+ "time",
  "tokio",
  "tokio-rustls",
  "trycmd",
@@ -4248,7 +4245,6 @@ version = "1.19.35"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
- "chrono",
  "fancy-regex",
  "granit-parser",
  "indexmap 2.15.0",
@@ -4261,6 +4257,7 @@ dependencies = [
  "serde",
  "serde-saphyr",
  "serde_json",
+ "time",
  "tokio",
  "tokio-util",
  "windows-sys 0.101.0",
@@ -4272,7 +4269,6 @@ version = "1.19.35"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
- "chrono",
  "dashmap",
  "fancy-regex",
  "flate2",
@@ -4311,6 +4307,7 @@ dependencies = [
  "sha2 0.11.3",
  "tar",
  "tempfile",
+ "time",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -4379,7 +4376,6 @@ dependencies = [
  "axum-server",
  "base64 0.23.1",
  "bytes",
- "chrono",
  "dashmap",
  "futures-util",
  "getrandom 0.4.4",
@@ -4412,6 +4408,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "socket2",
+ "time",
  "tokio",
  "tokio-openssl",
  "tokio-rustls",
@@ -4576,7 +4573,6 @@ dependencies = [
  "boringtun",
  "bytes",
  "chacha20 0.10.2",
- "chrono",
  "easytier-core",
  "easytier-proto",
  "fancy-regex",
@@ -4620,6 +4616,7 @@ dependencies = [
  "sha2 0.11.3",
  "socket2",
  "tempfile",
+ "time",
  "tokio",
  "tokio-util",
  "tower-service",
@@ -5260,6 +5257,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "num_threads"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cabcc654086861f9e1bc5115258de62ef92c79b20f4615a1b0cc57c4e82027d4"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -7916,7 +7922,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdb87b95ec50ddfa440816d227a17b2ccbdda963a316a727fda0fc4334f7d134"
 dependencies = [
  "deranged",
+ "libc",
  "num-conv",
+ "num_threads",
  "powerfmt",
  "serde_core",
  "time-core",

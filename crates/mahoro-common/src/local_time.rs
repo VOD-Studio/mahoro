@@ -1,9 +1,11 @@
 //! On Android, use the fixed offset Bionic reports at application startup.
 
-use chrono::{DateTime, SecondsFormat, TimeDelta, TimeZone, Utc};
+use std::fmt;
 
-#[cfg(not(target_os = "android"))]
-use chrono::Local;
+use time::{OffsetDateTime, Timestamp, UtcOffset};
+
+/// Go's zero time is always in UTC, including on Android.
+pub const GO_ZERO: OffsetDateTime = time::macros::datetime!(0001-01-01 0:00 UTC);
 
 /// Capture the Android process's local offset before starting work.
 pub fn initialize() {
@@ -13,97 +15,97 @@ pub fn initialize() {
     }
 }
 
-pub fn log_now() -> String {
+pub fn to_local(time: OffsetDateTime) -> OffsetDateTime {
     #[cfg(target_os = "android")]
-    {
-        rfc3339_with_offset(Utc::now(), android_offset(), Fraction::Nanos)
-    }
+    let offset = UtcOffset::from_whole_seconds(android_offset());
     #[cfg(not(target_os = "android"))]
-    {
-        Local::now().to_rfc3339_opts(SecondsFormat::Nanos, true)
-    }
+    let offset = UtcOffset::local_offset_at(time);
+    time.to_offset(offset.unwrap_or(UtcOffset::UTC))
+}
+
+pub fn now() -> OffsetDateTime {
+    to_local(OffsetDateTime::now_utc())
+}
+
+pub fn log_now() -> String {
+    Rfc3339::local(OffsetDateTime::now_utc(), Fraction::Nanos).render()
 }
 
 pub fn rfc3339_now_seconds() -> String {
-    #[cfg(target_os = "android")]
-    {
-        rfc3339_with_offset(Utc::now(), android_offset(), Fraction::None)
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        Local::now().to_rfc3339_opts(SecondsFormat::Secs, false)
-    }
+    Rfc3339::local(OffsetDateTime::now_utc(), Fraction::None).render()
 }
 
 pub fn clock_now() -> String {
-    #[cfg(target_os = "android")]
-    let now = Utc::now() + TimeDelta::seconds(i64::from(android_offset()));
-    #[cfg(not(target_os = "android"))]
-    let now = Local::now();
-    now.format("%H:%M:%S").to_string()
+    let (hour, minute, second) = local_clock(OffsetDateTime::now_utc()).0.to_hms();
+    format!("{hour:02}:{minute:02}:{second:02}")
 }
 
-pub fn system_time_log(time: DateTime<Utc>) -> String {
-    #[cfg(target_os = "android")]
-    {
-        let offset = android_offset();
-        let local = time + TimeDelta::seconds(i64::from(offset));
-        let (sign, hours, minutes) = offset_minutes(offset);
-        format!(
-            "{} {sign}{hours:02}{minutes:02}",
-            local.format("%Y-%m-%d %H:%M:%S")
-        )
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        time.with_timezone(&Local)
-            .format("%Y-%m-%d %H:%M:%S %z")
-            .to_string()
-    }
+pub fn system_time_log(time: Timestamp) -> String {
+    let (local, offset) = local_clock(time.into());
+    let (hour, minute, second) = local.to_hms();
+    let (sign, hours, minutes) = offset_minutes(offset, cfg!(target_os = "android"));
+    format!(
+        "{} {hour:02}:{minute:02}:{second:02} {sign}{hours:02}{minutes:02}",
+        local.date()
+    )
 }
 
-pub fn wire_timestamp<Tz: TimeZone>(time: &DateTime<Tz>) -> Result<String, &'static str> {
+pub fn wire_timestamp(time: &OffsetDateTime) -> Result<String, &'static str> {
+    Ok(wire_stamp(*time)?.render())
+}
+
+fn wire_stamp(time: OffsetDateTime) -> Result<Rfc3339, &'static str> {
     #[cfg(target_os = "android")]
     {
-        // Go's zero time is UTC even when time.Local is a fixed zone.
-        if time.timestamp() == -62_135_596_800 && time.timestamp_subsec_nanos() == 0 {
-            return Ok(time.to_rfc3339_opts(SecondsFormat::Secs, true));
+        if time == GO_ZERO {
+            return Ok(Rfc3339(GO_ZERO, 0, Fraction::None));
         }
-        let offset = android_offset();
-        if offset.unsigned_abs() >= 24 * 60 * 60 {
+        if android_offset().unsigned_abs() >= 24 * 60 * 60 {
             return Err("timezone hour outside of range [0,23]");
         }
-        Ok(rfc3339_with_offset(
-            time.to_utc(),
-            offset,
-            Fraction::Trimmed,
-        ))
+        Ok(Rfc3339::local(time, Fraction::Trimmed))
     }
     #[cfg(not(target_os = "android"))]
     {
-        Ok(time.to_rfc3339_opts(SecondsFormat::AutoSi, true))
+        Ok(Rfc3339(
+            time,
+            time.offset().whole_seconds(),
+            Fraction::AutoSi,
+        ))
     }
 }
 
-#[cfg(target_os = "android")]
-pub fn serialize<Tz: TimeZone, S: serde::Serializer>(
-    time: &DateTime<Tz>,
+pub fn serialize<S: serde::Serializer>(
+    time: &OffsetDateTime,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&wire_timestamp(time).map_err(serde::ser::Error::custom)?)
+    serializer.collect_str(&wire_stamp(*time).map_err(serde::ser::Error::custom)?)
 }
 
 /// Serializes a timestamp originally captured in the process's local timezone.
 pub fn serialize_local<S: serde::Serializer>(
-    time: &DateTime<Utc>,
+    time: &OffsetDateTime,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     #[cfg(target_os = "android")]
     return serialize(time, serializer);
     #[cfg(not(target_os = "android"))]
+    serializer.collect_str(&Rfc3339::local(*time, Fraction::Trimmed))
+}
+
+fn local_clock(time: OffsetDateTime) -> (OffsetDateTime, i32) {
+    #[cfg(target_os = "android")]
     {
-        let offset = time.with_timezone(&Local).offset().local_minus_utc();
-        serializer.serialize_str(&rfc3339_with_offset(*time, offset, Fraction::Trimmed))
+        // Bionic can report offsets outside UtcOffset's range. Logs still use
+        // the actual wall clock; only JSON timestamps reject invalid zones.
+        let offset = android_offset();
+        let local = time.to_offset(UtcOffset::UTC) + time::SignedDuration::seconds(offset.into());
+        (local, offset)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let local = to_local(time);
+        (local, local.offset().whole_seconds())
     }
 }
 
@@ -118,7 +120,7 @@ fn android_offset() -> i32 {
 
     static OFFSET: OnceLock<i32> = OnceLock::new();
     *OFFSET.get_or_init(|| {
-        let now = Utc::now().timestamp() as libc::time_t;
+        let now = Timestamp::now().as_seconds() as libc::time_t;
         let mut local = MaybeUninit::<libc::tm>::uninit();
         // Both pointers refer to valid storage and Bionic initializes local on success.
         let result = unsafe { libc::localtime_r(&now, local.as_mut_ptr()) };
@@ -134,45 +136,114 @@ fn android_offset() -> i32 {
 }
 
 enum Fraction {
-    #[cfg(target_os = "android")]
     None,
-    #[cfg(target_os = "android")]
     Nanos,
+    #[cfg(not(target_os = "android"))]
+    AutoSi,
     Trimmed,
 }
 
-fn rfc3339_with_offset(time: DateTime<Utc>, offset: i32, fraction: Fraction) -> String {
-    use std::fmt::Write;
+struct Rfc3339(OffsetDateTime, i32, Fraction);
 
-    let local = time + TimeDelta::seconds(i64::from(offset));
-    let mut result = local.format("%Y-%m-%dT%H:%M:%S").to_string();
-    let nanos = local.timestamp_subsec_nanos();
-    match fraction {
-        #[cfg(target_os = "android")]
-        Fraction::Nanos => {
-            let _ = write!(result, ".{nanos:09}");
-        }
-        Fraction::Trimmed if nanos != 0 => {
-            result.push('.');
-            result.push_str(format!("{nanos:09}").trim_end_matches('0'));
-        }
-        #[cfg(target_os = "android")]
-        Fraction::None => {}
-        Fraction::Trimmed => {}
+impl Rfc3339 {
+    fn local(time: OffsetDateTime, fraction: Fraction) -> Self {
+        let (local, offset) = local_clock(time);
+        Self(local, offset, fraction)
     }
-    if offset == 0 {
-        result.push('Z');
-    } else {
-        // The local clock includes offset seconds. RFC 3339 prints whole minutes.
-        let (sign, hours, minutes) = offset_minutes(offset);
-        let _ = write!(result, "{sign}{hours:02}:{minutes:02}");
+
+    fn render(&self) -> String {
+        use fmt::Write;
+
+        let mut text = String::with_capacity(35); // YYYY-MM-DDTHH:MM:SS.nnnnnnnnn+HH:MM
+        write!(text, "{self}").expect("writing to a String cannot fail");
+        text
     }
-    result
 }
 
-fn offset_minutes(offset: i32) -> (char, u32, u32) {
-    let minutes = offset / 60;
-    let sign = if minutes < 0 { '-' } else { '+' };
-    let minutes = minutes.unsigned_abs();
+impl fmt::Display for Rfc3339 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(local, offset, fraction) = self;
+        let (hour, minute, second, mut nanos) = local.to_hms_nano();
+        write!(f, "{}T{hour:02}:{minute:02}:{second:02}", local.date())?;
+        match fraction {
+            Fraction::Nanos => write!(f, ".{nanos:09}")?,
+            #[cfg(not(target_os = "android"))]
+            Fraction::AutoSi if nanos != 0 => {
+                // Provider and health timestamps use 3, 6 or 9 fractional digits.
+                if nanos.is_multiple_of(1_000_000) {
+                    write!(f, ".{:03}", nanos / 1_000_000)?;
+                } else if nanos.is_multiple_of(1_000) {
+                    write!(f, ".{:06}", nanos / 1_000)?;
+                } else {
+                    write!(f, ".{nanos:09}")?;
+                }
+            }
+            Fraction::Trimmed if nanos != 0 => {
+                let mut width = 9;
+                while nanos.is_multiple_of(10) {
+                    nanos /= 10;
+                    width -= 1;
+                }
+                write!(f, ".{nanos:0width$}")?;
+            }
+            _ => {}
+        }
+        let android = cfg!(target_os = "android");
+        if *offset == 0 && (android || !matches!(fraction, Fraction::None)) {
+            return f.write_str("Z");
+        }
+        let truncate = android || matches!(fraction, Fraction::Trimmed);
+        let (sign, hours, minutes) = offset_minutes(*offset, truncate);
+        write!(f, "{sign}{hours:02}:{minutes:02}")
+    }
+}
+
+fn offset_minutes(offset: i32, truncate: bool) -> (char, u32, u32) {
+    // Go truncates historical offset seconds; other local stamps round them.
+    let (negative, minutes) = if truncate {
+        let minutes = offset / 60;
+        (minutes < 0, minutes.unsigned_abs())
+    } else {
+        (offset < 0, ((offset.unsigned_abs() + 30) / 60).min(1439))
+    };
+    let sign = if negative { '-' } else { '+' };
     (sign, minutes / 60, minutes % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn go_zero_is_a_utc_string_even_with_a_local_zone() {
+        assert_eq!(wire_timestamp(&GO_ZERO).unwrap(), "0001-01-01T00:00:00Z");
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn wire_stamps_preserve_offset_and_fractional_precision() {
+        let epoch = OffsetDateTime::UNIX_EPOCH.to_offset(UtcOffset::from_hms(-3, -30, 0).unwrap());
+        for (nanos, suffix) in [
+            (0, ""),
+            (120_000_000, ".120"),
+            (120_100_000, ".120100"),
+            (120_100_010, ".120100010"),
+        ] {
+            let time = epoch.replace_nanosecond(nanos).unwrap();
+            let expected = format!("1969-12-31T20:30:00{suffix}-03:30");
+            assert_eq!(wire_timestamp(&time).unwrap(), expected);
+            assert_eq!(
+                serialize(&time, serde_json::value::Serializer).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn local_connection_stamps_trim_only_trailing_zeros() {
+        let time = OffsetDateTime::from_unix_timestamp_nanos(1_230_000).unwrap();
+        let value = serialize_local(&time, serde_json::value::Serializer).unwrap();
+        let suffix = &value.as_str().unwrap()[19..];
+        assert_eq!(suffix.split(['+', '-', 'Z']).next(), Some(".00123"));
+    }
 }

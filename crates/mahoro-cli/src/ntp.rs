@@ -3,11 +3,11 @@
 use std::io;
 use std::time::Duration;
 
-use chrono::{DateTime, TimeDelta, Utc};
 use mahoro_api::RunningConfig;
 use mahoro_common::constant::LogLevel;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_common::ntp;
+use time::Timestamp;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 
 const PACKET_SIZE: usize = 48;
@@ -110,7 +110,7 @@ impl Drop for Service<'_> {
 }
 
 struct Reply {
-    transmitted: DateTime<Utc>,
+    transmitted: Timestamp,
     offset: i64,
 }
 
@@ -140,7 +140,7 @@ async fn exchange(current: &RunningConfig) -> io::Result<Reply> {
         let mut token = [0; 8];
         let random = getrandom::fill(&mut token).is_ok();
         let start = Instant::now();
-        let sent = Utc::now();
+        let sent = Timestamp::now();
         if !random {
             token = encode_time(sent).to_be_bytes();
         }
@@ -155,17 +155,16 @@ async fn exchange(current: &RunningConfig) -> io::Result<Reply> {
                 filled += count;
             }
         }
-        let elapsed = TimeDelta::from_std(start.elapsed()).map_err(io::Error::other)?;
-        let received = sent + elapsed;
+        let received = sent + start.elapsed();
         parse_reply(&packet, sent, received)
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "i/o timeout"))?
 }
 
-fn encode_time(time: DateTime<Utc>) -> u64 {
-    let seconds = (time.timestamp() + NTP_EPOCH) as u64;
-    let nanos = u64::from(time.timestamp_subsec_nanos());
+fn encode_time(time: Timestamp) -> u64 {
+    let seconds = (time.as_seconds() + NTP_EPOCH) as u64;
+    let nanos = u64::from(time.nanosecond());
     let fraction = ((nanos << 32) + 500_000_000) / NANOS_PER_SECOND as u64;
     (seconds << 32) | fraction
 }
@@ -178,8 +177,8 @@ fn decode_time(wire: u64) -> i64 {
 
 fn parse_reply(
     packet: &[u8; PACKET_SIZE],
-    sent: DateTime<Utc>,
-    received: DateTime<Utc>,
+    sent: Timestamp,
+    received: Timestamp,
 ) -> io::Result<Reply> {
     let server_receive = decode_time(u64::from_be_bytes(
         packet[32..40].try_into().map_err(io::Error::other)?,
@@ -192,9 +191,8 @@ fn parse_reply(
     // The two local timestamps are measured independently of the random request token.
     let offset = ((server_receive - client_send) + (server_transmit - client_receive)) / 2;
     let nanos = (server_transmit % NANOS_PER_SECOND) as u32;
-    let transmitted =
-        DateTime::from_timestamp(server_transmit / NANOS_PER_SECOND - NTP_EPOCH, nanos)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid NTP timestamp"))?;
+    let transmitted = Timestamp::new(server_transmit / NANOS_PER_SECOND - NTP_EPOCH, nanos)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid NTP timestamp"))?;
     Ok(Reply {
         transmitted,
         offset,
@@ -232,10 +230,10 @@ fn format_duration(nanos: u64) -> String {
     target_os = "ios"
 ))]
 #[expect(unsafe_code, reason = "settimeofday is the platform system-clock API")]
-fn set_system_time(time: DateTime<Utc>) -> io::Result<()> {
-    let micros = time.timestamp_subsec_nanos().div_ceil(1_000);
+fn set_system_time(time: Timestamp) -> io::Result<()> {
+    let micros = time.nanosecond().div_ceil(1_000);
     let value = libc::timeval {
-        tv_sec: (time.timestamp() + i64::from(micros / 1_000_000)) as libc::time_t,
+        tv_sec: (time.as_seconds() + i64::from(micros / 1_000_000)) as libc::time_t,
         tv_usec: (micros % 1_000_000) as libc::suseconds_t,
     };
     // SAFETY: value is initialized and the obsolete timezone parameter is null.
@@ -249,20 +247,21 @@ fn set_system_time(time: DateTime<Utc>) -> io::Result<()> {
 
 #[cfg(windows)]
 #[expect(unsafe_code, reason = "SetSystemTime is the Windows system-clock API")]
-fn set_system_time(time: DateTime<Utc>) -> io::Result<()> {
-    use chrono::{Datelike, Timelike};
+fn set_system_time(time: Timestamp) -> io::Result<()> {
     use windows_sys::Win32::Foundation::SYSTEMTIME;
     use windows_sys::Win32::System::SystemInformation::SetSystemTime;
 
+    let (year, month, day) = time.to_calendar_date();
+    let (hour, minute, second, millis) = time.as_hms_milli();
     let value = SYSTEMTIME {
-        wYear: time.year() as u16,
-        wMonth: time.month() as u16,
+        wYear: year as u16,
+        wMonth: month as u16,
         wDayOfWeek: 0,
-        wDay: time.day() as u16,
-        wHour: time.hour() as u16,
-        wMinute: time.minute() as u16,
-        wSecond: time.second() as u16,
-        wMilliseconds: time.timestamp_subsec_millis() as u16,
+        wDay: day.into(),
+        wHour: hour.into(),
+        wMinute: minute.into(),
+        wSecond: second.into(),
+        wMilliseconds: millis,
     };
     // SAFETY: value is an initialized UTC system time valid for the duration of the call.
     let result = unsafe { SetSystemTime(&value) };
@@ -280,7 +279,7 @@ fn set_system_time(time: DateTime<Utc>) -> io::Result<()> {
     target_os = "ios",
     windows
 )))]
-fn set_system_time(_: DateTime<Utc>) -> io::Result<()> {
+fn set_system_time(_: Timestamp) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
         "invalid argument",
@@ -290,15 +289,16 @@ fn set_system_time(_: DateTime<Utc>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use time::SignedDuration;
 
     #[test]
     fn clock_offset_accounts_for_both_directions_and_server_processing() {
-        let sent = DateTime::from_timestamp(1_800_000_000, 987_654_321).unwrap();
-        let received = sent + TimeDelta::milliseconds(225);
+        let sent = Timestamp::new(1_800_000_000, 987_654_321).unwrap();
+        let received = sent + Duration::from_millis(225);
         for offset in [-12_345_678_901, 12_345_678_901] {
             let server_receive =
-                sent + TimeDelta::milliseconds(100) + TimeDelta::nanoseconds(offset);
-            let server_transmit = server_receive + TimeDelta::milliseconds(25);
+                sent + Duration::from_millis(100) + SignedDuration::nanoseconds(offset);
+            let server_transmit = server_receive + Duration::from_millis(25);
             let mut packet = [0; PACKET_SIZE];
             packet[32..40].copy_from_slice(&encode_time(server_receive).to_be_bytes());
             packet[40..48].copy_from_slice(&encode_time(server_transmit).to_be_bytes());

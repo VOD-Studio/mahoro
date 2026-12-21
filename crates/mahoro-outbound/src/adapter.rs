@@ -21,7 +21,6 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use hickory_proto::op::Message;
 use history::HistoryQueue;
 use indexmap::IndexMap;
@@ -33,6 +32,7 @@ use mahoro_net::dialer::{Dialer, TcpConnection};
 use mahoro_net::interfaces::scoped_ipv6_socket;
 use mahoro_net::tcp_brutal::BrutalSocket;
 use serde::Serialize;
+use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Maximum delay history entries retained per proxy (matches mihomo's `maxHistory = 10`).
@@ -404,11 +404,8 @@ impl Serialize for ProxyType {
 /// Single recorded latency measurement (`constant.DelayHistory`).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DelayHistory {
-    #[cfg_attr(
-        target_os = "android",
-        serde(serialize_with = "mahoro_common::local_time::serialize")
-    )]
-    pub time: DateTime<Utc>,
+    #[serde(serialize_with = "mahoro_common::local_time::serialize")]
+    pub time: OffsetDateTime,
     pub delay: u16,
 }
 
@@ -454,7 +451,7 @@ impl DelayStore {
     /// Appends a delay measurement (`0` means unreachable / failed).
     pub fn push(&self, delay_ms: u16) {
         self.history.push(|| DelayHistory {
-            time: Utc::now(),
+            time: OffsetDateTime::now_utc(),
             delay: delay_ms,
         });
         #[cfg(feature = "embed")]
@@ -468,7 +465,7 @@ impl DelayStore {
     }
 
     fn record_probe(&self, url: &str, delay: u16, url_delay: u16) {
-        let time = Utc::now();
+        let time = OffsetDateTime::now_utc();
         self.history.push(|| DelayHistory { time, delay });
         let sample = || DelayHistory {
             time,

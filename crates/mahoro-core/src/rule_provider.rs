@@ -4,8 +4,8 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use chrono::{DateTime, FixedOffset, Local};
 use indexmap::IndexMap;
+use mahoro_common::local_time;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_outbound::provider::{ProviderType, VehicleType};
@@ -16,6 +16,7 @@ use mahoro_rules::provider::ProviderRules;
 use mahoro_rules::rule::RuleMatchHelper;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
 use tokio::sync::watch;
 
 use crate::geo_rules::GeoRuleLists;
@@ -56,7 +57,7 @@ enum Source {
 struct ProviderState {
     rules: Arc<ProviderRules>,
     hash: Option<[u8; 32]>,
-    updated_at: DateTime<FixedOffset>,
+    updated_at: OffsetDateTime,
 }
 
 #[derive(Serialize)]
@@ -69,11 +70,8 @@ pub struct RuleProviderInfo {
     #[serde(rename = "type")]
     pub provider_type: &'static str,
     pub vehicle_type: &'static str,
-    #[cfg_attr(
-        target_os = "android",
-        serde(serialize_with = "mahoro_common::local_time::serialize")
-    )]
-    pub updated_at: DateTime<FixedOffset>,
+    #[serde(serialize_with = "local_time::serialize")]
+    pub updated_at: OffsetDateTime,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub payload: Vec<String>,
 }
@@ -119,11 +117,9 @@ impl RuleProvider {
         let rules =
             ProviderRules::from_payload(&payload, behavior).map_err(|error| error.to_string())?;
         let updated_at = if matches!(source, Source::Inline) {
-            Local::now().fixed_offset()
+            local_time::now()
         } else {
-            DateTime::from_timestamp(-62_135_596_800, 0)
-                .unwrap_or_default()
-                .fixed_offset()
+            local_time::GO_ZERO
         };
         Ok(Self {
             name: name.to_owned(),
@@ -369,7 +365,7 @@ impl RuleProvider {
         self.state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .updated_at = Local::now().fixed_offset();
+            .updated_at = local_time::now();
     }
 
     async fn fetch(&self, http: &HttpResource, tunnel: &Arc<Tunnel>) -> Result<bool, String> {
@@ -401,7 +397,7 @@ impl RuleProvider {
         rules: ProviderRules,
         hash: [u8; 32],
         staged: Option<crate::resource::StagedFile>,
-        modified: Option<DateTime<FixedOffset>>,
+        modified: Option<OffsetDateTime>,
     ) -> Result<(), String> {
         let rules = if let Some(geo) = &self.geo {
             let rules = geo.prepare_provider(&self.name, rules, true).await?;
@@ -421,7 +417,7 @@ impl RuleProvider {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = ProviderState {
             rules: Arc::new(rules),
             hash: Some(hash),
-            updated_at: modified.unwrap_or_else(|| Local::now().fixed_offset()),
+            updated_at: modified.unwrap_or_else(local_time::now),
         };
         let updates = self
             .updates
@@ -478,14 +474,11 @@ impl RuleProvider {
         })
         .await
         .map_err(|error| error.to_string())??;
-        let updated_at = if initial {
-            modified
-                .map(DateTime::<Local>::from)
-                .unwrap_or_else(Local::now)
+        let updated_at = if initial && let Some(modified) = modified {
+            local_time::to_local(modified.into())
         } else {
-            Local::now()
-        }
-        .fixed_offset();
+            local_time::now()
+        };
         if let Some(rules) = rules {
             self.publish(rules, hash, staged, Some(updated_at)).await?;
             Ok(true)

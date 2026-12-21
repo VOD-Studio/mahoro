@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{DateTime, FixedOffset, Local, Utc};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::{Body, Buf, Bytes, Incoming};
 use hyper::client::conn::http1;
@@ -26,6 +25,7 @@ use mahoro_tls::client::TlsClient;
 use md5::{Digest, Md5};
 use percent_encoding::percent_decode_str;
 use sha2::Sha256;
+use time::{OffsetDateTime, Timestamp};
 use tokio::sync::mpsc;
 use url::{Origin, Url};
 
@@ -309,19 +309,15 @@ impl HttpResource {
 
     pub(crate) fn initial_refresh_delay(
         &self,
-        updated_at: Option<DateTime<FixedOffset>>,
+        updated_at: Option<OffsetDateTime>,
     ) -> Option<(Duration, bool)> {
         let delay = self.next_refresh_delay()?;
         // 后台初始化已尝试过一次的缺失或过期缓存，直接进入退避，不能立即再拉。
         if cfg!(feature = "embed") && self.refresh_attempts.load(Ordering::Relaxed) != 0 {
             return Some((delay, false));
         }
-        let elapsed = updated_at.map(|updated_at| {
-            Local::now()
-                .signed_duration_since(updated_at)
-                .to_std()
-                .unwrap_or_default()
-        });
+        let elapsed = updated_at
+            .map(|stamp| Duration::try_from(OffsetDateTime::now_utc() - stamp).unwrap_or_default());
         let remaining = elapsed.map_or(
             if cfg!(feature = "embed") {
                 delay
@@ -466,7 +462,7 @@ impl HttpResource {
                 let value = EtagWithHash {
                     hash: new_hash,
                     etag,
-                    updated_unix_secs: Utc::now().timestamp().max(0) as u64,
+                    updated_unix_secs: Timestamp::now().as_seconds().max(0) as u64,
                 };
                 if let Err(error) = cache.set_etag_with_hash(&source_url, &value) {
                     eprintln!(
@@ -609,7 +605,7 @@ pub(crate) async fn fetch_cached_mitm_asset(
             {
                 let mut hash = [0u8; 32];
                 hash.copy_from_slice(&Sha256::digest(&bytes));
-                let now = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
+                let now = u64::try_from(Timestamp::now().as_seconds()).unwrap_or(0);
                 let _ = c.set_etag_with_hash(
                     source_url,
                     &EtagWithHash {

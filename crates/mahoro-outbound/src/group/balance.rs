@@ -4,10 +4,10 @@ use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use chrono::Utc;
 use mahoro_common::lru::ExpiringLru;
 use mahoro_common::metadata::Metadata;
 use publicsuffix::{List, Psl};
+use time::Timestamp;
 
 use crate::adapter::ProxyAdapter;
 
@@ -135,7 +135,8 @@ impl Balance {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let cached = cache.get(&key).copied();
                 let candidate = || {
-                    let nanos = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+                    let nanos =
+                        i64::try_from(Timestamp::now().as_nanoseconds()).unwrap_or_default();
                     jump_hash(key.wrapping_add(nanos as u64), count)
                 };
                 let first = cached
@@ -261,7 +262,7 @@ mod tests {
         ];
         let metadata = Metadata::default();
         let key = balance.hash(&metadata, true);
-        let old_expiry = Utc::now().timestamp() + 300;
+        let old_expiry = Timestamp::now().as_seconds() + 300;
         cache.lock().unwrap().insert_with_expiry(key, 1, old_expiry);
         assert_eq!(balance.pick(&members, &metadata, "", true), 1);
         assert_eq!(
@@ -272,7 +273,7 @@ mod tests {
         cache
             .lock()
             .unwrap()
-            .insert_with_expiry(key, 1, Utc::now().timestamp());
+            .insert_with_expiry(key, 1, Timestamp::now().as_seconds());
         let selected = balance.pick(&members, &metadata, "", true);
         let mut entries = cache.lock().unwrap();
         let (index, expiry) = entries.get_with_expiry(&key).unwrap();

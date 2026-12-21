@@ -295,8 +295,11 @@ fn print_version(compatible: bool) {
     let build_time = env!("MAHORO_BUILD_EPOCH")
         .parse::<i64>()
         .ok()
-        .and_then(|epoch| chrono::DateTime::from_timestamp(epoch, 0))
-        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .and_then(|epoch| time::Timestamp::from_seconds(epoch).ok())
+        .and_then(|time| {
+            time.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
         .unwrap_or_default();
     println!(
         "{brand} {} {} {} with {} {build_time}",

@@ -43,7 +43,6 @@ mahoro-core.workspace = true
 mahoro-outbound.workspace = true
 axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
 base64.workspace = true
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 getrandom = "0.4"
 ipnet = "2"
 mahoro-api = { path = "../mahoro-api" }
@@ -54,6 +53,7 @@ mahoro-inbound = { path = "../mahoro-inbound" }
 mahoro-net.workspace = true
 mahoro-rules.workspace = true
 serde_json = "1"
+time = { workspace = true, features = ["formatting"] }
 tokio = { version = "1", features = ["net", "rt-multi-thread", "signal", "macros", "sync", "time", "process"] }
 tokio-rustls = { version = "0.26", default-features = false }
 

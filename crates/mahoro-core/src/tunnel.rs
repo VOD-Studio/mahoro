@@ -51,6 +51,7 @@ use mahoro_rules::rule::{
 };
 use mahoro_transport::tlsmirror::enrollment;
 use serde::Serialize;
+use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, watch};
@@ -80,10 +81,10 @@ fn set_hosts_destination(metadata: &mut Metadata, destination: HostValue) {
     };
 }
 
-fn rule_time(timestamp: u64) -> chrono::DateTime<chrono::Local> {
-    chrono::DateTime::from_timestamp(timestamp as i64, 0)
-        .unwrap_or_default()
-        .with_timezone(&chrono::Local)
+fn rule_time(timestamp: u64) -> OffsetDateTime {
+    let time =
+        OffsetDateTime::from_unix_timestamp(timestamp as i64).unwrap_or(OffsetDateTime::UNIX_EPOCH);
+    mahoro_common::local_time::to_local(time)
 }
 
 // Aligned to 4 × Shadowsocks AEAD max chunk (0x3fff = 16,383 bytes) to avoid tiny tail chunks.
@@ -113,8 +114,10 @@ pub struct RuleInfo {
     pub index: usize,
     pub disabled: bool,
     pub size: i64,
-    pub hit_at: chrono::DateTime<chrono::Local>,
-    pub miss_at: chrono::DateTime<chrono::Local>,
+    #[serde(serialize_with = "mahoro_common::local_time::serialize")]
+    pub hit_at: OffsetDateTime,
+    #[serde(serialize_with = "mahoro_common::local_time::serialize")]
+    pub miss_at: OffsetDateTime,
     #[serde(rename = "hitCount")]
     pub hit_count: u64,
     #[serde(rename = "missCount")]

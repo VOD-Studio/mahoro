@@ -33,7 +33,6 @@ blake2 = { workspace = true, optional = true }
 boringtun-awg = { package = "boringtun", path = "../../vendor/wiresock-boringtun", default-features = false, optional = true }
 bytes = "1"
 chacha20 = { workspace = true, optional = true }
-chrono = { version = "0.4", features = ["serde"] }
 # Keep both crates at Mihomo's EasyTier revision, with the local DNS and protoc patches.
 easytier-core = { path = "../../vendor/easytier-core", default-features = false, features = ["aes-gcm", "extended-services", "proxy-smoltcp-stack", "tcp-hole-punch"], optional = true }
 easytier-proto = { path = "../../vendor/easytier-proto", default-features = false, optional = true }
@@ -68,6 +67,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", optional = true }
 sha2 = "0.11"
 socket2.workspace = true
+time.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util = "0.7"
 tower-service = "0.3"

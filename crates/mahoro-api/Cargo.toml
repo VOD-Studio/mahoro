@@ -21,7 +21,6 @@ android-cmfa = []
 
 axum = { version = "0.8", features = ["ws"] }
 base64.workspace = true
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures-util = "0.3"
 hickory-proto.workspace = true
 mahoro-common.workspace = true

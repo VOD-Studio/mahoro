@@ -38,8 +38,8 @@ async fn handshake<IO: AsyncRead + AsyncWrite + Unpin>(
 ) -> io::Result<EchStream<IO>> {
     let mut ssl = openssl::ssl::Ssl::new(&context).map_err(io::Error::other)?;
     if mahoro_common::ntp::offset() != 0 {
-        let time = chrono::DateTime::<chrono::Utc>::from(mahoro_common::ntp::now());
-        ssl.param_mut().set_time(time.timestamp() as _);
+        let time = time::Timestamp::from(mahoro_common::ntp::now());
+        ssl.param_mut().set_time(time.as_seconds() as _);
     }
     let mut stream = EchStream::new(ssl, transport).map_err(io::Error::other)?;
     Pin::new(&mut stream)

@@ -33,7 +33,6 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 md-5 = "0.11"
-chrono = { version = "0.4", features = ["serde"] }
 indexmap = { version = "2", features = ["serde"] }
 mahoro-kcptun.workspace = true
 lru.workspace = true
@@ -60,6 +59,7 @@ sevenz-rust2 = { version = "=0.29.0", default-features = false, features = ["aes
 sha2 = "0.11"
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
+time.workspace = true
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 uuid = { version = "1.29", features = ["v4", "serde"] }

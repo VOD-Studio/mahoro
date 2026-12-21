@@ -7,12 +7,12 @@ use mahoro_common::atomic::{AtomicI64, AtomicU64};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use mahoro_common::metadata::Metadata;
 #[cfg(feature = "embed")]
 use mahoro_common::observer::ObserverSlot;
 use serde::Serialize;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// Point-in-time JSON snapshot of a single tracked connection (`tunnel/statistic.TrackerInfo`).
@@ -23,7 +23,7 @@ pub struct TrackerInfo {
     pub upload: i64,
     pub download: i64,
     #[serde(serialize_with = "mahoro_common::local_time::serialize_local")]
-    pub start: DateTime<Utc>,
+    pub start: OffsetDateTime,
     pub chains: Vec<String>,
     #[serde(rename = "providerChains")]
     pub provider_chains: Vec<String>,
@@ -72,7 +72,7 @@ pub struct DialFailure<'a> {
     pub rule: &'a str,
     pub rule_payload: &'a str,
     pub error: &'a std::io::Error,
-    pub start: DateTime<Utc>,
+    pub start: OffsetDateTime,
     matched: &'a crate::tunnel::MatchOutcome,
 }
 
@@ -92,7 +92,7 @@ type CloseCallback = Box<dyn Fn() + Send + Sync>;
 pub struct ConnectionTracker {
     id: Uuid,
     metadata: Metadata,
-    start: DateTime<Utc>,
+    start: OffsetDateTime,
     chains: Vec<String>,
     provider_chains: Vec<String>,
     rule: String,
@@ -309,7 +309,7 @@ impl ConnectionManager {
                 rule: &matched.rule_name,
                 rule_payload: &matched.rule_payload,
                 error,
-                start: Utc::now(),
+                start: OffsetDateTime::now_utc(),
                 matched,
             });
         });
@@ -333,7 +333,7 @@ impl ConnectionManager {
         let tracker = Arc::new(ConnectionTracker {
             id,
             metadata: params.metadata,
-            start: Utc::now(),
+            start: OffsetDateTime::now_utc(),
             chains: params.chains,
             provider_chains: params.provider_chains,
             rule: params.rule,
