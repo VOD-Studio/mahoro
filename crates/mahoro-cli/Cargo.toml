@@ -52,6 +52,7 @@ mahoro-dns.workspace = true
 mahoro-inbound = { path = "../mahoro-inbound" }
 mahoro-net.workspace = true
 mahoro-rules.workspace = true
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 time = { workspace = true, features = ["formatting"] }
 tokio = { version = "1", features = ["net", "rt-multi-thread", "signal", "macros", "sync", "time", "process"] }
@@ -75,7 +76,6 @@ libloading = "0.9.1"
 
 [dev-dependencies]
 flate2 = "1"
-serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 snapbox = { version = "1.2.2", features = ["cmd", "dir"] }
 tempfile = "3"

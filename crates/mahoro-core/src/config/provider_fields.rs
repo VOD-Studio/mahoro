@@ -223,7 +223,7 @@ impl Field {
     }
 }
 
-fn proxy(fields: &StructureDecoder<'_>) -> Result<(), String> {
+pub(super) fn proxy(fields: &StructureDecoder<'_>) -> Result<(), String> {
     structure(fields, "", PROXY, &["type"])?;
     if let Some(DynValue::Map(options)) = fields.get("health-check") {
         let health = StructureDecoder::new_weak(options);
@@ -245,19 +245,21 @@ pub(super) fn proxies(raw: &RawConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
+pub(super) fn rule(fields: &StructureDecoder<'_>) -> Result<(), String> {
+    structure(fields, "", RULE, &["behavior", "type"])?;
+    let behavior = decode_text(fields, "behavior", "behavior")?;
+    RuleBehavior::parse(&behavior).map_err(|_| format!("unsupported behavior type: {behavior}"))?;
+    let format = decode_text(fields, "format", "format")?;
+    RuleFormat::parse(&format).map_err(|_| format!("unsupported format type: {format}"))?;
+    match decode_text(fields, "type", "type")?.as_str() {
+        "file" | "http" | "inline" => Ok(()),
+        vehicle => Err(format!("unsupported vehicle type: {vehicle}")),
+    }
+}
+
 pub(super) fn rules(raw: &RawConfig) -> Result<(), String> {
     for options in raw.rule_providers.values() {
-        let fields = StructureDecoder::new_weak(options);
-        structure(&fields, "", RULE, &["behavior", "type"])?;
-        let behavior = decode_text(&fields, "behavior", "behavior")?;
-        RuleBehavior::parse(&behavior)
-            .map_err(|_| format!("unsupported behavior type: {behavior}"))?;
-        let format = decode_text(&fields, "format", "format")?;
-        RuleFormat::parse(&format).map_err(|_| format!("unsupported format type: {format}"))?;
-        match decode_text(&fields, "type", "type")?.as_str() {
-            "file" | "http" | "inline" => {}
-            vehicle => return Err(format!("unsupported vehicle type: {vehicle}")),
-        }
+        rule(&StructureDecoder::new_weak(options))?;
     }
     Ok(())
 }

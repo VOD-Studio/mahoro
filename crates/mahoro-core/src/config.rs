@@ -371,6 +371,26 @@ impl Default for RawConfig {
 }
 
 impl RawConfig {
+    /// Normalize proxy options and check provider declarations for offline diagnostics.
+    /// Report each failure in source order within its section, without loading any profiles.
+    pub fn prepare_static_options(&mut self, mut invalid: impl FnMut(&'static str, usize, &str)) {
+        for (index, proxy) in self.proxies.iter_mut().enumerate() {
+            if let Err(error) = proxy_fields::prepare(proxy) {
+                invalid("proxies", index, &error);
+            }
+        }
+        for (index, options) in self.proxy_providers.values().enumerate() {
+            if let Err(error) = provider_fields::proxy(&StructureDecoder::new_weak(options)) {
+                invalid("proxy-providers", index, &error);
+            }
+        }
+        for (index, options) in self.rule_providers.values().enumerate() {
+            if let Err(error) = provider_fields::rule(&StructureDecoder::new_weak(options)) {
+                invalid("rule-providers", index, &error);
+            }
+        }
+    }
+
     /// Validates configured hosts without constructing proxy adapters or opening listeners.
     pub fn validate_hosts(&self, warn: impl FnMut(String)) -> Result<(), String> {
         if self.hosts.is_empty() {
