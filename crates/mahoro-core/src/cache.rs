@@ -36,6 +36,8 @@ pub const SCRIPT_STORE_VALUE_SIZE_LIMIT: usize = 256 * 1024;
 /// Maximum total byte budget across all entries in `script_store` (16 MiB).
 pub const SCRIPT_STORE_TOTAL_SIZE_LIMIT: usize = 16 * 1024 * 1024;
 
+pub mod ledger;
+
 const TABLE_SELECTED: TableDefinition<&str, &str> = TableDefinition::new("selected");
 const TABLE_FAKEIP_HOST: TableDefinition<&str, &[u8]> = TableDefinition::new("fakeip_host");
 const TABLE_FAKEIP_IP: TableDefinition<&[u8], &str> = TableDefinition::new("fakeip_ip");

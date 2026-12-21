@@ -104,6 +104,7 @@ pub struct ConnectionTracker {
     opened_or_removed: AtomicBool,
     closed: AtomicBool,
     on_close: RwLock<Option<CloseCallback>>,
+    ledger: Option<Box<crate::cache::ledger::Recorder>>,
     manager: Arc<ConnectionManager>,
 }
 
@@ -186,6 +187,9 @@ impl ConnectionTracker {
         self.upload_total.fetch_add(bytes, Ordering::Relaxed);
         if self.push_to_manager {
             self.manager.push_uploaded(bytes);
+            if let Some(recorder) = &self.ledger {
+                recorder.upload(bytes);
+            }
         }
     }
 
@@ -200,6 +204,9 @@ impl ConnectionTracker {
                 mahoro_common::notes::mark("first-reply", "received");
             }
             self.manager.push_downloaded(bytes);
+            if let Some(recorder) = &self.ledger {
+                recorder.download(bytes);
+            }
         }
     }
 
@@ -267,6 +274,7 @@ pub struct ConnectionManager {
     upload_total: AtomicI64,
     download_total: AtomicI64,
     memory: AtomicU64,
+    ledger: arc_swap::ArcSwapOption<crate::cache::ledger::Ledger>,
 }
 
 impl std::fmt::Debug for ConnectionManager {
@@ -327,8 +335,34 @@ impl ConnectionManager {
         });
     }
 
+    pub fn ledger(&self) -> Option<Arc<crate::cache::ledger::Ledger>> {
+        self.ledger.load_full()
+    }
+
+    pub fn set_ledger(&self, ledger: Option<Arc<crate::cache::ledger::Ledger>>) {
+        self.ledger.store(ledger);
+    }
+
     /// Creates, registers, and returns a new [`ConnectionTracker`].
     pub fn track(self: &Arc<Self>, params: NewTrackerParams) -> Arc<ConnectionTracker> {
+        self.track_via(params, |_| None)
+    }
+
+    pub(crate) fn track_via(
+        self: &Arc<Self>,
+        params: NewTrackerParams,
+        leaf: impl FnOnce(&NewTrackerParams) -> Option<Arc<dyn mahoro_outbound::adapter::ProxyAdapter>>,
+    ) -> Arc<ConnectionTracker> {
+        let ledger = if params.push_to_manager {
+            self.ledger.load().as_ref().and_then(|ledger| {
+                let adapter = leaf(&params);
+                ledger
+                    .record(&params, adapter.as_ref().and_then(|a| a.dialer_proxy()))
+                    .map(Box::new)
+            })
+        } else {
+            None
+        };
         let id = Uuid::new_v4();
         if params.push_to_manager {
             mahoro_common::notes::tracker(|| id.to_string());
@@ -358,6 +392,7 @@ impl ConnectionManager {
             opened_or_removed: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             on_close: RwLock::new(None),
+            ledger,
             manager: Arc::clone(self),
         });
         self.connections.insert(id, Arc::clone(&tracker));
