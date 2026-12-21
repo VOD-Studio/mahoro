@@ -175,6 +175,48 @@ binaries. `--quick --expiry --modes headless --workloads udp` checks the actual
 enables a Controller after measurement to check totals and cancel UDP flows.
 Pooled splice pipes and allocator retention after draining are not live flows.
 
+`python3 -B tests/parity/controller-tracking.py --build "$CANDIDATE"`
+exercises both Controller transitions and rejected reloads. With no bound
+HTTP, TLS, Unix or pipe Controller and no per-flow diagnostics, logbook or
+ledger, the daemon admits compact flows. Embedded engines remain detailed.
+The admission choice stays with the flow. A later Controller sees old
+detailed flows and new ones, not invented records for earlier compact
+flows; totals and close-all still include both. A Controller `PUT` does
+not by itself replace actual Controller transports.
+
+To isolate per-tracker costs from sockets and tasks, build
+`cargo build -p mahoro-core --release --features embed --example observer_memory`.
+Run `python3 -B tests/parity/benchmark-observer-memory.py --json-out observer.json`
+with a separate `--allocations` pass. Repeat with
+`--no-default-features --features embed,low-memory`. This compares no
+observer, callbacks and a retained snapshot with equal metadata; it is
+not an end-to-end relay measurement.
+
+### Live memory results: Linux x86-64, glibc 2.44, Ryzen 7 5800
+
+[Live flows](../docs/benchmarks/sessions-live.csv) compare release `08c3148`
+and `e6c51f72f9`, 64/256/1,024 verified associations. The instrumented pass
+reports the slope of glibc usable bytes, **not RSS**. TCP fell from 32,979
+to 15,404 B/flow headless and 32,980 to 16,379 with an idle Controller.
+UDP fell from 41,477 to 16,986 and 41,478 to 17,927 respectively. Low-memory
+headless TCP fell from 32,915 to 8,237 B. The large shared saving comes from
+keeping forwarding and resolver futures out of idle tasks; compact admissions
+save a further ~950 B and nine setup allocations per flow. Polling still
+allocates complete snapshots. CSV latency columns refer to the last growth
+step. Poll totals cover three requests at each level. Residual process memory
+is measured 500 ms after a second complete drain: sockets are gone, but map
+capacity, warmed pools and allocator pages can remain. It excludes kernel
+socket/pipe buffers. Separate expiry passes re-opened the same client ports
+after 60.005 s in both profiles.
+
+[Embedded breakdown](../docs/benchmarks/sessions-observer.csv): 128/512/2,048
+trackers, identical worker and metadata, same revisions except the baseline
+tree includes the isolated `-t` change, which this worker does not call.
+Default mixed trackers in the snapshot run cost 806 B bare, 905 with labels,
+959 with rules, 1,201 with chains. A live snapshot adds ~1,052 B per tracker.
+Keeping details out of compact trackers costs **one extra allocation** per
+embedded tracker (about 10 B net), not a saving for embedded observers.
+
 ## Config validation (Linux, glibc and cc)
 
 ```sh
