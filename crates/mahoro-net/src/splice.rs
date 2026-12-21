@@ -1,5 +1,6 @@
 //! Zero-copy Linux/Android TCP-to-TCP bidirectional relay backed by `splice(2)`.
 
+use std::future::poll_fn;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Mutex;
@@ -8,8 +9,8 @@ use tokio::io::Interest;
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
-/// Maximum bytes spliced per syscall (256 KiB).
-const SPLICE_CHUNK: usize = 256 * 1024;
+/// Two full TCP segmentation batches, without reserving a large pipe per direction.
+const SPLICE_CHUNK: usize = 128 * 1024;
 /// Maximum cached idle pipes kept to amortize `pipe2`/`F_SETPIPE_SZ`/`close`.
 const MAX_POOLED_PIPES: usize = 16;
 
@@ -131,45 +132,40 @@ where
                 on_bytes(n);
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                dst.writable().await?;
+                poll_fn(|cx| dst.poll_write_ready(cx)).await?;
             }
             Err(e) => return Err(e),
         }
     }
 
-    // Wait lazily for the first readable event before borrowing a pipe, so idle or
-    // unidirectional connections do not hold unused pipe descriptors.
-    src.readable().await?;
+    // Each socket has a single reader and a single writer. Use Tokio's
+    // per-direction waker instead of queueing a new waiter on each stall.
+    // Idle directions don't borrow a pipe until their first readable event.
+    poll_fn(|cx| src.poll_read_ready(cx)).await?;
     let pipe = Pipe::acquire()?;
     let pipe_rd = pipe.read.as_raw_fd();
     let pipe_wr = pipe.write.as_raw_fd();
     let src_fd = src.as_raw_fd();
     let dst_fd = dst.as_raw_fd();
-    let mut buffered = 0usize;
-
     loop {
-        if buffered == 0 {
-            match src.try_io(Interest::READABLE, || {
-                splice_fd(src_fd, pipe_wr, SPLICE_CHUNK)
-            }) {
-                Ok(0) => {
-                    shutdown_write(dst);
-                    pipe.release_empty();
-                    return Ok(());
-                }
-                Ok(n) => {
-                    buffered = n;
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    src.readable().await?;
-                    continue;
-                }
-                Err(e) => {
-                    pipe.release_empty();
-                    return Err(e);
-                }
+        let mut buffered = match src.try_io(Interest::READABLE, || {
+            splice_fd(src_fd, pipe_wr, SPLICE_CHUNK)
+        }) {
+            Ok(0) => {
+                shutdown_write(dst);
+                pipe.release_empty();
+                return Ok(());
             }
-        }
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                poll_fn(|cx| src.poll_read_ready(cx)).await?;
+                continue;
+            }
+            Err(e) => {
+                pipe.release_empty();
+                return Err(e);
+            }
+        };
 
         while buffered > 0 {
             match dst.try_io(Interest::WRITABLE, || splice_fd(pipe_rd, dst_fd, buffered)) {
@@ -185,14 +181,9 @@ where
                     on_bytes(n);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    dst.writable().await?;
+                    poll_fn(|cx| dst.poll_write_ready(cx)).await?;
                 }
-                Err(e) => {
-                    if buffered == 0 {
-                        pipe.release_empty();
-                    }
-                    return Err(e);
-                }
+                Err(e) => return Err(e),
             }
         }
     }

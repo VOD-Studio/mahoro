@@ -1910,31 +1910,25 @@ impl Tunnel {
             (inbound.as_tcp(), outbound.as_ref().tcp_splice_target())
         {
             use mahoro_outbound::adapter::TcpSpliceTarget;
-            return match target {
-                TcpSpliceTarget::Raw(out_tcp) => {
-                    mahoro_net::splice::splice_bidirectional(
-                        in_tcp,
-                        out_tcp,
-                        &relay_prefix,
-                        |n| tracker.record_upload(n as i64),
-                        |n| tracker.record_download(n as i64),
-                        &cancel,
-                    )
-                    .await
-                }
-                TcpSpliceTarget::VlessResponseHeader(out_tcp) => {
-                    mahoro_net::splice::splice_bidirectional_with_download_prelude(
-                        in_tcp,
-                        out_tcp,
-                        &relay_prefix,
-                        mahoro_transport::vless::consume_tcp_response_header(out_tcp),
-                        |n| tracker.record_upload(n as i64),
-                        |n| tracker.record_download(n as i64),
-                        &cancel,
-                    )
-                    .await
-                }
+            let (out_tcp, strip_header) = match target {
+                TcpSpliceTarget::Raw(tcp) => (tcp, false),
+                TcpSpliceTarget::VlessResponseHeader(tcp) => (tcp, true),
             };
+            return mahoro_net::splice::splice_bidirectional_with_download_prelude(
+                in_tcp,
+                out_tcp,
+                &relay_prefix,
+                async {
+                    if strip_header {
+                        mahoro_transport::vless::consume_tcp_response_header(out_tcp).await?;
+                    }
+                    Ok(())
+                },
+                |n| tracker.record_upload(n as i64),
+                |n| tracker.record_download(n as i64),
+                &cancel,
+            )
+            .await;
         }
 
         relay_bidirectional(inbound, outbound, relay_prefix, &tracker, &cancel).await
