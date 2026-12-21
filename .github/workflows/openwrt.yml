@@ -1,0 +1,64 @@
+name: OpenWrt packages
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ['openwrt/**', '.github/workflows/openwrt.yml']
+  push:
+    branches: [main]
+    paths: ['openwrt/**', '.github/workflows/openwrt.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    # Needs unprivileged user namespaces and a kernel with nftables NAT.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Fetch pinned inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p inputs
+          gh release download v1.19.34 --repo VOD-Studio/mahoro \
+            -p 'mahoro-linux-*musl*.tar.gz' -D inputs
+          cd inputs
+          curl -fsSLo apk-tools.apk https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/apk-tools-static-3.0.13-r0.apk
+          echo '69bed81c8fb0912e5fd0e069804d148dfcca6f00cc004b50c87cf68246a7461f  apk-tools.apk' | sha256sum -c -
+          tar -xzf apk-tools.apk sbin/apk.static
+          for release in 24.10.8 25.12.6; do
+            curl -fsSLO "https://downloads.openwrt.org/releases/$release/targets/x86/64/openwrt-$release-x86-64-rootfs.tar.gz"
+          done
+          npm install --ignore-scripts --no-audit --no-fund --prefix . playwright-core@1.55.0
+      - name: Package all targets and test isolated x86-64 routers
+        run: |
+          export APK="$PWD/inputs/sbin/apk.static" NODE_PATH="$PWD/inputs/node_modules"
+          export CHROMIUM="$(command -v google-chrome)"
+          for arch in x86_64 aarch64_generic arm_cortex-a7_neon-vfpv4 riscv64_generic; do
+            for format in ipk apk; do
+              python openwrt/build.py --cache inputs --arch "$arch" --format "$format" --output "packages/$arch"
+            done
+            (cd "packages/$arch" && sha256sum *.ipk *.apk > SHA256SUMS.txt)
+          done
+          mkdir -p inputs/test
+          cp packages/x86_64/* inputs/test/
+          for format in ipk apk; do
+            python openwrt/build.py --cache inputs --arch x86_64 --format "$format" --output inputs/test --revision 2
+          done
+          for release in 24.10.8 25.12.6; do
+            python openwrt/tests/lifecycle.py --cache inputs --release "$release" --packages inputs/test
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mahoro-openwrt-${{ github.sha }}
+          path: packages/
+          if-no-files-found: error
+          retention-days: 30

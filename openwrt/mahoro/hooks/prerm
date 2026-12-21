@@ -1,0 +1,5 @@
+#!/bin/sh
+[ -z "$IPKG_INSTROOT" ] && [ "$PKG_UPGRADE" != 1 ] || exit 0
+/etc/init.d/mahoro stop || exit 1
+/etc/init.d/mahoro disable
+rm -rf /var/run/mahoro

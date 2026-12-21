@@ -1,0 +1,7 @@
+{
+	"luci-app-mahoro": {
+		"description": "View Mahoro service health and manage selected LAN clients",
+		"read": { "ubus": { "mahoro": [ "status" ] } },
+		"write": { "ubus": { "mahoro": [ "validate", "apply" ] } }
+	}
+}

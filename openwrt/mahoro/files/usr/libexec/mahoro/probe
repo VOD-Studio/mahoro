@@ -1,0 +1,8 @@
+#!/bin/sh
+# Keep the bearer token out of argv, procd state, the log and rpcd responses.
+# printf is ash's builtin; nc receives the request only over stdin.
+secret=$(jsonfilter -i "/var/run/mahoro/$1/config.json" -e '@.secret') || exit 1
+{
+	printf 'GET /version HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n'
+	printf 'Authorization: Bearer %s\r\n\r\n' "$secret"
+} | nc 127.0.0.1 19090 2>/dev/null | grep -q '"version":"mahoro-'

@@ -1,0 +1,10 @@
+#!/bin/sh
+[ -z "$IPKG_INSTROOT" ] || exit 0
+# Never stop a live instance from a package pre-upgrade hook. Validate the new
+# payload first; reload keeps or restores the previous generation on failure.
+if [ -e /var/run/mahoro/active ]; then
+	exec /etc/init.d/mahoro reload
+fi
+if [ "$PKG_UPGRADE" != 1 ] && [ -z "$2" ]; then
+	/etc/init.d/mahoro enable
+fi

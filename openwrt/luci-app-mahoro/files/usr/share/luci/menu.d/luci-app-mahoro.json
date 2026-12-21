@@ -1,0 +1,8 @@
+{
+	"admin/services/mahoro": {
+		"title": "Mahoro",
+		"order": 70,
+		"action": { "type": "view", "path": "mahoro" },
+		"depends": { "acl": [ "luci-app-mahoro" ] }
+	}
+}

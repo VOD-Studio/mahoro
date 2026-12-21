@@ -1,0 +1,28 @@
+#!/bin/sh /etc/rc.common
+
+START=99
+STOP=10
+
+extra_command validate 'Check policy, service settings and nft rules without applying'
+extra_command status 'Show service and controller health'
+extra_command running 'Check whether the controller is healthy'
+extra_command rpc 'Handle a local rpcd request'
+
+# Use one lock across preflight, the procd transaction, readiness and rollback.
+# In particular, rc.common's default restart would stop before preflight.
+manage() {
+	umask 077
+	mkdir -p /var/run/mahoro || return 1
+	exec 9>/var/lock/mahoro.lock
+	flock 9 || return 1
+	exec /usr/bin/ucode /usr/libexec/mahoro/service.uc "$@"
+}
+
+start() { manage start; }
+restart() { manage restart; }
+reload() { manage reload; }
+stop() { manage stop; }
+validate() { manage validate; }
+status() { manage status; }
+running() { manage running; }
+rpc() { manage rpc "$1"; }

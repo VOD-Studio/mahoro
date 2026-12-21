@@ -1,0 +1,11 @@
+#!/bin/sh
+case "$1:$2" in
+	list:)
+		args='{"enabled":true,"intercept":true,"clients":"","bypass":""}'
+		printf '{"status":{},"validate":%s,"apply":%s}\n' "$args" "$args"
+		;;
+	call:status|call:validate|call:apply)
+		exec /etc/init.d/mahoro rpc "$2"
+		;;
+	*) exit 1 ;;
+esac
