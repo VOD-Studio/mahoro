@@ -28,7 +28,7 @@ proto-faketcp = ["mahoro-transport/proto-faketcp"]
 [dependencies]
 anyhow = { version = "1", optional = true }
 async-trait = { version = "0.1", optional = true }
-base64 = "0.22"
+base64 = "0.23"
 blake2 = { version = "0.10", optional = true }
 boringtun-awg = { package = "boringtun", path = "../../vendor/wiresock-boringtun", default-features = false, optional = true }
 bytes = "1"

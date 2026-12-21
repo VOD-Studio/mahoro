@@ -18,7 +18,7 @@ embed = ["mahoro-core/embed", "mahoro-dns/embed"]
 
 [dependencies]
 axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
 dashmap.workspace = true

@@ -22,7 +22,7 @@ android-cmfa = ["mahoro-tun/android-cmfa", "mahoro-net/android-cmfa", "mahoro-dn
 
 [dependencies]
 arc-swap = "1"
-base64 = "0.22"
+base64 = "0.23"
 dashmap.workspace = true
 flate2 = "1"
 futures-util = "0.3"

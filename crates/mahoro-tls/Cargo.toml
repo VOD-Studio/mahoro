@@ -18,7 +18,7 @@ openssl-ech = ["dep:bytes", "dep:foreign-types", "dep:openssl", "dep:openssl-sys
 [dependencies]
 aes = { version = "0.9", features = ["zeroize"] }
 aes-gcm = "0.11"
-base64 = "0.22"
+base64 = "0.23"
 bytes = { version = "1", optional = true }
 cbc = { version = "0.2", features = ["zeroize"] }
 chacha20poly1305 = "0.11"
