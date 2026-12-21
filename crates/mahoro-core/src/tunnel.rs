@@ -2696,8 +2696,8 @@ struct CopyDir {
     pos: usize,
     cap: usize,
     read_done: bool,
+    read_error: Option<io::Error>,
     need_flush: bool,
-    shutdown_done: bool,
 }
 
 impl CopyDir {
@@ -2709,8 +2709,8 @@ impl CopyDir {
             pos: 0,
             cap: 0,
             read_done: false,
+            read_error: None,
             need_flush: false,
-            shutdown_done: false,
         }
     }
 
@@ -2770,14 +2770,14 @@ impl CopyDir {
             self.cap = 0;
 
             if self.read_done {
-                if !self.shutdown_done {
-                    if self.need_flush {
-                        ready!(Pin::new(&mut *wr).poll_flush(cx))?;
-                        self.need_flush = false;
-                    }
-                    let _ = ready!(Pin::new(&mut *wr).poll_shutdown(cx));
-                    self.shutdown_done = true;
+                if self.need_flush {
+                    ready!(Pin::new(&mut *wr).poll_flush(cx))?;
+                    self.need_flush = false;
                 }
+                if let Some(error) = self.read_error.take() {
+                    return Poll::Ready(Err(error));
+                }
+                let _ = ready!(Pin::new(&mut *wr).poll_shutdown(cx));
                 return Poll::Ready(Ok(()));
             }
 
@@ -2785,26 +2785,40 @@ impl CopyDir {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            iters += 1;
 
-            let mut read_buf = ReadBuf::new(&mut self.buf);
-            match Pin::new(&mut *rd).poll_read(cx, &mut read_buf) {
-                Poll::Ready(Ok(())) => {
-                    let n = read_buf.filled().len();
-                    if n == 0 {
+            // TLS and other framed readers may expose one record at a time.
+            // Batch ready bulk records, never wait for another one or split
+            // a 16 KiB record just to fill the tail of the relay window.
+            loop {
+                iters += 1;
+                let mut read_buf = ReadBuf::new(&mut self.buf[self.cap..]);
+                match Pin::new(&mut *rd).poll_read(cx, &mut read_buf) {
+                    Poll::Ready(Ok(())) => {
+                        let n = read_buf.filled().len();
+                        self.cap += n;
+                        self.read_done = n == 0;
+                        if n < FIRST_PAYLOAD_LIMIT
+                            || read_buf.remaining() < 16 * 1024
+                            || iters == MAX_ITERS_PER_POLL
+                        {
+                            break;
+                        }
+                    }
+                    Poll::Ready(Err(err)) => {
+                        // Deliver verified records preceding a failed one, even
+                        // if the writer has to suspend halfway through the batch.
+                        self.read_error = Some(err);
                         self.read_done = true;
-                    } else {
-                        self.pos = 0;
-                        self.cap = n;
+                        break;
                     }
-                }
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                Poll::Pending => {
-                    if self.need_flush {
-                        ready!(Pin::new(&mut *wr).poll_flush(cx))?;
-                        self.need_flush = false;
+                    Poll::Pending if self.cap != 0 => break,
+                    Poll::Pending => {
+                        if self.need_flush {
+                            ready!(Pin::new(&mut *wr).poll_flush(cx))?;
+                            self.need_flush = false;
+                        }
+                        return Poll::Pending;
                     }
-                    return Poll::Pending;
                 }
             }
         }
@@ -3004,6 +3018,51 @@ mod tests {
         .unwrap();
         relay.unwrap();
         assert_eq!(stats.total(), (11, 1));
+    }
+
+    #[tokio::test]
+    async fn relay_delivers_complete_records_before_a_read_error_under_backpressure() {
+        use std::io;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, ReadBuf};
+
+        struct Records(u8);
+        impl AsyncRead for Records {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.0 == 4 {
+                    return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
+                }
+                buf.put_slice(&[self.0; 4096]);
+                self.0 += 1;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut dir = super::CopyDir::new(Vec::new());
+        let (mut writer, mut reader) = tokio::io::duplex(997);
+        let mut bytes = 0;
+        let mut source = Records(0);
+        let send = async {
+            let error = std::future::poll_fn(|cx| {
+                dir.poll_copy(cx, &mut source, &mut writer, |n| bytes += n)
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            drop(writer);
+        };
+        let mut output = Vec::new();
+        let (_, received) = tokio::join!(send, reader.read_to_end(&mut output));
+        assert_eq!(received.unwrap(), 4 * 4096);
+        assert_eq!(bytes, output.len());
+        for (i, record) in output.chunks(4096).enumerate() {
+            assert_eq!(record, &[i as u8; 4096]);
+        }
     }
 
     #[tokio::test]
