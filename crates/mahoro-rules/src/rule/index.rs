@@ -17,47 +17,33 @@ use crate::rule::{RuleIndexKind, RuleWrapper};
 const INDEX_THRESHOLD: usize = 16;
 const NONE_IDX: u32 = u32::MAX;
 
+// The first position uniquely identifies a group. Only duplicates need a
+// side entry, and the common enabled-first lookup never probes this map.
+type Duplicates = HashMap<u32, Vec<u32>>;
+
 #[derive(Debug, Clone, Copy)]
-struct RuleSlot {
-    first: u32,
-    overflow: u32,
-}
+struct RuleSlot(u32);
 
 impl RuleSlot {
-    const fn single(idx: u32) -> Self {
-        Self {
-            first: idx,
-            overflow: NONE_IDX,
-        }
-    }
-
-    fn push(&mut self, idx: u32, overflow_lists: &mut Vec<Vec<u32>>) {
-        if self.overflow == NONE_IDX {
-            let slot = overflow_lists.len() as u32;
-            overflow_lists.push(vec![idx]);
-            self.overflow = slot;
-        } else {
-            overflow_lists[self.overflow as usize].push(idx);
-        }
+    fn push(self, idx: u32, duplicates: &mut Duplicates) {
+        duplicates.entry(self.0).or_default().push(idx);
     }
 
     fn first_enabled(
         self,
         rules: &[Arc<RuleWrapper>],
-        overflow_lists: &[Vec<u32>],
+        duplicates: &Duplicates,
         min_idx: usize,
     ) -> Option<usize> {
-        let first = self.first as usize;
+        let first = self.0 as usize;
         if first >= min_idx && !rules[first].is_disabled() {
             return Some(first);
         }
-        if self.overflow != NONE_IDX {
-            return overflow_lists[self.overflow as usize]
-                .iter()
-                .map(|&idx| idx as usize)
-                .find(|&idx| idx >= min_idx && !rules[idx].is_disabled());
-        }
-        None
+        duplicates
+            .get(&self.0)?
+            .iter()
+            .map(|&idx| idx as usize)
+            .find(|&idx| idx >= min_idx && !rules[idx].is_disabled())
     }
 }
 
@@ -81,7 +67,7 @@ impl DomainIndex {
     }
 
     fn key<'a>(slot: &RuleSlot, rules: &'a [Arc<RuleWrapper>]) -> &'a str {
-        match rules[slot.first as usize].unwrap_inner().index_kind() {
+        match rules[slot.0 as usize].unwrap_inner().index_kind() {
             Some(RuleIndexKind::Domain(key) | RuleIndexKind::DomainSuffix(key)) => key,
             _ => unreachable!("non-domain rule in domain index"),
         }
@@ -92,15 +78,15 @@ impl DomainIndex {
         key: &str,
         idx: u32,
         rules: &[Arc<RuleWrapper>],
-        overflow: &mut Vec<Vec<u32>>,
+        overflow: &mut Duplicates,
     ) {
         self.min_len = self.min_len.min(key.len());
         self.max_len = self.max_len.max(key.len());
         let hash = self.hash.hash_one(key);
-        if let Some(slot) = self.slots.find_mut(hash, |s| Self::key(s, rules) == key) {
+        if let Some(slot) = self.slots.find(hash, |s| Self::key(s, rules) == key) {
             slot.push(idx, overflow);
         } else {
-            self.slots.insert_unique(hash, RuleSlot::single(idx), |s| {
+            self.slots.insert_unique(hash, RuleSlot(idx), |s| {
                 self.hash.hash_one(Self::key(s, rules))
             });
         }
@@ -119,16 +105,14 @@ impl DomainIndex {
 #[derive(Debug, Clone, Copy)]
 struct CidrNode {
     children: [u32; 2],
-    first_rule: u32,
-    overflow: u32,
+    slot: RuleSlot,
 }
 
 impl CidrNode {
     const fn empty() -> Self {
         Self {
             children: [NONE_IDX, NONE_IDX],
-            first_rule: NONE_IDX,
-            overflow: NONE_IDX,
+            slot: RuleSlot(NONE_IDX),
         }
     }
 }
@@ -137,12 +121,34 @@ impl CidrNode {
 #[derive(Debug, Default)]
 struct IpCidrTrie {
     nodes: Vec<CidrNode>,
-    overflow: Vec<Vec<u32>>,
+    overflow: Duplicates,
+    shared_prefix: u128,
+    shared_bits: u32,
 }
 
 impl IpCidrTrie {
     fn is_empty(&self) -> bool {
         self.nodes.is_empty()
+    }
+
+    fn finish(&mut self) {
+        // A common leading path has consecutive nodes from the first
+        // insertion. Stop at *any* rule, including a disabled one: the
+        // wrapper can change independently of this immutable index.
+        for node in &self.nodes {
+            if node.slot.0 != NONE_IDX {
+                break;
+            }
+            let bit = match node.children {
+                [NONE_IDX, NONE_IDX] => break,
+                [_, NONE_IDX] => 0,
+                [NONE_IDX, _] => 1,
+                _ => break,
+            };
+            self.shared_prefix = (self.shared_prefix << 1) | bit;
+            self.shared_bits += 1;
+        }
+        self.nodes.shrink_to_fit();
     }
 
     fn insert_v4(&mut self, addr: u32, bits: u8, rule_idx: u32) {
@@ -186,14 +192,11 @@ impl IpCidrTrie {
     }
 
     fn push_rule(&mut self, node: usize, rule_idx: u32) {
-        if self.nodes[node].first_rule == NONE_IDX {
-            self.nodes[node].first_rule = rule_idx;
-        } else if self.nodes[node].overflow == NONE_IDX {
-            let slot = self.overflow.len() as u32;
-            self.overflow.push(vec![rule_idx]);
-            self.nodes[node].overflow = slot;
+        let slot = &mut self.nodes[node].slot;
+        if slot.0 == NONE_IDX {
+            *slot = RuleSlot(rule_idx);
         } else {
-            self.overflow[self.nodes[node].overflow as usize].push(rule_idx);
+            slot.push(rule_idx, &mut self.overflow);
         }
     }
 
@@ -204,35 +207,23 @@ impl IpCidrTrie {
         min_idx: usize,
         best: &mut Option<usize>,
     ) {
-        let first = self.nodes[node].first_rule;
-        if first == NONE_IDX {
-            return;
-        }
-        let first = first as usize;
-        if first >= min_idx && !rules[first].is_disabled() {
-            *best = Some(best.map_or(first, |prev| prev.min(first)));
-            return;
-        }
-        let ov = self.nodes[node].overflow;
-        if ov != NONE_IDX {
-            for &idx in &self.overflow[ov as usize] {
-                let idx = idx as usize;
-                if idx >= min_idx && !rules[idx].is_disabled() {
-                    *best = Some(best.map_or(idx, |prev| prev.min(idx)));
-                    break;
-                }
-            }
+        let slot = self.nodes[node].slot;
+        if slot.0 != NONE_IDX
+            && let Some(idx) = slot.first_enabled(rules, &self.overflow, min_idx)
+        {
+            *best = Some(best.map_or(idx, |prev| prev.min(idx)));
         }
     }
 
     fn match_v4(&self, addr: u32, rules: &[Arc<RuleWrapper>], min_idx: usize) -> Option<usize> {
-        if self.nodes.is_empty() {
+        let remaining = 32 - self.shared_bits;
+        if self.shared_bits != 0 && addr >> remaining != self.shared_prefix as u32 {
             return None;
         }
         let mut best = None;
-        let mut node = 0usize;
+        let mut node = self.shared_bits as usize;
         self.best_on_node(node, rules, min_idx, &mut best);
-        for shift in (0..32).rev() {
+        for shift in (0..remaining).rev() {
             let bit = ((addr >> shift) & 1) as usize;
             let next = self.nodes[node].children[bit];
             if next == NONE_IDX {
@@ -245,13 +236,14 @@ impl IpCidrTrie {
     }
 
     fn match_v6(&self, addr: u128, rules: &[Arc<RuleWrapper>], min_idx: usize) -> Option<usize> {
-        if self.nodes.is_empty() {
+        let remaining = 128 - self.shared_bits;
+        if self.shared_bits != 0 && addr >> remaining != self.shared_prefix {
             return None;
         }
         let mut best = None;
-        let mut node = 0usize;
+        let mut node = self.shared_bits as usize;
         self.best_on_node(node, rules, min_idx, &mut best);
-        for shift in (0..128).rev() {
+        for shift in (0..remaining).rev() {
             let bit = ((addr >> shift) & 1) as usize;
             let next = self.nodes[node].children[bit];
             if next == NONE_IDX {
@@ -287,7 +279,7 @@ struct PrefixMiss {
 struct RuleIndex {
     domains: DomainIndex,
     domain_suffixes: DomainIndex,
-    str_overflow: Vec<Vec<u32>>,
+    str_overflow: Duplicates,
     dst_cidr_v4: IpCidrTrie,
     dst_cidr_v6: IpCidrTrie,
     src_cidr_v4: IpCidrTrie,
@@ -357,7 +349,7 @@ impl CompiledRuleTable {
 
         let mut domains = DomainIndex::with_capacity(domain_count);
         let mut domain_suffixes = DomainIndex::with_capacity(suffix_count);
-        let mut str_overflow: Vec<Vec<u32>> = Vec::new();
+        let mut str_overflow = Duplicates::new();
         let mut dst_cidr_v4 = IpCidrTrie::default();
         let mut dst_cidr_v6 = IpCidrTrie::default();
         let mut src_cidr_v4 = IpCidrTrie::default();
@@ -387,6 +379,17 @@ impl CompiledRuleTable {
                 ),
                 None => fallback.push(idx),
             }
+        }
+
+        // No nodes can be inserted after publication. Avoid carrying the
+        // final growth slack through every generation that reuses this index.
+        for trie in [
+            &mut dst_cidr_v4,
+            &mut dst_cidr_v6,
+            &mut src_cidr_v4,
+            &mut src_cidr_v6,
+        ] {
+            trie.finish();
         }
 
         Self {

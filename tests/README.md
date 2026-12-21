@@ -201,6 +201,15 @@ supports stage timing; do not treat absent baseline stages as zero.
 
 ## Rule loader memory (Linux)
 
+[Paired index results](../docs/benchmarks/rules-index.csv): five rounds per
+profile, `--datasets domain cidr mixed --sizes 100 100000`, on one pinned
+CPU (`taskset -c 4`). `baseline` is the loader before #55, `build` with
+compact index slots and inline CIDR text. At 100k mixed rules, requested
+live bytes per rule fell from 225 to 206, and partial reload peak from
+39.88 to 35.81 MiB. Cold domain timings were noisy: the default profile
+slowed in this batch, not in a separate seven-pair run (27.73 → 26.85 ms
+cold, 22.79 → 24.18 ms partial). Do not infer a domain speedup.
+
 ```sh
 cargo build --release --locked -p mahoro-rules --example rule_memory
 cp target/release/examples/rule_memory target/rule-worker-before

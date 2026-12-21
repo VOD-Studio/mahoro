@@ -17,6 +17,7 @@ default = []
 low-memory = []
 
 [dependencies]
+arrayvec = "0.7"
 fancy-regex = "0.21"
 hashbrown = { version = "0.17", default-features = false }
 mahoro-common.workspace = true

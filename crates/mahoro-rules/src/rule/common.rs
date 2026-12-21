@@ -6,6 +6,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::ops::{Range, RangeInclusive};
 
+use arrayvec::ArrayString;
 use fancy_regex::Regex as FancyRegex;
 use mahoro_common::constant::RuleType;
 use mahoro_common::integer_ranges::parse_unsigned_ranges;
@@ -311,9 +312,51 @@ impl Rule for DomainWildcardRule {
     }
 }
 
+// Indexed CIDRs compare binary addresses, so the original spelling and
+// adapter need no separate allocation for typical network/target pairs.
+const INLINE_IP_TEXT: usize = 40;
+
+#[derive(Debug)]
+enum IpText {
+    Inline {
+        text: ArrayString<INLINE_IP_TEXT>,
+        split: u8,
+    },
+    Long(RuleText),
+}
+
+impl IpText {
+    fn new(payload: &str, adapter: &str) -> Self {
+        if payload.len() + adapter.len() > INLINE_IP_TEXT {
+            return Self::Long(RuleText::new(payload, adapter));
+        }
+        let mut text = ArrayString::new();
+        text.push_str(payload);
+        text.push_str(adapter);
+        Self::Inline {
+            text,
+            split: payload.len() as u8,
+        }
+    }
+
+    fn payload(&self) -> &str {
+        match self {
+            Self::Inline { text, split } => &text[..*split as usize],
+            Self::Long(text) => text.payload(),
+        }
+    }
+
+    fn adapter(&self) -> &str {
+        match self {
+            Self::Inline { text, split } => &text[*split as usize..],
+            Self::Long(text) => text.adapter(),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct IpPattern {
-    text: RuleText,
+    text: IpText,
     prefix: IpPrefix,
     is_source_ip: bool,
     no_resolve: bool,
@@ -330,7 +373,7 @@ impl IpPattern {
             .parse()
             .map_err(|_| RuleError::InvalidPayload("payloadRule error".to_owned()))?;
         Ok(Self {
-            text: RuleText::new(payload, adapter),
+            text: IpText::new(payload, adapter),
             prefix,
             is_source_ip,
             no_resolve,
