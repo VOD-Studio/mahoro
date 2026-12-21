@@ -123,16 +123,10 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.mahoro-dns]
 opt-level = 3
-[profile.release.package.mahoro-inbound]
-opt-level = "s"
 [profile.release.package.mahoro-net]
 opt-level = 3
-[profile.release.package.mahoro-outbound]
-opt-level = "s"
 [profile.release.package.mahoro-rules]
 opt-level = 3
-[profile.release.package.mahoro-tls]
-opt-level = "s"
 [profile.release.package.mahoro-transport]
 opt-level = 3
 [profile.release.package.mahoro-tun]
