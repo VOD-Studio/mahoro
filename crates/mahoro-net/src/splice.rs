@@ -238,6 +238,12 @@ where
     let up = splice_one_way(a, b, prefix, on_upload);
     let down = async {
         download_prelude.await?;
+        // Bound queued, unsent downloads to two pipe windows without
+        // capping bytes in flight or replacing an explicit socket setting.
+        let client = socket2::SockRef::from(a);
+        if matches!(client.tcp_notsent_lowat(), Ok(0)) {
+            let _ = client.set_tcp_notsent_lowat((2 * SPLICE_CHUNK) as u32);
+        }
         splice_one_way(b, a, &[], on_download).await
     };
     tokio::select! {
