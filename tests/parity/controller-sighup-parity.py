@@ -26,11 +26,11 @@ ORIGIN = "https://new-panel.example"
 
 
 @contextlib.contextmanager
-def daemon(binary, home, args):
+def daemon(binary, home, args, *, env=None):
     log_path = home / "process.log"
     with log_path.open("w") as log, subprocess.Popen(
         [binary, "-d", str(home), *args],
-        stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "TZ": "UTC"},
+        stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "TZ": "UTC", **(env or {})},
     ) as process:
         try:
             yield process, log_path

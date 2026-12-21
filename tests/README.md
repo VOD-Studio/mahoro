@@ -159,6 +159,22 @@ run `python3 tests/parity/benchmark-vs-mihomo.py --original reference/mihomo/bin
 Append `--concord ../concord/target/release/concord` to include Concord.
 Its workloads and units differ from the regression suite.
 
+## Memory per live session (Linux)
+
+```sh
+unshare --user --map-root-user --net sh -ec 'ip link set lo up; exec "$@"' sh \
+  python3 -B tests/parity/benchmark-connection-memory.py --baseline "$BASE" \
+  --build "$CAND" --profile default --levels 32 128 256 --rounds 2 \
+  --json-out target/bench/sessions.json
+```
+
+Use `--allocations` with a distinct JSON path for the separate glibc counters
+(requires `cc`). Repeat both with `--profile low-memory` and corresponding
+binaries. `--quick --expiry --modes headless --workloads udp` checks the actual
+60-second idle deadline. Slopes exclude startup. The headless run temporarily
+enables a Controller after measurement to check totals and cancel UDP flows.
+Pooled splice pipes and allocator retention after draining are not live flows.
+
 ## Rule loader memory (Linux)
 
 ```sh
