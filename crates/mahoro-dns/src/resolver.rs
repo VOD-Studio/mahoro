@@ -1142,31 +1142,41 @@ impl DnsResolver {
         Break(result)
     }
 
-    /// Borrow literal answers under the overlay read lock. Anything requiring a
-    /// full message must decline before emitting bytes or learning addresses.
+    /// Decide simple UDP queries once. A miss goes straight to the service
+    /// stage; aliases and oversized answers still need the full message.
     pub(crate) fn emit_udp_hosts(
         &self,
         domain: &str,
         qtype: RecordType,
         capacity: usize,
-        emit: impl FnMut(IpAddr),
-    ) -> Option<()> {
-        if !self.config.use_hosts {
-            return None;
-        }
+        mut emit: impl FnMut(IpAddr),
+    ) -> Option<ControlFlow<(), ServiceQuery>> {
         #[cfg(feature = "embed")]
         if self.bootstrap.observer.snapshot().is_some() {
             return None;
         }
-        self.config.hosts.with_configured(domain, |hosts| {
-            if hosts.len() > capacity || hosts.iter().any(|v| matches!(v, HostValue::Domain(_))) {
-                return None;
+        if self.config.use_hosts {
+            let mut answer = |hosts: &[HostValue]| {
+                if hosts.len() > capacity || hosts.iter().any(|v| matches!(v, HostValue::Domain(_)))
+                {
+                    return None;
+                }
+                if let Some(ips) = self.host_addresses(domain, hosts, qtype) {
+                    ips.for_each(&mut emit);
+                }
+                Some(Break(()))
+            };
+            if let Some(result) = self.config.hosts.with_configured(domain, &mut answer) {
+                return result;
             }
-            if let Some(ips) = self.host_addresses(domain, hosts, qtype) {
-                ips.for_each(emit);
+            if let Some(hosts) = self.config.hosts.lookup_system(&lowercase(domain)) {
+                return answer(&hosts);
             }
-            Some(())
-        })?
+        }
+        Some(Continue(ServiceQuery {
+            state: Exchange::default(),
+            target: ServiceTarget::Original(domain.to_owned()),
+        }))
     }
 
     fn host_addresses<'a>(

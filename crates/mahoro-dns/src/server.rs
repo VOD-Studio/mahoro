@@ -168,21 +168,29 @@ fn prepare_udp(
     resolver: &DnsResolver,
     wire: &mut Vec<u8>,
 ) -> Option<ControlFlow<(), (Message, ServiceQuery)>> {
-    if answer_udp_hosts(resolver, wire).is_none() {
-        let (query, step) = prepare_answer(resolver, wire)?;
-        let mut response = match step {
-            Break(response) => response,
-            Continue(pending) => return Some(Continue((query, pending))),
-        };
-        add_edns(&query, &mut response);
-        wire.clear();
-        encode_into(&response, Some(query.max_payload()), wire).ok()?;
+    match answer_udp_hosts(resolver, wire) {
+        Some(Break(())) => return Some(Break(())),
+        Some(Continue(pending)) => {
+            return Some(Continue((Message::from_bytes(wire).ok()?, pending)));
+        }
+        None => {}
     }
+    let (query, step) = prepare_answer(resolver, wire)?;
+    let mut response = match step {
+        Break(response) => response,
+        Continue(pending) => return Some(Continue((query, pending))),
+    };
+    add_edns(&query, &mut response);
+    wire.clear();
+    encode_into(&response, Some(query.max_payload()), wire).ok()?;
     Some(Break(()))
 }
 
 /// Reuse the original question for a single uncompressed IN A/AAAA query.
-fn answer_udp_hosts(resolver: &DnsResolver, wire: &mut Vec<u8>) -> Option<()> {
+fn answer_udp_hosts(
+    resolver: &DnsResolver,
+    wire: &mut Vec<u8>,
+) -> Option<ControlFlow<(), ServiceQuery>> {
     let [
         _,
         _,
@@ -242,7 +250,7 @@ fn answer_udp_hosts(resolver: &DnsResolver, wire: &mut Vec<u8>) -> Option<()> {
     // Fall back if even that transient write might hit the 512-byte limit.
     let capacity =
         512usize.saturating_sub(wire.len() + labels.len()) / (header.len() + usize::from(size));
-    resolver.emit_udp_hosts(domain, qtype, capacity, |ip| {
+    let result = resolver.emit_udp_hosts(domain, qtype, capacity, |ip| {
         wire[7] += 1; // ANCOUNT is bounded by the datagram size.
         wire.extend_from_slice(&header);
         match ip {
@@ -250,9 +258,11 @@ fn answer_udp_hosts(resolver: &DnsResolver, wire: &mut Vec<u8>) -> Option<()> {
             IpAddr::V6(v6) => wire.extend_from_slice(&v6.octets()),
         }
     })?;
-    wire[2] |= 0x84; // QR, AA; preserve RD.
-    wire[3] = 0x80; // RA
-    Some(())
+    if result.is_break() {
+        wire[2] |= 0x84; // QR, AA; preserve RD.
+        wire[3] = 0x80; // RA
+    }
+    Some(result)
 }
 
 fn prepare_answer(
@@ -475,7 +485,7 @@ mod tests {
         ] {
             let request = query(name, kind);
             let mut reply = request.clone();
-            answer_udp_hosts(&resolver, &mut reply).unwrap();
+            assert!(answer_udp_hosts(&resolver, &mut reply).unwrap().is_break());
             assert_eq!(
                 resolver.mapped_host(ip.parse().unwrap()).as_deref(),
                 Some(name)
@@ -486,7 +496,7 @@ mod tests {
         for kind in [RecordType::A, RecordType::AAAA] {
             let request = query(name, kind);
             let mut reply = request.clone();
-            answer_udp_hosts(&resolver, &mut reply).unwrap();
+            assert!(answer_udp_hosts(&resolver, &mut reply).unwrap().is_break());
             assert_eq!(reply, regular_answer(&resolver, &request));
         }
     }
@@ -515,6 +525,27 @@ mod tests {
             ));
             assert_eq!(request, regular_answer(&resolver, &original));
         }
+    }
+
+    #[test]
+    fn udp_hosts_miss_preserves_the_original_query_for_forwarding() {
+        let resolver = resolver();
+        let mut request = query("Unlisted.invalid", RecordType::A);
+        let original = request.clone();
+        let Some(Continue((question, _))) = prepare_udp(&resolver, &mut request) else {
+            panic!("expected an upstream query");
+        };
+        assert_eq!(question.to_bytes().unwrap(), original);
+        assert_eq!(request, original);
+        resolver.set_module_hosts([(
+            "unlisted.invalid".into(),
+            vec![HostValue::parse("192.0.2.9")],
+        )]);
+        assert!(matches!(
+            prepare_udp(&resolver, &mut request),
+            Some(Break(()))
+        ));
+        assert_eq!(request, regular_answer(&resolver, &original));
     }
 
     #[test]

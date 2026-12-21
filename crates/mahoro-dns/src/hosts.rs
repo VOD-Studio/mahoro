@@ -158,9 +158,11 @@ impl HostsTable {
     #[must_use]
     pub fn lookup(&self, host: &str) -> Option<Vec<HostValue>> {
         let normalized = host.trim_end_matches('.');
-        if let Some(values) = self.lookup_configured(normalized) {
-            return Some(values);
-        }
+        self.lookup_configured(normalized)
+            .or_else(|| self.lookup_system(normalized))
+    }
+
+    pub(crate) fn lookup_system(&self, normalized: &str) -> Option<Vec<HostValue>> {
         if self.use_system_hosts
             && let Ok(mut cache) = self.system_hosts.lock()
         {
