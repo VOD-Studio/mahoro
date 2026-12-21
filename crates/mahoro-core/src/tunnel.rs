@@ -2719,7 +2719,7 @@ impl CopyDir {
         cx: &mut std::task::Context<'_>,
         rd: &mut R,
         wr: &mut W,
-        mut on_bytes: impl FnMut(usize),
+        transferred: &mut usize,
         mut bulk: impl FnMut(
             &mut R,
             &mut W,
@@ -2746,7 +2746,7 @@ impl CopyDir {
                 )));
             }
             self.prefix_pos += n;
-            on_bytes(n);
+            *transferred += n;
             self.need_flush = true;
         }
         if !self.prefix.is_empty() {
@@ -2764,7 +2764,7 @@ impl CopyDir {
                     )));
                 }
                 self.pos += n;
-                on_bytes(n);
+                *transferred += n;
                 self.need_flush = true;
             }
             // Don't reserve two full relay windows for idle or one-way streams.
@@ -2796,7 +2796,7 @@ impl CopyDir {
                 match result {
                     Poll::Ready(Ok(0)) => self.read_done = true,
                     Poll::Ready(Ok(n)) => {
-                        on_bytes(n);
+                        *transferred += n;
                         self.need_flush = true;
                         iters += 1;
                     }
@@ -2892,46 +2892,42 @@ async fn relay_bidirectional(
 
     let copy = std::future::poll_fn(|cx| {
         use std::task::Poll;
-        if !up_done
-            && let Poll::Ready(res) = up.poll_copy(
-                cx,
-                &mut a,
-                &mut b,
-                |n| tracker.record_upload(n as i64),
-                |src, dst, cx, scratch| {
-                    let InboundStream::Tcp(tcp) = src else {
-                        return None;
-                    };
-                    if scratch.len() != RELAY_BUF_SIZE {
-                        return None;
-                    }
-                    relay_transport(dst.as_mut())?
-                        .downcast_mut::<SsStream<BoxedStream>>()?
-                        .poll_tcp_upload(cx, tcp, scratch)
-                },
-            )
-        {
-            res?;
-            up_done = true;
+        // Publish once per bounded poll, including partial progress before
+        // Pending or an error. No counters are left outstanding across awaits.
+        if !up_done {
+            let mut bytes = 0;
+            let result = up.poll_copy(cx, &mut a, &mut b, &mut bytes, |src, dst, cx, scratch| {
+                let InboundStream::Tcp(tcp) = src else {
+                    return None;
+                };
+                if scratch.len() != RELAY_BUF_SIZE {
+                    return None;
+                }
+                relay_transport(dst.as_mut())?
+                    .downcast_mut::<SsStream<BoxedStream>>()?
+                    .poll_tcp_upload(cx, tcp, scratch)
+            });
+            tracker.record_upload(bytes as i64);
+            if let Poll::Ready(res) = result {
+                res?;
+                up_done = true;
+            }
         }
-        if !down_done
-            && let Poll::Ready(res) = down.poll_copy(
-                cx,
-                &mut b,
-                &mut a,
-                |n| tracker.record_download(n as i64),
-                |src, dst, cx, _| {
-                    let InboundStream::Tcp(tcp) = dst else {
-                        return None;
-                    };
-                    let tls =
-                        relay_transport(src.as_mut())?.downcast_mut::<TlsStream<BoxedStream>>()?;
-                    Some(poll_buffered_write(cx, tls, tcp))
-                },
-            )
-        {
-            res?;
-            down_done = true;
+        if !down_done {
+            let mut bytes = 0;
+            let result = down.poll_copy(cx, &mut b, &mut a, &mut bytes, |src, dst, cx, _| {
+                let InboundStream::Tcp(tcp) = dst else {
+                    return None;
+                };
+                let tls =
+                    relay_transport(src.as_mut())?.downcast_mut::<TlsStream<BoxedStream>>()?;
+                Some(poll_buffered_write(cx, tls, tcp))
+            });
+            tracker.record_download(bytes as i64);
+            if let Poll::Ready(res) = result {
+                res?;
+                down_done = true;
+            }
         }
         if up_done && down_done {
             Poll::Ready(Ok(()))
@@ -3153,13 +3149,7 @@ mod tests {
         let mut source = Records(0);
         let send = async {
             let error = std::future::poll_fn(|cx| {
-                dir.poll_copy(
-                    cx,
-                    &mut source,
-                    &mut writer,
-                    |n| bytes += n,
-                    |_, _, _, _| None,
-                )
+                dir.poll_copy(cx, &mut source, &mut writer, &mut bytes, |_, _, _, _| None)
             })
             .await
             .unwrap_err();
