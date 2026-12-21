@@ -149,22 +149,31 @@ impl Executor {
         };
         let mut dns = DnsListeners::default();
         let mut raw = sender.borrow().running.raw.clone();
-        dns.update(&raw, service.clone()).await;
+        // Only a fresh executor can skip reconciling absent listeners.
+        // On reload an empty configuration must retire existing endpoints.
+        if raw.dns.enable {
+            dns.update(&raw, service.clone()).await;
+        }
         let mut named_proxy = named_proxy::ProxyListeners::default();
-        named_proxy
-            .update(
-                NamedInbounds {
-                    proxies: config.named_proxy,
-                    tunnels: config.named_tunnels,
-                    redirects: config.named_transparent,
-                },
-                &raw,
-                service.clone(),
-                &home,
-                &udp_sessions,
-                logs(&outbound_logs),
-            )
-            .await;
+        if !config.named_proxy.is_empty()
+            || !config.named_tunnels.is_empty()
+            || !config.named_transparent.is_empty()
+        {
+            named_proxy
+                .update(
+                    NamedInbounds {
+                        proxies: config.named_proxy,
+                        tunnels: config.named_tunnels,
+                        redirects: config.named_transparent,
+                    },
+                    &raw,
+                    service.clone(),
+                    &home,
+                    &udp_sessions,
+                    logs(&outbound_logs),
+                )
+                .await;
+        }
         let mut listeners = ListenerTasks::new();
         let pending =
             listeners::ListenerChanges::prepare(&mut listeners, &mut raw, logs(&outbound_logs))
@@ -184,27 +193,39 @@ impl Executor {
         };
         pending.start(&mut listeners, service.clone(), &udp_sessions);
         let mut global_shadowsocks = named_proxy::GlobalShadowsocks::default();
-        global_shadowsocks
-            .update(&raw.ss_config, service.clone(), &udp_sessions)
-            .await;
+        if !raw.ss_config.is_empty() {
+            global_shadowsocks
+                .update(&raw.ss_config, service.clone(), &udp_sessions)
+                .await;
+        }
         let mut global_vmess = named_proxy::GlobalVmess::default();
-        global_vmess
-            .update(&raw.vmess_config, service.clone())
-            .await;
+        if !raw.vmess_config.is_empty() {
+            global_vmess
+                .update(&raw.vmess_config, service.clone())
+                .await;
+        }
         let mut global_tuic = named_proxy::GlobalTuic::default();
-        global_tuic
-            .update(&raw.tuic_server, service.clone(), &home)
-            .await;
+        if raw.tuic_server.enable {
+            global_tuic
+                .update(&raw.tuic_server, service.clone(), &home)
+                .await;
+        }
         let mut named_tun = tun::NamedTunListeners::default();
-        named_tun
-            .update(config.named_tun, rx.clone(), &udp_sessions)
-            .await;
+        if !config.named_tun.is_empty() {
+            named_tun
+                .update(config.named_tun, rx.clone(), &udp_sessions)
+                .await;
+        }
         let mut tun = tun::TunSlot::default();
-        tun.update(&raw, rx.clone(), &udp_sessions).await;
+        if raw.tun.enable {
+            tun.update(&raw, rx, &udp_sessions).await;
+        }
         let mut tunnels = TunnelListeners::default();
-        tunnels
-            .update(config.tunnels, service.clone(), &udp_sessions)
-            .await;
+        if !config.tunnels.is_empty() {
+            tunnels
+                .update(config.tunnels, service.clone(), &udp_sessions)
+                .await;
+        }
         cache.set_store_selected(sender.borrow().running.raw.profile.store_selected);
         let executor = Self {
             live: sender,
