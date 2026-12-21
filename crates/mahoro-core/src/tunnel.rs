@@ -283,6 +283,7 @@ enum TunnelContinuity<'a> {
     ConfigTest {
         proxies: Box<ProxyRegistry>,
         warn: &'a mut dyn FnMut(String),
+        validation_only: bool,
     },
     New(Arc<ConnectionManager>),
     Reload {
@@ -545,8 +546,12 @@ impl Tunnel {
             _ => None,
         };
         let mut stderr = |message: String| eprintln!("{message}");
-        let (registry, warn): (_, &mut dyn FnMut(String)) = match continuity {
-            TunnelContinuity::ConfigTest { proxies, warn } => (*proxies, warn),
+        let (registry, warn, validation_only): (_, &mut dyn FnMut(String), _) = match continuity {
+            TunnelContinuity::ConfigTest {
+                proxies,
+                warn,
+                validation_only,
+            } => (*proxies, warn, validation_only),
             lifecycle => (
                 ProxyRegistry::prepare(
                     raw,
@@ -556,6 +561,7 @@ impl Tunnel {
                     home,
                 )?,
                 &mut stderr,
+                false,
             ),
         };
         let geo_rules = GeoRuleLists::from_rules(
@@ -706,6 +712,11 @@ impl Tunnel {
         tunnel.sniffer = Sniffer::new(&raw.sniffer, &geo, &rule_providers)?;
         tunnel.rule_providers = rule_providers;
         tunnel.rule_provider_updates = rule_provider_updates;
+        // All fallible checks, including geodata and sniffer filters, are complete.
+        // Dry-run provider payloads use their own GeoRuntime without routing.
+        if validation_only {
+            return Ok(Arc::new(tunnel));
+        }
         #[cfg(feature = "embed")]
         {
             if let Some((previous, _)) = previous {

@@ -175,6 +175,30 @@ binaries. `--quick --expiry --modes headless --workloads udp` checks the actual
 enables a Controller after measurement to check totals and cancel UDP flows.
 Pooled splice pipes and allocator retention after draining are not live flows.
 
+## Config validation (Linux, glibc and cc)
+
+```sh
+python3 -B tests/parity/benchmark-config-validation.py \
+  --baseline "$BASE" --baseline-rev 08c3148 \
+  --build target/release/mahoro --build-rev "$REV" \
+  --rounds 6 --json-out target/bench/config.json
+```
+
+[Six release/default pairs](../docs/benchmarks/config-validation.csv) on Linux x86-64,
+Ryzen 7 5800, glibc 2.44: `08c3148` vs that revision with only #61 applied
+(binary SHA-256 prefixes `f991fa7ce2462c68` / `5287f7a7e4e082e1`).
+Each process starts fresh; the reload sample uses a live daemon. Startup,
+validation, daemon boot, RSS, allocation probes and optional per-stage timings
+are separate measurements. `paired_delta` is candidate minus baseline within
+each round; MAD and p95 describe this run, not population bounds.
+
+At 10k mixed rules `-t` p50 fell from 14.84 to 13.87 ms, allocations from
+41,225 to 31,206 and peak RSS from 27,706 to 26,560 KiB. The late-error
+control isolates the cost of building a live rule index after validation.
+Boot/reload medians did not increase on this fixture. Smaller cases were
+mixed: provider validation rose from 3.09 to 3.29 ms. Only the candidate
+supports stage timing; do not treat absent baseline stages as zero.
+
 ## Rule loader memory (Linux)
 
 ```sh

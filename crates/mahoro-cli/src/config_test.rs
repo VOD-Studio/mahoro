@@ -3,14 +3,18 @@
 use std::path::Path;
 
 use mahoro_core::config::ConfigError;
-use mahoro_core::tunnel::{ConfigTest, TestProgress, Tunnel};
+use mahoro_core::tunnel::{ConfigTest, TestProgress};
 
 use super::{
     ConfigSource, Settings, info, log_config_test_failure, log_line, print_config_test_result,
-    runtime,
 };
 
-fn check(settings: &Settings, progress: &mut TestProgress) -> Result<(), ConfigError> {
+fn check(
+    settings: &Settings,
+    progress: &mut TestProgress,
+    begin: &mut dyn FnMut(&'static str),
+) -> Result<(), ConfigError> {
+    begin("input");
     let file;
     let bytes = match &settings.source {
         ConfigSource::Bytes(bytes) => bytes,
@@ -20,26 +24,59 @@ fn check(settings: &Settings, progress: &mut TestProgress) -> Result<(), ConfigE
             &file
         }
     };
-    let mut test = ConfigTest::parse(bytes, &settings.home, progress)?;
-    if settings.flags.enabled("m") {
-        test.enable_geodata();
+    ConfigTest::validate(
+        bytes,
+        &settings.home,
+        settings.flags.enabled("m"),
+        progress,
+        begin,
+    )
+}
+
+// Only the dedicated Linux benchmark enables stage measurements. Buffer the
+// samples so printing them cannot contaminate subsequent stage measurements.
+#[cfg(target_os = "linux")]
+fn profiled(settings: &Settings, progress: &mut TestProgress) -> Result<(), ConfigError> {
+    use std::os::unix::fs::FileExt;
+    use std::time::Instant;
+
+    let counter = std::env::var_os("MAHORO_BENCH_ALLOCATIONS")
+        .and_then(|path| std::fs::File::open(path).ok());
+    let mut samples = Vec::with_capacity(12);
+    let mut mark = |name| {
+        // First word of the benchmark-allocations.c shared counters.
+        let count = counter.as_ref().and_then(|file| {
+            let mut value = [0; 8];
+            file.read_exact_at(&mut value, 0).ok()?;
+            Some(u64::from_ne_bytes(value))
+        });
+        samples.push((name, Instant::now(), count));
+    };
+    let result = check(settings, progress, &mut mark);
+    mark("end");
+    for pair in samples.windows(2) {
+        let (name, start, before) = pair[0];
+        let (_, end, after) = pair[1];
+        let ns = (end - start).as_nanos();
+        if let (Some(before), Some(after)) = (before, after) {
+            eprintln!("config-stage {name} {ns} {}", after - before);
+        } else {
+            eprintln!("config-stage {name} {ns}");
+        }
     }
-    let runtime = Tunnel::needs_geodata(test.config())
-        .then(runtime)
-        .transpose()?;
-    if let Some(runtime) = &runtime {
-        runtime.block_on(Tunnel::prepare_geodata(test.config(), &settings.home))?;
-    }
-    let tunnel = test.build(&settings.home, progress)?;
-    if let Some(runtime) = runtime {
-        runtime.block_on(tunnel.prepare_rule_provider_payloads());
-    }
-    Ok(())
+    result
 }
 
 pub(super) fn run(settings: &Settings) -> bool {
     let mut progress = TestProgress::default();
-    let result = check(settings, &mut progress);
+    #[cfg(target_os = "linux")]
+    let result = if std::env::var_os("MAHORO_BENCH_CONFIG").is_some() {
+        profiled(settings, &mut progress)
+    } else {
+        check(settings, &mut progress, &mut |_| {})
+    };
+    #[cfg(not(target_os = "linux"))]
+    let result = check(settings, &mut progress, &mut |_| {});
     let display = match &settings.source {
         ConfigSource::File(path) => Some(path.as_path()),
         ConfigSource::Bytes(_) => None,
