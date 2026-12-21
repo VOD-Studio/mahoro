@@ -36,7 +36,9 @@ use crate::interceptor::{
     ResponseAction, ResponseBodyAction, WsStreamObserver, canonical_request_url, empty_body,
     full_body,
 };
-use crate::upstream::{RoutingContext, UpstreamDialer, UpstreamTarget, UpstreamTlsConnector};
+use crate::upstream::{
+    RequestRoute, RoutingContext, UpstreamDialer, UpstreamTarget, UpstreamTlsConnector,
+};
 
 const MAX_IDLE_H1_PER_HOST: usize = 32;
 
@@ -285,6 +287,8 @@ impl HttpEngine {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct UpstreamKey {
+    // TLS trust, ALPN and the inbound identity are immutable within ConnState.
+    policy: usize,
     host: String,
     port: u16,
     is_tls: bool,
@@ -341,11 +345,11 @@ struct ConnState {
 }
 
 impl ConnState {
-    async fn host_pool(&self, key: &UpstreamKey) -> Arc<Mutex<HostPool>> {
+    async fn host_pool(&self, key: UpstreamKey) -> Arc<Mutex<HostPool>> {
         let mut pools = self.pools.lock().await;
         Arc::clone(
             pools
-                .entry(key.clone())
+                .entry(key)
                 .or_insert_with(|| Arc::new(Mutex::new(HostPool::default()))),
         )
     }
@@ -685,9 +689,43 @@ async fn handle_request(
         || head_req.headers().get(HOST) != original_host_header.as_ref();
     let uri_rewritten = head_req.uri() != &original_uri;
 
-    if let Some(client_upgrade) = client_upgrade
-        && is_websocket_upgrade(&head_req)
-    {
+    // Local responses and drops from all request hooks have already returned.
+    // Never retry the decision (or the request body) on a stale pool or failed dial.
+    let (dialer, policy) = match state.dialer.route_request(
+        state.ctx.routing_context.as_ref(),
+        &req_ctx,
+        &head_req,
+    ) {
+        RequestRoute::Default => (state.dialer.as_ref(), Some(0)),
+        RequestRoute::Forward { dialer, pool_id } => {
+            (dialer, pool_id.map(std::num::NonZeroUsize::get))
+        }
+        RequestRoute::Reject => {
+            req_ctx.annotations.mark_short_circuited("reject");
+            let mut response = Response::new(empty_body());
+            *response.status_mut() = StatusCode::FORBIDDEN;
+            state
+                .interceptor
+                .on_short_circuit(&req_ctx, &head_req, &mut response);
+            normalize_response_for_downstream(&mut response, state.downstream_h2);
+            return Ok(response);
+        }
+        RequestRoute::Drop => {
+            req_ctx.annotations.mark_short_circuited("reject-drop");
+            state.interceptor.on_request_dropped(&req_ctx, &head_req);
+            return Err(StreamDropped);
+        }
+    };
+
+    let upgrade = client_upgrade.filter(|_| is_websocket_upgrade(&head_req));
+    let alpn = if upgrade.is_some() {
+        // RFC 6455 upgrades require HTTP/1.1, even when the engine supports h2.
+        &[][..]
+    } else {
+        &state.upstream_alpn[..]
+    };
+    let target = resolve_upstream_target(&state.ctx, head_req.uri(), alpn, uri_rewritten);
+    if let Some(client_upgrade) = upgrade {
         return Ok(handle_websocket_upgrade(
             &state,
             &req_ctx,
@@ -695,7 +733,7 @@ async fn handle_request(
             body,
             client_upgrade,
             host_explicitly_overridden,
-            uri_rewritten,
+            (&target, dialer),
         )
         .await);
     }
@@ -703,13 +741,32 @@ async fn handle_request(
     let body = state
         .interceptor
         .tap_request_body(&req_ctx, &head_req, body);
-
     let (mut parts, ()) = head_req.into_parts();
-    let (target, key) =
-        resolve_upstream_target(&state.ctx, &parts, &state.upstream_alpn, uri_rewritten);
-    let host_pool = state.host_pool(&key).await;
+    let pooled = match policy {
+        Some(policy) => Some(
+            state
+                .host_pool(UpstreamKey {
+                    policy,
+                    host: target.host.clone(),
+                    port: target.port,
+                    is_tls: target.is_tls,
+                    sni: target.sni.clone(),
+                })
+                .await,
+        ),
+        None => None,
+    };
+    // Never insert a per-request key in the connection map for a mutable chain.
+    let dedicated;
+    let host_pool = match pooled.as_deref() {
+        Some(pool) => pool,
+        None => {
+            dedicated = Mutex::new(HostPool::default());
+            &dedicated
+        }
+    };
 
-    let sender = match acquire_upstream(&state, &req_ctx, &target, &host_pool).await {
+    let sender = match acquire_upstream(&state, &req_ctx, &target, dialer, host_pool).await {
         Ok(conn) => conn,
         Err(error) => {
             let err_req = http::Request::from_parts(parts, ());
@@ -738,7 +795,9 @@ async fn handle_request(
             };
             // Return the sender so it is not held while streaming the body; concurrent H2
             // streams skip senders whose `poll_ready` is still pending.
-            return_h1_sender(&host_pool, tx).await;
+            if pooled.is_some() {
+                return_h1_sender(host_pool, tx).await;
+            }
             resp
         }
         UpstreamSender::Http2 {
@@ -752,7 +811,7 @@ async fn handle_request(
                 Ok(resp) => resp,
                 Err(error) => {
                     if sender.is_closed() {
-                        evict_h2_sender(&host_pool, generation).await;
+                        evict_h2_sender(host_pool, generation).await;
                     }
                     let err = MitmError::Http(format!("send upstream HTTP/2 request: {error}"));
                     let err_req = http::Request::from_parts(err_snapshot, ());
@@ -870,15 +929,11 @@ async fn handle_websocket_upgrade(
     body: BoxBody,
     client_upgrade: hyper::upgrade::OnUpgrade,
     host_explicitly_overridden: bool,
-    uri_rewritten: bool,
+    (target, dialer): (&UpstreamTarget, &dyn UpstreamDialer),
 ) -> Response<BoxBody> {
     let ws_req_snapshot = head_req.clone();
     let (mut parts, ()) = head_req.into_parts();
-    // RFC 6455 `101 Switching Protocols` requires HTTP/1.1; never negotiate `h2` upstream.
-    let h1_alpn = ["http/1.1".to_owned()];
-    let (target, _key) = resolve_upstream_target(&state.ctx, &parts, &h1_alpn, uri_rewritten);
-
-    let mut sender = match dial_upstream_h1_only(state, req_ctx, &target, true).await {
+    let mut sender = match dial_upstream_h1_only(state, req_ctx, target, dialer, true).await {
         Ok(sender) => sender,
         Err(error) => {
             state
@@ -895,7 +950,7 @@ async fn handle_websocket_upgrade(
         return bad_gateway(&err, false);
     }
 
-    normalize_request_for_h1(&mut parts, &target, host_explicitly_overridden);
+    normalize_request_for_h1(&mut parts, target, host_explicitly_overridden);
     let upstream_req = http::Request::from_parts(parts, body);
 
     let mut upstream_resp = match sender.send_request(upstream_req).await {
@@ -1021,6 +1076,7 @@ async fn acquire_upstream(
     state: &ConnState,
     req_ctx: &RequestContext,
     target: &UpstreamTarget,
+    dialer: &dyn UpstreamDialer,
     host_pool: &Mutex<HostPool>,
 ) -> Result<UpstreamSender, MitmError> {
     let may_be_h2 = target.is_tls
@@ -1071,7 +1127,7 @@ async fn acquire_upstream(
         // 3. Dial a fresh connection. Hold the per-host lock only when the upstream
         //    may negotiate HTTP/2 so concurrent H2 streams coalesce onto one handshake.
         if may_be_h2 && pool.protocol != UpstreamProtocol::Http1 {
-            let dialed = dial_upstream(state, req_ctx, target).await?;
+            let dialed = dial_upstream(state, req_ctx, target, dialer).await?;
             match dialed {
                 DialedUpstream::Http2(mut sender) => {
                     let generation = pool.h2_generation.wrapping_add(1);
@@ -1100,7 +1156,7 @@ async fn acquire_upstream(
 
         pool.protocol = UpstreamProtocol::Http1;
         drop(pool);
-        let mut sender = dial_upstream_h1_only(state, req_ctx, target, false).await?;
+        let mut sender = dial_upstream_h1_only(state, req_ctx, target, dialer, false).await?;
         sender.ready().await.map_err(|error| {
             MitmError::Http(format!("upstream HTTP/1.1 sender not ready: {error}"))
         })?;
@@ -1108,7 +1164,7 @@ async fn acquire_upstream(
     }
 
     // Fallback after two stale-pool evictions: dial directly.
-    match dial_upstream(state, req_ctx, target).await? {
+    match dial_upstream(state, req_ctx, target, dialer).await? {
         DialedUpstream::Http2(mut sender) => {
             let generation = {
                 let mut pool = host_pool.lock().await;
@@ -1169,9 +1225,10 @@ async fn dial_upstream(
     state: &ConnState,
     req_ctx: &RequestContext,
     target: &UpstreamTarget,
+    dialer: &dyn UpstreamDialer,
 ) -> Result<DialedUpstream, MitmError> {
     let dial_start = Instant::now();
-    let raw = state.dialer.dial(target).await?;
+    let raw = dialer.dial(target).await?;
     let connect_ms = dial_start.elapsed().as_secs_f64() * 1000.0;
     if !target.is_tls {
         req_ctx
@@ -1214,12 +1271,26 @@ async fn dial_upstream_h1_only(
     state: &ConnState,
     req_ctx: &RequestContext,
     target: &UpstreamTarget,
+    dialer: &dyn UpstreamDialer,
     with_upgrades: bool,
 ) -> Result<client_http1::SendRequest<BoxBody>, MitmError> {
-    let mut h1_target = target.clone();
-    h1_target.alpn = vec!["http/1.1".to_owned()];
+    let narrowed;
+    let h1_target = if target.alpn == ["http/1.1"] {
+        target
+    } else {
+        narrowed = UpstreamTarget {
+            host: target.host.clone(),
+            dst_ip: target.dst_ip,
+            port: target.port,
+            is_tls: target.is_tls,
+            sni: target.sni.clone(),
+            alpn: vec!["http/1.1".to_owned()],
+            routing_context: target.routing_context.clone(),
+        };
+        &narrowed
+    };
     let dial_start = Instant::now();
-    let raw = state.dialer.dial(&h1_target).await?;
+    let raw = dialer.dial(h1_target).await?;
     let connect_ms = dial_start.elapsed().as_secs_f64() * 1000.0;
     if !h1_target.is_tls {
         req_ctx
@@ -1454,18 +1525,18 @@ fn unbracket_host(host: &str) -> &str {
 
 fn resolve_upstream_target(
     ctx: &ConnectionContext,
-    parts: &http::request::Parts,
+    uri: &Uri,
     alpn: &[String],
     uri_rewritten: bool,
-) -> (UpstreamTarget, UpstreamKey) {
-    let is_tls = match parts.uri.scheme_str() {
+) -> UpstreamTarget {
+    let is_tls = match uri.scheme_str() {
         Some(scheme) if scheme.eq_ignore_ascii_case("http") => false,
         Some(scheme) if scheme.eq_ignore_ascii_case("https") => true,
         _ => ctx.is_tls,
     };
 
     let ctx_bare_host = unbracket_host(&ctx.target_host);
-    let (host, port) = if let Some(authority) = parts.uri.authority() {
+    let (host, port) = if let Some(authority) = uri.authority() {
         let host = unbracket_host(authority.host()).to_owned();
         let default_port = if is_tls { 443 } else { 80 };
         let port = authority.port_u16().unwrap_or_else(|| {
@@ -1511,22 +1582,15 @@ fn resolve_upstream_target(
         alpn.to_vec()
     };
 
-    let target = UpstreamTarget {
-        host: host.clone(),
+    UpstreamTarget {
+        host,
         dst_ip,
         port,
         is_tls,
-        sni: sni.clone(),
+        sni,
         alpn: target_alpn,
         routing_context: ctx.routing_context.clone(),
-    };
-    let key = UpstreamKey {
-        host,
-        port,
-        is_tls,
-        sni,
-    };
-    (target, key)
+    }
 }
 
 fn format_host_header(host: &str, port: u16, default_port: u16) -> String {

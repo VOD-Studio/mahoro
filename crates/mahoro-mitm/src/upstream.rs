@@ -85,11 +85,39 @@ pub struct UpstreamTarget {
     pub routing_context: Option<RoutingContext>,
 }
 
+/// Per-request decision, made once after request hooks and before any pool lookup.
+pub enum RequestRoute<'a> {
+    /// No routing extension; keep the connection's ordinary upstream pool.
+    Default,
+    /// Use this dialer for the request, including a possible WebSocket upgrade.
+    Forward {
+        dialer: &'a dyn UpstreamDialer,
+        /// Stable policy and chain identity within this engine. `None` requires
+        /// a fresh dial (e.g. when a group can select a different member).
+        pool_id: Option<std::num::NonZeroUsize>,
+    },
+    /// Return HTTP 403 locally.
+    Reject,
+    /// Close the HTTP/1 connection or reset just this HTTP/2 stream.
+    Drop,
+}
+
 /// Dyn-compatible seam for dialing upstream transport connections.
 ///
 /// Implementations in `mahoro-core` must attach an internal MITM-bypass flag so
 /// upstream connections are never re-intercepted recursively (ADR-017).
 pub trait UpstreamDialer: Send + Sync {
+    /// Selects a route for intercepted HTTP requests only. Raw TLS fallback,
+    /// replay and other internal dials never enter this hook.
+    fn route_request(
+        &self,
+        _inbound: Option<&RoutingContext>,
+        _ctx: &crate::interceptor::RequestContext,
+        _request: &http::Request<()>,
+    ) -> RequestRoute<'_> {
+        RequestRoute::Default
+    }
+
     /// Opens a raw stream to `target`.
     fn dial<'a>(
         &'a self,

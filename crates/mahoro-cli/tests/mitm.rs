@@ -94,6 +94,66 @@ fn generate_mitm_ca_outputs_valid_root_ca_and_respects_force() {
     assert_ne!(first_sha, second_sha);
 }
 
+#[test]
+fn config_test_validates_http_request_rules_without_enabling_interception() {
+    let work = tempfile::tempdir().unwrap();
+    let cfg = work.path().join("config.yaml");
+    let check = |yaml: &str, expected: Option<&str>| {
+        std::fs::write(&cfg, yaml).unwrap();
+        let out = Command::new(bin())
+            .args(["-t", "-d"])
+            .arg(work.path())
+            .arg("-f")
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.success(), expected.is_none(), "{text}");
+        if let Some(expected) = expected {
+            assert!(text.contains(expected), "{text}");
+        }
+    };
+    check("http-engine:\n  request-rules: []\n", None);
+    let rules = "http-engine:\n  request-rules:\n    - 'USER-AGENT,Player/*,DIRECT'\n";
+    #[cfg(not(feature = "mitm"))]
+    check(rules, Some("http-engine is disabled"));
+    #[cfg(feature = "mitm")]
+    {
+        check(rules, Some("requires http-engine.enable or mitm.enable"));
+        check(
+            &format!("mitm:\n  enable: true\n  hostname: [route.test]\n{rules}"),
+            None,
+        );
+        check(
+            "http-engine:\n  enable: true\n  request-rules:\n    - 'URL-REGEX,/key/[a-z]{1,3}$,REJECT-DROP'\n",
+            None,
+        );
+        for line in [
+            "DOMAIN,route.test,DIRECT",
+            "URL-REGEX,[,DIRECT",
+            "USER-AGENT,,DIRECT",
+            "USER-AGENT,app",
+            "URL-REGEX,.*,missing",
+            "URL-REGEX,.*,PASS",
+        ] {
+            check(
+                &format!("http-engine:\n  enable: true\n  request-rules:\n    - '{line}'\n"),
+                Some("http-engine.request-rules[0]"),
+            );
+        }
+        assert!(
+            !work
+                .path()
+                .join(mahoro_mitm::ca::DEFAULT_CA_CERT_FILENAME)
+                .exists()
+        );
+    }
+}
+
 #[cfg(feature = "mitm")]
 #[test]
 fn config_test_is_side_effect_free_and_rejects_invalid_ca() {
@@ -1447,6 +1507,8 @@ async fn live_daemon_m2_https_plaintext_rewrites_map_local_controller_and_hot_re
             "    - 'app.m2.test'\n",
             "  ports:\n",
             "    - {tls_origin_port}\n",
+            "http-engine:\n",
+            "  request-rules: ['URL-REGEX,/blocked$,REJECT']\n",
             "rewrite:\n",
             "  - id: ad-pixel\n",
             "    tag: ads\n",
@@ -1572,6 +1634,35 @@ async fn live_daemon_m2_https_plaintext_rewrites_map_local_controller_and_hot_re
         rules.iter().find(|r| r["id"] == "upgrade-plan").unwrap()["hits"],
         1
     );
+
+    // Request rules can be attached to TLS-only MITM. An invalid candidate
+    // cannot replace the current policy; a valid replacement takes effect.
+    for (policy, expected_reload, expected_get) in [
+        ("missing-exit", 400, 403),
+        ("DIRECT", 204, 200),
+    ] {
+        let yaml = phase2_yaml.replace("/blocked$,REJECT", &format!("/blocked$,{policy}"));
+        let payload = serde_json::to_vec(&json!({ "payload": yaml })).unwrap();
+        let (status, _, _) = ctrl_req(
+            ctrl_port,
+            "PUT",
+            "/configs?force=true",
+            auth,
+            Some(&payload),
+        )
+        .await;
+        assert_eq!(status, expected_reload);
+        let (status, _, _) = https_via_connect(
+            proxy_port,
+            "app.m2.test",
+            tls_origin_port,
+            "/blocked",
+            ca.cert_pem(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, expected_get);
+    }
 
     tls_origin_task.abort();
     plain_origin_task.abort();
@@ -2505,6 +2596,10 @@ mitm:
     - api.m4.test
   ports:
     - {origin_port}
+http-engine:
+  request-rules:
+    - 'USER-AGENT,Scripted/*,REJECT'
+    - 'URL-REGEX,/sub$,REJECT'
 modules:
   - name: sg-ads
     path: ads.sgmodule
@@ -2513,6 +2608,11 @@ modules:
   - name: stash-rule
     path: stash.stoverride
 scripts:
+  - name: route-agent
+    type: http-request
+    match: '/script-route$'
+    code: |
+      $done({{ headers: {{ "User-Agent": "Scripted/2" }} }});
   - name: mock-req
     type: http-request
     match: "^https://api\\.m4\\.test:{origin_port}/short$"
@@ -2680,6 +2780,13 @@ scripts:
         0,
         "pre-dial JS short-circuit must not dial upstream"
     );
+
+    // The routing hook sees script mutations. The /sub rule must not apply to
+    // the internal $httpClient invocation below.
+    let (route_status, _, _) =
+        https_get_via_proxy("api.m4.test", "/script-route", ca1.cert_pem()).await;
+    assert_eq!(route_status, 403);
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
 
     // 6. JS `http-response` mutates gzipped JSON response cleanly (Content-Encoding stripped).
     let (vip_status, vip_hdrs, vip_body) =

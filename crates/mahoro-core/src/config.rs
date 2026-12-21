@@ -1402,6 +1402,7 @@ pub(crate) fn parse_with_home(
     let (mitm, http_engine, mitm_rules, capture) = {
         let mitm = mitm::validate_mitm(&raw.mitm, home)?;
         let http_engine = mitm::validate_http_engine(&raw.http_engine)?;
+        mitm::validate_request_rules(&raw, |name| adapters.contains(name))?;
         let default_max_body = http_engine
             .as_ref()
             .map_or(DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE, |he| he.max_body_size);

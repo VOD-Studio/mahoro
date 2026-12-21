@@ -124,6 +124,10 @@ impl Default for RawMitm {
 #[serde(default, rename_all = "kebab-case")]
 pub struct RawHttpEngine {
     pub enable: bool,
+    /// Ordered `URL-REGEX,<regex>,<proxy>` or `USER-AGENT,<glob>,<proxy>`
+    /// policies for requests already admitted to the HTTP Engine (including TLS MITM).
+    #[serde(deserialize_with = "null_default")]
+    pub request_rules: Vec<String>,
     #[serde(deserialize_with = "null_default")]
     pub hostname: Vec<String>,
     #[serde(
@@ -142,6 +146,7 @@ impl Default for RawHttpEngine {
     fn default() -> Self {
         Self {
             enable: false,
+            request_rules: Vec::new(),
             hostname: Vec::new(),
             ports: default_http_engine_ports(),
             max_body_size: DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE,
@@ -888,6 +893,33 @@ pub fn validate_mitm(
     Ok(Some(ValidatedMitm {
         matcher: Arc::new(matcher),
     }))
+}
+
+/// Request rules do not authorize interception. Both admission policies and the
+/// candidate's adapter table are available here, including for read-only `-t`.
+#[cfg(feature = "mitm")]
+pub(super) fn validate_request_rules(
+    raw: &super::RawConfig,
+    has_adapter: impl Fn(&str) -> bool,
+) -> Result<(), ConfigError> {
+    if raw.http_engine.request_rules.is_empty() {
+        return Ok(());
+    }
+    if !raw.http_engine.enable && !raw.mitm.enable {
+        return Err(ConfigError::Validation(
+            "http-engine.request-rules requires http-engine.enable or mitm.enable".to_owned(),
+        ));
+    }
+    for (index, line) in raw.http_engine.request_rules.iter().enumerate() {
+        let (_, name) = crate::mitm::RequestPredicate::parse(index, line)
+            .map_err(ConfigError::Validation)?;
+        if !has_adapter(name) {
+            return Err(ConfigError::Validation(format!(
+                "http-engine.request-rules[{index}]: proxy [{name}] not found"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Validates `http-engine:` read-only.
@@ -1767,7 +1799,7 @@ pub(crate) fn validate_mitm_without_feature(
     if mitm.enable {
         return Err(ConfigError::Validation(MITM_DISABLED_ERROR.to_owned()));
     }
-    if http_engine.enable {
+    if http_engine.enable || !http_engine.request_rules.is_empty() {
         return Err(ConfigError::Validation(
             HTTP_ENGINE_DISABLED_ERROR.to_owned(),
         ));

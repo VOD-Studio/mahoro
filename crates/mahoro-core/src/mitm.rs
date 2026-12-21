@@ -15,7 +15,9 @@ pub use mahoro_mitm::capture::{
 use mahoro_mitm::cert::LazyCertIssuer;
 use mahoro_mitm::engine::{MitmEngine, MitmEngineConfig};
 use mahoro_mitm::http_engine::HttpEngine;
-use mahoro_mitm::interceptor::{Interceptor, InterceptorChain, NoopInterceptor};
+use mahoro_mitm::interceptor::{
+    Interceptor, InterceptorChain, NoopInterceptor, RequestContext, current_request_url,
+};
 use mahoro_mitm::map_local::MapLocalInterceptor;
 use mahoro_mitm::matcher::HostPortMatcher;
 use mahoro_mitm::pinning::{PinningConfig, PinningEvent, PinningInterceptor, PinningTracker};
@@ -26,12 +28,15 @@ pub use mahoro_mitm::replay::{
 use mahoro_mitm::rewrite::RewriteInterceptor;
 pub use mahoro_mitm::rewrite::{RuleSummary, StatusFilter};
 use mahoro_mitm::upstream::{
-    BoxedStream, UpstreamDialer, UpstreamTarget, UpstreamTlsConfig, UpstreamTlsConnector,
+    BoxedStream, RequestRoute, RoutingContext, UpstreamDialer, UpstreamTarget, UpstreamTlsConfig,
+    UpstreamTlsConnector,
 };
 use mahoro_mitm::{BoxFuture, MitmError};
+use mahoro_outbound::adapter::ProxyAdapter;
+use regex::Regex;
 
 use crate::config::RawConfig;
-use crate::tunnel::Tunnel;
+use crate::tunnel::{MatchOutcome, Tunnel};
 
 /// Runtime state for pre-dial TLS MITM Interception attached to a [`Tunnel`].
 pub struct MitmRuntime {
@@ -98,7 +103,7 @@ impl MitmRuntime {
         pinning_config: PinningConfig,
     ) -> Result<Self, MitmError> {
         let upstream_tls = build_upstream_tls_connector(raw)?;
-        let dialer = Arc::new(TunnelUpstreamDialer::new(Arc::downgrade(tunnel)));
+        let dialer = http_dialer(raw, tunnel)?;
         let http_engine = Arc::new(HttpEngine::new(
             dialer,
             Arc::new(upstream_tls),
@@ -210,7 +215,7 @@ impl HttpEngineRuntime {
         max_body_size: usize,
     ) -> Result<Self, MitmError> {
         let upstream_tls = build_upstream_tls_connector(raw)?;
-        let dialer = Arc::new(TunnelUpstreamDialer::new(Arc::downgrade(tunnel)));
+        let dialer = http_dialer(raw, tunnel)?;
         let http_engine = Arc::new(HttpEngine::new(dialer, Arc::new(upstream_tls), interceptor));
         Ok(Self::with_shared_engine(
             matcher,
@@ -379,6 +384,179 @@ fn format_pinning_warning(event: &PinningEvent) -> String {
     )
 }
 
+/// Only the first and last commas delimit fields: regex quantifiers and
+/// literal commas in user agents survive without an additional escaping layer.
+pub(crate) enum RequestPredicate {
+    Url(Regex),
+    UserAgent(Regex),
+}
+
+impl RequestPredicate {
+    pub(crate) fn parse(index: usize, line: &str) -> Result<(Self, &str), String> {
+        let error = |reason: &str| format!("http-engine.request-rules[{index}]: {reason}");
+        let invalid = || error("expected predicate,pattern,proxy");
+        let (kind, rest) = line.split_once(',').ok_or_else(invalid)?;
+        let (pattern, name) = rest.rsplit_once(',').ok_or_else(invalid)?;
+        let pattern = pattern.trim();
+        let name = name.trim();
+        if pattern.is_empty() || name.is_empty() {
+            return Err(error("pattern and proxy must not be empty"));
+        }
+        if matches!(name, "PASS" | "PASS-RULE" | "COMPATIBLE") {
+            return Err(error(
+                "expected a TCP proxy, group, DIRECT, REJECT or REJECT-DROP",
+            ));
+        }
+        let predicate = match kind.trim() {
+            "URL-REGEX" => Regex::new(pattern).map(Self::Url),
+            "USER-AGENT" => {
+                let glob = regex::escape(pattern)
+                    .replace(r"\*", ".*")
+                    .replace(r"\?", ".");
+                Regex::new(&format!(r"(?i)\A{glob}\z")).map(Self::UserAgent)
+            }
+            _ => return Err(error("expected URL-REGEX or USER-AGENT")),
+        }
+        .map_err(|e| error(&e.to_string()))?;
+        Ok((predicate, name))
+    }
+}
+
+/// Bind each route to this configuration generation's adapter, not just its
+/// name. A group remains live, so its member is chosen by dial_tracked, never
+/// speculatively via chain() before a pool lookup.
+struct RequestProxy {
+    tunnel: Weak<Tunnel>,
+    adapter: Arc<dyn ProxyAdapter>,
+    predicate: &'static str,
+    pool_id: Option<std::num::NonZeroUsize>,
+}
+
+enum RequestExit {
+    Reject,
+    Drop,
+    Proxy(RequestProxy),
+}
+
+struct RequestRouter {
+    default: TunnelUpstreamDialer,
+    rules: Vec<(RequestPredicate, RequestExit)>,
+}
+
+fn http_dialer(raw: &RawConfig, tunnel: &Arc<Tunnel>) -> Result<Arc<dyn UpstreamDialer>, MitmError> {
+    let default = TunnelUpstreamDialer::new(Arc::downgrade(tunnel));
+    if raw.http_engine.request_rules.is_empty() {
+        return Ok(Arc::new(default));
+    }
+    let mut rules = Vec::with_capacity(raw.http_engine.request_rules.len());
+    for (index, line) in raw.http_engine.request_rules.iter().enumerate() {
+        let (predicate, name) =
+            RequestPredicate::parse(index, line).map_err(MitmError::InvalidConfig)?;
+        let exit = match name {
+            "REJECT" => RequestExit::Reject,
+            "REJECT-DROP" => RequestExit::Drop,
+            _ => {
+                let adapter = tunnel.get_proxy(name).ok_or_else(|| {
+                    MitmError::InvalidConfig(format!(
+                        "http-engine.request-rules[{index}]: proxy [{name}] not found"
+                    ))
+                })?;
+                // Pool only a pinned single-hop adapter. Chained, provider and
+                // group routes can change underneath a downstream connection.
+                let reusable = adapter.members().is_none()
+                    && adapter.dialer_proxy().is_none()
+                    && adapter.provider_name().is_empty();
+                RequestExit::Proxy(RequestProxy {
+                    tunnel: Arc::downgrade(tunnel),
+                    adapter,
+                    predicate: match predicate {
+                        RequestPredicate::Url(_) => "URL-REGEX",
+                        RequestPredicate::UserAgent(_) => "USER-AGENT",
+                    },
+                    pool_id: if reusable {
+                        std::num::NonZeroUsize::new(index + 1)
+                    } else {
+                        None
+                    },
+                })
+            }
+        };
+        rules.push((predicate, exit));
+    }
+    Ok(Arc::new(RequestRouter { default, rules }))
+}
+
+impl UpstreamDialer for RequestRouter {
+    fn route_request(
+        &self,
+        inbound: Option<&RoutingContext>,
+        ctx: &RequestContext,
+        request: &hyper::Request<()>,
+    ) -> RequestRoute<'_> {
+        // Forced listeners precede all request policy, even rejects. Unmatched
+        // requests use ordinary inbound rules (including source/process rules).
+        // Either path can resolve to a different chain on the next request.
+        let fallback = RequestRoute::Forward {
+            dialer: &self.default,
+            pool_id: None,
+        };
+        if inbound
+            .and_then(RoutingContext::downcast_ref::<Metadata>)
+            .is_some_and(|metadata| !metadata.special_proxy.is_empty())
+        {
+            return fallback;
+        }
+        let mut url = None;
+        for (predicate, exit) in &self.rules {
+            let matched = match predicate {
+                RequestPredicate::Url(regex) => {
+                    regex.is_match(url.get_or_insert_with(|| current_request_url(ctx, request)))
+                }
+                RequestPredicate::UserAgent(regex) => request
+                    .headers()
+                    .get_all(hyper::header::USER_AGENT)
+                    .iter()
+                    .any(|value| value.to_str().is_ok_and(|s| regex.is_match(s))),
+            };
+            if matched {
+                return match exit {
+                    RequestExit::Reject => RequestRoute::Reject,
+                    RequestExit::Drop => RequestRoute::Drop,
+                    RequestExit::Proxy(proxy) => RequestRoute::Forward {
+                        dialer: proxy,
+                        pool_id: proxy.pool_id,
+                    },
+                };
+            }
+        }
+        fallback
+    }
+
+    fn dial<'a>(
+        &'a self,
+        target: &'a UpstreamTarget,
+    ) -> BoxFuture<'a, Result<BoxedStream, MitmError>> {
+        self.default.dial(target)
+    }
+}
+
+impl UpstreamDialer for RequestProxy {
+    fn dial<'a>(
+        &'a self,
+        target: &'a UpstreamTarget,
+    ) -> BoxFuture<'a, Result<BoxedStream, MitmError>> {
+        Box::pin(async move {
+            let matched = MatchOutcome {
+                adapter: Arc::clone(&self.adapter),
+                rule_name: self.predicate.to_owned(),
+                // Do not copy the URL, agent or regex into connection diagnostics.
+                rule_payload: self.adapter.name().to_owned(),
+            };
+            dial_tunnel(active_tunnel(&self.tunnel)?, target, Some(matched)).await
+        })
+    }
+}
+
 /// [`UpstreamDialer`] that routes and dials MITM upstream TCP connections through a [`Tunnel`].
 ///
 /// Stores a [`Weak`] reference to the owning [`Tunnel`] to avoid reference cycles, and tags
@@ -418,18 +596,40 @@ impl UpstreamDialer for TunnelUpstreamDialer {
         target: &'a UpstreamTarget,
     ) -> BoxFuture<'a, Result<BoxedStream, MitmError>> {
         Box::pin(async move {
-            let tunnel = self
-                .tunnel
-                .upgrade()
-                .ok_or_else(|| MitmError::Upstream("MITM tunnel has retired".to_owned()))?;
-            let metadata = target_to_metadata(target);
-            let stream = tunnel
-                .dial_mitm_upstream_via(metadata, self.proxy_override.as_deref())
-                .await
-                .map_err(|error| MitmError::Upstream(error.to_string()))?;
-            Ok(Box::new(stream) as BoxedStream)
+            let tunnel = active_tunnel(&self.tunnel)?;
+            let matched = if let Some(name) = &self.proxy_override {
+                let adapter = tunnel
+                    .get_proxy(name)
+                    .ok_or_else(|| MitmError::Upstream(format!("unknown proxy adapter: {name}")))?;
+                Some(MatchOutcome {
+                    adapter,
+                    rule_name: "ReplayProxy".to_owned(),
+                    rule_payload: name.clone(),
+                })
+            } else {
+                None
+            };
+            dial_tunnel(tunnel, target, matched).await
         })
     }
+}
+
+fn active_tunnel(tunnel: &Weak<Tunnel>) -> Result<Arc<Tunnel>, MitmError> {
+    tunnel
+        .upgrade()
+        .ok_or_else(|| MitmError::Upstream("MITM tunnel has retired".to_owned()))
+}
+
+async fn dial_tunnel(
+    tunnel: Arc<Tunnel>,
+    target: &UpstreamTarget,
+    matched: Option<MatchOutcome>,
+) -> Result<BoxedStream, MitmError> {
+    let stream = tunnel
+        .dial_mitm_upstream_via(target_to_metadata(target), matched)
+        .await
+        .map_err(|error| MitmError::Upstream(error.to_string()))?;
+    Ok(Box::new(stream) as BoxedStream)
 }
 
 /// Executes an authenticated HTTP/HTTPS request replay through `tunnel` (`skip_mitm = true`),

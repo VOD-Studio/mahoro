@@ -2127,7 +2127,7 @@ impl Tunnel {
     pub(crate) async fn dial_mitm_upstream_via(
         &self,
         mut metadata: Metadata,
-        proxy_override: Option<&str>,
+        proxy_override: Option<MatchOutcome>,
     ) -> io::Result<mahoro_outbound::adapter::BoxedStream> {
         metadata.skip_mitm = true;
         if !self.allows_inbound(metadata.inbound_type) {
@@ -2144,20 +2144,9 @@ impl Tunnel {
         if missing_fakeip {
             return Err(io::Error::other("fake DNS record missing"));
         }
-        let matched = if let Some(name) = proxy_override.map(str::trim).filter(|s| !s.is_empty()) {
-            let adapter = self.proxies_snapshot().get(name).cloned().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("unknown proxy adapter: {name}"),
-                )
-            })?;
-            MatchOutcome {
-                adapter,
-                rule_name: "ReplayProxy".to_owned(),
-                rule_payload: name.to_owned(),
-            }
-        } else {
-            self.match_inbound(&mut metadata).await?
+        let matched = match proxy_override {
+            Some(matched) => matched,
+            None => self.match_inbound(&mut metadata).await?,
         };
         let ctx = self.dial_context();
         let hosts_target = self.hosts_dial_target(&mut metadata);
