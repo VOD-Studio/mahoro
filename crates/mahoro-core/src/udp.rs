@@ -286,12 +286,14 @@ impl Tunnel {
                 let addr = if let Some(cached) = cached {
                     cached
                 } else {
-                    let Ok(addr) = Self::resolve_udp_packet(
+                    // Only a new destination needs resolver state. Don't keep
+                    // space for it throughout each 60-second idle interval.
+                    let Ok(addr) = Box::pin(Self::resolve_udp_packet(
                         &packet.resolver,
                         &packet.target,
                         socket.as_ref(),
                         direct_ip_preference,
-                    )
+                    ))
                     .await
                     else {
                         continue;

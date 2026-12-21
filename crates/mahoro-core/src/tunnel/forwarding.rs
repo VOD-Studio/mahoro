@@ -187,22 +187,24 @@ impl Tunnel {
             })
     }
 
+    #[cfg(feature = "embed")]
     pub(crate) async fn forward_inbound(
         &self,
         inbound: InboundType,
         work: impl Future<Output = io::Result<()>>,
     ) -> io::Result<()> {
-        #[cfg(feature = "embed")]
-        {
-            let Some(generation) = self.admit_forwarding(inbound) else {
-                return Ok(());
-            };
-            generation.run(work).await.unwrap_or(Ok(()))
-        }
-        #[cfg(not(feature = "embed"))]
-        {
-            let _ = inbound;
-            work.await
-        }
+        let Some(generation) = self.admit_forwarding(inbound) else {
+            return Ok(());
+        };
+        generation.run(work).await.unwrap_or(Ok(()))
+    }
+
+    #[cfg(not(feature = "embed"))]
+    pub(crate) fn forward_inbound<F: Future<Output = io::Result<()>>>(
+        &self,
+        _inbound: InboundType,
+        work: F,
+    ) -> F {
+        work
     }
 }

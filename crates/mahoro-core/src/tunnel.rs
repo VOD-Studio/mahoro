@@ -1507,10 +1507,15 @@ impl Tunnel {
     }
 
     async fn resolve_rule_host(&self, host: &str) -> Option<IpAddr> {
-        with_query_initiator(QueryInitiator::Rule, self.resolver.resolve_real_ip(host))
-            .await
-            .ok()
-            .and_then(|result| result.choose_ip(IpFamily::V4))
+        // Keep the upstream race out of every idle relay's future, including
+        // the overwhelmingly common no-lookup path.
+        Box::pin(with_query_initiator(
+            QueryInitiator::Rule,
+            self.resolver.resolve_real_ip(host),
+        ))
+        .await
+        .ok()
+        .and_then(|result| result.choose_ip(IpFamily::V4))
     }
 
     async fn match_compiled_rules(
