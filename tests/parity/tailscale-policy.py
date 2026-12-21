@@ -36,7 +36,7 @@ def main():
         }]}
         cases = []
         for setting, value, diagnostic in [
-            ("control-url", "ftp://control.example.test", "Tailscale control-url must be an http or https URL with a host"),
+            ("control-url", "ftp://control.example.test", "invalid Tailscale control-url"),
             ("state-dir", str(work / "outside"), "path is not subpath of home directory"),
             ("routing-mark", -1, "invalid Tailscale routing-mark"),
         ]:
@@ -47,7 +47,7 @@ def main():
         node = base["proxies"][0]
         for setting, payload, options, diagnostic in [
             ("inline-payload", [{**node, "control-url": "ftp://control.example.test"}], {},
-             "Tailscale control-url must be an http or https URL with a host"),
+             "invalid Tailscale control-url"),
             ("provider-state", [{**node, "state-dir": str(work / "outside")}], {},
              "path is not subpath of home directory"),
             ("provider-mark", [{**node, "routing-mark": -1}], {},
