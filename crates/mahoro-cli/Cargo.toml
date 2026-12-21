@@ -75,9 +75,11 @@ libloading = "0.9.1"
 
 [dev-dependencies]
 flate2 = "1"
+serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
-trycmd = "1"
+snapbox = { version = "1.2.2", features = ["cmd", "dir"] }
 tempfile = "3"
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
 x509-parser = "0.18"
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 rustls = { version = "0.23", default-features = false }
