@@ -124,6 +124,11 @@ traffic-ledger: {enable: true, track-host: false, track-application: false, utc-
 
 [OpenWrt 软件包、安全部署与 LuCI](openwrt/README.md)
 
+没有实际监听的 Controller（包括 TLS、Unix 套接字和命名管道），且未启用决策记录、
+事件簿或流量账本时，守护进程对新连接省去展示字段。中途启用 Controller 后，
+能查看新连接及仍存活的完整记录，不补造旧连接详情。总流量和全部关闭仍覆盖所有
+连接。嵌入模式始终保留完整跟踪。
+
 ## 性能与资源对比
 
 在 Linux x86-64（Ryzen 7 5800，本机回环）上对比同版本 Mihomo `v1.19.35`（`with_gvisor`）与 Mahoro 默认 Release 构建：

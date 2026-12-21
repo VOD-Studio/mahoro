@@ -207,6 +207,12 @@ to clear that history while enabled, without clearing other cache data.
 
 [OpenWrt packages, safe rollout and LuCI](openwrt/README.md)
 
+With no listening Controller (including TLS, Unix sockets and named pipes)
+and no notes, logbook or ledger, the daemon skips display metadata on new
+flows. Enabling a Controller later shows new flows and surviving detailed
+ones, not reconstructed records. Totals and close-all still cover every
+flow. Embedded hosts always get full tracking.
+
 ## Benchmarks
 
 Measured on Linux x86-64 (Ryzen 7 5800, loopback) against Mihomo `v1.19.35`
