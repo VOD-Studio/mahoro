@@ -279,6 +279,8 @@ pub struct RawConfig {
     pub scripts: Vec<RawScriptRule>,
     #[serde(deserialize_with = "null_default")]
     pub modules: Vec<RawModule>,
+    #[serde(deserialize_with = "null_default")]
+    pub connection_trace: RawConnectionTrace,
     pub clash_for_android: RawClashForAndroid,
 }
 
@@ -357,8 +359,58 @@ impl Default for RawConfig {
             capture: RawCapture::default(),
             scripts: Vec::new(),
             modules: Vec::new(),
+            connection_trace: RawConnectionTrace::default(),
             clash_for_android: RawClashForAndroid::default(),
         }
+    }
+}
+
+/// Top-level opt-in `connection-trace:` YAML configuration block (off by default, ADR-002).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct RawConnectionTrace {
+    pub enable: bool,
+    pub max_events_per_flow: usize,
+    pub max_bytes_per_flow: usize,
+    pub max_flows: usize,
+    pub max_total_bytes: usize,
+    pub retention_ttl_ms: u64,
+    pub max_active_lifetime_ms: u64,
+}
+
+impl Default for RawConnectionTrace {
+    fn default() -> Self {
+        let defaults = mahoro_common::conn_trace::ConnectionTraceConfig::default();
+        Self {
+            enable: defaults.enable,
+            max_events_per_flow: defaults.max_events_per_flow,
+            max_bytes_per_flow: defaults.max_bytes_per_flow,
+            max_flows: defaults.max_flows,
+            max_total_bytes: defaults.max_total_bytes,
+            retention_ttl_ms: defaults.retention_ttl.as_millis() as u64,
+            max_active_lifetime_ms: defaults.max_active_lifetime.as_millis() as u64,
+        }
+    }
+}
+
+impl RawConnectionTrace {
+    /// Converts and validates this YAML block into a runtime [`mahoro_common::conn_trace::ConnectionTraceConfig`].
+    pub fn to_trace_config(
+        &self,
+    ) -> Result<mahoro_common::conn_trace::ConnectionTraceConfig, String> {
+        let cfg = mahoro_common::conn_trace::ConnectionTraceConfig {
+            enable: self.enable,
+            max_events_per_flow: self.max_events_per_flow,
+            max_bytes_per_flow: self.max_bytes_per_flow,
+            max_flows: self.max_flows,
+            max_total_bytes: self.max_total_bytes,
+            retention_ttl: std::time::Duration::from_millis(self.retention_ttl_ms),
+            max_active_lifetime: std::time::Duration::from_millis(self.max_active_lifetime_ms),
+        };
+        if cfg.enable {
+            cfg.validate()?;
+        }
+        Ok(cfg)
     }
 }
 
@@ -1437,6 +1489,12 @@ pub(crate) fn parse_with_home(
     let modules = mitm::validate_modules(&raw.modules, home)?;
     #[cfg(not(feature = "mitm-script"))]
     mitm::validate_scripts_without_feature(&raw.scripts, &raw.modules)?;
+
+    if raw.connection_trace.enable {
+        raw.connection_trace
+            .to_trace_config()
+            .map_err(ConfigError::from)?;
+    }
 
     Ok(ValidatedConfig {
         raw,

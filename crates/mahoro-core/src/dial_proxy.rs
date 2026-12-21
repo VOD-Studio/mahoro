@@ -97,8 +97,71 @@ impl ProxyDialer for RuntimeProxyDialer {
         context: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
-            let adapter = self.proxy(name)?;
-            let dial = adapter.dial_tracked(&metadata, context).await?;
+            let trace_start = mahoro_common::conn_trace::is_active().then(std::time::Instant::now);
+            let target_host = trace_start.map(|_| {
+                if !metadata.host.is_empty() {
+                    metadata.host.clone()
+                } else {
+                    metadata.dst_ip.map(|ip| ip.to_string()).unwrap_or_default()
+                }
+            });
+            let target_port = metadata.dst_port;
+            let adapter = match self.proxy(name) {
+                Ok(adapter) => adapter,
+                Err(error) => {
+                    if let Some(start) = trace_start {
+                        mahoro_common::conn_trace::record_with(|| {
+                            mahoro_common::conn_trace::TraceStage::DialerProxy {
+                                via_proxy: name.to_owned(),
+                                network: "tcp",
+                                target_host: target_host.unwrap_or_default(),
+                                target_port,
+                                outcome: "error",
+                                duration_us: start.elapsed().as_micros() as u64,
+                                chain: Vec::new(),
+                                error: Some(error.to_string()),
+                            }
+                        });
+                    }
+                    return Err(error);
+                }
+            };
+            let result = adapter.dial_tracked(&metadata, context).await;
+            if let Some(start) = trace_start {
+                let duration_us = start.elapsed().as_micros() as u64;
+                match &result {
+                    Ok(dial) => {
+                        let chain = dial.chain.clone();
+                        mahoro_common::conn_trace::record_with(|| {
+                            mahoro_common::conn_trace::TraceStage::DialerProxy {
+                                via_proxy: name.to_owned(),
+                                network: "tcp",
+                                target_host: target_host.unwrap_or_default(),
+                                target_port,
+                                outcome: "ok",
+                                duration_us,
+                                chain,
+                                error: None,
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        mahoro_common::conn_trace::record_with(|| {
+                            mahoro_common::conn_trace::TraceStage::DialerProxy {
+                                via_proxy: name.to_owned(),
+                                network: "tcp",
+                                target_host: target_host.unwrap_or_default(),
+                                target_port,
+                                outcome: "error",
+                                duration_us,
+                                chain: Vec::new(),
+                                error: Some(error.to_string()),
+                            }
+                        });
+                    }
+                }
+            }
+            let dial = result?;
             Ok(self.stats.track_stream(dial, metadata, None))
         })
     }
@@ -110,7 +173,27 @@ impl ProxyDialer for RuntimeProxyDialer {
         context: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<Box<dyn DatagramSocket>>> {
         Box::pin(async move {
-            let adapter = self.proxy(name)?;
+            let trace_start = mahoro_common::conn_trace::is_active().then(std::time::Instant::now);
+            let adapter = match self.proxy(name) {
+                Ok(adapter) => adapter,
+                Err(error) => {
+                    if let Some(start) = trace_start {
+                        mahoro_common::conn_trace::record_with(|| {
+                            mahoro_common::conn_trace::TraceStage::DialerProxy {
+                                via_proxy: name.to_owned(),
+                                network: "udp",
+                                target_host: target.ip().to_string(),
+                                target_port: target.port(),
+                                outcome: "error",
+                                duration_us: start.elapsed().as_micros() as u64,
+                                chain: Vec::new(),
+                                error: Some(error.to_string()),
+                            }
+                        });
+                    }
+                    return Err(error);
+                }
+            };
             let metadata = Metadata {
                 inbound_type: InboundType::Inner,
                 network: Network::Udp,
@@ -118,7 +201,42 @@ impl ProxyDialer for RuntimeProxyDialer {
                 dst_port: target.port(),
                 ..Default::default()
             };
-            let dial = adapter.dial_datagram(&metadata, context).await?;
+            let result = adapter.dial_datagram(&metadata, context).await;
+            if let Some(start) = trace_start {
+                let duration_us = start.elapsed().as_micros() as u64;
+                match &result {
+                    Ok(dial) => {
+                        let chain = dial.chain.clone();
+                        mahoro_common::conn_trace::record_with(|| {
+                            mahoro_common::conn_trace::TraceStage::DialerProxy {
+                                via_proxy: name.to_owned(),
+                                network: "udp",
+                                target_host: target.ip().to_string(),
+                                target_port: target.port(),
+                                outcome: "ok",
+                                duration_us,
+                                chain,
+                                error: None,
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        mahoro_common::conn_trace::record_with(|| {
+                            mahoro_common::conn_trace::TraceStage::DialerProxy {
+                                via_proxy: name.to_owned(),
+                                network: "udp",
+                                target_host: target.ip().to_string(),
+                                target_port: target.port(),
+                                outcome: "error",
+                                duration_us,
+                                chain: Vec::new(),
+                                error: Some(error.to_string()),
+                            }
+                        });
+                    }
+                }
+            }
+            let dial = result?;
             Ok(self.stats.track_datagram(dial, metadata, None))
         })
     }

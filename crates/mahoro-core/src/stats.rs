@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use dashmap::DashMap;
+use mahoro_common::conn_trace::ConnectionTraceStore;
 use mahoro_common::metadata::Metadata;
 #[cfg(feature = "embed")]
 use mahoro_common::observer::ObserverSlot;
@@ -158,14 +159,20 @@ impl ConnectionTracker {
         self.push_to_manager
     }
 
-    /// 返回本连接的累计（上传、下载）字节数，不复制元数据。
-    #[cfg(feature = "embed")]
+    /// Returns the cumulative `(upload, download)` bytes transferred on this connection.
     #[must_use]
-    pub fn total(&self) -> (i64, i64) {
+    pub fn transfer_totals(&self) -> (i64, i64) {
         (
             self.upload_total.load(Ordering::Relaxed),
             self.download_total.load(Ordering::Relaxed),
         )
+    }
+
+    /// 返回本连接的累计（上传、下载）字节数，不复制元数据。
+    #[cfg(feature = "embed")]
+    #[must_use]
+    pub fn total(&self) -> (i64, i64) {
+        self.transfer_totals()
     }
 
     #[cfg(feature = "embed")]
@@ -251,9 +258,9 @@ impl ConnectionTracker {
 }
 
 /// Global connection registry and traffic statistics manager (`tunnel/statistic.Manager`).
-#[derive(Default)]
 pub struct ConnectionManager {
     connections: DashMap<Uuid, Arc<ConnectionTracker>>,
+    traces: Arc<ConnectionTraceStore>,
     #[cfg(feature = "embed")]
     observer: ObserverSlot<dyn ConnectionObserver>,
     upload_temp: AtomicI64,
@@ -263,6 +270,24 @@ pub struct ConnectionManager {
     upload_total: AtomicI64,
     download_total: AtomicI64,
     memory: AtomicU64,
+}
+
+impl Default for ConnectionManager {
+    fn default() -> Self {
+        Self {
+            connections: DashMap::new(),
+            traces: ConnectionTraceStore::new_arc(),
+            #[cfg(feature = "embed")]
+            observer: ObserverSlot::default(),
+            upload_temp: AtomicI64::default(),
+            download_temp: AtomicI64::default(),
+            upload_blip: AtomicI64::default(),
+            download_blip: AtomicI64::default(),
+            upload_total: AtomicI64::default(),
+            download_total: AtomicI64::default(),
+            memory: AtomicU64::default(),
+        }
+    }
 }
 
 impl std::fmt::Debug for ConnectionManager {
@@ -283,6 +308,12 @@ impl ConnectionManager {
     #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Returns the opt-in, bounded [`ConnectionTraceStore`] attached to this manager.
+    #[must_use]
+    pub fn traces(&self) -> &Arc<ConnectionTraceStore> {
+        &self.traces
     }
 
     /// 更换或卸载返回后，旧回调已退出。新观察者可在注册后取快照，存量连接移出时也会收到通知。
@@ -317,7 +348,15 @@ impl ConnectionManager {
 
     /// Creates, registers, and returns a new [`ConnectionTracker`].
     pub fn track(self: &Arc<Self>, params: NewTrackerParams) -> Arc<ConnectionTracker> {
-        let id = Uuid::new_v4();
+        self.track_with_id(Uuid::new_v4(), params)
+    }
+
+    /// Creates, registers, and returns a new [`ConnectionTracker`] with an explicit correlation UUID.
+    pub fn track_with_id(
+        self: &Arc<Self>,
+        id: Uuid,
+        params: NewTrackerParams,
+    ) -> Arc<ConnectionTracker> {
         if params.push_to_manager {
             #[cfg(feature = "embed")]
             if params.metadata.inbound_type != mahoro_common::metadata::InboundType::Inner {
@@ -453,6 +492,7 @@ impl ConnectionManager {
         let down = self.download_temp.swap(0, Ordering::AcqRel);
         self.upload_blip.store(up, Ordering::Release);
         self.download_blip.store(down, Ordering::Release);
+        let _ = self.traces.prune_expired();
         TrafficBlip { up, down }
     }
 

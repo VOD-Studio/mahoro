@@ -8,12 +8,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mahoro_common::buffer_pool::PooledBuffer;
+use mahoro_common::conn_trace::{FlowMetadataInit, FlowStatus, FlowTraceGuard, TraceStage};
 use mahoro_common::metadata::Metadata;
 use mahoro_dns::resolver::{DnsResolver, QueryInitiator, with_query_initiator};
 use mahoro_outbound::adapter::{
     DatagramSocket, DirectIpPreference, resolve_direct_udp_target, resolve_udp_target,
 };
-use mahoro_transport::socks5::SocksAddr;
+pub use mahoro_transport::socks5::SocksAddr;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{Instant, sleep};
 
@@ -186,14 +187,72 @@ impl Tunnel {
 
     async fn relay_udp<R: Clone + Send, F: Future<Output = io::Result<()>> + Send>(
         &self,
-        mut metadata: Metadata,
+        metadata: Metadata,
         first: UdpPacket<R>,
         packets: &mut mpsc::Receiver<UdpPacket<R>>,
         lifetime: UdpSessionLifetime,
         on_upload: fn(&R),
         write_back: impl Fn(R, SocketAddr, Vec<u8>) -> F + Send,
     ) -> io::Result<()> {
+        if self.stats().traces().is_enabled() {
+            let trace_id = uuid::Uuid::new_v4();
+            if let Some(guard) = self.stats().traces().begin_flow(|| FlowMetadataInit {
+                id: trace_id.to_string(),
+                network: metadata.network.as_str().to_owned(),
+                inbound_type: metadata.inbound_type.as_str().to_owned(),
+                inbound_name: metadata.in_name.clone(),
+                source: metadata
+                    .src_ip
+                    .map(|ip| SocketAddr::new(ip, metadata.src_port)),
+                host: metadata.host.clone(),
+                dst_ip: metadata.dst_ip,
+                dst_port: metadata.dst_port,
+            }) {
+                let flow = guard.trace();
+                return mahoro_common::conn_trace::scope(
+                    flow,
+                    self.relay_udp_traced(
+                        metadata,
+                        first,
+                        packets,
+                        lifetime,
+                        on_upload,
+                        write_back,
+                        Some(trace_id),
+                        Some(guard),
+                    ),
+                )
+                .await;
+            }
+        }
+        self.relay_udp_traced(
+            metadata, first, packets, lifetime, on_upload, write_back, None, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn relay_udp_traced<R: Clone + Send, F: Future<Output = io::Result<()>> + Send>(
+        &self,
+        mut metadata: Metadata,
+        first: UdpPacket<R>,
+        packets: &mut mpsc::Receiver<UdpPacket<R>>,
+        lifetime: UdpSessionLifetime,
+        on_upload: fn(&R),
+        write_back: impl Fn(R, SocketAddr, Vec<u8>) -> F + Send,
+        trace_id: Option<uuid::Uuid>,
+        trace_guard: Option<FlowTraceGuard>,
+    ) -> io::Result<()> {
         if !self.accepts_udp_target(&first.target) {
+            if let Some(guard) = trace_guard {
+                guard.finish(
+                    FlowStatus::Failed,
+                    "invalid_destination",
+                    Some("invalid UDP destination"),
+                    0,
+                    0,
+                );
+            }
             return Err(io::Error::other("invalid UDP destination"));
         }
         let buffered = self.sniff_udp(&mut metadata, &first.payload, packets).await;
@@ -202,19 +261,63 @@ impl Tunnel {
         if let Some(runtime) = self.mitm_runtime()
             && should_downgrade_quic(&runtime, &metadata, &first.payload, &buffered)
         {
+            if let Some(guard) = trace_guard {
+                guard.record(TraceStage::MitmIntercept {
+                    mode: "quic_downgrade",
+                    alpn: None,
+                    handshake_ok: None,
+                    pinning_alert: None,
+                    error: None,
+                });
+                guard.finish(FlowStatus::Rejected, "quic_downgrade", None, 0, 0);
+            }
             return Ok(());
         }
-        let matched = self.match_inbound(&mut metadata).await?;
+        let matched = match self.match_inbound(&mut metadata).await {
+            Ok(matched) => matched,
+            Err(error) => {
+                if let Some(guard) = trace_guard {
+                    guard.finish(
+                        FlowStatus::Failed,
+                        "route_failed",
+                        Some(&error.to_string()),
+                        0,
+                        0,
+                    );
+                }
+                return Err(error);
+            }
+        };
         let mut ctx = self.dial_context();
         ctx.resolver = first.resolver.clone();
         let dial_metadata = metadata.pure();
         let mut retry = DialRetry::new();
+        let mut attempt_num = 0u32;
         let outbound = loop {
+            attempt_num = attempt_num.saturating_add(1);
+            let attempt_start = trace_guard.is_some().then(std::time::Instant::now);
             let result = retry
                 .attempt(
                     matched.adapter.dial_datagram(&dial_metadata, &ctx),
                     |error| {
                         self.log_dial_error(&matched, &metadata, error);
+                        if let (Some(guard), Some(start)) = (trace_guard.as_ref(), attempt_start) {
+                            let outcome = if error.kind() == io::ErrorKind::TimedOut {
+                                "timeout"
+                            } else {
+                                "error"
+                            };
+                            guard.record(TraceStage::DialAttempt {
+                                attempt: attempt_num,
+                                adapter: matched.adapter.name().to_owned(),
+                                network: "udp",
+                                outcome,
+                                duration_us: start.elapsed().as_micros() as u64,
+                                chain: Vec::new(),
+                                remote_dst: None,
+                                error: Some(error.to_string()),
+                            });
+                        }
                     },
                 )
                 .await;
@@ -224,14 +327,45 @@ impl Tunnel {
             {
                 self.stats().notify_dial_failure(&matched, &metadata, error);
             }
-            if let Some(dial) = result? {
-                break dial;
+            match result {
+                Ok(Some(dial)) => {
+                    if let (Some(guard), Some(start)) = (trace_guard.as_ref(), attempt_start) {
+                        guard.record(TraceStage::DialAttempt {
+                            attempt: attempt_num,
+                            adapter: matched.adapter.name().to_owned(),
+                            network: "udp",
+                            outcome: "ok",
+                            duration_us: start.elapsed().as_micros() as u64,
+                            chain: dial.chain.clone(),
+                            remote_dst: (!dial.remote_destination.is_empty())
+                                .then(|| dial.remote_destination.clone()),
+                            error: None,
+                        });
+                    }
+                    break dial;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if let Some(guard) = trace_guard {
+                        guard.finish(
+                            FlowStatus::Failed,
+                            "dial_failed",
+                            Some(&error.to_string()),
+                            0,
+                            0,
+                        );
+                    }
+                    return Err(error);
+                }
             }
         };
         let destination = outbound.destination;
         let direct_ip_preference = outbound.direct_ip_preference;
         metadata.remote_dst = outbound.remote_destination;
-        let tracker = UdpTracker(self.stats().track(NewTrackerParams {
+        if let Some(guard) = trace_guard.as_ref() {
+            guard.mark_tracker_attached(&outbound.chain);
+        }
+        let tracker_params = NewTrackerParams {
             metadata,
             chains: outbound.chain,
             provider_chains: outbound.provider_chain,
@@ -240,11 +374,18 @@ impl Tunnel {
             initial_upload: 0,
             initial_download: 0,
             push_to_manager: true,
-        }));
+        };
+        let tracker = UdpTracker(match trace_id {
+            Some(id) => self.stats().track_with_id(id, tracker_params),
+            None => self.stats().track(tracker_params),
+        });
         let cancel = Arc::new(Notify::new());
         let close = cancel.clone();
         tracker.0.set_on_close(move || close.notify_one());
         if tracker.0.is_closed() {
+            if let Some(guard) = trace_guard {
+                guard.finish(FlowStatus::Closed, "api_close", None, 0, 0);
+            }
             return Ok(());
         }
 
@@ -254,6 +395,7 @@ impl Tunnel {
         let destinations = Mutex::new(mappings);
         let activity = Notify::new();
         let reply = Mutex::new(first.reply.clone());
+        let trace_ref = trace_guard.as_ref().map(FlowTraceGuard::trace);
         let upload = async {
             let mut buffered = std::iter::once(first).chain(buffered);
             loop {
@@ -297,10 +439,12 @@ impl Tunnel {
             if matches!(lifetime, UdpSessionLifetime::IdleTimeout) {
                 pending::<()>().await;
             }
-            Ok(())
+            Ok::<_, io::Error>(())
         };
+        let idle_expired = std::sync::atomic::AtomicBool::new(false);
         let download = async {
             let mut buffer = None;
+            let mut first_reply_recorded = trace_ref.is_none();
             loop {
                 let receive = async {
                     if let Some(read) = socket.recv_owned() {
@@ -312,6 +456,7 @@ impl Tunnel {
                     Ok((buffer[..size].to_vec(), from))
                 };
                 let Some(packet) = receive_until_idle(receive, &activity).await else {
+                    idle_expired.store(true, std::sync::atomic::Ordering::Release);
                     return Ok(());
                 };
                 let (payload, from) = packet?;
@@ -320,16 +465,45 @@ impl Tunnel {
                     .expect("UDP destination map")
                     .restore(from);
                 tracker.0.record_download(payload.len() as i64);
+                if !first_reply_recorded
+                    && !payload.is_empty()
+                    && let Some(flow) = &trace_ref
+                {
+                    first_reply_recorded = true;
+                    flow.record_stage(TraceStage::FirstReply {
+                        bytes: payload.len(),
+                    });
+                }
                 let reply = reply.lock().expect("UDP reply target").clone();
                 write_back(reply, source, payload).await?;
             }
         };
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             () = cancel.notified() => Ok(()),
             result = download => result,
             result = upload => result,
+        };
+        if let Some(guard) = trace_guard {
+            let (up, down) = tracker.0.transfer_totals();
+            if tracker.0.is_closed() {
+                guard.finish(FlowStatus::Closed, "api_close", None, up, down);
+            } else if idle_expired.load(std::sync::atomic::Ordering::Acquire) {
+                guard.finish(FlowStatus::Closed, "idle_timeout", None, up, down);
+            } else {
+                match &result {
+                    Ok(()) => guard.finish(FlowStatus::Closed, "eof", None, up, down),
+                    Err(error) => guard.finish(
+                        FlowStatus::Failed,
+                        "io_error",
+                        Some(&error.to_string()),
+                        up,
+                        down,
+                    ),
+                }
+            }
         }
+        result
     }
 }
 

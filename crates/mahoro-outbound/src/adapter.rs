@@ -791,11 +791,35 @@ impl DialContext {
             return Ok(None);
         };
         if self.visited_proxies.contains(name) {
+            mahoro_common::conn_trace::record_with(|| {
+                mahoro_common::conn_trace::TraceStage::DialerProxy {
+                    via_proxy: name.to_string(),
+                    network: "tcp",
+                    target_host: String::new(),
+                    target_port: 0,
+                    outcome: "error",
+                    duration_us: 0,
+                    chain: Vec::new(),
+                    error: Some(format!("dialer-proxy cycle through {name}")),
+                }
+            });
             return Err(io::Error::other(format!(
                 "dialer-proxy cycle through {name}"
             )));
         }
         let dialer = self.proxy_dialer.as_ref().ok_or_else(|| {
+            mahoro_common::conn_trace::record_with(|| {
+                mahoro_common::conn_trace::TraceStage::DialerProxy {
+                    via_proxy: name.to_string(),
+                    network: "tcp",
+                    target_host: String::new(),
+                    target_port: 0,
+                    outcome: "error",
+                    duration_us: 0,
+                    chain: Vec::new(),
+                    error: Some(format!("proxyName[{name}] not found")),
+                }
+            });
             io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("proxyName[{name}] not found"),

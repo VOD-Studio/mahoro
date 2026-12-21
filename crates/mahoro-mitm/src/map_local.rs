@@ -561,8 +561,19 @@ impl Interceptor for MapLocalInterceptor {
                     continue;
                 }
                 rule.hits.fetch_add(1, Ordering::Relaxed);
-                ctx.annotations.record_rule_tag(rule.annotation_label());
+                let label = rule.annotation_label();
+                ctx.annotations.record_rule_tag(label);
                 ctx.annotations.mark_short_circuited("map-local");
+                if ctx.annotations.trace_enabled() {
+                    ctx.annotations
+                        .record_rewrite_note(crate::interceptor::RewriteTraceNote {
+                            phase: "request",
+                            rule: label.to_owned(),
+                            short_circuited: true,
+                            short_circuit_source: Some("map-local".to_owned()),
+                            dropped: false,
+                        });
+                }
                 let response = rule.build_response(req, &current_url).await;
                 return RequestAction::ShortCircuit(response);
             }

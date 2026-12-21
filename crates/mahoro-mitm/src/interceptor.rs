@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -32,6 +33,32 @@ pub fn full_body(bytes: impl Into<Bytes>) -> BoxBody {
         .boxed()
 }
 
+/// Lightweight rewrite/map-local execution note recorded only when connection tracing is active.
+///
+/// Never stores URLs, query strings, headers, or message bodies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RewriteTraceNote {
+    pub phase: &'static str,
+    pub rule: String,
+    pub short_circuited: bool,
+    pub short_circuit_source: Option<String>,
+    pub dropped: bool,
+}
+
+/// Lightweight HTTP script execution note recorded only when connection tracing is active.
+///
+/// Never stores script source code, URLs, query strings, headers, or message bodies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptTraceNote {
+    pub name: String,
+    pub kind: &'static str,
+    pub duration_us: u64,
+    pub ok: bool,
+    pub short_circuited: bool,
+    pub dropped: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Default)]
 struct RequestAnnotationState {
     rule_tags: Vec<String>,
@@ -43,6 +70,8 @@ struct RequestAnnotationState {
     connect_ms: Option<f64>,
     tls_ms: Option<f64>,
     attributes: BTreeMap<String, String>,
+    rewrite_notes: Vec<RewriteTraceNote>,
+    script_notes: Vec<ScriptTraceNote>,
 }
 
 /// Shared, thread-safe per-request annotation bag attached to [`RequestContext`].
@@ -52,6 +81,7 @@ struct RequestAnnotationState {
 /// capture) and the HTTP Engine can read without changing `&RequestContext` signatures.
 #[derive(Clone, Default)]
 pub struct RequestAnnotations {
+    trace_enabled: Arc<AtomicBool>,
     inner: Arc<Mutex<RequestAnnotationState>>,
 }
 
@@ -236,6 +266,68 @@ impl RequestAnnotations {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (guard.connect_ms, guard.tls_ms)
+    }
+
+    /// Enables lightweight trace-note capture for this request (called only when tracing is active).
+    pub fn enable_tracing(&self) {
+        self.trace_enabled.store(true, Ordering::Release);
+    }
+
+    /// Lock-free check whether connection trace notes should be recorded for this request.
+    #[inline]
+    #[must_use]
+    pub fn trace_enabled(&self) -> bool {
+        self.trace_enabled.load(Ordering::Acquire)
+    }
+
+    /// Records a sanitized rewrite/map-local note when connection tracing is enabled.
+    pub fn record_rewrite_note(&self, note: RewriteTraceNote) {
+        if !self.trace_enabled() {
+            return;
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.rewrite_notes.push(note);
+    }
+
+    /// Records a script execution timing/status note when connection tracing is enabled.
+    pub fn record_script_note(&self, note: ScriptTraceNote) {
+        if !self.trace_enabled() {
+            return;
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.script_notes.push(note);
+    }
+
+    /// Drains any pending rewrite trace notes recorded since the last check.
+    #[must_use]
+    pub fn take_rewrite_notes(&self) -> Vec<RewriteTraceNote> {
+        if !self.trace_enabled() {
+            return Vec::new();
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut guard.rewrite_notes)
+    }
+
+    /// Drains any pending script trace notes recorded since the last check.
+    #[must_use]
+    pub fn take_script_notes(&self) -> Vec<ScriptTraceNote> {
+        if !self.trace_enabled() {
+            return Vec::new();
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut guard.script_notes)
     }
 }
 

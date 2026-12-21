@@ -30,6 +30,9 @@ use std::time::{Duration, SystemTime};
 use hickory_proto::op::Message;
 use indexmap::IndexMap;
 use mahoro_common::buffer_pool::PooledBuffer;
+use mahoro_common::conn_trace::{
+    FlowMetadataInit, FlowStatus, FlowTrace, FlowTraceGuard, TraceStage,
+};
 use mahoro_common::constant::{DnsMode, FindProcessMode, LogLevel, RuleType, TunnelMode};
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_common::structure::DynValue;
@@ -533,6 +536,16 @@ impl Tunnel {
             TunnelContinuity::New(stats) => stats.clone(),
             TunnelContinuity::Reload { tunnel, .. } => tunnel.stats().clone(),
         };
+        let trace_reload = matches!(continuity, TunnelContinuity::Reload { .. });
+        let trace_config = if raw.connection_trace.enable || trace_reload {
+            Some(
+                raw.connection_trace
+                    .to_trace_config()
+                    .map_err(ConfigError::from)?,
+            )
+        } else {
+            None
+        };
         let previous_rules = match &continuity {
             TunnelContinuity::Reload { tunnel, .. } => {
                 tunnel.rules.read().ok().map(|table| table.clone())
@@ -741,6 +754,9 @@ impl Tunnel {
             previous_rules.as_deref(),
         )));
         let tunnel = Arc::new(tunnel);
+        if let Some(trace_config) = trace_config {
+            tunnel.stats().traces().reconfigure_on_reload(trace_config);
+        }
         if raw.dns.enable {
             tunnel
                 .resolver
@@ -1293,6 +1309,17 @@ impl Tunnel {
             let adapter = self.get_proxy(&metadata.special_proxy).ok_or_else(|| {
                 io::Error::other(format!("proxy {} not found", metadata.special_proxy))
             })?;
+            if probe.is_none() {
+                mahoro_common::conn_trace::record_with(|| TraceStage::RuleMatch {
+                    mode: "special_proxy",
+                    rule_index: None,
+                    sub_rule: None,
+                    rule_type: None,
+                    rule_payload: None,
+                    target: adapter.name().to_owned(),
+                    action: "match",
+                });
+            }
             return Ok(MatchOutcome {
                 adapter,
                 rule_name: String::new(),
@@ -1311,9 +1338,16 @@ impl Tunnel {
             && let Some(destination) = self.resolver.host_override(&metadata.host)
             && destination.ip().is_some()
         {
+            let override_ip = destination.ip().map(|ip| ip.to_canonical());
             set_hosts_destination(metadata, destination);
             if probe.is_some() {
                 metadata.dns_mode = DnsMode::Hosts;
+            } else {
+                mahoro_common::conn_trace::record_with(|| TraceStage::Hosts {
+                    outcome: "override",
+                    host: Some(metadata.host.clone()),
+                    dst_ip: override_ip.map(|ip| ip.to_string()),
+                });
             }
         }
         let process_mode = self.find_process_mode.load(Ordering::Acquire);
@@ -1334,13 +1368,38 @@ impl Tunnel {
             .as_ref()
             .map_or_else(|| self.mode(), |probe| probe.mode)
         {
-            TunnelMode::Direct => MatchOutcome {
-                adapter: direct(),
-                rule_name: String::new(),
-                rule_payload: String::new(),
-            },
+            TunnelMode::Direct => {
+                let adapter = direct();
+                if probe.is_none() {
+                    mahoro_common::conn_trace::record_with(|| TraceStage::RuleMatch {
+                        mode: "direct",
+                        rule_index: None,
+                        sub_rule: None,
+                        rule_type: None,
+                        rule_payload: None,
+                        target: adapter.name().to_owned(),
+                        action: "match",
+                    });
+                }
+                MatchOutcome {
+                    adapter,
+                    rule_name: String::new(),
+                    rule_payload: String::new(),
+                }
+            }
             TunnelMode::Global => {
                 let global = self.get_proxy("GLOBAL").unwrap_or_else(direct);
+                if probe.is_none() {
+                    mahoro_common::conn_trace::record_with(|| TraceStage::RuleMatch {
+                        mode: "global",
+                        rule_index: None,
+                        sub_rule: None,
+                        rule_type: None,
+                        rule_payload: None,
+                        target: global.name().to_owned(),
+                        action: "match",
+                    });
+                }
                 MatchOutcome {
                     adapter: global,
                     rule_name: String::new(),
@@ -1381,8 +1440,21 @@ impl Tunnel {
                         .await
                     };
                     let Some(matched) = matched else {
+                        let adapter = direct();
+                        if probe.is_none() {
+                            mahoro_common::conn_trace::record_with(|| TraceStage::RuleMatch {
+                                mode: "rule",
+                                rule_index: None,
+                                sub_rule: (!metadata.special_rules.is_empty())
+                                    .then(|| metadata.special_rules.clone()),
+                                rule_type: None,
+                                rule_payload: None,
+                                target: adapter.name().to_owned(),
+                                action: "default_direct",
+                            });
+                        }
                         return MatchOutcome {
-                            adapter: direct(),
+                            adapter,
                             rule_name: String::new(),
                             rule_payload: String::new(),
                         };
@@ -1521,26 +1593,74 @@ impl Tunnel {
             }
 
             if let Some(adapter) = self.get_proxy(adapter_name) {
+                let rule = rules[win_idx].unwrap_inner();
                 let adapter = match find_proxy_in_chain(
                     Arc::clone(&adapter),
                     metadata,
                     &[ProxyType::Pass, ProxyType::Rematch],
                 ) {
                     Some(action) if action.proxy_type() == ProxyType::Pass => {
+                        if probe.is_none() {
+                            mahoro_common::conn_trace::record_with(|| TraceStage::RuleMatch {
+                                mode: "rule",
+                                rule_index: Some(win_idx),
+                                sub_rule: None,
+                                rule_type: Some(rule.rule_type().as_str().to_owned()),
+                                rule_payload: Some(rule.payload().to_owned()),
+                                target: adapter_name.to_owned(),
+                                action: "pass",
+                            });
+                        }
                         start_idx = win_idx + 1;
                         continue;
                     }
-                    Some(action) => action,
+                    Some(action) => {
+                        if probe.is_none() {
+                            mahoro_common::conn_trace::record_with(|| TraceStage::RuleMatch {
+                                mode: "rule",
+                                rule_index: Some(win_idx),
+                                sub_rule: None,
+                                rule_type: Some(rule.rule_type().as_str().to_owned()),
+                                rule_payload: Some(rule.payload().to_owned()),
+                                target: action.name().to_owned(),
+                                action: "rematch",
+                            });
+                        }
+                        action
+                    }
                     None if metadata.network == Network::Udp && !adapter.support_udp() => {
+                        if probe.is_none() {
+                            mahoro_common::conn_trace::record_with(|| TraceStage::RuleMatch {
+                                mode: "rule",
+                                rule_index: Some(win_idx),
+                                sub_rule: None,
+                                rule_type: Some(rule.rule_type().as_str().to_owned()),
+                                rule_payload: Some(rule.payload().to_owned()),
+                                target: adapter_name.to_owned(),
+                                action: "udp_unsupported_skip",
+                            });
+                        }
                         start_idx = win_idx + 1;
                         continue;
                     }
-                    None => adapter,
+                    None => {
+                        if probe.is_none() {
+                            mahoro_common::conn_trace::record_with(|| TraceStage::RuleMatch {
+                                mode: "rule",
+                                rule_index: Some(win_idx),
+                                sub_rule: None,
+                                rule_type: Some(rule.rule_type().as_str().to_owned()),
+                                rule_payload: Some(rule.payload().to_owned()),
+                                target: adapter.name().to_owned(),
+                                action: "match",
+                            });
+                        }
+                        adapter
+                    }
                 };
                 if let Some(probe) = probe {
                     probe.index = win_idx + 1;
                 }
-                let rule = rules[win_idx].unwrap_inner();
                 return Some(MatchOutcome {
                     adapter,
                     rule_name: rule.rule_type().as_str().to_string(),
@@ -1581,15 +1701,69 @@ impl Tunnel {
                 wrapper.record_match_at(matched, now);
             }
             if matched && let Some(adapter) = self.get_proxy(&adapter_name) {
+                let sub_rule_name =
+                    (!metadata.special_rules.is_empty()).then_some(metadata.special_rules.as_str());
                 let adapter = match find_proxy_in_chain(
                     Arc::clone(&adapter),
                     metadata,
                     &[ProxyType::Pass, ProxyType::Rematch],
                 ) {
-                    Some(action) if action.proxy_type() == ProxyType::Pass => continue,
-                    Some(action) => action,
-                    None if metadata.network == Network::Udp && !adapter.support_udp() => continue,
-                    None => adapter,
+                    Some(action) if action.proxy_type() == ProxyType::Pass => {
+                        if probe.is_none() {
+                            mahoro_common::conn_trace::record_with(|| TraceStage::RuleMatch {
+                                mode: "rule",
+                                rule_index: Some(index),
+                                sub_rule: sub_rule_name.map(str::to_owned),
+                                rule_type: Some(rule.rule_type().as_str().to_owned()),
+                                rule_payload: Some(rule.payload().to_owned()),
+                                target: adapter_name.clone(),
+                                action: "pass",
+                            });
+                        }
+                        continue;
+                    }
+                    Some(action) => {
+                        if probe.is_none() {
+                            mahoro_common::conn_trace::record_with(|| TraceStage::RuleMatch {
+                                mode: "rule",
+                                rule_index: Some(index),
+                                sub_rule: sub_rule_name.map(str::to_owned),
+                                rule_type: Some(rule.rule_type().as_str().to_owned()),
+                                rule_payload: Some(rule.payload().to_owned()),
+                                target: action.name().to_owned(),
+                                action: "rematch",
+                            });
+                        }
+                        action
+                    }
+                    None if metadata.network == Network::Udp && !adapter.support_udp() => {
+                        if probe.is_none() {
+                            mahoro_common::conn_trace::record_with(|| TraceStage::RuleMatch {
+                                mode: "rule",
+                                rule_index: Some(index),
+                                sub_rule: sub_rule_name.map(str::to_owned),
+                                rule_type: Some(rule.rule_type().as_str().to_owned()),
+                                rule_payload: Some(rule.payload().to_owned()),
+                                target: adapter_name.clone(),
+                                action: "udp_unsupported_skip",
+                            });
+                        }
+                        continue;
+                    }
+                    None => {
+                        if probe.is_none() {
+                            mahoro_common::conn_trace::record_with(|| TraceStage::RuleMatch {
+                                mode: "rule",
+                                rule_index: Some(index),
+                                sub_rule: sub_rule_name.map(str::to_owned),
+                                rule_type: Some(rule.rule_type().as_str().to_owned()),
+                                rule_payload: Some(rule.payload().to_owned()),
+                                target: adapter.name().to_owned(),
+                                action: "match",
+                            });
+                        }
+                        adapter
+                    }
                 };
                 if let Some(probe) = probe {
                     probe.index = index + 1;
@@ -1608,6 +1782,14 @@ impl Tunnel {
         if !metadata.host.is_empty() {
             if let Some(alias) = resolver.host_alias(&metadata.host) {
                 metadata.host = alias;
+                mahoro_common::conn_trace::record_with(|| TraceStage::Hosts {
+                    outcome: "alias",
+                    host: Some(metadata.host.clone()),
+                    dst_ip: None,
+                });
+                if let Some(flow) = mahoro_common::conn_trace::current() {
+                    flow.update_destination(&metadata.host, metadata.dst_ip, metadata.dst_port);
+                }
             }
             return;
         }
@@ -1619,12 +1801,43 @@ impl Tunnel {
                 metadata.dns_mode = DnsMode::FakeIp;
                 metadata.dst_ip = None;
                 metadata.dst_ip_scope = None;
+                mahoro_common::conn_trace::record_with(|| TraceStage::FakeIp {
+                    outcome: "hit",
+                    host: Some(metadata.host.clone()),
+                    dns_mode: Some("fake-ip"),
+                });
+                if let Some(flow) = mahoro_common::conn_trace::current() {
+                    flow.update_destination(&metadata.host, metadata.dst_ip, metadata.dst_port);
+                }
             } else {
                 metadata.dns_mode = DnsMode::Mapping;
+                mahoro_common::conn_trace::record_with(|| TraceStage::FakeIp {
+                    outcome: "mapping",
+                    host: Some(metadata.host.clone()),
+                    dns_mode: Some("redir-host"),
+                });
                 match resolver.host_override(&metadata.host) {
-                    Some(HostValue::Domain(host)) => metadata.host = host,
-                    Some(destination) => set_hosts_destination(metadata, destination),
+                    Some(HostValue::Domain(host)) => {
+                        metadata.host = host;
+                        mahoro_common::conn_trace::record_with(|| TraceStage::Hosts {
+                            outcome: "alias",
+                            host: Some(metadata.host.clone()),
+                            dst_ip: None,
+                        });
+                    }
+                    Some(destination) => {
+                        let override_ip = destination.ip().map(|ip| ip.to_canonical());
+                        set_hosts_destination(metadata, destination);
+                        mahoro_common::conn_trace::record_with(|| TraceStage::Hosts {
+                            outcome: "override",
+                            host: Some(metadata.host.clone()),
+                            dst_ip: override_ip.map(|ip| ip.to_string()),
+                        });
+                    }
                     None => {}
+                }
+                if let Some(flow) = mahoro_common::conn_trace::current() {
+                    flow.update_destination(&metadata.host, metadata.dst_ip, metadata.dst_port);
                 }
             }
         }
@@ -1703,6 +1916,11 @@ impl Tunnel {
         {
             metadata.dns_mode = DnsMode::Hosts;
             set_hosts_destination(metadata, destination);
+            mahoro_common::conn_trace::record_with(|| TraceStage::Hosts {
+                outcome: "override",
+                host: Some(metadata.host.clone()),
+                dst_ip: Some(ip.to_canonical().to_string()),
+            });
             return Some(metadata.pure());
         }
         None
@@ -1737,8 +1955,8 @@ impl Tunnel {
 
     async fn handle_tcp_inner(
         &self,
-        mut inbound: InboundStream<'_>,
-        mut metadata: Metadata,
+        inbound: InboundStream<'_>,
+        metadata: Metadata,
     ) -> io::Result<()> {
         if metadata.inbound_type == InboundType::Vmess
             && metadata.network == Network::Tcp
@@ -1752,6 +1970,38 @@ impl Tunnel {
         if !self.allows_inbound(metadata.inbound_type) {
             return Ok(());
         }
+        if self.stats().traces().is_enabled() {
+            let trace_id = uuid::Uuid::new_v4();
+            if let Some(guard) = self.stats().traces().begin_flow(|| FlowMetadataInit {
+                id: trace_id.to_string(),
+                network: metadata.network.as_str().to_owned(),
+                inbound_type: metadata.inbound_type.as_str().to_owned(),
+                inbound_name: metadata.in_name.clone(),
+                source: metadata
+                    .src_ip
+                    .map(|ip| SocketAddr::new(ip, metadata.src_port)),
+                host: metadata.host.clone(),
+                dst_ip: metadata.dst_ip,
+                dst_port: metadata.dst_port,
+            }) {
+                let flow = guard.trace();
+                return mahoro_common::conn_trace::scope(
+                    flow,
+                    self.handle_tcp_traced(inbound, metadata, Some(trace_id), Some(guard)),
+                )
+                .await;
+            }
+        }
+        self.handle_tcp_traced(inbound, metadata, None, None).await
+    }
+
+    async fn handle_tcp_traced(
+        &self,
+        mut inbound: InboundStream<'_>,
+        mut metadata: Metadata,
+        trace_id: Option<uuid::Uuid>,
+        trace_guard: Option<FlowTraceGuard>,
+    ) -> io::Result<()> {
         Self::apply_dns_mapping(&self.resolver, &mut metadata);
         let missing_fakeip = metadata.host.is_empty()
             && metadata
@@ -1774,6 +2024,20 @@ impl Tunnel {
             (None, false)
         };
         if missing_fakeip && !sniffed {
+            if let Some(guard) = trace_guard {
+                guard.record(TraceStage::FakeIp {
+                    outcome: "missing",
+                    host: None,
+                    dns_mode: Some("fake-ip"),
+                });
+                guard.finish(
+                    FlowStatus::Failed,
+                    "fakeip_missing",
+                    Some("fake DNS record missing"),
+                    0,
+                    0,
+                );
+            }
             return Err(io::Error::other("fake DNS record missing"));
         }
 
@@ -1792,6 +2056,7 @@ impl Tunnel {
                 inbound,
                 metadata,
                 sniffed_prefix.unwrap_or_default(),
+                trace_guard,
             )
             .await;
         }
@@ -1805,7 +2070,8 @@ impl Tunnel {
                 .await
             {
                 PlaintextPeek::Http1(prefix) => {
-                    return handle_tcp_http_engine(http_rt, inbound, metadata, prefix).await;
+                    return handle_tcp_http_engine(http_rt, inbound, metadata, prefix, trace_guard)
+                        .await;
                 }
                 PlaintextPeek::Passthrough(prefix) => {
                     sniffed_prefix = (!prefix.is_empty()).then_some(prefix);
@@ -1819,12 +2085,31 @@ impl Tunnel {
             // early handshake must wait for it; a normal dial cancels it on drop.
             let mut read = std::pin::pin!(inbound.first_payload());
             let matched =
-                prefetch_during(&mut read, &mut prefix, self.match_inbound(&mut metadata)).await?;
+                match prefetch_during(&mut read, &mut prefix, self.match_inbound(&mut metadata))
+                    .await
+                {
+                    Ok(matched) => matched,
+                    Err(error) => {
+                        if let Some(guard) = trace_guard {
+                            guard.finish(
+                                FlowStatus::Failed,
+                                "route_failed",
+                                Some(&error.to_string()),
+                                0,
+                                0,
+                            );
+                        }
+                        return Err(error);
+                    }
+                };
             let ctx = self.dial_context();
             let hosts_target = self.hosts_dial_target(&mut metadata);
             let mut initial_upload = 0;
             let mut retry = DialRetry::new();
+            let mut attempt_num = 0u32;
             loop {
+                attempt_num = attempt_num.saturating_add(1);
+                let attempt_start = trace_guard.is_some().then(std::time::Instant::now);
                 let establish = async {
                     let connect = matched
                         .adapter
@@ -1850,7 +2135,24 @@ impl Tunnel {
                 };
                 let attempt = retry
                     .attempt(establish, |error| {
-                        self.log_dial_error(&matched, &metadata, error)
+                        self.log_dial_error(&matched, &metadata, error);
+                        if let (Some(guard), Some(start)) = (trace_guard.as_ref(), attempt_start) {
+                            let outcome = if error.kind() == io::ErrorKind::TimedOut {
+                                "timeout"
+                            } else {
+                                "error"
+                            };
+                            guard.record(TraceStage::DialAttempt {
+                                attempt: attempt_num,
+                                adapter: matched.adapter.name().to_owned(),
+                                network: "tcp",
+                                outcome,
+                                duration_us: start.elapsed().as_micros() as u64,
+                                chain: Vec::new(),
+                                remote_dst: None,
+                                error: Some(error.to_string()),
+                            });
+                        }
                     })
                     .await;
                 #[cfg(feature = "embed")]
@@ -1859,8 +2161,39 @@ impl Tunnel {
                 {
                     self.stats().notify_dial_failure(&matched, &metadata, error);
                 }
-                if let Some(dial) = attempt? {
-                    break (dial, matched, initial_upload);
+                match attempt {
+                    Ok(Some(dial)) => {
+                        if let (Some(guard), Some(start)) = (trace_guard.as_ref(), attempt_start) {
+                            guard.record(TraceStage::DialAttempt {
+                                attempt: attempt_num,
+                                adapter: matched.adapter.name().to_owned(),
+                                network: "tcp",
+                                outcome: "ok",
+                                duration_us: start.elapsed().as_micros() as u64,
+                                chain: dial.chain.clone(),
+                                remote_dst: dial
+                                    .stream
+                                    .as_ref()
+                                    .remote_ip()
+                                    .map(|ip| ip.to_string()),
+                                error: None,
+                            });
+                        }
+                        break (dial, matched, initial_upload);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        if let Some(guard) = trace_guard {
+                            guard.finish(
+                                FlowStatus::Failed,
+                                "dial_failed",
+                                Some(&error.to_string()),
+                                0,
+                                0,
+                            );
+                        }
+                        return Err(error);
+                    }
                 }
             }
         };
@@ -1869,8 +2202,11 @@ impl Tunnel {
         if let Some(ip) = outbound.as_ref().remote_ip() {
             metadata.remote_dst = ip.to_string();
         }
+        if let Some(guard) = trace_guard.as_ref() {
+            guard.mark_tracker_attached(&dial.chain);
+        }
 
-        let tracker = self.stats().track(NewTrackerParams {
+        let tracker_params = NewTrackerParams {
             metadata,
             chains: dial.chain,
             provider_chains: dial.provider_chain,
@@ -1879,7 +2215,11 @@ impl Tunnel {
             initial_upload,
             initial_download: 0,
             push_to_manager: true,
-        });
+        };
+        let tracker = match trace_id {
+            Some(id) => self.stats().track_with_id(id, tracker_params),
+            None => self.stats().track(tracker_params),
+        };
         let _close_tracker = CloseTrackerOnDrop(&tracker);
 
         if outbound.as_ref().is_terminal() {
@@ -1899,6 +2239,10 @@ impl Tunnel {
                     let _ = writer.shutdown().await;
                 },
             );
+            if let Some(guard) = trace_guard {
+                let (up, down) = tracker.transfer_totals();
+                guard.finish(FlowStatus::Rejected, "rejected", None, up, down);
+            }
             return Ok(());
         }
 
@@ -1917,7 +2261,9 @@ impl Tunnel {
                 TcpSpliceTarget::Raw(tcp) => (tcp, false),
                 TcpSpliceTarget::VlessResponseHeader(tcp) => (tcp, true),
             };
-            return mahoro_net::splice::splice_bidirectional_with_download_prelude(
+            let trace_ref = trace_guard.as_ref().map(FlowTraceGuard::trace);
+            let first_reply = std::sync::atomic::AtomicBool::new(false);
+            let result = mahoro_net::splice::splice_bidirectional_with_download_prelude(
                 in_tcp,
                 out_tcp,
                 &relay_prefix,
@@ -1928,13 +2274,66 @@ impl Tunnel {
                     Ok(())
                 },
                 |n| tracker.record_upload(n as i64),
-                |n| tracker.record_download(n as i64),
+                |n| {
+                    tracker.record_download(n as i64);
+                    if n > 0
+                        && let Some(flow) = &trace_ref
+                        && !first_reply.swap(true, Ordering::AcqRel)
+                    {
+                        flow.record_stage(TraceStage::FirstReply { bytes: n });
+                    }
+                },
                 &cancel,
             )
             .await;
+            if let Some(guard) = trace_guard {
+                let (up, down) = tracker.transfer_totals();
+                if tracker.is_closed() {
+                    guard.finish(FlowStatus::Closed, "api_close", None, up, down);
+                } else {
+                    match &result {
+                        Ok(()) => guard.finish(FlowStatus::Closed, "eof", None, up, down),
+                        Err(error) => guard.finish(
+                            FlowStatus::Failed,
+                            "io_error",
+                            Some(&error.to_string()),
+                            up,
+                            down,
+                        ),
+                    }
+                }
+            }
+            return result;
         }
 
-        relay_bidirectional(inbound, outbound, relay_prefix, &tracker, &cancel).await
+        let trace_ref = trace_guard.as_ref().map(FlowTraceGuard::trace);
+        let result = relay_bidirectional(
+            inbound,
+            outbound,
+            relay_prefix,
+            &tracker,
+            &cancel,
+            trace_ref.as_ref(),
+        )
+        .await;
+        if let Some(guard) = trace_guard {
+            let (up, down) = tracker.transfer_totals();
+            if tracker.is_closed() {
+                guard.finish(FlowStatus::Closed, "api_close", None, up, down);
+            } else {
+                match &result {
+                    Ok(()) => guard.finish(FlowStatus::Closed, "eof", None, up, down),
+                    Err(error) => guard.finish(
+                        FlowStatus::Failed,
+                        "io_error",
+                        Some(&error.to_string()),
+                        up,
+                        down,
+                    ),
+                }
+            }
+        }
+        result
     }
 
     /// Attaches or clears the active pre-dial MITM Interception runtime on this tunnel.
@@ -2151,7 +2550,11 @@ impl Tunnel {
         let ctx = self.dial_context();
         let hosts_target = self.hosts_dial_target(&mut metadata);
         let mut retry = DialRetry::new();
+        let mut attempt_num = 0u32;
         let dial = loop {
+            attempt_num = attempt_num.saturating_add(1);
+            let attempt_start =
+                mahoro_common::conn_trace::is_active().then(std::time::Instant::now);
             let target = hosts_target.as_ref().unwrap_or(&metadata);
             let establish = matched.adapter.dial_tracked(target, &ctx);
             if let Some(dial) = retry
@@ -2161,9 +2564,40 @@ impl Tunnel {
                         matched.adapter.name(),
                         metadata.remote_address()
                     ));
+                    if let Some(start) = attempt_start {
+                        let outcome = if error.kind() == io::ErrorKind::TimedOut {
+                            "timeout"
+                        } else {
+                            "error"
+                        };
+                        mahoro_common::conn_trace::record_with(|| TraceStage::DialAttempt {
+                            attempt: attempt_num,
+                            adapter: matched.adapter.name().to_owned(),
+                            network: "tcp",
+                            outcome,
+                            duration_us: start.elapsed().as_micros() as u64,
+                            chain: Vec::new(),
+                            remote_dst: None,
+                            error: Some(error.to_string()),
+                        });
+                    }
                 })
                 .await?
             {
+                if let Some(start) = attempt_start {
+                    let chain = dial.chain.clone();
+                    let remote_dst = dial.stream.as_ref().remote_ip().map(|ip| ip.to_string());
+                    mahoro_common::conn_trace::record_with(|| TraceStage::DialAttempt {
+                        attempt: attempt_num,
+                        adapter: matched.adapter.name().to_owned(),
+                        network: "tcp",
+                        outcome: "ok",
+                        duration_us: start.elapsed().as_micros() as u64,
+                        chain,
+                        remote_dst,
+                        error: None,
+                    });
+                }
                 break dial;
             }
         };
@@ -2183,6 +2617,7 @@ async fn handle_tcp_mitm(
     inbound: InboundStream<'_>,
     metadata: Metadata,
     prefix: Vec<u8>,
+    trace_guard: Option<FlowTraceGuard>,
 ) -> io::Result<()> {
     let target_host = if !metadata.host.is_empty() {
         metadata.host.clone()
@@ -2190,9 +2625,18 @@ async fn handle_tcp_mitm(
         metadata.sniff_host.clone()
     };
     let sni = (!metadata.sniff_host.is_empty()).then(|| metadata.sniff_host.clone());
-    let routing_context = Some(mahoro_mitm::upstream::RoutingContext::new(metadata.clone()));
+    let connection_id = runtime.engine.next_connection_id();
+    let _trace_reg = trace_guard
+        .as_ref()
+        .map(|guard| runtime.register_trace(connection_id, guard.trace()));
+    let routing_context = Some(mahoro_mitm::upstream::RoutingContext::new(
+        crate::mitm::MitmRoutingContext {
+            metadata: metadata.clone(),
+            trace: trace_guard.as_ref().map(FlowTraceGuard::trace),
+        },
+    ));
     let ctx = mahoro_mitm::http_engine::ConnectionContext {
-        connection_id: runtime.engine.next_connection_id(),
+        connection_id,
         client_addr: metadata
             .src_ip
             .map(|ip| SocketAddr::new(ip, metadata.src_port)),
@@ -2253,7 +2697,20 @@ async fn handle_tcp_mitm(
             }
         }
     };
-    result.map_err(io::Error::other)
+    let result = result.map_err(io::Error::other);
+    if let Some(guard) = trace_guard {
+        match &result {
+            Ok(()) => guard.finish(FlowStatus::Closed, "eof", None, 0, 0),
+            Err(error) => guard.finish(
+                FlowStatus::Failed,
+                "mitm_error",
+                Some(&error.to_string()),
+                0,
+                0,
+            ),
+        }
+    }
+    result
 }
 
 #[cfg(feature = "mitm")]
@@ -2296,15 +2753,32 @@ async fn handle_tcp_http_engine(
     inbound: InboundStream<'_>,
     metadata: Metadata,
     prefix: Vec<u8>,
+    trace_guard: Option<FlowTraceGuard>,
 ) -> io::Result<()> {
     let target_host = if !metadata.host.is_empty() {
         metadata.host.clone()
     } else {
         metadata.sniff_host.clone()
     };
-    let routing_context = Some(mahoro_mitm::upstream::RoutingContext::new(metadata.clone()));
+    let connection_id = runtime.next_connection_id();
+    let _trace_reg = trace_guard.as_ref().map(|guard| {
+        guard.record(TraceStage::MitmIntercept {
+            mode: "http_engine",
+            alpn: Some("http/1.1".to_owned()),
+            handshake_ok: None,
+            pinning_alert: None,
+            error: None,
+        });
+        runtime.register_trace(connection_id, guard.trace())
+    });
+    let routing_context = Some(mahoro_mitm::upstream::RoutingContext::new(
+        crate::mitm::MitmRoutingContext {
+            metadata: metadata.clone(),
+            trace: trace_guard.as_ref().map(FlowTraceGuard::trace),
+        },
+    ));
     let ctx = mahoro_mitm::http_engine::ConnectionContext {
-        connection_id: runtime.next_connection_id(),
+        connection_id,
         client_addr: metadata
             .src_ip
             .map(|ip| SocketAddr::new(ip, metadata.src_port)),
@@ -2362,7 +2836,20 @@ async fn handle_tcp_http_engine(
             }
         }
     };
-    result.map_err(io::Error::other)
+    let result = result.map_err(io::Error::other);
+    if let Some(guard) = trace_guard {
+        match &result {
+            Ok(()) => guard.finish(FlowStatus::Closed, "eof", None, 0, 0),
+            Err(error) => guard.finish(
+                FlowStatus::Failed,
+                "mitm_error",
+                Some(&error.to_string()),
+                0,
+                0,
+            ),
+        }
+    }
+    result
 }
 
 trait DynInboundStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -2887,6 +3374,7 @@ async fn relay_bidirectional(
     prefix: Vec<u8>,
     tracker: &ConnectionTracker,
     cancel: &Notify,
+    trace: Option<&FlowTrace>,
 ) -> io::Result<()> {
     use mahoro_outbound::adapter::{BoxedStream, relay_transport};
     use mahoro_tls::client::TlsStream;
@@ -2896,6 +3384,7 @@ async fn relay_bidirectional(
     let mut down = CopyDir::new(Vec::new());
     let mut up_done = false;
     let mut down_done = false;
+    let mut first_reply_recorded = trace.is_none();
 
     let copy = std::future::poll_fn(|cx| {
         use std::task::Poll;
@@ -2931,6 +3420,13 @@ async fn relay_bidirectional(
                 Some(poll_buffered_write(cx, tls, tcp))
             });
             tracker.record_download(bytes as i64);
+            if !first_reply_recorded
+                && bytes > 0
+                && let Some(flow) = trace
+            {
+                first_reply_recorded = true;
+                flow.record_stage(TraceStage::FirstReply { bytes });
+            }
             if let Poll::Ready(res) = result {
                 res?;
                 down_done = true;
@@ -3080,6 +3576,7 @@ mod tests {
             b"prefix ".to_vec(),
             &tracker,
             &cancel,
+            None,
         );
         let exchange = async {
             server.write_all(b"!").await.unwrap();

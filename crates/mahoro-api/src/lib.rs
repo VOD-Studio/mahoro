@@ -11,6 +11,7 @@ mod proxies;
 mod proxy_providers;
 mod rule_providers;
 mod streams;
+mod traces;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -172,6 +173,7 @@ pub struct Controller {
     runtime: Arc<dyn ConfigRuntime>,
     logs: Arc<Observable<LogEvent>>,
     local_socket: bool,
+    trace_auth_configured: bool,
     embed_mode: bool,
     restart: Option<Arc<Restart>>,
 }
@@ -203,6 +205,7 @@ impl Controller {
             runtime,
             logs: Arc::new(Observable::new(1024)),
             local_socket: false,
+            trace_auth_configured: false,
             embed_mode: cfg!(any(
                 feature = "embed",
                 all(target_os = "android", feature = "android-cmfa")
@@ -281,7 +284,8 @@ impl Controller {
     }
 
     /// Builds a router with the listener's authentication policy, CORS and mounts.
-    pub fn router_with_config(self, raw: &RawConfig) -> Router {
+    pub fn router_with_config(mut self, raw: &RawConfig) -> Router {
+        self.trace_auth_configured = self.local_socket || !raw.secret.is_empty();
         let (configs, rule_list) = if self.embed_mode {
             let only_get = || async { (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]) };
             let read_only = any(only_get).head(only_get);
@@ -358,6 +362,18 @@ impl Controller {
             .route(
                 "/storage/{key}",
                 get(get_storage).put(put_storage).delete(delete_storage),
+            )
+            .route(
+                "/mahoro/traces/state",
+                get(traces::state).patch(traces::patch_state),
+            )
+            .route(
+                "/mahoro/traces",
+                get(traces::list).delete(traces::clear_all),
+            )
+            .route(
+                "/mahoro/traces/{id}",
+                get(traces::detail).delete(traces::delete_one),
             );
         if !self.embed_mode {
             router = router.route("/rules/disable", patch(disable_rules));
@@ -1089,6 +1105,7 @@ mod tests {
             "capture",
             "scripts",
             "modules",
+            "connection-trace",
         ] {
             assert!(obj.get(key).is_none(), "unexpected {key} in /configs");
         }

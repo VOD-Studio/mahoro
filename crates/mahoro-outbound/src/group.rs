@@ -102,6 +102,16 @@ impl GroupMembers {
     ) -> io::Result<TrackedDatagram> {
         self.touch();
         let proxy = select();
+        mahoro_common::conn_trace::record_with(|| {
+            mahoro_common::conn_trace::TraceStage::GroupSelect {
+                group: group.name().to_owned(),
+                group_type: group.proxy_type().as_str(),
+                member: proxy.name().to_owned(),
+                member_type: proxy.proxy_type().as_str(),
+                provider: (!proxy.provider_name().is_empty())
+                    .then(|| proxy.provider_name().to_owned()),
+            }
+        });
         let mut dial = proxy
             .dial_datagram(metadata, ctx)
             .await
@@ -119,12 +129,23 @@ impl GroupMembers {
 
     async fn dial_tcp(
         &self,
+        group: &dyn ProxyAdapter,
         select: impl FnOnce() -> Arc<dyn ProxyAdapter>,
         metadata: &Metadata,
         ctx: &DialContext,
     ) -> io::Result<BoxedStream> {
         self.touch();
         let proxy = select();
+        mahoro_common::conn_trace::record_with(|| {
+            mahoro_common::conn_trace::TraceStage::GroupSelect {
+                group: group.name().to_owned(),
+                group_type: group.proxy_type().as_str(),
+                member: proxy.name().to_owned(),
+                member_type: proxy.proxy_type().as_str(),
+                provider: (!proxy.provider_name().is_empty())
+                    .then(|| proxy.provider_name().to_owned()),
+            }
+        });
         let stream = proxy.dial_tcp(metadata, ctx).await.inspect_err(|error| {
             if let Some(failures) = self.dial_failures() {
                 failures.failed(proxy.proxy_type(), error, ctx);
@@ -142,6 +163,16 @@ impl GroupMembers {
     ) -> io::Result<TrackedStream> {
         self.touch();
         let proxy = select();
+        mahoro_common::conn_trace::record_with(|| {
+            mahoro_common::conn_trace::TraceStage::GroupSelect {
+                group: group.name().to_owned(),
+                group_type: group.proxy_type().as_str(),
+                member: proxy.name().to_owned(),
+                member_type: proxy.proxy_type().as_str(),
+                provider: (!proxy.provider_name().is_empty())
+                    .then(|| proxy.provider_name().to_owned()),
+            }
+        });
         let mut dial = proxy
             .dial_tracked(metadata, ctx)
             .await
@@ -361,7 +392,10 @@ impl ProxyAdapter for SelectorGroup {
         metadata: &'a Metadata,
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
-        Box::pin(self.proxies.dial_tcp(|| self.current(), metadata, ctx))
+        Box::pin(
+            self.proxies
+                .dial_tcp(self, || self.current(), metadata, ctx),
+        )
     }
     fn dial_tracked<'a>(
         &'a self,
@@ -696,7 +730,10 @@ impl ProxyAdapter for UrlTestGroup {
         metadata: &'a Metadata,
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
-        Box::pin(self.proxies.dial_tcp(|| self.current(), metadata, ctx))
+        Box::pin(
+            self.proxies
+                .dial_tcp(self, || self.current(), metadata, ctx),
+        )
     }
     fn dial_tracked<'a>(
         &'a self,
@@ -976,7 +1013,10 @@ impl ProxyAdapter for FallbackGroup {
         metadata: &'a Metadata,
         ctx: &'a DialContext,
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
-        Box::pin(self.proxies.dial_tcp(|| self.current(), metadata, ctx))
+        Box::pin(
+            self.proxies
+                .dial_tcp(self, || self.current(), metadata, ctx),
+        )
     }
     fn dial_tracked<'a>(
         &'a self,
@@ -1177,7 +1217,7 @@ impl ProxyAdapter for LoadBalanceGroup {
     ) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(
             self.proxies
-                .dial_tcp(|| self.pick(metadata, true), metadata, ctx),
+                .dial_tcp(self, || self.pick(metadata, true), metadata, ctx),
         )
     }
     fn dial_tracked<'a>(

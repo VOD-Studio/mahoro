@@ -162,6 +162,33 @@ impl Sniffer {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(&target);
+                    let proto_label = match protocol.kind {
+                        SniffProtocol::Tls => "tls",
+                        SniffProtocol::Http => "http",
+                        SniffProtocol::Quic => "quic",
+                    };
+                    mahoro_common::conn_trace::record_with(|| {
+                        mahoro_common::conn_trace::TraceStage::Sniff {
+                            outcome: "matched",
+                            protocol: Some(proto_label),
+                            host: Some(metadata.sniff_host.clone()),
+                            overrode_destination: protocol.override_destination,
+                        }
+                    });
+                    if protocol.override_destination
+                        && let Some(flow) = mahoro_common::conn_trace::current()
+                    {
+                        flow.update_destination(&metadata.host, metadata.dst_ip, metadata.dst_port);
+                    }
+                } else {
+                    mahoro_common::conn_trace::record_with(|| {
+                        mahoro_common::conn_trace::TraceStage::Sniff {
+                            outcome: "skipped",
+                            protocol: None,
+                            host: None,
+                            overrode_destination: false,
+                        }
+                    });
                 }
                 applied
             }
@@ -171,9 +198,27 @@ impl Sniffer {
                 if !(prefix.is_empty() && initial == PrefixRead::Closed) {
                     self.record_failure(target);
                 }
+                mahoro_common::conn_trace::record_with(|| {
+                    mahoro_common::conn_trace::TraceStage::Sniff {
+                        outcome: "no_match",
+                        protocol: None,
+                        host: None,
+                        overrode_destination: false,
+                    }
+                });
                 false
             }
-            _ => false,
+            _ => {
+                mahoro_common::conn_trace::record_with(|| {
+                    mahoro_common::conn_trace::TraceStage::Sniff {
+                        outcome: "no_match",
+                        protocol: None,
+                        host: None,
+                        overrode_destination: false,
+                    }
+                });
+                false
+            }
         };
         (Some(prefix), applied)
     }
@@ -211,7 +256,30 @@ impl Sniffer {
             }
         }
         if let Ok(Some(domain)) = result {
-            self.apply_domain(metadata, domain, protocol.override_destination);
+            if self.apply_domain(metadata, domain, protocol.override_destination) {
+                mahoro_common::conn_trace::record_with(|| {
+                    mahoro_common::conn_trace::TraceStage::Sniff {
+                        outcome: "matched",
+                        protocol: Some("quic"),
+                        host: Some(metadata.sniff_host.clone()),
+                        overrode_destination: protocol.override_destination,
+                    }
+                });
+                if protocol.override_destination
+                    && let Some(flow) = mahoro_common::conn_trace::current()
+                {
+                    flow.update_destination(&metadata.host, metadata.dst_ip, metadata.dst_port);
+                }
+            }
+        } else {
+            mahoro_common::conn_trace::record_with(|| {
+                mahoro_common::conn_trace::TraceStage::Sniff {
+                    outcome: "no_match",
+                    protocol: Some("quic"),
+                    host: None,
+                    overrode_destination: false,
+                }
+            });
         }
         buffered
     }

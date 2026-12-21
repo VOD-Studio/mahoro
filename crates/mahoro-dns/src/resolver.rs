@@ -60,9 +60,12 @@ use crate::policy::DnsPolicy;
 use crate::quic_socket::{QuicSecurity, TlsUpstream, direct_endpoint, routed_endpoint};
 use crate::system::SystemDns;
 use crate::upstream::{DnsStream, FramedDnsQuery, RESPECT_RULES_TAG, UpstreamRouter};
-#[cfg(feature = "embed")]
-use crate::wire_cache::AnswerSource;
-use crate::wire_cache::{WireAnswer, WireCache};
+use crate::wire_cache::{AnswerSource, WireAnswer, WireCache};
+
+#[cfg(not(feature = "embed"))]
+tokio::task_local! {
+    static TRACE_INITIATOR: QueryInitiator;
+}
 
 /// 标记一次查询的发起方；引导解析不继承触发它的业务请求。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,22 +77,120 @@ pub enum QueryInitiator {
     Other,
 }
 
+impl QueryInitiator {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Rule => "rule",
+            Self::Direct => "direct",
+            Self::Proxy => "proxy",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// 只在轮询该 future 时设置发起方；新建的 Tokio 任务不会继承这个值。
-pub fn with_query_initiator<F: Future>(
-    _initiator: QueryInitiator,
-    future: F,
-) -> impl Future<Output = F::Output> {
+pub async fn with_query_initiator<F: Future>(initiator: QueryInitiator, future: F) -> F::Output {
     #[cfg(feature = "embed")]
-    return observation::INITIATOR.scope(_initiator, future);
+    {
+        observation::INITIATOR.scope(initiator, future).await
+    }
     #[cfg(not(feature = "embed"))]
-    future
+    {
+        if mahoro_common::conn_trace::is_active() {
+            TRACE_INITIATOR.scope(initiator, future).await
+        } else {
+            future.await
+        }
+    }
+}
+
+fn current_query_initiator(default: QueryInitiator) -> QueryInitiator {
+    #[cfg(feature = "embed")]
+    {
+        observation::INITIATOR
+            .try_with(|value| *value)
+            .unwrap_or(default)
+    }
+    #[cfg(not(feature = "embed"))]
+    {
+        TRACE_INITIATOR.try_with(|value| *value).unwrap_or(default)
+    }
 }
 
 #[derive(Default)]
 struct Exchange {
     cached: bool,
+    trace_enabled: bool,
+    trace_upstream: Option<String>,
     #[cfg(feature = "embed")]
     trace: Option<QueryTrace>,
+}
+
+fn sanitized_nameserver_endpoint(server: &NameServer) -> String {
+    use NameServerProtocol as Protocol;
+    let scheme = match server.protocol {
+        Protocol::Udp => "udp",
+        Protocol::Tcp => "tcp",
+        Protocol::Tls => "tls",
+        Protocol::Http => "http",
+        Protocol::Https => "https",
+        Protocol::Quic => "quic",
+        Protocol::Http3 => "h3",
+        Protocol::Rcode(_) => {
+            return format!(
+                "rcode://{}",
+                mahoro_common::conn_trace::sanitize_host(&server.host)
+            );
+        }
+        Protocol::System => return "system://".into(),
+        Protocol::Dhcp => return "dhcp://".into(),
+        Protocol::EasyTier => return "easytier://".into(),
+        Protocol::Tailscale => return "tailscale://".into(),
+    };
+    mahoro_common::conn_trace::sanitize_upstream_endpoint(scheme, &server.host, server.port)
+}
+
+fn sanitized_answer_source(
+    source: AnswerSource,
+    primary: &[NameServer],
+    fallback: &[NameServer],
+) -> Option<String> {
+    match source {
+        AnswerSource::Primary(index) => primary.get(index).map(sanitized_nameserver_endpoint),
+        AnswerSource::Fallback(index) => fallback.get(index).map(sanitized_nameserver_endpoint),
+        AnswerSource::System(addr) => Some(format!("system://{addr}")),
+        AnswerSource::Dhcp(addr) => Some(format!("dhcp://{addr}")),
+    }
+}
+
+fn sanitized_dns_error(error: &DnsError) -> &'static str {
+    match error {
+        DnsError::Shared(error) => sanitized_dns_error(error),
+        DnsError::AllUpstreamsFailed(Some(error)) => sanitized_dns_error(error),
+        DnsError::UpstreamFailure(code) => code,
+        DnsError::Io(error) if error.kind() == io::ErrorKind::TimedOut => "timeout",
+        DnsError::ResolveFailed(reason) if reason == "context deadline exceeded" => "timeout",
+        DnsError::Io(_) => "DNS I/O error",
+        DnsError::Proto(_) => "DNS protocol error",
+        DnsError::InvalidDomain(_) => "invalid domain",
+        DnsError::InvalidNameServer(_) | DnsError::NameServerUrl(_) => "invalid nameserver",
+        DnsError::ProxyDnsFailed(_) => "proxy DNS failed",
+        DnsError::NoNameServers | DnsError::AllUpstreamsFailed(None) => "no DNS servers",
+        DnsError::Ipv6Disabled => "IPv6 disabled",
+        DnsError::IpVersionMismatch => "IP version mismatch",
+        _ => "DNS resolution failed",
+    }
+}
+
+fn trace_qtype_label(record_type: RecordType) -> &'static str {
+    match record_type {
+        RecordType::A => "A",
+        RecordType::AAAA => "AAAA",
+        RecordType::HTTPS => "HTTPS",
+        RecordType::CNAME => "CNAME",
+        _ => "OTHER",
+    }
 }
 
 /// The UDP listener can hand off a miss without looking up Hosts again.
@@ -495,7 +596,6 @@ impl ResolverConfig {
 pub struct DnsResolver {
     config: ResolverConfig,
     fakeip_v6: OnceLock<Arc<FakeIpPool>>,
-    #[cfg(feature = "embed")]
     initiator: QueryInitiator,
     implicit_system: bool,
     ipv6: AtomicBool,
@@ -610,7 +710,6 @@ impl DnsResolver {
             .map(OnceLock::from)
             .unwrap_or_default();
         Self {
-            #[cfg(feature = "embed")]
             initiator: QueryInitiator::Other,
             implicit_system,
             ipv6: AtomicBool::new(config.ipv6),
@@ -806,10 +905,7 @@ impl DnsResolver {
             false,
         );
         resolver.system_dns = self.system_dns.clone();
-        #[cfg(feature = "embed")]
-        {
-            resolver.initiator = _initiator;
-        }
+        resolver.initiator = _initiator;
         Some(Box::new(resolver))
     }
 
@@ -845,10 +941,7 @@ impl DnsResolver {
             #[cfg(feature = "embed")]
             self.bootstrap.observer.clone(),
         );
-        #[cfg(feature = "embed")]
-        {
-            resolver.initiator = QueryInitiator::Proxy;
-        }
+        resolver.initiator = QueryInitiator::Proxy;
         resolver.follow_global_ipv6 = true;
         resolver.host_router = self.host_router.clone();
         resolver.set_upstream_router(router);
@@ -1005,6 +1098,13 @@ impl DnsResolver {
                 }
             }
             if !ips.is_empty() {
+                mahoro_common::conn_trace::record_with(|| {
+                    mahoro_common::conn_trace::TraceStage::Hosts {
+                        outcome: "override",
+                        host: Some(lowered.clone()),
+                        dst_ip: ips.first().map(ToString::to_string),
+                    }
+                });
                 return Ok(ResolveResult {
                     ips,
                     ttl: 60,
@@ -1127,6 +1227,8 @@ impl DnsResolver {
     ) -> ControlFlow<Result<Message, DnsError>, ServiceQuery> {
         let state = Exchange {
             cached: false,
+            trace_enabled: false,
+            trace_upstream: None,
             #[cfg(feature = "embed")]
             trace: QueryTrace::begin(&self.bootstrap.observer, || QueryInitiator::App),
         };
@@ -1407,6 +1509,12 @@ impl DnsResolver {
 
     async fn exchange_cached(&self, req: &Message) -> Result<(Message, bool), DnsError> {
         let mut state = Exchange::default();
+        let conn_trace_start = if mahoro_common::conn_trace::is_active() {
+            state.trace_enabled = true;
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         #[cfg(feature = "embed")]
         {
             state.trace = QueryTrace::begin(&self.bootstrap.observer, || {
@@ -1423,6 +1531,48 @@ impl DnsResolver {
         let result = self
             .exchange_cached_inner(req, name.trim_end_matches('.'), &mut state)
             .await;
+        if let Some(start) = conn_trace_start {
+            let initiator = current_query_initiator(self.initiator).as_str();
+            let qtype = trace_qtype_label(question.query_type());
+            let duration_us = start.elapsed().as_micros() as u64;
+            let host = name.trim_end_matches('.').to_owned();
+            let (result_count, ips, error) = match &result {
+                Ok(message) => {
+                    let mut ips = Vec::new();
+                    let mut count = 0usize;
+                    for record in &message.answers {
+                        let ip = match record.data {
+                            RData::A(v4) => Some(IpAddr::V4(v4.0)),
+                            RData::AAAA(v6) => Some(IpAddr::V6(v6.0)),
+                            _ => None,
+                        };
+                        if let Some(ip) = ip {
+                            count += 1;
+                            if ips.len() < mahoro_common::conn_trace::MAX_DNS_TRACE_IPS {
+                                ips.push(ip.to_canonical().to_string());
+                            }
+                        }
+                    }
+                    (count, ips, None)
+                }
+                Err(err) => (0, Vec::new(), Some(sanitized_dns_error(err).to_owned())),
+            };
+            let upstream = state.trace_upstream.take();
+            let cached = state.cached;
+            mahoro_common::conn_trace::record_with(|| {
+                mahoro_common::conn_trace::TraceStage::DnsLookup {
+                    initiator,
+                    host,
+                    qtype,
+                    cached,
+                    upstream,
+                    result_count,
+                    ips,
+                    duration_us,
+                    error,
+                }
+            });
+        }
         #[cfg(feature = "embed")]
         if let Some(trace) = state.trace {
             trace.finish(req, result.as_ref(), state.cached);
@@ -1457,6 +1607,9 @@ impl DnsResolver {
         };
         let compare_fallback = may_fallback && !fallback_only;
         if !compare_fallback && let Some(answer) = synthetic_response(servers, req) {
+            if state.trace_enabled {
+                state.trace_upstream = sanitized_answer_source(answer.source, servers, &[]);
+            }
             #[cfg(feature = "embed")]
             if let Some(trace) = &mut state.trace {
                 trace.answered(answer.source, servers, &[]);
@@ -1491,6 +1644,10 @@ impl DnsResolver {
             upstream.cache.exchange_answer(question, prepare).await?
         };
         state.cached = cached;
+        if state.trace_enabled {
+            state.trace_upstream =
+                sanitized_answer_source(answer.source, servers, &fallback.nameservers);
+        }
         #[cfg(feature = "embed")]
         if let Some(trace) = &mut state.trace {
             trace.answered(answer.source, servers, &fallback.nameservers);
@@ -1794,14 +1951,12 @@ async fn choose_fallback(
                 Some(result) => result,
                 None => secondary.await,
             };
-            #[cfg(feature = "embed")]
-            let result = result.map(|mut answer| {
+            result.map(|mut answer| {
                 if let AnswerSource::Primary(index) = answer.source {
                     answer.source = AnswerSource::Fallback(index);
                 }
                 answer
-            });
-            result
+            })
         }
     }
 }
@@ -2512,7 +2667,6 @@ async fn exchange_udp_addresses(
     options: &UpstreamOptions,
     interface: Option<&str>,
 ) -> Result<WireAnswer, DnsError> {
-    #[cfg(feature = "embed")]
     let dhcp = interface.is_some();
     let route = options
         .host_router
@@ -2544,7 +2698,6 @@ async fn exchange_udp_addresses(
             };
             acceptable_upstream_answer(WireAnswer {
                 message: exchange_udp(&upstream, &query, timeout).await?,
-                #[cfg(feature = "embed")]
                 source: if dhcp {
                     AnswerSource::Dhcp(addr)
                 } else {

@@ -395,6 +395,7 @@ impl ScriptInterceptor {
 
     async fn run_compiled(
         &self,
+        ctx: &RequestContext,
         script: &CompiledHttpScript,
         inv: ScriptInvocation,
     ) -> Option<ScriptDone> {
@@ -402,11 +403,36 @@ impl ScriptInterceptor {
         match self.runtime.execute(inv).await {
             Ok(out) => {
                 script.telemetry.record_success(out.duration_ms, &out.logs);
+                if ctx.annotations.trace_enabled() {
+                    let duration_us = (out.duration_ms.max(0.0) * 1000.0).round() as u64;
+                    ctx.annotations
+                        .record_script_note(mahoro_mitm::interceptor::ScriptTraceNote {
+                            name: script.spec.name.clone(),
+                            kind: script.spec.kind.as_str(),
+                            duration_us,
+                            ok: true,
+                            short_circuited: matches!(out.done, ScriptDone::ShortCircuit(_)),
+                            dropped: false,
+                            error: None,
+                        });
+                }
                 Some(out.done)
             }
             Err(err) => {
                 let dur = start.elapsed().as_secs_f64() * 1000.0;
                 script.telemetry.record_error(dur, &err);
+                if ctx.annotations.trace_enabled() {
+                    ctx.annotations
+                        .record_script_note(mahoro_mitm::interceptor::ScriptTraceNote {
+                            name: script.spec.name.clone(),
+                            kind: script.spec.kind.as_str(),
+                            duration_us: start.elapsed().as_micros() as u64,
+                            ok: false,
+                            short_circuited: false,
+                            dropped: false,
+                            error: Some(err.to_string()),
+                        });
+                }
                 if let Some(cb) = &self.on_error {
                     cb(&script.spec.name, &err);
                 }
@@ -452,7 +478,7 @@ impl Interceptor for ScriptInterceptor {
                     Some(request_to_input(&current_url, req, None)),
                     None,
                 );
-                let Some(done) = self.run_compiled(script, inv).await else {
+                let Some(done) = self.run_compiled(ctx, script, inv).await else {
                     // Fail open on error/timeout/OOM.
                     continue;
                 };
@@ -533,7 +559,7 @@ impl Interceptor for ScriptInterceptor {
                     Some(request_to_input(&current_url, req, Some(script_body))),
                     None,
                 );
-                let Some(done) = self.run_compiled(script, inv).await else {
+                let Some(done) = self.run_compiled(ctx, script, inv).await else {
                     continue;
                 };
 
@@ -615,7 +641,7 @@ impl Interceptor for ScriptInterceptor {
                     Some(req_input.clone()),
                     Some(response_to_input(resp, None)),
                 );
-                let Some(done) = self.run_compiled(script, inv).await else {
+                let Some(done) = self.run_compiled(ctx, script, inv).await else {
                     continue;
                 };
 
@@ -684,7 +710,7 @@ impl Interceptor for ScriptInterceptor {
                     Some(req_input.clone()),
                     Some(response_to_input(resp, Some(script_body))),
                 );
-                let Some(done) = self.run_compiled(script, inv).await else {
+                let Some(done) = self.run_compiled(ctx, script, inv).await else {
                     // Fail open cleanly: leave `body` and `resp` untouched.
                     continue;
                 };

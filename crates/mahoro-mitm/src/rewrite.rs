@@ -950,6 +950,27 @@ impl CompiledRewriteRule {
         self.hits.fetch_add(1, Ordering::Relaxed);
         ctx.annotations.record_rule_tag(self.annotation_label());
     }
+
+    fn record_trace_hit(
+        &self,
+        ctx: &RequestContext,
+        phase: &'static str,
+        short_circuited: bool,
+        short_circuit_source: Option<&str>,
+        dropped: bool,
+    ) {
+        self.record_hit(ctx);
+        if ctx.annotations.trace_enabled() {
+            ctx.annotations
+                .record_rewrite_note(crate::interceptor::RewriteTraceNote {
+                    phase,
+                    rule: self.annotation_label().to_owned(),
+                    short_circuited,
+                    short_circuit_source: short_circuit_source.map(str::to_owned),
+                    dropped,
+                });
+        }
+    }
 }
 
 /// Compiled HTTP rewrite interceptor executing URL redirects, reverse-proxy URL
@@ -1122,7 +1143,14 @@ impl Interceptor for RewriteInterceptor {
                 match &rule.action {
                     CompiledAction::Reject(kind) => {
                         if rule.url_regex.is_match(&current_url) {
-                            rule.record_hit(ctx);
+                            let dropped = matches!(kind, RejectKind::Drop);
+                            rule.record_trace_hit(
+                                ctx,
+                                "request",
+                                !dropped,
+                                Some(kind.kind_name()),
+                                dropped,
+                            );
                             ctx.annotations.mark_short_circuited(kind.kind_name());
                             return kind.to_request_action();
                         }
@@ -1131,7 +1159,13 @@ impl Interceptor for RewriteInterceptor {
                         if let Some(expanded) = rule.url_regex.expand_first(&current_url, target)
                             && let Some(response) = build_redirect_response(*status, &expanded)
                         {
-                            rule.record_hit(ctx);
+                            rule.record_trace_hit(
+                                ctx,
+                                "request",
+                                true,
+                                Some(status.kind_name()),
+                                false,
+                            );
                             ctx.annotations.mark_short_circuited(status.kind_name());
                             return RequestAction::ShortCircuit(response);
                         }
@@ -1144,7 +1178,7 @@ impl Interceptor for RewriteInterceptor {
                             current_url = current_request_url(ctx, req);
                             ctx.annotations
                                 .set_attribute(EFFECTIVE_URL_ATTR, current_url.clone());
-                            rule.record_hit(ctx);
+                            rule.record_trace_hit(ctx, "request", false, None, false);
                         }
                     }
                     CompiledAction::RequestHeader(op) => {
@@ -1155,7 +1189,7 @@ impl Interceptor for RewriteInterceptor {
                             if op.touches_host() {
                                 ctx.annotations.mark_host_header_overridden();
                             }
-                            rule.record_hit(ctx);
+                            rule.record_trace_hit(ctx, "request", false, None, false);
                         }
                     }
                     CompiledAction::RequestBody { max_body_size, .. } => {
@@ -1218,7 +1252,7 @@ impl Interceptor for RewriteInterceptor {
                 }
                 if let Some(replaced) = regex.replace_all(current, replacement) {
                     text = Some(replaced);
-                    rule.record_hit(ctx);
+                    rule.record_trace_hit(ctx, "request", false, None, false);
                 }
             }
 
@@ -1258,7 +1292,7 @@ impl Interceptor for RewriteInterceptor {
                             && rule.matches_content_type(resp.headers(), false)
                             && op.apply(resp.headers_mut())
                         {
-                            rule.record_hit(ctx);
+                            rule.record_trace_hit(ctx, "response", false, None, false);
                         }
                     }
                     CompiledAction::ResponseBody { max_body_size, .. } => {
@@ -1325,7 +1359,7 @@ impl Interceptor for RewriteInterceptor {
                 }
                 if let Some(replaced) = regex.replace_all(current, replacement) {
                     text = Some(replaced);
-                    rule.record_hit(ctx);
+                    rule.record_trace_hit(ctx, "response", false, None, false);
                 }
             }
 
