@@ -101,6 +101,11 @@ def main():
         parser.error("need at least one round")
     rows = []
     binaries = {"baseline": args.baseline, "build": args.build, "mihomo": args.original}
+    # A fresh linker output can account its executable mappings as Private_Dirty
+    # until writeback. Put all three on the same footing before the first launch.
+    for binary in binaries.values():
+        with binary.open("rb") as executable:
+            os.fsync(executable.fileno())
     order = list(binaries)
     with (tempfile.TemporaryDirectory() as tmp, closing(bench["FastDnsResponder"]().start()) as upstream,
           proxy["loopback_certificate"]("example.org") as (cert, key)):
