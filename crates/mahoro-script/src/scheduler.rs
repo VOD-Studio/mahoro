@@ -6,8 +6,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
 use serde::Serialize;
+use time::{Date, SignedDuration, Time, UtcDateTime, macros::utc_datetime};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -114,10 +114,7 @@ impl CronSchedule {
             dow_wildcard,
         };
         // Reject impossible calendar combinations (e.g. Feb 30 or Feb 31).
-        let probe = Utc
-            .with_ymd_and_hms(2024, 1, 1, 0, 0, 0)
-            .single()
-            .expect("valid probe date");
+        let probe = utc_datetime!(2024-01-01 00:00);
         if schedule.next_after(probe).is_none() {
             return Err(format!(
                 "cron expression {expr:?} never matches any valid calendar date"
@@ -134,133 +131,56 @@ impl CronSchedule {
 
     /// Computes the earliest UTC timestamp strictly after `after` matching this schedule.
     #[must_use]
-    pub fn next_after(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        // Start from the next whole second strictly after `after`.
+    pub fn next_after(&self, after: UtcDateTime) -> Option<UtcDateTime> {
         let start = after
-            .with_nanosecond(0)?
-            .checked_add_signed(chrono::Duration::seconds(1))?;
-        let max_year = start.year() + 8;
-
-        let mut year = start.year();
-        let mut month = start.month();
-        let mut day = start.day();
-        let mut hour = start.hour();
-        let mut minute = start.minute();
-        let mut second = start.second();
-
-        while year <= max_year {
-            // 1. Find matching month.
-            let Some(next_month) = next_set_bit(u64::from(self.months), month, 12) else {
-                year += 1;
-                month = 1;
-                day = 1;
-                hour = 0;
-                minute = 0;
-                second = 0;
-                continue;
-            };
-            if next_month != month {
-                month = next_month;
-                day = 1;
-                hour = 0;
-                minute = 0;
-                second = 0;
-            }
-
-            // 2. Find matching day within (year, month).
-            let dim = days_in_month(year, month);
-            let mut found_day = None;
-            for d in day..=dim {
-                if let Some(date) = NaiveDate::from_ymd_opt(year, month, d)
-                    && self.matches_day(date)
-                {
-                    found_day = Some(d);
-                    break;
+            .replace_nanosecond(0)
+            .ok()?
+            .checked_add(SignedDuration::SECOND)?;
+        let mut date = start.date();
+        while date.year() <= start.year() + 8 {
+            let month = date.month();
+            if self.months & (1 << month as u8) == 0 {
+                // Skip the rest of this month, including leap days.
+                date = date.replace_day(month.length(date.year())).ok()?;
+            } else if self.matches_day(date) {
+                let earliest = if date == start.date() {
+                    start.time()
+                } else {
+                    Time::MIDNIGHT
+                };
+                if let Some(time) = self.time_at_or_after(earliest) {
+                    return Some(UtcDateTime::new(date, time));
                 }
             }
-            let Some(next_day) = found_day else {
-                month += 1;
-                if month > 12 {
-                    year += 1;
-                    month = 1;
-                }
-                day = 1;
-                hour = 0;
-                minute = 0;
-                second = 0;
-                continue;
-            };
-            if next_day != day {
-                day = next_day;
-                hour = 0;
-                minute = 0;
-                second = 0;
-            }
-
-            // 3. Find matching hour.
-            let Some(next_hour) = next_set_bit(u64::from(self.hours), hour, 23) else {
-                let next_date = NaiveDate::from_ymd_opt(year, month, day)?.succ_opt()?;
-                year = next_date.year();
-                month = next_date.month();
-                day = next_date.day();
-                hour = 0;
-                minute = 0;
-                second = 0;
-                continue;
-            };
-            if next_hour != hour {
-                hour = next_hour;
-                minute = 0;
-                second = 0;
-            }
-
-            // 4. Find matching minute.
-            let Some(next_min) = next_set_bit(self.minutes, minute, 59) else {
-                hour += 1;
-                if hour > 23 {
-                    let next_date = NaiveDate::from_ymd_opt(year, month, day)?.succ_opt()?;
-                    year = next_date.year();
-                    month = next_date.month();
-                    day = next_date.day();
-                    hour = 0;
-                }
-                minute = 0;
-                second = 0;
-                continue;
-            };
-            if next_min != minute {
-                minute = next_min;
-                second = 0;
-            }
-
-            // 5. Find matching second.
-            let Some(next_sec) = next_set_bit(self.seconds, second, 59) else {
-                minute += 1;
-                if minute > 59 {
-                    minute = 0;
-                    hour += 1;
-                    if hour > 23 {
-                        let next_date = NaiveDate::from_ymd_opt(year, month, day)?.succ_opt()?;
-                        year = next_date.year();
-                        month = next_date.month();
-                        day = next_date.day();
-                        hour = 0;
-                    }
-                }
-                second = 0;
-                continue;
-            };
-
-            return Utc
-                .with_ymd_and_hms(year, month, day, hour, minute, next_sec)
-                .single();
+            date = date.next_day()?;
         }
         None
     }
 
-    fn matches_day(&self, date: NaiveDate) -> bool {
+    fn time_at_or_after(&self, earliest: Time) -> Option<Time> {
+        let (first_hour, mut first_minute, mut first_second) = earliest.as_hms();
+        for hour in matching_bits(u64::from(self.hours), first_hour) {
+            if hour != first_hour {
+                first_minute = 0;
+                first_second = 0;
+            }
+            for minute in matching_bits(self.minutes, first_minute) {
+                let from = if minute == first_minute {
+                    first_second
+                } else {
+                    0
+                };
+                if let Some(second) = matching_bits(self.seconds, from).next() {
+                    return Time::from_hms(hour, minute, second).ok();
+                }
+            }
+        }
+        None
+    }
+
+    fn matches_day(&self, date: Date) -> bool {
         let dom_match = (self.days_of_month & (1u32 << date.day())) != 0;
-        let dow = date.weekday().num_days_from_sunday(); // Sun = 0 .. Sat = 6
+        let dow = date.weekday().number_days_from_sunday();
         let dow_match = (self.days_of_week & (1u8 << dow)) != 0;
         if !self.dom_wildcard && !self.dow_wildcard {
             dom_match || dow_match
@@ -270,27 +190,16 @@ impl CronSchedule {
     }
 }
 
-fn next_set_bit(mask: u64, from: u32, max: u32) -> Option<u32> {
-    (from..=max).find(|&bit| (mask & (1u64 << bit)) != 0)
-}
-
-fn days_in_month(year: i32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
+fn matching_bits(mask: u64, from: u8) -> impl Iterator<Item = u8> {
+    let mut remaining = mask & (u64::MAX << from);
+    std::iter::from_fn(move || {
+        if remaining == 0 {
+            return None;
         }
-        _ => 30,
-    }
-}
-
-fn is_leap_year(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+        let bit = remaining.trailing_zeros() as u8;
+        remaining &= remaining - 1;
+        Some(bit)
+    })
 }
 
 fn parse_field_u64(
@@ -594,13 +503,11 @@ impl ScriptScheduler {
                     if *shutdown_rx.borrow() {
                         break;
                     }
-                    let now = Utc::now();
+                    let now = UtcDateTime::now();
                     let Some(next_tick) = schedule.next_after(now) else {
                         break;
                     };
-                    let wait = (next_tick - now)
-                        .to_std()
-                        .unwrap_or_else(|_| Duration::from_millis(10));
+                    let wait = (next_tick - now).unsigned_abs();
                     tokio::select! {
                         biased;
                         changed = shutdown_rx.changed() => {

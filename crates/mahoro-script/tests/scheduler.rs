@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{TimeZone, Utc};
 use mahoro_script::scheduler::{
     CronSchedule, LifecycleEvent, ScheduledScriptSpec, ScriptScheduler,
 };
 use mahoro_script::{QuickJsRuntime, ScriptHostServices, ScriptRuntimeConfig, ScriptStore};
+use time::{UtcDateTime, macros::utc_datetime};
 
 #[derive(Default)]
 struct MemoryStore(Mutex<BTreeMap<String, String>>);
@@ -44,42 +44,36 @@ fn cron_parser_handles_5_and_6_field_leap_years_weekdays_and_rejects_malformed()
     // 5-field: every 15 minutes on Mon-Fri
     let s5 = CronSchedule::parse("*/15 9 * * MON-FRI").unwrap();
     // 2026-12-19 is Saturday -> next match is Monday 2026-12-21 09:00:00 UTC.
-    let sat = Utc.with_ymd_and_hms(2026, 12, 19, 10, 0, 0).unwrap();
-    assert_eq!(
-        s5.next_after(sat),
-        Some(Utc.with_ymd_and_hms(2026, 12, 21, 9, 0, 0).unwrap())
-    );
+    let sat = utc_datetime!(2026-12-19 10:00);
+    assert_eq!(s5.next_after(sat), Some(utc_datetime!(2026-12-21 9:00)));
 
     // 6-field: every 10 seconds
     let s6 = CronSchedule::parse("*/10 * * * * *").unwrap();
-    let t0 = Utc.with_ymd_and_hms(2026, 12, 18, 12, 0, 5).unwrap();
-    assert_eq!(
-        s6.next_after(t0),
-        Some(Utc.with_ymd_and_hms(2026, 12, 18, 12, 0, 10).unwrap())
-    );
+    let t0 = utc_datetime!(2026-12-18 12:00:05);
+    assert_eq!(s6.next_after(t0), Some(utc_datetime!(2026-12-18 12:00:10)));
 
     // Leap year boundary: Feb 29 00:00:00 -> 2028-02-29
     let leap = CronSchedule::parse("0 0 29 2 *").unwrap();
-    let after_2025 = Utc.with_ymd_and_hms(2025, 3, 1, 0, 0, 0).unwrap();
+    let after_2025 = utc_datetime!(2025-03-01 00:00);
     assert_eq!(
         leap.next_after(after_2025),
-        Some(Utc.with_ymd_and_hms(2028, 2, 29, 0, 0, 0).unwrap())
+        Some(utc_datetime!(2028-02-29 00:00))
     );
 
     // Year rollover: Dec 31 23:59 -> Jan 1 00:00
     let new_year = CronSchedule::parse("0 0 1 JAN *").unwrap();
-    let nye = Utc.with_ymd_and_hms(2026, 12, 31, 23, 59, 30).unwrap();
+    let nye = utc_datetime!(2026-12-31 23:59:30);
     assert_eq!(
         new_year.next_after(nye),
-        Some(Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap())
+        Some(utc_datetime!(2027-01-01 00:00))
     );
 
     // Sunday = 7 alias works identically to 0.
     let sun7 = CronSchedule::parse("0 8 * * 7").unwrap();
-    let sat_t = Utc.with_ymd_and_hms(2026, 12, 19, 8, 0, 0).unwrap();
+    let sat_t = utc_datetime!(2026-12-19 08:00);
     assert_eq!(
         sun7.next_after(sat_t),
-        Some(Utc.with_ymd_and_hms(2026, 12, 20, 8, 0, 0).unwrap())
+        Some(utc_datetime!(2026-12-20 08:00))
     );
 
     // Malformed expressions and impossible dates are rejected cleanly.
@@ -98,6 +92,20 @@ fn cron_parser_handles_5_and_6_field_leap_years_weekdays_and_rejects_malformed()
             "expected invalid cron: {bad:?}"
         );
     }
+}
+
+#[test]
+fn cron_carries_past_a_fractional_tick_without_skipping_earlier_fields() {
+    let schedule = CronSchedule::parse("5 0,10 * * * *").unwrap();
+    assert_eq!(
+        schedule.next_after(utc_datetime!(2026-12-31 23:00:05.5)),
+        Some(utc_datetime!(2026-12-31 23:10:05))
+    );
+    assert_eq!(
+        schedule.next_after(utc_datetime!(2026-12-31 23:10:05)),
+        Some(utc_datetime!(2027-01-01 00:00:05))
+    );
+    assert_eq!(schedule.next_after(UtcDateTime::MAX), None);
 }
 
 #[tokio::test]
