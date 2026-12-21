@@ -984,7 +984,7 @@ mod tests {
     #[tokio::test]
     async fn ace_connect_accepts_lf() {
         let stream = tokio::io::join(&b"HTTP/1.0 200 OK\nVia: ace\n\n"[..], tokio::io::sink());
-        ace_connect(stream, "ace.example", "control.example:80", &NetUnderlay::default())
+        ace_connect(stream, "ace.example", "control.example:80")
             .await
             .unwrap();
     }
@@ -1042,7 +1042,7 @@ mod tests {
 
         let (client, proxy) = tokio::io::duplex(1024);
         drop(proxy);
-        let err = ace_connect(client, "ace.example", "control.example:80", &NetUnderlay::default())
+        let err = ace_connect(client, "ace.example", "control.example:80")
             .await
             .expect_err("closed proxy must fail");
         assert!(
@@ -1059,7 +1059,7 @@ mod tests {
             .write_all(&b"X: y\r\n".repeat(4 * 1024))
             .await
             .unwrap();
-        let err = ace_connect(client, "ace.example", "control.example:80", &NetUnderlay::default())
+        let err = ace_connect(client, "ace.example", "control.example:80")
             .await
             .expect_err("endless head must fail");
         assert!(err.to_string().contains("too large"), "{err}");

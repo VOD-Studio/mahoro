@@ -305,6 +305,13 @@ package = "geiserx_ts_netns"
 [target."cfg(unix)".dependencies.libc]
 version = "0.2"
 
+# Standalone control tests do not inherit the Mahoro workspace patches.
+[patch.crates-io]
+geiserx_ts_control_serde = { path = "../geiserx-ts-control-serde" }
+geiserx_ts_derp = { path = "../geiserx-ts-derp" }
+geiserx_ts_http_util = { path = "../geiserx-ts-http-util" }
+geiserx_ts_tls_util = { path = "../geiserx-ts-tls-util" }
+
 [lints.clippy]
 multiple_crate_versions = "allow"
 too_many_arguments = "allow"
