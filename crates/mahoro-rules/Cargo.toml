@@ -25,7 +25,7 @@ maxminddb = "0.34"
 prost = "0.14"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
-serde-saphyr = "3"
+serde-saphyr.workspace = true
 twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
 
 [dev-dependencies]

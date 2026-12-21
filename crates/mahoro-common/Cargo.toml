@@ -28,7 +28,7 @@ rand = "0.10"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 # Keep the parser version aligned with the ordered DNS policy patch.
-serde-saphyr = "=3.0.0"
+serde-saphyr.workspace = true
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 tokio-util = "0.7"
 

@@ -168,19 +168,11 @@ fn message_char_needs_escape(ch: char) -> bool {
 }
 
 #[inline]
-fn original_error(mut err: &Error) -> &Error {
-    while let Error::AliasError { error, .. } | Error::WithSnippet { error, .. } = err {
-        err = error;
-    }
-    err
-}
-
-#[inline]
 pub(crate) fn render_message_text<'a>(
     formatter: &dyn MessageFormatter,
     err: &'a Error,
 ) -> Cow<'a, str> {
-    sanitize_message_text(formatter.format_message(original_error(err)))
+    sanitize_message_text(formatter.format_message(err.original_error()))
 }
 
 /// The failing value can be distinct from both the beginning of the anchor and its use.
@@ -192,7 +184,7 @@ pub(crate) fn distinct_alias_error_location(mut err: &Error) -> Option<Location>
     let Error::AliasError { locations, .. } = err else {
         return None;
     };
-    original_error(err).location().filter(|location| {
+    err.original_error().location().filter(|location| {
         *location != Location::UNKNOWN
             && *location != locations.reference_location
             && *location != locations.defined_location
@@ -345,6 +337,10 @@ pub(crate) fn render_line_offset(err: &Error, requested: u64) -> u64 {
                 .max(root_line(locations.reference_location))
                 .max(root_line(locations.defined_location))
                 .max(own),
+            Error::DeserializationCallback {
+                locations: Some(locations),
+                ..
+            } => root_line(locations.reference_location).max(root_line(locations.defined_location)),
             #[cfg(any(feature = "garde", feature = "validator"))]
             Error::ValidationError { locations, .. } => locations
                 .map
@@ -1096,13 +1092,22 @@ pub enum Error {
         location: Location,
     },
 
-    /// In a typeless position (e.g. `deserialize_any` targeting `serde_json::Value`), a
-    /// scalar resolved to a non-finite float — NaN, ±Inf, or a decimal literal that
-    /// overflows `f64` to infinity (e.g. `1e999`) — and
-    /// the effective [`NonFiniteFloatPolicy`](crate::NonFiniteFloatPolicy) is `Reject`,
-    /// rejecting it before passing it to the visitor.
+    /// A scalar resolved to a non-finite float — NaN, ±Inf, or (in `deserialize_any`)
+    /// a decimal literal that overflows `f64` to infinity (e.g. `1e999`) — and the
+    /// effective [`NonFiniteFloatPolicy`](crate::NonFiniteFloatPolicy) rejected it
+    /// (`Reject` in `deserialize_any`, or `RejectAlways` / `Strict` in any position
+    /// including direct `f32`/`f64` targets).
     NonFiniteFloat {
         /// The offending scalar text as it appeared in the source (e.g. `.nan`, `1e999`).
+        value: String,
+        location: Location,
+    },
+
+    /// A non-zero numeric literal underflowed to `0.0` or `-0.0` for the target
+    /// floating-point type (e.g. `1e-400` for `f64` or `1e-50` for `f32`) while
+    /// [`NonFiniteFloatPolicy::Strict`](crate::NonFiniteFloatPolicy::Strict) was active.
+    FloatUnderflow {
+        /// The offending scalar text as it appeared in the source (e.g. `1e-400`).
         value: String,
         location: Location,
     },
@@ -1266,6 +1271,46 @@ pub enum Error {
     IOError {
         cause: std::io::Error,
     },
+    /// A typed error returned by the caller's deserialization callback.
+    ///
+    /// A callback passed to [`with_deserializer_from_str`](crate::with_deserializer_from_str)
+    /// can use [`Error::from_source`] when a Serde adapter returns its own error type.
+    /// For example, `serde_path_to_error` wraps a YAML error together with the field path
+    /// where deserialization failed. [`std::error::Error::source`] exposes that wrapper
+    /// so callers can downcast it and inspect both the path and the underlying YAML error.
+    ///
+    /// Built-in formatters use a generic message because the cause may contain sensitive
+    /// application data. A callback can use [`Error::with_locations`] to supply the YAML
+    /// positions for a snippet, including both the use and definition sites of an alias.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use serde_saphyr::with_deserializer_from_str;
+    /// use std::collections::BTreeMap;
+    /// use std::error::Error as _;
+    ///
+    /// let yaml = "port: invalid";
+    /// let result: Result<BTreeMap<String, u16>, _> = with_deserializer_from_str(yaml, |de| {
+    ///     serde_path_to_error::deserialize(de).map_err(|e| {
+    ///         let locations = e.inner().locations();
+    ///         serde_saphyr::Error::from_source(e).with_locations(locations)
+    ///     })
+    /// });
+    ///
+    /// let error = result.unwrap_err();
+    /// let cause = error.source().unwrap();
+    /// let cause = cause.downcast_ref::<serde_path_to_error::Error<serde_saphyr::Error>>().unwrap();
+    /// assert_eq!(cause.path().to_string(), "port");
+    /// assert_eq!(error.location().unwrap().column(), 7);
+    /// assert_eq!(error.locations(), cause.inner().locations());
+    /// ```
+    DeserializationCallback {
+        /// Original error, available for downcasting via [`std::error::Error::source`].
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+        /// Optional YAML use and definition sites supplied by the callback.
+        locations: Option<Locations>,
+    },
     /// The value is targeted to the string field but can be interpreted as a number or boolean.
     /// This error can only happen if `no_schema` set true.
     QuotingRequired {
@@ -1325,6 +1370,12 @@ pub enum Error {
         location: Location,
     },
 
+    /// A global scalar tag requires robotics conversions that are unavailable or disabled.
+    RoboticsTagDisabled {
+        tag: String,
+        location: Location,
+    },
+
     /// A struct field name's explicit tag violates the enabled
     /// [`crate::Options::reject_tagged_field_names`] policy.
     TaggedStructFieldName {
@@ -1334,6 +1385,32 @@ pub enum Error {
 }
 
 impl Error {
+    /// Preserve a callback's typed error as the [`std::error::Error::source`].
+    ///
+    /// The built-in formatters use a generic message. The cause remains available to
+    /// callers and custom formatters in its original type. To enable a YAML snippet,
+    /// copy the source positions before moving the cause and pass them to
+    /// [`with_locations`](Self::with_locations).
+    #[must_use]
+    pub fn from_source(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::DeserializationCallback {
+            source: Box::new(source),
+            locations: None,
+        }
+    }
+
+    /// Set or clear the YAML positions on an error created with [`Error::from_source`].
+    ///
+    /// Pass the result of [`Error::locations`] from the underlying YAML error before
+    /// returning from the callback. Other error variants retain their own positions.
+    #[must_use]
+    pub fn with_locations(mut self, positions: Option<Locations>) -> Self {
+        if let Self::DeserializationCallback { locations, .. } = &mut self {
+            *locations = positions;
+        }
+        self
+    }
+
     /// Crop each location from its own source before that source is released.
     #[cold]
     #[inline(never)]
@@ -1442,7 +1519,9 @@ impl Error {
         )
     }
 
-    /// Provide "no snippet" version for cases when snippet rendering is not desired.
+    /// Removes one outer [`Error::WithSnippet`] wrapper, if present.
+    ///
+    /// Use [`Self::original_error`] to look through all snippet and alias wrappers.
     #[must_use]
     pub fn without_snippet(&self) -> &Self {
         match self {
@@ -1451,22 +1530,49 @@ impl Error {
         }
     }
 
-    /// Whether a persistent interpolation-budget breach ended this operation,
-    /// including errors wrapped with alias locations or source snippets.
-    pub(crate) fn is_property_interpolation_budget_breach(&self) -> bool {
-        matches!(
-            original_error(self),
-            Error::Budget {
-                breach: BudgetBreach::PropertyExpansionDepth { .. }
-                    | BudgetBreach::PropertyInterpolationWork { .. },
-                ..
-            }
-        )
+    /// Returns the first error inside any number of [`Error::WithSnippet`] and
+    /// [`Error::AliasError`] wrappers, or `self` if neither wrapper is present.
+    ///
+    /// Match on this reference to classify the failure. Keep the outer error for
+    /// rendering and [`Self::locations`] so you retain the snippet and alias sites.
+    /// This method does not follow [`std::error::Error::source`].
+    ///
+    /// ```
+    /// use serde_saphyr::{Error, from_str};
+    ///
+    /// let err = from_str::<(String, u16)>("[&port invalid, *port]").unwrap_err();
+    /// assert!(matches!(err.original_error(), Error::InvalidScalar { .. }));
+    /// assert!(matches!(err.without_snippet(), Error::AliasError { .. }));
+    /// ```
+    #[must_use]
+    #[inline]
+    pub fn original_error(&self) -> &Self {
+        let mut err = self;
+        while let Self::AliasError { error, .. } | Self::WithSnippet { error, .. } = err {
+            err = error;
+        }
+        err
     }
 
-    /// The budget breach behind this error, including through alias or snippet wrappers.
-    pub(crate) fn budget_breach(&self) -> Option<&BudgetBreach> {
-        match original_error(self) {
+    /// Returns the [`BudgetBreach`] carried by [`Error::Budget`], including through
+    /// any [`Error::AliasError`] and [`Error::WithSnippet`] wrappers.
+    ///
+    /// Other errors return `None`, including [`Error::AliasReplayLimitExceeded`].
+    /// Use [`Error::location`] for the primary YAML position or [`Error::locations`]
+    /// for both the use and definition sites of an alias.
+    ///
+    /// ```
+    /// use serde_saphyr::{budget::BudgetBreach, from_str_with_options};
+    ///
+    /// let options = serde_saphyr::options! {
+    ///     budget: serde_saphyr::budget! { max_nodes: 1 },
+    /// };
+    /// let err = from_str_with_options::<Vec<u8>>("[42]", options).unwrap_err();
+    /// assert!(matches!(err.budget_breach(), Some(BudgetBreach::Nodes { nodes: 2 })));
+    /// ```
+    #[must_use]
+    pub fn budget_breach(&self) -> Option<&BudgetBreach> {
+        match self.original_error() {
             Error::Budget { breach, .. } => Some(breach),
             _ => None,
         }
@@ -1696,6 +1802,7 @@ impl Error {
             | Error::MergeValueNotMapOrSeqOfMaps { location }
             | Error::MergeKeyNotAllowed { location }
             | Error::UnsupportedTag { location, .. }
+            | Error::RoboticsTagDisabled { location, .. }
             | Error::TaggedStructFieldName { location, .. }
             | Error::InvalidBinaryBase64 { location }
             | Error::BinaryNotUtf8 { location }
@@ -1727,6 +1834,7 @@ impl Error {
             | Error::NumericUnderscoresDisabled { location }
             | Error::UppercaseRadixPrefixDisabled { location }
             | Error::NonFiniteFloat { location, .. }
+            | Error::FloatUnderflow { location, .. }
             | Error::SerdeInvalidType { location, .. }
             | Error::SerdeInvalidValue { location, .. }
             | Error::SerdeInvalidLength { location, .. }
@@ -1756,6 +1864,8 @@ impl Error {
             }
             Error::InvalidUtf8Input => {}
             Error::IOError { .. } => {} // this error does not support location
+            // Preserve the use and definition sites explicitly supplied by the caller.
+            Error::DeserializationCallback { .. } => {}
             Error::AliasError { .. } => {
                 // AliasError carries its own Locations; don't override with a single location.
             }
@@ -1814,6 +1924,7 @@ impl Error {
             | Error::MergeValueNotMapOrSeqOfMaps { location }
             | Error::MergeKeyNotAllowed { location }
             | Error::UnsupportedTag { location, .. }
+            | Error::RoboticsTagDisabled { location, .. }
             | Error::TaggedStructFieldName { location, .. }
             | Error::InvalidBinaryBase64 { location }
             | Error::BinaryNotUtf8 { location }
@@ -1845,6 +1956,7 @@ impl Error {
             | Error::NumericUnderscoresDisabled { location }
             | Error::UppercaseRadixPrefixDisabled { location }
             | Error::NonFiniteFloat { location, .. }
+            | Error::FloatUnderflow { location, .. }
             | Error::SerdeInvalidType { location, .. }
             | Error::SerdeInvalidValue { location, .. }
             | Error::SerdeInvalidLength { location, .. }
@@ -1872,6 +1984,7 @@ impl Error {
             | Error::IndentationError { location, .. } => Locations::same(location),
             Error::InvalidUtf8Input => None,
             Error::IOError { .. } => None,
+            Error::DeserializationCallback { locations, .. } => *locations,
             Error::AliasError { locations, .. } => Some(*locations),
             Error::WithSnippet { error, .. } => error.locations(),
             #[cfg(any(feature = "garde", feature = "validator"))]
@@ -2019,7 +2132,15 @@ fn fmt_error_plain_with_formatter(
     };
 
     // Preserve the outer use and definition as context for the original failing value.
-    let msg = if let Error::AliasError { locations, .. } = err
+    let alias_locations = match err {
+        Error::AliasError { locations, .. } => Some(locations),
+        Error::DeserializationCallback {
+            locations: Some(locations),
+            ..
+        } if locations.reference_location != locations.defined_location => Some(locations),
+        _ => None,
+    };
+    let msg = if let Some(locations) = alias_locations
         && locations.reference_location != Location::UNKNOWN
         && locations.defined_location != Location::UNKNOWN
         && locations.defined_location != locations.reference_location
@@ -2042,7 +2163,7 @@ fn fmt_error_plain_with_formatter(
         return write!(f, "{msg}");
     }
 
-    if let Error::AliasError { locations, .. } = err
+    if let Some(locations) = alias_locations
         && locations.reference_location != Location::UNKNOWN
     {
         let suffix = sanitize_message_text(Cow::Owned(
@@ -2591,7 +2712,7 @@ impl std::error::Error for Error {
     /// Use [`Error::without_snippet`] to inspect the wrapped error itself.
     /// As an exception, [`Error::AliasError`] and its snippet wrappers return the
     /// wrapped error directly to preserve the existing source chain.
-    /// I/O errors return their underlying [`std::io::Error`].
+    /// I/O and callback errors return their original cause.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::WithSnippet { error, .. } => {
@@ -2607,6 +2728,7 @@ impl std::error::Error for Error {
             }
             Error::AliasError { error, .. } => Some(error.as_ref()),
             Error::IOError { cause } => Some(cause),
+            Error::DeserializationCallback { source, .. } => Some(source.as_ref()),
             _ => None,
         }
     }

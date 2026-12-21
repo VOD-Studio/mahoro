@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.89"
 name = "serde-saphyr"
-version = "3.0.0"
+version = "3.1.0"
 build = false
 exclude = [
     "Cargo.lock",
@@ -378,6 +378,10 @@ name = "compact_list_indent"
 path = "tests/compact_list_indent.rs"
 
 [[test]]
+name = "compile_angle_conversions"
+path = "tests/compile_angle_conversions.rs"
+
+[[test]]
 name = "compile_indent_step"
 path = "tests/compile_indent_step.rs"
 
@@ -504,6 +508,10 @@ path = "tests/fake_sockets.rs"
 [[test]]
 name = "flow_collections_fuzz_regression"
 path = "tests/flow_collections_fuzz_regression.rs"
+
+[[test]]
+name = "foundations_flow_sequence"
+path = "tests/foundations_flow_sequence.rs"
 
 [[test]]
 name = "from_slice_with_options_borrowed"
@@ -1190,6 +1198,10 @@ name = "test_suite"
 path = "tests/test_suite.rs"
 
 [[test]]
+name = "timestamp_strings"
+path = "tests/timestamp_strings.rs"
+
+[[test]]
 name = "to_writer_empty_maps"
 path = "tests/to_writer_empty_maps.rs"
 
@@ -1316,7 +1328,7 @@ features = ["derive"]
 optional = true
 
 [dependencies.granit-parser]
-version = "3"
+version = "3.1.0"
 features = [
     "std",
     "error_messages",

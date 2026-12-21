@@ -44,9 +44,10 @@ use crate::budget::BudgetBreach;
 use crate::de_error::budget_error;
 use crate::location::{Location, Locations};
 use crate::parse_scalars::{
-    NumericSyntax, is_signed_nan, maybe_not_string, parse_int_signed, parse_int_unsigned,
-    parse_true_false_ignore_case, parse_yaml11_bool, parse_yaml12_bool, parse_yaml12_float,
-    scalar_is_null, scalar_is_nullish, try_parse_float_incl_overflow, yaml_trim,
+    NumericSyntax, decimal_literal_is_nonzero, is_signed_nan, maybe_not_string, parse_int_signed,
+    parse_int_unsigned, parse_true_false_ignore_case, parse_yaml11_bool, parse_yaml12_bool,
+    parse_yaml12_float, scalar_is_null, scalar_is_nullish, try_parse_float_incl_overflow,
+    yaml_trim,
 };
 
 struct TupleLenExpected {
@@ -650,7 +651,10 @@ impl<'de, 'e> YamlDeserializer<'de, 'e> {
         let result = if binary {
             visitor.visit_string(decode_binary_string(&view.effective, location)?)
         } else {
-            if !(view.tag.can_parse_into_string() || view.tag == SfTag::Binary) {
+            // Preserve timestamp text for string visitors without changing deserialize_any.
+            if !(view.tag.can_parse_into_string()
+                || matches!(view.tag, SfTag::Binary | SfTag::TimeStamp))
+            {
                 return Err(Error::TaggedScalarCannotDeserializeIntoString { location });
             }
             let ctx = view.redaction_ctx();
@@ -683,9 +687,9 @@ impl<'de, 'e> YamlDeserializer<'de, 'e> {
     ///
     /// `tag` is the node's resolved tag, `expected` is the target's scalar tag,
     /// `ty` names the target in diagnostics, and `location` identifies the node.
-    /// Returns an error for incompatible tags or disabled robotics conversions.
+    /// Returns an error for incompatible targets. Conversion availability is
+    /// checked in `take_scalar_view` while the tag spelling is still available.
     fn validate_scalar_tag(
-        &self,
         tag: SfTag,
         expected: SfTag,
         ty: &'static str,
@@ -695,11 +699,7 @@ impl<'de, 'e> YamlDeserializer<'de, 'e> {
             || match tag {
                 SfTag::None | SfTag::Other | SfTag::Include | SfTag::Merge | SfTag::Value => true,
                 SfTag::NonSpecific => expected == SfTag::String,
-                tag if tag.is_robotics() => {
-                    expected == SfTag::Float
-                        && cfg!(feature = "robotics")
-                        && self.cfg.angle_conversions
-                }
+                tag if tag.is_robotics() => expected == SfTag::Float,
                 _ => false,
             };
         if compatible {
@@ -794,12 +794,12 @@ impl<'de, 'e> YamlDeserializer<'de, 'e> {
         }
     }
 
-    /// Read a numeric or boolean scalar, respecting its YAML tag and style.
-    fn take_typed_scalar(
+    /// Read a numeric or boolean scalar view, respecting its YAML tag and style.
+    fn take_typed_scalar_view(
         &mut self,
         expected: SfTag,
         ty: &'static str,
-    ) -> Result<(Cow<'de, str>, SfTag, Location), Error> {
+    ) -> Result<ScalarView<'de>, Error> {
         if let Some(Ev::Scalar {
             tag,
             style,
@@ -815,13 +815,49 @@ impl<'de, 'e> YamlDeserializer<'de, 'e> {
                 *tag
             };
             let location = *location;
-            self.validate_scalar_tag(tag, expected, ty, location)?;
+            Self::validate_scalar_tag(tag, expected, ty, location)?;
         }
         // Validate the source before interpolation: Compose uses a synthetic `!`
         // to keep expansions as strings for generic visitors, while plain source
         // scalars can still fill explicitly requested numeric and boolean types.
-        let view = self.take_scalar_view()?;
+        self.take_scalar_view()
+    }
+
+    /// Read a numeric or boolean scalar, respecting its YAML tag and style.
+    fn take_typed_scalar(
+        &mut self,
+        expected: SfTag,
+        ty: &'static str,
+    ) -> Result<(Cow<'de, str>, SfTag, Location), Error> {
+        let view = self.take_typed_scalar_view(expected, ty)?;
         Ok((view.effective, view.tag, view.location))
+    }
+
+    /// Parse a direct `f32` or `f64` scalar, enforcing the configured float policy.
+    fn parse_typed_float<T>(&mut self) -> Result<T, Error>
+    where
+        T: std::str::FromStr + num_traits::Float,
+    {
+        let view = self.take_typed_scalar_view(SfTag::Float, "floating point")?;
+        let syntax = self.cfg.numeric_syntax();
+        let value: T =
+            parse_yaml12_float(view.effective.as_ref(), view.location, view.tag, syntax)?;
+        if !value.is_finite() && self.cfg.non_finite_float_policy.rejects_typed_non_finite() {
+            return Err(Error::NonFiniteFloat {
+                value: view.original.unwrap_or(view.effective).into_owned(),
+                location: view.location,
+            });
+        }
+        if self.cfg.non_finite_float_policy.rejects_underflow()
+            && value == T::zero()
+            && decimal_literal_is_nonzero(&view.effective)
+        {
+            return Err(Error::FloatUnderflow {
+                value: view.original.unwrap_or(view.effective).into_owned(),
+                location: view.location,
+            });
+        }
+        Ok(value)
     }
 
     fn take_scalar_view(&mut self) -> Result<ScalarView<'de>, Error> {
@@ -829,10 +865,20 @@ impl<'de, 'e> YamlDeserializer<'de, 'e> {
             Some(Ev::Scalar {
                 value,
                 tag,
+                raw_tag,
+                original_tag,
                 style,
                 location,
                 ..
             }) => {
+                if tag.is_robotics() && !self.cfg.angle_conversions {
+                    return Err(Error::RoboticsTagDisabled {
+                        tag: original_tag
+                            .map(String::from)
+                            .unwrap_or_else(|| raw_tag.unwrap_or_default().into_owned()),
+                        location,
+                    });
+                }
                 let view = ScalarView::new(value, tag, style, location);
                 #[cfg(feature = "properties")]
                 if self.interpolation_possible(tag, style)
@@ -867,18 +913,28 @@ impl<'de, 'e> YamlDeserializer<'de, 'e> {
         visitor: V,
     ) -> Result<V::Value, Error> {
         if value.is_finite() {
+            if self.cfg.non_finite_float_policy.rejects_underflow()
+                && value == 0.0
+                && decimal_literal_is_nonzero(&view.effective)
+            {
+                return Err(Error::FloatUnderflow {
+                    value: view.original.unwrap_or(view.effective).into_owned(),
+                    location: view.location,
+                });
+            }
             return visitor.visit_f64(value);
         }
         match self.cfg.non_finite_float_policy {
             NonFiniteFloatPolicy::PassThrough => visitor.visit_f64(value),
             // Cfg resolves the compatibility default; an unconfigured policy otherwise
             // has the same behavior as Reject.
-            NonFiniteFloatPolicy::Default | NonFiniteFloatPolicy::Reject => {
-                Err(Error::NonFiniteFloat {
-                    value: view.original.unwrap_or(view.effective).into_owned(),
-                    location: view.location,
-                })
-            }
+            NonFiniteFloatPolicy::Default
+            | NonFiniteFloatPolicy::Reject
+            | NonFiniteFloatPolicy::RejectAlways
+            | NonFiniteFloatPolicy::Strict => Err(Error::NonFiniteFloat {
+                value: view.original.unwrap_or(view.effective).into_owned(),
+                location: view.location,
+            }),
             NonFiniteFloatPolicy::AsString => {
                 let canonical = if value.is_nan() {
                     ".nan"
@@ -1049,7 +1105,6 @@ impl<'de, 'e> YamlDeserializer<'de, 'e> {
                     .visit(visitor);
             }
             SfTag::Float | SfTag::Time | SfTag::Degrees | SfTag::Radians => {
-                self.validate_scalar_tag(tag, SfTag::Float, "floating point", location)?;
                 let value = try_parse_float_incl_overflow(
                     effective,
                     location,
@@ -1306,14 +1361,12 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
 
     /// Parse a 32-bit float (supports YAML 1.2 `+.inf`, `-.inf`, `.nan`).
     fn deserialize_f32<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Self::Error> {
-        let (s, tag, location) = self.take_typed_scalar(SfTag::Float, "floating point")?;
-        let v: f32 = parse_yaml12_float(s.as_ref(), location, tag, self.cfg.numeric_syntax())?;
+        let v: f32 = self.parse_typed_float()?;
         visitor.visit_f32(v)
     }
     /// Parse a 64-bit float (supports YAML 1.2 `+.inf`, `-.inf`, `.nan`).
     fn deserialize_f64<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Self::Error> {
-        let (s, tag, location) = self.take_typed_scalar(SfTag::Float, "floating point")?;
-        let v: f64 = parse_yaml12_float(s.as_ref(), location, tag, self.cfg.numeric_syntax())?;
+        let v: f64 = self.parse_typed_float()?;
         visitor.visit_f64(v)
     }
 
@@ -1343,7 +1396,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
             }
         }
 
-        self.validate_scalar_tag(view.tag, SfTag::String, "char", location)?;
+        Self::validate_scalar_tag(view.tag, SfTag::String, "char", location)?;
         let mut it = view.effective.chars();
         match (it.next(), it.next()) {
             (Some(c), None) => visitor.visit_char(c),
@@ -2740,7 +2793,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                     other => {
                         tagged_enum = other.map(|name| (name, location));
                         let view = self.take_scalar_view()?;
-                        self.validate_scalar_tag(
+                        Self::validate_scalar_tag(
                             view.tag,
                             SfTag::String,
                             "enum variant",
@@ -2788,7 +2841,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                 key_de.in_key = true;
                 if matches!(key_de.ev.peek()?, Some(Ev::Scalar { .. })) {
                     let view = key_de.take_scalar_view()?;
-                    key_de.validate_scalar_tag(
+                    Self::validate_scalar_tag(
                         view.tag,
                         SfTag::String,
                         "enum variant",

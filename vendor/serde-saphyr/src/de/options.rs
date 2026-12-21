@@ -13,9 +13,8 @@ const fn default_allow_numeric_underscores() -> bool {
     true
 }
 
-#[cfg(all(feature = "serde_derived_types", feature = "comments"))]
 const fn default_emit_comments() -> bool {
-    true
+    cfg!(feature = "comments")
 }
 
 #[cfg(feature = "serde_derived_types")]
@@ -62,11 +61,13 @@ pub enum DuplicateKeyPolicy {
     PassThrough,
 }
 
-/// Handling of non-finite floats in `deserialize_any`.
+/// Handling of non-finite floats and floating-point underflow during deserialization.
 ///
-/// By default, non-finite floats are rejected. This policy applies to inferred values,
-/// including Serde's buffering for untagged enums and flattened fields. Direct `f32`/`f64`
-/// deserialization is unaffected.
+/// By default, non-finite floats are rejected in `deserialize_any` (including Serde's
+/// buffering for untagged enums and flattened fields), while direct `f32`/`f64` targets
+/// remain unaffected. [`Self::RejectAlways`] extends non-finite rejection to direct
+/// `f32`/`f64` targets, and [`Self::Strict`] additionally rejects non-zero literals
+/// that underflow to zero.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
@@ -80,15 +81,54 @@ pub enum NonFiniteFloatPolicy {
     #[doc(hidden)]
     #[default]
     Default,
-    /// Pass NaN and positive/negative infinity to the visitor as `f64` values.
+    /// Pass NaN and positive/negative infinity to the visitor as `f64` values in
+    /// `deserialize_any`. Direct `f32`/`f64` targets are unaffected.
     ///
     /// The receiving visitor determines how to represent them. For example,
     /// `serde_json::Value` converts them to `Null` without returning an error.
     PassThrough,
-    /// Return [`crate::Error::NonFiniteFloat`] before calling the visitor.
+    /// Return [`crate::Error::NonFiniteFloat`] before calling the visitor in
+    /// `deserialize_any`. Direct `f32`/`f64` targets are unaffected.
     Reject,
-    /// Pass canonical strings (`.nan`, `.inf`, `-.inf`) to the visitor.
+    /// Pass canonical strings (`.nan`, `.inf`, `-.inf`) to the visitor in
+    /// `deserialize_any`. Direct `f32`/`f64` targets are unaffected.
     AsString,
+    /// Return [`crate::Error::NonFiniteFloat`] both in `deserialize_any` and when
+    /// deserializing directly into `f32`/`f64` targets.
+    RejectAlways,
+    /// Everything [`Self::RejectAlways`] does, plus return [`crate::Error::FloatUnderflow`]
+    /// when a non-zero literal underflows to `0.0` or `-0.0` for the target float type.
+    ///
+    /// Subnormal results (such as `1e-320` for `f64` or `1e-40` for `f32`) and literal
+    /// zeros (such as `0`, `0.0`, `-0.0`, `0e10`, `0.000e-5`) remain accepted.
+    ///
+    /// Direct `f32` targets reject both `1e40` and `1e-50`. When Serde buffers a float
+    /// for `#[serde(untagged)]` or `#[serde(flatten)]`, `deserialize_any` checks it as
+    /// an `f64`. Serde's subsequent cast to `f32` can overflow to infinity (`1e40`) or
+    /// underflow to zero (`1e-50`).
+    ///
+    /// Underflow checking applies to single numeric literals, including those tagged
+    /// with `!degrees` or `!radians` when angle conversions are enabled. For example,
+    /// `!degrees 1e-323` returns [`crate::Error::FloatUnderflow`] because converting
+    /// the non-zero literal to radians rounds it to zero in `f64`.
+    /// Evaluated expressions, including angle functions, arithmetic, and sexagesimal
+    /// values, can yield zero without an underflow error. For example, `deg(1e-400)`
+    /// is accepted as `0.0`.
+    Strict,
+}
+
+impl NonFiniteFloatPolicy {
+    /// Whether direct `f32`/`f64` deserialization rejects non-finite float values.
+    #[inline]
+    pub(crate) const fn rejects_typed_non_finite(self) -> bool {
+        matches!(self, Self::RejectAlways | Self::Strict)
+    }
+
+    /// Whether non-zero literals that underflow to zero are rejected.
+    #[inline]
+    pub(crate) const fn rejects_underflow(self) -> bool {
+        matches!(self, Self::Strict)
+    }
 }
 
 /// Syntax and expansion rules for `${NAME}` / `$NAME` property interpolation.
@@ -266,24 +306,25 @@ pub struct Options {
 
     /// Whether the parser emits comment events for deserialization.
     ///
-    /// The default is `true`. When this is `false`, comments are still recognized and validated
-    /// as YAML syntax, but their text is not captured and [`crate::Commented`] values receive an
-    /// empty comment string.
-    /// Comment bytes are still consumed and validated, so disabling emission is not an input-size
-    /// or processing-time limit.
+    /// Defaults to `true` when the `comments` Cargo feature is enabled and `false` otherwise.
+    /// Set this to `false` to skip comment capture even if another dependency enables the feature.
+    /// The parser still consumes and validates comments as YAML syntax.
     ///
-    /// Comment-related budget accounting follows emitted, retained parser data. Setting this to
-    /// `false` also:
-    ///
-    /// - disables enforcement of [`Budget::max_total_comment_bytes`];
-    /// - makes [`Budget::max_buffered_comment_events`] ineffective;
-    /// - excludes comments from [`Budget::max_events`]; and
-    /// - keeps [`crate::budget::BudgetReport::total_comment_bytes`] at zero.
+    /// Without the feature, a literal `emit_comments: true` in [`crate::options!`] is a compile
+    /// error. A dynamically supplied `true` yields [`crate::Error::InvalidOptions`] before the
+    /// parser reads the input. Reader iterators return this error on their first call to `next()`.
+    #[cfg_attr(
+        feature = "comments",
+        doc = "
+With capture disabled, [`crate::Commented`] values receive an empty comment string.
+Comments do not count toward [`Budget::max_events`], [`Budget::max_total_comment_bytes`],
+or [`Budget::max_buffered_comment_events`], and [`crate::budget::BudgetReport::total_comment_bytes`]
+stays at zero."
+    )]
     #[cfg_attr(
         feature = "serde_derived_types",
         serde(default = "default_emit_comments")
     )]
-    #[cfg(feature = "comments")]
     pub emit_comments: bool,
 
     /// Enforce YAML indentation rules for flow collections (`[...]` and `{...}`)
@@ -468,7 +509,14 @@ pub struct Options {
     /// Activates YAML conventions common in robotics community. These extensions support
     /// conversion functions (deg, rad) and simple mathematical expressions such as deg(180),
     /// rad(pi), 1 + 2*(3 - 4/5), or rad(pi/2). `robotics` feature must also be enabled.
-    /// The `!degrees`, `!radians`, and `!time` tags select floating-point conversions.
+    /// When false (the default), the local tags `!degrees`, `!radians`, and `!time`
+    /// behave like `!custom`. When true, they select floating-point conversions.
+    ///
+    /// Without the `robotics` feature, a literal `angle_conversions: true` in
+    /// [`crate::options!`] is a compile error. A dynamically enabled option yields
+    /// [`crate::Error::InvalidOptions`] before parsing, even for empty input.
+    /// Reader iterators return the error on their first call to `next()`.
+    ///
     /// `!time` represents a duration in seconds; the standard `!!timestamp` tag does not.
     pub angle_conversions: bool,
     /// If true, values that can be parsed as booleans or numbers are rejected as
@@ -489,11 +537,10 @@ pub struct Options {
     /// only on matching node kinds. These shape checks are independent of this option.
     /// Local robotics tags may instead select typed enum variants; their deferred
     /// collection-shape checks do not run on discarded values, which have no target type.
-    /// Robotics-only `!degrees`, `!radians`, and `!time` tags are
-    /// supported only when the `robotics` crate feature and
-    /// [`Self::angle_conversions`] are both enabled. The `!include` tag is supported
-    /// only when the `include` crate feature is enabled and an include resolver is
-    /// configured.
+    /// Strict mode rejects `!degrees`, `!radians`, and `!time` as unknown tags
+    /// when [`Self::angle_conversions`] is false.
+    /// The `!include` tag requires the `include` crate feature
+    /// and a configured include resolver.
     ///
     /// Default: false (preserve unsupported tags for compatibility with tagged enums
     /// and otherwise ignore them where possible).
@@ -559,22 +606,29 @@ pub struct Options {
     )]
     pub reject_tagged_field_names: bool,
 
-    /// Handling of NaN, positive/negative infinity, and decimal literals that overflow
-    /// `f64` (e.g. `1e999`) in `deserialize_any`.
+    /// Handling of NaN, positive/negative infinity, decimal literals that overflow
+    /// `f64` (e.g. `1e999`), and (under [`NonFiniteFloatPolicy::Strict`]) non-zero
+    /// literals that underflow to zero.
     ///
     /// If left at its default, this uses [`Self::reject_non_finite_typeless_float`],
-    /// preserving rejection by default and string conversion when that legacy flag is
-    /// false. Explicit [`NonFiniteFloatPolicy::PassThrough`], [`NonFiniteFloatPolicy::Reject`],
-    /// and [`NonFiniteFloatPolicy::AsString`] values override the legacy flag.
+    /// preserving rejection in `deserialize_any` by default and string conversion when
+    /// that legacy flag is false. Any explicit [`NonFiniteFloatPolicy`] value overrides
+    /// the legacy flag.
     ///
-    /// `PassThrough` lets float-capable visitors preserve non-finite values, including
-    /// untagged enums and flattened float fields. `serde_json::Value` instead converts
-    /// them to `Null` without an error. `Reject` prevents that loss; `AsString` passes
-    /// canonical strings (`.nan`, `.inf`, `-.inf`) to the visitor.
+    /// - `PassThrough` lets float-capable visitors preserve non-finite values in
+    ///   `deserialize_any`, including untagged enums and flattened float fields.
+    ///   `serde_json::Value` instead converts them to `Null` without an error.
+    /// - `Reject` prevents that loss in `deserialize_any`; `AsString` passes canonical
+    ///   strings (`.nan`, `.inf`, `-.inf`) to the visitor.
+    /// - `RejectAlways` also rejects non-finite floats on direct `f32`/`f64` targets.
+    /// - `Strict` additionally rejects non-zero literals that underflow to `0.0` / `-0.0`
+    ///   for the target float type (such as `1e-400` for `f64` or `1e-50` for `f32`),
+    ///   while keeping subnormal results and literal zeros accepted.
     ///
     /// Untagged quoted scalars and `!!str` scalars remain strings under every policy.
-    /// Direct `f32`/`f64` targets are unaffected: YAML non-finite spellings remain
-    /// accepted, while overflowing decimal/exponential literals remain invalid.
+    /// Under `PassThrough`, `Reject`, and `AsString`, direct `f32`/`f64` targets are
+    /// unaffected: YAML non-finite spellings remain accepted, while overflowing
+    /// decimal/exponential literals remain invalid.
     #[cfg_attr(feature = "serde_derived_types", serde(default))]
     pub non_finite_float_policy: NonFiniteFloatPolicy,
 
@@ -723,10 +777,7 @@ impl Options {
         let default_budget = Budget::default();
         let budget = self.budget.as_ref().unwrap_or(&default_budget);
         let mut parser_options = budget.parser_options();
-        #[cfg(feature = "comments")]
-        {
-            parser_options.emit_comments = self.emit_comments;
-        }
+        parser_options.emit_comments = self.emit_comments;
         parser_options.strict_indentation = self.strict_indentation;
         parser_options.bom_inside_document_as_content = self.bom_inside_document_as_content;
         parser_options.block_scalar_indent_at_least_one = self.block_scalar_indent_at_least_one;
@@ -734,6 +785,18 @@ impl Options {
     }
 
     pub(crate) fn validate(&self) -> Result<(), crate::de_error::Error> {
+        #[cfg(not(feature = "comments"))]
+        if self.emit_comments {
+            return Err(crate::de_error::Error::invalid_options(
+                "emit_comments: true requires the serde-saphyr `comments` feature",
+            ));
+        }
+        #[cfg(not(feature = "robotics"))]
+        if self.angle_conversions {
+            return Err(crate::de_error::Error::invalid_options(
+                "angle_conversions: true requires the serde-saphyr `robotics` feature",
+            ));
+        }
         self.require_indent.validate()
     }
 
@@ -915,8 +978,7 @@ impl Default for Options {
             budget: Some(Budget::default()),
             budget_report: None,
             budget_report_cb: None,
-            #[cfg(feature = "comments")]
-            emit_comments: true,
+            emit_comments: default_emit_comments(),
             strict_indentation: false,
             bom_inside_document_as_content: false,
             duplicate_keys: DuplicateKeyPolicy::Error,
@@ -966,9 +1028,8 @@ impl std::fmt::Debug for Options {
                     "none"
                 },
             );
-        #[cfg(feature = "comments")]
-        debug.field("emit_comments", &self.emit_comments);
         debug
+            .field("emit_comments", &self.emit_comments)
             .field("strict_indentation", &self.strict_indentation)
             .field(
                 "block_scalar_indent_at_least_one",
@@ -1069,8 +1130,7 @@ mod tests {
         assert!(opts.budget.is_some());
         assert!(opts.budget_report.is_none());
         assert!(opts.budget_report_cb.is_none());
-        #[cfg(feature = "comments")]
-        assert!(opts.emit_comments);
+        assert_eq!(opts.emit_comments, cfg!(feature = "comments"));
         assert!(!opts.strict_indentation);
         assert!(!opts.block_scalar_indent_at_least_one);
         assert!(!opts.bom_inside_document_as_content);
@@ -1238,6 +1298,8 @@ mod tests {
             (NonFiniteFloatPolicy::PassThrough, "pass_through"),
             (NonFiniteFloatPolicy::Reject, "reject"),
             (NonFiniteFloatPolicy::AsString, "as_string"),
+            (NonFiniteFloatPolicy::RejectAlways, "reject_always"),
+            (NonFiniteFloatPolicy::Strict, "strict"),
         ] {
             let json = serde_json::to_string(&policy).unwrap();
             assert_eq!(json, format!("\"{name}\""));
@@ -1256,8 +1318,7 @@ mod tests {
         assert!(debug_str.contains("Options"));
         assert!(debug_str.contains("budget"));
         assert!(debug_str.contains("budget_report_cb: \"none\""));
-        #[cfg(feature = "comments")]
-        assert!(debug_str.contains("emit_comments: true"));
+        assert!(debug_str.contains(&format!("emit_comments: {}", opts.emit_comments)));
         assert!(debug_str.contains("strict_indentation: false"));
         assert!(debug_str.contains("block_scalar_indent_at_least_one: false"));
         assert!(debug_str.contains("bom_inside_document_as_content: false"));

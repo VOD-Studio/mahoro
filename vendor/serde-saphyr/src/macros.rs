@@ -5,6 +5,10 @@
 
 /// Construct [`crate::Options`] from `Default` and a list of field assignments.
 ///
+/// A literal `emit_comments: true` requires the `comments` feature at compile time,
+/// and a literal `angle_conversions: true` requires `robotics`. For other
+/// expressions the deserializer checks the resulting value before reading the input.
+///
 /// Example:
 ///
 /// ```rust
@@ -36,6 +40,44 @@ macro_rules! options {
     };
 }
 
+// Select the definition in this crate. A cfg in the expansion would test
+// the downstream crate's features instead of serde-saphyr's.
+#[doc(hidden)]
+#[cfg(feature = "robotics")]
+#[macro_export]
+macro_rules! __serde_saphyr_enable_angle_conversions {
+    () => {
+        true
+    };
+}
+
+#[doc(hidden)]
+#[cfg(not(feature = "robotics"))]
+#[macro_export]
+macro_rules! __serde_saphyr_enable_angle_conversions {
+    () => {
+        compile_error!("angle_conversions: true requires the serde-saphyr `robotics` feature")
+    };
+}
+
+#[doc(hidden)]
+#[cfg(feature = "comments")]
+#[macro_export]
+macro_rules! __serde_saphyr_enable_comments {
+    () => {
+        true
+    };
+}
+
+#[doc(hidden)]
+#[cfg(not(feature = "comments"))]
+#[macro_export]
+macro_rules! __serde_saphyr_enable_comments {
+    () => {
+        compile_error!("emit_comments: true requires the serde-saphyr `comments` feature")
+    };
+}
+
 /// Implementation detail for [`options!`].
 ///
 /// This is `#[macro_export]` so that `$crate::...` can resolve it from expansions in
@@ -46,6 +88,16 @@ macro_rules! __serde_saphyr_options_apply {
     // End.
     ($opt:ident,) => {};
     ($opt:ident) => {};
+
+    ($opt:ident, angle_conversions : true $(, $($rest:tt)*)? ) => {{
+        $opt.angle_conversions = $crate::__serde_saphyr_enable_angle_conversions!();
+        $( $crate::__serde_saphyr_options_apply!($opt, $($rest)*); )?
+    }};
+
+    ($opt:ident, emit_comments : true $(, $($rest:tt)*)? ) => {{
+        $opt.emit_comments = $crate::__serde_saphyr_enable_comments!();
+        $( $crate::__serde_saphyr_options_apply!($opt, $($rest)*); )?
+    }};
 
     // Generic field assignment.
     ($opt:ident, $field:ident : $value:expr $(, $($rest:tt)*)? ) => {{

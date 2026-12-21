@@ -14,6 +14,7 @@
 
 [![Socket](https://socket.dev/api/badge/cargo/package/serde-saphyr)](https://socket.dev/cargo/package/serde-saphyr)
 [![dependency status](https://deps.rs/crate/serde-saphyr/latest/status.svg)](https://deps.rs/crate/serde-saphyr/latest)
+[![crates.io](https://img.shields.io/crates/v/serde-saphyr.svg)](https://crates.io/crates/serde-saphyr)
 [![crates.io](https://img.shields.io/crates/d/serde-saphyr.svg)](https://crates.io/crates/serde-saphyr)
 
 **serde-saphyr** is a strongly typed YAML deserializer built on top of [`granit-parser`](https://crates.io/crates/granit-parser).
@@ -46,7 +47,7 @@ See [release history](https://github.com/bourumir-wyngs/serde-saphyr/releases) o
 - **Serializer supports emitting anchors** (Rc, Arc, Weak) if they are properly wrapped (see below).
 - **Declarative validation with optional [`validator`](https://crates.io/crates/validator) ([example](https://github.com/bourumir-wyngs/serde-saphyr/blob/master/examples/validator_validate.rs))** or **[`garde`](https://crates.io/crates/garde)** ([example](https://github.com/bourumir-wyngs/serde-saphyr/blob/master/examples/garde_validate.rs)).
 - **Optional [`miette`](https://crates.io/crates/miette)** ([example](https://github.com/bourumir-wyngs/serde-saphyr/blob/master/examples/miette.rs)) integration for more advanced error reporting.
-- **serde_json::Value** is supported when parsing without a target structure (non-finite floats are rejected by default; `NonFiniteFloatPolicy` can instead preserve them as strings or pass them to the visitor).
+- **serde_json::Value** is supported when parsing without a target structure. Non-finite floats are rejected by default. See [Parsing YAML for JSON output](#parsing-yaml-for-json-output).
 - **[Serializer](https://docs.rs/serde-saphyr/latest/serde_saphyr/struct.Serializer.html)** and **[Deserializer](https://docs.rs/serde-saphyr/latest/serde_saphyr/struct.Deserializer.html)** are public (due to how it's implemented, Deserializer is available in the closure only).
 - Serialized floats are official YAML floats.
 - Correct handling for JSON-style Unicode surrogate pairs.
@@ -508,15 +509,14 @@ before exchanging new output with applications that use earlier releases.
 
 Recognized scalar tags are checked consistently for numeric, boolean, character,
 and enum targets. Incompatible tags no longer disappear during conversion. For
-example, do not use standard `!!timestamp` as a numeric duration annotation or
-`!time` on a boolean. The robotics tags `!time`, `!degrees`, and `!radians` require
-the `robotics` feature and `angle_conversions: true` for floating-point conversions
-and untyped reads. Enabled conversions also run for skipped and flattened values;
-invalid tagged payloads can therefore fail in paths that previously ignored them.
-Use `!time` for durations in seconds, not `!!timestamp`, and remove annotations
-where an ordinary number or boolean is intended. Local robotics tags can still
-select matching typed enum variants before their payloads are interpreted; include
-processing and strict tag rejection retain their separate requirements.
+example, do not use standard `!!timestamp` as a numeric duration annotation.
+The local tags `!time`, `!degrees`, and `!radians` select conversions only with
+the `robotics` feature and `angle_conversions: true`. With conversions off they
+follow the same rules as `!custom`. Enabled conversions also run for skipped and
+flattened values, so invalid tagged payloads can fail in paths that previously
+ignored them. Local robotics tags can still select matching typed enum variants
+before their payloads are interpreted. Include processing and strict tag
+rejection retain their separate requirements.
 
 By default, sequences, tuples, maps, and mapping-based structs reject blank values,
 `~`, `null`, `Null`, `NULL`, and standard-tagged nulls. Write the intended collection
@@ -819,6 +819,17 @@ assert_eq!(names, BTreeSet::from(["apple", "pear"]));
 
 The same collection support is available for `from_bytes_multiple` and both `_with_options` variants.
 
+To process documents one at a time, use `serde_saphyr::read` or
+`read_with_options`. After a syntax error, calling `next()` again attempts to
+resume at the next recognizable YAML document boundary. The validating readers
+(`read_valid`, `read_validate` and their options variants) do the same.
+
+**Recovery is best effort.** A `---` line in a malformed quoted scalar can
+cause the reader to return a fragment of that scalar as a later `Ok` value.
+If you cannot accept fragments, collect into `Result<Vec<_>, _>` to stop at
+the first error. Invalid options, input I/O or decoding failures, and any
+budget breach, including a per-document limit, end iteration.
+
 ### Nested enums
 
 Externally tagged enums nest naturally in YAML as maps keyed by the variant name.
@@ -960,7 +971,67 @@ fn main() -> Result<(), serde_saphyr::Error> {
 
 ### Deserializing into abstract JSON Value
 
-If you must work with abstract types, you can also deserialize YAML into [`serde_json::Value`](https://docs.rs/serde_json/latest/serde_json/value/index.html). Serde will drive the process through [`deserialize_any`](https://docs.rs/serde-saphyr/latest/serde_saphyr/struct.Deserializer.html#method.deserialize_any) because `Value` does not fix a Rust primitive type ahead of time. You lose the strict type control provided by Rust `struct` data types. Also, unlike YAML, JSON does not allow composite keys; keys must be strings. Mapping entries are presented to Serde in source order. Whether the target retains that order depends on its implementation.
+When the document shape is unknown, deserialize into [`serde_json::Value`](https://docs.rs/serde_json/latest/serde_json/value/index.html).
+Serde asks the parser to infer each value through [`deserialize_any`](https://docs.rs/serde-saphyr/latest/serde_saphyr/struct.Deserializer.html#method.deserialize_any).
+JSON object keys deserialize as strings, so composite YAML keys are rejected.
+Serde receives entries in source order. Enable `serde_json`'s `preserve_order` feature to retain that order.
+
+#### Parsing YAML for JSON output
+
+This recipe reads one YAML document. It keeps identifiers such as `0012` and words
+such as `off` as strings, preserves the base64 text of `!!binary` values, and rejects
+merge keys and unsupported tags. The defaults already reject duplicate YAML keys
+and non-finite numbers when reading into `Value`.
+
+```rust
+use serde_json::{Value, json};
+use serde_saphyr::{Error, MergeKeyPolicy, from_str_with_options, options};
+
+fn parse_for_json(yaml: &str) -> Result<Value, Error> {
+    let options = options! {
+        strict_booleans: true,
+        leading_zero_numbers_as_strings: true,
+        no_schema: true,
+        merge_keys: MergeKeyPolicy::Error,
+        reject_unsupported_tags: true,
+        ignore_binary_tag_for_string: true,
+    };
+    from_str_with_options(yaml, options)
+}
+
+let value = parse_for_json("id: 0012\nmode: off\nactive: true\ndata: !!binary SGk=").unwrap();
+assert_eq!(
+    value,
+    json!({"id": "0012", "mode": "off", "active": true, "data": "SGk="})
+);
+assert_eq!(parse_for_json("'1': 42").unwrap(), json!({"1": 42}));
+assert_eq!(parse_for_json("0x10").unwrap(), json!(16));
+
+for yaml in [
+    "1: 42",               // numeric key
+    "? [a, b]\n: 1",       // composite key
+    "a: 1\na: 2",          // duplicate key
+    "value: .nan",         // non-finite number
+    "<<: {a: 1}",          // merge key
+    "value: !custom text", // unsupported tag
+    "a: 1\n---\nb: 2",     // multiple documents
+] {
+    assert!(parse_for_json(yaml).is_err(), "accepted {yaml:?}");
+}
+```
+
+**Keys.** By default, `1` and `"1"` are distinct [YAML keys](#duplicate-keys), but
+both become the JSON key `"1"` and the second value replaces the first.
+Here `no_schema: true` rejects the plain numeric key because Serde requests a
+string. It still lets the value `42` become a number. If your application requires
+unique keys after conversion, check for collisions in a custom Serde visitor
+before inserting each entry.
+
+**Numbers.** YAML syntax still applies. For example, `0x10` becomes `16`. Quote
+identifiers and numbers when you need to preserve their exact text. To require
+JSON syntax in the input, use `serde_json::from_str`.
+
+#### Local tags and non-finite numbers
 
 Set `Options::local_tags_as_maps` to `true` to read a node with a local tag
 as a single-entry map. The resolved tag name without the leading `!` is the key.
@@ -972,9 +1043,11 @@ Set `Options::non_finite_float_policy` to choose how these values are delivered:
 
 | Policy | Behavior |
 | --- | --- |
-| `Reject` | Rejects non-finite floats; this is the default behavior. |
-| `AsString` | Passes canonical strings (`".nan"`, `".inf"`, `"-.inf"`) to the visitor. |
-| `PassThrough` | Passes actual non-finite floats to the visitor. JSON's `Value` visitor converts them to `Null` without an error. |
+| `Reject` | Rejects non-finite floats in `deserialize_any`; this is the default behavior. Direct `f32`/`f64` targets are unaffected. |
+| `AsString` | Passes canonical strings (`".nan"`, `".inf"`, `"-.inf"`) to the visitor in `deserialize_any`. Direct `f32`/`f64` targets are unaffected. |
+| `PassThrough` | Passes actual non-finite floats to the visitor in `deserialize_any`. JSON's `Value` visitor converts them to `Null` without an error. Direct `f32`/`f64` targets are unaffected. |
+| `RejectAlways` | Rejects non-finite floats both in `deserialize_any` and when deserializing directly into `f32`/`f64` targets. |
+| `Strict` | Everything `RejectAlways` does, plus rejects non-zero literals that underflow to `0.0`/`-0.0` for the target float type (such as `1e-400` for `f64` or `1e-50` for `f32`). Subnormal results (such as `1e-320` for `f64` or `1e-40` for `f32`) and literal zeros (`0`, `0.0`, `-0.0`, `0e10`, `0.000e-5`) remain accepted. |
 
 For example, to preserve non-finite values as strings in JSON:
 
@@ -988,10 +1061,25 @@ let value: serde_json::Value = from_str_with_options("value: .NaN", options).unw
 assert_eq!(value["value"], ".nan");
 ```
 
-Overflowing literals such as `1e999` follow the same policy: `Reject` returns an error,
-`AsString` produces `".inf"`, and `PassThrough` sends infinity to the visitor. Untagged quoted
-scalars and `!!str` scalars remain strings. Direct `f32`/`f64` targets are unaffected: they accept
-YAML non-finite spellings and reject overflowing decimal literals.
+Overflowing literals such as `1e999` follow the same policy in `deserialize_any`: `Reject`,
+`RejectAlways`, and `Strict` return an error, `AsString` produces `".inf"`, and `PassThrough`
+sends infinity to the visitor. Untagged quoted scalars and `!!str` scalars remain strings.
+Under `PassThrough`, `Reject`, and `AsString`, direct `f32`/`f64` targets are unaffected: they
+accept YAML non-finite spellings and reject overflowing decimal literals. Under `RejectAlways`
+and `Strict`, direct `f32`/`f64` targets reject YAML non-finite spellings with
+`Error::NonFiniteFloat`; under `Strict`, non-zero literals that round to zero for the target
+type return `Error::FloatUnderflow`.
+
+When Serde buffers a float for `#[serde(untagged)]` or `#[serde(flatten)]`, serde-saphyr
+checks it as an `f64` in `deserialize_any`. If the target is `f32`, Serde then narrows the
+buffered value, which can overflow to infinity or underflow to zero even under `Strict`.
+
+| YAML input | Direct `f32` under `Strict` | Buffered `f32` under `Strict` |
+| --- | --- | --- |
+| `.inf` | Error | Error |
+| `1e40` | Error | Positive infinity |
+| `1e-50` | Error | `0.0` |
+| `1e-400` | Error | Error |
 
 The YAML 1.2 Core schema allows a sign on `.inf` only, so plain `+.nan` and `-.nan` infer as
 strings under every policy. These spellings also remain valid unquoted string values and
@@ -1173,6 +1261,13 @@ apply the corresponding YAML type semantics. Local `!str`, `!int`, `!bool`, `!fl
 `!null`, `!seq`, `!map`, `!timestamp`, and `!binary` are ordinary application tags;
 outside a matching enum context they follow the unsupported-tag policy below.
 
+A `String` field reads `!!timestamp 2026-12-10` as `"2026-12-10"`. An
+`Option<String>` field receives `Some` for a timestamp and `None` for a missing
+field or YAML null. Borrowable scalars also work with `&str`. The reader preserves
+the scalar text, including fractional seconds and UTC offsets, without validating
+the date or converting it to an instant. Untyped reads via `deserialize_any`
+still reject `!!timestamp`.
+
 A matching local tag on a unit enum variant is emitted without a payload:
 `Tagged(E::Timestamp, Some("!timestamp".into()))` writes `!timestamp`, not
 `!timestamp null`. The same form round-trips through `Option<E>`, nested
@@ -1213,9 +1308,9 @@ select enum variants. YAML 1.1 `!!merge` and `!!value` tags remain accepted only
 scalar mapping keys, `<<` and `=` respectively; using either tag on a value, a collection, or any
 other scalar is rejected in strict mode. Standard scalar, sequence, and mapping tags
 are accepted only on matching node kinds, even when `reject_unsupported_tags` is false.
-Local robotics tag shape checks are deferred until a non-enum consumer is known. Robotics-only
-`!degrees`, `!radians`, and `!time` tags require the `robotics` crate feature and
-`angle_conversions: true` to convert their payloads to floats. With
+With the `robotics` feature and `angle_conversions: true`, shape checks for
+`!degrees`, `!radians`, and `!time` wait until a non-enum consumer is known.
+Otherwise these local names follow the usual unknown-tag policy. With
 `local_tags_as_maps: true`, an untyped visitor reads the local tag as a map key.
 
 Likewise, in strict mode, `!include` is accepted only when the `include` crate feature is enabled
@@ -1227,19 +1322,24 @@ Tagged enums written as `!!EnumName VARIANT` are also supported, but only for si
 ### Comments
 
 The default `comments` feature provides `Commented<T>`, comment positioning, and
-comment-specific options and budgets. The parser accepts and validates YAML comments
-even when comment capture is disabled.
+comment-specific budgets. The deserializer's `Options::emit_comments` field is
+available with or without this feature. Its default is `true` when the feature is
+enabled and `false` otherwise. To keep capture off even if another dependency
+enables `serde-saphyr/comments`, use `serde_saphyr::options! { emit_comments: false }`.
 
-- As granit-parser now supports comments, the wrapper [Commented](https://docs.rs/serde-saphyr/latest/serde_saphyr/struct.Commented.html) will also capture the relevant YAML comment into its field when deserializing YAML.
-- Comment capture is enabled by default. Set `emit_comments: false` in [`Options`](https://docs.rs/serde-saphyr/latest/serde_saphyr/options/struct.Options.html) to recognize and validate YAML comments without retaining their text or emitting parser comment events. In this mode, deserialized `Commented<T>` values have an empty comment string. Comment bytes are still consumed and validated, so this is not an input-size or processing-time limit.
+Requesting capture requires the `comments` feature. Without it, the `options!`
+macro rejects a literal `emit_comments: true` at compile time. If a runtime
+expression, direct assignment, or saved configuration sets the field to `true`,
+deserialization returns `Error::InvalidOptions` before reading input. A streaming
+reader yields this error once, on its first call to `next()`.
 
-  Budget enforcement and reporting then treat comments as unretained data:
+When capture is off, the parser still consumes and validates comment bytes.
+It skips comment events and text, so `Commented<T>` receives an empty comment,
+`Budget::max_total_comment_bytes` and `Budget::max_buffered_comment_events` have
+no effect, and comments do not count toward `Budget::max_events` or
+`BudgetReport::events`. `BudgetReport::total_comment_bytes` stays at zero.
 
-  - `Budget::max_total_comment_bytes` is not enforced;
-  - `Budget::max_buffered_comment_events` has no effect;
-  - comments do not count toward `Budget::max_events` or `BudgetReport::events`; and
-  - `BudgetReport::total_comment_bytes` remains `0`.
-
+- During deserialization, [Commented](https://docs.rs/serde-saphyr/latest/serde_saphyr/struct.Commented.html) captures the relevant YAML comment when capture is enabled.
 - During serialization, [Commented](https://docs.rs/serde-saphyr/latest/serde_saphyr/struct.Commented.html) also emits a comment next to a scalar or reference (handy when the reference is far from its definition and needs explanation).
 - For container values, a comment attached to the parent value itself, such as `root: # comment`, is captured only by `Commented<Container>` and is not inherited by the first child. A comment inside the container, directly above a child key or sequence item, is captured by that child.
 - Comments are not copied from anchor definitions through aliases or merge keys. In `actual: { <<: *defaults }`, a `Commented` field materialized from `&defaults` will not receive a comment that was written at the definition site above `defaults.port`; that comment belongs to the original field.
@@ -1484,6 +1584,22 @@ Whole-document includes only support sources that contain a single YAML document
 
 To make debugging easier, **serde-saphyr** renders snippets of the YAML that caused an error (similar to how many compilers report errors). These snippets include the line where the error occurred along with some surrounding context. Any terminal control sequences that might be present in the YAML are stripped out. If not desired, snippets can be removed for a specific error using [`without_snippet`](https://docs.rs/serde-saphyr/latest/serde_saphyr/enum.Error.html#method.without_snippet), or disabled entirely via the `Options` configuration.
 
+### Matching error variants
+
+Use `err.original_error()` to match the underlying error even when a snippet or
+an alias adds context. Display `err` itself to keep that context in the diagnostic.
+If you need to match `Error::AliasError`, use `err.without_snippet()` to remove
+just the outer snippet.
+
+```rust
+use serde_saphyr::{Error, from_str};
+use std::collections::BTreeMap;
+
+let err = from_str::<BTreeMap<String, u16>>("port: 80\nport: 443\n").unwrap_err();
+assert!(matches!(err.original_error(), Error::DuplicateMappingKey { .. }));
+eprintln!("{err}");
+```
+
 ### Garde and Validator integration
 
 This crate optionally integrates with [validator](https://crates.io/crates/validator) or [`garde`](https://crates.io/crates/garde) to run declarative validation. serde-saphyr error will print the snippet, providing location information. If the invalid value comes from the YAML anchor, serde-saphyr will also tell where this anchor has been defined.
@@ -1727,8 +1843,26 @@ These settings can be changed in [SerializerOptions](https://docs.rs/serde-saphy
 ### Robotics
 
 The optional `robotics` feature supports YAML conventions used in [ROS](https://www.ros.org/blog/why-ros/).
-With `angle_conversions: true` in [`Options`](https://docs.rs/serde-saphyr/latest/serde_saphyr/options/struct.Options.html),
-the built-in Rust parser evaluates expressions such as `deg(180)`, `rad(pi/2)`, and `1 + 2*(3 - 4/5)`.
+To enable conversions, turn on the Cargo feature and set `angle_conversions: true`
+in [`Options`](https://docs.rs/serde-saphyr/latest/serde_saphyr/options/struct.Options.html).
+
+With `angle_conversions: false` (the default), local tags `!time`, `!degrees`,
+and `!radians` behave like `!custom`, even when the `robotics` feature is enabled.
+For example, `!degrees 90` reads as the integer `90` in a generic value and as
+`"90"` in a `String`. Strict tag checking rejects these names. With both switches
+enabled, a generic value holds π/2 radians. Global forms such as `!!degrees`
+and `!<tag:yaml.org,2002:degrees>` always denote robotics conversions. When
+conversions are disabled, the error names the tag and the required option.
+It also names the `robotics` Cargo feature when the build lacks it.
+
+Requesting conversions without the `robotics` feature is a configuration error.
+The `options!` macro rejects a literal `angle_conversions: true` at compile time.
+For a runtime setting, deserialization returns `Error::InvalidOptions` before
+reading any YAML, even for an empty document. Reader iterators yield the error
+once on their first call to `next()`.
+
+With conversions enabled, the built-in Rust parser evaluates expressions such as
+`deg(180)`, `rad(pi/2)`, and `1 + 2*(3 - 4/5)`.
 
 ```yaml
 rad_tag: !radians 0.15 # value in radians, stays in radians

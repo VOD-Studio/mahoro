@@ -143,6 +143,14 @@ fn default_format_message<'a>(formatter: &dyn MessageFormatter, err: &'a Error) 
             Cow::Borrowed("YAML merge keys are not allowed by configured policy")
         }
         Error::UnsupportedTag { tag, .. } => Cow::Owned(format!("unsupported tag `{tag}`")),
+        Error::RoboticsTagDisabled { tag, .. } => {
+            let required = if cfg!(feature = "robotics") {
+                "`angle_conversions: true`"
+            } else {
+                "the `robotics` Cargo feature and `angle_conversions: true`"
+            };
+            Cow::Owned(format!("tag `{tag}` requires {required}"))
+        }
         Error::TaggedStructFieldName { tag, .. } => Cow::Owned(format!(
             "tag `{tag}` on a struct field name is not allowed by configured policy"
         )),
@@ -232,6 +240,9 @@ fn default_format_message<'a>(formatter: &dyn MessageFormatter, err: &'a Error) 
         }
         Error::NonFiniteFloat { value, .. } => Cow::Owned(format!(
             "non-finite float `{value}` rejected by the configured policy"
+        )),
+        Error::FloatUnderflow { value, .. } => Cow::Owned(format!(
+            "float underflow `{value}` rejected by the configured policy"
         )),
         Error::SerdeInvalidType {
             unexpected,
@@ -403,6 +414,7 @@ fn default_format_message<'a>(formatter: &dyn MessageFormatter, err: &'a Error) 
             "indentation error: expected {required}, found {actual} spaces"
         )),
         Error::IOError { .. } => Cow::Borrowed("IO error"),
+        Error::DeserializationCallback { .. } => formatter.localizer().callback_failed(),
         Error::AliasError { error, .. } => render_message_text(formatter, error),
 
         #[cfg(any(feature = "garde", feature = "validator"))]
@@ -589,6 +601,9 @@ fn user_format_message<'a>(formatter: &dyn MessageFormatter, err: &'a Error) -> 
         )),
         Error::NonFiniteFloat { value, .. } => {
             Cow::Owned(format!("value `{value}` is not a finite number"))
+        }
+        Error::FloatUnderflow { value, .. } => {
+            Cow::Owned(format!("value `{value}` underflows to zero"))
         }
 
         // All cases when the standard message is good enough.
@@ -791,6 +806,35 @@ mod tests {
     fn default_exact_messages(#[case] err: Error, #[case] expected: &str) {
         let formatter = DefaultMessageFormatter;
         assert_eq!(formatter.format_message(&err), expected);
+    }
+
+    #[test]
+    fn callback_messages_use_the_localizer_without_exposing_the_source() {
+        struct German;
+        impl Localizer for German {
+            fn callback_failed(&self) -> Cow<'static, str> {
+                Cow::Borrowed("Fehler im Callback")
+            }
+        }
+
+        let err = Error::DeserializationCallback {
+            source: Box::new(std::io::Error::other("secret in callback error")),
+            locations: None,
+        };
+        assert_eq!(
+            DefaultMessageFormatter.format_message(&err),
+            "deserialization callback failed"
+        );
+
+        let default = DefaultMessageFormatter.with_localizer(&German);
+        let user = UserMessageFormatter.with_localizer(&German);
+        for formatter in [&default as &dyn MessageFormatter, &user] {
+            assert_eq!(formatter.format_message(&err), "Fehler im Callback");
+            assert_eq!(
+                formatter.format_standalone_message(&err),
+                "Fehler im Callback"
+            );
+        }
     }
 
     #[rstest::rstest]
@@ -1033,6 +1077,27 @@ mod tests {
     }
 
     #[test]
+    fn default_non_finite_and_underflow_messages() {
+        let formatter = DefaultMessageFormatter;
+        let non_finite = Error::NonFiniteFloat {
+            value: ".inf".to_owned(),
+            location: loc(),
+        };
+        assert_eq!(
+            formatter.format_message(&non_finite),
+            "non-finite float `.inf` rejected by the configured policy"
+        );
+        let underflow = Error::FloatUnderflow {
+            value: "1e-400".to_owned(),
+            location: loc(),
+        };
+        assert_eq!(
+            formatter.format_message(&underflow),
+            "float underflow `1e-400` rejected by the configured policy"
+        );
+    }
+
+    #[test]
     #[allow(deprecated)] // Populates the legacy msg field when constructing an alias error.
     fn default_alias_error_both_unknown() {
         let formatter = DefaultMessageFormatter;
@@ -1104,6 +1169,10 @@ mod tests {
     #[case::non_finite_float(
         Error::NonFiniteFloat { value: ".inf".to_owned(), location: loc() },
         "value `.inf` is not a finite number"
+    )]
+    #[case::float_underflow(
+        Error::FloatUnderflow { value: "1e-400".to_owned(), location: loc() },
+        "value `1e-400` underflows to zero"
     )]
     #[case::null_into_string(
         Error::NullIntoString { location: loc() },

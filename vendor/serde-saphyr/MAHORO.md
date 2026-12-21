@@ -1,8 +1,8 @@
-# serde-saphyr 3.0.0
+# serde-saphyr 3.1.0
 
-This copy uses the crates.io package for serde-saphyr 3.0.0, upstream commit
-`9c7d4cb6aab1b57aa976986a851f9de71930a612`. The registry package checksum is
-`cc57e92db721674b093ae5f4381b58270e51703cb03c967c9b9cbb3a3195fe58`.
+This copy uses the crates.io package for serde-saphyr 3.1.0, upstream commit
+`2df68bfc02d60207286174871e76180fcde31a03`. The registry package checksum is
+`5587fbafefea75483aab6909a20bb990d235b20b98e9d021e41c761cc9b38d02`.
 
 The patch adds two opt-in Serde newtype markers. `__yaml_literal_map` visits
 every entry in one mapping and reads merge keys literally. `__yaml_skip_ignored_nodes`

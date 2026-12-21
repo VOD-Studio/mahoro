@@ -42,7 +42,8 @@ use crate::{
 /// Notes:
 /// - `serde-saphyr::Error` intentionally does not retain the full input text.
 ///   This helper owns a copy of `source` to build a standalone `miette::Report`.
-/// - If the error has no known location/span, the report will not include labels.
+/// - Ordinary errors show the message in the headline and underline the offending span
+///   when its location is known.
 /// - Built-in formatters include I/O causes in the report message, since the report
 ///   does not retain the original error's source chain. Custom formatters control
 ///   their complete message through [`MessageFormatter::format_standalone_message`].
@@ -398,7 +399,13 @@ fn build_diagnostic(
             diag
         }
 
-        Error::AliasError { locations, .. } => {
+        Error::AliasError { locations, .. }
+        | Error::DeserializationCallback {
+            locations: Some(locations),
+            ..
+        } if matches!(err, Error::AliasError { .. })
+            || locations.reference_location != locations.defined_location =>
+        {
             let l10n = formatter.localizer();
             let (actual_src, source_id, mut labels, mut related) = build_dual_location_labels(
                 &src,
@@ -455,10 +462,7 @@ fn build_diagnostic(
             };
 
             if let Some(span) = span {
-                labels.push(LabeledSpan::new_with_span(
-                    Some(render_message_text(formatter, other).into_owned()),
-                    span,
-                ));
+                labels.push(LabeledSpan::underline(span));
             }
 
             ErrorDiagnostic {
@@ -1023,6 +1027,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn callback_diagnostic_labels_copied_alias_locations() {
+        let yaml = "base: &b\n  port: eighty\ncopy: *b\n";
+        let native = crate::from_str::<AliasMappingConfig>(yaml).unwrap_err();
+        let err = Error::from_source(std::io::Error::other("private callback detail"))
+            .with_locations(native.locations());
+        let report = to_miette_report(&err, yaml, "config.yaml");
+        let diagnostic = report.downcast_ref::<ErrorDiagnostic>().unwrap();
+
+        assert_eq!(diagnostic.message, "deserialization callback failed");
+        let labels: Vec<_> = diagnostic
+            .labels
+            .iter()
+            .filter_map(LabeledSpan::label)
+            .collect();
+        assert_eq!(labels, ["the value is used here", "anchor defined here"]);
     }
 
     #[rstest::rstest]
