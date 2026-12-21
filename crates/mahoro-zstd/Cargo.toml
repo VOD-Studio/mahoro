@@ -1,6 +1,6 @@
 [package]
 name = "zstd"
-version = "0.13.6"
+version = "0.14.5"
 description = "Mahoro's Rust Zstandard adapter for rule files and archives."
 edition.workspace = true
 rust-version.workspace = true

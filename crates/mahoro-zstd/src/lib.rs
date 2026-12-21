@@ -1,14 +1,18 @@
 //! Rust Zstandard reader shared by rule files and archives.
 //!
-//! `Decoder::new` provides the read API used by sevenz-rust2.
-//! MRS files use the same frame reader with mihomo's validation timing.
+//! The pull reader and sevenz-rust2's raw stream decoder share a frame
+//! context. MRS files use mihomo's validation timing.
 
 use std::error::Error;
-use std::io::{self, BufReader, Read};
-use std::marker::PhantomData;
+use std::io::{self, Read};
 
 use ruzstd::decoding::errors::FrameDecoderError;
-use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
+use zstd_safe::DCtx;
+
+pub mod stream {
+    pub mod raw;
+}
+pub mod zstd_safe;
 
 const MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 const MIN_WINDOW: u64 = 1024;
@@ -23,62 +27,28 @@ enum Format {
 }
 
 /// Streaming Zstandard reader that handles concatenated and skippable frames.
-pub struct Decoder<'dict, R> {
+pub struct Decoder<R> {
     input: R,
-    decoder: FrameDecoder,
+    context: DCtx,
     format: Format,
-    declared_size: Option<u64>,
-    frame_bytes_read: u64,
-    // Matches the archive dependency's decoder type. No dictionary is installed.
-    dictionary: PhantomData<&'dict ()>,
 }
 
-impl<R: Read> Decoder<'static, BufReader<R>> {
-    /// Reads the Zstandard stream used for a 7z codec.
-    pub fn new(input: R) -> io::Result<Self> {
-        Ok(Self::with_format(BufReader::new(input), Format::Archive))
-    }
-}
-
-impl<R: io::BufRead> Decoder<'static, R> {
-    /// Decodes an archive entry from its existing buffered reader.
-    pub fn with_buffer(input: R) -> io::Result<Self> {
-        Ok(Self::with_format(input, Format::Archive))
-    }
-}
-
-impl<R> Decoder<'_, R> {
-    /// Returns the reader, including any unread input it buffered.
-    pub fn finish(self) -> R {
-        self.input
-    }
-}
-
-impl<R: Read> Decoder<'static, R> {
+impl<R: Read> Decoder<R> {
     /// Reads a Zstandard stream with a caller-supplied limit on the frame window.
     pub fn with_window_limit(input: R, max_window_size: u64) -> Self {
-        let mut reader = Self::with_format(input, Format::Archive);
-        reader.decoder.set_max_window_size(max_window_size);
-        reader
+        Self {
+            input,
+            context: DCtx::new(max_window_size),
+            format: Format::Archive,
+        }
     }
 
     /// Reads MRS data with the reference's frame boundary and error behavior.
     pub fn for_mrs(input: R) -> Self {
-        Self::with_format(input, Format::Mrs)
-    }
-}
-
-impl<R: Read> Decoder<'_, R> {
-    fn with_format(input: R, format: Format) -> Self {
-        let mut decoder = FrameDecoder::new();
-        decoder.set_max_window_size(MAX_WINDOW_SIZE);
         Self {
             input,
-            decoder,
-            format,
-            declared_size: None,
-            frame_bytes_read: 0,
-            dictionary: PhantomData,
+            context: DCtx::new(MAX_WINDOW_SIZE),
+            format: Format::Mrs,
         }
     }
 
@@ -103,107 +73,44 @@ impl<R: Read> Decoder<'_, R> {
             if magic != MAGIC {
                 return Err(invalid_data("invalid input: magic number mismatch"));
             }
-            self.read_frame_header()?;
+            let mut header = [0; 18];
+            header[..4].copy_from_slice(&MAGIC);
+            self.input.read_exact(&mut header[4..5])?;
+            let len = zstd_safe::frame_header_len(header[4])?;
+            self.input.read_exact(&mut header[5..len])?;
+            self.context.start_frame(&header[..len], self.format)?;
             return Ok(true);
         }
     }
-
-    fn read_frame_header(&mut self) -> io::Result<()> {
-        let mut header = [0; 18];
-        header[..4].copy_from_slice(&MAGIC);
-        self.input.read_exact(&mut header[4..5])?;
-        let descriptor = header[4];
-        if descriptor & 0x08 != 0 {
-            return Err(invalid_data("reserved bit set on frame header"));
-        }
-        let single = descriptor & 0x20 != 0;
-        let dict_len = [0, 1, 2, 4][usize::from(descriptor & 3)];
-        let size_len = match descriptor >> 6 {
-            0 => usize::from(single),
-            flag => 1 << flag,
-        };
-        let size_offset = 5 + usize::from(!single) + dict_len;
-        let header_len = size_offset + size_len;
-        self.input.read_exact(&mut header[5..header_len])?;
-        let declared_size = (size_len != 0).then(|| {
-            let mut size = [0; 8];
-            size[..size_len].copy_from_slice(&header[size_offset..header_len]);
-            u64::from_le_bytes(size) + if size_len == 2 { 256 } else { 0 }
-        });
-
-        if self.format == Format::Mrs
-            && single
-            && declared_size.is_some_and(|size| size < MIN_WINDOW)
-        {
-            // mihomo validates small single segments against the minimum Zstandard
-            // window. Keep the declared size for validation at the end of the frame.
-            header.copy_within(5..5 + dict_len, 6);
-            header[4] = descriptor & 0x1f;
-            header[5] = 0;
-            self.decoder
-                .reset(&header[..6 + dict_len])
-                .map_err(decoder_error)?;
-        } else {
-            self.decoder
-                .reset(&header[..header_len])
-                .map_err(decoder_error)?;
-        }
-        self.declared_size = declared_size;
-        self.frame_bytes_read = 0;
-        Ok(())
-    }
-
-    fn check_frame_end(&self) -> io::Result<()> {
-        if let Some(size) = self.declared_size {
-            if self.frame_bytes_read > size {
-                return Err(invalid_data("frame size exceeded"));
-            }
-            if self.frame_bytes_read != size {
-                return Err(invalid_data("frame size does not match size on stream"));
-            }
-        }
-        if let Some(expected) = self.decoder.get_checksum_from_data()
-            && self.decoder.get_calculated_checksum() != Some(expected)
-        {
-            return Err(invalid_data("CRC check failed"));
-        }
-        Ok(())
-    }
 }
 
-impl<R: Read> Read for Decoder<'_, R> {
+impl<R: Read> Read for Decoder<R> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         if output.is_empty() {
             return Ok(0);
         }
 
         loop {
-            if self.decoder.can_collect() != 0 {
-                let len = self.decoder.read(output)?;
-                self.frame_bytes_read += len as u64;
-                if self.format == Format::Archive
-                    && self.decoder.is_finished()
-                    && self.decoder.can_collect() == 0
-                {
-                    self.check_frame_end()?;
+            if self.context.has_output() {
+                let len = self.context.drain(output)?;
+                if self.format == Format::Archive && self.context.finished() {
+                    self.context.check_frame_end()?;
                 }
                 return Ok(len);
             }
 
-            if self.decoder.is_finished() {
+            if self.context.finished() {
                 // Go's io.Reader can return the final bytes and the integrity
                 // error together. Its MRS reads accept those bytes when they
                 // complete the requested field. Report the error on the next
                 // read to preserve that behavior through Rust's Read trait.
-                self.check_frame_end()?;
+                self.context.check_frame_end()?;
                 if !self.next_frame()? {
                     return Ok(0);
                 }
             }
 
-            self.decoder
-                .decode_blocks(&mut self.input, BlockDecodingStrategy::UptoBlocks(1))
-                .map_err(decoder_error)?;
+            self.context.decode_block(&mut self.input)?;
         }
     }
 }
@@ -242,7 +149,11 @@ fn decoder_error(error: FrameDecoderError) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::io::BufReader;
+
     use super::*;
+    use stream::raw::{self, InBuffer, Operation, OutBuffer};
+    use zstd_safe::DParameter;
 
     // Zstandard with a checksum and one raw block containing "archive data".
     const FRAME: &[u8] = b"\x28\xb5\x2f\xfd\x04\x58\x61\0\0archive data\x93\xe4\x6a\xf6";
@@ -250,14 +161,15 @@ mod tests {
     #[test]
     fn archive_decoder_concatenates_frames_and_checks_the_final_bytes() -> io::Result<()> {
         let metadata = b"\x50\x2a\x4d\x18\x03\0\0\0tag";
-        let mut concatenated = Decoder::new(FRAME.chain(metadata.as_slice()).chain(FRAME))?;
+        let stream = FRAME.chain(metadata.as_slice()).chain(FRAME);
+        let mut concatenated = Decoder::with_window_limit(stream, MAX_WINDOW_SIZE);
         let mut data = Vec::new();
         concatenated.read_to_end(&mut data)?;
         assert_eq!(data, b"archive dataarchive data");
 
         let mut damaged = FRAME.to_vec();
         *damaged.last_mut().unwrap() ^= 1;
-        let mut decoder = Decoder::new(damaged.as_slice())?;
+        let mut decoder = Decoder::with_window_limit(damaged.as_slice(), MAX_WINDOW_SIZE);
         let error = decoder
             .read_exact(&mut [0; b"archive data".len()])
             .unwrap_err();
@@ -267,17 +179,97 @@ mod tests {
     }
 
     #[test]
-    fn archive_decoder_returns_the_buffered_reader_at_the_next_entry() -> io::Result<()> {
+    fn archive_decoder_leaves_the_buffered_reader_at_the_next_entry() -> io::Result<()> {
         let archive = [FRAME, b"next entry"].concat();
-        let mut decoder = Decoder::with_buffer(BufReader::new(archive.as_slice()))?;
+        let mut reader = BufReader::new(archive.as_slice());
+        let mut decoder = Decoder::with_window_limit(&mut reader, MAX_WINDOW_SIZE);
         let mut data = [0; b"archive data".len()];
         decoder.read_exact(&mut data)?;
         assert_eq!(&data, b"archive data");
 
-        let mut reader = decoder.finish();
         let mut remaining = Vec::new();
         reader.read_to_end(&mut remaining)?;
         assert_eq!(remaining, b"next entry");
+        Ok(())
+    }
+
+    #[test]
+    fn raw_stream_stops_at_each_frame_even_with_split_blocks_and_checksums() -> io::Result<()> {
+        let metadata = b"\x5f\x2a\x4d\x18\x03\0\0\0tag";
+        // A single segment containing a raw block and a final RLE block.
+        let rle = b"\x28\xb5\x2f\xfd\x20\x05\x10\0\0ab\x1b\0\0c";
+        let stream = [FRAME, metadata, rle, FRAME].concat();
+        for chunk in [1, 4, 11, stream.len()] {
+            let mut decoder = raw::Decoder::new()?;
+            let mut cursor = 0;
+            for (frame, expected) in [
+                (FRAME, b"archive data".as_slice()),
+                (metadata, b""),
+                (rle, b"abccc"),
+                (FRAME, b"archive data"),
+            ] {
+                let end = cursor + frame.len();
+                let mut decoded = Vec::new();
+                loop {
+                    let mut input =
+                        InBuffer::around(&stream[cursor..(cursor + chunk).min(stream.len())]);
+                    let mut buf = [0; 2];
+                    let mut output = OutBuffer::around(&mut buf);
+                    let hint = decoder.run(&mut input, &mut output)?;
+                    let n = output.pos();
+                    decoded.extend_from_slice(&buf[..n]);
+                    cursor += input.pos();
+                    assert!(cursor <= end);
+                    if hint == 0 {
+                        break;
+                    }
+                    assert!(input.pos() != 0 || n != 0, "decoder stalled");
+                }
+                assert_eq!(cursor, end);
+                assert_eq!(decoded, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn raw_stream_enforces_windows_and_validates_before_frame_completion() -> io::Result<()> {
+        let mut decoder = raw::Decoder::new()?;
+        decoder.set_parameter(DParameter::WindowLogMax(10))?;
+        let mut buf = [0; 12];
+        let mut output = OutBuffer::around(&mut buf);
+        // The small frame fits. The next frame's 2 MiB window does not.
+        let small = b"\x28\xb5\x2f\xfd\x20\x01\x09\0\0a";
+        assert_eq!(decoder.run(&mut InBuffer::around(small), &mut output)?, 0);
+        let err = decoder
+            .run(&mut InBuffer::around(FRAME), &mut output)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "window size exceeded");
+
+        // The platform limit must not allow a 1 GiB frame window.
+        let mut decoder = raw::Decoder::new()?;
+        decoder.set_parameter(DParameter::WindowLogMax(30))?;
+        let large_window = b"\x28\xb5\x2f\xfd\x00\xa0";
+        let err = decoder
+            .run(&mut InBuffer::around(large_window), &mut output)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "window size exceeded");
+
+        let mut corrupt = FRAME.to_vec();
+        *corrupt.last_mut().unwrap() ^= 1;
+        let wrong_size = b"\x28\xb5\x2f\xfd\x20\x02\x09\0\0a";
+        for (input, message) in [
+            (corrupt.as_slice(), "CRC check failed"),
+            (wrong_size, "frame size does not match size on stream"),
+        ] {
+            let mut decoder = raw::Decoder::new()?;
+            let mut output = OutBuffer::around(&mut buf);
+            let err = decoder
+                .run(&mut InBuffer::around(input), &mut output)
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(err.to_string(), message);
+        }
         Ok(())
     }
 }
