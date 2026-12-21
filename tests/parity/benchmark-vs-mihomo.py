@@ -5,7 +5,7 @@ Measures:
   1. Binary sizes (unstripped and stripped copies)
   2. CLI cold-start latency (`-v` and `-t` config validation)
   3. Daemon boot-to-controller-ready latency and Linux VmRSS (idle and post-load)
-  4. Loopback TCP throughput (MiB/s): SOCKS5 DIRECT, HTTP CONNECT DIRECT, Shadowsocks AEAD, VLESS
+  4. Loopback TCP throughput (MiB/s): SOCKS5 DIRECT, HTTP CONNECT DIRECT, Shadowsocks AEAD, VMess
   5. Sequential SOCKS5 connection setup + 1-byte RTT latency (p50 / p95 / p99)
   6. DNS query throughput & latency (cached Hosts + uncached loopback UDP upstream)
 """
@@ -251,8 +251,11 @@ def measure_dns(dns_port: int, name_template: str, count: int, workers: int = 8)
             s.settimeout(3.0)
             s.sendto(q, ("127.0.0.1", dns_port))
             reply, _ = s.recvfrom(512)
-        assert struct.unpack("!H", reply[:2])[0] == txid
-        return (time.perf_counter() - t0) * 1000.0
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        if (reply[:2] != q[:2] or reply[12:len(q)] != q[12:] or reply[3] & 15
+                or reply[6:8] != b"\x00\x01" or b"\x00\x04\xc6\x33\x64\x01" not in reply[len(q):]):
+            raise RuntimeError(f"invalid DNS response: {reply.hex()}")
+        return elapsed
 
     t_start = time.perf_counter()
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -294,7 +297,7 @@ def stripped_size_mib(binary: Path, work: Path) -> float:
 
 
 def bench_daemon(label: str, binary: Path, work: Path, sink_port: int, echo_port: int,
-                 upstream_dns_port: int, ss_port: int, vless_port: int):
+                 upstream_dns_port: int, ss_port: int, vmess_port: int):
     controller = runpy.run_path(str(CASES / "controller-parity.py"))
     ctl_port, mixed_port, dns_port = free_ports(3)
     home = work / f"home-{label}"
@@ -325,7 +328,7 @@ def bench_daemon(label: str, binary: Path, work: Path, sink_port: int, echo_port
                 "name": "VMESS",
                 "type": "vmess",
                 "server": "127.0.0.1",
-                "port": vless_port,
+                "port": vmess_port,
                 "uuid": "11111111-2222-3333-4444-555555555555",
                 "alterId": 0,
                 "cipher": "aes-128-gcm",
@@ -406,8 +409,8 @@ def main():
         echo = SinkServer("echo").start()
         dns_up = FastDnsResponder().start()
 
-        # Start one pinned Go mihomo server exposing SS-AEAD & VLESS listeners for apples-to-apples client bench
-        srv_ctl, srv_mixed, ss_port, vless_port = free_ports(4)
+        # Both clients connect to the same pinned SS-AEAD and VMess listeners.
+        srv_ctl, srv_mixed, ss_port, vmess_port = free_ports(4)
         srv_cfg = {
             "mixed-port": srv_mixed,
             "mode": "direct",
@@ -425,7 +428,7 @@ def main():
                 {
                     "name": "vmess-in",
                     "type": "vmess",
-                    "port": vless_port,
+                    "port": vmess_port,
                     "listen": "127.0.0.1",
                     "users": [{"username": "bench", "uuid": "11111111-2222-3333-4444-555555555555", "alterId": 0}],
                 },
@@ -470,11 +473,11 @@ def main():
                     "sizes": sizes,
                     "mihomo_go": {
                         "cli": bench_cli(original, sample_cfg, cli_home),
-                        "daemon": bench_daemon("go", original, work, sink.port, echo.port, dns_up.port, ss_port, vless_port),
+                        "daemon": bench_daemon("go", original, work, sink.port, echo.port, dns_up.port, ss_port, vmess_port),
                     },
                     "mahoro_release": {
                         "cli": bench_cli(mahoro, sample_cfg, cli_home),
-                        "daemon": bench_daemon("mahoro", mahoro, work, sink.port, echo.port, dns_up.port, ss_port, vless_port),
+                        "daemon": bench_daemon("mahoro", mahoro, work, sink.port, echo.port, dns_up.port, ss_port, vmess_port),
                     },
                 }
         finally:
