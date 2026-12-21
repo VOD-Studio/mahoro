@@ -68,20 +68,38 @@ func receive(c net.Conn) {
 	check(err)
 }
 
-func connect(port int) net.Conn {
-	d := net.Dialer{Timeout: 3 * time.Second, LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 2)}}
+func negotiate(source net.IP) net.Conn {
+	d := net.Dialer{Timeout: 3 * time.Second, LocalAddr: &net.TCPAddr{IP: source}}
 	c, err := d.Dial("tcp4", "127.0.0.1:"+strconv.Itoa(*proxy))
 	check(err)
 	check(c.SetDeadline(time.Now().Add(15 * time.Second)))
 	_, err = c.Write([]byte{5, 1, 0})
 	check(err)
 	expect(c, []byte{5, 0})
+	return c
+}
+
+// Keep the control connection open. The relay can be the listener itself
+// (Mihomo and Mahoro) or a dedicated port for this association (Concord).
+func associate() (net.Conn, int) {
+	c := negotiate(ip)
+	_, err := c.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0})
+	check(err)
+	expect(c, []byte{5, 0, 0, 1, 127, 0, 0, 1})
+	var port [2]byte
+	_, err = io.ReadFull(c, port[:])
+	check(err)
+	return c, int(binary.BigEndian.Uint16(port[:]))
+}
+
+func connect(port int) net.Conn {
+	c := negotiate(net.IPv4(127, 0, 0, 2))
 	addr := []byte{5, 1, 0, 1, 127, 0, 0, 1}
 	if *kind == "domain" {
 		const domain = "echo.bench.test"
 		addr = append([]byte{5, 1, 0, 3, byte(len(domain))}, domain...)
 	}
-	_, err = c.Write(binary.BigEndian.AppendUint16(addr, uint16(port)))
+	_, err := c.Write(binary.BigEndian.AppendUint16(addr, uint16(port)))
 	check(err)
 	expect(c, []byte{5, 0, 0, 1})
 	_, err = io.CopyN(io.Discard, c, 6)
@@ -130,12 +148,22 @@ func run(worker, port int, ready chan<- bool, start <-chan struct{}) []time.Dura
 		<-start
 		for i := range lat {
 			t := time.Now()
-			connect(port).Close()
+			c := connect(port)
 			lat[i] = time.Since(t)
+			// The echo has been verified. Abort only these short probes so
+			// TIME_WAIT on the bound source IP cannot skew later soak rounds.
+			check(c.(*net.TCPConn).SetLinger(0))
+			check(c.Close())
 		}
 		return lat
 	}
-	c, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: ip, Port: *proxy})
+	relay := *proxy
+	if *kind == "udp" {
+		control, assigned := associate()
+		defer control.Close()
+		relay = assigned
+	}
+	c, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: ip, Port: relay})
 	check(err)
 	defer c.Close()
 	buf := make([]byte, 2048)

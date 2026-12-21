@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 
 
 ROLES = ("baseline", "build", "mihomo")
+KERNELS = ("mahoro", "mihomo", "concord")
 # Percentage change vs the frozen Mahoro baseline. Mihomo is informational only.
 LIMITS = {"size": 1, "memory": 5, "cpu": 10, "throughput": 10, "latency": 15, "tail": 30}
 
@@ -45,17 +46,18 @@ def category(metric):
     raise ValueError(f"no comparison policy for {metric}")
 
 
-def score(rows, rounds, limits, *, quick=False):
+def score(rows, rounds, limits, *, quick=False, kernels=False):
+    roles = KERNELS if kernels else ROLES
     # Compare by round, never by file position: launch order rotates each round.
     runs = {(row["round"], row["name"]): row["metrics"] for row in rows}
-    expected = {(i, name) for i in range(rounds) for name in ROLES}
+    expected = {(i, name) for i in range(rounds) for name in roles}
     if rounds < 1 or len(runs) != len(rows) or runs.keys() != expected:
         raise ValueError("missing or duplicate benchmark runs")
     if any(row["failures"] for row in rows):
         raise ValueError("failed workloads")
-    metrics = runs[0, "baseline"].keys()
+    metrics = runs[0, roles[0]].keys()
     for (i, name), values in runs.items():
-        required = {key for key in metrics if name != "mihomo" or not key.startswith("mitm_")}
+        required = {key for key in metrics if kernels or name != "mihomo" or not key.startswith("mitm_")}
         if not values or values.keys() != required:
             raise ValueError(f"round {i} {name}: inconsistent metrics: {values.keys() ^ required}")
         for key, value in values.items():
@@ -65,6 +67,12 @@ def score(rows, rounds, limits, *, quick=False):
     results = {}
     for key in metrics:
         group = category(key)
+        samples = {name: [runs[i, name][key] for i in range(rounds)]
+                   for name in roles if key in runs[0, name]}
+        medians = {name: statistics.median(values) for name, values in samples.items()}
+        if kernels:
+            results[key] = {**medians, "category": group}
+            continue
         limit = limits[group]
         # /proc/<pid>/stat is quantized. Don't gate a short phase on two ticks.
         floor = 20 if group == "cpu" and limit else 0
@@ -75,9 +83,6 @@ def score(rows, rounds, limits, *, quick=False):
         def exceeds(before, after):
             return direction * (after - before) > max(floor, before * limit / 100)
 
-        samples = {name: [runs[i, name][key] for i in range(rounds)]
-                   for name in ROLES if key in runs[0, name]}
-        medians = {name: statistics.median(values) for name, values in samples.items()}
         base, build = medians["baseline"], medians["build"]
         breaches = sum(exceeds(a, b) for a, b in zip(samples["baseline"], samples["build"], strict=True))
         results[key] = {**medians, "category": group, "breaches": breaches,
@@ -95,8 +100,9 @@ def metadata(binaries, args, limits):
                 if s.startswith("model name")), platform.machine())
     return {"schema": 1, "date": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "host": platform.platform(), "cpu": cpu, "sha256": digests,
-            "baseline_rev": args.baseline_rev, "build_rev": args.build_rev,
-            "rounds": args.rounds, "quick": args.quick, "limits_pct": limits,
+            "build_rev": args.build_rev, "rounds": args.rounds, "quick": args.quick,
+            **({"concord_rev": args.concord_rev} if args.concord else
+               {"baseline_rev": args.baseline_rev, "limits_pct": limits}),
             "status": "incomplete", "metrics": {}}
 
 
@@ -124,26 +130,35 @@ def main():
         missing = set(args.metric or ()) - report["metrics"].keys()
         if missing:
             parser.error(f"missing metrics: {sorted(missing)}")
-    fields = ["metric", *ROLES, "change_pct", "limit_pct", "breaches", "regression"]
+    kernels = "concord" in reports[0]["sha256"]
+    if any(("concord" in report["sha256"]) != kernels for report in reports):
+        parser.error("compare three-kernel and regression summaries separately")
+    roles = KERNELS if kernels else ROLES
+    revisions = ({"build_rev": "mahoro", "concord_rev": "concord"} if kernels else
+                 {"baseline_rev": "baseline", "build_rev": "build"})
+    fields = ["metric", *roles]
+    if not kernels:
+        fields.extend(["change_pct", "limit_pct", "breaches", "regression"])
     writer = csv.writer(sys.stdout, lineterminator="\n")
     if not args.markdown:
-        writer.writerow(["date", "host", "cpu", "baseline_rev", "build_rev", "status", *fields])
+        writer.writerow(["date", "host", "cpu", *revisions, "status", *fields])
     for report in sorted(reports, key=lambda item: item["date"]):
         if args.markdown:
             print(f"## Benchmark: {report['status']} · rounds: {report['rounds']}\n")
             print("| " + " | ".join(fields) + " |")
             print("|" + "---|" * len(fields))
+        else:
+            revs = [report[field] or report["sha256"][name] for field, name in revisions.items()]
         for key in args.metric or report["metrics"]:
             result = report["metrics"][key]
-            row = [key, *(display(result.get(name)) for name in ROLES), display(result["change_pct"]),
-                   str(report["limits_pct"][result["category"]]), f"{result['breaches']}/{report['rounds']}",
-                   "yes" if result["regression"] else ""]
+            row = [key, *(display(result.get(name)) for name in roles)]
+            if not kernels:
+                row.extend([display(result["change_pct"]), str(report["limits_pct"][result["category"]]),
+                            f"{result['breaches']}/{report['rounds']}", "yes" if result["regression"] else ""])
             if args.markdown:
                 print("| " + " | ".join(row) + " |")
             else:
-                writer.writerow([report["date"], report["host"], report["cpu"],
-                                 report["baseline_rev"] or report["sha256"]["baseline"],
-                                 report["build_rev"] or report["sha256"]["build"], report["status"], *row])
+                writer.writerow([report["date"], report["host"], report["cpu"], *revs, report["status"], *row])
 
 
 if __name__ == "__main__":

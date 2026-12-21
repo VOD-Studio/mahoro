@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare a frozen Mahoro release, a feature-equivalent candidate and Mihomo on Linux."""
+"""Benchmark Mahoro and Mihomo alongside a frozen Mahoro release or Concord on Linux."""
 import argparse
 from contextlib import closing, nullcontext
 import json
@@ -78,11 +78,12 @@ def measure(binary, nodes, upstream, load, args, row):
               "dns": {"enable": True, "listen": f"{IP}:{dns}", "use-hosts": True,
                       "enhanced-mode": "redir-host", "nameserver": [f"{IP}:{upstream}"]}}
     metrics["size_bytes"] = binary.stat().st_size
+    concord = row["name"] == "concord"
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp, "config.yaml")
         path.write_text(json.dumps(config))
-        metrics.update(bench["bench_cli"](binary, path, Path(tmp), runs=1 if quick else 5))
-    with daemon(binary, json.dumps(config), ctl, mixed, with_process=True) as (home, proc):
+        metrics.update(bench["bench_cli"](binary, path, Path(tmp), runs=1 if quick else 5, concord=concord))
+    with bench["client_daemon"](proxy["controller"], binary, config, ctl, mixed, concord=concord) as (home, proc):
         memory(proc, "start", metrics)
 
         def reload_config():
@@ -199,7 +200,9 @@ def run_rounds(args, binaries, rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, default="reference/mihomo/bin/mihomo")
-    parser.add_argument("--baseline", type=Path, required=True)
+    comparison = parser.add_mutually_exclusive_group(required=True)
+    comparison.add_argument("--baseline", type=Path, help="frozen Mahoro for the regression gate")
+    comparison.add_argument("--concord", type=Path, help="Concord desktop for a three-kernel comparison (no gate)")
     parser.add_argument("--build", type=Path, default="target/release/mahoro")
     parser.add_argument("--rounds", type=int, help="rotating rounds (default 6; 1 for --quick)")
     parser.add_argument("--quick", action="store_true", help="smoke test only, no regression decisions")
@@ -211,9 +214,14 @@ def main():
     parser.add_argument("--impaired", action="store_true", help="Hysteria2 with 20 ms RTT and 1%% loss")
     parser.add_argument("--soak-cycles", type=int, default=0, help="extra reload + connection bursts per daemon")
     parser.add_argument("--baseline-rev", default="", help="revision label for the frozen release")
+    parser.add_argument("--concord-rev", default="", help="revision label for Concord")
     parser.add_argument("--build-rev", default="", help="revision label for the candidate")
     parser.add_argument("--json-out", type=Path, required=True, help="raw rows; also writes .summary.json")
     args = parser.parse_args()
+    if args.concord and (args.mitm or args.tun or args.limit or args.baseline_rev):
+        parser.error("--mitm, --tun, --limit and --baseline-rev require --baseline")
+    if args.concord_rev and not args.concord:
+        parser.error("--concord-rev requires --concord")
     if args.rounds is None:
         args.rounds = 1 if args.quick else 6
     if not __debug__:
@@ -224,8 +232,12 @@ def main():
         limits = report["parse_limits"](args.limit)
     except ValueError as exc:
         parser.error(str(exc))
-    binaries = {"baseline": args.baseline.resolve(), "build": args.build.resolve(),
-                "mihomo": args.original.resolve()}
+    if args.concord:
+        binaries = {"mahoro": args.build.resolve(), "mihomo": args.original.resolve(),
+                    "concord": args.concord.resolve()}
+    else:
+        binaries = {"baseline": args.baseline.resolve(), "build": args.build.resolve(),
+                    "mihomo": args.original.resolve()}
     # A fresh linker output can account its executable mappings as Private_Dirty
     # until writeback. Put all three on the same footing before the first launch.
     for binary in binaries.values():
@@ -239,17 +251,21 @@ def main():
     rows = []
     run_rounds(args, binaries, rows)
     try:
-        metrics = report["score"](rows, args.rounds, limits, quick=args.quick)
+        metrics = report["score"](rows, args.rounds, limits, quick=args.quick, kernels=bool(args.concord))
     except ValueError as exc:
         raise SystemExit(f"{exc}; no score, see {args.json_out}") from exc
-    regressions = [key for key, result in metrics.items() if result["regression"]]
-    status = "smoke" if args.quick else "regressed" if regressions else "passed"
-    summary.update(metrics=metrics, status=status, report_only=args.report_only)
+    regressions = [key for key, result in metrics.items() if result.get("regression")]
+    status = "compared" if args.concord else "regressed" if regressions else "passed"
+    if args.quick:
+        status = "smoke"
+    summary.update(metrics=metrics, status=status, report_only=bool(args.concord or args.report_only))
     publish(summary_path, summary)
-    print("metric,baseline,build,mihomo,change_pct,breaches")
+    print("metric", *binaries, *([] if args.concord else ["change_pct", "breaches"]), sep=",")
     for key, result in metrics.items():
-        print(key, *(report["display"](result.get(k)) for k in (*report["ROLES"], "change_pct")),
-              f"{result['breaches']}/{args.rounds}", sep=",")
+        values = [report["display"](result.get(k)) for k in binaries]
+        if not args.concord:
+            values.extend([report["display"](result["change_pct"]), f"{result['breaches']}/{args.rounds}"])
+        print(key, *values, sep=",")
     print(f"{status}: {summary_path}")
     if regressions:
         message = f"performance regressions: {', '.join(regressions)}"

@@ -73,6 +73,38 @@ fixed across runs. Loopback throughput is not WAN throughput.
   dirty memory. Growth is the positive change from the first to last cycle,
   not proof of a leak. Use `--rounds 1 --report-only` for a long exploratory run.
 
+### Three kernels on one host
+
+Use `--concord` instead of `--baseline` to rotate Mahoro, Mihomo and the
+[Concord](https://github.com/concord-net/concord) desktop executable. Build the
+Rust binaries with the same compiler. For comparable file sizes, strip Mihomo
+as in the benchmark workflow. Sizes exclude optional shared libraries.
+
+```sh
+cargo +stable build --release --locked -p mahoro-cli
+(cd ../concord && cargo +stable build --release --locked -p concord-desktop)
+CGO_ENABLED=0 go -C reference/mihomo build -tags with_gvisor -trimpath -ldflags '-w -s -buildid=' -o bin/mihomo .
+unshare --user --map-root-user --net sh -ec 'ip link set lo up; exec "$@"' sh \
+  python3 tests/parity/benchmark-resources.py --concord ../concord/target/release/concord \
+  --build-rev "$(git rev-parse HEAD)" --concord-rev "$(git -C ../concord rev-parse HEAD)" \
+  --impaired --soak-cycles 10 --json-out target/bench/kernels.json
+python3 tests/parity/benchmark-report.py --markdown target/bench/kernels.summary.json
+```
+
+Run long bursts in a fresh loopback-only network namespace as above to avoid
+filling the host's connection tracking table. This needs unprivileged user
+namespaces, `unshare` and `ip`, not sudo. For a short smoke run you can omit
+the `unshare` line and replace `--impaired --soak-cycles 10` with `--quick`.
+
+This reports medians, not a regression verdict. Use separate trend exports
+for kernel comparisons and baseline runs. `--impaired` and `--soak-cycles`
+work in both modes. The Mahoro MITM and system TUN loopback workloads have no
+equivalent three-way configuration. UDP echo negotiates a SOCKS5 association
+per worker before timing and uses the returned relay port on every kernel.
+Short TCP probes time through the verified echo, then close with zero linger
+so the load generator does not exhaust source ports during repeated bursts.
+Bulk transfers still use normal TCP shutdown.
+
 ### Reading regressions
 
 Only the candidate vs frozen Mahoro drives the gate. A regression must exceed
@@ -100,6 +132,7 @@ Regular PR checks run only the scoring tests and portable smoke cases.
 
 For the smaller two-way comparison used in the [historical report](../docs/benchmarks/mihomo.md),
 run `python3 tests/parity/benchmark-vs-mihomo.py --original reference/mihomo/bin/mihomo --mahoro target/release/mahoro`.
+Append `--concord ../concord/target/release/concord` to include Concord.
 Its workloads and units differ from the regression suite.
 
 ## Protocol and platform checks

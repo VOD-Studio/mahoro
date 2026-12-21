@@ -145,7 +145,8 @@ def free_ports(count):
 
 @contextlib.contextmanager
 def daemon(binary, body, controller_port, mixed_port, fixtures=None, *,
-           home=None, env=None, prefix=(), native_path=os.fspath, pass_fds=(), with_process=False):
+           home=None, env=None, prefix=(), native_path=os.fspath, pass_fds=(), with_process=False,
+           command=None):
     directory = (tempfile.TemporaryDirectory(prefix="mahoro-controller-")
                  if home is None else contextlib.nullcontext(str(home)))
     with directory as home:
@@ -156,9 +157,11 @@ def daemon(binary, body, controller_port, mixed_port, fixtures=None, *,
             fixture.parent.mkdir(parents=True, exist_ok=True)
             fixture.write_bytes(contents)
         with open(Path(home, "process.log"), "w+") as log:
+            argv = (command(binary, home, config) if command else
+                    [binary, "-d", native_path(home), "-f", native_path(config),
+                     "-ext-ctl", f"{LOOPBACK}:{controller_port}", "-secret", SECRET])
             process = subprocess.Popen(
-                [*prefix, binary, "-d", native_path(home), "-f", native_path(config),
-                 "-ext-ctl", f"{LOOPBACK}:{controller_port}", "-secret", SECRET],
+                [*prefix, *argv],
                 stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "TZ": "UTC", **(env or {})},
                 pass_fds=pass_fds,
             )
@@ -228,7 +231,7 @@ def request(port, method, path, body=None, auth=BEARER, headers=None, *, http10=
     try:
         connection.request(method, path, body, fields)
         response = connection.getresponse()
-        content_type = response.getheader("Content-Type", "")
+        content_type = response.headers.get_content_type()
         picked_headers = {
             name: response.getheader(name) for name in HEADERS
             if response.getheader(name) is not None

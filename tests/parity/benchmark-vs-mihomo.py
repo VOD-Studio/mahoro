@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible Phase 5 benchmark comparing standalone Mahoro (release) vs pinned Go mihomo.
+"""Compare standalone Mahoro, pinned Mihomo and optionally Concord on loopback.
 
 Measures:
   1. Binary sizes (unstripped and stripped copies)
@@ -268,17 +268,19 @@ def measure_dns(dns_port: int, name_template: str, count: int, workers: int = 8)
     }
 
 
-def bench_cli(binary: Path, sample_cfg: Path, home: Path, runs: int = 20):
+def bench_cli(binary: Path, sample_cfg: Path, home: Path, runs: int = 20, *, concord=False):
+    version = [binary, "--version" if concord else "-v"]
+    validate = ([binary, "-t", "-c", sample_cfg] if concord else
+                [binary, "-d", home, "-f", sample_cfg, "-t"])
     v_times = []
     t_times = []
     for _ in range(runs):
         t0 = time.perf_counter()
-        subprocess.run([str(binary), "-v"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(version, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         v_times.append((time.perf_counter() - t0) * 1000.0)
 
         t0 = time.perf_counter()
-        subprocess.run([str(binary), "-d", str(home), "-f", str(sample_cfg), "-t"],
-                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(validate, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         t_times.append((time.perf_counter() - t0) * 1000.0)
     return {
         "version_p50_ms": round(percentile(v_times, 50), 2),
@@ -294,6 +296,18 @@ def stripped_size_mib(binary: Path, work: Path) -> float:
     if shutil.which("strip"):
         subprocess.run(["strip", str(copy)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return round(copy.stat().st_size / (1024 * 1024), 2)
+
+
+def concord_command(binary, home, config):
+    return [binary, "run", "-d", home, "-c", config]
+
+
+def client_daemon(controller, binary, config, ctl, mixed, *, concord=False, home=None):
+    if concord:
+        # Standalone Concord takes the controller and secret from the profile, not flags.
+        config.update({"external-controller": f"127.0.0.1:{ctl}", "secret": controller["SECRET"]})
+    return controller["daemon"](binary, json.dumps(config), ctl, mixed, home=home, with_process=True,
+                                command=concord_command if concord else None)
 
 
 def bench_daemon(label: str, binary: Path, work: Path, sink_port: int, echo_port: int,
@@ -347,7 +361,7 @@ def bench_daemon(label: str, binary: Path, work: Path, sink_port: int, echo_port
     t0 = time.perf_counter()
     with contextlib.ExitStack() as stack:
         _, proc = stack.enter_context(
-            controller["daemon"](str(binary), json.dumps(cfg), ctl_port, mixed_port, home=home, with_process=True)
+            client_daemon(controller, binary, cfg, ctl_port, mixed_port, concord=label == "concord", home=home)
         )
         boot_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         time.sleep(0.3)
@@ -394,6 +408,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--original", type=Path, required=True)
     parser.add_argument("--mahoro", type=Path, required=True)
+    parser.add_argument("--concord", type=Path, help="also measure the Concord desktop executable")
     parser.add_argument("--extra", action="append", default=[],
                         help="Optional label=path binaries for size comparison")
     parser.add_argument("--json-out", type=Path)
@@ -449,16 +464,23 @@ def main():
             srv_home = work / "srv"
             srv_home.mkdir()
             with controller["daemon"](str(original), json.dumps(srv_cfg), srv_ctl, srv_mixed, home=srv_home):
-                sizes = {
-                    "mihomo_go": {
-                        "raw_mib": round(original.stat().st_size / (1024 * 1024), 2),
-                        "stripped_mib": stripped_size_mib(original, work),
-                    },
-                    "mahoro_release": {
-                        "raw_mib": round(mahoro.stat().st_size / (1024 * 1024), 2),
-                        "stripped_mib": stripped_size_mib(mahoro, work),
-                    },
-                }
+                clients = {"mihomo_go": original, "mahoro_release": mahoro}
+                if args.concord:
+                    clients["concord"] = args.concord.resolve(strict=True)
+                sizes = {}
+                results = {"sizes": sizes}
+                for label, binary in clients.items():
+                    sizes[label] = {
+                        "raw_mib": round(binary.stat().st_size / (1024 * 1024), 2),
+                        "stripped_mib": stripped_size_mib(binary, work),
+                    }
+                    home = work / f"cli-{label}"
+                    home.mkdir()
+                    results[label] = {
+                        "cli": bench_cli(binary, sample_cfg, home, concord=label == "concord"),
+                        "daemon": bench_daemon(label, binary, work, sink.port, echo.port,
+                                               dns_up.port, ss_port, vmess_port),
+                    }
                 for item in args.extra:
                     lbl, raw_path = item.split("=", 1)
                     p = Path(raw_path).resolve(strict=True)
@@ -466,20 +488,6 @@ def main():
                         "raw_mib": round(p.stat().st_size / (1024 * 1024), 2),
                         "stripped_mib": stripped_size_mib(p, work),
                     }
-
-                cli_home = work / "cli-home"
-                cli_home.mkdir()
-                results = {
-                    "sizes": sizes,
-                    "mihomo_go": {
-                        "cli": bench_cli(original, sample_cfg, cli_home),
-                        "daemon": bench_daemon("go", original, work, sink.port, echo.port, dns_up.port, ss_port, vmess_port),
-                    },
-                    "mahoro_release": {
-                        "cli": bench_cli(mahoro, sample_cfg, cli_home),
-                        "daemon": bench_daemon("mahoro", mahoro, work, sink.port, echo.port, dns_up.port, ss_port, vmess_port),
-                    },
-                }
         finally:
             sink.close()
             echo.close()

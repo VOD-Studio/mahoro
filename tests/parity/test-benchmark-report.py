@@ -54,6 +54,20 @@ class RegressionGate(unittest.TestCase):
         rows[0], rows[5], rows[7] = rows[7], rows[0], rows[5]
         self.assertEqual(score(rows, 3, limits([]))["cache_qps"]["breaches"], 3)
 
+    def test_three_kernels_rotate_without_a_regression_baseline(self):
+        rows = []
+        for i, value in enumerate((400, 100, 10)):
+            batch = [{"round": i, "name": name, "metrics": {"udp_qps": qps}, "failures": {}}
+                     for name, qps in (("mahoro", value), ("mihomo", 2 * value), ("concord", 3 * value))]
+            rows.extend(batch[i:] + batch[:i])
+        result = score(rows, 3, limits([]), kernels=True)["udp_qps"]
+        self.assertEqual(result, {"mahoro": 100, "mihomo": 200, "concord": 300, "category": "throughput"})
+        for invalid in ([row for row in rows if row["name"] != "concord"],
+                        [*rows[:2], dict(rows[2], metrics={"cpu_ms": 1}), *rows[3:]],
+                        [*rows[:2], dict(rows[2], failures={"udp": "timeout"}), *rows[3:]]):
+            with self.assertRaises(ValueError):
+                score(invalid, 3, limits([]), quick=True, kernels=True)
+
     def test_incomplete_or_corrupt_runs_cannot_pass_even_smoke_mode(self):
         rows = runs({"reload_ms": 12}, [{"reload_ms": 13}])
         for invalid in (rows[:2], rows + [rows[0]], [*rows[:2], dict(rows[2], failures={"dns": "timeout"})],
