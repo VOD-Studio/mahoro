@@ -1652,7 +1652,6 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 [[package]]
 name = "easytier-core"
 version = "2.7.0"
-source = "git+https://github.com/easytier/easytier?rev=2abb1676b475947e46c527b57acc5f296cb48482#2abb1676b475947e46c527b57acc5f296cb48482"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -1675,7 +1674,7 @@ dependencies = [
  "getrandom 0.2.17",
  "getrandom 0.3.4",
  "guarden",
- "hickory-proto 0.25.2",
+ "hickory-proto",
  "hmac 0.12.1",
  "idna",
  "optionize",
@@ -1892,18 +1891,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fba3fe847045ecff794b9c138293a80db914678c453ad63fbf0c6a9eb6e00b22"
 dependencies = [
  "encoding_rs",
-]
-
-[[package]]
-name = "enum-as-inner"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1e6a265c649f3f5979b601d26f1d05ada116434c87741c9493cb56218f76cbc"
-dependencies = [
- "heck",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -3254,30 +3241,6 @@ checksum = "e712f64ec3850b98572bffac52e2c6f282b29fe6c5fa6d42334b30be438d95c1"
 
 [[package]]
 name = "hickory-proto"
-version = "0.25.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8a6fe56c0038198998a6f217ca4e7ef3a5e51f46163bd6dd60b5c71ca6c6502"
-dependencies = [
- "async-trait",
- "cfg-if",
- "data-encoding",
- "enum-as-inner",
- "futures-channel",
- "futures-io",
- "futures-util",
- "idna",
- "ipnet",
- "once_cell",
- "rand 0.9.5",
- "ring",
- "thiserror 2.0.21",
- "tinyvec",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "hickory-proto"
 version = "0.26.4"
 dependencies = [
  "data-encoding",
@@ -4301,7 +4264,7 @@ dependencies = [
  "chrono",
  "flate2",
  "futures-util",
- "hickory-proto 0.26.4",
+ "hickory-proto",
  "mahoro-common",
  "mahoro-core",
  "mahoro-dns",
@@ -4396,7 +4359,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
- "hickory-proto 0.26.4",
+ "hickory-proto",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -4466,7 +4429,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "h3",
- "hickory-proto 0.26.4",
+ "hickory-proto",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -4706,7 +4669,7 @@ dependencies = [
  "getifs",
  "gotatun",
  "hex",
- "hickory-proto 0.26.4",
+ "hickory-proto",
  "http",
  "http-body-util",
  "hyper",

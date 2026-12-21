@@ -1051,9 +1051,8 @@ impl RData {
         Self::from_tokens(record_type, rdata.iter().map(AsRef::as_ref), None)
     }
 
-    /// Attempts to parse a stream of tokenized strs into the RData of the specified record type
-    /// Parse the RData from a set of Tokens
-    pub(crate) fn from_tokens<'i, I: Iterator<Item = &'i str>>(
+    /// Parse record data from zone tokens, resolving relative names against `origin`.
+    pub fn from_tokens<'i, I: Iterator<Item = &'i str>>(
         record_type: RecordType,
         tokens: I,
         origin: Option<&Name>,

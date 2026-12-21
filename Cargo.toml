@@ -2,6 +2,7 @@
 resolver = "2"
 exclude = [
     "vendor/crabtables",
+    "vendor/easytier-core",
     "vendor/easytier-proto",
     "vendor/geiserx-tailscale",
     "vendor/geiserx-ts-control",
@@ -198,7 +199,7 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.dashmap]
 opt-level = 3
-[profile.release.package."hickory-proto:0.26"]
+[profile.release.package.hickory-proto]
 opt-level = 3
 [profile.release.package.regex-automata]
 opt-level = 3
@@ -212,10 +213,6 @@ opt-level = 3
 [profile.release.package.mahoro-cli]
 opt-level = 3
 strip = "symbols"
-
-[patch."https://github.com/easytier/easytier"]
-# Use zip 9 for the pinned Windows protoc bootstrap.
-easytier-proto = { path = "vendor/easytier-proto" }
 
 [patch.crates-io]
 # Thread Mahoro underlay dialer, custom trust roots, UDP binder, and WireGuard-only peers through Tailscale.

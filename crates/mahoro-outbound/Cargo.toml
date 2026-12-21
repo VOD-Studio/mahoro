@@ -34,9 +34,9 @@ boringtun-awg = { package = "boringtun", path = "../../vendor/wiresock-boringtun
 bytes = "1"
 chacha20 = { workspace = true, optional = true }
 chrono = { version = "0.4", features = ["serde"] }
-# EasyTier is not published on crates.io; this is the commit the pinned Mihomo embeds.
-easytier-core = { git = "https://github.com/easytier/easytier", rev = "2abb1676b475947e46c527b57acc5f296cb48482", default-features = false, features = ["aes-gcm", "extended-services", "proxy-smoltcp-stack", "tcp-hole-punch"], optional = true }
-easytier-proto = { git = "https://github.com/easytier/easytier", rev = "2abb1676b475947e46c527b57acc5f296cb48482", default-features = false, optional = true }
+# Keep both crates at Mihomo's EasyTier revision, with the local DNS and protoc patches.
+easytier-core = { path = "../../vendor/easytier-core", default-features = false, features = ["aes-gcm", "extended-services", "proxy-smoltcp-stack", "tcp-hole-punch"], optional = true }
+easytier-proto = { path = "../../vendor/easytier-proto", default-features = false, optional = true }
 fancy-regex = "0.21"
 futures-util = "0.3"
 getifs = { version = "0.8", optional = true }

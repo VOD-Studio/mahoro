@@ -13,14 +13,14 @@ use core::{char, iter::Peekable};
 use crate::serialize::txt::errors::{LexerError, LexerResult};
 
 /// A Lexer for Zone files
-pub(crate) struct Lexer<'a> {
+pub struct Lexer<'a> {
     txt: Peekable<CowChars<'a>>,
     state: State,
 }
 
 impl<'a> Lexer<'a> {
     /// Creates a new lexer with the given data to parse
-    pub(crate) fn new(txt: impl Into<Cow<'a, str>>) -> Self {
+    pub fn new(txt: impl Into<Cow<'a, str>>) -> Self {
         Lexer {
             txt: CowChars {
                 data: txt.into(),
@@ -32,7 +32,7 @@ impl<'a> Lexer<'a> {
     }
 
     /// Return the next Token in the string
-    pub(crate) fn next_token(&mut self) -> LexerResult<Option<Token>> {
+    pub fn next_token(&mut self) -> LexerResult<Option<Token>> {
         let mut char_data_vec: Option<Vec<String>> = None;
         let mut char_data: Option<String> = None;
 
