@@ -182,20 +182,28 @@ where
                 let _ = client.set_tcp_notsent_lowat((2 * SPLICE_CHUNK) as u32);
             }
         }
+        // Publish the drained window once, not once per GSO burst. Account
+        // partial progress before any error or await (including cancellation).
+        let mut unreported = buffered;
         while buffered > 0 {
-            match dst.try_io(Interest::WRITABLE, || {
+            let result = dst.try_io(Interest::WRITABLE, || {
                 splice_fd(pipe_rd, dst_fd, buffered.min(burst))
-            }) {
-                Ok(0) => {
+            });
+            if let Ok(n @ 1..) = result {
+                buffered -= n;
+                continue;
+            }
+            if unreported != buffered {
+                on_bytes(unreported - buffered);
+                unreported = buffered;
+            }
+            match result {
+                Ok(_) => {
                     // Drop pipe with unread bytes rather than returning it to the pool.
                     return Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "splice wrote zero bytes",
                     ));
-                }
-                Ok(n) => {
-                    buffered -= n;
-                    on_bytes(n);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     poll_fn(|cx| dst.poll_write_ready(cx)).await?;
@@ -203,6 +211,7 @@ where
                 Err(e) => return Err(e),
             }
         }
+        on_bytes(unreported);
     }
 }
 
@@ -312,7 +321,7 @@ mod tests {
             server.read_to_end(&mut got).await.unwrap();
             assert_eq!(got.len(), expected.len());
             assert_eq!(got, expected);
-            server.write_all(b"reply-ok").await.unwrap();
+            server.write_all(&got).await.unwrap();
             server.shutdown().await.unwrap();
         });
 
@@ -320,12 +329,12 @@ mod tests {
         client.shutdown().await.unwrap();
         let mut reply = Vec::new();
         client.read_to_end(&mut reply).await.unwrap();
-        assert_eq!(reply, b"reply-ok");
+        assert_eq!(reply, payload);
 
         srv.await.unwrap();
         relay.await.unwrap();
         assert_eq!(up_bytes.load(Ordering::Relaxed), payload.len());
-        assert_eq!(down_bytes.load(Ordering::Relaxed), b"reply-ok".len());
+        assert_eq!(down_bytes.load(Ordering::Relaxed), payload.len());
     }
 
     #[tokio::test]
