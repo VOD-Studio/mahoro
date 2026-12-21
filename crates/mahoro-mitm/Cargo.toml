@@ -13,7 +13,7 @@ workspace = true
 
 [dependencies]
 base64.workspace = true
-brotli-decompressor = "5"
+brotli-decompressor = "6.4.2"
 bytes = "1"
 fancy-regex = "0.21"
 flate2 = "1"
@@ -42,6 +42,6 @@ url = "2"
 x509-parser = "0.18"
 
 [dev-dependencies]
-brotli = "8"
+brotli = "9.1.6"
 futures-util = "0.3"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
