@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Compare benchmark summaries in chronological order, optionally selecting metrics."""
+
+import argparse
+import csv
+import hashlib
+import json
+import math
+from pathlib import Path
+import platform
+import statistics
+import sys
+from datetime import datetime, timezone
+
+
+ROLES = ("baseline", "build", "mihomo")
+# Percentage change vs the frozen Mahoro baseline. Mihomo is informational only.
+LIMITS = {"size": 1, "memory": 5, "cpu": 10, "throughput": 10, "latency": 15, "tail": 30}
+
+
+def parse_limits(overrides):
+    limits = LIMITS.copy()
+    for option in overrides:
+        group, _, value = option.partition("=")
+        if group not in limits:
+            raise ValueError(f"unknown limit {group!r}; choose from {', '.join(limits)}")
+        percent = float(value)
+        if not math.isfinite(percent) or percent < 0:
+            raise ValueError(f"invalid tolerance: {option}")
+        limits[group] = percent
+    return limits
+
+
+def category(metric):
+    if metric == "size_bytes":
+        return "size"
+    if metric.endswith("_kib"):
+        return "memory"
+    if metric.endswith("cpu_ms"):
+        return "cpu"
+    if metric.endswith(("_MiB_s", "_qps")):
+        return "throughput"
+    if metric.endswith(("_ms", "_us")):
+        return "tail" if "_p99_" in metric or "_p95_" in metric else "latency"
+    raise ValueError(f"no comparison policy for {metric}")
+
+
+def score(rows, rounds, limits, *, quick=False):
+    # Compare by round, never by file position: launch order rotates each round.
+    runs = {(row["round"], row["name"]): row["metrics"] for row in rows}
+    expected = {(i, name) for i in range(rounds) for name in ROLES}
+    if rounds < 1 or len(runs) != len(rows) or runs.keys() != expected:
+        raise ValueError("missing or duplicate benchmark runs")
+    if any(row["failures"] for row in rows):
+        raise ValueError("failed workloads")
+    metrics = runs[0, "baseline"].keys()
+    for (i, name), values in runs.items():
+        required = {key for key in metrics if name != "mihomo" or not key.startswith("mitm_")}
+        if not values or values.keys() != required:
+            raise ValueError(f"round {i} {name}: inconsistent metrics: {values.keys() ^ required}")
+        for key, value in values.items():
+            if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"round {i} {name}: invalid {key}: {value!r}")
+
+    results = {}
+    for key in metrics:
+        group = category(key)
+        limit = limits[group]
+        # /proc/<pid>/stat is quantized. Don't gate a short phase on two ticks.
+        floor = 20 if group == "cpu" and limit else 0
+        if key.startswith("soak_growth_") and limit:
+            floor = 1024  # Ignore page-level noise when the baseline shows no net growth.
+        direction = -1 if group == "throughput" else 1
+
+        def exceeds(before, after):
+            return direction * (after - before) > max(floor, before * limit / 100)
+
+        samples = {name: [runs[i, name][key] for i in range(rounds)]
+                   for name in ROLES if key in runs[0, name]}
+        medians = {name: statistics.median(values) for name, values in samples.items()}
+        base, build = medians["baseline"], medians["build"]
+        breaches = sum(exceeds(a, b) for a, b in zip(samples["baseline"], samples["build"], strict=True))
+        results[key] = {**medians, "category": group, "breaches": breaches,
+                        "change_pct": (build - base) * 100 / base if base else None,
+                        "regression": not quick and breaches * 2 > rounds and exceeds(base, build)}
+    return results
+
+
+def metadata(binaries, args, limits):
+    digests = {}
+    for role, path in binaries.items():
+        with path.open("rb") as stream:
+            digests[role] = hashlib.file_digest(stream, "sha256").hexdigest()
+    cpu = next((s.split(":", 1)[1].strip() for s in Path("/proc/cpuinfo").read_text().splitlines()
+                if s.startswith("model name")), platform.machine())
+    return {"schema": 1, "date": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "host": platform.platform(), "cpu": cpu, "sha256": digests,
+            "baseline_rev": args.baseline_rev, "build_rev": args.build_rev,
+            "rounds": args.rounds, "quick": args.quick, "limits_pct": limits,
+            "status": "incomplete", "metrics": {}}
+
+
+def display(value):
+    return "" if value is None else str(round(value, 3))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("summaries", nargs="+", type=Path)
+    parser.add_argument("--metric", action="append", help="exact metric name; repeatable")
+    parser.add_argument("--markdown", action="store_true", help="render one run for the Actions summary")
+    args = parser.parse_args()
+    if args.markdown and len(args.summaries) != 1:
+        parser.error("--markdown needs one summary")
+    reports = [json.loads(path.read_text()) for path in args.summaries]
+    for report in reports:
+        if not isinstance(report, dict) or report.get("schema") != 1:
+            parser.error("expected *.summary.json files")
+        if not report["metrics"]:
+            if args.markdown:
+                print("## Benchmark incomplete\n\nNo score. Inspect the raw workload failures in the artifact.")
+                return
+            parser.error("incomplete benchmark; no score")
+        missing = set(args.metric or ()) - report["metrics"].keys()
+        if missing:
+            parser.error(f"missing metrics: {sorted(missing)}")
+    fields = ["metric", *ROLES, "change_pct", "limit_pct", "breaches", "regression"]
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    if not args.markdown:
+        writer.writerow(["date", "host", "cpu", "baseline_rev", "build_rev", "status", *fields])
+    for report in sorted(reports, key=lambda item: item["date"]):
+        if args.markdown:
+            print(f"## Benchmark: {report['status']} · rounds: {report['rounds']}\n")
+            print("| " + " | ".join(fields) + " |")
+            print("|" + "---|" * len(fields))
+        for key in args.metric or report["metrics"]:
+            result = report["metrics"][key]
+            row = [key, *(display(result.get(name)) for name in ROLES), display(result["change_pct"]),
+                   str(report["limits_pct"][result["category"]]), f"{result['breaches']}/{report['rounds']}",
+                   "yes" if result["regression"] else ""]
+            if args.markdown:
+                print("| " + " | ".join(row) + " |")
+            else:
+                writer.writerow([report["date"], report["host"], report["cpu"],
+                                 report["baseline_rev"] or report["sha256"]["baseline"],
+                                 report["build_rev"] or report["sha256"]["build"], report["status"], *row])
+
+
+if __name__ == "__main__":
+    main()
