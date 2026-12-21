@@ -94,9 +94,16 @@ pub struct Executor {
     outbound_logs: mpsc::Sender<(LogLevel, String)>,
 }
 
+// The daemon serves rules from the compiled tunnel, including after a PATCH.
+// Reload parses a fresh source rather than using the live listener settings.
+fn discard_compiled_rule_source(config: &mut ValidatedConfig) {
+    config.raw.rules = Vec::new();
+    config.raw.sub_rules = Default::default();
+}
+
 impl Executor {
     pub async fn start(
-        config: ValidatedConfig,
+        mut config: ValidatedConfig,
         source: ConfigSource,
         home: PathBuf,
         cache: Arc<CacheStore>,
@@ -104,6 +111,7 @@ impl Executor {
     ) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         Firewall::validate(&config.raw).map_err(firewall_error)?;
+        discard_compiled_rule_source(&mut config);
         let stats = ConnectionManager::new();
         cache.set_store_selected(config.raw.profile.store_selected);
         let tunnel = Tunnel::from_validated_config_at(&config, Some(cache.clone()), stats, &home)?;
@@ -415,7 +423,7 @@ impl Executor {
     async fn reload(
         &self,
         listeners: &mut ListenerTasks,
-        config: ValidatedConfig,
+        mut config: ValidatedConfig,
         old: &RunningConfig,
         reload_global_proxies: bool,
     ) -> Result<Arc<RawConfig>, String> {
@@ -424,6 +432,7 @@ impl Executor {
         Firewall::validate(&config.raw).map_err(firewall_error)?;
         mahoro_net::interfaces::flush_interface_cache();
         Tunnel::prepare_geodata(&config, &self.home).await?;
+        discard_compiled_rule_source(&mut config);
         let forwarding = old.tunnel.suspend_forwarding();
         forwarding.wait().await;
         let tunnel = Tunnel::reload_validated_config_at(
