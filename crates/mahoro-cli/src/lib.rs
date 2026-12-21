@@ -63,7 +63,7 @@ fn tune_allocator() {}
 pub(crate) fn trim_allocator() {
     #[expect(
         unsafe_code,
-        reason = "glibc malloc_trim returns freed heap pages to the OS after config reloads"
+        reason = "glibc malloc_trim returns freed heap pages to the OS after config application"
     )]
     let _ = unsafe { libc::malloc_trim(0) };
 }
@@ -631,6 +631,8 @@ async fn serve_controlled(
         )
         .await?,
     );
+    // The parser, source rule lines and validation temporaries are gone.
+    trim_allocator();
     let stats = executor.current().tunnel.stats().clone();
     let (restart, mut restart_requests) = mpsc::channel(1);
     let controller = Controller::new(executor.clone()).with_restart(restart);
