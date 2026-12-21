@@ -52,7 +52,13 @@ def exercise(binary):
                     assert read_exact(client, len(data)) == data
                     status, _, snapshot = request(port, "GET", "/connections")
                     assert status == 200 and len(snapshot["connections"]) == 1, snapshot
-                    print(f"{phase}: rss={snapshot['memory']} bytes, relayed={len(data)} bytes each way")
+                    # /connections only carries the last /memory stream reading.
+                    # The first frame may be zero or stale for Mihomo compatibility.
+                    with controller["websocket"](port, f"/memory?{controller['TOKEN_QUERY']}") as receive:
+                        receive()
+                        rss = receive()["inuse"]
+                    assert rss > 0
+                    print(f"{phase}: rss={rss} bytes, relayed={len(data)} bytes each way")
 
                 assert request(port, "GET", ENDPOINT)[0] == 404
                 transfer("disabled")
