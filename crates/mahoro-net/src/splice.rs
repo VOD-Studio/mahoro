@@ -9,11 +9,11 @@ use tokio::io::Interest;
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
-/// Leave room for several GSO batches even with partially filled pipe pages.
-/// Linux allocates payload pages only as data arrives.
-const SPLICE_CHUNK: usize = 256 * 1024;
-/// Drain one GSO-sized burst at a time without shrinking the read window.
-const WRITE_BURST: usize = 64 * 1024;
+/// Two GSO batches per pipe. Larger pipes drain the per-user pipe page
+/// allowance quickly with two directions and multiple concurrent relays.
+const SPLICE_CHUNK: usize = 128 * 1024;
+/// Limit unsent client data, not bytes already in flight.
+const DOWNLOAD_LOWAT: u32 = 512 * 1024;
 /// Maximum cached idle pipes kept to amortize `pipe2`/`F_SETPIPE_SZ`/`close`.
 const MAX_POOLED_PIPES: usize = 16;
 
@@ -151,8 +151,7 @@ where
     let pipe_wr = pipe.write.as_raw_fd();
     let src_fd = src.as_raw_fd();
     let dst_fd = dst.as_raw_fd();
-    let burst = if download { WRITE_BURST } else { SPLICE_CHUNK };
-    let mut tune_queue = download;
+    let mut until_tune: usize = if download { 64 * 1024 } else { 0 };
     loop {
         let mut buffered = match src.try_io(Interest::READABLE, || {
             splice_fd(src_fd, pipe_wr, SPLICE_CHUNK)
@@ -173,22 +172,22 @@ where
             }
         };
 
-        // Only tune sustained downloads. Small replies and interactive flows
-        // should neither pay the socket-option calls nor change queue policy.
-        if tune_queue && buffered > WRITE_BURST {
-            tune_queue = false;
-            let client = socket2::SockRef::from(dst);
-            if matches!(client.tcp_notsent_lowat(), Ok(0)) {
-                let _ = client.set_tcp_notsent_lowat((2 * SPLICE_CHUNK) as u32);
+        // Count across short reads: a relay peer may only send 16 KiB at a
+        // time, even on a sustained download. Skip the syscalls for short replies.
+        if until_tune != 0 {
+            until_tune = until_tune.saturating_sub(buffered);
+            if until_tune == 0 {
+                let client = socket2::SockRef::from(dst);
+                if matches!(client.tcp_notsent_lowat(), Ok(0)) {
+                    let _ = client.set_tcp_notsent_lowat(DOWNLOAD_LOWAT);
+                }
             }
         }
-        // Publish the drained window once, not once per GSO burst. Account
-        // partial progress before any error or await (including cancellation).
+        // Publish once per window, but report partial writes before returning
+        // an error or awaiting readiness so cancellation cannot lose progress.
         let mut unreported = buffered;
         while buffered > 0 {
-            let result = dst.try_io(Interest::WRITABLE, || {
-                splice_fd(pipe_rd, dst_fd, buffered.min(burst))
-            });
+            let result = dst.try_io(Interest::WRITABLE, || splice_fd(pipe_rd, dst_fd, buffered));
             if let Ok(n @ 1..) = result {
                 buffered -= n;
                 continue;
