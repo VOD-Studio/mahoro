@@ -1,12 +1,13 @@
 //! DNS over UDP and TCP for the daemon's configured listener.
 
 use std::io;
+use std::net::IpAddr;
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::Arc;
 use std::time::Duration;
 
 use hickory_proto::op::{Edns, Header, Message, MessageType, OpCode, Query, ResponseCode};
-use hickory_proto::rr::Name;
+use hickory_proto::rr::{Name, RecordType};
 use hickory_proto::serialize::binary::{
     BinDecodable, BinDecoder, BinEncodable, BinEncoder, DecodeError,
 };
@@ -16,7 +17,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use crate::resolver::{DEFAULT_DNS_TIMEOUT, DnsResolver, ServiceQuery};
+use crate::resolver::{DEFAULT_DNS_TIMEOUT, DnsResolver, HOSTS_TTL, ServiceQuery};
 
 const MAX_UDP_QUERIES: usize = 256;
 const MAX_TCP_CLIENTS: usize = 256;
@@ -58,23 +59,15 @@ pub async fn serve_udp_until(
                             Err(error) => return Err(error),
                         };
                         let resolver = resolver();
-                        let Some((query, step)) = prepare_answer(&resolver, &buffer) else {
-                            continue;
-                        };
-                        match step {
-                            Break(mut response) => {
-                                add_edns(&query, &mut response);
-                                buffer.clear();
-                                if encode_into(&response, Some(query.max_payload()), &mut buffer).is_err() {
-                                    continue;
-                                }
+                        match prepare_udp(&resolver, &mut buffer) {
+                            Some(Break(())) => {
                                 if let Err(err) = socket.try_send_to(&buffer, peer)
                                     && err.kind() == io::ErrorKind::WouldBlock
                                 {
                                     let _ = socket.send_to(&buffer, peer).await;
                                 }
                             }
-                            Continue(pending) if queries.len() < MAX_UDP_QUERIES => {
+                            Some(Continue((query, pending))) if queries.len() < MAX_UDP_QUERIES => {
                                 let sock = Arc::clone(&socket);
                                 queries.spawn(async move {
                                     let mut response = answer_query(&resolver, &query, pending).await;
@@ -84,7 +77,7 @@ pub async fn serve_udp_until(
                                     }
                                 });
                             }
-                            Continue(_) => {}
+                            _ => {}
                         }
                     }
                     _ = queries.join_next(), if !queries.is_empty() => {}
@@ -161,6 +154,97 @@ async fn tcp_client(
         })
         .await??;
     }
+}
+
+fn prepare_udp(
+    resolver: &DnsResolver,
+    wire: &mut Vec<u8>,
+) -> Option<ControlFlow<(), (Message, ServiceQuery)>> {
+    if answer_udp_hosts(resolver, wire).is_none() {
+        let (query, step) = prepare_answer(resolver, wire)?;
+        let mut response = match step {
+            Break(response) => response,
+            Continue(pending) => return Some(Continue((query, pending))),
+        };
+        add_edns(&query, &mut response);
+        wire.clear();
+        encode_into(&response, Some(query.max_payload()), wire).ok()?;
+    }
+    Some(Break(()))
+}
+
+/// Reuse the original question for a single uncompressed IN A/AAAA query.
+fn answer_udp_hosts(resolver: &DnsResolver, wire: &mut Vec<u8>) -> Option<()> {
+    let [
+        _,
+        _,
+        0..=1,
+        flags,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        labels @ ..,
+        0,
+        0,
+        kind @ (1 | 28),
+        0,
+        1,
+    ] = wire.as_slice()
+    else {
+        return None;
+    };
+    if flags & !0x30 != 0 || labels.is_empty() || labels.len() > 254 {
+        return None;
+    }
+    // Only accept labels whose Hickory display form needs no escaping or IDNA.
+    let mut name = [0; 254];
+    let mut pos = 0;
+    while pos < labels.len() {
+        let len = usize::from(labels[pos]);
+        let end = pos + 1 + len;
+        let label = labels.get(pos + 1..end)?;
+        if !(1..=63).contains(&len)
+            || label[0] == b'-'
+            || label.starts_with(b"xn--")
+            || !label
+                .iter()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return None;
+        }
+        name[pos] = b'.';
+        name[pos + 1..end].copy_from_slice(label);
+        pos = end;
+    }
+    let domain = std::str::from_utf8(&name[1..pos]).ok()?;
+    let kind = *kind;
+    let (qtype, size) = if kind == 1 {
+        (RecordType::A, 4u8)
+    } else {
+        (RecordType::AAAA, 16)
+    };
+    let mut header = [0xc0, 12, 0, kind, 0, 1, 0, 0, 0, 0, 0, size];
+    header[6..10].copy_from_slice(&HOSTS_TTL.to_be_bytes());
+    // Hickory temporarily emits the full owner name before compressing it.
+    // Fall back if even that transient write might hit the 512-byte limit.
+    let capacity =
+        512usize.saturating_sub(wire.len() + labels.len()) / (header.len() + usize::from(size));
+    resolver.emit_udp_hosts(domain, qtype, capacity, |ip| {
+        wire[7] += 1; // ANCOUNT is bounded by the datagram size.
+        wire.extend_from_slice(&header);
+        match ip {
+            IpAddr::V4(v4) => wire.extend_from_slice(&v4.octets()),
+            IpAddr::V6(v6) => wire.extend_from_slice(&v6.octets()),
+        }
+    })?;
+    wire[2] |= 0x84; // QR, AA; preserve RD.
+    wire[3] = 0x80; // RA
+    Some(())
 }
 
 fn prepare_answer(
@@ -327,4 +411,141 @@ fn error_response(query: &Message, code: ResponseCode) -> Message {
     response.metadata.recursion_desired = query.metadata.recursion_desired;
     response.queries.extend(query.queries.first().cloned());
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hosts::{HostValue, HostsTable};
+    use crate::resolver::ResolverConfig;
+    use mahoro_common::constant::DnsMode;
+
+    fn resolver() -> DnsResolver {
+        let mut hosts = HostsTable::new(false);
+        hosts
+            .insert(
+                "+.example",
+                ["192.0.2.2", "::ffff:192.0.2.4", "192.0.2.1", "192.0.2.2"]
+                    .map(HostValue::parse)
+                    .into(),
+            )
+            .unwrap();
+        hosts.insert_str("alias.example", "target.example").unwrap();
+        DnsResolver::new(ResolverConfig {
+            mode: DnsMode::FakeIp,
+            fakeip_disable_mapping: true,
+            hosts: Arc::new(hosts),
+            ..Default::default()
+        })
+    }
+
+    fn query(name: &str, kind: RecordType) -> Vec<u8> {
+        let mut message = Message::query();
+        message.metadata.id = 0x1234;
+        message.metadata.recursion_desired = kind == RecordType::A;
+        message.metadata.checking_disabled = true;
+        message.metadata.authentic_data = true;
+        message.add_query(Query::query(Name::from_ascii(name).unwrap(), kind));
+        message.to_bytes().unwrap()
+    }
+
+    fn regular_answer(resolver: &DnsResolver, wire: &[u8]) -> Vec<u8> {
+        let (query, Break(mut response)) = prepare_answer(resolver, wire).unwrap() else {
+            panic!("expected a synchronous Hosts response")
+        };
+        add_edns(&query, &mut response);
+        encode(&response, Some(query.max_payload())).unwrap()
+    }
+
+    #[test]
+    fn udp_hosts_preserves_wire_order_case_and_live_overlays() {
+        let resolver = resolver();
+        let name = "HoSt_2.x-1.Example";
+        for (kind, ip) in [
+            (RecordType::A, "192.0.2.1"),
+            (RecordType::AAAA, "192.0.2.4"),
+        ] {
+            let request = query(name, kind);
+            let mut reply = request.clone();
+            answer_udp_hosts(&resolver, &mut reply).unwrap();
+            assert_eq!(
+                resolver.mapped_host(ip.parse().unwrap()).as_deref(),
+                Some(name)
+            );
+            assert_eq!(reply, regular_answer(&resolver, &request));
+        }
+        resolver.set_module_hosts([(name.to_owned(), vec![HostValue::parse("2001:db8::1")])]);
+        for kind in [RecordType::A, RecordType::AAAA] {
+            let request = query(name, kind);
+            let mut reply = request.clone();
+            answer_udp_hosts(&resolver, &mut reply).unwrap();
+            assert_eq!(reply, regular_answer(&resolver, &request));
+        }
+    }
+
+    #[test]
+    fn udp_hosts_defers_aliases_idna_edns_and_truncation_without_partial_writes() {
+        let resolver = resolver();
+        let mut edns = Message::from_bytes(&query("host.example", RecordType::A)).unwrap();
+        edns.set_edns(Edns::new());
+        resolver.set_module_hosts([(
+            "large.example".to_owned(),
+            vec![HostValue::parse("192.0.2.1"); 32],
+        )]);
+        for mut request in [
+            query("alias.example", RecordType::A),
+            query("xn--bcher-kva.example", RecordType::A),
+            query("large.example", RecordType::A),
+            edns.to_bytes().unwrap(),
+        ] {
+            let original = request.clone();
+            assert!(answer_udp_hosts(&resolver, &mut request).is_none());
+            assert_eq!(request, original);
+            assert!(matches!(
+                prepare_udp(&resolver, &mut request),
+                Some(Break(()))
+            ));
+            assert_eq!(request, regular_answer(&resolver, &original));
+        }
+    }
+
+    #[test]
+    fn udp_hosts_rejects_malformed_labels_and_non_questions() {
+        let resolver = resolver();
+        for (offset, value) in [
+            (2, 0x80),
+            (5, 0),
+            (12, 0xc0),
+            (12, 64),
+            (12, 0),
+            (13, b'.'),
+            (13, b'-'),
+            (13, 0xff),
+        ] {
+            let mut request = query("name.example", RecordType::A);
+            request[offset] = value;
+            let original = request.clone();
+            assert!(answer_udp_hosts(&resolver, &mut request).is_none());
+            assert_eq!(request, original);
+        }
+    }
+
+    #[cfg(feature = "embed")]
+    #[test]
+    fn udp_hosts_notifies_active_observer_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let resolver = resolver();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        resolver.set_query_observer(Some(Arc::new(move |record| {
+            assert_eq!(record.message.unwrap().answers.len(), 3);
+            observed.fetch_add(1, Ordering::Relaxed);
+        })));
+        let mut request = query("host.example", RecordType::A);
+        assert!(matches!(
+            prepare_udp(&resolver, &mut request),
+            Some(Break(()))
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
 }

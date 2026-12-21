@@ -119,6 +119,7 @@ const MIN_CACHE_TTL_SECS: u32 = 1;
 const MAX_CACHE_TTL_SECS: u32 = 3600;
 /// Maximum CNAME/host alias chase depth.
 const MAX_ALIAS_DEPTH: usize = 8;
+pub(crate) const HOSTS_TTL: u32 = 10;
 const BOOTSTRAP_IPV6_WAIT: Duration = Duration::from_millis(100);
 const REVERSE_MAPPING_CAPACITY: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 
@@ -1141,6 +1142,54 @@ impl DnsResolver {
         Break(result)
     }
 
+    /// Borrow literal answers under the overlay read lock. Anything requiring a
+    /// full message must decline before emitting bytes or learning addresses.
+    pub(crate) fn emit_udp_hosts(
+        &self,
+        domain: &str,
+        qtype: RecordType,
+        capacity: usize,
+        emit: impl FnMut(IpAddr),
+    ) -> Option<()> {
+        if !self.config.use_hosts {
+            return None;
+        }
+        #[cfg(feature = "embed")]
+        if self.bootstrap.observer.snapshot().is_some() {
+            return None;
+        }
+        self.config.hosts.with_configured(domain, |hosts| {
+            if hosts.len() > capacity || hosts.iter().any(|v| matches!(v, HostValue::Domain(_))) {
+                return None;
+            }
+            if let Some(ips) = self.host_addresses(domain, hosts, qtype) {
+                ips.for_each(emit);
+            }
+            Some(())
+        })?
+    }
+
+    fn host_addresses<'a>(
+        &self,
+        domain: &str,
+        hosts: &'a [HostValue],
+        qtype: RecordType,
+    ) -> Option<impl Iterator<Item = IpAddr> + use<'a>> {
+        let mut ips = hosts
+            .iter()
+            .filter_map(HostValue::ip)
+            .filter(move |ip| {
+                matches!(
+                    (qtype, ip),
+                    (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_))
+                )
+            })
+            .peekable();
+        ips.peek()?;
+        self.remember_host(domain, ips.clone());
+        Some(ips)
+    }
+
     fn exchange_hosts_sync(
         &self,
         req: &Message,
@@ -1156,19 +1205,12 @@ impl DnsResolver {
             && matches!(qtype, RecordType::A | RecordType::AAAA | RecordType::CNAME)
             && let Some(hosts) = dns_hosts(&self.config.hosts, &lowercase(domain), qtype)?
         {
-            let mut ips = hosts
-                .iter()
-                .filter_map(HostValue::ip)
-                .filter(|ip| {
-                    matches!(
-                        (qtype, ip),
-                        (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_))
-                    )
-                })
-                .peekable();
-            if ips.peek().is_some() {
-                self.remember_host(domain, ips.clone());
-                return Ok(Break(build_ip_response(req, question, ips, 10)));
+            if let Some(ips) = self.host_addresses(domain, &hosts, qtype) {
+                let mut response = build_ip_response(req, question);
+                for ip in ips {
+                    add_ip_answer(&mut response, question, ip, HOSTS_TTL);
+                }
+                return Ok(Break(response));
             }
             if let Some(target) = hosts.into_iter().find_map(|host| match host {
                 HostValue::Domain(target) => Some(target),
@@ -1177,7 +1219,7 @@ impl DnsResolver {
                 return Ok(Continue(ServiceTarget::Alias(target)));
             }
             if matches!(qtype, RecordType::A | RecordType::AAAA) {
-                return Ok(Break(build_ip_response(req, question, [], 0)));
+                return Ok(Break(build_ip_response(req, question)));
             }
         }
         Ok(Continue(ServiceTarget::Original(name)))
@@ -1247,7 +1289,7 @@ impl DnsResolver {
             }
         };
         let mut response = if question.query_type() == RecordType::CNAME {
-            build_ip_response(req, question, [], 0)
+            build_ip_response(req, question)
         } else {
             let mut aliased = req.clone();
             aliased.queries[0].set_name(name.clone());
@@ -1257,7 +1299,11 @@ impl DnsResolver {
         response.queries.clone_from(&req.queries);
         response.answers.insert(
             0,
-            Record::from_rdata(question.name().clone(), 10, RData::CNAME(CNAME(name))),
+            Record::from_rdata(
+                question.name().clone(),
+                HOSTS_TTL,
+                RData::CNAME(CNAME(name)),
+            ),
         );
         Ok(response)
     }
@@ -1279,7 +1325,7 @@ impl DnsResolver {
                 RecordType::A => self.config.fakeip_v4.as_ref(),
                 RecordType::AAAA if self.fake_ipv6_enabled() => self.fakeip_v6.get(),
                 RecordType::AAAA | RecordType::HTTPS | RecordType::SVCB => {
-                    return Ok(build_ip_response(req, question, [], 0));
+                    return Ok(build_ip_response(req, question));
                 }
                 _ => return self.exchange_for_service(req, domain, state).await,
             };
@@ -1287,10 +1333,14 @@ impl DnsResolver {
                 Some(pool) => Some(Self::fakeip_address(pool, &normalized).await?),
                 None => None,
             };
-            return Ok(build_ip_response(req, question, ip, self.config.fakeip_ttl));
+            let mut response = build_ip_response(req, question);
+            if let Some(ip) = ip {
+                add_ip_answer(&mut response, question, ip, self.config.fakeip_ttl);
+            }
+            return Ok(response);
         }
         if qtype == RecordType::AAAA && !self.ipv6_enabled() {
-            return Ok(build_ip_response(req, question, [], 0));
+            return Ok(build_ip_response(req, question));
         }
         self.exchange_for_service(req, domain, state).await
     }
@@ -1810,7 +1860,7 @@ async fn exchange_with_options(
             .iter()
             .any(|q| disabled.contains(&q.query_type()))
     {
-        let mut response = build_ip_response(&request, question, [], 0);
+        let mut response = build_ip_response(&request, question);
         response.metadata.checking_disabled = request.metadata.checking_disabled;
         return Ok(WireAnswer::new(response, index));
     }
@@ -2653,12 +2703,7 @@ fn build_query_message(domain: &str, record_type: RecordType) -> Result<Message,
     Ok(msg)
 }
 
-fn build_ip_response(
-    req: &Message,
-    question: &Query,
-    ips: impl IntoIterator<Item = IpAddr>,
-    ttl: u32,
-) -> Message {
+fn build_ip_response(req: &Message, question: &Query) -> Message {
     let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
     resp.metadata.message_type = MessageType::Response;
     resp.metadata.authoritative = true;
@@ -2666,14 +2711,15 @@ fn build_ip_response(
     resp.metadata.recursion_available = true;
     resp.metadata.response_code = ResponseCode::NoError;
     resp.add_query(question.clone());
-    for ip in ips {
-        let rdata = match ip {
-            IpAddr::V4(v4) => RData::A(v4.into()),
-            IpAddr::V6(v6) => RData::AAAA(v6.into()),
-        };
-        resp.add_answer(Record::from_rdata(question.name().clone(), ttl, rdata));
-    }
     resp
+}
+
+fn add_ip_answer(resp: &mut Message, question: &Query, ip: IpAddr, ttl: u32) {
+    let rdata = match ip {
+        IpAddr::V4(v4) => RData::A(v4.into()),
+        IpAddr::V6(v6) => RData::AAAA(v6.into()),
+    };
+    resp.add_answer(Record::from_rdata(question.name().clone(), ttl, rdata));
 }
 
 fn extract_ips_and_ttl(msg: &Message, record_type: RecordType) -> (Vec<IpAddr>, u32) {

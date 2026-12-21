@@ -176,7 +176,11 @@ impl HostsTable {
         self.with_configured(host, |values| values.to_vec())
     }
 
-    fn with_configured<T>(&self, host: &str, read: impl FnOnce(&[HostValue]) -> T) -> Option<T> {
+    pub(crate) fn with_configured<T>(
+        &self,
+        host: &str,
+        read: impl FnOnce(&[HostValue]) -> T,
+    ) -> Option<T> {
         let overrides = self
             .overlay
             .read()
