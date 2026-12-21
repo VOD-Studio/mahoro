@@ -118,7 +118,7 @@ opt-level = 3
 [profile.release.package.mahoro-common]
 opt-level = 3
 [profile.release.package.mahoro-core]
-opt-level = 3
+opt-level = "s"
 [profile.release.package.mahoro-crypto]
 opt-level = 3
 [profile.release.package.mahoro-dns]
