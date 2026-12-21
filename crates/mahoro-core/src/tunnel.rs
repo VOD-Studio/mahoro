@@ -2720,6 +2720,12 @@ impl CopyDir {
         rd: &mut R,
         wr: &mut W,
         mut on_bytes: impl FnMut(usize),
+        mut bulk: impl FnMut(
+            &mut R,
+            &mut W,
+            &mut std::task::Context<'_>,
+            &mut [u8],
+        ) -> Option<std::task::Poll<io::Result<usize>>>,
     ) -> std::task::Poll<io::Result<()>>
     where
         R: AsyncRead + Unpin,
@@ -2786,6 +2792,28 @@ impl CopyDir {
                 return Poll::Pending;
             }
 
+            if self.buf.len() == RELAY_BUF_SIZE
+                && let Some(result) = bulk(rd, wr, cx, &mut self.buf)
+            {
+                match result {
+                    Poll::Ready(Ok(0)) => self.read_done = true,
+                    Poll::Ready(Ok(n)) => {
+                        on_bytes(n);
+                        self.need_flush = true;
+                        iters += 1;
+                    }
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => {
+                        if self.need_flush {
+                            ready!(Pin::new(&mut *wr).poll_flush(cx))?;
+                            self.need_flush = false;
+                        }
+                        return Poll::Pending;
+                    }
+                }
+                continue;
+            }
+
             // TLS and other framed readers may expose one record at a time.
             // Batch ready bulk records, never wait for another one or split
             // a 16 KiB record just to fill the tail of the relay window.
@@ -2826,17 +2854,13 @@ impl CopyDir {
 }
 
 /// Bidirectional stream relay tracking upload/download bytes and supporting API force-close.
-async fn relay_bidirectional<A, B>(
-    mut a: A,
-    mut b: B,
+async fn relay_bidirectional(
+    mut a: InboundStream<'_>,
+    mut b: mahoro_outbound::adapter::BoxedStream,
     prefix: Vec<u8>,
     tracker: &ConnectionTracker,
     cancel: &Notify,
-) -> io::Result<()>
-where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
-{
+) -> io::Result<()> {
     let mut up = CopyDir::new(prefix);
     let mut down = CopyDir::new(Vec::new());
     let mut up_done = false;
@@ -2845,15 +2869,31 @@ where
     let copy = std::future::poll_fn(|cx| {
         use std::task::Poll;
         if !up_done
-            && let Poll::Ready(res) =
-                up.poll_copy(cx, &mut a, &mut b, |n| tracker.record_upload(n as i64))
+            && let Poll::Ready(res) = up.poll_copy(
+                cx,
+                &mut a,
+                &mut b,
+                |n| tracker.record_upload(n as i64),
+                |src, dst, cx, scratch| {
+                    let InboundStream::Tcp(tcp) = src else {
+                        return None;
+                    };
+                    mahoro_outbound::adapter::shadowsocks_upload(dst.as_mut())?
+                        .poll_tcp_upload(cx, tcp, scratch)
+                },
+            )
         {
             res?;
             up_done = true;
         }
         if !down_done
-            && let Poll::Ready(res) =
-                down.poll_copy(cx, &mut b, &mut a, |n| tracker.record_download(n as i64))
+            && let Poll::Ready(res) = down.poll_copy(
+                cx,
+                &mut b,
+                &mut a,
+                |n| tracker.record_download(n as i64),
+                |_, _, _, _| None,
+            )
         {
             res?;
             down_done = true;
@@ -2994,10 +3034,15 @@ mod tests {
             push_to_manager: true,
         });
         let cancel = Notify::new();
-        let (mut client, inbound) = tokio::io::duplex(32);
+        let (mut client, mut inbound) = tokio::io::duplex(32);
         let (outbound, mut server) = tokio::io::duplex(1);
-        let relay =
-            super::relay_bidirectional(inbound, outbound, b"prefix ".to_vec(), &tracker, &cancel);
+        let relay = super::relay_bidirectional(
+            super::InboundStream::Dyn(&mut inbound),
+            Box::new(outbound),
+            b"prefix ".to_vec(),
+            &tracker,
+            &cancel,
+        );
         let exchange = async {
             server.write_all(b"!").await.unwrap();
             let mut greeting = [0];
@@ -3049,7 +3094,13 @@ mod tests {
         let mut source = Records(0);
         let send = async {
             let error = std::future::poll_fn(|cx| {
-                dir.poll_copy(cx, &mut source, &mut writer, |n| bytes += n)
+                dir.poll_copy(
+                    cx,
+                    &mut source,
+                    &mut writer,
+                    |n| bytes += n,
+                    |_, _, _, _| None,
+                )
             })
             .await
             .unwrap_err();

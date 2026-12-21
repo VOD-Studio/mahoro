@@ -48,7 +48,7 @@ pub enum TcpSpliceTarget<'a> {
 }
 
 /// Type-erased async bidirectional byte stream returned by outbound adapters.
-pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {
+pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send + Any {
     fn remote_ip(&self) -> Option<IpAddr>;
     fn needs_handshake(&self) -> bool {
         false
@@ -148,6 +148,22 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncStream for T {
             .filter(|stream| !stream.pending_handshake && stream.first_write.is_none())
             .and_then(|stream| stream.stream.as_ref().tcp_splice_target())
     }
+}
+
+/// Only transparent peer metadata may be skipped. A deferred handshake or
+/// first-write callback still needs to observe the normal write path.
+pub fn shadowsocks_upload(
+    stream: &mut dyn AsyncStream,
+) -> Option<&mut mahoro_transport::shadowsocks::SsStream<BoxedStream>> {
+    let stream = stream as &mut dyn Any;
+    if stream.is::<StreamWithPeer>() {
+        let peer = stream.downcast_mut::<StreamWithPeer>()?;
+        if peer.pending_handshake || peer.first_write.is_some() {
+            return None;
+        }
+        return shadowsocks_upload(peer.stream.as_mut());
+    }
+    stream.downcast_mut()
 }
 
 /// Outbound with no network transport. RejectDrop delays its read-side EOF.

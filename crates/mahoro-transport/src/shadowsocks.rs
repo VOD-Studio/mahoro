@@ -3,7 +3,7 @@
 //! Ported from `reference/mihomo/transport/shadowsocks/{core,shadowaead}/`.
 
 use std::fmt;
-use std::io;
+use std::io::{self, IoSliceMut};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::UNIX_EPOCH;
@@ -362,17 +362,19 @@ impl AeadInstance {
         }
     }
 
+    fn seal_ring(key: &LessSafeKey, nonce: &[u8], data: &mut [u8]) -> ring::aead::Tag {
+        let nonce = RingNonce::try_assume_unique_for_key(&nonce[..12]).expect("12-byte AEAD nonce");
+        key.seal_in_place_separate_tag(nonce, Aad::empty(), data)
+            .expect("ring AEAD encrypt")
+    }
+
     #[inline]
     fn seal_into(&self, nonce: &[u8], plaintext: &[u8], out: &mut Vec<u8>) {
         match self {
             Self::Ring(key) => {
                 let start = out.len();
                 out.extend_from_slice(plaintext);
-                let ring_nonce =
-                    RingNonce::try_assume_unique_for_key(&nonce[..12]).expect("12-byte AEAD nonce");
-                let tag = key
-                    .seal_in_place_separate_tag(ring_nonce, Aad::empty(), &mut out[start..])
-                    .expect("ring AEAD encrypt");
+                let tag = Self::seal_ring(key, nonce, &mut out[start..]);
                 out.extend_from_slice(tag.as_ref());
             }
             Self::Dyn(cipher) => cipher.seal_into(nonce, plaintext, out),
@@ -915,6 +917,80 @@ impl<IO: AsyncWrite + Unpin> SsStream<IO> {
         self.flush().await
     }
 
+    /// For an established AEAD client, receive a TCP batch directly into
+    /// payload slots, leaving space for the authenticated lengths and tags.
+    /// `None` leaves both streams untouched for the ordinary copy path.
+    pub fn poll_tcp_upload(
+        &mut self,
+        cx: &mut Context<'_>,
+        src: &tokio::net::TcpStream,
+        scratch: &mut [u8],
+    ) -> Option<Poll<io::Result<usize>>> {
+        const HEADER: usize = 2 + TAG_SIZE;
+        const RECORD: usize = MAX_CHUNK_SIZE;
+        const PAYLOAD: usize = RECORD - HEADER - TAG_SIZE;
+        let (records, _) = scratch.as_chunks_mut::<RECORD>();
+        if records.is_empty()
+            || !matches!(self.format, StreamFormat::Sing)
+            || self.response_request_salt.is_some()
+            || !matches!(self.write_aead, Some(AeadInstance::Ring(_)))
+        {
+            return None;
+        }
+        match self.poll_drain(cx, 0) {
+            Poll::Ready(Ok(_)) => {}
+            pending => return Some(pending),
+        }
+        let mut slices: [_; 4] = std::array::from_fn(|_| IoSliceMut::new(&mut []));
+        let count = records.len().min(slices.len());
+        for (slice, record) in slices.iter_mut().zip(&mut *records) {
+            *slice = IoSliceMut::new(&mut record[HEADER..HEADER + PAYLOAD]);
+        }
+        let n = loop {
+            match src.poll_read_ready(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Pending => return Some(Poll::Pending),
+                Poll::Ready(Err(error)) => return Some(Poll::Ready(Err(error))),
+            }
+            match src.try_read_vectored(&mut slices[..count]) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Ok(n) if n != 0 => break n,
+                result => return Some(Poll::Ready(result)),
+            }
+        };
+        let Some(AeadInstance::Ring(key)) = &self.write_aead else {
+            unreachable!()
+        };
+        let mut remaining = n;
+        for record in records.iter_mut().take(n.div_ceil(PAYLOAD)) {
+            let size = remaining.min(PAYLOAD);
+            record[..2].copy_from_slice(&(size as u16).to_be_bytes());
+            let (header, body) = record.split_at_mut(HEADER);
+            for field in [header, &mut body[..size + TAG_SIZE]] {
+                let (data, tag) = field.split_at_mut(field.len() - TAG_SIZE);
+                let sealed = AeadInstance::seal_ring(key, &self.write_nonce, data);
+                tag.copy_from_slice(sealed.as_ref());
+                increment_nonce_le(&mut self.write_nonce);
+            }
+            remaining -= size;
+        }
+        let mut wire = &scratch[..n + n.div_ceil(PAYLOAD) * (HEADER + TAG_SIZE)];
+        while !wire.is_empty() {
+            match Pin::new(&mut self.io).poll_write(cx, wire) {
+                Poll::Ready(Ok(0)) => {
+                    return Some(Poll::Ready(Err(io::ErrorKind::WriteZero.into())));
+                }
+                Poll::Ready(Ok(sent)) => wire = &wire[sent..],
+                Poll::Ready(Err(error)) => return Some(Poll::Ready(Err(error))),
+                Poll::Pending => {
+                    self.write_buf.extend_from_slice(wire);
+                    break;
+                }
+            }
+        }
+        Some(Poll::Ready(Ok(n)))
+    }
+
     // Once a batch is accepted, Pending leaves its ciphertext queued for the next drain.
     fn poll_drain(&mut self, cx: &mut Context<'_>, accepted: usize) -> Poll<io::Result<usize>> {
         while self.write_pos < self.write_buf.len() {
@@ -1074,6 +1150,54 @@ mod tests {
             assert_eq!(back, msg);
             srv.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn vectored_tcp_upload_preserves_record_order_across_partial_writes() {
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, accepted) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let mut client = client.unwrap();
+        let (src, _) = accepted.unwrap();
+        let (send, recv) = tokio::io::duplex(997);
+        let kind = SsCipherKind::Aes256Gcm;
+        let mut sender = SsStream::new(send, kind, vec![42; 32]);
+        let mut receiver = SsStream::new(recv, kind, vec![42; 32]);
+        let data: Vec<_> = (0..140_003).map(|i| (i % 251) as u8).collect();
+        let feed = async {
+            client.write_all(&data).await.unwrap();
+            client.shutdown().await.unwrap();
+        };
+        let relay = async {
+            let mut scratch = vec![0; 4 * super::MAX_CHUNK_SIZE];
+            sender.write_all(b"prefix").await.unwrap();
+            let mut total = 0;
+            loop {
+                let n = std::future::poll_fn(|cx| {
+                    sender.poll_tcp_upload(cx, &src, &mut scratch).unwrap()
+                })
+                .await
+                .unwrap();
+                if n == 0 {
+                    break;
+                }
+                total += n;
+                scratch.fill(0);
+            }
+            assert_eq!(total, data.len());
+            sender.write_all(b"suffix").await.unwrap();
+            sender.shutdown().await.unwrap();
+        };
+        let mut received = Vec::new();
+        let (_, _, read) = tokio::join!(feed, relay, receiver.read_to_end(&mut received));
+        assert_eq!(read.unwrap(), data.len() + 12);
+        assert_eq!(&received[..6], b"prefix");
+        assert_eq!(&received[6..6 + data.len()], &data);
+        assert_eq!(&received[6 + data.len()..], b"suffix");
     }
 
     #[tokio::test]
