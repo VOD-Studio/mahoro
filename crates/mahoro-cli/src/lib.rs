@@ -557,10 +557,18 @@ fn start(settings: Settings, config: ValidatedConfig) -> Result<(), String> {
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    // Avoid one set of relay pools and an IO scheduler per SMT sibling on
+    // large x86 hosts. Keep Tokio's explicit override and smaller CPU quotas.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none()
+        && let Ok(cpus) = std::thread::available_parallelism()
+        && cpus.get() > 8
+        && std::fs::read("/sys/devices/system/cpu/smt/active").is_ok_and(|s| s == b"1\n")
+    {
+        builder.worker_threads(cpus.get().div_ceil(2).max(8));
+    }
+    builder.enable_all().build().map_err(|e| e.to_string())
 }
 
 fn run_daemon(
