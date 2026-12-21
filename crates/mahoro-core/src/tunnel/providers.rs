@@ -62,6 +62,10 @@ impl Tunnel {
         if let Some(previous) = self.previous_providers.upgrade() {
             previous.shutdown().await;
         }
+        // An empty replacement must still retire the previous generation.
+        if self.proxy_providers.is_empty() && self.rule_providers.is_empty() {
+            return;
+        }
         self.prepare_rule_provider_payloads().await;
         let local = (0..self.proxy_providers.len()).map(|index| {
             let tunnel = self.clone();
