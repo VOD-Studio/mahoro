@@ -172,20 +172,22 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.bytes]
 opt-level = 3
+# Keep protocol state machines compact; the bulk I/O and cryptographic
+# primitives they call retain the throughput profile.
 [profile.release.package.hyper]
-opt-level = 3
+opt-level = "s"
 [profile.release.package.h2]
-opt-level = 3
+opt-level = "s"
 [profile.release.package.h3]
-opt-level = 3
+opt-level = "s"
 [profile.release.package.quinn-jls]
 opt-level = 3
 [profile.release.package.quinn-proto-jls]
 opt-level = 3
 [profile.release.package.rustls]
-opt-level = 3
+opt-level = "s"
 [profile.release.package.rustls-jls]
-opt-level = 3
+opt-level = "s"
 [profile.release.package.shaped-rustls]
 opt-level = "s"
 [profile.release.package.tokio-rustls]
@@ -213,10 +215,9 @@ opt-level = 3
 [profile.release.package.memchr]
 opt-level = 3
 
-# Keep the final binary crate at opt-level = 3 so fat LTO runs the O3 pipeline
-# for hot crates while preserving optsize/minsize attributes on cold crates.
+# Favor size for daemon setup and the final cross-crate inlining pass.
 [profile.release.package.mahoro-cli]
-opt-level = 3
+opt-level = "s"
 strip = "symbols"
 
 [patch.crates-io]
