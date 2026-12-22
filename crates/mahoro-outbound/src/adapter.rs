@@ -720,6 +720,14 @@ impl DialContext {
         }
     }
 
+    #[cfg(all(test, any(native_tailscale, feature = "proto-zerotier")))]
+    pub(crate) fn via_test_proxy(&self, name: &str) -> Self {
+        self.via_proxy(&Arc::new(DialHop {
+            name: name.into(),
+            landing: Weak::<crate::outbound::RejectAdapter>::new(),
+        }))
+    }
+
     pub(crate) fn via_proxy(&self, hop: &Arc<DialHop>) -> Self {
         let mut context = self.clone();
         context.upstream_proxy = Some(hop.clone());

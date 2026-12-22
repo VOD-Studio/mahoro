@@ -349,7 +349,7 @@ mod tests {
     async fn named_proxy_pins_datagrams_and_receives_unresolved_relay_names() -> io::Result<()> {
         let ctx = context()
             .with_proxy_dialer(Arc::new(Proxy))
-            .via_proxy(&Arc::from("outer"));
+            .via_test_proxy("outer");
         let physical = dialer(&ctx, None, None, DirectIpPreference::Ipv4Only);
         let peer = "[::1]:9993".parse().unwrap();
         let udp = physical.connect_udp(peer).await?;

@@ -465,7 +465,7 @@ saj3XuR/9zPJMlvlFXiQBoPGSgL8EwV4CA==
             Arc::new(Dialer::default()),
             Arc::new(DnsResolver::new(ResolverConfig::default())),
         )
-        .via_proxy(&Arc::from("missing"));
+        .via_test_proxy("missing");
         let config = ts_control::Config {
             server_url: format!("http://{}/", control.local_addr().unwrap())
                 .parse()
@@ -539,7 +539,7 @@ saj3XuR/9zPJMlvlFXiQBoPGSgL8EwV4CA==
         // Proxied underlay routes both TCP and UDP through dialer-proxy.
         let proxy_ctx = DialContext::new(dialer, resolver)
             .with_proxy_dialer(proxy)
-            .via_proxy(&Arc::from("outer"));
+            .via_test_proxy("outer");
         let proxy_underlay =
             TailscaleUnderlay::new(&proxy_ctx, None, None, DirectIpPreference::DualStack);
         let (mut proxied_stream, _) = proxy_underlay
