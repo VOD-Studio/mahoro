@@ -7,7 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use dashmap::{DashMap, mapref::entry::Entry};
+use dashmap::{DashMap, mapref::entry::Entry, try_result::TryResult};
 use mahoro_common::buffer_pool::{PooledBuffer, UDP_RECEIVE_BUFFER_SIZE};
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::{ForwardingGeneration, Tunnel};
@@ -138,7 +138,7 @@ async fn recv_datagram(
 }
 
 struct PacketSender {
-    sender: mpsc::Sender<UdpPacket<Reply>>,
+    sender: Arc<mpsc::Sender<UdpPacket<Reply>>>,
     generation: ForwardingGeneration,
 }
 
@@ -431,26 +431,49 @@ impl UdpSessions {
         let Some(permit) = tunnel.admit_forwarding(incoming.inbound_type) else {
             return;
         };
-        tunnel.udp_dispatcher().dispatch(key, || {
+        tunnel.udp_dispatcher().dispatch_with_handoff(key, |offer| {
+            let target = incoming
+                .target
+                .routing_address()
+                .map(SocksAddr::from_socket_addr)
+                .unwrap_or(incoming.target);
+            // Embedded owners acquire a queue ticket and restore their task
+            // scope on the worker. Never bypass those cancellation boundaries.
+            if !cfg!(feature = "embed")
+                && let Some(offer) = offer
+                && let TryResult::Present(existing) = self.senders.try_get(&SessionKey {
+                    #[cfg(feature = "embed")]
+                    owner: None,
+                    dispatch: key,
+                })
+                && !permit.is_cancelled()
+                && !existing.generation.is_cancelled()
+                && tunnel.accepts_udp_target(&target)
+                && let Some(slot) = offer.reserve(&existing.sender)
+            {
+                slot.send(UdpPacket {
+                    target,
+                    payload: incoming.payload.into_owned(),
+                    resolver: tunnel.resolver().clone(),
+                    reply: incoming.reply,
+                });
+                return None;
+            }
             let senders = self.senders.clone();
             let tunnel = tunnel.clone();
             let payload = incoming.payload.into_owned();
-            crate::listener::queued(move || {
+            Some(crate::listener::queued(move || {
                 if permit.is_cancelled() {
                     return;
                 }
                 let packet = UdpPacket {
-                    target: incoming
-                        .target
-                        .routing_address()
-                        .map(SocksAddr::from_socket_addr)
-                        .unwrap_or(incoming.target),
+                    target,
                     payload,
                     resolver: tunnel.resolver().clone(),
                     reply: incoming.reply,
                 };
                 Self::admit(&senders, key, tunnel, permit, packet, lifetime, metadata);
-            })
+            }))
         });
     }
 
@@ -491,7 +514,7 @@ impl UdpSessions {
             sockets: Mutex::new(TransparentSockets::default()),
         };
         drop(entry.insert(PacketSender {
-            sender,
+            sender: Arc::new(sender),
             generation: permit.clone(),
         }));
 
@@ -515,7 +538,7 @@ impl UdpSessions {
             )
             .then(|| packet.reply.clone());
             let _ = tunnel
-                .handle_udp(
+                .handle_udp_borrowed(
                     metadata,
                     packet,
                     &mut queue.packets,
@@ -634,75 +657,74 @@ impl Drop for TransparentSockets {
 }
 
 impl WriteBack {
-    async fn send(
-        &self,
+    fn frame(reply: &Reply, origin: SocketAddr, payload: Cow<'_, [u8]>) -> io::Result<Vec<u8>> {
+        let source = SocksAddr::from_socket_addr(origin);
+        match reply {
+            Reply::Listener { format, .. } => match format {
+                UdpReplyFormat::Raw => Ok(payload.into_owned()),
+                UdpReplyFormat::Socks5 => socks5::encode_udp_packet(&source, &payload),
+                UdpReplyFormat::ShadowsocksAead { cipher, key, .. } => {
+                    encrypt_udp_packet(*cipher, key, &source, &payload)
+                }
+                UdpReplyFormat::ShadowsocksPlain { .. } => {
+                    let mut packet = Vec::with_capacity(19 + payload.len());
+                    source.encode(&mut packet)?;
+                    packet.extend_from_slice(&payload);
+                    Ok(packet)
+                }
+                UdpReplyFormat::ShadowsocksStream(cipher) => cipher.encrypt_udp(&source, &payload),
+                UdpReplyFormat::Shadowsocks2022(_) => unreachable!("roaming UDP reply"),
+            },
+            Reply::Roaming(route) => route.codec.encrypt(&source, &payload),
+            _ => Ok(payload.into_owned()),
+        }
+    }
+
+    fn send<'a>(
+        &'a self,
         reply: Reply,
         key: UdpDispatchKey,
         origin: SocketAddr,
-        payload: Vec<u8>,
-    ) -> io::Result<()> {
-        match reply {
-            Reply::Listener {
-                peer,
-                sender,
-                format,
-            } => {
-                let payload = match format {
-                    UdpReplyFormat::Raw => payload,
-                    UdpReplyFormat::Socks5 => {
-                        socks5::encode_udp_packet(&SocksAddr::from_socket_addr(origin), &payload)?
-                    }
-                    UdpReplyFormat::ShadowsocksAead { cipher, key, .. } => encrypt_udp_packet(
-                        cipher,
-                        &key,
-                        &SocksAddr::from_socket_addr(origin),
-                        &payload,
-                    )?,
-                    UdpReplyFormat::ShadowsocksPlain { .. } => {
-                        let mut packet = SocksAddr::from_socket_addr(origin).to_bytes()?;
-                        packet.extend_from_slice(&payload);
-                        packet
-                    }
-                    UdpReplyFormat::ShadowsocksStream(cipher) => {
-                        cipher.encrypt_udp(&SocksAddr::from_socket_addr(origin), &payload)?
-                    }
-                    UdpReplyFormat::Shadowsocks2022(_) => unreachable!("roaming UDP reply"),
-                };
-                sender.send(peer, payload).await
-            }
-            Reply::Roaming(route) => {
-                let packet = route
-                    .codec
-                    .encrypt(&SocksAddr::from_socket_addr(origin), &payload)?;
-                let peer = *route.peer.lock().expect("Shadowsocks 2022 reply peer");
-                route.sender.send(peer, packet).await
-            }
-            Reply::Framed { sender, can_reply } => {
-                if !can_reply {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "packetaddr has no outer reply address",
-                    ));
+        payload: Cow<'_, [u8]>,
+    ) -> impl Future<Output = io::Result<()>> + use<'a> {
+        // Framing must finish before the receive window is reused. A blocked
+        // reply keeps only the final wire packet, never a second payload copy.
+        let packet = Self::frame(&reply, origin, payload);
+        async move {
+            let payload = packet?;
+            match reply {
+                Reply::Listener { peer, sender, .. } => sender.send(peer, payload).await,
+                Reply::Roaming(route) => {
+                    let peer = *route.peer.lock().expect("Shadowsocks 2022 reply peer");
+                    route.sender.send(peer, payload).await
                 }
-                sender
-                    .send((origin, payload))
-                    .await
-                    .map_err(io::Error::other)
-            }
-            Reply::Transparent => {
-                let UdpDispatchKey::Source(peer) = key else {
-                    unreachable!("transparent UDP source")
-                };
-                self.reply_socket(peer, origin)?
-                    .send(&payload)
-                    .await
-                    .map(|_| ())
-            }
-            Reply::Tun(socket) => {
-                let UdpDispatchKey::Source(peer) = key else {
-                    unreachable!("TUN UDP source")
-                };
-                socket.send(origin, peer, payload).await
+                Reply::Framed { sender, can_reply } => {
+                    if !can_reply {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "packetaddr has no outer reply address",
+                        ));
+                    }
+                    sender
+                        .send((origin, payload))
+                        .await
+                        .map_err(io::Error::other)
+                }
+                Reply::Transparent => {
+                    let UdpDispatchKey::Source(peer) = key else {
+                        unreachable!("transparent UDP source")
+                    };
+                    self.reply_socket(peer, origin)?
+                        .send(&payload)
+                        .await
+                        .map(|_| ())
+                }
+                Reply::Tun(socket) => {
+                    let UdpDispatchKey::Source(peer) = key else {
+                        unreachable!("TUN UDP source")
+                    };
+                    socket.send(origin, peer, payload).await
+                }
             }
         }
     }

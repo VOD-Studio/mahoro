@@ -1,9 +1,11 @@
 //! Datagram routing and lifetime management for accepted UDP sessions.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::{Future, pending};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,7 +19,7 @@ use mahoro_outbound::adapter::{
 };
 pub use mahoro_transport::socks5::SocksAddr;
 use tokio::sync::{Notify, mpsc};
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, Sleep, sleep};
 
 use crate::dial_retry::DialRetry;
 use crate::stats::{ConnectionTracker, NewTrackerParams};
@@ -25,16 +27,25 @@ use crate::tunnel::Tunnel;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-async fn receive_until_idle<T>(receive: impl Future<Output = T>, activity: &Notify) -> Option<T> {
-    let idle = sleep(IDLE_TIMEOUT);
-    tokio::pin!(receive, idle);
+async fn receive_until_idle<T>(
+    receive: impl Future<Output = T>,
+    mut idle: Pin<&mut Sleep>,
+    activity: &Mutex<Instant>,
+) -> Option<T> {
+    tokio::pin!(receive);
     loop {
-        // An adapter may have already read a datagram into an in-flight response.
-        // Renew its deadline without dropping the receive.
+        // Both halves run in this task. Only reschedule the timer when it
+        // actually fires, without waking ourselves on each successful upload
+        // or cancelling an adapter's in-flight receive.
         tokio::select! {
             packet = &mut receive => return Some(packet),
-            () = activity.notified() => idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT),
-            () = &mut idle => return None,
+            () = &mut idle => {
+                let deadline = *activity.lock().expect("UDP activity") + IDLE_TIMEOUT;
+                if deadline <= Instant::now() {
+                    return None;
+                }
+                idle.as_mut().reset(deadline);
+            }
         }
     }
 }
@@ -54,6 +65,7 @@ pub struct UdpPacket<R> {
 #[derive(Default)]
 struct UdpDestinations {
     hosts: HashMap<String, IpAddr>,
+    first_ip: Option<(IpAddr, IpAddr)>,
     addresses: HashMap<IpAddr, IpAddr>,
     originals: HashMap<IpAddr, IpAddr>,
 }
@@ -71,8 +83,14 @@ impl UdpDestinations {
                     .expect("IP target")
                     .ip()
                     .to_canonical();
-                self.addresses.entry(origin).or_insert(destination);
-                self.originals.entry(destination).or_insert(origin);
+                // A single IP (on any number of ports) needs neither hash table.
+                let (first, reverse) = *self.first_ip.get_or_insert((origin, destination));
+                if origin != first {
+                    self.addresses.entry(origin).or_insert(destination);
+                }
+                if destination != reverse {
+                    self.originals.entry(destination).or_insert(origin);
+                }
             }
         }
     }
@@ -80,19 +98,24 @@ impl UdpDestinations {
     fn destination(&self, target: &SocksAddr) -> Option<SocketAddr> {
         let ip = match target {
             SocksAddr::Domain(host, _) => self.hosts.get(host),
-            _ => self
-                .addresses
-                .get(&target.to_socket_addr()?.ip().to_canonical()),
+            _ => {
+                let ip = target.to_socket_addr()?.ip().to_canonical();
+                match &self.first_ip {
+                    Some((origin, destination)) if ip == *origin => Some(destination),
+                    _ => self.addresses.get(&ip),
+                }
+            }
         }?;
         Some(SocketAddr::new(*ip, target.port()))
     }
 
     fn restore(&self, source: SocketAddr) -> SocketAddr {
         let ip = source.ip().to_canonical();
-        SocketAddr::new(
-            self.originals.get(&ip).copied().unwrap_or(ip),
-            source.port(),
-        )
+        let original = match self.first_ip {
+            Some((origin, destination)) if ip == destination => origin,
+            _ => self.originals.get(&ip).copied().unwrap_or(ip),
+        };
+        SocketAddr::new(original, source.port())
     }
 }
 
@@ -179,6 +202,28 @@ impl Tunnel {
         on_upload: fn(&R),
         write_back: impl Fn(R, SocketAddr, Vec<u8>) -> F + Send,
     ) -> io::Result<()> {
+        self.handle_udp_borrowed(
+            metadata,
+            first,
+            packets,
+            lifetime,
+            on_upload,
+            move |reply, origin, payload| write_back(reply, origin, payload.into_owned()),
+        )
+        .await
+    }
+
+    /// Frame a reply directly from a socket's receive window. Only the
+    /// returned future, not the borrowed packet, survives a pending write.
+    pub async fn handle_udp_borrowed<R: Clone + Send, F: Future<Output = io::Result<()>> + Send>(
+        &self,
+        metadata: Metadata,
+        first: UdpPacket<R>,
+        packets: &mut mpsc::Receiver<UdpPacket<R>>,
+        lifetime: UdpSessionLifetime,
+        on_upload: fn(&R),
+        write_back: impl Fn(R, SocketAddr, Cow<'_, [u8]>) -> F + Send,
+    ) -> io::Result<()> {
         self.forward_inbound(
             metadata.inbound_type,
             self.trace_flow(
@@ -196,7 +241,7 @@ impl Tunnel {
         packets: &mut mpsc::Receiver<UdpPacket<R>>,
         lifetime: UdpSessionLifetime,
         on_upload: fn(&R),
-        write_back: impl Fn(R, SocketAddr, Vec<u8>) -> F + Send,
+        write_back: impl Fn(R, SocketAddr, Cow<'_, [u8]>) -> F + Send,
     ) -> io::Result<()> {
         self.stats()
             .with_trace(metadata, |metadata, id, guard| {
@@ -215,7 +260,7 @@ impl Tunnel {
         packets: &mut mpsc::Receiver<UdpPacket<R>>,
         lifetime: UdpSessionLifetime,
         on_upload: fn(&R),
-        write_back: impl Fn(R, SocketAddr, Vec<u8>) -> F + Send,
+        write_back: impl Fn(R, SocketAddr, Cow<'_, [u8]>) -> F + Send,
         trace_id: Option<uuid::Uuid>,
         trace_guard: Option<FlowTraceGuard>,
     ) -> io::Result<()> {
@@ -375,9 +420,9 @@ impl Tunnel {
         let socket = outbound.socket;
         let mut mappings = UdpDestinations::default();
         mappings.remember(&first.target, destination);
-        let destinations = Mutex::new(mappings);
-        let activity = Notify::new();
-        let reply = Mutex::new(first.reply.clone());
+        let route = Mutex::new((mappings, first.reply.clone()));
+        let activity = Mutex::new(Instant::now());
+        let raw = socket.raw_datagram();
         let trace_ref = trace_guard.as_ref().map(FlowTraceGuard::trace);
         let upload = async {
             let mut buffered = std::iter::once(first).chain(buffered);
@@ -389,11 +434,11 @@ impl Tunnel {
                     break;
                 };
                 // A reused session sends replies through the last processed ingress.
-                *reply.lock().expect("UDP reply target") = packet.reply.clone();
-                let cached = destinations
-                    .lock()
-                    .expect("UDP destination map")
-                    .destination(&packet.target);
+                let cached = {
+                    let mut route = route.lock().expect("UDP route");
+                    route.1 = packet.reply.clone();
+                    route.0.destination(&packet.target)
+                };
                 let addr = if let Some(cached) = cached {
                     cached
                 } else {
@@ -409,16 +454,21 @@ impl Tunnel {
                     else {
                         continue;
                     };
-                    destinations
+                    route
                         .lock()
-                        .expect("UDP destination map")
+                        .expect("UDP route")
+                        .0
                         .remember(&packet.target, addr);
                     addr
                 };
-                if let Ok(size) = socket.send_to(&packet.payload, addr).await {
+                let sent = match raw {
+                    Some(raw) => raw.send_to(&packet.payload, addr).await,
+                    None => socket.send_to(&packet.payload, addr).await,
+                };
+                if let Ok(size) = sent {
                     on_upload(&packet.reply);
                     tracker.0.record_upload(size as i64);
-                    activity.notify_one();
+                    *activity.lock().expect("UDP activity") = Instant::now();
                 }
             }
             if matches!(lifetime, UdpSessionLifetime::IdleTimeout) {
@@ -429,27 +479,16 @@ impl Tunnel {
         let idle_expired = std::sync::atomic::AtomicBool::new(false);
         let download = async {
             let mut buffer = None;
+            let idle = sleep(IDLE_TIMEOUT);
+            tokio::pin!(idle);
             let mut first_reply_recorded = trace_ref.is_none();
-            loop {
-                let receive = async {
-                    if let Some(read) = socket.recv_owned() {
-                        return read.await;
-                    }
-                    let buffer =
-                        buffer.get_or_insert_with(|| PooledBuffer::new(socket.recv_buffer_size()));
-                    let (size, from) = socket.recv_from(buffer).await?;
-                    Ok((buffer[..size].to_vec(), from))
+            let route = &route;
+            let tracker = &tracker;
+            let mut prepare = move |from, payload: Cow<'_, [u8]>| {
+                let (source, reply) = {
+                    let route = route.lock().expect("UDP route");
+                    (route.0.restore(from), route.1.clone())
                 };
-                let Some(packet) = receive_until_idle(receive, &activity).await else {
-                    notes::finish("idle-timeout");
-                    idle_expired.store(true, std::sync::atomic::Ordering::Release);
-                    return Ok(());
-                };
-                let (payload, from) = packet?;
-                let source = destinations
-                    .lock()
-                    .expect("UDP destination map")
-                    .restore(from);
                 tracker.0.record_download(payload.len() as i64);
                 if !first_reply_recorded
                     && !payload.is_empty()
@@ -460,8 +499,32 @@ impl Tunnel {
                         bytes: payload.len(),
                     });
                 }
-                let reply = reply.lock().expect("UDP reply target").clone();
-                write_back(reply, source, payload).await?;
+                write_back(reply, source, payload)
+            };
+            loop {
+                let receive = async {
+                    if let Some(raw) = raw {
+                        return raw
+                            .recv_with(|peer, data| prepare(peer, Cow::Borrowed(data)))
+                            .await;
+                    }
+                    if let Some(read) = socket.recv_owned() {
+                        let (payload, from) = read.await?;
+                        return Ok(prepare(from, Cow::Owned(payload)));
+                    }
+                    let buffer =
+                        buffer.get_or_insert_with(|| PooledBuffer::new(socket.recv_buffer_size()));
+                    let (size, from) = socket.recv_from(buffer).await?;
+                    Ok(prepare(from, Cow::Borrowed(&buffer[..size])))
+                };
+                let Some(packet) = receive_until_idle(receive, idle.as_mut(), &activity).await
+                else {
+                    notes::finish("idle-timeout");
+                    idle_expired.store(true, std::sync::atomic::Ordering::Release);
+                    return Ok(());
+                };
+                packet?.await?;
+                *activity.lock().expect("UDP activity") = Instant::now();
             }
         };
         let result = tokio::select! {
@@ -560,15 +623,16 @@ mod tests {
 
     #[tokio::test]
     async fn upload_renews_a_pending_datagram_read() {
-        let activity = Notify::new();
+        let activity = Mutex::new(Instant::now());
         let (send, response) = oneshot::channel();
         let packet = (7, SocketAddr::from(([127, 0, 0, 1], 53)));
         let receive = async { response.await.map_err(io::Error::other) };
-        let mut read = std::pin::pin!(receive_until_idle(receive, &activity));
+        let mut idle = std::pin::pin!(tokio::time::sleep_until(Instant::now() - IDLE_TIMEOUT));
+        let mut read = std::pin::pin!(receive_until_idle(receive, idle.as_mut(), &activity));
 
         poll_fn(|cx| {
             assert!(read.as_mut().poll(cx).is_pending());
-            activity.notify_one();
+            *activity.lock().unwrap() = Instant::now();
             assert!(read.as_mut().poll(cx).is_pending());
             Poll::Ready(())
         })

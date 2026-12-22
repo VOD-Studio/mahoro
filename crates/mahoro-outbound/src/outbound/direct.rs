@@ -18,7 +18,7 @@ use tokio::net::UdpSocket;
 use super::resolve_target_addrs;
 use crate::adapter::{
     BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
-    DirectIpPreference, OwnedDatagram, ProxyAdapter, ProxyType, TrackedDatagram,
+    DirectIpPreference, OwnedDatagram, ProxyAdapter, ProxyType, RawDatagram, TrackedDatagram,
     resolve_direct_udp_target, with_pending_handshake, with_remote_ip,
 };
 
@@ -143,21 +143,63 @@ pub(super) struct DirectDatagram {
     pub(super) dual_stack: bool,
 }
 
-impl DatagramSocket for DirectDatagram {
-    fn recv_owned(&self) -> Option<BoxFuture<'_, io::Result<OwnedDatagram>>> {
-        thread_local! {
-            static SCRATCH: std::cell::RefCell<Vec<u8>> =
-                std::cell::RefCell::new(vec![0; UDP_RECEIVE_BUFFER_SIZE]);
+impl DirectDatagram {
+    fn raw(&self) -> RawDatagram<'_> {
+        RawDatagram {
+            socket: &self.socket,
+            dual_stack: self.dual_stack,
         }
-        Some(Box::pin(std::future::poll_fn(|cx| {
-            // Never hold the scratch borrow across Pending or expose a prior
-            // datagram's tail. The task can resume on another worker.
-            SCRATCH.with_borrow_mut(|storage| {
-                let mut buf = ReadBuf::new(storage);
-                let peer = std::task::ready!(self.socket.poll_recv_from(cx, &mut buf))?;
-                Poll::Ready(Ok((buf.filled().to_vec(), canonical_socket_address(peer))))
+    }
+}
+
+impl RawDatagram<'_> {
+    /// Finish framing a received packet while the initialized portion of the
+    /// worker scratch is still available. Only the returned value may escape.
+    pub async fn recv_with<T>(self, consume: impl FnOnce(SocketAddr, &[u8]) -> T) -> io::Result<T> {
+        thread_local! {
+            static SCRATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+        }
+        let mut consume = Some(consume);
+        std::future::poll_fn(|cx| {
+            // Return scratch before Pending (the task may migrate), and don't
+            // hold a TLS borrow while running a potentially reentrant consumer.
+            SCRATCH.with(|slot| {
+                let mut storage = slot.take();
+                if storage.is_empty() {
+                    storage = vec![0; UDP_RECEIVE_BUFFER_SIZE];
+                }
+                let mut buf = ReadBuf::new(&mut storage);
+                let result = self.socket.poll_recv_from(cx, &mut buf).map_ok(|peer| {
+                    let consume = consume.take().expect("completed UDP receive");
+                    consume(canonical_socket_address(peer), buf.filled())
+                });
+                slot.set(storage);
+                result
             })
-        })))
+        })
+        .await
+    }
+
+    pub async fn send_to(self, payload: &[u8], target: SocketAddr) -> io::Result<usize> {
+        let target = match target {
+            SocketAddr::V4(addr) if self.dual_stack => {
+                SocketAddrV6::new(addr.ip().to_ipv6_mapped(), addr.port(), 0, 0).into()
+            }
+            _ => target,
+        };
+        self.socket.send_to(payload, target).await
+    }
+}
+
+impl DatagramSocket for DirectDatagram {
+    fn raw_datagram(&self) -> Option<RawDatagram<'_>> {
+        Some(self.raw())
+    }
+
+    fn recv_owned(&self) -> Option<BoxFuture<'_, io::Result<OwnedDatagram>>> {
+        Some(Box::pin(
+            self.raw().recv_with(|peer, data| (data.to_vec(), peer)),
+        ))
     }
 
     fn recv_buffer_size(&self) -> usize {
@@ -169,13 +211,7 @@ impl DatagramSocket for DirectDatagram {
         payload: &'a [u8],
         target: SocketAddr,
     ) -> BoxFuture<'a, io::Result<usize>> {
-        let target = match target {
-            SocketAddr::V4(addr) if self.dual_stack => {
-                SocketAddrV6::new(addr.ip().to_ipv6_mapped(), addr.port(), 0, 0).into()
-            }
-            _ => target,
-        };
-        Box::pin(async move { self.socket.send_to(payload, target).await })
+        Box::pin(self.raw().send_to(payload, target))
     }
 
     fn recv_from<'a>(

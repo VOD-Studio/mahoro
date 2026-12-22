@@ -901,8 +901,21 @@ impl TrackedStream {
 /// A received packet's payload and source address.
 pub type OwnedDatagram = (Vec<u8>, SocketAddr);
 
+/// Borrowed datagram I/O for an unframed socket. The adapter retains ownership
+/// of the socket and its loopback registration for the whole session.
+#[derive(Clone, Copy)]
+pub struct RawDatagram<'a> {
+    pub(crate) socket: &'a tokio::net::UdpSocket,
+    pub(crate) dual_stack: bool,
+}
+
 /// An outbound packet connection serving multiple destinations.
 pub trait DatagramSocket: Send + Sync {
+    /// Only bare UDP sockets can use this path. Wrappers keep their own
+    /// framing, accounting and cancellation in `send_to` and `recv_from`.
+    fn raw_datagram(&self) -> Option<RawDatagram<'_>> {
+        None
+    }
     /// Resolves destinations through this socket's outbound-specific resolver, when configured.
     fn resolve_target<'a>(
         &'a self,
