@@ -60,14 +60,14 @@ struct InFlight {
     shared: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Entry {
-    response: WireAnswer,
+    response: Arc<WireAnswer>,
     expires: Instant,
 }
 
 impl Entry {
-    fn new(query: &Query, answer: &WireAnswer, round_expiration: bool) -> Option<Self> {
+    fn new(query: &Query, answer: &Arc<WireAnswer>, round_expiration: bool) -> Option<Self> {
         let response = &answer.message;
         if response.metadata.truncation
             || response.signature.is_some()
@@ -90,9 +90,15 @@ impl Entry {
         if ttl == 0 {
             return None;
         }
-        let mut response = answer.clone();
-        // The DNS service adds an OPT record for the current client when needed.
-        response.message.edns = None;
+        // Share the singleflight result unless we need to strip client-specific
+        // OPT data. The DNS service adds its own OPT for the current client.
+        let response = if response.edns.is_some() {
+            let mut copy = (**answer).clone();
+            copy.message.edns = None;
+            Arc::new(copy)
+        } else {
+            Arc::clone(answer)
+        };
         let mut expires = Instant::now() + Duration::from_secs(u64::from(ttl));
         if round_expiration {
             // The reference ARC stores Unix-second deadlines.
@@ -104,8 +110,8 @@ impl Entry {
         Some(Self { response, expires })
     }
 
-    fn answer(&self, now: Instant) -> (WireAnswer, bool) {
-        let mut answer = self.response.clone();
+    fn answer(self, now: Instant) -> WireAnswer {
+        let mut answer = Arc::unwrap_or_clone(self.response);
         let response = &mut answer.message;
         let stale = now >= self.expires;
         let remaining = self.expires.saturating_duration_since(now).as_secs() as u32;
@@ -122,16 +128,23 @@ impl Entry {
                 age_section(records, remaining);
             }
         }
-        (answer, stale)
+        answer
     }
 }
 
+fn section_elapsed(records: &[Record], remaining: u32) -> u32 {
+    records
+        .iter()
+        .map(|record| record.ttl)
+        .min()
+        .unwrap_or(0)
+        .saturating_sub(remaining)
+}
+
 fn age_section(records: &mut [Record], remaining: u32) {
-    if let Some(min_ttl) = records.iter().map(|record| record.ttl).min() {
-        let elapsed = min_ttl.saturating_sub(remaining);
-        for record in records {
-            record.ttl = record.ttl.saturating_sub(elapsed).max(1);
-        }
+    let elapsed = section_elapsed(records, remaining);
+    for record in records {
+        record.ttl = record.ttl.saturating_sub(elapsed).max(1);
     }
 }
 
@@ -149,7 +162,7 @@ impl Entries {
         }
     }
 
-    fn put(&mut self, query: Query, response: &WireAnswer) {
+    fn put(&mut self, query: Query, response: &Arc<WireAnswer>) {
         if let Some(entry) = Entry::new(&query, response, matches!(self, Self::Arc(_))) {
             match self {
                 Self::Lru(cache) => {
@@ -282,6 +295,37 @@ impl WireCache {
         state.forwarding.clear();
     }
 
+    /// Probe without waiting behind a cache fill or promoting a deferred
+    /// request twice. ARC history lookups can evict entries even on a miss,
+    /// so leave those and all stale refreshes to the normal exchange.
+    pub(crate) fn try_udp_hit(
+        &self,
+        query: &Query,
+        accepts: impl FnOnce(&Message) -> bool,
+    ) -> Option<(Arc<WireAnswer>, u32)> {
+        let mut state = self.0.try_lock().ok()?;
+        let Entries::Lru(cache) = &mut state.entries else {
+            return None;
+        };
+        let hot = cache.peek_mru().filter(|(key, _)| *key == query);
+        let entry = match hot {
+            Some((_, entry)) => entry,
+            None => cache.peek(query)?,
+        };
+        let now = Instant::now();
+        if now >= entry.expires || !accepts(&entry.response.message) {
+            return None;
+        }
+        let remaining = (entry.expires - now).as_secs() as u32;
+        let answer = Arc::clone(&entry.response);
+        if hot.is_none() {
+            cache.promote(query);
+        }
+        drop(state);
+        let elapsed = section_elapsed(&answer.message.answers, remaining);
+        Some((answer, elapsed))
+    }
+
     /// Return the response and whether it came from cache. Expired responses
     /// are available immediately while a single background request refreshes them.
     pub async fn exchange<F>(
@@ -349,7 +393,9 @@ impl WireCache {
                 if let Some(entry) = state.entries.get(query)
                     && now < entry.expires
                 {
-                    return Ok((entry.answer(now).0, true));
+                    let entry = entry.clone();
+                    drop(state);
+                    return Ok((entry.answer(now), true));
                 }
                 if crate::resolver::request::isolated() {
                     ScopedQuery::Isolated(Box::pin(prepare().0))
@@ -392,20 +438,19 @@ impl WireCache {
                     .map_err(DnsError::Shared),
             };
         }
-        let (answer, mut pending) = {
+        let (stale, mut pending) = {
             let mut state = self.0.lock().expect("DNS cache lock");
             // Under critical pressure a stale hit becomes a normal foreground
             // miss. Do not serve stale answers forever with refresh disabled.
             let pause_background = state.pause_background;
             let now = Instant::now();
-            let answer = match state
-                .entries
-                .get(query)
-                .filter(|entry| !pause_background || now < entry.expires)
-                .map(|entry| entry.answer(now))
-            {
-                Some((answer, false)) => return Ok((answer, true)),
-                stale => stale.map(|(answer, _)| answer),
+            let stale = match state.entries.get(query).cloned() {
+                Some(entry) if now < entry.expires => {
+                    drop(state);
+                    return Ok((entry.answer(now), true));
+                }
+                Some(entry) if !pause_background => Some((entry, now)),
+                _ => None,
             };
             // A dropped upstream task closes its channel without publishing a result.
             // A later request must start a new one, even when refreshing a stale answer.
@@ -448,10 +493,10 @@ impl WireCache {
                 );
                 pending
             };
-            (answer, pending)
+            (stale, pending)
         };
-        if let Some(answer) = answer {
-            return Ok((answer, true));
+        if let Some((entry, now)) = stale {
+            return Ok((entry.answer(now), true));
         }
         let response = pending
             .wait_for(Option::is_some)
@@ -460,8 +505,7 @@ impl WireCache {
             .as_ref()
             .expect("DNS query finished")
             .clone();
-        // Once the watch channel is released, the last waiter can take the wire
-        // answer rather than deep-copying every DNS record.
+        // The last waiter can take the original if the cache didn't retain it.
         drop(pending);
         response
             .map(|answer| (Arc::unwrap_or_clone(answer), false))
@@ -607,6 +651,7 @@ mod tests {
             assert_eq!(cache.cap().get(), 4096);
             cache.get_mut(&key).unwrap().expires = Instant::now();
         }
+        assert!(first.try_udp_hit(&key, |_| true).is_none());
         let (release, wait) = oneshot::channel();
         let (stale, hit) = first
             .exchange(&key, || async {

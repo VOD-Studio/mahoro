@@ -174,7 +174,7 @@ pub(super) enum ServiceTarget {
     Alias(String),
 }
 
-pub(super) fn lowercase(domain: &str) -> Cow<'_, str> {
+pub(crate) fn lowercase(domain: &str) -> Cow<'_, str> {
     if domain.bytes().any(|b| b.is_ascii_uppercase()) {
         Cow::Owned(domain.to_ascii_lowercase())
     } else {

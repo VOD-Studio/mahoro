@@ -72,6 +72,10 @@ enum PolicyBlock {
 }
 
 impl DnsPolicy {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
     pub fn add_domain(
         &mut self,
         pattern: &str,

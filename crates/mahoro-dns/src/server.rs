@@ -190,7 +190,7 @@ fn prepare_udp(
 fn answer_udp_hosts(
     resolver: &DnsResolver,
     wire: &mut Vec<u8>,
-) -> Option<ControlFlow<(), ServiceQuery>> {
+) -> Option<ControlFlow<(), (Message, ServiceQuery)>> {
     let [
         _,
         _,
@@ -245,24 +245,49 @@ fn answer_udp_hosts(
         (RecordType::AAAA, 16)
     };
     let mut header = [0xc0, 12, 0, kind, 0, 1, 0, 0, 0, 0, 0, size];
-    header[6..10].copy_from_slice(&HOSTS_TTL.to_be_bytes());
     // Hickory temporarily emits the full owner name before compressing it.
     // Fall back if even that transient write might hit the 512-byte limit.
     let capacity =
         512usize.saturating_sub(wire.len() + labels.len()) / (header.len() + usize::from(size));
-    let result = resolver.emit_udp_hosts(domain, qtype, capacity, |ip| {
+    let mut emit = |wire: &mut Vec<u8>, ip, ttl: u32| {
         wire[7] += 1; // ANCOUNT is bounded by the datagram size.
+        header[6..10].copy_from_slice(&ttl.to_be_bytes());
         wire.extend_from_slice(&header);
         match ip {
             IpAddr::V4(v4) => wire.extend_from_slice(&v4.octets()),
             IpAddr::V6(v6) => wire.extend_from_slice(&v6.octets()),
         }
-    })?;
-    if result.is_break() {
-        wire[2] |= 0x84; // QR, AA; preserve RD.
+    };
+    if resolver
+        .emit_udp_hosts(domain, qtype, capacity, |ip| emit(wire, ip, HOSTS_TTL))?
+        .is_break()
+    {
         wire[3] = 0x80; // RA
+    } else {
+        // The packet shape above excludes OPT, signatures and extra questions.
+        // Decode the cache key once; materialize a Message only for a miss.
+        let question = Query::from_bytes(&wire[12..]).ok()?;
+        match resolver.udp_after_hosts(domain, &question, capacity) {
+            Break((answer, elapsed)) => {
+                let response = &answer.message;
+                wire[3] = (u8::from(response.recursion_available) << 7)
+                    | (u8::from(response.authentic_data) << 5)
+                    | (u8::from(response.checking_disabled) << 4);
+                for record in &response.answers {
+                    let ip = record.data.ip_addr().expect("validated address record");
+                    emit(wire, ip, record.ttl.saturating_sub(elapsed).max(1));
+                }
+            }
+            Continue(pending) => {
+                let mut query = Message::new(0, MessageType::Query, OpCode::Query);
+                query.metadata = Header::from_bytes(wire).ok()?.metadata;
+                query.add_query(question);
+                return Some(Continue((query, pending)));
+            }
+        }
     }
-    Some(result)
+    wire[2] |= 0x84; // QR, AA; preserve RD.
+    Some(Break(()))
 }
 
 fn prepare_answer(
@@ -473,6 +498,108 @@ mod tests {
         };
         add_edns(&query, &mut response);
         encode(&response, Some(query.max_payload())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn udp_cache_reuses_the_question_and_ages_each_address_without_replaying_opt() {
+        use crate::resolver::NameServer;
+        use hickory_proto::rr::{RData, Record};
+
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = NameServer::parse(&upstream.local_addr().unwrap().to_string()).unwrap();
+        let resolver = DnsResolver::new(ResolverConfig {
+            mode: DnsMode::Mapping,
+            nameservers: vec![server],
+            use_hosts: false,
+            ipv6: true,
+            ..Default::default()
+        });
+        let name = "MiXeD.test";
+        for (kind, ips) in [
+            (RecordType::A, ["192.0.2.1", "192.0.2.2"]),
+            (RecordType::AAAA, ["2001:db8::1", "2001:db8::2"]),
+        ] {
+            let mut request = Message::from_bytes(&query(name, kind)).unwrap();
+            let question = request.queries[0].clone();
+            let mut response = Message::response(request.id, OpCode::Query);
+            response.metadata.authentic_data = true;
+            response.metadata.recursion_available = true;
+            response.add_query(question.clone());
+            if kind == RecordType::A {
+                response.set_edns(Edns::new());
+            }
+            for (ip, ttl) in ips.into_iter().zip([120, 155]) {
+                let data = match ip.parse().unwrap() {
+                    IpAddr::V4(ip) => RData::A(ip.into()),
+                    IpAddr::V6(ip) => RData::AAAA(ip.into()),
+                };
+                response.add_answer(Record::from_rdata(question.name().clone(), ttl, data));
+            }
+            let reply = async {
+                let mut buf = [0; 512];
+                let (_, peer) = upstream.recv_from(&mut buf).await.unwrap();
+                upstream
+                    .send_to(&response.to_bytes().unwrap(), peer)
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = timeout(DEFAULT_DNS_TIMEOUT, async {
+                tokio::join!(resolver.exchange_upstream(&request), reply)
+            })
+            .await
+            .unwrap();
+            result.unwrap();
+            request.metadata.id = 0xabcd;
+            request.metadata.recursion_desired = kind == RecordType::AAAA;
+            let mut wire = request.to_bytes().unwrap();
+            assert!(matches!(prepare_udp(&resolver, &mut wire), Some(Break(()))));
+            let hit = Message::from_bytes(&wire).unwrap();
+            let ttl = hit.answers[0].ttl;
+            assert!((1..=120).contains(&ttl));
+            response.metadata.id = request.id;
+            response.metadata.recursion_desired = request.recursion_desired;
+            response.metadata.authoritative = true;
+            response.edns = None;
+            response.answers[0].ttl = ttl;
+            response.answers[1].ttl = ttl + 35;
+            assert_eq!(wire, response.to_bytes().unwrap());
+            for ip in ips {
+                assert_eq!(
+                    resolver.mapped_host(ip.parse().unwrap()).as_deref(),
+                    Some(name)
+                );
+            }
+
+            #[cfg(feature = "embed")]
+            {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+
+                let calls = Arc::new(AtomicUsize::new(0));
+                let observed = calls.clone();
+                resolver.set_query_observer(Some(Arc::new(move |record| {
+                    assert!(record.cached);
+                    assert_eq!(record.message.unwrap().id, 0xabcd);
+                    observed.fetch_add(1, Ordering::Relaxed);
+                })));
+                let mut wire = request.to_bytes().unwrap();
+                let Some(Continue((question, pending))) = prepare_udp(&resolver, &mut wire) else {
+                    panic!("observed hits require the full service")
+                };
+                answer_query(&resolver, &question, pending).await;
+                assert_eq!(calls.load(Ordering::Relaxed), 1);
+                resolver.set_query_observer(None);
+            }
+
+            // The owner retains its original spelling even when a later
+            // question hits the same case-insensitive cache key.
+            let mut changed = query("mixed.test", kind);
+            let Some(Continue((question, pending))) = prepare_udp(&resolver, &mut changed) else {
+                panic!("different owner case needs the full encoder")
+            };
+            let answer = answer_query(&resolver, &question, pending).await;
+            assert_eq!(answer.queries[0].name().to_ascii(), "mixed.test.");
+            assert_eq!(answer.answers[0].name.to_ascii(), "MiXeD.test.");
+        }
     }
 
     #[test]

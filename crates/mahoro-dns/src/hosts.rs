@@ -166,10 +166,8 @@ impl HostsTable {
         if self.use_system_hosts
             && let Ok(mut cache) = self.system_hosts.lock()
         {
-            let ips = cache.lookup_host(normalized);
-            if !ips.is_empty() {
-                return Some(ips.into_iter().map(HostValue::Ip).collect());
-            }
+            let ips = cache.lookup_host(normalized)?;
+            return Some(ips.iter().copied().map(HostValue::Ip).collect());
         }
         None
     }
@@ -278,10 +276,11 @@ impl SystemHostsCache {
         self.expires_at = Some(now + SYSTEM_HOSTS_MAX_AGE);
     }
 
-    fn lookup_host(&mut self, host: &str) -> Vec<IpAddr> {
+    fn lookup_host(&mut self, host: &str) -> Option<&[IpAddr]> {
         self.refresh();
-        let key = abs_domain_name(&host.to_ascii_lowercase());
-        self.by_name.get(&key).cloned().unwrap_or_default()
+        self.by_name
+            .get(crate::resolver::lowercase(host).as_ref())
+            .map(Vec::as_slice)
     }
 
     fn lookup_addr(&mut self, ip: IpAddr) -> Vec<String> {
@@ -327,7 +326,13 @@ fn parse_hosts_file(path: &Path) -> (HashMap<String, Vec<IpAddr>>, HashMap<IpAdd
 
         for host in fields {
             let abs = abs_domain_name(host);
-            let key = abs_domain_name(&host.to_ascii_lowercase());
+            // Lookups already strip trailing dots. Store dotted names without
+            // the absolute suffix, but keep "host." distinct from bare "host".
+            let key = abs
+                .strip_suffix('.')
+                .filter(|name| name.contains('.'))
+                .unwrap_or(&abs)
+                .to_ascii_lowercase();
             by_addr.entry(ip).or_default().push(abs);
             let addrs = by_name.entry(key).or_default();
             if !addrs.contains(&ip) {
@@ -367,7 +372,7 @@ mod tests {
         ));
         std::fs::write(
             &tmp,
-            "# comment\n127.0.0.1 localhost local.dev\n::1 localhost ip6.dev # inline comment\n",
+            "# comment\n127.0.0.1 localhost local.dev fqdn.test. single.\n::1 localhost ip6.dev # inline comment\n",
         )
         .unwrap();
 
@@ -396,6 +401,8 @@ mod tests {
             table.lookup("LOCAL.DEV"),
             Some(vec![HostValue::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST))])
         );
+        assert_eq!(table.lookup("FQDN.test."), table.lookup("local.dev"));
+        assert_eq!(table.lookup("single"), None);
         assert!(
             table
                 .lookup_addr(IpAddr::V4(Ipv4Addr::LOCALHOST))

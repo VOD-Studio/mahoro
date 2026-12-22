@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::Arc;
 
-use hickory_proto::op::{Message, ResponseCode};
+use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::svcb::SvcParamValue;
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, rdata::CNAME};
 use hickory_proto::serialize::binary::BinEncodable;
@@ -18,16 +18,17 @@ use super::DnsResolver;
 use super::observation::{self, QueryTrace};
 use super::types::{
     DEFAULT_DNS_TIMEOUT, DnsError, Exchange, HOSTS_TTL, IpFamily, MAX_ALIAS_DEPTH,
-    MAX_CACHE_TTL_SECS, MIN_CACHE_TTL_SECS, QueryInitiator, ResolveResult, ServiceQuery,
-    ServiceTarget, add_ip_answer, build_ip_response, build_query_message, current_query_initiator,
-    dns_hosts, extract_ips_and_ttl, lowercase, sanitized_answer_source, sanitized_dns_error,
-    trace_qtype_label, upstream_mappable, with_query_initiator,
+    MAX_CACHE_TTL_SECS, MIN_CACHE_TTL_SECS, NameServerProtocol, QueryInitiator, ResolveResult,
+    ServiceQuery, ServiceTarget, add_ip_answer, build_ip_response, build_query_message,
+    current_query_initiator, dns_hosts, extract_ips_and_ttl, lowercase, sanitized_answer_source,
+    sanitized_dns_error, trace_qtype_label, upstream_mappable, with_query_initiator,
 };
 use super::upstream::{
     Comparison, UpstreamRace, Upstreams, resolve_bootstrap_addrs, synthetic_response,
 };
 use crate::hosts::HostValue;
 use crate::policy::ResponseAction;
+use crate::wire_cache::WireAnswer;
 
 impl DnsResolver {
     /// Chooses one bootstrap address, preferring IPv4 when both families are available.
@@ -291,7 +292,7 @@ impl DnsResolver {
         qtype: RecordType,
         capacity: usize,
         mut emit: impl FnMut(IpAddr),
-    ) -> Option<ControlFlow<(), ServiceQuery>> {
+    ) -> Option<ControlFlow<()>> {
         #[cfg(feature = "embed")]
         if self.bootstrap.observer.snapshot().is_some() {
             return None;
@@ -310,14 +311,57 @@ impl DnsResolver {
             if let Some(result) = self.config.hosts.with_configured(domain, &mut answer) {
                 return result;
             }
-            if let Some(hosts) = self.config.hosts.lookup_system(&lowercase(domain)) {
+            if let Some(hosts) = self.config.hosts.lookup_system(domain) {
                 return answer(&hosts);
             }
         }
-        Some(Continue(ServiceQuery {
+        Some(Continue(()))
+    }
+
+    /// Only after the UDP Hosts/observer check. Any live rule, synthetic
+    /// server or FakeIP decision must still precede an upstream cache hit.
+    pub(crate) fn udp_after_hosts(
+        &self,
+        domain: &str,
+        question: &Query,
+        capacity: usize,
+    ) -> ControlFlow<(Arc<WireAnswer>, u32), ServiceQuery> {
+        let qtype = question.query_type();
+        let primary = self.primary();
+        if self.response_rules.is_empty()
+            && self.config.mode != DnsMode::FakeIp
+            && (qtype != RecordType::AAAA || self.ipv6_enabled())
+            && self.config.policy.is_empty()
+            && self.config.fallback.nameservers.is_empty()
+            && !primary
+                .servers
+                .iter()
+                .any(|s| matches!(s.protocol, NameServerProtocol::Rcode(_)))
+            && let Some((answer, elapsed)) = primary.cache.try_udp_hit(question, |message| {
+                message.metadata.message_type == MessageType::Response
+                    && message.metadata.op_code == OpCode::Query
+                    && message.metadata.response_code == ResponseCode::NoError
+                    && message.authorities.is_empty()
+                    && message.additionals.is_empty()
+                    && !message.answers.is_empty()
+                    && message.answers.len() <= capacity
+                    && message.answers.iter().all(|record| {
+                        record.dns_class == DNSClass::IN
+                            && record.name.eq_case(question.name())
+                            && matches!(
+                                (qtype, &record.data),
+                                (RecordType::A, RData::A(_)) | (RecordType::AAAA, RData::AAAA(_))
+                            )
+                    })
+            })
+        {
+            self.remember_upstream(domain, &answer.message);
+            return Break((answer, elapsed));
+        }
+        Continue(ServiceQuery {
             state: Exchange::default(),
             target: ServiceTarget::Original(domain.to_owned()),
-        }))
+        })
     }
 
     fn host_addresses<'a>(
@@ -544,19 +588,19 @@ impl DnsResolver {
                 RecordType::A | RecordType::AAAA | RecordType::CNAME
             )
         {
-            let ips = response
-                .answers
-                .iter()
-                .filter_map(|record| match record.data {
-                    RData::A(addr) => Some(IpAddr::V4(addr.0)),
-                    RData::AAAA(addr) => Some(IpAddr::V6(addr.0)),
-                    _ => None,
-                });
-            self.remember_host(domain, ips.filter(|addr| upstream_mappable(*addr)));
+            self.remember_upstream(domain, &response);
         }
         response.metadata.recursion_desired = req.metadata.recursion_desired;
         response.metadata.authoritative = true;
         Ok(response)
+    }
+
+    fn remember_upstream(&self, domain: &str, response: &Message) {
+        let ips = response
+            .answers
+            .iter()
+            .filter_map(|record| record.data.ip_addr());
+        self.remember_host(domain, ips.filter(|addr| upstream_mappable(*addr)));
     }
 
     /// Forwards a DNS control-plane query to the configured resolver, bypassing FakeIP.
