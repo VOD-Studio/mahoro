@@ -14,12 +14,12 @@ workspace = true
 [features]
 mitm = ["mahoro-core/mitm"]
 mitm-script = ["mitm", "mahoro-core/mitm-script"]
-embed = ["mahoro-core/embed"]
-android-cmfa = []
+# Hosts may install a log facade or add middleware to the controller router.
+embed = ["mahoro-core/embed", "axum/default"]
+android-cmfa = ["axum/default"]
 
 [dependencies]
-
-axum = { version = "0.8", features = ["ws"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "tracing", "ws"] }
 base64.workspace = true
 futures-util = "0.3"
 hickory-proto.workspace = true
