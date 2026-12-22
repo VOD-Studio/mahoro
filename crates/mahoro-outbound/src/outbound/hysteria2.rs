@@ -185,6 +185,10 @@ impl Hysteria2 {
             .stream_receive_window(stream)
             .receive_window(connection)
             .receive_window_autotune(stream.max(max_stream), connection.max(max_connection))
+            // Bulk TCP uploads share one QUIC send window and one driver lock.
+            .send_window_wake_batch(64 * 1024)
+            // Amortize peer stream wakeups while retaining bounded round-robin turns.
+            .send_stream_burst(8)
             .keep_alive_interval(Some(Duration::from_secs(10)))
             .max_idle_timeout(Some(VarInt::from_u32(30_000).into()))
             .max_concurrent_bidi_streams(0u32.into());

@@ -131,6 +131,10 @@ pub struct StreamsState {
     ///
     /// Note this may be less than `buffered_data` if the user has set a new value.
     pub(super) send_window: u64,
+    /// Preferred local refill per backlogged writer, or zero for immediate wakeups.
+    pub(crate) send_window_wake_batch: u32,
+    /// Maximum frames per equal-priority round-robin turn, adjusted for congestion.
+    pub(crate) send_stream_burst: u8,
     /// Configured upper bound for how much unacked data the peer can send us per stream
     pub(super) stream_receive_window: u64,
 
@@ -203,6 +207,8 @@ impl StreamsState {
             data_recvd: 0,
             buffered_data: 0,
             send_window,
+            send_window_wake_batch: 0,
+            send_stream_burst: 1,
             stream_receive_window: stream_receive_window.into(),
             initial_max_stream_data_uni: 0u32.into(),
             initial_max_stream_data_bidi_local: 0u32.into(),
@@ -713,11 +719,11 @@ impl StreamsState {
 
             // Pop the stream of the highest priority that currently has pending data
             // If the stream still has some pending data left after writing, it will be reinserted, otherwise not
-            let Some(stream) = self.pending.pop() else {
+            let Some(mut turn) = self.pending.pop() else {
                 break;
             };
 
-            let id = stream.id;
+            let id = turn.id;
 
             let Some(stream) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
                 // Stream was reset with pending data and the reset was acknowledged
@@ -742,14 +748,17 @@ impl StreamsState {
             }
 
             if stream.is_pending() {
-                // If the stream still has pending data, reinsert it, possibly with an updated priority value
-                // Fairness with other streams is achieved by implementing round-robin scheduling,
-                // so that the other streams will have a chance to write data
-                // before we touch this stream again.
-                if fair {
-                    self.pending.push_pending(id, stream.priority);
-                } else {
+                if !fair {
                     self.pending.reinsert_pending(id, stream.priority);
+                } else if turn.sent_in_turn + 1 < self.send_stream_burst
+                    && turn.priority == stream.priority
+                {
+                    // Keep the current rank, not an unconditional `next`: higher
+                    // priority data arriving mid-turn must still preempt us.
+                    turn.sent_in_turn += 1;
+                    self.pending.streams.push(turn);
+                } else {
+                    self.pending.push_pending(id, stream.priority);
                 }
             }
 
@@ -917,6 +926,34 @@ impl StreamsState {
             .min(self.send_window.saturating_sub(self.buffered_data))
     }
 
+    // The driver drains events under the connection lock. Waking every writer for
+    // one released allocation makes them all contend for the same small refill.
+    fn defer_writer_wakeups(&self, available: u64) -> bool {
+        let chunk = u64::from(self.send_window_wake_batch);
+        if chunk == 0 || self.connection_blocked.len() < 2 {
+            return false;
+        }
+        let refill =
+            (self.send_window / 8).min(chunk.saturating_mul(self.connection_blocked.len() as u64));
+        if refill < chunk || available >= refill || self.max_data - self.data_sent < refill {
+            return false;
+        }
+
+        // Never wait for the peer to increase its limits or for another writer to
+        // run. All these streams already have sendable data. Draining any queue
+        // (even before its last ACK), finishing or resetting breaks the deferral.
+        self.connection_blocked.iter().all(|id| {
+            self.send
+                .get(id)
+                .and_then(Option::as_ref)
+                .is_some_and(|stream| {
+                    stream.pending.has_unsent_data()
+                        && stream.pending.buffered() >= chunk
+                        && stream.write_limit().is_ok_and(|credit| credit >= chunk)
+                })
+        })
+    }
+
     /// Yield stream events
     pub(crate) fn poll(&mut self) -> Option<StreamEvent> {
         if let Some(dir) = Dir::iter().find(|&i| mem::replace(&mut self.opened[i as usize], false))
@@ -924,7 +961,8 @@ impl StreamsState {
             return Some(StreamEvent::Opened { dir });
         }
 
-        if self.write_limit() > 0 {
+        let available = self.write_limit();
+        if available > 0 && !self.defer_writer_wakeups(available) {
             while let Some(id) = self.connection_blocked.pop() {
                 let Some(stream) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
                     continue;
@@ -1886,8 +1924,9 @@ mod tests {
 
     #[test]
     fn same_stream_priority() {
-        for fair in [true, false] {
+        for (fair, burst) in [(true, 1), (true, 2), (false, 1)] {
             let mut server = make(Side::Server);
+            server.send_stream_burst = burst;
             server.set_params(&TransportParameters {
                 initial_max_streams_bidi: 3u32.into(),
                 initial_max_data: 300u32.into(),
@@ -1947,7 +1986,12 @@ mod tests {
             assert_eq!(server.pending.len(), 0);
 
             let stream_ids = metas.iter().map(|m| m.id).collect::<Vec<_>>();
-            if fair {
+            if fair && burst == 2 {
+                assert_eq!(
+                    stream_ids,
+                    vec![id_a, id_a, id_b, id_b, id_c, id_c, id_a, id_b, id_c]
+                );
+            } else if fair {
                 // When fairness is enabled, if we run out of buffer space to write out a stream,
                 // the stream is re-queued after all the streams with the same priority.
                 assert_eq!(
@@ -2687,6 +2731,110 @@ mod tests {
         assert_eq!(server.receive_window_shrink_debt, 0);
         assert_eq!(server.local_max_data, expected_local_max_data);
         assert!(should_transmit.should_transmit());
+    }
+
+    // Two bulk writers fill a local window. The first ACK releases just one
+    // allocation, while both streams still have data waiting to be transmitted.
+    fn backlogged_writers(
+        max_data: VarInt,
+        max_stream_data: VarInt,
+    ) -> (StreamsState, [StreamId; 2]) {
+        let mut server = make(Side::Server);
+        server.send_window = 1024;
+        server.send_window_wake_batch = 64;
+        server.set_params(&TransportParameters {
+            initial_max_data: max_data,
+            initial_max_stream_data_uni: max_stream_data,
+            initial_max_streams_uni: 2u32.into(),
+            ..TransportParameters::default()
+        });
+        let mut pending = Retransmits::default();
+        let state = ConnState::Established;
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &state,
+        };
+        let ids = [
+            streams.open(Dir::Uni).unwrap(),
+            streams.open(Dir::Uni).unwrap(),
+        ];
+        for id in ids {
+            let mut stream = SendStream {
+                id,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            };
+            stream.write(&[1; 64]).unwrap();
+            stream.write(&[2; 448]).unwrap();
+        }
+        for id in ids {
+            let mut stream = SendStream {
+                id,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            };
+            assert_eq!(stream.write(b"x"), Err(WriteError::Blocked));
+        }
+        let first = server
+            .write_stream_frames(&mut Vec::new(), 66, true)
+            .pop()
+            .unwrap();
+        server.received_ack_of(first);
+        (server, ids)
+    }
+
+    #[test]
+    fn send_window_batch_releases_all_writers_without_reserving_credit() {
+        let (mut server, [a, b]) = backlogged_writers(VarInt::MAX, VarInt::MAX);
+        assert_eq!(server.write_limit(), 64);
+        assert_eq!(server.poll(), None);
+        let second = server
+            .write_stream_frames(&mut Vec::new(), 66, true)
+            .pop()
+            .unwrap();
+        server.received_ack_of(second);
+        assert_eq!(server.poll(), Some(StreamEvent::Writable { id: b }));
+        // The first notified writer may cancel without writing anything.
+        assert_eq!(server.poll(), Some(StreamEvent::Writable { id: a }));
+        assert_eq!(server.write_limit(), 128);
+    }
+
+    #[test]
+    fn send_window_batch_does_not_wait_for_more_peer_credit_or_final_ack() {
+        for (max_data, max_stream_data) in
+            [(1025u32.into(), VarInt::MAX), (VarInt::MAX, 513u32.into())]
+        {
+            let (mut server, [a, b]) = backlogged_writers(max_data, max_stream_data);
+            assert_eq!(server.poll(), Some(StreamEvent::Writable { id: b }));
+            assert_eq!(server.poll(), Some(StreamEvent::Writable { id: a }));
+        }
+        let (mut server, [a, b]) = backlogged_writers(VarInt::MAX, VarInt::MAX);
+        assert_eq!(server.poll(), None);
+        server.write_stream_frames(&mut Vec::new(), 1200, true);
+        assert_eq!(server.poll(), Some(StreamEvent::Writable { id: b }));
+        assert_eq!(server.poll(), Some(StreamEvent::Writable { id: a }));
+    }
+
+    #[test]
+    fn send_window_batch_survives_a_blocked_writer_closing() {
+        for reset in [false, true] {
+            let (mut server, [a, b]) = backlogged_writers(VarInt::MAX, VarInt::MAX);
+            assert_eq!(server.poll(), None);
+            let mut stream = SendStream {
+                id: b,
+                state: &mut server,
+                pending: &mut Retransmits::default(),
+                conn_state: &ConnState::Established,
+            };
+            if reset {
+                stream.reset(0u32.into()).unwrap();
+            } else {
+                stream.finish().unwrap();
+            }
+            assert_eq!(server.poll(), Some(StreamEvent::Writable { id: a }));
+        }
     }
 
     #[test]

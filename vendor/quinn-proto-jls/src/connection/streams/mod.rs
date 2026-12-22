@@ -472,6 +472,7 @@ impl PendingStreamsQueue {
             priority,
             recency: self.recency, // the value here doesn't really matter
             id,
+            sent_in_turn: 0,
         });
     }
 
@@ -490,6 +491,7 @@ impl PendingStreamsQueue {
             priority,
             recency: self.recency,
             id,
+            sent_in_turn: 0,
         });
     }
 
@@ -529,6 +531,8 @@ struct PendingStream {
     // The way this type is used ensures that every instance has a unique `recency` value, so this field should be kept below
     // the `priority` and `recency` fields, so that it does not interfere with the behaviour of the `Ord` derive
     id: StreamId,
+    /// A stream keeps its recency until the current round-robin turn ends.
+    sent_in_turn: u8,
 }
 
 /// Application events about streams

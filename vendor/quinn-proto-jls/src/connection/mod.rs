@@ -381,6 +381,7 @@ impl Connection {
             stats: ConnectionStats::default(),
             version,
         };
+        this.streams.send_window_wake_batch = this.config.send_window_wake_batch;
         if this.config.sparse_bidi_streams {
             this.streams.enable_sparse_bidi();
         }
@@ -502,6 +503,13 @@ impl Connection {
         // packets, this can be earlier than the start of the current QUIC packet.
         let mut datagram_start = 0;
         let mut segment_size = usize::from(self.path.current_mtu());
+        // Keep at least sixteen turns per congestion window when possible.
+        // A single frame remains the minimum even at the start of a path.
+        if self.config.send_stream_burst > 1 {
+            let frames = self.path.congestion.window() / (16 * segment_size as u64);
+            self.streams.send_stream_burst =
+                frames.clamp(1, self.config.send_stream_burst.into()) as u8;
+        }
         // The peer's maximum UDP payload size can reduce the path MTU below our configured minimum.
         let min_mtu = Ord::min(self.config.min_mtu, self.path.current_mtu());
 
@@ -1957,7 +1965,9 @@ impl Connection {
                     lost_on_path += 1;
                     if self.path.challenge.is_none() {
                         let tracked = TrackedPacket::new(pn_space, packet);
-                        self.path.congestion.on_tracked_loss(tracked, info.size.into());
+                        self.path
+                            .congestion
+                            .on_tracked_loss(tracked, info.size.into());
                         self.path.congestion.on_tracked_congestion(tracked);
                     }
                 }
@@ -2653,7 +2663,11 @@ impl Connection {
             if versions.is_empty() || !remainder.is_empty() {
                 return Ok(());
             }
-            let offered = |version| versions.iter().any(|bytes| u32::from_be_bytes(*bytes) == version);
+            let offered = |version| {
+                versions
+                    .iter()
+                    .any(|bytes| u32::from_be_bytes(*bytes) == version)
+            };
             if offered(self.version) {
                 return Ok(());
             }
@@ -2663,7 +2677,10 @@ impl Connection {
                 .iter()
                 .copied()
                 .find(|version| offered(*version))
-                .map_or(ConnectionError::VersionMismatch, ConnectionError::VersionNegotiation));
+                .map_or(
+                    ConnectionError::VersionMismatch,
+                    ConnectionError::VersionNegotiation,
+                ));
         }
         if !self.state.is_closed() {
             let spin = match packet.header {
@@ -4172,7 +4189,8 @@ impl Connection {
         match self.crypto.is_jls() {
             Some(true) => {
                 self.jls_authentication_pending = false;
-                self.endpoint_events.push_back(EndpointEventInner::JlsAuthenticated);
+                self.endpoint_events
+                    .push_back(EndpointEventInner::JlsAuthenticated);
                 return false;
             }
             None if !matches!(result, Err(ConnectionError::TransportError(_))) => return false,

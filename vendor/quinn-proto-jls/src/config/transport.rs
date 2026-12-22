@@ -34,7 +34,9 @@ pub struct TransportConfig {
     pub(crate) receive_window: VarInt,
     pub(crate) receive_window_autotune: Option<(VarInt, VarInt)>,
     pub(crate) send_window: u64,
+    pub(crate) send_window_wake_batch: u32,
     pub(crate) send_fairness: bool,
+    pub(crate) send_stream_burst: u8,
 
     pub(crate) packet_threshold: u32,
     pub(crate) time_threshold: f32,
@@ -175,6 +177,16 @@ impl TransportConfig {
         self
     }
 
+    /// Coalesce local send-window notifications for concurrent backlogged writers.
+    ///
+    /// `bytes` is the desired refill per writer, up to one eighth of the send window
+    /// in total. Zero (the default) notifies on any available space. This does not
+    /// reserve credit, change write limits, or affect packet scheduling.
+    pub fn send_window_wake_batch(&mut self, bytes: u32) -> &mut Self {
+        self.send_window_wake_batch = bytes;
+        self
+    }
+
     /// Whether to implement fair queuing for send streams having the same priority.
     ///
     /// When enabled, connections schedule data from outgoing streams having the same priority in a
@@ -187,6 +199,15 @@ impl TransportConfig {
     /// many small streams.
     pub fn send_fairness(&mut self, value: bool) -> &mut Self {
         self.send_fairness = value;
+        self
+    }
+
+    /// Maximum STREAM frames in one turn among equal-priority streams.
+    ///
+    /// Defaults to one. With fair scheduling, larger turns can reduce the number
+    /// of receiver wakeups. Small congestion windows further limit the burst.
+    pub fn send_stream_burst(&mut self, frames: u8) -> &mut Self {
+        self.send_stream_burst = frames.max(1);
         self
     }
 
@@ -460,7 +481,9 @@ impl Default for TransportConfig {
             receive_window: VarInt::MAX,
             receive_window_autotune: None,
             send_window: (8 * STREAM_RWND).into(),
+            send_window_wake_batch: 0,
             send_fairness: true,
+            send_stream_burst: 1,
 
             packet_threshold: 3,
             time_threshold: 9.0 / 8.0,
@@ -506,7 +529,9 @@ impl fmt::Debug for TransportConfig {
             receive_window,
             receive_window_autotune,
             send_window,
+            send_window_wake_batch,
             send_fairness,
+            send_stream_burst,
             packet_threshold,
             time_threshold,
             initial_rtt,
@@ -543,7 +568,9 @@ impl fmt::Debug for TransportConfig {
             .field("receive_window", receive_window)
             .field("receive_window_autotune", receive_window_autotune)
             .field("send_window", send_window)
+            .field("send_window_wake_batch", send_window_wake_batch)
             .field("send_fairness", send_fairness)
+            .field("send_stream_burst", send_stream_burst)
             .field("packet_threshold", packet_threshold)
             .field("time_threshold", time_threshold)
             .field("initial_rtt", initial_rtt)
