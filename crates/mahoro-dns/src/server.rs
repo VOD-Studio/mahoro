@@ -168,12 +168,8 @@ fn prepare_udp(
     resolver: &DnsResolver,
     wire: &mut Vec<u8>,
 ) -> Option<ControlFlow<(), (Message, ServiceQuery)>> {
-    match answer_udp_hosts(resolver, wire) {
-        Some(Break(())) => return Some(Break(())),
-        Some(Continue(pending)) => {
-            return Some(Continue((Message::from_bytes(wire).ok()?, pending)));
-        }
-        None => {}
+    if let Some(result) = answer_udp_addresses(resolver, wire) {
+        return Some(result);
     }
     let (query, step) = prepare_answer(resolver, wire)?;
     let mut response = match step {
@@ -187,7 +183,7 @@ fn prepare_udp(
 }
 
 /// Reuse the original question for a single uncompressed IN A/AAAA query.
-fn answer_udp_hosts(
+fn answer_udp_addresses(
     resolver: &DnsResolver,
     wire: &mut Vec<u8>,
 ) -> Option<ControlFlow<(), (Message, ServiceQuery)>> {
@@ -611,7 +607,11 @@ mod tests {
         ] {
             let request = query(name, kind);
             let mut reply = request.clone();
-            assert!(answer_udp_hosts(&resolver, &mut reply).unwrap().is_break());
+            assert!(
+                answer_udp_addresses(&resolver, &mut reply)
+                    .unwrap()
+                    .is_break()
+            );
             assert_eq!(
                 resolver.mapped_host(ip.parse().unwrap()).as_deref(),
                 Some(name)
@@ -622,7 +622,11 @@ mod tests {
         for kind in [RecordType::A, RecordType::AAAA] {
             let request = query(name, kind);
             let mut reply = request.clone();
-            assert!(answer_udp_hosts(&resolver, &mut reply).unwrap().is_break());
+            assert!(
+                answer_udp_addresses(&resolver, &mut reply)
+                    .unwrap()
+                    .is_break()
+            );
             assert_eq!(reply, regular_answer(&resolver, &request));
         }
     }
@@ -643,7 +647,7 @@ mod tests {
             edns.to_bytes().unwrap(),
         ] {
             let original = request.clone();
-            assert!(answer_udp_hosts(&resolver, &mut request).is_none());
+            assert!(answer_udp_addresses(&resolver, &mut request).is_none());
             assert_eq!(request, original);
             assert!(matches!(
                 prepare_udp(&resolver, &mut request),
@@ -690,7 +694,7 @@ mod tests {
             let mut request = query("name.example", RecordType::A);
             request[offset] = value;
             let original = request.clone();
-            assert!(answer_udp_hosts(&resolver, &mut request).is_none());
+            assert!(answer_udp_addresses(&resolver, &mut request).is_none());
             assert_eq!(request, original);
         }
     }

@@ -24,7 +24,7 @@ pub use types::{
     CacheAlgorithm, DEFAULT_DNS_TIMEOUT, DnsError, IpFamily, NameServer, NameServerProtocol,
     QueryInitiator, ResolveResult, ResolverConfig, with_query_initiator,
 };
-pub(crate) use types::{HOSTS_TTL, ServiceQuery};
+pub(crate) use types::{HOSTS_TTL, ServiceQuery, lowercase};
 pub use upstream::lookup_system_host;
 
 // Re-export internal items required by `nameserver.rs`.
