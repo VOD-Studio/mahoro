@@ -1,3 +1,7 @@
+mod common;
+#[path = "common/tls_peer.rs"]
+mod tls_peer;
+
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -5,6 +9,7 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::protection_cases;
 use mahoro_openvpn::async_client::{AsyncClient, Carrier as SessionCarrier, ClientEvent};
 use mahoro_openvpn::async_tcp_control::{AsyncTcpControl, TcpEvent};
 use mahoro_openvpn::async_udp_control::AsyncUdpControl;
@@ -14,12 +19,9 @@ use mahoro_openvpn::client_options::{Transport, install_options, install_peer_in
 use mahoro_openvpn::data_payload::DataPayload;
 use mahoro_openvpn::key_method::ClientRandoms;
 use mahoro_openvpn::negotiation::NegotiationOptions;
-use mahoro_openvpn::tls_auth::TlsAuth;
-use mahoro_openvpn::tls_crypt::{Role, TlsCrypt};
-use mahoro_openvpn::tls_crypt_v2::TlsCryptV2;
 use mahoro_openvpn::{ControlOpcode, ControlPacket, append_tcp_packet};
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, ClientConnection, RootCertStore};
+use rustls::{ClientConfig, ClientConnection};
+use tls_peer::fixture_tls;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::Instant;
@@ -624,34 +626,7 @@ fn spawn_peer(
     peer: &OsStr,
     args: &[&str],
 ) -> (Child, BufReader<ChildStdout>, String, Arc<ClientConfig>) {
-    let mut command = Command::new(peer);
-    command.args(args);
-    let mut go = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut output = BufReader::new(go.stdout.take().unwrap());
-    let mut ready = String::new();
-    output.read_line(&mut ready).unwrap();
-    let (address, root) = ready.trim_end().split_once('\t').unwrap();
-    let mut roots = RootCertStore::empty();
-    roots
-        .add(CertificateDer::from(hex::decode(root).unwrap()))
-        .unwrap();
-    let mut config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.resumption = rustls::client::Resumption::disabled();
-    (go, output, address.to_owned(), Arc::new(config))
-}
-
-fn fixture_tls(config: Arc<ClientConfig>) -> ClientConnection {
-    ClientConnection::new(
-        config,
-        ServerName::try_from("openvpn.fixture.test").unwrap(),
-    )
-    .unwrap()
+    tls_peer::start(Command::new(peer).args(args).stdin(Stdio::piped()))
 }
 
 async fn flush_tls(carrier: &mut Carrier, tls: &mut ClientConnection) {
@@ -728,26 +703,4 @@ async fn cancelled_poll_preserves_the_length_prefix_and_full_payload() {
     assert_eq!(data[0], 9 << 3);
     assert_eq!(data[1..], vec![0xab; 65_534]);
     server.await.unwrap();
-}
-
-fn protection_cases() -> [(&'static str, Protection); 4] {
-    let key = std::array::from_fn(|index| index as u8);
-    let mut body = key.to_vec();
-    body.extend_from_slice(b"wrapped-client-key-fixture");
-    let pem = pem::encode(&pem::Pem::new("OpenVPN tls-crypt-v2 client key", body));
-    [
-        ("plain", Protection::Plain),
-        (
-            "auth",
-            Protection::Auth(TlsAuth::new(&key, "1", "SHA384").unwrap()),
-        ),
-        (
-            "crypt",
-            Protection::Crypt(TlsCrypt::new(&key, Role::Client)),
-        ),
-        (
-            "crypt-v2",
-            Protection::CryptV2(TlsCryptV2::from_pem(pem.as_bytes()).unwrap()),
-        ),
-    ]
 }

@@ -1,11 +1,16 @@
+mod common;
+#[path = "common/tls_peer.rs"]
+mod tls_peer;
+
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, UdpSocket};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use common::protection_cases;
 use mahoro_openvpn::cipher_policy::{CipherPolicy, DataCipher};
 use mahoro_openvpn::client_control::{ClientControl, PeerReset, Protection};
 use mahoro_openvpn::client_options::{Transport, install_options, install_peer_info};
@@ -19,12 +24,9 @@ use mahoro_openvpn::negotiation::{
 };
 use mahoro_openvpn::push::PushReply;
 use mahoro_openvpn::tcp_control::TcpControl;
-use mahoro_openvpn::tls_auth::TlsAuth;
 use mahoro_openvpn::tls_crypt::{Role, TlsCrypt};
-use mahoro_openvpn::tls_crypt_v2::TlsCryptV2;
 use mahoro_openvpn::udp_control::UdpControl;
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, ClientConnection, ProtocolVersion, RootCertStore, StreamOwned};
+use rustls::{ClientConfig, ClientConnection, ProtocolVersion, StreamOwned};
 use zeroize::Zeroizing;
 
 #[test]
@@ -448,28 +450,6 @@ fn confirm_exchange(stream: &mut (impl Read + Write)) {
     stream.flush().unwrap();
 }
 
-fn protection_cases() -> [(&'static str, Protection); 4] {
-    let key = std::array::from_fn(|index| index as u8);
-    let mut body = key.to_vec();
-    body.extend_from_slice(b"wrapped-client-key-fixture");
-    let pem = pem::encode(&pem::Pem::new("OpenVPN tls-crypt-v2 client key", body));
-    [
-        ("plain", Protection::Plain),
-        (
-            "auth",
-            Protection::Auth(TlsAuth::new(&key, "1", "SHA384").unwrap()),
-        ),
-        (
-            "crypt",
-            Protection::Crypt(TlsCrypt::new(&key, Role::Client)),
-        ),
-        (
-            "crypt-v2",
-            Protection::CryptV2(TlsCryptV2::from_pem(pem.as_bytes()).unwrap()),
-        ),
-    ]
-}
-
 fn connect(
     peer: &OsStr,
     args: &[&str],
@@ -495,11 +475,7 @@ struct GoPeer {
 
 impl GoPeer {
     fn tls_connection(&self) -> ClientConnection {
-        ClientConnection::new(
-            self.config.clone(),
-            ServerName::try_from("openvpn.fixture.test").unwrap(),
-        )
-        .unwrap()
+        tls_peer::fixture_tls(self.config.clone())
     }
 
     fn finished(mut self) -> bool {
@@ -510,30 +486,14 @@ impl GoPeer {
 }
 
 fn spawn_peer(peer: &OsStr, args: &[&str]) -> (GoPeer, ClientConnection, String) {
-    let mut go = Command::new(peer)
-        .args(args)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut startup = String::new();
-    let mut output = BufReader::new(go.stdout.take().unwrap());
-    output.read_line(&mut startup).unwrap();
-    let (socket, root) = startup.trim_end().split_once('\t').unwrap();
-    let mut roots = RootCertStore::empty();
-    roots
-        .add(CertificateDer::from(hex::decode(root).unwrap()))
-        .unwrap();
-    let mut config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.resumption = rustls::client::Resumption::disabled();
+    let (process, output, socket, config) = tls_peer::start(Command::new(peer).args(args));
     let peer = GoPeer {
-        process: go,
+        process,
         output,
-        config: Arc::new(config),
+        config,
     };
     let connection = peer.tls_connection();
-    (peer, connection, socket.to_owned())
+    (peer, connection, socket)
 }
 
 fn connect_udp(
