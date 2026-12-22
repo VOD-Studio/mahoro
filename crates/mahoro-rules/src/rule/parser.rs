@@ -302,6 +302,10 @@ mod tests {
     fn normalized_payloads_keep_utf8_adapter_boundaries() {
         let rule = parse_rule_line("DOMAIN-SUFFIX,İ.TEST,出口A", None).unwrap();
         assert_eq!((rule.payload(), rule.adapter()), ("i.test", "出口A"));
+        let domain = "LongLabel.".repeat(6);
+        let rule = parse_rule_line(&format!("DOMAIN,{domain}TEST,出口A"), None).unwrap();
+        assert_eq!(rule.payload(), domain.to_ascii_lowercase() + "test");
+        assert_eq!(rule.adapter(), "出口A");
         let rule = parse_rule_line("REMATCH-NAME,甲 /　乙　/ 丙,出口B", None).unwrap();
         let mut metadata = Metadata {
             rematch_name: "乙".into(),

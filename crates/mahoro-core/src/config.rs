@@ -1142,23 +1142,29 @@ impl ValidatedConfig {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename = "__yaml_skip_ignored_nodes")]
+struct ConfigDocument(RawConfig);
+
 /// Decrypts (if age-armored) and unmarshals `RawConfig` over `DefaultRawConfig`.
 pub fn unmarshal_raw_config(buf: &[u8]) -> Result<RawConfig, ConfigError> {
-    #[derive(Deserialize)]
-    #[serde(rename = "__yaml_skip_ignored_nodes")]
-    struct ConfigDocument(RawConfig);
-
     let decrypted =
         age::decrypt_bytes(buf, &[""]).map_err(|e| ConfigError::Decrypt(e.to_string()))?;
     if decrypted.iter().all(u8::is_ascii_whitespace) {
         return Ok(RawConfig::default());
     }
-    let mut raw = yaml::from_slice_with_diagnostic::<Option<ConfigDocument>>(
-        &decrypted,
-        yaml_input::diagnostic,
-    )
-    .map(|document| document.map(|ConfigDocument(raw)| raw).unwrap_or_default())
-    .map_err(ConfigError::Yaml)?;
+    let mut raw = if decrypted.len() >= 4096
+        && let Some(raw) = yaml_input::with_large_rules(&decrypted)
+    {
+        raw
+    } else {
+        yaml::from_slice_with_diagnostic::<Option<ConfigDocument>>(
+            &decrypted,
+            yaml_input::diagnostic,
+        )
+        .map(|document| document.map(|ConfigDocument(raw)| raw).unwrap_or_default())
+        .map_err(ConfigError::Yaml)?
+    };
     raw.tun
         .canonicalize_route_prefixes()
         .map_err(ConfigError::ReferenceDiagnostic)?;

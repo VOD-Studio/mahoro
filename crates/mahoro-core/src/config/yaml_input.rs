@@ -41,6 +41,127 @@ fn parse_filter_mode(value: &str) -> Result<String, &'static str> {
     }
 }
 
+// Decode one representative entry through the ordinary YAML parser. Only
+// skip tokenizing siblings which are unambiguously literal strings. Rule
+// parsing, adapter lookups and diagnostics still see the complete list.
+pub(super) fn with_large_rules(input: &[u8]) -> Option<super::RawConfig> {
+    if input.trim_ascii_start().first() == Some(&b'{') {
+        return with_json_rules(input);
+    }
+
+    // A final top-level block sequence with uniform indentation. Don't
+    // shorten documents containing anchors, aliases or document boundaries.
+    let text = std::str::from_utf8(input).ok()?;
+    let (prefix, block) = match text.strip_prefix("rules:\n") {
+        Some(block) => ("", block),
+        None => text.split_once("\nrules:\n")?,
+    };
+    if prefix.contains(['&', '*', '\r'])
+        || prefix
+            .lines()
+            .any(|line| line.starts_with("---") || line.starts_with("..."))
+    {
+        return None;
+    }
+    let mut lines = block.lines();
+    let head = lines.next()?;
+    let first = head.trim_start_matches(' ').strip_prefix("- ")?;
+    let marker = &head[..head.len() - first.len()];
+    let compact = &text[..text.len() - block.len() + head.len()];
+    let budget = yaml::mihomo_yaml_options().budget?;
+    let extra = lines.clone().count();
+    let nodes = compact.len() + extra;
+    if extra == 0
+        || input.len() > budget.max_total_scalar_bytes
+        || nodes > budget.max_nodes
+        || 2 * nodes + 4 > budget.max_events
+    {
+        return None;
+    }
+    // Reject quoting, comments, flow syntax, continuation lines, tags and
+    // non-ASCII scalars rather than trying to duplicate YAML normalization.
+    let plain = |rule: &str| {
+        rule.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+            && rule.contains(',')
+            && rule
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b',' | b'.' | b'/' | b'-' | b'_'))
+    };
+    if !plain(first)
+        || !lines
+            .clone()
+            .all(|line| line.strip_prefix(marker).is_some_and(plain))
+    {
+        return None;
+    }
+    let mut raw = decode_first_rule(compact, first, extra)?;
+    raw.rules
+        .extend(lines.map(|line| line[marker.len()..].to_owned()));
+    Some(raw)
+}
+
+fn decode_first_rule(compact: &str, first: &str, extra: usize) -> Option<super::RawConfig> {
+    let super::ConfigDocument(mut raw) = yaml::from_str::<Option<_>>(compact).ok()??;
+    if raw.rules != [first] {
+        return None;
+    }
+    raw.rules.reserve_exact(extra);
+    Some(raw)
+}
+
+// In JSON configurations the rules array can dominate YAML tokenization.
+// Borrow only unescaped strings from a complete JSON object. Keep the first
+// element and decode the surrounding document as YAML: duplicates, ordered
+// policy maps, custom scalar decoders and unknown fields keep their semantics.
+// On any ambiguity or error the caller decodes the original for diagnostics.
+fn with_json_rules(input: &[u8]) -> Option<super::RawConfig> {
+    #[derive(Deserialize)]
+    struct Document<'a> {
+        #[serde(borrow)]
+        rules: Vec<&'a str>,
+    }
+
+    let budget = yaml::mihomo_yaml_options().budget?;
+    // Bound the borrowed vector before building it. Even an empty JSON
+    // string takes two quotes and a separator.
+    if input.len() > budget.max_total_scalar_bytes
+        || (input.len() > 3 * budget.max_nodes
+            && input.iter().filter(|&&b| b == b'"').count() > 2 * budget.max_nodes)
+    {
+        return None;
+    }
+    let Document { rules } = serde_json::from_slice(input).ok()?;
+    let (&first, others) = rules.split_first()?;
+    let last = others.last()?;
+    // Borrowed serde_json strings point directly into the input, without
+    // their quotes. Cut from the first closing quote to the last one.
+    let end_of = |s: &str| s.as_ptr().addr() - input.as_ptr().addr() + s.len();
+    let start = end_of(first);
+    let end = end_of(last);
+    let rest = input.len() - (end - start);
+    // A JSON node needs at least one byte, a collection at most two
+    // events. Leave the full parser in charge near either budget limit.
+    let nodes = rest + others.len();
+    if nodes > budget.max_nodes
+        || 2 * nodes + 4 > budget.max_events
+        || !input[start..end]
+            .split(|&b| b == b'\n')
+            .enumerate()
+            .all(|(i, line)| {
+                (i == 0 || line.starts_with(b" ")) && line.iter().all(|b| (b' '..=b'~').contains(b))
+            })
+    {
+        return None;
+    }
+
+    let mut compact = Vec::with_capacity(rest);
+    compact.extend_from_slice(&input[..start]);
+    compact.extend_from_slice(&input[end..]);
+    let mut raw = decode_first_rule(std::str::from_utf8(&compact).ok()?, first, others.len())?;
+    raw.rules.extend(others.iter().copied().map(str::to_owned));
+    Some(raw)
+}
+
 pub(super) fn diagnostic(input: &str, error: &yaml::Error) -> Option<String> {
     if let Some(message) = fields::diagnostic(input) {
         return Some(message);
@@ -62,6 +183,75 @@ pub(super) fn diagnostic(input: &str, error: &yaml::Error) -> Option<String> {
 mod tests {
     use crate::config::{RawConfig, unmarshal_raw_config};
     use mahoro_common::constant::{DnsMode, FindProcessMode, LogLevel, TunnelMode};
+
+    #[test]
+    fn plain_rule_blocks_do_not_swallow_comments_aliases_or_later_documents() {
+        let rules = "  - DOMAIN,a,DIRECT\n".repeat(256);
+        for (prefix, tail, last) in [
+            ("mode: rule\n", "  - MATCH,REJECT", "MATCH,REJECT"),
+            ("", "  - MATCH,DIRECT # comment", "MATCH,DIRECT"),
+            ("route: &r MATCH,REJECT\n", "  - *r", "MATCH,REJECT"),
+            ("", "  - 'MATCH,DIRECT'\nport: 7890", "MATCH,DIRECT"),
+        ] {
+            let input = format!("{prefix}rules:\n{rules}{tail}\n");
+            let raw = unmarshal_raw_config(input.as_bytes()).unwrap();
+            assert_eq!(raw.rules.len(), 257);
+            assert_eq!(raw.rules.last().unwrap(), last);
+        }
+        let input = format!("rules: [DOMAIN]\n---\nrules:\n{rules}");
+        assert_eq!(
+            unmarshal_raw_config(input.as_bytes()).unwrap().rules,
+            ["DOMAIN"]
+        );
+        let invalid = format!("rules:\n{rules} - MATCH,DIRECT\n");
+        assert!(unmarshal_raw_config(invalid.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn json_rule_arrays_preserve_order_and_yaml_field_decoding() {
+        let input = br#"{
+            "extra": {"rules":["MATCH,REJECT"]},
+            "rules":["DOMAIN,a,DIRECT",
+                "DOMAIN-REGEX,^[a,b]{1,2}$,REJECT", "MATCH,DIRECT"],
+            "mixed-port":123.75, "dns":{"enhanced-mode":"Fake-IP"}
+        }"#;
+        let raw = super::with_large_rules(input).unwrap();
+        assert_eq!(
+            raw.rules,
+            [
+                "DOMAIN,a,DIRECT",
+                "DOMAIN-REGEX,^[a,b]{1,2}$,REJECT",
+                "MATCH,DIRECT"
+            ]
+        );
+        assert_eq!(raw.mixed_port, 123);
+        assert_eq!(raw.dns.enhanced_mode, DnsMode::FakeIp);
+    }
+
+    #[test]
+    fn long_json_config_retains_original_errors_and_escaped_rules() {
+        use crate::config::parse_and_validate;
+
+        let prefix = format!(r#"{{"rules":["DOMAIN,{},DIRECT","#, "x".repeat(4096));
+        let escaped = format!(r#"{prefix}"MATCH,\u0044IRECT"]}}"#);
+        let config = parse_and_validate(escaped.as_bytes()).unwrap();
+        assert_eq!(config.rules[1].adapter(), "DIRECT");
+
+        let bad = format!(r#"{prefix}"IP-CIDR,bad,Missing"]}}"#);
+        assert_eq!(
+            parse_and_validate(bad.as_bytes()).unwrap_err().to_string(),
+            "rules[1] [IP-CIDR,bad,Missing] error: proxy [Missing] not found"
+        );
+
+        let duplicate = format!("{prefix}\"MATCH,DIRECT\"],\n\"port\":1,\n\"port\":2}}");
+        let error = unmarshal_raw_config(duplicate.as_bytes()).unwrap_err();
+        assert_eq!(
+            error.compatibility_diagnostic(),
+            Some(
+                "yaml: unmarshal errors:\n  line 3: mapping key \"port\" already defined at line 2"
+            )
+        );
+    }
 
     #[test]
     fn null_text_fields_keep_the_prepopulated_defaults() {

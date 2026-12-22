@@ -56,14 +56,6 @@ impl RuleText {
         fields
     }
 
-    fn domain(payload: &str, adapter: &str) -> Self {
-        if payload.is_ascii() {
-            Self::ascii_lower(payload, adapter)
-        } else {
-            Self::new(&go_to_lower(payload), adapter)
-        }
-    }
-
     fn payload(&self) -> &str {
         &self.text[..self.payload_len]
     }
@@ -87,12 +79,12 @@ fn parse_nonempty_rule_ranges<T: Ord>(
 
 /// `DOMAIN,<domain>,<adapter>`
 #[derive(Debug)]
-pub struct DomainRule(RuleText);
+pub struct DomainRule(PatternText);
 
 impl DomainRule {
     #[must_use]
     pub fn new(domain: &str, adapter: &str) -> Self {
-        Self(RuleText::domain(domain, adapter))
+        Self(PatternText::domain(domain, adapter))
     }
 }
 
@@ -135,12 +127,12 @@ impl Rule for DomainRule {
 
 /// `DOMAIN-SUFFIX,<suffix>,<adapter>`
 #[derive(Debug)]
-pub struct DomainSuffixRule(RuleText);
+pub struct DomainSuffixRule(PatternText);
 
 impl DomainSuffixRule {
     #[must_use]
     pub fn new(suffix: &str, adapter: &str) -> Self {
-        Self(RuleText::domain(suffix, adapter))
+        Self(PatternText::domain(suffix, adapter))
     }
 }
 
@@ -193,12 +185,12 @@ impl Rule for DomainSuffixRule {
 
 /// `DOMAIN-KEYWORD,<keyword>,<adapter>`
 #[derive(Debug)]
-pub struct DomainKeywordRule(RuleText);
+pub struct DomainKeywordRule(PatternText);
 
 impl DomainKeywordRule {
     #[must_use]
     pub fn new(keyword: &str, adapter: &str) -> Self {
-        Self(RuleText::domain(keyword, adapter))
+        Self(PatternText::domain(keyword, adapter))
     }
 }
 
@@ -277,12 +269,12 @@ impl Rule for DomainRegexRule {
 
 /// `DOMAIN-WILDCARD,<pattern>,<adapter>`
 #[derive(Debug)]
-pub struct DomainWildcardRule(RuleText);
+pub struct DomainWildcardRule(PatternText);
 
 impl DomainWildcardRule {
     #[must_use]
     pub fn new(pattern: &str, adapter: &str) -> Self {
-        Self(RuleText::domain(pattern, adapter))
+        Self(PatternText::domain(pattern, adapter))
     }
 }
 
@@ -312,8 +304,8 @@ impl Rule for DomainWildcardRule {
     }
 }
 
-// Indexed CIDRs compare binary addresses, so the original spelling and
-// adapter need no separate allocation for typical network/target pairs.
+// Keep typical domain/network labels and their targets inside the rule's
+// Arc allocation. Long labels still share one unbounded backing string.
 const INLINE_IP_TEXT: usize = 40;
 
 #[derive(Debug)]
@@ -326,6 +318,19 @@ enum IpText {
 }
 
 impl IpText {
+    fn domain(payload: &str, adapter: &str) -> Self {
+        if !payload.is_ascii() {
+            return Self::new(&go_to_lower(payload), adapter);
+        }
+        let mut fields = Self::new(payload, adapter);
+        let text: &mut str = match &mut fields {
+            Self::Inline { text, .. } => text,
+            Self::Long(text) => &mut text.text,
+        };
+        text[..payload.len()].make_ascii_lowercase();
+        fields
+    }
+
     fn new(payload: &str, adapter: &str) -> Self {
         if payload.len() + adapter.len() > INLINE_IP_TEXT {
             return Self::Long(RuleText::new(payload, adapter));
