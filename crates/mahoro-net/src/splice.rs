@@ -13,12 +13,11 @@ use tokio::sync::Notify;
 
 /// Keep pooled pipes and short exchanges at two GSO batches.
 const SPLICE_CHUNK: usize = 128 * 1024;
-/// Only sustained downloads can borrow another two batches. Bound the
+/// Concurrent bulk downloads can borrow another two batches. Bound the
 /// additional per-user pipe quota across all relays to 2 MiB.
 const DOWNLOAD_CHUNK: usize = 2 * SPLICE_CHUNK;
-static BULK_PIPES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
-/// Limit unsent client data, not bytes already in flight.
-const DOWNLOAD_LOWAT: u32 = 2 * DOWNLOAD_CHUNK as u32;
+const BULK_SLOTS: usize = 16;
+static BULK_PIPES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BULK_SLOTS);
 /// Maximum cached idle pipes kept to amortize `pipe2`/`F_SETPIPE_SZ`/`close`.
 const MAX_POOLED_PIPES: usize = 16;
 /// Back off across the entire pool if the kernel still refuses growth on reuse.
@@ -235,16 +234,20 @@ where
         if until_tune != 0 {
             until_tune = until_tune.saturating_sub(buffered);
             if until_tune == 0 {
-                if pipe.resized
-                    && let Ok(permit) = BULK_PIPES.try_acquire()
+                // A lone download benefits from shorter bursts. Only pay the
+                // extra buffering cost when competing for CPU with other relays.
+                bulk = BULK_PIPES.try_acquire().ok();
+                if bulk.is_some()
+                    && pipe.resized
+                    && BULK_PIPES.available_permits() < BULK_SLOTS - 1
                     && pipe.try_resize(DOWNLOAD_CHUNK as libc::c_int)
                 {
-                    bulk = Some(permit);
                     chunk = DOWNLOAD_CHUNK;
                 }
+                // Allow two windows of unsent data, not counting bytes in flight.
                 let client = socket2::SockRef::from(dst);
                 if matches!(client.tcp_notsent_lowat(), Ok(0)) {
-                    let _ = client.set_tcp_notsent_lowat(DOWNLOAD_LOWAT);
+                    let _ = client.set_tcp_notsent_lowat((2 * chunk) as u32);
                 }
             }
         }
@@ -281,9 +284,10 @@ where
     };
     // Only the read-side exits reach here, with an empty pipe. Never cache
     // oversize pipes, nor a partial write after failure or cancellation.
-    if bulk.is_none() || pipe.try_resize(SPLICE_CHUNK as libc::c_int) {
+    if chunk == SPLICE_CHUNK || pipe.try_resize(SPLICE_CHUNK as libc::c_int) {
         PIPE_POOL.release_empty(pipe);
     }
+    drop(bulk);
     result
 }
 
