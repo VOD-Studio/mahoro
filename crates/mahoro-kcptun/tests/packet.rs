@@ -1,11 +1,15 @@
+mod go_peer;
+mod vectors;
+
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader};
+use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
+use go_peer::GoPeer;
 use mahoro_kcptun::Config;
 use mahoro_kcptun::carrier::{PacketSession, effective_udp_mtu};
 use mahoro_kcptun::fec::{DATA_OVERHEAD, Packet as FecPacket, Shard};
@@ -13,6 +17,7 @@ use mahoro_kcptun::packet::{PacketEnvelope, PlaintextEnvelope};
 use mahoro_kcptun::session::Session;
 use mahoro_kcptun::wire::{Command as SegmentCommand, HEADER_LEN, Segment};
 use serde::Deserialize;
+use vectors::decode_hex;
 
 const CONVERSATION: u32 = 0xf172_a93c;
 const PASSPHRASE: &[u8] = b"packet-fixture";
@@ -67,14 +72,6 @@ struct PacketCase {
     udp_mtu: u16,
     payload: String,
     packets: Vec<String>,
-}
-
-fn decode_hex(value: &str) -> Vec<u8> {
-    assert_eq!(value.len() % 2, 0);
-    (0..value.len())
-        .step_by(2)
-        .map(|offset| u8::from_str_radix(&value[offset..offset + 2], 16).unwrap())
-        .collect()
 }
 
 #[test]
@@ -153,11 +150,6 @@ fn envelopes_match_pinned_go_packets_and_mtu() {
     }
 }
 
-struct GoPeer {
-    child: Child,
-    output: BufReader<ChildStdout>,
-}
-
 impl GoPeer {
     fn start(
         executable: &std::ffi::OsStr,
@@ -177,32 +169,7 @@ impl GoPeer {
             }
             Some(_) => panic!("unknown FEC fixture configuration"),
         }
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("start pinned Go packet peer");
-        let output = BufReader::new(child.stdout.take().unwrap());
-        Self { child, output }
-    }
-
-    fn next_line(&mut self) -> String {
-        let mut line = String::new();
-        self.output.read_line(&mut line).unwrap();
-        line.trim_end().to_owned()
-    }
-
-    fn finish(&mut self) {
-        drop(self.child.stdin.take());
-        assert!(self.child.wait().unwrap().success());
-    }
-}
-
-impl Drop for GoPeer {
-    fn drop(&mut self) {
-        drop(self.child.stdin.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        Self::spawn(&mut command, "start pinned Go packet peer")
     }
 }
 

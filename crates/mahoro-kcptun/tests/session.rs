@@ -1,9 +1,12 @@
+mod go_peer;
+
 use std::env;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::net::{SocketAddr, UdpSocket};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
+use go_peer::GoPeer;
 use mahoro_kcptun::Config;
 use mahoro_kcptun::carrier::{PacketSession, effective_receive_window, effective_send_window};
 use mahoro_kcptun::packet::PlaintextEnvelope;
@@ -770,27 +773,12 @@ fn fast_recovery_halves_the_flight_and_disabling_congestion_restores_the_flow_wi
     assert_eq!(sender.flush(55).len(), 7);
 }
 
-struct GoPeer {
-    child: Child,
-    output: BufReader<ChildStdout>,
-}
-
 impl GoPeer {
     fn start(executable: &std::ffi::OsStr, argument: &str) -> Self {
-        let mut child = Command::new(executable)
-            .arg(argument)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("start pinned Go UDP echo peer");
-        let output = BufReader::new(child.stdout.take().unwrap());
-        Self { child, output }
-    }
-
-    fn next_line(&mut self) -> String {
-        let mut line = String::new();
-        self.output.read_line(&mut line).unwrap();
-        line.trim_end().to_owned()
+        Self::spawn(
+            Command::new(executable).arg(argument),
+            "start pinned Go UDP echo peer",
+        )
     }
 
     fn write_command(&mut self, command: &[u8]) {
@@ -800,19 +788,6 @@ impl GoPeer {
             .unwrap()
             .write_all(command)
             .unwrap();
-    }
-
-    fn finish(&mut self) {
-        drop(self.child.stdin.take());
-        assert!(self.child.wait().unwrap().success());
-    }
-}
-
-impl Drop for GoPeer {
-    fn drop(&mut self) {
-        drop(self.child.stdin.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 

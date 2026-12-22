@@ -1,3 +1,5 @@
+mod vectors;
+
 use std::{env, fs};
 
 use mahoro_kcptun::{
@@ -6,6 +8,7 @@ use mahoro_kcptun::{
 };
 use serde::Deserialize;
 use serde_json::Value;
+use vectors::decode_hex;
 
 #[derive(Deserialize)]
 struct Vectors {
@@ -45,14 +48,6 @@ fn load_vectors() -> Vectors {
         |path| fs::read_to_string(path).expect("read live pinned Go vectors"),
     );
     serde_json::from_str(&vectors).expect("deserialize pinned Go vectors")
-}
-
-fn decode_hex(hex: &str) -> Vec<u8> {
-    assert_eq!(hex.len() % 2, 0);
-    (0..hex.len())
-        .step_by(2)
-        .map(|offset| u8::from_str_radix(&hex[offset..offset + 2], 16).expect("fixture hex byte"))
-        .collect()
 }
 
 #[test]

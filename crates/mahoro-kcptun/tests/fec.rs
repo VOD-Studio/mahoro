@@ -1,16 +1,21 @@
+mod go_peer;
+mod vectors;
+
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader};
+use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
+use go_peer::GoPeer;
 use mahoro_kcptun::carrier::PacketSession;
 use mahoro_kcptun::fec::{DATA_OVERHEAD, GroupCodec, Packet, Receiver, Recovered, Sender, Shard};
 use mahoro_kcptun::packet::PacketEnvelope;
 use mahoro_kcptun::session::{FlushMode, Session};
 use mahoro_kcptun::wire::{Command as SegmentCommand, Segment};
 use serde::Deserialize;
+use vectors::decode_hex;
 
 const CONVERSATION: u32 = 0xf172_a93c;
 
@@ -21,14 +26,6 @@ struct FecCase {
     udp_mtu: usize,
     payload: String,
     packets: Vec<String>,
-}
-
-fn decode_hex(value: &str) -> Vec<u8> {
-    assert_eq!(value.len() % 2, 0);
-    (0..value.len())
-        .step_by(2)
-        .map(|offset| u8::from_str_radix(&value[offset..offset + 2], 16).unwrap())
-        .collect()
 }
 
 fn load_vectors() -> Vec<FecCase> {
@@ -378,40 +375,12 @@ fn a_recovered_selective_ack_still_triggers_fast_retransmission() {
     assert_eq!(Segment::decode(&mut packet).unwrap().sequence, 0);
 }
 
-struct GoPeer {
-    child: Child,
-    output: BufReader<ChildStdout>,
-}
-
 impl GoPeer {
     fn start(executable: &std::ffi::OsStr, length: usize) -> Self {
-        let mut child = Command::new(executable)
-            .args(["echo", &length.to_string()])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("start pinned Go FEC peer");
-        let output = BufReader::new(child.stdout.take().unwrap());
-        Self { child, output }
-    }
-
-    fn next_line(&mut self) -> String {
-        let mut line = String::new();
-        self.output.read_line(&mut line).unwrap();
-        line.trim_end().to_owned()
-    }
-
-    fn finish(&mut self) {
-        drop(self.child.stdin.take());
-        assert!(self.child.wait().unwrap().success());
-    }
-}
-
-impl Drop for GoPeer {
-    fn drop(&mut self) {
-        drop(self.child.stdin.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        Self::spawn(
+            Command::new(executable).args(["echo", &length.to_string()]),
+            "start pinned Go FEC peer",
+        )
     }
 }
 
