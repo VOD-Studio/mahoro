@@ -15,7 +15,8 @@ use mahoro_common::metadata::Metadata;
 use mahoro_common::notes;
 use mahoro_dns::resolver::{DnsResolver, QueryInitiator, with_query_initiator};
 use mahoro_outbound::adapter::{
-    DatagramSocket, DirectIpPreference, resolve_direct_udp_target, resolve_udp_target,
+    DatagramSocket, DirectIpPreference, TrackedDatagram, resolve_direct_udp_target,
+    resolve_udp_target,
 };
 pub use mahoro_transport::socks5::SocksAddr;
 use tokio::sync::{Notify, mpsc};
@@ -23,7 +24,7 @@ use tokio::time::{Instant, Sleep, sleep};
 
 use crate::dial_retry::DialRetry;
 use crate::stats::{ConnectionTracker, NewTrackerParams};
-use crate::tunnel::Tunnel;
+use crate::tunnel::{MatchOutcome, Tunnel};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -71,6 +72,12 @@ struct UdpDestinations {
 }
 
 impl UdpDestinations {
+    fn new(original: &SocksAddr, destination: SocketAddr) -> Self {
+        let mut mappings = Self::default();
+        mappings.remember(original, destination);
+        mappings
+    }
+
     fn remember(&mut self, original: &SocksAddr, destination: SocketAddr) {
         let destination = destination.ip().to_canonical();
         match original {
@@ -217,45 +224,31 @@ impl Tunnel {
     /// returned future, not the borrowed packet, survives a pending write.
     pub async fn handle_udp_borrowed<R: Clone + Send, F: Future<Output = io::Result<()>> + Send>(
         &self,
-        metadata: Metadata,
+        mut metadata: Metadata,
         first: UdpPacket<R>,
         packets: &mut mpsc::Receiver<UdpPacket<R>>,
         lifetime: UdpSessionLifetime,
         on_upload: fn(&R),
         write_back: impl Fn(R, SocketAddr, Cow<'_, [u8]>) -> F + Send,
     ) -> io::Result<()> {
-        self.forward_inbound(
-            metadata.inbound_type,
-            self.trace_flow(
-                "udp",
-                self.relay_udp(metadata, first, packets, lifetime, on_upload, write_back),
-            ),
-        )
-        .await
-    }
-
-    async fn relay_udp<R: Clone + Send, F: Future<Output = io::Result<()>> + Send>(
-        &self,
-        metadata: Metadata,
-        first: UdpPacket<R>,
-        packets: &mut mpsc::Receiver<UdpPacket<R>>,
-        lifetime: UdpSessionLifetime,
-        on_upload: fn(&R),
-        write_back: impl Fn(R, SocketAddr, Cow<'_, [u8]>) -> F + Send,
-    ) -> io::Result<()> {
-        self.stats()
-            .with_trace(metadata, |metadata, id, guard| {
-                self.relay_udp_traced(
-                    metadata, first, packets, lifetime, on_upload, write_back, id, guard,
-                )
-            })
+        let inbound = metadata.inbound_type;
+        let relay = async {
+            self.stats()
+                .with_trace(&mut metadata, |metadata, id, guard| {
+                    self.relay_udp_traced(
+                        metadata, first, packets, lifetime, on_upload, write_back, id, guard,
+                    )
+                })
+                .await
+        };
+        self.forward_inbound(inbound, self.trace_flow("udp", relay))
             .await
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn relay_udp_traced<R: Clone + Send, F: Future<Output = io::Result<()>> + Send>(
         &self,
-        mut metadata: Metadata,
+        metadata: &mut Metadata,
         first: UdpPacket<R>,
         packets: &mut mpsc::Receiver<UdpPacket<R>>,
         lifetime: UdpSessionLifetime,
@@ -277,7 +270,7 @@ impl Tunnel {
             }
             return Err(io::Error::other("invalid UDP destination"));
         }
-        let buffered = self.sniff_udp(&mut metadata, &first.payload, packets).await;
+        let buffered = self.sniff_udp(metadata, &first.payload, packets).await;
         notes::mark(
             "sniff",
             if metadata.sniff_host.is_empty() {
@@ -286,10 +279,10 @@ impl Tunnel {
                 "matched"
             },
         );
-        Self::apply_dns_mapping(self.resolver(), &mut metadata);
+        Self::apply_dns_mapping(self.resolver(), metadata);
         #[cfg(feature = "mitm")]
         if let Some(runtime) = self.mitm_runtime()
-            && should_downgrade_quic(&runtime, &metadata, &first.payload, &buffered)
+            && should_downgrade_quic(&runtime, metadata, &first.payload, &buffered)
         {
             notes::finish("quic-downgrade");
             if let Some(guard) = trace_guard {
@@ -304,7 +297,7 @@ impl Tunnel {
             }
             return Ok(());
         }
-        let matched = match self.match_inbound(&mut metadata).await {
+        let matched = match self.match_inbound(metadata).await {
             Ok(matched) => matched,
             Err(error) => {
                 if let Some(guard) = trace_guard {
@@ -319,75 +312,22 @@ impl Tunnel {
                 return Err(error);
             }
         };
-        let mut ctx = self.dial_context();
-        ctx.resolver = first.resolver.clone();
-        let dial_metadata = metadata.pure();
-        let mut retry = DialRetry::new();
-        let mut attempt_num = 0u32;
-        let outbound = loop {
-            attempt_num = attempt_num.saturating_add(1);
-            let attempt_start = trace_guard.is_some().then(std::time::Instant::now);
-            let result = retry
-                .attempt(
-                    matched.adapter.dial_datagram(&dial_metadata, &ctx),
-                    |error| {
-                        self.log_dial_error(&matched, &metadata, error);
-                        if let (Some(guard), Some(start)) = (trace_guard.as_ref(), attempt_start) {
-                            let outcome = if error.kind() == io::ErrorKind::TimedOut {
-                                "timeout"
-                            } else {
-                                "error"
-                            };
-                            guard.record(TraceStage::DialAttempt {
-                                attempt: attempt_num,
-                                adapter: matched.adapter.name().to_owned(),
-                                network: "udp",
-                                outcome,
-                                duration_us: start.elapsed().as_micros() as u64,
-                                chain: Vec::new(),
-                                remote_dst: None,
-                                error: Some(error.to_string()),
-                            });
-                        }
-                    },
-                )
-                .await;
-            #[cfg(feature = "embed")]
-            if let Err(error) = &result
-                && self.allows_inbound(metadata.inbound_type)
-            {
-                self.stats().notify_dial_failure(&matched, &metadata, error);
-            }
-            match result {
-                Ok(Some(dial)) => {
-                    if let (Some(guard), Some(start)) = (trace_guard.as_ref(), attempt_start) {
-                        guard.record(TraceStage::DialAttempt {
-                            attempt: attempt_num,
-                            adapter: matched.adapter.name().to_owned(),
-                            network: "udp",
-                            outcome: "ok",
-                            duration_us: start.elapsed().as_micros() as u64,
-                            chain: dial.chain.clone(),
-                            remote_dst: (!dial.remote_destination.is_empty())
-                                .then(|| dial.remote_destination.clone()),
-                            error: None,
-                        });
-                    }
-                    break dial;
+        let outbound = match self
+            .dial_udp_route(metadata, &matched, &first.resolver, trace_guard.as_ref())
+            .await
+        {
+            Ok(dial) => dial,
+            Err(error) => {
+                if let Some(guard) = trace_guard {
+                    guard.finish(
+                        FlowStatus::Failed,
+                        "dial_failed",
+                        Some(&error.to_string()),
+                        0,
+                        0,
+                    );
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    if let Some(guard) = trace_guard {
-                        guard.finish(
-                            FlowStatus::Failed,
-                            "dial_failed",
-                            Some(&error.to_string()),
-                            0,
-                            0,
-                        );
-                    }
-                    return Err(error);
-                }
+                return Err(error);
             }
         };
         let destination = outbound.destination;
@@ -397,7 +337,7 @@ impl Tunnel {
             guard.mark_tracker_attached(&outbound.chain);
         }
         let tracker_params = NewTrackerParams {
-            metadata,
+            metadata: std::mem::take(metadata),
             chains: outbound.chain,
             provider_chains: outbound.provider_chain,
             rule: matched.rule_name,
@@ -418,9 +358,10 @@ impl Tunnel {
         }
 
         let socket = outbound.socket;
-        let mut mappings = UdpDestinations::default();
-        mappings.remember(&first.target, destination);
-        let route = Mutex::new((mappings, first.reply.clone()));
+        let route = Mutex::new((
+            UdpDestinations::new(&first.target, destination),
+            first.reply.clone(),
+        ));
         let activity = Mutex::new(Instant::now());
         let raw = socket.raw_datagram();
         let trace_ref = trace_guard.as_ref().map(FlowTraceGuard::trace);
@@ -556,6 +497,73 @@ impl Tunnel {
             }
         }
         result
+    }
+
+    // Keep retry state and any host override out of the long-lived packet loop.
+    async fn dial_udp_route(
+        &self,
+        metadata: &Metadata,
+        matched: &MatchOutcome,
+        resolver: &Arc<DnsResolver>,
+        trace_guard: Option<&FlowTraceGuard>,
+    ) -> io::Result<TrackedDatagram> {
+        let mut ctx = self.dial_context();
+        ctx.resolver = resolver.clone();
+        let pure = (!metadata.host.is_empty()).then(|| metadata.pure());
+        let dial_metadata = pure.as_ref().unwrap_or(metadata);
+        let mut retry = DialRetry::new();
+        let mut attempt_num = 0u32;
+        loop {
+            attempt_num = attempt_num.saturating_add(1);
+            let attempt_start = trace_guard.map(|_| std::time::Instant::now());
+            let result = retry
+                .attempt(
+                    matched.adapter.dial_datagram(dial_metadata, &ctx),
+                    |error| {
+                        self.log_dial_error(matched, metadata, error);
+                        if let (Some(guard), Some(start)) = (trace_guard, attempt_start) {
+                            let outcome = if error.kind() == io::ErrorKind::TimedOut {
+                                "timeout"
+                            } else {
+                                "error"
+                            };
+                            guard.record(TraceStage::DialAttempt {
+                                attempt: attempt_num,
+                                adapter: matched.adapter.name().to_owned(),
+                                network: "udp",
+                                outcome,
+                                duration_us: start.elapsed().as_micros() as u64,
+                                chain: Vec::new(),
+                                remote_dst: None,
+                                error: Some(error.to_string()),
+                            });
+                        }
+                    },
+                )
+                .await;
+            #[cfg(feature = "embed")]
+            if let Err(error) = &result
+                && self.allows_inbound(metadata.inbound_type)
+            {
+                self.stats().notify_dial_failure(matched, metadata, error);
+            }
+            if let Some(dial) = result? {
+                if let (Some(guard), Some(start)) = (trace_guard, attempt_start) {
+                    guard.record(TraceStage::DialAttempt {
+                        attempt: attempt_num,
+                        adapter: matched.adapter.name().to_owned(),
+                        network: "udp",
+                        outcome: "ok",
+                        duration_us: start.elapsed().as_micros() as u64,
+                        chain: dial.chain.clone(),
+                        remote_dst: (!dial.remote_destination.is_empty())
+                            .then(|| dial.remote_destination.clone()),
+                        error: None,
+                    });
+                }
+                return Ok(dial);
+            }
+        }
     }
 }
 

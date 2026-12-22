@@ -560,10 +560,11 @@ impl Tunnel {
         operation: impl Future<Output = io::Result<()>>,
     ) -> impl Future<Output = io::Result<()>> {
         use futures_util::future::Either::{Left, Right};
-        // Construct exactly one future. A forwarding task retains its largest
-        // variant until close, even after the connection has gone idle.
         if let Some(store) = &self.notes {
-            Left(Box::pin(async move {
+            // Box the relay itself, not the wrapper: the notes and task-local
+            // scopes then move just a pointer through their suspension points.
+            let operation = Box::pin(operation);
+            Left(async move {
                 let id = uuid::Uuid::new_v4();
                 let mut text = uuid::Uuid::encode_buffer();
                 store
@@ -573,7 +574,7 @@ impl Tunnel {
                         operation,
                     )
                     .await
-            }))
+            })
         } else if self.stats().compact() {
             Right(Left(mahoro_outbound::adapter::compact_relay(operation)))
         } else {

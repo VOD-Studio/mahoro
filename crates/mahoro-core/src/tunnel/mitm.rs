@@ -294,7 +294,7 @@ impl Interception {
     pub(super) async fn serve(
         self,
         inbound: InboundStream<'_>,
-        metadata: Metadata,
+        metadata: &mut Metadata,
         prefix: Vec<u8>,
         trace_guard: Option<FlowTraceGuard>,
     ) -> io::Result<()> {
@@ -341,7 +341,7 @@ impl Interception {
             sni: (is_tls && !metadata.sniff_host.is_empty()).then(|| metadata.sniff_host.clone()),
             routing_context: Some(mahoro_mitm::upstream::RoutingContext::new(
                 crate::mitm::MitmRoutingContext {
-                    metadata,
+                    metadata: std::mem::take(metadata),
                     trace: trace_guard.as_ref().map(FlowTraceGuard::trace),
                 },
             )),

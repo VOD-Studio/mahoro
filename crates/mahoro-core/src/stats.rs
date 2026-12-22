@@ -363,11 +363,11 @@ impl ConnectionManager {
         self.logbook.store(book);
     }
 
-    /// Keep a single copy of the forwarding future, even for untraced sessions.
-    pub(crate) fn with_trace<F: Future>(
+    /// Borrow the caller's routing state until it moves into the tracker or interceptor.
+    pub(crate) fn with_trace<'m, F: Future>(
         &self,
-        metadata: Metadata,
-        operation: impl FnOnce(Metadata, Option<Uuid>, Option<FlowTraceGuard>) -> F,
+        metadata: &'m mut Metadata,
+        operation: impl FnOnce(&'m mut Metadata, Option<Uuid>, Option<FlowTraceGuard>) -> F,
     ) -> impl Future<Output = F::Output> {
         use futures_util::future::Either::{Left, Right};
         if self.traces.is_enabled() {

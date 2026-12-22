@@ -136,7 +136,7 @@ impl AsyncWrite for InboundStream<'_> {
 impl Tunnel {
     /// Handles an accepted inbound TCP connection: optional SNI sniffing, rule matching,
     /// outbound dialing, live statistics registration, and cancellable bidirectional relay.
-    pub async fn handle_tcp<S>(&self, mut inbound: S, metadata: Metadata) -> io::Result<()>
+    pub async fn handle_tcp<S>(&self, mut inbound: S, mut metadata: Metadata) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
@@ -144,7 +144,7 @@ impl Tunnel {
             metadata.inbound_type,
             self.trace_flow(
                 "tcp",
-                self.handle_tcp_inner(InboundStream::Dyn(&mut inbound), metadata),
+                self.handle_tcp_inner(InboundStream::Dyn(&mut inbound), &mut metadata),
             ),
         )
         .await
@@ -155,13 +155,13 @@ impl Tunnel {
     pub async fn handle_tcp_stream(
         &self,
         inbound: TcpStream,
-        metadata: Metadata,
+        mut metadata: Metadata,
     ) -> io::Result<()> {
         self.forward_inbound(
             metadata.inbound_type,
             self.trace_flow(
                 "tcp",
-                self.handle_tcp_inner(InboundStream::Tcp(inbound), metadata),
+                self.handle_tcp_inner(InboundStream::Tcp(inbound), &mut metadata),
             ),
         )
         .await
@@ -170,7 +170,7 @@ impl Tunnel {
     async fn handle_tcp_inner(
         &self,
         inbound: InboundStream<'_>,
-        metadata: Metadata,
+        metadata: &mut Metadata,
     ) -> io::Result<()> {
         if metadata.inbound_type == InboundType::Vmess
             && metadata.network == Network::Tcp
@@ -194,11 +194,11 @@ impl Tunnel {
     async fn handle_tcp_traced(
         &self,
         mut inbound: InboundStream<'_>,
-        mut metadata: Metadata,
+        metadata: &mut Metadata,
         trace_id: Option<uuid::Uuid>,
         trace_guard: Option<FlowTraceGuard>,
     ) -> io::Result<()> {
-        Self::apply_dns_mapping(&self.resolver, &mut metadata);
+        Self::apply_dns_mapping(&self.resolver, metadata);
         let missing_fakeip = metadata.host.is_empty()
             && metadata
                 .dst_ip
@@ -206,7 +206,7 @@ impl Tunnel {
         #[cfg(feature = "mitm")]
         let (mut sniffed_prefix, sniffed) = if self.sniffer_enabled.load(Ordering::Acquire) {
             self.sniffer
-                .sniff_tcp(&mut inbound, &mut metadata, self.geo.as_deref())
+                .sniff_tcp(&mut inbound, metadata, self.geo.as_deref())
                 .await
         } else {
             (None, false)
@@ -214,7 +214,7 @@ impl Tunnel {
         #[cfg(not(feature = "mitm"))]
         let (sniffed_prefix, sniffed) = if self.sniffer_enabled.load(Ordering::Acquire) {
             self.sniffer
-                .sniff_tcp(&mut inbound, &mut metadata, self.geo.as_deref())
+                .sniff_tcp(&mut inbound, metadata, self.geo.as_deref())
                 .await
         } else {
             (None, false)
@@ -297,26 +297,25 @@ impl Tunnel {
             // Drive a single bounded read alongside routing and each dial. Only an
             // early handshake must wait for it; a normal dial cancels it on drop.
             let mut read = std::pin::pin!(inbound.first_payload());
-            let matched =
-                match prefetch_during(&mut read, &mut prefix, self.match_inbound(&mut metadata))
-                    .await
-                {
-                    Ok(matched) => matched,
-                    Err(error) => {
-                        if let Some(guard) = trace_guard {
-                            guard.finish(
-                                FlowStatus::Failed,
-                                "route_failed",
-                                Some(&error.to_string()),
-                                0,
-                                0,
-                            );
-                        }
-                        return Err(error);
+            let route = self.match_inbound(metadata);
+            let matched = match prefetch_during(&mut read, &mut prefix, std::pin::pin!(route)).await
+            {
+                Ok(matched) => matched,
+                Err(error) => {
+                    if let Some(guard) = trace_guard {
+                        guard.finish(
+                            FlowStatus::Failed,
+                            "route_failed",
+                            Some(&error.to_string()),
+                            0,
+                            0,
+                        );
                     }
-                };
+                    return Err(error);
+                }
+            };
             let ctx = self.dial_context();
-            let hosts_target = self.hosts_dial_target(&mut metadata);
+            let hosts_target = self.hosts_dial_target(metadata);
             let mut initial_upload = 0;
             let mut retry = DialRetry::new();
             let mut attempt_num = 0u32;
@@ -326,7 +325,7 @@ impl Tunnel {
                 let establish = async {
                     let connect = matched
                         .adapter
-                        .dial_tracked(hosts_target.as_ref().unwrap_or(&metadata), &ctx);
+                        .dial_tracked(hosts_target.as_ref().unwrap_or(metadata), &ctx);
                     let mut dial = prefetch_during(&mut read, &mut prefix, connect).await?;
                     if dial.stream.as_ref().needs_handshake() {
                         let payload = match prefix.as_deref() {
@@ -342,7 +341,7 @@ impl Tunnel {
                 };
                 let attempt = retry
                     .attempt(establish, |error| {
-                        self.log_dial_error(&matched, &metadata, error);
+                        self.log_dial_error(&matched, metadata, error);
                         if let (Some(guard), Some(start)) = (trace_guard.as_ref(), attempt_start) {
                             let outcome = if error.kind() == io::ErrorKind::TimedOut {
                                 "timeout"
@@ -366,7 +365,7 @@ impl Tunnel {
                 if let Err(error) = &attempt
                     && self.allows_inbound(metadata.inbound_type)
                 {
-                    self.stats().notify_dial_failure(&matched, &metadata, error);
+                    self.stats().notify_dial_failure(&matched, metadata, error);
                 }
                 match attempt {
                     Ok(Some(dial)) => {
@@ -414,7 +413,7 @@ impl Tunnel {
         }
 
         let tracker_params = NewTrackerParams {
-            metadata,
+            metadata: std::mem::take(metadata),
             chains: dial.chain,
             provider_chains: dial.provider_chain,
             rule: matched.rule_name,
