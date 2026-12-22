@@ -46,8 +46,14 @@ def category(metric):
     raise ValueError(f"no comparison policy for {metric}")
 
 
-def score(rows, rounds, limits, *, quick=False, kernels=False):
-    roles = KERNELS if kernels else ROLES
+def comparison_roles(kernels, meow):
+    if meow and not kernels:
+        raise ValueError("meow requires a kernel comparison")
+    return (*KERNELS, "meow") if meow else KERNELS if kernels else ROLES
+
+
+def score(rows, rounds, limits, *, quick=False, kernels=False, meow=False):
+    roles = comparison_roles(kernels, meow)
     # Compare by round, never by file position: launch order rotates each round.
     runs = {(row["round"], row["name"]): row["metrics"] for row in rows}
     expected = {(i, name) for i in range(rounds) for name in roles}
@@ -131,11 +137,14 @@ def main():
         if missing:
             parser.error(f"missing metrics: {sorted(missing)}")
     kernels = "concord" in reports[0]["sha256"]
-    if any(("concord" in report["sha256"]) != kernels for report in reports):
-        parser.error("compare three-kernel and regression summaries separately")
-    roles = KERNELS if kernels else ROLES
+    meow = "meow" in reports[0]["sha256"]
+    if any(("concord" in report["sha256"], "meow" in report["sha256"]) != (kernels, meow) for report in reports):
+        parser.error("compare different kernel sets and regression summaries separately")
+    roles = comparison_roles(kernels, meow)
     revisions = ({"build_rev": "mahoro", "concord_rev": "concord"} if kernels else
                  {"baseline_rev": "baseline", "build_rev": "build"})
+    if meow:
+        revisions["meow_rev"] = "meow"
     fields = ["metric", *roles]
     if not kernels:
         fields.extend(["change_pct", "limit_pct", "breaches", "regression"])

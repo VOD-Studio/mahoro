@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare standalone Mahoro, pinned Mihomo and optionally Concord on loopback.
+"""Compare standalone Mahoro, pinned Mihomo and optionally Concord and meow-rs on loopback.
 
 Measures:
   1. Binary sizes (unstripped and stripped copies)
@@ -268,9 +268,9 @@ def measure_dns(dns_port: int, name_template: str, count: int, workers: int = 8)
     }
 
 
-def bench_cli(binary: Path, sample_cfg: Path, home: Path, runs: int = 20, *, concord=False):
-    version = [binary, "--version" if concord else "-v"]
-    validate = ([binary, "-t", "-c", sample_cfg] if concord else
+def bench_cli(binary: Path, sample_cfg: Path, home: Path, runs: int = 20, *, kernel):
+    version = [binary, "--version" if kernel in ("concord", "meow") else "-v"]
+    validate = ([binary, "-t", "-c", sample_cfg] if kernel == "concord" else
                 [binary, "-d", home, "-f", sample_cfg, "-t"])
     v_times = []
     t_times = []
@@ -302,12 +302,17 @@ def concord_command(binary, home, config):
     return [binary, "run", "-d", home, "-c", config]
 
 
-def client_daemon(controller, binary, config, ctl, mixed, *, concord=False, home=None):
-    if concord:
-        # Standalone Concord takes the controller and secret from the profile, not flags.
+def meow_command(binary, home, config):
+    return [binary, "-d", home, "-f", config]
+
+
+def client_daemon(controller, binary, config, ctl, mixed, *, kernel, home=None, env=None):
+    command = {"concord": concord_command, "meow": meow_command}.get(kernel)
+    if command:
+        # These engines don't accept the reference's single-dash Controller flags.
         config.update({"external-controller": f"127.0.0.1:{ctl}", "secret": controller["SECRET"]})
     return controller["daemon"](binary, json.dumps(config), ctl, mixed, home=home, with_process=True,
-                                command=concord_command if concord else None)
+                                command=command, env=env)
 
 
 def bench_daemon(label: str, binary: Path, work: Path, sink_port: int, echo_port: int,
@@ -355,13 +360,20 @@ def bench_daemon(label: str, binary: Path, work: Path, sink_port: int, echo_port
             "MATCH,DIRECT",
         ],
     }
-    cfg_path = home / "config.json"
-    cfg_path.write_text(json.dumps(cfg))
+
+    def switch_route(route):
+        # File reload is shared by all clients; payload encoding is not.
+        cfg["rules"] = [f"MATCH,{route}"]
+        path = home / "config.yaml"
+        path.write_text(json.dumps(cfg))
+        status, _, result = controller["request"](ctl_port, "PUT", "/configs", {"path": str(path)})
+        if status != 204:
+            raise RuntimeError(f"{label}: reload {route}: {status} {result}")
 
     t0 = time.perf_counter()
     with contextlib.ExitStack() as stack:
         _, proc = stack.enter_context(
-            client_daemon(controller, binary, cfg, ctl_port, mixed_port, concord=label == "concord", home=home)
+            client_daemon(controller, binary, cfg, ctl_port, mixed_port, kernel=label, home=home)
         )
         boot_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         time.sleep(0.3)
@@ -376,16 +388,10 @@ def bench_daemon(label: str, binary: Path, work: Path, sink_port: int, echo_port
         dns_cached = measure_dns(dns_port, "cached.bench.test", 2000, workers=8)
         dns_uncached = measure_dns(dns_port, "u{idx}.bench.test", 600, workers=8)
 
-        # Switch MATCH rule to SS and measure SS-AEAD throughput
-        cfg["rules"] = ["MATCH,SS"]
-        status, _, _ = controller["request"](ctl_port, "PUT", "/configs", {"payload": json.dumps(cfg)})
-        assert status == 204
+        switch_route("SS")
         ss_mibs = measure_throughput_mibs(socks5_connect, mixed_port, sink_port, 32, 3)
 
-        # Switch MATCH rule to VMESS and measure VMess AES-128-GCM throughput
-        cfg["rules"] = ["MATCH,VMESS"]
-        status, _, _ = controller["request"](ctl_port, "PUT", "/configs", {"payload": json.dumps(cfg)})
-        assert status == 204
+        switch_route("VMESS")
         vmess_mibs = measure_throughput_mibs(socks5_connect, mixed_port, sink_port, 32, 3)
 
         post_rss_mib = round(read_rss_kib(proc.pid) / 1024.0, 2)
@@ -409,6 +415,7 @@ def main():
     parser.add_argument("--original", type=Path, required=True)
     parser.add_argument("--mahoro", type=Path, required=True)
     parser.add_argument("--concord", type=Path, help="also measure the Concord desktop executable")
+    parser.add_argument("--meow", type=Path, help="also measure meow-rs (meow-app, full build)")
     parser.add_argument("--extra", action="append", default=[],
                         help="Optional label=path binaries for size comparison")
     parser.add_argument("--json-out", type=Path)
@@ -467,6 +474,8 @@ def main():
                 clients = {"mihomo_go": original, "mahoro_release": mahoro}
                 if args.concord:
                     clients["concord"] = args.concord.resolve(strict=True)
+                if args.meow:
+                    clients["meow"] = args.meow.resolve(strict=True)
                 sizes = {}
                 results = {"sizes": sizes}
                 for label, binary in clients.items():
@@ -477,7 +486,7 @@ def main():
                     home = work / f"cli-{label}"
                     home.mkdir()
                     results[label] = {
-                        "cli": bench_cli(binary, sample_cfg, home, concord=label == "concord"),
+                        "cli": bench_cli(binary, sample_cfg, home, kernel=label),
                         "daemon": bench_daemon(label, binary, work, sink.port, echo.port,
                                                dns_up.port, ss_port, vmess_port),
                     }

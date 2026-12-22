@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark Mahoro and Mihomo alongside a frozen Mahoro release or Concord on Linux."""
+"""Benchmark Mahoro and Mihomo against a frozen release or other proxy kernels on Linux."""
 import argparse
 from contextlib import closing, nullcontext
 import json
@@ -78,12 +78,12 @@ def measure(binary, nodes, upstream, load, args, row):
               "dns": {"enable": True, "listen": f"{IP}:{dns}", "use-hosts": True,
                       "enhanced-mode": "redir-host", "nameserver": [f"{IP}:{upstream}"]}}
     metrics["size_bytes"] = binary.stat().st_size
-    concord = row["name"] == "concord"
+    kernel = row["name"]
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp, "config.yaml")
         path.write_text(json.dumps(config))
-        metrics.update(bench["bench_cli"](binary, path, Path(tmp), runs=1 if quick else 5, concord=concord))
-    with bench["client_daemon"](proxy["controller"], binary, config, ctl, mixed, concord=concord) as (home, proc):
+        metrics.update(bench["bench_cli"](binary, path, Path(tmp), runs=1 if quick else 5, kernel=kernel))
+    with bench["client_daemon"](proxy["controller"], binary, config, ctl, mixed, kernel=kernel) as (home, proc):
         memory(proc, "start", metrics)
 
         def reload_config():
@@ -173,6 +173,11 @@ def run_rounds(args, binaries, rows):
         subprocess.run(["go", "build", "-o", load, CASES.parent / "fixtures/loopback-load/main.go"], check=True)
         ctl, mixed, *ports = free_ports(8)
         nodes, listeners = relay_config(ports)
+        if "meow" in binaries:
+            # meow-rs has no TUIC outbound. Keep the workload identical for
+            # every client, including validation, reload and cumulative CPU.
+            nodes = [n for n in nodes if n["name"] != "TUIC"]
+            listeners = [l for l in listeners if l["name"] != "TUIC"]
         relay = {"mixed-port": mixed, "mode": "direct", "log-level": "silent", "listeners": listeners}
         files = {"cert.pem": cert.read_bytes(), "key.pem": key.read_bytes()}
         with daemon(binaries["mihomo"], json.dumps(relay), ctl, mixed, files):
@@ -203,8 +208,10 @@ def main():
     comparison = parser.add_mutually_exclusive_group(required=True)
     comparison.add_argument("--baseline", type=Path, help="frozen Mahoro for the regression gate")
     comparison.add_argument("--concord", type=Path, help="Concord desktop for a three-kernel comparison (no gate)")
+    parser.add_argument("--meow", type=Path, help="include meow-rs with --concord (omit TUIC on all four)")
+    parser.add_argument("--meow-rev", default="", help="revision label for meow-rs")
     parser.add_argument("--build", type=Path, default="target/release/mahoro")
-    parser.add_argument("--rounds", type=int, help="rotating rounds (default 6; 1 for --quick)")
+    parser.add_argument("--rounds", type=int, help="rotating rounds (6 by default, 8 with --meow, 1 for --quick)")
     parser.add_argument("--quick", action="store_true", help="smoke test only, no regression decisions")
     parser.add_argument("--report-only", action="store_true", help="report but do not block on regressions")
     parser.add_argument("--limit", action="append", default=[], metavar="GROUP=PERCENT",
@@ -222,8 +229,12 @@ def main():
         parser.error("--mitm, --tun, --limit and --baseline-rev require --baseline")
     if args.concord_rev and not args.concord:
         parser.error("--concord-rev requires --concord")
+    if args.meow and not args.concord:
+        parser.error("--meow requires --concord")
+    if args.meow_rev and not args.meow:
+        parser.error("--meow-rev requires --meow")
     if args.rounds is None:
-        args.rounds = 1 if args.quick else 6
+        args.rounds = 1 if args.quick else (8 if args.meow else 6)
     if not __debug__:
         parser.error("run without -O so workload integrity checks are active")
     if args.rounds < 1 or args.soak_cycles < 0 or args.soak_cycles == 1:
@@ -235,11 +246,13 @@ def main():
     if args.concord:
         binaries = {"mahoro": args.build.resolve(), "mihomo": args.original.resolve(),
                     "concord": args.concord.resolve()}
+        if args.meow:
+            binaries["meow"] = args.meow.resolve()
     else:
         binaries = {"baseline": args.baseline.resolve(), "build": args.build.resolve(),
                     "mihomo": args.original.resolve()}
     # A fresh linker output can account its executable mappings as Private_Dirty
-    # until writeback. Put all three on the same footing before the first launch.
+    # until writeback. Put every binary on the same footing before launch.
     for binary in binaries.values():
         with binary.open("rb") as executable:
             os.fsync(executable.fileno())
@@ -247,11 +260,16 @@ def main():
     summary_path = args.json_out.with_suffix(".summary.json")
     summary = report["metadata"](binaries, args, limits)
     summary["workloads"] = {k: getattr(args, k) for k in ("mitm", "tun", "impaired", "soak_cycles")}
+    if args.meow:
+        summary["meow_rev"] = args.meow_rev
+        summary["workloads"]["excluded"] = ["TUIC"]
+    summary["cpu_affinity"] = sorted(os.sched_getaffinity(0))
     publish(summary_path, summary)
     rows = []
     run_rounds(args, binaries, rows)
     try:
-        metrics = report["score"](rows, args.rounds, limits, quick=args.quick, kernels=bool(args.concord))
+        metrics = report["score"](rows, args.rounds, limits, quick=args.quick,
+                                  kernels=bool(args.concord), meow=bool(args.meow))
     except ValueError as exc:
         raise SystemExit(f"{exc}; no score, see {args.json_out}") from exc
     regressions = [key for key, result in metrics.items() if result.get("regression")]

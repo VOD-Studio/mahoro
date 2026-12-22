@@ -276,15 +276,9 @@ def measure(binary, name, nodes, relay, load, args, report, index, libraries=Non
     config = {"mode": "rule", "log-level": "silent", "mixed-port": mixed, "ipv6": True,
               "proxies": nodes, "proxy-groups": [{"name": "Route", "type": "select",
               "proxies": ["DIRECT", *(node["name"] for node in nodes)]}], "rules": harness["RULES"]}
-    concord = name == "concord"
     with instrument(libraries) if libraries else nullcontext() as profiler:
-        if profiler:
-            if concord:
-                config.update({"external-controller": f"{IP}:{ctl}", "secret": controller["SECRET"]})
-            daemon = harness["daemon"](binary, json.dumps(config), ctl, mixed, with_process=True,
-                                       command=bench["concord_command"] if concord else None, env=profiler.env)
-        else:
-            daemon = bench["client_daemon"](controller, binary, config, ctl, mixed, concord=concord)
+        daemon = bench["client_daemon"](controller, binary, config, ctl, mixed, kernel=name,
+                                        env=profiler.env if profiler else None)
         with checked(daemon, name, report["exits"]) as proc:
             for route in args.routes:
                 select_route(ctl, route)

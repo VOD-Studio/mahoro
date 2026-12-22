@@ -73,7 +73,7 @@ fixed across runs. Loopback throughput is not WAN throughput.
   dirty memory. Growth is the positive change from the first to last cycle,
   not proof of a leak. Use `--rounds 1 --report-only` for a long exploratory run.
 
-### Three kernels on one host
+### Three or four kernels on one host
 
 Use `--concord` instead of `--baseline` to rotate Mahoro, Mihomo and the
 [Concord](https://github.com/concord-net/concord) desktop executable. Build the
@@ -90,6 +90,14 @@ unshare --user --map-root-user --net sh -ec 'ip link set lo up; exec "$@"' sh \
   --impaired --soak-cycles 10 --json-out target/bench/kernels.json
 python3 tests/parity/benchmark-report.py --markdown target/bench/kernels.summary.json
 ```
+
+For a four-way comparison build the full [meow-rs](https://github.com/meow-rs/meow-rs)
+daemon with `(cd ../meow-rs && cargo +stable build --release --locked -p meow-app)`.
+Add `--meow ../meow-rs/target/release/meow --meow-rev "$(git -C ../meow-rs rev-parse HEAD)"`
+to the `--concord` command. This rotates all four engines through eight rounds
+by default, dropping TUIC from **every** profile because meow-rs lacks it.
+Don't compare total CPU or memory with a run containing TUIC. The CLI, DNS
+and TCP smoke runner `benchmark-vs-mihomo.py` also accepts `--meow PATH`.
 
 Run long bursts in a fresh loopback-only network namespace as above to avoid
 filling the host's connection tracking table. This needs unprivileged user

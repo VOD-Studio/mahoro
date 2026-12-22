@@ -68,6 +68,16 @@ class RegressionGate(unittest.TestCase):
             with self.assertRaises(ValueError):
                 score(invalid, 3, limits([]), quick=True, kernels=True)
 
+    def test_four_kernel_results_require_all_four_in_every_round(self):
+        rows = [{"round": i, "name": name, "metrics": {"dns_cpu_ms": 10 * j + i}, "failures": {}}
+                for i in range(2) for j, name in enumerate(("meow", "mahoro", "concord", "mihomo"))]
+        result = score(rows, 2, limits([]), kernels=True, meow=True)["dns_cpu_ms"]
+        self.assertEqual(result, {"meow": 0.5, "mahoro": 10.5, "concord": 20.5, "mihomo": 30.5, "category": "cpu"})
+        with self.assertRaises(ValueError):
+            score(rows[1:], 2, limits([]), quick=True, kernels=True, meow=True)
+        with self.assertRaises(ValueError):
+            score(rows, 2, limits([]), kernels=True)
+
     def test_incomplete_or_corrupt_runs_cannot_pass_even_smoke_mode(self):
         rows = runs({"reload_ms": 12}, [{"reload_ms": 13}])
         for invalid in (rows[:2], rows + [rows[0]], [*rows[:2], dict(rows[2], failures={"dns": "timeout"})],
