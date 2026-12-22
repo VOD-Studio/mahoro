@@ -109,20 +109,35 @@ ssize_t write(int fd, const void *p, size_t n) {
 ssize_t send(int fd, const void *p, size_t n, int flags) {
     return record(TX, n, syscall(SYS_sendto, fd, p, prepare(fd, n), flags, NULL, 0));
 }
+// Called only when the total exceeds the pressure limit. Both vectored
+// entry points must submit a real prefix without touching the caller's iovecs.
+static struct iovec prefix(const struct iovec *v, size_t limit) {
+    while (!v->iov_len) v++;
+    struct iovec first = *v;
+    if (first.iov_len > limit) first.iov_len = limit;
+    return first;
+}
+
 ssize_t writev(int fd, const struct iovec *v, int count) {
     if (count <= 0 || !tcp(fd)) return syscall(SYS_writev, fd, v, count);
     size_t n = total(v, count);
     size_t limit = prepare(fd, n);
-    if (limit < n && v[0].iov_len) {
-        struct iovec first = v[0];
-        if (first.iov_len > limit) first.iov_len = limit;
+    if (limit < n) {
+        struct iovec first = prefix(v, limit);
         return record(TXV, n, syscall(SYS_writev, fd, &first, 1));
     }
     return record(TXV, n, syscall(SYS_writev, fd, v, count));
 }
 ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) {
     size_t n = total(msg->msg_iov, msg->msg_iovlen);
-    prepare(fd, n);
+    size_t limit = prepare(fd, n);
+    if (limit < n) {
+        struct iovec first = prefix(msg->msg_iov, limit);
+        struct msghdr partial = *msg;
+        partial.msg_iov = &first;
+        partial.msg_iovlen = 1;
+        return record(TXV, n, syscall(SYS_sendmsg, fd, &partial, flags));
+    }
     return record(TXV, n, syscall(SYS_sendmsg, fd, msg, flags));
 }
 ssize_t splice(int in, loff_t *in_off, int out, loff_t *out_off, size_t n, unsigned flags) {
