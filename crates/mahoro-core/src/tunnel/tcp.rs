@@ -471,8 +471,7 @@ impl Tunnel {
                 TcpSpliceTarget::Raw(tcp) => (tcp, false),
                 TcpSpliceTarget::VlessResponseHeader(tcp) => (tcp, true),
             };
-            let trace_ref = trace_guard.as_ref().map(FlowTraceGuard::trace);
-            let first_reply = std::sync::atomic::AtomicBool::new(false);
+            let mut first_reply = trace_guard.as_ref().map(FlowTraceGuard::trace);
             let result = mahoro_net::splice::splice_bidirectional_with_download_prelude(
                 in_tcp,
                 out_tcp,
@@ -487,8 +486,7 @@ impl Tunnel {
                 |n| {
                     tracker.record_download(n as i64);
                     if n > 0
-                        && let Some(flow) = &trace_ref
-                        && !first_reply.swap(true, Ordering::AcqRel)
+                        && let Some(flow) = first_reply.take()
                     {
                         flow.record_stage(TraceStage::FirstReply { bytes: n });
                     }

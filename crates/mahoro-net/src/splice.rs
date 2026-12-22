@@ -11,11 +11,14 @@ use tokio::io::Interest;
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
-/// Two GSO batches per pipe. Larger pipes drain the per-user pipe page
-/// allowance quickly with two directions and multiple concurrent relays.
+/// Keep pooled pipes and short exchanges at two GSO batches.
 const SPLICE_CHUNK: usize = 128 * 1024;
+/// Only sustained downloads can borrow another two batches. Bound the
+/// additional per-user pipe quota across all relays to 2 MiB.
+const DOWNLOAD_CHUNK: usize = 2 * SPLICE_CHUNK;
+static BULK_PIPES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
 /// Limit unsent client data, not bytes already in flight.
-const DOWNLOAD_LOWAT: u32 = 512 * 1024;
+const DOWNLOAD_LOWAT: u32 = 2 * DOWNLOAD_CHUNK as u32;
 /// Maximum cached idle pipes kept to amortize `pipe2`/`F_SETPIPE_SZ`/`close`.
 const MAX_POOLED_PIPES: usize = 16;
 /// Back off across the entire pool if the kernel still refuses growth on reuse.
@@ -112,12 +115,16 @@ impl Pipe {
     }
 
     fn resize(&mut self, target_size: libc::c_int) {
+        self.resized = self.try_resize(target_size);
+    }
+
+    fn try_resize(&self, target_size: libc::c_int) -> bool {
         #[expect(
             unsafe_code,
             reason = "F_SETPIPE_SZ resizes the owned kernel pipe buffer"
         )]
         let size = unsafe { libc::fcntl(self.write.as_raw_fd(), libc::F_SETPIPE_SZ, target_size) };
-        self.resized = size >= target_size;
+        size >= target_size
     }
 }
 
@@ -191,37 +198,50 @@ where
     // per-direction waker instead of queueing a new waiter on each stall.
     // Idle directions don't borrow a pipe until their first readable event.
     poll_fn(|cx| src.poll_read_ready(cx)).await?;
-    let pipe = PIPE_POOL.acquire()?;
-    let pipe_rd = pipe.read.as_raw_fd();
-    let pipe_wr = pipe.write.as_raw_fd();
+    let mut pipe = PIPE_POOL.acquire()?;
     let src_fd = src.as_raw_fd();
     let dst_fd = dst.as_raw_fd();
     let mut until_tune: usize = if download { 64 * 1024 } else { 0 };
-    loop {
+    let mut bulk = None;
+    let mut chunk = SPLICE_CHUNK;
+    let mut started = false;
+    let result = loop {
         let mut buffered = match src.try_io(Interest::READABLE, || {
-            splice_fd(src_fd, pipe_wr, SPLICE_CHUNK)
+            splice_fd(src_fd, pipe.write.as_raw_fd(), chunk)
         }) {
             Ok(0) => {
                 shutdown_write(dst);
-                PIPE_POOL.release_empty(pipe);
-                return Ok(());
+                break Ok(());
             }
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                poll_fn(|cx| src.poll_read_ready(cx)).await?;
+                // Prefetch or the VLESS prelude may have consumed the entire
+                // readable event. Don't pin an idle reverse pipe for the body.
+                if !started {
+                    PIPE_POOL.release_empty(pipe);
+                    poll_fn(|cx| src.poll_read_ready(cx)).await?;
+                    pipe = PIPE_POOL.acquire()?;
+                } else {
+                    poll_fn(|cx| src.poll_read_ready(cx)).await?;
+                }
                 continue;
             }
-            Err(e) => {
-                PIPE_POOL.release_empty(pipe);
-                return Err(e);
-            }
+            Err(e) => break Err(e),
         };
+        started = true;
 
         // Count across short reads: a relay peer may only send 16 KiB at a
         // time, even on a sustained download. Skip the syscalls for short replies.
         if until_tune != 0 {
             until_tune = until_tune.saturating_sub(buffered);
             if until_tune == 0 {
+                if pipe.resized
+                    && let Ok(permit) = BULK_PIPES.try_acquire()
+                    && pipe.try_resize(DOWNLOAD_CHUNK as libc::c_int)
+                {
+                    bulk = Some(permit);
+                    chunk = DOWNLOAD_CHUNK;
+                }
                 let client = socket2::SockRef::from(dst);
                 if matches!(client.tcp_notsent_lowat(), Ok(0)) {
                     let _ = client.set_tcp_notsent_lowat(DOWNLOAD_LOWAT);
@@ -232,7 +252,9 @@ where
         // an error or awaiting readiness so cancellation cannot lose progress.
         let mut unreported = buffered;
         while buffered > 0 {
-            let result = dst.try_io(Interest::WRITABLE, || splice_fd(pipe_rd, dst_fd, buffered));
+            let result = dst.try_io(Interest::WRITABLE, || {
+                splice_fd(pipe.read.as_raw_fd(), dst_fd, buffered)
+            });
             if let Ok(n @ 1..) = result {
                 buffered -= n;
                 continue;
@@ -256,7 +278,13 @@ where
             }
         }
         on_bytes(unreported);
+    };
+    // Only the read-side exits reach here, with an empty pipe. Never cache
+    // oversize pipes, nor a partial write after failure or cancellation.
+    if bulk.is_none() || pipe.try_resize(SPLICE_CHUNK as libc::c_int) {
+        PIPE_POOL.release_empty(pipe);
     }
+    result
 }
 
 /// Relays bytes in both directions between two [`TcpStream`]s via kernel `splice(2)`.
