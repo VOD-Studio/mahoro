@@ -28,15 +28,21 @@ fn private_ca_profile_checks_the_chain_and_sends_the_configured_identity() {
     let key = client_key.serialize_pem();
     let mut client_roots = RootCertStore::empty();
     client_roots.add(ca.der().clone()).unwrap();
-    let verifier = WebPkiClientVerifier::builder(Arc::new(client_roots))
-        .build()
-        .unwrap();
+    #[expect(
+        deprecated,
+        reason = "match the OpenVPN fixture's ring-only TLS backend"
+    )]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider.clone())
+            .build()
+            .unwrap();
     let other_root = generate_ca("Unrelated fixture CA").0.pem();
     for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
-        let builder = ServerConfig::builder_with_protocol_versions(&[version]);
-        let provider = builder.crypto_provider().clone();
         let server_config = Arc::new(
-            builder
+            ServerConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(&[version])
+                .unwrap()
                 .with_client_cert_verifier(verifier.clone())
                 .with_single_cert(
                     vec![server.der().clone()],
@@ -62,7 +68,11 @@ fn private_ca_profile_checks_the_chain_and_sends_the_configured_identity() {
         assert!(peer.server_name().is_none());
 
         config.ca = other_root.as_bytes();
-        let wrong_root = config.prepare().unwrap().tls_config(provider).unwrap();
+        let wrong_root = config
+            .prepare()
+            .unwrap()
+            .tls_config(provider.clone())
+            .unwrap();
         let mut tunnel = wrong_root.connection().unwrap();
         let mut peer = ServerConnection::new(server_config).unwrap();
         let result = handshake(&mut tunnel, &mut peer);
