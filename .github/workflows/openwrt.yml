@@ -41,12 +41,13 @@ jobs:
       - name: Package all targets and test isolated x86-64 routers
         run: |
           export APK="$PWD/inputs/sbin/apk.static" NODE_PATH="$PWD/inputs/node_modules"
-          export CHROMIUM="$(command -v google-chrome)"
+          CHROMIUM="$(command -v google-chrome)"
+          export CHROMIUM
           for arch in x86_64 aarch64_generic arm_cortex-a7_neon-vfpv4 riscv64_generic; do
             for format in ipk apk; do
               python openwrt/build.py --cache inputs --arch "$arch" --format "$format" --output "packages/$arch"
             done
-            (cd "packages/$arch" && sha256sum *.ipk *.apk > SHA256SUMS.txt)
+            (cd "packages/$arch" && sha256sum -- *.ipk *.apk > SHA256SUMS.txt)
           done
           mkdir -p inputs/test
           cp packages/x86_64/* inputs/test/

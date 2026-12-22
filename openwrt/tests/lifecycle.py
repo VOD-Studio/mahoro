@@ -46,6 +46,10 @@ def wait_for(test, description):
     raise RuntimeError(f"not ready: {description}")
 
 
+def wait_running(description):
+    wait_for(lambda: guest(INIT, "running", check=False).returncode == 0, description)
+
+
 def install(revision, *, ui=False, downgrade=False):
     def local(name):
         path = next(packages.glob(f"{name}[-_]*-r{revision}*.{fmt}"))
@@ -139,10 +143,20 @@ def network():
     guest("nft", "add", "table", "inet", "other")
     guest("nft", "add", "chain", "inet", "other", "unrelated")
     guest("nft", "add", "rule", "inet", "other", "unrelated", "counter", "return")
+    # Serve a fixed page without a reverse DNS lookup in the isolated WAN.
+    origin = root / "tmp/origin"
+    origin.mkdir()
+    (origin / "index.html").write_text("ok\n")
+    server = subprocess.Popen([*wan, "chroot", root, "uhttpd", "-f", "-h", "/tmp/origin",
+                               "-p", f"{WAN}:18080", "-p", f"{WAN}:53"], env={"PATH": PATH})
+
+    def ready(port):
+        if server.poll() is not None:
+            raise RuntimeError(f"WAN uhttpd exited with status {server.returncode}")
+        return fetch(lan, CLIENT, WAN, port) == 200
+
     for port in [18080, 53]:
-        subprocess.Popen([*wan, sys.executable, "-m", "http.server", str(port), "--bind", WAN,
-                          "--directory", str(root / "tmp")], stderr=subprocess.DEVNULL)
-        wait_for(lambda: fetch(lan, CLIENT, WAN, port) == 200, f"origin {port}")
+        wait_for(lambda: ready(port), f"origin {port}")
 
 
 def connectivity(intercept, *, reject=True):
@@ -217,7 +231,7 @@ def lifecycle():
     guest("uci", "set", "mahoro.main.enabled=1")
     guest("uci", "commit", "mahoro")
     guest(INIT, "start")
-    guest(INIT, "running")
+    wait_running("initial start")
     run("curl", "--proxy", "http://127.0.0.1:17890", "--noproxy", "", "--max-time", "3",
         "-fsS", "-o", "/dev/null", f"http://{WAN}:18080/")
     assert fetch(lan, CLIENT, "192.168.1.1", 17890) == 0
@@ -239,7 +253,7 @@ def lifecycle():
     policy.write_text(good)
     for action in ["reload", "reload", "restart"]:
         guest(INIT, action)
-        guest(INIT, "running")
+        wait_running(action)
         connectivity(True)
     print("Repeated apply, bypass, local management, DNS port and unrelated state passed", flush=True)
     previous = read("ubus", "call", "service", "list", '{"name":"mahoro"}')
@@ -252,12 +266,12 @@ def lifecycle():
     assert install(2) != 0
     assert "-r2" in package_version()
     assert read("ubus", "call", "service", "list", '{"name":"mahoro"}') == previous
-    guest(INIT, "running")
+    wait_running("last-good service after failed upgrade")
     connectivity(True)
     # The old executable and generated config must survive the package swap,
     # not merely remain mapped into one process that can never respawn.
     guest("ubus", "call", "service", "signal", '{"name":"mahoro","instance":"main","signal":9}')
-    wait_for(lambda: guest(INIT, "running", check=False).returncode == 0, "last-good respawn")
+    wait_running("last-good respawn")
     current = json.loads(read("ubus", "call", "service", "list", '{"name":"mahoro"}'))
     assert current["mahoro"]["instances"]["main"]["pid"] != previous_pid
     connectivity(True)
@@ -268,13 +282,13 @@ def lifecycle():
     assert "-r2" in package_version()
     assert policy.read_text() == good
     assert read("uci", "get", "mahoro.main.bypass") == BYPASS
-    guest(INIT, "running")
+    wait_running("upgraded service")
     connectivity(True)
     # A valid config with an unavailable bind address fails *after* validation.
     guest("uci", "set", "mahoro.main.address=192.168.1.254")
     guest("uci", "commit", "mahoro")
     assert guest(INIT, "reload", check=False).returncode != 0
-    guest(INIT, "running")
+    wait_running("bind rollback")
     connectivity(True)
     guest("uci", "set", "mahoro.main.address=192.168.1.1")
     guest("uci", "commit", "mahoro")
