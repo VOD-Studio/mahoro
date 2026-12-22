@@ -285,105 +285,123 @@ impl Tunnel {
     }
 }
 
-pub(super) async fn handle_tcp_mitm(
-    runtime: Arc<crate::mitm::MitmRuntime>,
-    inbound: InboundStream<'_>,
-    metadata: Metadata,
-    prefix: Vec<u8>,
-    trace_guard: Option<FlowTraceGuard>,
-) -> io::Result<()> {
-    let target_host = if !metadata.host.is_empty() {
-        metadata.host.clone()
-    } else {
-        metadata.sniff_host.clone()
-    };
-    let sni = (!metadata.sniff_host.is_empty()).then(|| metadata.sniff_host.clone());
-    let connection_id = runtime.engine.next_connection_id();
-    let _trace_reg = trace_guard
-        .as_ref()
-        .map(|guard| runtime.register_trace(connection_id, guard.trace()));
-    let routing_context = Some(mahoro_mitm::upstream::RoutingContext::new(
-        crate::mitm::MitmRoutingContext {
-            metadata: metadata.clone(),
-            trace: trace_guard.as_ref().map(FlowTraceGuard::trace),
-        },
-    ));
-    let ctx = mahoro_mitm::http_engine::ConnectionContext {
-        connection_id,
-        client_addr: metadata
-            .src_ip
-            .map(|ip| SocketAddr::new(ip, metadata.src_port)),
-        target_host,
-        dst_ip: metadata.dst_ip,
-        target_port: metadata.dst_port,
-        is_tls: true,
-        sni,
-        routing_context,
-    };
-    let result = match inbound {
-        InboundStream::Tcp(tcp) => {
-            if prefix.is_empty() {
-                runtime.engine.handle_tls(tcp, ctx).await
-            } else {
-                runtime
-                    .engine
-                    .handle_tls(mahoro_mitm::engine::PrefixedStream::new(prefix, tcp), ctx)
-                    .await
+pub(super) enum Interception {
+    Tls(Arc<crate::mitm::MitmRuntime>),
+    Http(Arc<crate::mitm::HttpEngineRuntime>),
+}
+
+impl Interception {
+    pub(super) async fn serve(
+        self,
+        inbound: InboundStream<'_>,
+        metadata: Metadata,
+        prefix: Vec<u8>,
+        trace_guard: Option<FlowTraceGuard>,
+    ) -> io::Result<()> {
+        use mahoro_mitm::engine::PrefixedStream;
+        use tokio_util::either::Either;
+
+        let (connection_id, _registration) = match &self {
+            Self::Tls(runtime) => {
+                let id = runtime.engine.next_connection_id();
+                let registration = trace_guard
+                    .as_ref()
+                    .map(|guard| runtime.register_trace(id, guard.trace()));
+                (id, registration)
             }
-        }
-        InboundStream::Dyn(stream) => {
-            // `MitmEngine::handle_tls` requires a `'static` stream while `Tunnel::handle_tcp`
-            // accepts borrowed streams. Bridge via a duplex pipe and drain outbound bytes/alerts
-            // before cancelling the inbound pump.
-            let (mitm_io, bridge_io) = tokio::io::duplex(64 * 1024);
-            let (mut in_read, mut in_write) = tokio::io::split(stream);
-            let (mut br_read, mut br_write) = tokio::io::split(bridge_io);
-            let mitm_and_drain = async {
-                let (res, ()) = tokio::join!(
-                    async move {
-                        if prefix.is_empty() {
-                            runtime.engine.handle_tls(mitm_io, ctx).await
-                        } else {
-                            runtime
-                                .engine
-                                .handle_tls(
-                                    mahoro_mitm::engine::PrefixedStream::new(prefix, mitm_io),
-                                    ctx,
-                                )
-                                .await
-                        }
-                    },
-                    async {
+            Self::Http(runtime) => {
+                let id = runtime.next_connection_id();
+                let registration = trace_guard.as_ref().map(|guard| {
+                    guard.record(TraceStage::MitmIntercept {
+                        mode: "http_engine",
+                        alpn: Some("http/1.1".to_owned()),
+                        handshake_ok: None,
+                        pinning_alert: None,
+                        error: None,
+                    });
+                    runtime.register_trace(id, guard.trace())
+                });
+                (id, registration)
+            }
+        };
+        let is_tls = matches!(self, Self::Tls(_));
+        let ctx = mahoro_mitm::http_engine::ConnectionContext {
+            connection_id,
+            client_addr: metadata
+                .src_ip
+                .map(|ip| SocketAddr::new(ip, metadata.src_port)),
+            target_host: if metadata.host.is_empty() {
+                metadata.sniff_host.clone()
+            } else {
+                metadata.host.clone()
+            },
+            dst_ip: metadata.dst_ip,
+            target_port: metadata.dst_port,
+            is_tls,
+            sni: (is_tls && !metadata.sniff_host.is_empty()).then(|| metadata.sniff_host.clone()),
+            routing_context: Some(mahoro_mitm::upstream::RoutingContext::new(
+                crate::mitm::MitmRoutingContext {
+                    metadata,
+                    trace: trace_guard.as_ref().map(FlowTraceGuard::trace),
+                },
+            )),
+        };
+
+        // Use one concrete stream type for all four combinations of socket,
+        // bridge and replay prefix, without boxing I/O or losing vectored writes.
+        let serve = |stream| {
+            let io = if prefix.is_empty() {
+                Either::Left(stream)
+            } else {
+                Either::Right(PrefixedStream::new(prefix, stream))
+            };
+            match &self {
+                // Only intercepted TLS connections need a handshake and raw
+                // fallback state machine. Don't size every TCP task for it.
+                Self::Tls(runtime) => Either::Left(Box::pin(runtime.engine.handle_tls(io, ctx))),
+                Self::Http(runtime) => Either::Right(runtime.http_engine.serve_http1(io, ctx)),
+            }
+        };
+        let result = match inbound {
+            InboundStream::Tcp(tcp) => serve(Either::Left(tcp)).await,
+            InboundStream::Dyn(stream) => {
+                // The engines need 'static I/O. Drain replies and TLS alerts
+                // before cancelling the pump from a borrowed stream.
+                let (engine_io, bridge_io) = tokio::io::duplex(64 * 1024);
+                let (mut in_read, mut in_write) = tokio::io::split(stream);
+                let (mut br_read, mut br_write) = tokio::io::split(bridge_io);
+                let serve_and_drain = async {
+                    let (res, ()) = tokio::join!(serve(Either::Right(engine_io)), async {
                         let _ = tokio::io::copy(&mut br_read, &mut in_write).await;
                         let _ = in_write.shutdown().await;
-                    },
-                );
-                res
-            };
-            tokio::select! {
-                res = mitm_and_drain => res,
-                () = async {
-                    let _ = tokio::io::copy(&mut in_read, &mut br_write).await;
-                    let _ = br_write.shutdown().await;
-                    std::future::pending::<()>().await;
-                } => unreachable!(),
+                    });
+                    res
+                };
+                tokio::select! {
+                    res = serve_and_drain => res,
+                    () = async {
+                        let _ = tokio::io::copy(&mut in_read, &mut br_write).await;
+                        let _ = br_write.shutdown().await;
+                        std::future::pending::<()>().await;
+                    } => unreachable!(),
+                }
+            }
+        };
+        let result = result.map_err(io::Error::other);
+        if let Some(guard) = trace_guard {
+            match &result {
+                Ok(()) => guard.finish(FlowStatus::Closed, "eof", None, 0, 0),
+                Err(error) => guard.finish(
+                    FlowStatus::Failed,
+                    if is_tls { "mitm_error" } else { "io_error" },
+                    Some(&error.to_string()),
+                    0,
+                    0,
+                ),
             }
         }
-    };
-    let result = result.map_err(io::Error::other);
-    if let Some(guard) = trace_guard {
-        match &result {
-            Ok(()) => guard.finish(FlowStatus::Closed, "eof", None, 0, 0),
-            Err(error) => guard.finish(
-                FlowStatus::Failed,
-                "mitm_error",
-                Some(&error.to_string()),
-                0,
-                0,
-            ),
-        }
+        result
     }
-    result
 }
 
 pub(super) enum PlaintextPeek {
@@ -416,108 +434,4 @@ pub(super) async fn peek_plaintext_http1(
             }
         }
     }
-}
-
-pub(super) async fn handle_tcp_http_engine(
-    runtime: Arc<crate::mitm::HttpEngineRuntime>,
-    inbound: InboundStream<'_>,
-    metadata: Metadata,
-    prefix: Vec<u8>,
-    trace_guard: Option<FlowTraceGuard>,
-) -> io::Result<()> {
-    let target_host = if !metadata.host.is_empty() {
-        metadata.host.clone()
-    } else {
-        metadata.sniff_host.clone()
-    };
-    let connection_id = runtime.next_connection_id();
-    let _trace_reg = trace_guard.as_ref().map(|guard| {
-        guard.record(TraceStage::MitmIntercept {
-            mode: "http_engine",
-            alpn: Some("http/1.1".to_owned()),
-            handshake_ok: None,
-            pinning_alert: None,
-            error: None,
-        });
-        runtime.register_trace(connection_id, guard.trace())
-    });
-    let routing_context = Some(mahoro_mitm::upstream::RoutingContext::new(
-        crate::mitm::MitmRoutingContext {
-            metadata: metadata.clone(),
-            trace: trace_guard.as_ref().map(FlowTraceGuard::trace),
-        },
-    ));
-    let ctx = mahoro_mitm::http_engine::ConnectionContext {
-        connection_id,
-        client_addr: metadata
-            .src_ip
-            .map(|ip| SocketAddr::new(ip, metadata.src_port)),
-        target_host,
-        dst_ip: metadata.dst_ip,
-        target_port: metadata.dst_port,
-        is_tls: false,
-        sni: None,
-        routing_context,
-    };
-    let result = match inbound {
-        InboundStream::Tcp(tcp) => {
-            if prefix.is_empty() {
-                runtime.http_engine.serve_http1(tcp, ctx).await
-            } else {
-                runtime
-                    .http_engine
-                    .serve_http1(mahoro_mitm::engine::PrefixedStream::new(prefix, tcp), ctx)
-                    .await
-            }
-        }
-        InboundStream::Dyn(stream) => {
-            let (http_io, bridge_io) = tokio::io::duplex(64 * 1024);
-            let (mut in_read, mut in_write) = tokio::io::split(stream);
-            let (mut br_read, mut br_write) = tokio::io::split(bridge_io);
-            let serve_and_drain = async {
-                let (res, ()) = tokio::join!(
-                    async move {
-                        if prefix.is_empty() {
-                            runtime.http_engine.serve_http1(http_io, ctx).await
-                        } else {
-                            runtime
-                                .http_engine
-                                .serve_http1(
-                                    mahoro_mitm::engine::PrefixedStream::new(prefix, http_io),
-                                    ctx,
-                                )
-                                .await
-                        }
-                    },
-                    async {
-                        let _ = tokio::io::copy(&mut br_read, &mut in_write).await;
-                        let _ = in_write.shutdown().await;
-                    },
-                );
-                res
-            };
-            tokio::select! {
-                res = serve_and_drain => res,
-                () = async {
-                    let _ = tokio::io::copy(&mut in_read, &mut br_write).await;
-                    let _ = br_write.shutdown().await;
-                    std::future::pending::<()>().await;
-                } => unreachable!(),
-            }
-        }
-    };
-    let result = result.map_err(io::Error::other);
-    if let Some(guard) = trace_guard {
-        match &result {
-            Ok(()) => guard.finish(FlowStatus::Closed, "eof", None, 0, 0),
-            Err(error) => guard.finish(
-                FlowStatus::Failed,
-                "mitm_error",
-                Some(&error.to_string()),
-                0,
-                0,
-            ),
-        }
-    }
-    result
 }

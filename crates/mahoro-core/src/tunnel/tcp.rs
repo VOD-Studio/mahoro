@@ -45,10 +45,10 @@ async fn prefetch_during<T>(
     prefix: &mut Option<Vec<u8>>,
     operation: impl Future<Output = T>,
 ) -> T {
+    tokio::pin!(operation);
     if prefix.is_some() {
         return operation.await;
     }
-    tokio::pin!(operation);
     tokio::select! {
         biased;
         bytes = read => {
@@ -140,13 +140,13 @@ impl Tunnel {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        self.forward_inbound(metadata.inbound_type, async move {
+        self.forward_inbound(
+            metadata.inbound_type,
             self.trace_flow(
                 "tcp",
                 self.handle_tcp_inner(InboundStream::Dyn(&mut inbound), metadata),
-            )
-            .await
-        })
+            ),
+        )
         .await
     }
 
@@ -259,14 +259,14 @@ impl Tunnel {
             )
         {
             notes::mark("intercept", "tls");
-            return super::mitm::handle_tcp_mitm(
-                runtime,
-                inbound,
-                metadata,
-                sniffed_prefix.unwrap_or_default(),
-                trace_guard,
-            )
-            .await;
+            return super::mitm::Interception::Tls(runtime)
+                .serve(
+                    inbound,
+                    metadata,
+                    sniffed_prefix.unwrap_or_default(),
+                    trace_guard,
+                )
+                .await;
         }
 
         #[cfg(feature = "mitm")]
@@ -282,14 +282,9 @@ impl Tunnel {
             {
                 super::mitm::PlaintextPeek::Http1(prefix) => {
                     notes::mark("intercept", "http");
-                    return super::mitm::handle_tcp_http_engine(
-                        http_rt,
-                        inbound,
-                        metadata,
-                        prefix,
-                        trace_guard,
-                    )
-                    .await;
+                    return super::mitm::Interception::Http(http_rt)
+                        .serve(inbound, metadata, prefix, trace_guard)
+                        .await;
                 }
                 super::mitm::PlaintextPeek::Passthrough(prefix) => {
                     sniffed_prefix = (!prefix.is_empty()).then_some(prefix);
@@ -476,12 +471,13 @@ impl Tunnel {
                 in_tcp,
                 out_tcp,
                 &relay_prefix,
-                async {
+                // Keep one prelude buffer across the splice select/join layers.
+                std::pin::pin!(async {
                     if strip_header {
                         mahoro_transport::vless::consume_tcp_response_header(out_tcp).await?;
                     }
                     Ok(())
-                },
+                }),
                 |n| tracker.record_upload(n as i64),
                 |n| {
                     tracker.record_download(n as i64);
