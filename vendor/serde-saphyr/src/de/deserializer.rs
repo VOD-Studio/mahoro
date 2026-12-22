@@ -1927,38 +1927,6 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                 location: locations.defined_location,
             });
         }
-        let map_location = match self.ev.peek()? {
-            Some(ev) => ev.location(),
-            None => self.ev.last_location(),
-        };
-        let map_reference_location = self.ev.reference_location();
-        let child_cfg = self.cfg.enter_container(map_location)?;
-        let struct_mode = matches!(self.map_kind, MapKind::Struct);
-        let literal = matches!(self.map_kind, MapKind::Literal);
-        let mut map_start_comments = Vec::new();
-        let tag_entry = match &mut self.map_kind {
-            MapKind::Tagged(name) => {
-                self.ev.strip_peeked_node_tag()?;
-                Some(TagEntry {
-                    name: Some(std::mem::take(name)),
-                    location: map_location,
-                    in_key: self.in_key,
-                })
-            }
-            _ => {
-                // Separator comments belong to the map itself. Leading comments
-                // inside the map belong to its first key, including on an alias.
-                self.pending_value_separator_comments.clear();
-                map_start_comments = std::mem::take(&mut self.pending_value_comments);
-                map_start_comments.extend(self.ev.take_leading_comments_for_next_node()?);
-                self.expect_map_start()?;
-                None
-            }
-        };
-        let _guards = self.mapping_location_guards(Locations {
-            reference_location: map_reference_location,
-            defined_location: map_location,
-        });
 
         fn collect_last_wins_entries<'de>(
             ev: &mut dyn Events<'de>,
@@ -2055,6 +2023,30 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
             })
         }
 
+        // Keep traversal, merge handling and replay out of each field's monomorphization.
+        // Only the call to DeserializeSeed depends on the field type. Both the seed and
+        // its result stay on the caller's stack, including when borrowing from the input.
+        trait MapSeed<'de> {
+            fn deserialize(&mut self, de: YamlDeserializer<'de, '_>) -> Result<(), Error>;
+        }
+
+        struct Field<S, T> {
+            seed: Option<S>,
+            value: Option<T>,
+        }
+
+        impl<'de, S: de::DeserializeSeed<'de>> MapSeed<'de> for Field<S, S::Value> {
+            fn deserialize(&mut self, de: YamlDeserializer<'de, '_>) -> Result<(), Error> {
+                let Some(seed) = self.seed.take() else {
+                    return Err(Error::InternalSeedReusedForMapKey {
+                        location: de.ev.last_location(),
+                    });
+                };
+                self.value = Some(seed.deserialize(de)?);
+                Ok(())
+            }
+        }
+
         /// Streaming `MapAccess` over the underlying `Events`.
         struct MA<'de, 'e> {
             ev: &'e mut dyn Events<'de>,
@@ -2085,9 +2077,94 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
             pending_value_separator_comments: Vec<Cow<'de, str>>,
             pending_value_comments: Vec<Cow<'de, str>>,
             pending_first_key_comments: Vec<Cow<'de, str>>,
+
+            // Drop the current key's fallback_guard before restoring the parent mapping.
+            _guards: (MissingFieldLocationGuard, MappingStartGuard),
         }
 
-        impl<'de> MA<'de, '_> {
+        impl<'de, 'e> MA<'de, 'e> {
+            // Share mapping setup across visitors, including derived structs.
+            fn new(mut de: YamlDeserializer<'de, 'e>) -> Result<Self, Error> {
+                let map_location = match de.ev.peek()? {
+                    Some(ev) => ev.location(),
+                    None => de.ev.last_location(),
+                };
+                let map_reference_location = de.ev.reference_location();
+                let child_cfg = de.cfg.enter_container(map_location)?;
+                let struct_mode = matches!(de.map_kind, MapKind::Struct);
+                let literal = matches!(de.map_kind, MapKind::Literal);
+                let mut map_start_comments = Vec::new();
+                let tag_entry = match &mut de.map_kind {
+                    MapKind::Tagged(name) => {
+                        de.ev.strip_peeked_node_tag()?;
+                        Some(TagEntry {
+                            name: Some(std::mem::take(name)),
+                            location: map_location,
+                            in_key: de.in_key,
+                        })
+                    }
+                    _ => {
+                        // Separator comments belong to the map itself. Leading comments
+                        // inside the map belong to its first key, including on an alias.
+                        de.pending_value_separator_comments.clear();
+                        map_start_comments = std::mem::take(&mut de.pending_value_comments);
+                        map_start_comments.extend(de.ev.take_leading_comments_for_next_node()?);
+                        de.expect_map_start()?;
+                        None
+                    }
+                };
+                let guards = de.mapping_location_guards(Locations {
+                    reference_location: map_reference_location,
+                    defined_location: map_location,
+                });
+                let tagged = tag_entry.is_some();
+                let (pending, pending_first_key_comments, live_done) =
+                    if struct_mode && matches!(de.cfg.dup_policy, DuplicateKeyPolicy::LastWins) {
+                        (
+                            collect_last_wins_entries(
+                                de.ev,
+                                map_start_comments,
+                                de.cfg,
+                                None,
+                                &HashSet::new(),
+                                VecDeque::new(),
+                            )?,
+                            Vec::new(),
+                            true,
+                        )
+                    } else {
+                        (VecDeque::new(), map_start_comments, tagged)
+                    };
+
+                Ok(Self {
+                    ev: de.ev,
+                    cfg: child_cfg,
+                    literal,
+                    struct_mode,
+                    have_key: false,
+                    tag_entry,
+                    fallback_guard: None,
+                    #[cfg(any(feature = "garde", feature = "validator"))]
+                    garde: de.garde,
+                    #[cfg(any(feature = "garde", feature = "validator"))]
+                    pending_path_segment: None,
+                    seen: if !tagged && !literal && remembers_seen_keys(&child_cfg) {
+                        HashSet::with_capacity(8)
+                    } else {
+                        HashSet::new()
+                    },
+                    pending,
+                    merge_stack: VecDeque::new(),
+                    flushing_merges: false,
+                    live_done,
+                    pending_value: None,
+                    pending_field_comments: de.pending_comments,
+                    pending_value_separator_comments: de.pending_value_separator_comments,
+                    pending_value_comments: de.pending_value_comments,
+                    pending_first_key_comments,
+                    _guards: guards,
+                })
+            }
             /// Skip exactly one YAML node (scalar/sequence/mapping) in the live stream.
             ///
             /// Used by:
@@ -2138,19 +2215,12 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
             }
 
             /// Deserialize a recorded key using a temporary `ReplayEvents`.
-            ///
-            /// Arguments:
-            /// - `seed`: Serde seed for the key type.
-            /// - `events`: recorded node events for the key.
-            fn deserialize_recorded_key<'de2, K>(
+            fn deserialize_recorded_key(
                 &mut self,
-                seed: K,
-                events: RecordedEvents<'de2>,
+                seed: &mut dyn MapSeed<'de>,
+                events: RecordedEvents<'de>,
                 kemn: bool,
-            ) -> Result<K::Value, Error>
-            where
-                K: de::DeserializeSeed<'de2>,
-            {
+            ) -> Result<(), Error> {
                 let mut replay = ReplayEvents::new(
                     events,
                     #[cfg(feature = "properties")]
@@ -2160,7 +2230,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                 // Get location from replay events for error reporting.
                 let location = replay.reference_location();
 
-                let de = YamlDeserializer::<'de2, '_> {
+                let de = YamlDeserializer::<'de, '_> {
                     ev: &mut replay,
                     cfg: self.cfg,
                     in_key: true,
@@ -2232,11 +2302,36 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                     .then(|| usize::from(self.tag_entry.as_ref().is_some_and(|e| e.name.is_some())))
             }
 
-            /// Produce the next key for the visitor, honoring duplicate policy and merges.
             fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Error>
             where
                 K: de::DeserializeSeed<'de>,
             {
+                let mut field = Field {
+                    seed: Some(seed),
+                    value: None,
+                };
+                self.read_key(&mut field)?;
+                Ok(field.value)
+            }
+
+            fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Error>
+            where
+                V: de::DeserializeSeed<'de>,
+            {
+                let mut field = Field {
+                    seed: Some(seed),
+                    value: None,
+                };
+                self.read_value(&mut field)?;
+                field.value.ok_or_else(|| Error::ValueRequestedBeforeKey {
+                    location: self.ev.last_location(),
+                })
+            }
+        }
+
+        impl<'de> MA<'de, '_> {
+            /// Produce the next key for the visitor, honoring duplicate policy and merges.
+            fn read_key(&mut self, seed: &mut dyn MapSeed<'de>) -> Result<(), Error> {
                 clear_ended_mapping_start();
                 if let Some(entry) = self.tag_entry.as_mut()
                     && let Some(tag) = entry.name.take()
@@ -2249,10 +2344,8 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                     }
                     let key = tag_name_key_event(tag, location);
                     let events = RecordedEvents::from_event(key, self.ev.node_origin());
-                    return self.deserialize_recorded_key(seed, events, false).map(Some);
+                    return self.deserialize_recorded_key(seed, events, false);
                 }
-
-                let mut seed = Some(seed);
 
                 loop {
                     if let Some(entry) = self.pending.pop_front() {
@@ -2299,9 +2392,6 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                             .map(ToOwned::to_owned);
                         let events = key.take_events();
                         let kemn = is_empty_mapping_key_fingerprint(&fingerprint);
-                        let Some(key_seed) = seed.take() else {
-                            return Err(Error::InternalSeedReusedForMapKey { location });
-                        };
 
                         // Set the fallback location to the key span *before* deserializing the key.
                         // Serde can raise `unknown_field` (and similar structural errors) during key
@@ -2315,7 +2405,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                             }
                         }
 
-                        let key_value = self.deserialize_recorded_key(key_seed, events, kemn)?;
+                        self.deserialize_recorded_key(seed, events, kemn)?;
                         self.have_key = true;
                         self.pending_field_comments = field_comments;
                         self.pending_value_separator_comments = value_separator_comments;
@@ -2330,11 +2420,11 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                         if remembers_seen_keys(&self.cfg) {
                             self.seen.insert(fingerprint);
                         }
-                        return Ok(Some(key_value));
+                        return Ok(());
                     }
 
                     if self.live_done {
-                        return Ok(None);
+                        return Ok(());
                     }
 
                     if self.flushing_merges {
@@ -2343,7 +2433,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                         }
                         self.flushing_merges = false;
                         self.live_done = true;
-                        return Ok(None);
+                        return Ok(());
                     }
 
                     match self.ev.peek()? {
@@ -2351,7 +2441,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                             let _ = self.ev.next()?; // consume end
                             if self.merge_stack.is_empty() {
                                 self.live_done = true;
-                                return Ok(None);
+                                return Ok(());
                             }
                             self.flushing_merges = true;
                             if self.enqueue_next_merge_batch() {
@@ -2359,7 +2449,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                             }
                             self.flushing_merges = false;
                             self.live_done = true;
-                            return Ok(None);
+                            return Ok(());
                         }
                         Some(_) => {
                             let mut key_comments =
@@ -2452,18 +2542,14 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                             let kemn_direct =
                                 is_empty_mapping_key_fingerprint(fingerprint.as_ref());
                             // Deserialize the key from recorded events and read the value live.
-                            let fingerprint =
-                                (!self.literal && remembers_seen_keys(&self.cfg))
-                                    .then(|| fingerprint.into_owned());
+                            let fingerprint = (!self.literal && remembers_seen_keys(&self.cfg))
+                                .then(|| fingerprint.into_owned());
                             let location = key_node.location();
                             #[cfg(any(feature = "garde", feature = "validator"))]
                             let key_path_segment = key_node
                                 .stringy_scalar_value(self.cfg.null_as_string)
                                 .map(ToOwned::to_owned);
                             let events = key_node.take_events();
-                            let Some(key_seed) = seed.take() else {
-                                return Err(Error::InternalSeedReusedForMapKey { location });
-                            };
 
                             // Same reasoning as the buffered path above: set key-span fallback
                             // before key deserialization so errors during key parsing are
@@ -2476,8 +2562,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                                 }
                             }
 
-                            let key_value =
-                                self.deserialize_recorded_key(key_seed, events, kemn_direct)?;
+                            self.deserialize_recorded_key(seed, events, kemn_direct)?;
                             self.have_key = true;
                             self.pending_field_comments = key_comments;
                             self.pending_value = None; // value will be read live
@@ -2490,7 +2575,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
                             if let Some(fingerprint) = fingerprint {
                                 self.seen.insert(fingerprint);
                             }
-                            return Ok(Some(key_value));
+                            return Ok(());
                         }
                         None => return Err(eof_with_loc(self.ev)),
                     }
@@ -2498,10 +2583,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
             }
 
             /// Provide the value corresponding to the most recently yielded key.
-            fn next_value_seed<Vv>(&mut self, seed: Vv) -> Result<Vv::Value, Error>
-            where
-                Vv: de::DeserializeSeed<'de>,
-            {
+            fn read_value(&mut self, seed: &mut dyn MapSeed<'de>) -> Result<(), Error> {
                 if !self.have_key {
                     return Err(Error::ValueRequestedBeforeKey {
                         location: self.ev.last_location(),
@@ -2672,58 +2754,7 @@ impl<'de> de::Deserializer<'de> for YamlDeserializer<'de, '_> {
             }
         }
 
-        let tagged = tag_entry.is_some();
-        let (pending, pending_first_key_comments, live_done) =
-            if struct_mode && matches!(self.cfg.dup_policy, DuplicateKeyPolicy::LastWins) {
-                (
-                    collect_last_wins_entries(
-                        self.ev,
-                        map_start_comments,
-                        self.cfg,
-                        None,
-                        &HashSet::new(),
-                        VecDeque::new(),
-                    )?,
-                    Vec::new(),
-                    true,
-                )
-            } else {
-                (VecDeque::new(), map_start_comments, tagged)
-            };
-
-        #[cfg(any(feature = "garde", feature = "validator"))]
-        let garde = self.garde;
-
-        let mut access = MA {
-            ev: self.ev,
-            cfg: child_cfg,
-            literal,
-            struct_mode,
-            have_key: false,
-            tag_entry,
-
-            fallback_guard: None,
-
-            #[cfg(any(feature = "garde", feature = "validator"))]
-            garde,
-            #[cfg(any(feature = "garde", feature = "validator"))]
-            pending_path_segment: None,
-
-            seen: if !tagged && !literal && remembers_seen_keys(&child_cfg) {
-                HashSet::with_capacity(8)
-            } else {
-                HashSet::new()
-            },
-            pending,
-            merge_stack: VecDeque::new(),
-            flushing_merges: false,
-            live_done,
-            pending_value: None,
-            pending_field_comments: self.pending_comments,
-            pending_value_separator_comments: self.pending_value_separator_comments,
-            pending_value_comments: self.pending_value_comments,
-            pending_first_key_comments,
-        };
+        let mut access = MA::new(self)?;
         let result = visitor.visit_map(&mut access)?;
         access.finish()?;
         Ok(result)
