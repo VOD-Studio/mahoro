@@ -139,6 +139,8 @@ impl SingMuxAdapter {
             let mut dial = self.adapter.dial_tracked(&metadata, ctx).await?;
             if let Some(provider) = dial.provider_chain.first_mut() {
                 self.provider_name().clone_into(provider);
+            } else if !self.provider_name().is_empty() {
+                dial.provider_chain.push(self.provider_name().to_owned());
             }
             ctx.track_tcp(dial, metadata)
         } else {
@@ -237,8 +239,8 @@ impl ProxyAdapter for SingMuxAdapter {
                 socket: Box::new(socket),
                 destination,
                 direct_ip_preference: None,
-                chain: vec![self.name().to_owned()],
-                provider_chain: vec![self.provider_name().to_owned()],
+                chain: crate::adapter::display_chain(self.name()),
+                provider_chain: crate::adapter::provider_chain(self.provider_name()),
                 remote_destination: self.server.clone(),
             })
         })

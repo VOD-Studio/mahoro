@@ -356,7 +356,6 @@ impl Scheduler<'_> {
         ctx: &DialContext,
         udp: bool,
     ) -> io::Result<Ticket> {
-        self.members.touch();
         let members = self.members.members();
         if Arc::ptr_eq(&members, &self.members.fallback) || (udp && self.members.disable_udp) {
             return Err(io::Error::new(
@@ -411,7 +410,6 @@ impl Scheduler<'_> {
         };
         drop(landing);
         notes::mark("chain", reason);
-        notes::proxy("member", carrier.name());
         Ok(Ticket {
             state,
             carrier,
@@ -426,8 +424,10 @@ impl Scheduler<'_> {
         metadata: &Metadata,
         ctx: &DialContext,
     ) -> io::Result<TrackedStream> {
+        self.members.touch();
         let ticket = self.select(group, metadata, ctx, false)?;
         let node = ticket.carrier.clone();
+        super::record_member(group, node.as_ref());
         let attempt = node.dial_tracked(metadata, ctx);
         let mut dial = if probing() {
             PROBES.with(|batch| batch.borrow_mut().push(ticket));

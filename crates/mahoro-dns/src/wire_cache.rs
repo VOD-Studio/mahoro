@@ -24,11 +24,9 @@ use crate::resolver::{CacheAlgorithm, DnsError};
 #[derive(Debug, Clone)]
 pub(crate) struct WireAnswer {
     pub message: Message,
-    #[cfg(feature = "embed")]
     pub source: AnswerSource,
 }
 
-#[cfg(feature = "embed")]
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum AnswerSource {
     Primary(usize),
@@ -38,11 +36,10 @@ pub(crate) enum AnswerSource {
 }
 
 impl WireAnswer {
-    pub(crate) fn new(message: Message, _index: usize) -> Self {
+    pub(crate) fn new(message: Message, index: usize) -> Self {
         Self {
             message,
-            #[cfg(feature = "embed")]
-            source: AnswerSource::Primary(_index),
+            source: AnswerSource::Primary(index),
         }
     }
 }

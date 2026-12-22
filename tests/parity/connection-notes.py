@@ -3,7 +3,6 @@
 import argparse
 import asyncio
 from contextlib import AsyncExitStack, closing
-from functools import partial
 import json
 from pathlib import Path
 import runpy
@@ -46,12 +45,12 @@ def udp(mixed):
 async def check(binary):
     net = fault['Network']('pair')
     async with AsyncExitStack() as stack:
-        stack.push_async_callback(net.close)
-        origin = await net.listen(stack, partial(net.origin, 'a'))
-        net.ports['a'] = await net.listen(stack, partial(net.relay, 'a', origin))
+        await net.start(stack, 'a')
+        net.phase = 'warmup'
         control, mixed, unused = ctl['free_ports'](3)
         config = json.loads(net.config(mixed, 'fallback', False))
-        config.update({'external-controller': f'{IP}:{control}', 'secret': 'test-key', 'connection-notes': True})
+        config.update({'external-controller': f'{IP}:{control}', 'secret': 'test-key',
+                       'connection-notes': True, 'connection-trace': {'enable': True}})
         config['rules'].insert(0, 'NETWORK,udp,DIRECT')
         config['rules'].insert(1, f'DST-PORT,{unused},DIRECT')
         home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -72,6 +71,13 @@ async def check(binary):
         for flow in flows:
             row = query(control, PATH + '/' + flow['tracker'])
             assert row['id'] == flow['id']
+            code, _, trace = ctl['request'](control, 'GET', '/mahoro/traces/' + flow['tracker'], auth=KEY)
+            assert code == 200 and trace['id'] == flow['tracker'], trace
+            assert trace['network'] == flow['network']
+            # A finished TCP flow retains its ID, not the live tracker.
+            assert trace['status'] in ('active', 'closed'), trace
+            assert trace['has_tracker'] == (trace['status'] == 'active'), trace
+            assert any(e['stage'] == 'first_reply' for e in trace['events']), trace
             events = row['events']
             times = [event['elapsed_us'] for event in events]
             assert times == sorted(times)

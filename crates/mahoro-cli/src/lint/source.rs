@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 
 use mahoro_common::yaml::{self, Spanned};
 use mahoro_core::config::{ConfigError, RawConfig};
-use serde::de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor};
+use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{Error, Report};
@@ -229,50 +229,4 @@ pub(super) fn invalid(report: &mut Report, bytes: &[u8], error: ConfigError) {
         ),
     };
     report.add(Error, code, path, pos, message);
-}
-
-// Serde derives pass the exact field names (including aliases) to
-// deserialize_struct. Capture them without constructing a default or maintaining
-// a second list of RawConfig / RawDns / RawTun / ... keys.
-pub(super) fn fields<T: DeserializeOwned>() -> &'static [&'static str] {
-    match T::deserialize(Schema) {
-        Err(Fields(keys)) => keys,
-        Ok(_) => &[],
-    }
-}
-
-struct Schema;
-#[derive(Debug)]
-struct Fields(&'static [&'static str]);
-
-impl fmt::Display for Fields {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("expected a struct")
-    }
-}
-impl std::error::Error for Fields {}
-impl de::Error for Fields {
-    fn custom<T: fmt::Display>(_: T) -> Self {
-        Self(&[])
-    }
-}
-
-impl<'de> Deserializer<'de> for Schema {
-    type Error = Fields;
-    fn deserialize_struct<V: Visitor<'de>>(
-        self,
-        _: &'static str,
-        fields: &'static [&'static str],
-        _: V,
-    ) -> Result<V::Value, Fields> {
-        Err(Fields(fields))
-    }
-    fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Fields> {
-        Err(Fields(&[]))
-    }
-    serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes
-        byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map enum
-        identifier ignored_any
-    }
 }

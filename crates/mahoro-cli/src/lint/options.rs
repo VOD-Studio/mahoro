@@ -1,13 +1,15 @@
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_core::config::*;
+use mahoro_core::lint::BuildCapabilities;
+use mahoro_core::lint::schema::{self, fields};
 use mahoro_dns::resolver::{NameServer, NameServerProtocol};
 
-use super::source::{Node, field_path, fields};
+use super::source::{Node, field_path};
 use super::{Error, Info, Report, Warning};
 
 // Only closed mappings have schemas. Host tables, policy keys, HTTP headers,
 // credentials, module arguments and named chains are application data.
-fn sections() -> [(&'static str, &'static [&'static str]); 22] {
+fn sections() -> [(&'static str, &'static [&'static str]); 26] {
     [
         ("", fields::<RawConfig>()),
         ("dns", fields::<RawDns>()),
@@ -26,6 +28,16 @@ fn sections() -> [(&'static str, &'static [&'static str]); 22] {
         ("mitm", fields::<RawMitm>()),
         ("http-engine", fields::<RawHttpEngine>()),
         ("capture", fields::<RawCapture>()),
+        ("connection-trace", fields::<RawConnectionTrace>()),
+        ("logbook", fields::<mahoro_core::cache::logbook::Settings>()),
+        (
+            "memory-watchdog",
+            fields::<mahoro_core::pressure::Settings>(),
+        ),
+        (
+            "traffic-ledger",
+            fields::<mahoro_core::cache::ledger::Settings>(),
+        ),
         ("tunnels[]", fields::<TunnelConfig>()),
         ("rewrite[]", fields::<RawRewriteRule>()),
         ("map-local[]", fields::<RawMapLocalRule>()),
@@ -92,12 +104,15 @@ fn matches_option(key: &str, name: &str, aliases: bool) -> bool {
             .all(|(a, b)| a.eq_ignore_ascii_case(&b) || (aliases && a == b'_' && b == b'-'))
 }
 
-fn dynamic(report: &mut Report, node: &Node, path: &str, names: &str, aliases: bool) {
+fn dynamic<'a>(
+    report: &mut Report,
+    node: &Node,
+    path: &str,
+    names: impl Iterator<Item = &'a str> + Clone,
+    aliases: bool,
+) {
     for (key, child) in &node.children {
-        if !names
-            .split_ascii_whitespace()
-            .any(|name| matches_option(key, name, aliases))
-        {
+        if !names.clone().any(|name| matches_option(key, name, aliases)) {
             unknown(report, path, key, child);
         }
     }
@@ -128,32 +143,29 @@ pub(super) fn schema(report: &mut Report, root: &Node, bytes: &[u8]) {
         }
     }
     for (name, keys) in [
-        (
-            "proxy-groups",
-            "name type proxies use url interval timeout max-failed-times empty-fallback lazy disable-udp filter exclude-filter exclude-type expected-status include-all include-all-proxies include-all-providers hidden icon default-selected tolerance strategy hash-key chain-health",
-        ),
-        (
-            "proxy-providers",
-            "type path url proxy interval filter exclude-filter exclude-type dialer-proxy size-limit payload age-secret-key health-check override header",
-        ),
-        (
-            "rule-providers",
-            "type behavior path url proxy format interval size-limit payload header path-in-bundle",
-        ),
+        ("proxy-groups", schema::PROXY_GROUP_KEYS),
+        ("proxy-providers", schema::PROXY_PROVIDER_KEYS),
+        ("rule-providers", schema::RULE_PROVIDER_KEYS),
     ] {
         for (i, (_, node)) in root.field(name).children.iter().enumerate() {
             let path = format!("{name}[{i}]");
-            dynamic(report, node, &path, keys, false);
+            dynamic(report, node, &path, keys.iter().copied(), false);
             if name == "proxy-providers" {
                 for (key, child) in &node.children {
                     let keys = if key.eq_ignore_ascii_case("health-check") {
-                        "enable url interval timeout lazy expected-status"
+                        schema::PROXY_PROVIDER_HEALTH_KEYS
                     } else if key.eq_ignore_ascii_case("override") {
-                        "tfo mptcp udp udp-over-tcp up down dialer-proxy skip-cert-verify name-cert-verify interface-name routing-mark ip-version additional-prefix additional-suffix proxy-name override-expr"
+                        schema::PROXY_PROVIDER_OVERRIDE_KEYS
                     } else {
                         continue;
                     };
-                    dynamic(report, child, &field_path(&path, key), keys, false);
+                    dynamic(
+                        report,
+                        child,
+                        &field_path(&path, key),
+                        keys.iter().copied(),
+                        false,
+                    );
                 }
             }
         }
@@ -170,38 +182,32 @@ fn feature(report: &mut Report, at: &Node, path: &str, name: &str) {
     );
 }
 
-fn protocol(report: &mut Report, node: &Node, path: &str, fields: StructureDecoder<'_>) {
+fn protocol(
+    report: &mut Report,
+    build: &BuildCapabilities,
+    node: &Node,
+    path: &str,
+    fields: StructureDecoder<'_>,
+) {
     let Some(DynValue::String(kind)) = fields.get("type") else {
         return;
     };
-    let missing = match kind.as_str() {
-        "wireguard" if !cfg!(feature = "proto-wireguard") => Some("proto-wireguard"),
-        "openvpn" if !cfg!(feature = "proto-openvpn") => Some("proto-openvpn"),
-        "masque" if !cfg!(feature = "proto-masque") => Some("proto-masque"),
-        "easytier" if !cfg!(feature = "proto-easytier") => Some("proto-easytier"),
-        "zerotier" if !mahoro_outbound::ZEROTIER_ENABLED => Some("proto-zerotier"),
-        "ssh" if !mahoro_outbound::SSH_ENABLED => Some("proto-ssh"),
-        "tailscale"
-            if !cfg!(any(
-                target_os = "linux",
-                target_os = "android",
-                target_os = "macos",
-                windows
-            )) =>
-        {
-            report.add(
-                Error,
-                "platform-unsupported",
-                format!("{path}.type"),
-                node.field("type").at,
-                "Tailscale requires Linux, Android, macOS or Windows.",
-            );
-            None
-        }
-        "tailscale" if !mahoro_outbound::TAILSCALE_ENABLED => Some("proto-tailscale"),
-        _ => None,
-    };
-    if let Some(name) = missing {
+    if kind == "tailscale"
+        && !cfg!(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            windows
+        ))
+    {
+        report.add(
+            Error,
+            "platform-unsupported",
+            format!("{path}.type"),
+            node.field("type").at,
+            "Tailscale requires Linux, Android, macOS or Windows.",
+        );
+    } else if let Some(name) = build.missing_proxy_feature(kind) {
         feature(report, node.field("type"), &format!("{path}.type"), name);
     }
     if kind == "hysteria" {
@@ -220,7 +226,7 @@ fn protocol(report: &mut Report, node: &Node, path: &str, fields: StructureDecod
                     node.field(key).at,
                     "FakeTCP requires Linux or Android.",
                 );
-            } else if !cfg!(feature = "proto-faketcp") {
+            } else if !build.proto_faketcp {
                 feature(
                     report,
                     node.field(key),
@@ -248,7 +254,13 @@ fn protocol(report: &mut Report, node: &Node, path: &str, fields: StructureDecod
     ] {
         let opts = node.field(key);
         if opts.declared() {
-            dynamic(report, opts, &field_path(path, key), options, true);
+            dynamic(
+                report,
+                opts,
+                &field_path(path, key),
+                options.split_ascii_whitespace(),
+                true,
+            );
         }
     }
     // Polymorphic adapters without a closed option set are deliberately not
@@ -273,15 +285,14 @@ fn protocol(report: &mut Report, node: &Node, path: &str, fields: StructureDecod
     };
     let base =
         "name type server port smux dialer-proxy routing-mark interface-name ip-version tfo mptcp";
-    for (key, child) in &node.children {
-        if !base
-            .split_ascii_whitespace()
-            .chain(options.split_ascii_whitespace())
-            .any(|name| matches_option(key, name, true))
-        {
-            unknown(report, path, key, child);
-        }
-    }
+    dynamic(
+        report,
+        node,
+        path,
+        base.split_ascii_whitespace()
+            .chain(options.split_ascii_whitespace()),
+        true,
+    );
     if kind == "http" && matches!(fields.get("udp"), Some(DynValue::Bool(true))) {
         report.add(
             Warning,
@@ -396,6 +407,15 @@ fn dns(report: &mut Report, root: &Node, dns: &RawDns) {
 
 pub(super) fn check(report: &mut Report, root: &Node, raw: &RawConfig) {
     dns(report, root, &raw.dns);
+    for (path, _) in schema::invalid_limits(raw) {
+        report.add(
+            Error,
+            "invalid-option",
+            path,
+            root.field(path).at,
+            "Invalid resource limits; check the bounds for this section.",
+        );
+    }
     // Do not call validate_hosts: the special `lan` value queries interfaces.
     if let Err(error) = raw.parse_listeners() {
         let cause = error.to_string();
@@ -432,14 +452,14 @@ pub(super) fn check(report: &mut Report, root: &Node, raw: &RawConfig) {
                 report,
                 node,
                 &path,
-                "name type listen port proxy rule routing-mark udp users certificate private-key client-auth-type client-auth-cert ech-key reality-config",
+                "name type listen port proxy rule routing-mark udp users certificate private-key client-auth-type client-auth-cert ech-key reality-config".split_ascii_whitespace(),
                 true,
             ),
             "redir" | "tproxy" | "tunnel" => dynamic(
                 report,
                 node,
                 &path,
-                "name type listen port proxy rule routing-mark udp network target",
+                "name type listen port proxy rule routing-mark udp network target".split_ascii_whitespace(),
                 true,
             ),
             _ => {}
@@ -603,9 +623,11 @@ pub(super) fn check(report: &mut Report, root: &Node, raw: &RawConfig) {
             "auto-redirect requires auto-route.",
         );
     }
+    let build = BuildCapabilities::current();
     for (i, proxy) in raw.proxies.iter().enumerate() {
         protocol(
             report,
+            &build,
             root.field("proxies").item(i),
             &format!("proxies[{i}]"),
             StructureDecoder::new_proxy_or_inbound(proxy),
@@ -629,6 +651,7 @@ pub(super) fn check(report: &mut Report, root: &Node, raw: &RawConfig) {
                             if let DynValue::Map(proxy) = item {
                                 protocol(
                                     report,
+                                    &build,
                                     node.field("payload").item(j),
                                     &format!("{path}.payload[{j}]"),
                                     StructureDecoder::new_proxy_or_inbound(proxy),

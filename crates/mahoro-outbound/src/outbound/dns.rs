@@ -83,8 +83,8 @@ impl ProxyAdapter for DnsAdapter {
                 }),
                 destination: datagram_destination(metadata),
                 direct_ip_preference: None,
-                chain: vec![self.name.clone()],
-                provider_chain: vec![self.provider_name().to_owned()],
+                chain: crate::adapter::display_chain(self.name()),
+                provider_chain: crate::adapter::provider_chain(self.provider_name()),
                 remote_destination: String::new(),
             })
         })

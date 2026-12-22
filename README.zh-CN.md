@@ -54,6 +54,8 @@ HTTP(S) 的 `/mahoro/` 接口需要设置非空 Controller `secret` 并发送 `A
 
 设置 `connection-notes: true` 后，`GET /mahoro/notes` 列出近期真实连接及未建连的拨号失败；`GET /mahoro/notes/{id}` 按记录 ID 或连接 ID 查询。从接入起按单调时钟计微秒，规则序号从 1 开始，脚本耗时单位为微秒。内存中最多保留 256 条流，每条自接入起最长 120 秒、48 个事件、每个代理标签最多 96 字节，重载清空。`omitted`、`evicted` 分别统计省略的事件和淘汰的流，结束原因单独保留。不记录 URL、报文、凭据或 HTTP 内容。
 
+需要详细记录时，可独立开启 `connection-trace: {enable: true}`，通过 `GET /mahoro/traces` 和 `GET /mahoro/traces/{id}` 查询。详细记录可包含来源、目的地址、匹配规则和流量。两项同时开启时，连接建立后可用简要记录的 `tracker` 查询对应详细记录。两项默认均关闭。
+
 ### 自动组与链式代理
 
 ```yaml
@@ -119,7 +121,9 @@ mahoro compose preview recipe.yaml incoming.yaml
 mahoro compose apply recipe.yaml incoming.yaml
 ```
 
-`lint` 也接受位置文件名或 `-f -`，不联网、不启动监听、不执行脚本、不写缓存。JSON v1 含 `version`、`truncated` 和最多 1024 条 `diagnostics`，每项有代码、严重性、路径、消息、行列号和适用的 `rule`/`previous_rule`。路径下标从 0 开始，行列号和规则号从 1 开始，位置未知为 null。远端内容不可用仅提示。退出码 0 含警告，1 是配置错误，2 是输入或用法错误；完整校验仍用 `-t`。
+需要详细解释、关联位置或严格模式时，使用 [`mahoro lint`](docs/config-lint.md)，JSON 含 `schema_version`、`summary` 和 `findings`。两种形式都接受位置文件名或 `-f -`，不联网、不启动监听、不执行脚本、不写缓存。
+
+精简版 `--lint` 或 `lint --compact` 的 JSON v1 含 `version`、`truncated` 和最多 1024 条 `diagnostics`，每项有代码、严重性、路径、消息、行列号和适用的 `rule`/`previous_rule`。路径下标从 0 开始，行列号和规则号从 1 开始，位置未知为 null。远端内容不可用仅提示。退出码 0 含警告，1 是配置错误，2 是输入或用法错误；完整校验仍用 `-t`。
 
 同一 JSON 可发给 `POST /mahoro/route/test`。必须提供 `host` 或 `ip` 之一及 `port`，可传 `network`（tcp/udp）、`source`（地址:端口）、`inbound`、`listener`、`process`、`process-path`、`uid`、`policy` 或 `sub-rules`（后二者互斥）。默认缺少 DNS、FakeIP 或进程信息时返回 `unknown`，不猜测直连。只有 `lookup: true` 才允许 DNS 和系统进程查询。不连接目标、不建跟踪、不计命中、不反馈选路。CLI 使用本地提供者，控制器可看到在线租约和当前选择。序号按最终规则表从 1 开始，含禁用和跳过项，0 表示无匹配。解释有上限，不逐一列出索引排除的候选，预演不保证实际拨号结果。
 

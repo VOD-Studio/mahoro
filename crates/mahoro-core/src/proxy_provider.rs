@@ -1109,6 +1109,9 @@ impl ProxyAdapter for ProviderProxy {
     fn rematch_target(&self) -> Option<&RematchTarget> {
         self.adapter.rematch_target()
     }
+    fn dialer_proxy(&self) -> Option<&str> {
+        self.adapter.dialer_proxy()
+    }
     #[cfg(feature = "embed")]
     fn watch_tailscale_login<'a>(
         &'a self,
@@ -1137,8 +1140,13 @@ impl ProxyAdapter for ProviderProxy {
     ) -> BoxFuture<'a, std::io::Result<TrackedDatagram>> {
         Box::pin(async move {
             let mut dial = self.adapter.dial_datagram(metadata, context).await?;
+            let name = self.provider_name();
             if let Some(provider) = dial.provider_chain.first_mut() {
-                self.provider_name().clone_into(provider);
+                if provider != name {
+                    name.clone_into(provider);
+                }
+            } else if !name.is_empty() {
+                dial.provider_chain.push(name.to_owned());
             }
             Ok(dial)
         })
@@ -1189,6 +1197,60 @@ mod tests {
         assert_eq!(expired.timeout, Duration::ZERO);
         assert_eq!(expired.interval, Some(Duration::from_secs(10)));
         assert_eq!(settings("5", "1").timeout, Duration::from_millis(5));
+    }
+
+    #[test]
+    fn provider_reports_effective_dialer_after_overrides() {
+        let config = serde_json::from_value(serde_json::json!({
+            "type": "inline",
+            "dialer-proxy": "provider",
+            "override": {"dialer-proxy": "manual"},
+            "payload": [
+                {"type": "socks5", "name": "exit", "server": "127.0.0.1", "port": 1080, "dialer-proxy": "node"},
+                {"type": "direct", "name": "local"}
+            ]
+        })).unwrap();
+        let provider = ProxyProvider::from_config("test", &config, Path::new(".")).unwrap();
+        let proxies = provider.proxies();
+        assert_eq!(proxies[0].dialer_proxy(), Some("manual"));
+        assert_eq!(proxies[1].dialer_proxy(), None);
+    }
+
+    #[tokio::test]
+    async fn compact_udp_keeps_provider_identity_for_retirement() {
+        use mahoro_dns::resolver::{DnsResolver, ResolverConfig};
+        use mahoro_net::dialer::{DialOptions, Dialer};
+
+        let config = serde_json::from_value(serde_json::json!({
+            "type": "inline",
+            "payload": [{"type": "direct", "name": "local"}]
+        }))
+        .unwrap();
+        let provider = ProxyProvider::from_config("source", &config, Path::new(".")).unwrap();
+        let ctx = DialContext::new(
+            Arc::new(Dialer::new(DialOptions::default())),
+            Arc::new(DnsResolver::new(ResolverConfig::default())),
+        );
+        let metadata = Metadata {
+            network: mahoro_common::metadata::Network::Udp,
+            dst_ip: Some(std::net::Ipv4Addr::LOCALHOST.into()),
+            dst_port: 53,
+            ..Metadata::default()
+        };
+        let stats = crate::stats::ConnectionManager::new();
+        let socket = mahoro_outbound::adapter::compact_relay(async {
+            let dial = provider.proxies()[0]
+                .dial_datagram(&metadata, &ctx)
+                .await
+                .unwrap();
+            #[cfg(not(feature = "embed"))]
+            assert!(dial.chain.is_empty());
+            stats.track_datagram(dial, metadata, None)
+        })
+        .await;
+        assert_eq!(stats.close_for_provider("other"), 0);
+        assert_eq!(stats.close_for_provider("source"), 1);
+        drop(socket);
     }
 
     #[test]

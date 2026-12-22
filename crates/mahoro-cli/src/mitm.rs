@@ -688,11 +688,7 @@ impl MitmSlot {
                 }
             };
             let http_rt = match &mitm_runtime {
-                Some(rt) => HttpEngineRuntime::with_shared_engine(
-                    matcher,
-                    Arc::clone(rt.engine.http_engine()),
-                    max_body_size,
-                ),
+                Some(rt) => HttpEngineRuntime::from_mitm_runtime(matcher, rt, max_body_size),
                 None => {
                     HttpEngineRuntime::from_config(raw, matcher, tunnel, interceptor, max_body_size)
                         .map_err(|error| format!("http-engine: {error}"))?

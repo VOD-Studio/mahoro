@@ -6,6 +6,7 @@ pub mod backoff;
 pub mod bandwidth;
 pub mod batch;
 pub mod buffer_pool;
+pub mod conn_trace;
 pub mod constant;
 pub mod diagnostic;
 pub mod go_url;

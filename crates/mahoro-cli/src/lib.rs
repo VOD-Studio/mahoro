@@ -143,19 +143,21 @@ pub fn run_convert_ruleset(args: &[impl AsRef<OsStr>]) -> ExitCode {
     ExitCode::from(2)
 }
 
-fn run_command(args: &[impl AsRef<OsStr>]) -> Result<(), (u8, String)> {
+fn run_command(args: &[&OsStr]) -> Result<(), (u8, String)> {
+    if let Some((command, rest)) = args.split_first()
+        && let Some(command @ ("lint" | "--lint")) = command.to_str()
+    {
+        return lint::run_cli(rest, command == "--lint");
+    }
     if let Some((command, args)) = args.split_first()
-        && let Some(
-            command @ ("age" | "generate" | "module" | "lint" | "--lint" | "route" | "compose"),
-        ) = command.as_ref().to_str()
+        && let Some(command @ ("age" | "generate" | "module" | "route" | "compose")) =
+            command.to_str()
     {
         let args: Vec<_> = args
             .iter()
-            .map(|arg| arg.as_ref().to_string_lossy().into_owned())
+            .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
-        return if matches!(command, "lint" | "--lint") {
-            lint::run(&args)
-        } else if command == "compose" {
+        return if command == "compose" {
             compose::run(&args)
         } else if command == "route" {
             route::run(&args)

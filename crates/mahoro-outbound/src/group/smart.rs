@@ -362,7 +362,7 @@ impl SmartGroup {
             }
             return Err(Self::unavailable());
         };
-        notes::proxy("member", node.name());
+        super::record_member(self, node.as_ref());
         let start = Instant::now();
         let result = tokio::time::timeout(self.timeout, node.dial_tracked(metadata, ctx))
             .await

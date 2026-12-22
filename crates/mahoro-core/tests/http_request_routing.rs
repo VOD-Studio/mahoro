@@ -77,12 +77,14 @@ async fn exit(name: &'static str, tls: TlsAcceptor, both: Arc<Barrier>) -> Exit 
                                 let byte = io.read_u8().await.unwrap();
                                 io.write_all(&[name.as_bytes()[0], byte]).await.unwrap();
                             });
-                            return Ok::<_, Infallible>(Response::builder()
-                                .status(StatusCode::SWITCHING_PROTOCOLS)
-                                .header("connection", "upgrade")
-                                .header("upgrade", "websocket")
-                                .body(Full::new(Bytes::new()))
-                                .unwrap());
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::SWITCHING_PROTOCOLS)
+                                    .header("connection", "upgrade")
+                                    .header("upgrade", "websocket")
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            );
                         }
                         if secure && matches!(path, "/picked" | "/agent") {
                             both.wait().await;
@@ -334,7 +336,10 @@ async fn keep_alive_routes_after_rewrites_and_honors_live_selectors_and_upgrades
     for name in ["A", "B"] {
         f.tunnel.select_proxy("switch", name).unwrap();
         let resp = send(&mut tx, request("/switch", "other")).await;
-        assert_eq!(body(resp).await, format!("{name}:/switch:other:").as_bytes());
+        assert_eq!(
+            body(resp).await,
+            format!("{name}:/switch:other:").as_bytes()
+        );
     }
     let mut ws = request("/socket", "other");
     ws.headers_mut()

@@ -1,0 +1,74 @@
+# Fixture exercising unknown, misplaced, unsupported options, DNS fallback issues,
+# UDP capability gaps, YAML merges, nested sub-rules, rule shadowing, and missing remote data.
+
+p_base: &base
+  type: ss
+  server: 192.0.2.10
+  port: 8388
+  cipher: aes-128-gcm
+  password: fixture-secret-password-999
+  disable-udp: true
+
+mixed-port: 7890
+mode: rule
+typo-top-level: true
+nameserver:
+  - 1.1.1.1
+cfw-bypass:
+  - localhost
+
+dns:
+  enable: true
+  geoip: true
+  nameserver:
+    - 223.5.5.5
+  fallback-filter:
+    geoip: false
+    geoip-code: CN
+
+proxies:
+  - name: SsNoUdp
+    <<: *base
+  - name: HttpOnly
+    type: http
+    server: 192.0.2.11
+    port: 8080
+  - name: Hy2Chained
+    type: hysteria2
+    server: 192.0.2.12
+    port: 443
+    password: hy2-fixture-secret-888
+    dialer-proxy: HttpOnly
+
+proxy-groups:
+  - name: SelectNoUdp
+    type: select
+    udp: true
+    tolerance: 50
+    proxies:
+      - SsNoUdp
+      - HttpOnly
+
+rule-providers:
+  remote_ads:
+    type: http
+    behavior: domain
+    url: "https://rules.example.com/ads.yaml?token=SUBSCRIPTION_TOKEN_SECRET_777"
+
+sub-rules:
+  corp:
+    - DOMAIN-SUFFIX,corp.example,DIRECT
+    - DOMAIN,mail.corp.example,SelectNoUdp
+    - MATCH,DIRECT
+    - DOMAIN,after-sub-match.corp.example,REJECT
+
+rules:
+  - NETWORK,udp,SelectNoUdp
+  - DOMAIN-SUFFIX,example.com,DIRECT
+  - DOMAIN,api.example.com,SelectNoUdp
+  - IP-CIDR,10.0.0.0/8,DIRECT
+  - IP-CIDR,10.1.0.0/16,SelectNoUdp,no-resolve
+  - DOMAIN-SUFFIX,example.com,DIRECT
+  - RULE-SET,remote_ads,REJECT
+  - MATCH,DIRECT
+  - DOMAIN,unreachable.example.org,REJECT

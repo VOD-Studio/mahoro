@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use dashmap::DashMap;
+use mahoro_common::conn_trace::{self, ConnectionTraceStore, FlowMetadataInit, FlowTraceGuard};
 use mahoro_common::metadata::Metadata;
 #[cfg(feature = "embed")]
 use mahoro_common::observer::ObserverSlot;
@@ -167,14 +168,20 @@ impl ConnectionTracker {
         self.push_to_manager
     }
 
-    /// 返回本连接的累计（上传、下载）字节数，不复制元数据。
-    #[cfg(feature = "embed")]
+    /// Returns the cumulative `(upload, download)` bytes transferred on this connection.
     #[must_use]
-    pub fn total(&self) -> (i64, i64) {
+    pub fn transfer_totals(&self) -> (i64, i64) {
         (
             self.upload_total.load(Ordering::Relaxed),
             self.download_total.load(Ordering::Relaxed),
         )
+    }
+
+    /// 返回本连接的累计（上传、下载）字节数，不复制元数据。
+    #[cfg(feature = "embed")]
+    #[must_use]
+    pub fn total(&self) -> (i64, i64) {
+        self.transfer_totals()
     }
 
     #[cfg(feature = "embed")]
@@ -270,9 +277,9 @@ impl ConnectionTracker {
 }
 
 /// Global connection registry and traffic statistics manager (`tunnel/statistic.Manager`).
-#[derive(Default)]
 pub struct ConnectionManager {
     connections: DashMap<Uuid, Arc<ConnectionTracker>>,
+    traces: Arc<ConnectionTraceStore>,
     headless: AtomicBool,
     logbook: arc_swap::ArcSwapOption<crate::cache::logbook::Logbook>,
     #[cfg(feature = "embed")]
@@ -285,6 +292,27 @@ pub struct ConnectionManager {
     download_total: AtomicI64,
     memory: AtomicU64,
     ledger: arc_swap::ArcSwapOption<crate::cache::ledger::Ledger>,
+}
+
+impl Default for ConnectionManager {
+    fn default() -> Self {
+        Self {
+            connections: DashMap::new(),
+            traces: ConnectionTraceStore::new_arc(),
+            headless: AtomicBool::default(),
+            logbook: arc_swap::ArcSwapOption::empty(),
+            ledger: arc_swap::ArcSwapOption::empty(),
+            #[cfg(feature = "embed")]
+            observer: ObserverSlot::default(),
+            upload_temp: AtomicI64::default(),
+            download_temp: AtomicI64::default(),
+            upload_blip: AtomicI64::default(),
+            download_blip: AtomicI64::default(),
+            upload_total: AtomicI64::default(),
+            download_total: AtomicI64::default(),
+            memory: AtomicU64::default(),
+        }
+    }
 }
 
 impl std::fmt::Debug for ConnectionManager {
@@ -307,7 +335,13 @@ impl ConnectionManager {
         Arc::new(Self::default())
     }
 
-    /// Only a daemon that owns all Controller transports can declare this.
+    /// Returns the opt-in, bounded [`ConnectionTraceStore`] attached to this manager.
+    #[must_use]
+    pub fn traces(&self) -> &Arc<ConnectionTraceStore> {
+        &self.traces
+    }
+
+    /// Only the daemon that owns all Controller transports can declare this.
     /// Libraries stay detailed by default, even before an observer attaches.
     pub fn set_controller_active(&self, active: bool) {
         self.headless
@@ -316,6 +350,7 @@ impl ConnectionManager {
 
     pub(crate) fn compact(&self) -> bool {
         self.headless.load(Ordering::Acquire)
+            && !self.traces.is_enabled()
             && self.ledger.load().is_none()
             && self.logbook.load().is_none()
     }
@@ -326,6 +361,36 @@ impl ConnectionManager {
 
     pub fn set_logbook(&self, book: Option<Arc<crate::cache::logbook::Logbook>>) {
         self.logbook.store(book);
+    }
+
+    /// Keep a single copy of the forwarding future, even for untraced sessions.
+    pub(crate) fn with_trace<F: Future>(
+        &self,
+        metadata: Metadata,
+        operation: impl FnOnce(Metadata, Option<Uuid>, Option<FlowTraceGuard>) -> F,
+    ) -> impl Future<Output = F::Output> {
+        use futures_util::future::Either::{Left, Right};
+        if self.traces.is_enabled() {
+            let id = Uuid::new_v4();
+            if let Some(guard) = self.traces.begin_flow(|| FlowMetadataInit {
+                id: id.to_string(),
+                network: metadata.network.as_str().to_owned(),
+                inbound_type: metadata.inbound_type.as_str().to_owned(),
+                inbound_name: metadata.in_name.clone(),
+                source: metadata
+                    .src_ip
+                    .map(|ip| std::net::SocketAddr::new(ip, metadata.src_port)),
+                host: metadata.host.clone(),
+                dst_ip: metadata.dst_ip,
+                dst_port: metadata.dst_port,
+            }) {
+                return Left(conn_trace::scope(
+                    guard.trace(),
+                    operation(metadata, Some(id), Some(guard)),
+                ));
+            }
+        }
+        Right(operation(metadata, None, None))
     }
 
     /// 更换或卸载返回后，旧回调已退出。新观察者可在注册后取快照，存量连接移出时也会收到通知。
@@ -368,11 +433,21 @@ impl ConnectionManager {
 
     /// Creates, registers, and returns a new [`ConnectionTracker`].
     pub fn track(self: &Arc<Self>, params: NewTrackerParams) -> Arc<ConnectionTracker> {
-        self.track_via(params, |_| None)
+        self.track_with_id(Uuid::new_v4(), params)
+    }
+
+    /// Creates, registers, and returns a new [`ConnectionTracker`] with an explicit correlation UUID.
+    pub fn track_with_id(
+        self: &Arc<Self>,
+        id: Uuid,
+        params: NewTrackerParams,
+    ) -> Arc<ConnectionTracker> {
+        self.track_via(id, params, |_| None)
     }
 
     pub(crate) fn track_via(
         self: &Arc<Self>,
+        id: Uuid,
         params: NewTrackerParams,
         leaf: impl FnOnce(&NewTrackerParams) -> Option<Arc<dyn mahoro_outbound::adapter::ProxyAdapter>>,
     ) -> Arc<ConnectionTracker> {
@@ -386,7 +461,6 @@ impl ConnectionManager {
         } else {
             None
         };
-        let id = Uuid::new_v4();
         if params.push_to_manager {
             mahoro_common::notes::tracker(|| id.to_string());
             #[cfg(feature = "embed")]
@@ -528,6 +602,7 @@ impl ConnectionManager {
         let down = self.download_temp.swap(0, Ordering::AcqRel);
         self.upload_blip.store(up, Ordering::Release);
         self.download_blip.store(down, Ordering::Release);
+        let _ = self.traces.prune_expired();
         TrafficBlip { up, down }
     }
 

@@ -522,8 +522,8 @@ impl ProxyAdapter for WireGuard {
                 socket: Box::new(WireGuardDatagram { socket, runtime }),
                 destination,
                 direct_ip_preference: None,
-                chain: vec![self.name.clone()],
-                provider_chain: vec![String::new()],
+                chain: crate::adapter::display_chain(self.name()),
+                provider_chain: crate::adapter::provider_chain(""),
                 remote_destination: String::new(),
             })
         })

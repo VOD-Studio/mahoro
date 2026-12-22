@@ -775,7 +775,7 @@ impl DialContext {
         host: &str,
         port: u16,
     ) -> io::Result<Option<BoxedStream>> {
-        let Some((name, dialer, next)) = self.upstream()? else {
+        let Some((name, dialer, next)) = self.upstream("tcp", || (host.to_owned(), port))? else {
             return Ok(None);
         };
         let dst_ip = host.parse().ok();
@@ -797,27 +797,49 @@ impl DialContext {
         &self,
         target: SocketAddr,
     ) -> io::Result<Option<Box<dyn DatagramSocket>>> {
-        let Some((name, dialer, next)) = self.upstream()? else {
+        let Some((name, dialer, next)) =
+            self.upstream("udp", || (target.ip().to_string(), target.port()))?
+        else {
             return Ok(None);
         };
         dialer.dial_datagram(name, target, &next).await.map(Some)
     }
 
-    fn upstream(&self) -> io::Result<Option<(&str, &dyn ProxyDialer, Self)>> {
+    fn upstream(
+        &self,
+        network: &'static str,
+        target: impl FnOnce() -> (String, u16),
+    ) -> io::Result<Option<(&str, &dyn ProxyDialer, Self)>> {
         let Some(hop) = &self.upstream_proxy else {
             return Ok(None);
         };
-        let name = &hop.name;
+        let name = hop.name.as_ref();
+        let failure = |error: io::Error| {
+            mahoro_common::conn_trace::record_with(|| {
+                let (target_host, target_port) = target();
+                mahoro_common::conn_trace::TraceStage::DialerProxy {
+                    via_proxy: name.to_owned(),
+                    network,
+                    target_host,
+                    target_port,
+                    outcome: "error",
+                    duration_us: 0,
+                    chain: Vec::new(),
+                    error: Some(error.to_string()),
+                }
+            });
+            error
+        };
         if self.visited_proxies.contains(hop) {
-            return Err(io::Error::other(format!(
+            return Err(failure(io::Error::other(format!(
                 "dialer-proxy cycle through {name}"
-            )));
+            ))));
         }
         let dialer = self.proxy_dialer.as_ref().ok_or_else(|| {
-            io::Error::new(
+            failure(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("proxyName[{name}] not found"),
-            )
+            ))
         })?;
         let mut next = self.clone();
         next.upstream_proxy = None;

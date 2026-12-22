@@ -11,6 +11,7 @@ mod geo_runtime;
 pub mod go_regexp;
 mod hosts_config;
 pub mod inner;
+pub mod lint;
 #[cfg(feature = "embed")]
 pub mod logging;
 #[cfg(feature = "mitm")]

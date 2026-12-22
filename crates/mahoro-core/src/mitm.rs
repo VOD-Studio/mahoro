@@ -2,8 +2,11 @@
 
 use std::fmt;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
+use dashmap::DashMap;
+use mahoro_common::conn_trace::{FlowTrace, TraceStage};
 use mahoro_common::constant::DnsMode;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_mitm::ca::RootCaStore;
@@ -16,7 +19,9 @@ use mahoro_mitm::cert::LazyCertIssuer;
 use mahoro_mitm::engine::{MitmEngine, MitmEngineConfig};
 use mahoro_mitm::http_engine::HttpEngine;
 use mahoro_mitm::interceptor::{
-    Interceptor, InterceptorChain, NoopInterceptor, RequestContext, current_request_url,
+    BoxBody, Interceptor, InterceptorChain, MitmEvent, NoopInterceptor, RequestAction,
+    RequestBodyAction, RequestContext, ResponseAction, ResponseBodyAction, WsStreamObserver,
+    current_request_url,
 };
 use mahoro_mitm::map_local::MapLocalInterceptor;
 use mahoro_mitm::matcher::HostPortMatcher;
@@ -38,6 +43,295 @@ use regex::Regex;
 use crate::config::RawConfig;
 use crate::tunnel::{MatchOutcome, Tunnel};
 
+/// Active correlation map linking HTTP Engine `connection_id`s to their owning [`FlowTrace`].
+#[derive(Debug, Default)]
+pub struct MitmTraceCorrelations {
+    active_count: AtomicUsize,
+    flows: DashMap<u64, FlowTrace>,
+}
+
+impl MitmTraceCorrelations {
+    #[inline]
+    fn has_active(&self) -> bool {
+        self.active_count.load(Ordering::Acquire) > 0
+    }
+
+    fn register(self: &Arc<Self>, connection_id: u64, trace: FlowTrace) -> MitmTraceRegistration {
+        if self.flows.insert(connection_id, trace).is_none() {
+            self.active_count.fetch_add(1, Ordering::AcqRel);
+        }
+        MitmTraceRegistration {
+            table: Arc::clone(self),
+            connection_id,
+        }
+    }
+
+    fn get(&self, connection_id: u64) -> Option<FlowTrace> {
+        if !self.has_active() {
+            return None;
+        }
+        self.flows
+            .get(&connection_id)
+            .map(|entry| entry.value().clone())
+    }
+
+    fn contains(&self, connection_id: u64) -> bool {
+        self.has_active() && self.flows.contains_key(&connection_id)
+    }
+}
+
+/// RAII registration removing an HTTP Engine connection's trace correlation when the stream closes.
+pub(crate) struct MitmTraceRegistration {
+    table: Arc<MitmTraceCorrelations>,
+    connection_id: u64,
+}
+
+impl Drop for MitmTraceRegistration {
+    fn drop(&mut self) {
+        if self.table.flows.remove(&self.connection_id).is_some() {
+            self.table.active_count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Inbound routing context plus optional parent flow trace carried into [`TunnelUpstreamDialer`].
+#[derive(Clone, Debug)]
+pub(crate) struct MitmRoutingContext {
+    pub(crate) metadata: Metadata,
+    pub(crate) trace: Option<FlowTrace>,
+}
+
+/// Passive wrapper interceptor correlating MITM TLS handshakes, rewrites, Map Local, and script
+/// durations back onto the owning [`FlowTrace`] without storing request URLs, headers, or bodies.
+struct TraceObserverInterceptor {
+    inner: Arc<dyn Interceptor>,
+    correlations: Arc<MitmTraceCorrelations>,
+}
+
+impl TraceObserverInterceptor {
+    fn new(inner: Arc<dyn Interceptor>, correlations: Arc<MitmTraceCorrelations>) -> Self {
+        Self {
+            inner,
+            correlations,
+        }
+    }
+
+    fn flush_notes(&self, ctx: &RequestContext) {
+        if !ctx.annotations.trace_enabled() {
+            return;
+        }
+        let Some(flow) = self.correlations.get(ctx.connection_id) else {
+            return;
+        };
+        for note in ctx.annotations.take_rewrite_notes() {
+            flow.record_stage(TraceStage::HttpRewrite {
+                phase: note.phase,
+                rule: note.rule,
+                short_circuited: note.short_circuited,
+                short_circuit_source: note.short_circuit_source,
+                dropped: note.dropped,
+            });
+        }
+        for note in ctx.annotations.take_script_notes() {
+            flow.record_stage(TraceStage::HttpScript {
+                name: note.name,
+                kind: note.kind,
+                duration_us: note.duration_us,
+                ok: note.ok,
+                short_circuited: note.short_circuited,
+                dropped: note.dropped,
+                error: note.error,
+            });
+        }
+    }
+}
+
+impl Interceptor for TraceObserverInterceptor {
+    fn on_request<'a>(
+        &'a self,
+        ctx: &'a RequestContext,
+        req: &'a mut mahoro_mitm::http::Request<()>,
+    ) -> BoxFuture<'a, RequestAction> {
+        Box::pin(async move {
+            let traced = self.correlations.contains(ctx.connection_id);
+            if traced {
+                ctx.annotations.enable_tracing();
+            }
+            let action = self.inner.on_request(ctx, req).await;
+            if traced {
+                self.flush_notes(ctx);
+                if matches!(action, RequestAction::ShortCircuit(_))
+                    && let Some(flow) = self.correlations.get(ctx.connection_id)
+                {
+                    flow.record_stage(TraceStage::FirstReply { bytes: 0 });
+                }
+            }
+            action
+        })
+    }
+
+    fn on_request_body<'a>(
+        &'a self,
+        ctx: &'a RequestContext,
+        req: &'a mut mahoro_mitm::http::Request<()>,
+        body: &'a mut hyper::body::Bytes,
+    ) -> BoxFuture<'a, RequestBodyAction> {
+        Box::pin(async move {
+            let action = self.inner.on_request_body(ctx, req, body).await;
+            if ctx.annotations.trace_enabled() {
+                self.flush_notes(ctx);
+                if matches!(action, RequestBodyAction::ShortCircuit(_))
+                    && let Some(flow) = self.correlations.get(ctx.connection_id)
+                {
+                    flow.record_stage(TraceStage::FirstReply { bytes: 0 });
+                }
+            }
+            action
+        })
+    }
+
+    fn on_response<'a>(
+        &'a self,
+        ctx: &'a RequestContext,
+        resp: &'a mut mahoro_mitm::http::Response<()>,
+    ) -> BoxFuture<'a, ResponseAction> {
+        Box::pin(async move {
+            if ctx.annotations.trace_enabled()
+                && let Some(flow) = self.correlations.get(ctx.connection_id)
+            {
+                flow.record_stage(TraceStage::FirstReply { bytes: 0 });
+            }
+            let action = self.inner.on_response(ctx, resp).await;
+            if ctx.annotations.trace_enabled() {
+                self.flush_notes(ctx);
+            }
+            action
+        })
+    }
+
+    fn on_response_body<'a>(
+        &'a self,
+        ctx: &'a RequestContext,
+        resp: &'a mut mahoro_mitm::http::Response<()>,
+        body: &'a mut hyper::body::Bytes,
+    ) -> BoxFuture<'a, ResponseBodyAction> {
+        Box::pin(async move {
+            let action = self.inner.on_response_body(ctx, resp, body).await;
+            if ctx.annotations.trace_enabled() {
+                self.flush_notes(ctx);
+            }
+            action
+        })
+    }
+
+    fn on_short_circuit(
+        &self,
+        ctx: &RequestContext,
+        req: &mahoro_mitm::http::Request<()>,
+        resp: &mut mahoro_mitm::http::Response<BoxBody>,
+    ) {
+        self.inner.on_short_circuit(ctx, req, resp);
+        self.flush_notes(ctx);
+    }
+
+    fn on_request_dropped(&self, ctx: &RequestContext, req: &mahoro_mitm::http::Request<()>) {
+        self.inner.on_request_dropped(ctx, req);
+        self.flush_notes(ctx);
+    }
+
+    fn tap_request_body(
+        &self,
+        ctx: &RequestContext,
+        req: &mahoro_mitm::http::Request<()>,
+        body: BoxBody,
+    ) -> BoxBody {
+        self.inner.tap_request_body(ctx, req, body)
+    }
+
+    fn tap_response_body(
+        &self,
+        ctx: &RequestContext,
+        resp: &mut mahoro_mitm::http::Response<BoxBody>,
+    ) {
+        self.inner.tap_response_body(ctx, resp);
+    }
+
+    fn on_upstream_error(
+        &self,
+        ctx: &RequestContext,
+        req: &mahoro_mitm::http::Request<()>,
+        error: &MitmError,
+    ) {
+        self.inner.on_upstream_error(ctx, req, error);
+        if ctx.annotations.trace_enabled()
+            && let Some(flow) = self.correlations.get(ctx.connection_id)
+        {
+            flow.record_stage(TraceStage::MitmIntercept {
+                mode: if ctx.is_tls {
+                    "tls_mitm"
+                } else {
+                    "http_engine"
+                },
+                alpn: None,
+                handshake_ok: None,
+                pinning_alert: None,
+                error: Some(error.to_string()),
+            });
+        }
+    }
+
+    fn on_websocket_upgrade(
+        &self,
+        ctx: &RequestContext,
+        req: &mahoro_mitm::http::Request<()>,
+        resp: &mahoro_mitm::http::Response<()>,
+    ) -> Option<Arc<dyn WsStreamObserver>> {
+        self.inner.on_websocket_upgrade(ctx, req, resp)
+    }
+
+    fn on_event(&self, event: MitmEvent) {
+        if self.correlations.has_active() {
+            match &event {
+                MitmEvent::HandshakeSucceeded {
+                    connection_id,
+                    alpn,
+                    ..
+                } => {
+                    if let Some(flow) = self.correlations.get(*connection_id) {
+                        flow.record_stage(TraceStage::MitmIntercept {
+                            mode: "tls_mitm",
+                            alpn: alpn
+                                .as_deref()
+                                .map(|b| String::from_utf8_lossy(b).into_owned()),
+                            handshake_ok: Some(true),
+                            pinning_alert: None,
+                            error: None,
+                        });
+                    }
+                }
+                MitmEvent::HandshakeFailed {
+                    connection_id,
+                    alert,
+                    error,
+                    ..
+                } => {
+                    if let Some(flow) = self.correlations.get(*connection_id) {
+                        flow.record_stage(TraceStage::MitmIntercept {
+                            mode: "tls_mitm",
+                            alpn: None,
+                            handshake_ok: Some(false),
+                            pinning_alert: alert.map(|a| format!("{a:?}")),
+                            error: Some(error.clone()),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.inner.on_event(event);
+    }
+}
+
 /// Runtime state for pre-dial TLS MITM Interception attached to a [`Tunnel`].
 pub struct MitmRuntime {
     /// Compiled hostname and port inclusion/exclusion matcher.
@@ -48,6 +342,8 @@ pub struct MitmRuntime {
     pub ca_store: Arc<RootCaStore>,
     /// Bounded SSL Pinning detection history and client-scoped Pinning Bypass tracker.
     pub pinning: Arc<PinningTracker>,
+    /// Active HTTP Engine connection -> flow trace correlation table.
+    pub trace_correlations: Arc<MitmTraceCorrelations>,
     /// Whether matched UDP 443 QUIC connections should be downgraded to TCP.
     pub quic_downgrade: bool,
     /// Whether repeated client TLS certificate alerts trigger client-scoped Pinning Bypass.
@@ -104,16 +400,21 @@ impl MitmRuntime {
     ) -> Result<Self, MitmError> {
         let upstream_tls = build_upstream_tls_connector(raw)?;
         let dialer = http_dialer(raw, tunnel)?;
+        let trace_correlations = Arc::new(MitmTraceCorrelations::default());
+        let observed_interceptor: Arc<dyn Interceptor> = Arc::new(TraceObserverInterceptor::new(
+            interceptor,
+            Arc::clone(&trace_correlations),
+        ));
         let http_engine = Arc::new(HttpEngine::new(
             dialer,
             Arc::new(upstream_tls),
-            Arc::clone(&interceptor),
+            Arc::clone(&observed_interceptor),
         ));
         let pinning = Arc::new(PinningTracker::new(pinning_config));
         let auto_bypass_on_pinning = pinning.auto_bypass_enabled();
         let log_tunnel = Arc::downgrade(tunnel);
         let engine_interceptor: Arc<dyn Interceptor> = Arc::new(
-            PinningInterceptor::new(interceptor, Arc::clone(&pinning)).with_callback(
+            PinningInterceptor::new(observed_interceptor, Arc::clone(&pinning)).with_callback(
                 move |event| {
                     if let Some(tunnel) = log_tunnel.upgrade() {
                         tunnel.log_warning(format_pinning_warning(event));
@@ -135,9 +436,19 @@ impl MitmRuntime {
             engine,
             ca_store,
             pinning,
+            trace_correlations,
             quic_downgrade: raw.mitm.quic_downgrade,
             auto_bypass_on_pinning,
         })
+    }
+
+    /// Registers a flow trace for an intercepted MITM connection until the guard drops.
+    pub(crate) fn register_trace(
+        &self,
+        connection_id: u64,
+        trace: FlowTrace,
+    ) -> MitmTraceRegistration {
+        self.trace_correlations.register(connection_id, trace)
     }
 
     /// Returns `true` when `(client_ip, host)` (falling back to `dst_ip` when `host` is empty)
@@ -190,6 +501,8 @@ pub struct HttpEngineRuntime {
     pub matcher: Arc<HostPortMatcher>,
     /// Shared decoupled HTTP Engine serving matched plaintext HTTP/1.x streams.
     pub http_engine: Arc<HttpEngine>,
+    /// Active HTTP Engine connection -> flow trace correlation table.
+    pub trace_correlations: Arc<MitmTraceCorrelations>,
     /// Configured default maximum body buffering size in bytes.
     pub max_body_size: usize,
 }
@@ -216,12 +529,22 @@ impl HttpEngineRuntime {
     ) -> Result<Self, MitmError> {
         let upstream_tls = build_upstream_tls_connector(raw)?;
         let dialer = http_dialer(raw, tunnel)?;
-        let http_engine = Arc::new(HttpEngine::new(dialer, Arc::new(upstream_tls), interceptor));
-        Ok(Self::with_shared_engine(
+        let trace_correlations = Arc::new(MitmTraceCorrelations::default());
+        let observed_interceptor: Arc<dyn Interceptor> = Arc::new(TraceObserverInterceptor::new(
+            interceptor,
+            Arc::clone(&trace_correlations),
+        ));
+        let http_engine = Arc::new(HttpEngine::new(
+            dialer,
+            Arc::new(upstream_tls),
+            observed_interceptor,
+        ));
+        Ok(Self {
             matcher,
             http_engine,
+            trace_correlations,
             max_body_size,
-        ))
+        })
     }
 
     /// Builds an [`HttpEngineRuntime`] reusing an existing [`HttpEngine`] (for example,
@@ -235,8 +558,34 @@ impl HttpEngineRuntime {
         Self {
             matcher,
             http_engine,
+            trace_correlations: Arc::new(MitmTraceCorrelations::default()),
             max_body_size,
         }
+    }
+
+    /// Builds an [`HttpEngineRuntime`] sharing both [`HttpEngine`] and [`MitmTraceCorrelations`]
+    /// with an active [`MitmRuntime`].
+    #[must_use]
+    pub fn from_mitm_runtime(
+        matcher: Arc<HostPortMatcher>,
+        mitm: &MitmRuntime,
+        max_body_size: usize,
+    ) -> Self {
+        Self {
+            matcher,
+            http_engine: Arc::clone(mitm.engine.http_engine()),
+            trace_correlations: Arc::clone(&mitm.trace_correlations),
+            max_body_size,
+        }
+    }
+
+    /// Registers a flow trace for a plaintext HTTP Engine connection until the guard drops.
+    pub(crate) fn register_trace(
+        &self,
+        connection_id: u64,
+        trace: FlowTrace,
+    ) -> MitmTraceRegistration {
+        self.trace_correlations.register(connection_id, trace)
     }
 
     /// Returns `true` when `(host, dst_ip, port)` matches the plaintext `http-engine:` policy.
@@ -443,7 +792,10 @@ struct RequestRouter {
     rules: Vec<(RequestPredicate, RequestExit)>,
 }
 
-fn http_dialer(raw: &RawConfig, tunnel: &Arc<Tunnel>) -> Result<Arc<dyn UpstreamDialer>, MitmError> {
+fn http_dialer(
+    raw: &RawConfig,
+    tunnel: &Arc<Tunnel>,
+) -> Result<Arc<dyn UpstreamDialer>, MitmError> {
     let default = TunnelUpstreamDialer::new(Arc::downgrade(tunnel));
     if raw.http_engine.request_rules.is_empty() {
         return Ok(Arc::new(default));
@@ -500,10 +852,8 @@ impl UpstreamDialer for RequestRouter {
             dialer: &self.default,
             pool_id: None,
         };
-        if inbound
-            .and_then(RoutingContext::downcast_ref::<Metadata>)
-            .is_some_and(|metadata| !metadata.special_proxy.is_empty())
-        {
+        let (metadata, _) = inbound_routing(inbound);
+        if metadata.is_some_and(|metadata| !metadata.special_proxy.is_empty()) {
             return fallback;
         }
         let mut url = None;
@@ -625,10 +975,13 @@ async fn dial_tunnel(
     target: &UpstreamTarget,
     matched: Option<MatchOutcome>,
 ) -> Result<BoxedStream, MitmError> {
-    let stream = tunnel
-        .dial_mitm_upstream_via(target_to_metadata(target), matched)
-        .await
-        .map_err(|error| MitmError::Upstream(error.to_string()))?;
+    let (metadata, trace) = target_to_metadata_and_trace(target);
+    let dial_fut = tunnel.dial_mitm_upstream_via(metadata, matched);
+    let stream = match trace {
+        Some(flow) => mahoro_common::conn_trace::scope(flow, dial_fut).await,
+        None => dial_fut.await,
+    }
+    .map_err(|error| MitmError::Upstream(error.to_string()))?;
     Ok(Box::new(stream) as BoxedStream)
 }
 
@@ -675,7 +1028,18 @@ pub async fn execute_replay(
         .await
 }
 
-fn target_to_metadata(target: &UpstreamTarget) -> Metadata {
+fn inbound_routing(context: Option<&RoutingContext>) -> (Option<&Metadata>, Option<&FlowTrace>) {
+    let Some(ctx) = context else {
+        return (None, None);
+    };
+    if let Some(wrapped) = ctx.downcast_ref::<MitmRoutingContext>() {
+        (Some(&wrapped.metadata), wrapped.trace.as_ref())
+    } else {
+        (ctx.downcast_ref::<Metadata>(), None)
+    }
+}
+
+fn target_to_metadata_and_trace(target: &UpstreamTarget) -> (Metadata, Option<FlowTrace>) {
     let trimmed = target.host.trim();
     let unbracketed = trimmed
         .strip_prefix('[')
@@ -691,11 +1055,8 @@ fn target_to_metadata(target: &UpstreamTarget) -> Metadata {
         unbracketed.trim_end_matches('.').to_owned()
     };
     let dst_ip = literal_ip.or_else(|| target.dst_ip.map(|ip| ip.to_canonical()));
-    if let Some(orig) = target
-        .routing_context
-        .as_ref()
-        .and_then(|ctx| ctx.downcast_ref::<Metadata>())
-    {
+    let (orig, trace) = inbound_routing(target.routing_context.as_ref());
+    let metadata = if let Some(orig) = orig {
         // Preserve inbound routing context (`special_proxy`, `special_rules`, `inbound_type`,
         // `inbound_name`, `src_ip`/`src_port`, process fields, etc.) while updating the
         // effective destination and marking `skip_mitm = true` to prevent recursion.
@@ -719,5 +1080,95 @@ fn target_to_metadata(target: &UpstreamTarget) -> Metadata {
             skip_mitm: true,
             ..Metadata::default()
         }
+    };
+    (metadata, trace.cloned())
+}
+
+#[cfg(test)]
+mod trace_correlation_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use mahoro_common::conn_trace::{
+        ConnectionTraceConfig, ConnectionTraceStore, FlowMetadataInit,
+    };
+
+    use super::MitmTraceCorrelations;
+
+    #[test]
+    fn concurrent_register_and_drop_keeps_active_count_exact() {
+        let store = Arc::new(ConnectionTraceStore::new(ConnectionTraceConfig {
+            enable: true,
+            ..ConnectionTraceConfig::default()
+        }));
+        let table = Arc::new(MitmTraceCorrelations::default());
+        assert!(!table.has_active());
+
+        // Overlapping registrations: dropping conn 1 while conn 2 is active must keep has_active() == true.
+        let g1 = store
+            .begin_flow(|| FlowMetadataInit {
+                id: "c1".to_owned(),
+                network: "tcp".to_owned(),
+                inbound_type: "HTTP".to_owned(),
+                inbound_name: String::new(),
+                source: None,
+                host: "a.test".to_owned(),
+                dst_ip: None,
+                dst_port: 443,
+            })
+            .unwrap();
+        let g2 = store
+            .begin_flow(|| FlowMetadataInit {
+                id: "c2".to_owned(),
+                network: "tcp".to_owned(),
+                inbound_type: "HTTP".to_owned(),
+                inbound_name: String::new(),
+                source: None,
+                host: "b.test".to_owned(),
+                dst_ip: None,
+                dst_port: 443,
+            })
+            .unwrap();
+
+        let reg1 = table.register(1, g1.trace());
+        let reg2 = table.register(2, g2.trace());
+        assert_eq!(table.active_count.load(Ordering::Acquire), 2);
+        assert!(table.contains(1));
+        assert!(table.contains(2));
+
+        drop(reg1);
+        assert_eq!(table.active_count.load(Ordering::Acquire), 1);
+        assert!(table.has_active());
+        assert!(!table.contains(1));
+        assert!(table.contains(2));
+        assert_eq!(table.get(2).unwrap().id(), "c2");
+
+        // Concurrent multi-threaded register/drop storm while conn 2 remains registered.
+        std::thread::scope(|scope| {
+            for worker in 0..4u64 {
+                let table = Arc::clone(&table);
+                let trace = g2.trace();
+                scope.spawn(move || {
+                    for iter in 0..100u64 {
+                        let cid = 1000 + worker * 1000 + iter;
+                        let reg = table.register(cid, trace.clone());
+                        assert!(table.has_active());
+                        assert!(table.contains(cid));
+                        drop(reg);
+                        // Conn 2 is still alive throughout!
+                        assert!(table.has_active());
+                        assert!(table.contains(2));
+                    }
+                });
+            }
+        });
+
+        assert_eq!(table.active_count.load(Ordering::Acquire), 1);
+        assert!(table.contains(2));
+
+        drop(reg2);
+        assert_eq!(table.active_count.load(Ordering::Acquire), 0);
+        assert!(!table.has_active());
+        assert!(!table.contains(2));
     }
 }

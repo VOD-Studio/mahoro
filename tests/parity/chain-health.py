@@ -3,7 +3,6 @@
 import argparse
 import asyncio
 from contextlib import AsyncExitStack
-from functools import partial
 import json
 from pathlib import Path
 import runpy
@@ -19,10 +18,8 @@ HEALTH = '/mahoro/groups/front/health'
 async def check(binary, group):
     net = bench['Network']('pair')
     async with AsyncExitStack() as stack:
-        stack.push_async_callback(net.close)
-        for node in 'abc':
-            origin = await net.listen(stack, partial(net.origin, node))
-            net.ports[node] = await net.listen(stack, partial(net.relay, node, origin))
+        await net.start(stack, 'abc')
+        net.phase = 'warmup'
         port, mixed = ctl['free_ports'](2)
         config = net.config(mixed, group, True)
         home = stack.enter_context(ctl['daemon'](binary, config, port, mixed, {'nodes.yaml': net.provider('ab')}))
@@ -82,10 +79,8 @@ async def check(binary, group):
 async def smart_sites(binary):
     net = bench['Network']('site-reset')
     async with AsyncExitStack() as stack:
-        stack.push_async_callback(net.close)
-        for node in 'ab':
-            origin = await net.listen(stack, partial(net.origin, node))
-            net.ports[node] = await net.listen(stack, partial(net.relay, node, origin))
+        await net.start(stack, 'ab')
+        net.phase = 'warmup'
         port, mixed = ctl['free_ports'](2)
         config = json.loads(net.config(mixed, 'smart', False))
         config['proxy-groups'].append({'name': 'empty', 'type': 'smart', 'use': ['nodes'], 'filter': '^missing$'})

@@ -1,9 +1,15 @@
 use std::sync::Arc;
+use std::time::Duration;
+
+use mahoro_common::constant::LogLevel;
+use mahoro_outbound::adapter::BoxFuture;
+use tokio::sync::watch;
 
 use super::Tunnel;
-use crate::proxy_provider::ProxyProvider;
-use crate::resource::{PROVIDER_LOAD_CONCURRENCY, load_providers};
-use crate::rule_provider::RuleProvider;
+use crate::dial_proxy::runtime_log;
+use crate::proxy_provider::{ProxyProvider, ProxyProviders};
+use crate::resource::{PROVIDER_LOAD_CONCURRENCY, load_providers, report_update};
+use crate::rule_provider::{RuleProvider, RuleProviders};
 
 const REMOTE_LIMIT: usize = if cfg!(feature = "embed") && PROVIDER_LOAD_CONCURRENCY > 8 {
     8
@@ -50,6 +56,55 @@ pub(super) fn rule_load_order(
 }
 
 impl Tunnel {
+    #[must_use]
+    pub fn proxy_providers(&self) -> &ProxyProviders {
+        &self.proxy_providers
+    }
+
+    pub async fn refresh_proxy_provider(
+        self: &Arc<Self>,
+        provider: &ProxyProvider,
+    ) -> Result<(), String> {
+        provider.update_with_changed(self).await.map(|_| ())
+    }
+
+    /// Prepares inline and fallback rules evaluated during configuration testing and startup.
+    pub async fn prepare_rule_provider_payloads(&self) {
+        for (name, provider) in &self.rule_providers {
+            if let Err(error) = provider.prepare_payload().await {
+                eprintln!("prepare rule provider {name} payload: {error}");
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn rule_providers(&self) -> &RuleProviders {
+        &self.rule_providers
+    }
+
+    /// Subscribes to successful replacements of the rule provider contents.
+    #[must_use]
+    pub fn rule_provider_updates(&self) -> watch::Receiver<()> {
+        self.rule_provider_updates.subscribe()
+    }
+
+    pub async fn refresh_rule_provider(
+        self: &Arc<Self>,
+        provider: &RuleProvider,
+    ) -> Result<(), String> {
+        provider.update_with_changed(self).await.map(|_| ())
+    }
+
+    pub fn stop_provider_updates(&self) {
+        self.provider_tasks.stop();
+    }
+
+    /// 等待这一代的监听、下载与定时任务全部退出。停止后不可重新启动。
+    #[cfg(feature = "embed")]
+    pub async fn shutdown_providers(&self) {
+        self.provider_tasks.shutdown().await;
+    }
+
     /// 嵌入模式下，此调用是代次交接点。返回时本地数据已可用，远端缺失项由本代后台任务补齐。
     pub async fn initialize_providers(self: &Arc<Self>) {
         self.provider_tasks
@@ -208,6 +263,92 @@ impl Tunnel {
                 |tunnel, provider| Box::pin(provider.update_with_changed(tunnel)),
             );
         }
+    }
+
+    fn schedule_proxy_health_check(
+        self: &Arc<Self>,
+        provider: &Arc<ProxyProvider>,
+        interval: Duration,
+    ) {
+        let tunnel = Arc::downgrade(self);
+        let mut updates = provider.health_updates();
+        let provider = Arc::downgrade(provider);
+        self.provider_tasks.spawn(async move {
+            let start = tokio::time::Instant::now() + interval;
+            let mut ticker = tokio::time::interval_at(start, interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut changed = true;
+            loop {
+                {
+                    let (Some(tunnel), Some(provider)) = (tunnel.upgrade(), provider.upgrade())
+                    else {
+                        break;
+                    };
+                    if changed || provider.recently_used(interval) {
+                        let Ok(_permit) = tunnel.background_permit().await else {
+                            break;
+                        };
+                        provider
+                            .automatic_health_check(&tunnel.dial_context())
+                            .await;
+                    }
+                }
+                tokio::select! {
+                    _ = ticker.tick() => changed = false,
+                    result = updates.changed() => {
+                        if result.is_err() {
+                            break;
+                        }
+                        changed = true;
+                    },
+                }
+            }
+        });
+    }
+
+    fn schedule_provider_refresh<P: Send + Sync + 'static>(
+        self: &Arc<Self>,
+        provider: &Arc<P>,
+        initial: (Duration, bool),
+        name: String,
+        next_refresh_delay: fn(&P) -> Option<Duration>,
+        update: impl for<'a> Fn(&'a Arc<Tunnel>, &'a P) -> BoxFuture<'a, Result<bool, String>>
+        + Send
+        + 'static,
+    ) {
+        let tunnel = Arc::downgrade(self);
+        let provider = Arc::downgrade(provider);
+        self.provider_tasks.spawn(async move {
+            let (mut delay, mut stale_cache) = initial;
+            loop {
+                tokio::time::sleep(delay).await;
+                let (Some(tunnel), Some(provider)) = (tunnel.upgrade(), provider.upgrade()) else {
+                    break;
+                };
+                let Ok(_permit) = tunnel.background_permit().await else {
+                    break;
+                };
+                let force = std::mem::take(&mut stale_cache);
+                if force {
+                    runtime_log!(
+                        tunnel.proxy_dialer,
+                        LogLevel::Warning,
+                        "[Provider] {name} not updated for a long time, force refresh",
+                    );
+                }
+                let result = update(&tunnel, &provider).await;
+                report_update(&tunnel.proxy_dialer, &name, result);
+                if force && !cfg!(feature = "embed") {
+                    // The initial timer was already due when the stale cache forced a refresh.
+                    delay = Duration::ZERO;
+                    continue;
+                }
+                let Some(next) = next_refresh_delay(&provider) else {
+                    break;
+                };
+                delay = next;
+            }
+        });
     }
 }
 

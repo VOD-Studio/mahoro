@@ -345,7 +345,11 @@ pub(crate) fn required_geodata(
         .then_some(Geodata::for_ip(raw)),
         (!routing.sites.is_empty()
             || has_geosite_policy
-            || raw.dns.response_rules.iter().any(|rule| rule.uses_geosite())
+            || raw
+                .dns
+                .response_rules
+                .iter()
+                .any(|rule| rule.uses_geosite())
             || has_fakeip_geosite
             || has_sniffer_geosite
             || (has_fallback && !filters.geosite.is_empty()))

@@ -268,9 +268,11 @@ pub(crate) fn compile(
         .map(|(index, rule)| {
             let matcher: Arc<dyn DomainMatcher> = match &rule.selector {
                 Selector::Domain(pattern) => pattern.clone(),
-                Selector::GeoSite(name) => Arc::new(sites.list(name).map_err(|err| {
-                    format!("dns.response-rules[{index}].geosite: {err}")
-                })?),
+                Selector::GeoSite(name) => Arc::new(
+                    sites
+                        .list(name)
+                        .map_err(|err| format!("dns.response-rules[{index}].geosite: {err}"))?,
+                ),
                 Selector::RuleSet(name) => domain_rule_provider(providers, name)
                     .map_err(|err| format!("dns.response-rules[{index}].rule-set: {err}"))?,
             };
@@ -304,7 +306,10 @@ mod tests {
             ("types: [TYPE-1]", ".types[0]"),
             ("types: [BADTYPE]", ".types[0]"),
             ("action: fake-ip, types: [A, HTTPS]", ".types[1]"),
-            ("action: fixed, address: 192.0.2.1, types: [28]", ".types[0]"),
+            (
+                "action: fixed, address: 192.0.2.1, types: [28]",
+                ".types[0]",
+            ),
             ("action: fixed, address: '::1', types: [A]", ".types[0]"),
             ("action: fixed, address: bad", ".address"),
             ("action: fixed, address: 192.0.2.1, ttl: -1", ".ttl"),
@@ -353,7 +358,10 @@ dns:
         let resolver = tunnel.resolver();
         for kind in [RecordType::A, RecordType::AAAA] {
             let mut query = Message::new(1, MessageType::Query, OpCode::Query);
-            query.add_query(Query::query(Name::from_ascii("Leased.TEST.").unwrap(), kind));
+            query.add_query(Query::query(
+                Name::from_ascii("Leased.TEST.").unwrap(),
+                kind,
+            ));
             let answer = resolver.exchange(&query).await.unwrap();
             let record = &answer.answers[0];
             assert_eq!(record.ttl, 19);

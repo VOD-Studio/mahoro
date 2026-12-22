@@ -30,6 +30,12 @@ pub mod record_tls;
 pub mod server_ech;
 pub mod time;
 
+/// Whether the `utls-boring` feature is compiled into this build.
+pub const UTLS_BORING_ENABLED: bool = cfg!(feature = "utls-boring");
+
+/// Whether the `openssl-ech` feature is compiled into this build.
+pub const OPENSSL_ECH_ENABLED: bool = cfg!(feature = "openssl-ech");
+
 /// Compile-time feature tags exposed for `-v` and `/version`.
 #[must_use]
 pub fn feature_tags() -> Vec<&'static str> {

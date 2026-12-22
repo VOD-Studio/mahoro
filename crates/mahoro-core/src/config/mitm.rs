@@ -34,6 +34,9 @@ use super::{ConfigError, null_default};
 /// Whether the `mitm` Cargo feature is compiled into this crate.
 pub const MITM_ENABLED: bool = cfg!(feature = "mitm");
 
+/// Whether the `mitm-script` Cargo feature is compiled into this crate.
+pub const MITM_SCRIPT_ENABLED: bool = cfg!(feature = "mitm-script");
+
 /// Default maximum buffered/decompressed body size for `http-engine:` (2 MiB).
 pub const DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE: usize = 2 * 1024 * 1024;
 
@@ -911,8 +914,8 @@ pub(super) fn validate_request_rules(
         ));
     }
     for (index, line) in raw.http_engine.request_rules.iter().enumerate() {
-        let (_, name) = crate::mitm::RequestPredicate::parse(index, line)
-            .map_err(ConfigError::Validation)?;
+        let (_, name) =
+            crate::mitm::RequestPredicate::parse(index, line).map_err(ConfigError::Validation)?;
         if !has_adapter(name) {
             return Err(ConfigError::Validation(format!(
                 "http-engine.request-rules[{index}]: proxy [{name}] not found"

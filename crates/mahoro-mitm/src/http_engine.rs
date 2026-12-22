@@ -705,31 +705,31 @@ async fn handle_request(
 
     // Local responses and drops from all request hooks have already returned.
     // Never retry the decision (or the request body) on a stale pool or failed dial.
-    let (dialer, policy) = match state.dialer.route_request(
-        state.ctx.routing_context.as_ref(),
-        &req_ctx,
-        &head_req,
-    ) {
-        RequestRoute::Default => (state.dialer.as_ref(), Some(0)),
-        RequestRoute::Forward { dialer, pool_id } => {
-            (dialer, pool_id.map(std::num::NonZeroUsize::get))
-        }
-        RequestRoute::Reject => {
-            req_ctx.annotations.mark_short_circuited("reject");
-            let mut response = Response::new(empty_body());
-            *response.status_mut() = StatusCode::FORBIDDEN;
-            state
-                .interceptor
-                .on_short_circuit(&req_ctx, &head_req, &mut response);
-            normalize_response_for_downstream(&mut response, state.downstream_h2);
-            return Ok(response);
-        }
-        RequestRoute::Drop => {
-            req_ctx.annotations.mark_short_circuited("reject-drop");
-            state.interceptor.on_request_dropped(&req_ctx, &head_req);
-            return Err(StreamDropped);
-        }
-    };
+    let (dialer, policy) =
+        match state
+            .dialer
+            .route_request(state.ctx.routing_context.as_ref(), &req_ctx, &head_req)
+        {
+            RequestRoute::Default => (state.dialer.as_ref(), Some(0)),
+            RequestRoute::Forward { dialer, pool_id } => {
+                (dialer, pool_id.map(std::num::NonZeroUsize::get))
+            }
+            RequestRoute::Reject => {
+                req_ctx.annotations.mark_short_circuited("reject");
+                let mut response = Response::new(empty_body());
+                *response.status_mut() = StatusCode::FORBIDDEN;
+                state
+                    .interceptor
+                    .on_short_circuit(&req_ctx, &head_req, &mut response);
+                normalize_response_for_downstream(&mut response, state.downstream_h2);
+                return Ok(response);
+            }
+            RequestRoute::Drop => {
+                req_ctx.annotations.mark_short_circuited("reject-drop");
+                state.interceptor.on_request_dropped(&req_ctx, &head_req);
+                return Err(StreamDropped);
+            }
+        };
 
     let upgrade = client_upgrade.filter(|_| is_websocket_upgrade(&head_req));
     let alpn = if upgrade.is_some() {

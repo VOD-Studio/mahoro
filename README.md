@@ -76,6 +76,12 @@ flows, and resets on reload. Each retains 48 events with proxy labels up to
 96 bytes; `omitted` and `evicted` report truncation. Terminal outcomes are
 separate. No URL, packet, credentials or HTTP content is retained.
 
+For more detail, `connection-trace: {enable: true}` independently enables
+`GET /mahoro/traces` and `GET /mahoro/traces/{id}`. Unlike notes, a trace
+can include source, destination, matched rule and byte totals. When both
+are enabled, the note's `tracker` identifies the corresponding trace once
+a connection has been established. Both diagnostics are off by default.
+
 ### Automatic groups and chained servers
 
 ```yaml
@@ -164,8 +170,11 @@ mahoro compose preview recipe.yaml incoming.yaml
 mahoro compose apply recipe.yaml incoming.yaml
 ```
 
-`lint` also accepts a positional file or `-f -`. No downloads, scripts,
-cache writes or listeners. JSON v1 contains `version`, `truncated` and up
+For a detailed offline report with related locations and strict mode,
+use [`mahoro lint`](docs/config-lint.md) (`schema_version`, `summary`,
+`findings`). Both forms accept a positional file or `-f -`. No downloads,
+scripts, cache writes or listeners. Compact output (`--lint` or
+`lint --compact`) uses JSON v1 with `version`, `truncated` and up
 to 1,024 `diagnostics` with code, severity, path, message, line, column and
 applicable `rule`/`previous_rule`. Coordinates and rule numbers start at
 one, unknown locations are null, path indices start at zero. Unavailable
