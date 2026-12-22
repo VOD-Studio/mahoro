@@ -510,19 +510,34 @@ impl UdpSessions {
         let (sender, packets) = mpsc::channel(UDP_QUEUE_CAPACITY);
         let write_back = WriteBack {
             packets: sender.downgrade(),
-            tunnel: tunnel.clone(),
-            sockets: Mutex::new(TransparentSockets::default()),
+            tunnel,
+            sockets: Mutex::new(None),
         };
         drop(entry.insert(PacketSender {
             sender: Arc::new(sender),
             generation: permit.clone(),
         }));
 
-        let mut queue = SessionQueue {
+        let queue = SessionQueue {
             sessions: Arc::downgrade(senders),
             key: session_key,
             packets,
         };
+        queue.spawn(permit, metadata, packet, lifetime, write_back);
+    }
+}
+
+impl SessionQueue {
+    // All ingress formats share one relay task regardless of the metadata builder.
+    fn spawn(
+        mut self,
+        permit: ForwardingGeneration,
+        metadata: Metadata,
+        packet: UdpPacket<Reply>,
+        lifetime: UdpSessionLifetime,
+        write_back: WriteBack,
+    ) {
+        let key = self.key.dispatch;
         crate::listener::spawn(permit, async move {
             // The Shadowsocks NAT session replies through the key and socket
             // selected by its first authenticated packet.
@@ -537,11 +552,12 @@ impl UdpSessions {
                 }
             )
             .then(|| packet.reply.clone());
-            let _ = tunnel
+            let _ = write_back
+                .tunnel
                 .handle_udp_borrowed(
                     metadata,
                     packet,
-                    &mut queue.packets,
+                    &mut self.packets,
                     lifetime,
                     |_| {},
                     |reply, origin, payload| {
@@ -641,7 +657,7 @@ impl FramedIngress {
 struct WriteBack {
     packets: mpsc::WeakSender<UdpPacket<Reply>>,
     tunnel: Arc<Tunnel>,
-    sockets: Mutex<TransparentSockets>,
+    sockets: Mutex<Option<TransparentSockets>>,
 }
 
 #[derive(Default)]
@@ -730,7 +746,8 @@ impl WriteBack {
     }
 
     fn reply_socket(&self, peer: SocketAddr, origin: SocketAddr) -> io::Result<Arc<UdpSocket>> {
-        let mut state = self.sockets.lock().expect("transparent UDP sockets");
+        let mut sockets = self.sockets.lock().expect("transparent UDP sockets");
+        let state = sockets.get_or_insert_with(TransparentSockets::default);
         if let Some(socket) = state.sockets.get(&origin) {
             return Ok(socket.clone());
         }

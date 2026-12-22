@@ -97,21 +97,21 @@ pub(crate) fn managed() -> bool {
 }
 
 pub(crate) fn owned<F: Future<Output = ()>>(service: F) -> impl Future<Output = ()> {
-    let owner = CURRENT.try_with(Arc::clone).ok();
-    async move {
-        if let Some(owner) = owner {
-            if AssertUnwindSafe(CURRENT.scope(owner.clone(), service))
-                .catch_unwind()
-                .await
-                .is_err()
-            {
-                owner.failed.store(true, Ordering::Release);
-                owner.stop.cancel();
-            }
-        } else {
-            service.await;
-        }
-    }
+    use futures_util::future::Either;
+
+    let Ok(owner) = CURRENT.try_with(Arc::clone) else {
+        return Either::Right(service);
+    };
+    Either::Left(
+        AssertUnwindSafe(CURRENT.scope(owner.clone(), service))
+            .catch_unwind()
+            .map(move |result| {
+                if result.is_err() {
+                    owner.failed.store(true, Ordering::Release);
+                    owner.stop.cancel();
+                }
+            }),
+    )
 }
 
 pub(crate) fn start_service(service: impl Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
@@ -152,8 +152,14 @@ async fn supervise(
     result.and(drained)
 }
 
+#[cfg(not(feature = "embed"))]
+pub(crate) fn serve<F: Future<Output = io::Result<()>>>(service: F) -> F {
+    service
+}
+
+#[cfg(feature = "embed")]
 pub(crate) async fn serve(service: impl Future<Output = io::Result<()>>) -> io::Result<()> {
-    if cfg!(feature = "embed") && CURRENT.try_with(|_| ()).is_err() {
+    if !managed() {
         supervise(CancellationToken::new(), service).await
     } else {
         service.await
@@ -177,8 +183,15 @@ pub(crate) fn spawn(permit: ForwardingGeneration, work: impl Future<Output = ()>
         tokio::spawn(permit.run(work));
         return;
     };
-    // 混合协议握手的 Future 很大，先固定它，避免各层取消和任务包装在栈上反复搬运。
-    let task = permit.run(Box::pin(work));
+    spawn_managed(owner, permit, work.boxed());
+}
+
+fn spawn_managed(
+    owner: Arc<Owner>,
+    permit: ForwardingGeneration,
+    work: futures_util::future::BoxFuture<'static, ()>,
+) {
+    let task = permit.run(work);
     let child = owner.clone();
     owner.tasks.spawn(CURRENT.scope(owner.clone(), async move {
         tokio::select! {
