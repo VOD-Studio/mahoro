@@ -130,9 +130,17 @@ impl ForwardingGeneration {
         false
     }
 
+    // Without a generation token, adapt the output in place. An async wrapper
+    // would reserve room for both the captured and the awaited relay.
+    #[cfg(not(feature = "embed"))]
+    pub fn run<F: Future>(self, work: F) -> impl Future<Output = Option<F::Output>> {
+        use futures_util::FutureExt;
+        work.map(Some)
+    }
+
     /// 旧代次即使在恢复后才首次被调度，也不得启动其中的工作。
+    #[cfg(feature = "embed")]
     pub async fn run<F: Future>(self, work: F) -> Option<F::Output> {
-        #[cfg(feature = "embed")]
         if let Some((cancel, _)) = &self.registration {
             return tokio::select! {
                 biased;
