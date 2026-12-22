@@ -1079,7 +1079,7 @@ fn parse_url_rewrite_line(
         out.warn(line_no, line, "malformed URL rewrite rule");
         return;
     }
-    let pattern = tokens[0].clone();
+    let pattern = unquote(&tokens[0]);
     // 2-token form: `<regex> reject-tinygif`
     if tokens.len() == 2 && is_reject_action(&tokens[1]) {
         *seq += 1;
@@ -1125,7 +1125,7 @@ fn parse_url_rewrite_line(
                 tag: Some(out.name.clone()),
                 pattern,
                 action: tokens[2].to_ascii_lowercase(),
-                target: Some(tokens[1].clone()),
+                target: Some(unquote(&tokens[1])),
                 header: None,
                 header_op: None,
                 value: None,
@@ -1143,7 +1143,7 @@ fn parse_url_rewrite_line(
                 tag: Some(out.name.clone()),
                 pattern,
                 action: tokens[1].to_ascii_lowercase(),
-                target: Some(tokens[2].clone()),
+                target: Some(unquote(&tokens[2])),
                 header: None,
                 header_op: None,
                 value: None,
@@ -1185,7 +1185,7 @@ fn parse_loon_rewrite_line(
                 id: format!("mod:{}:rw-{rewrite_seq}", slug(&out.name)),
                 name: format!("{} body rewrite #{rewrite_seq}", out.name),
                 tag: Some(out.name.clone()),
-                pattern: tokens[0].clone(),
+                pattern: unquote(&tokens[0]),
                 action: second,
                 target: None,
                 header: None,
@@ -1222,9 +1222,9 @@ fn parse_header_rewrite_line(
         out.warn(line_no, line, "incomplete [Header Rewrite] directive");
         return;
     }
-    let pattern = tokens[offset].clone();
+    let pattern = unquote(&tokens[offset]);
     let op_raw = tokens[offset + 1].to_ascii_lowercase();
-    let header_name = tokens[offset + 2].clone();
+    let header_name = unquote(&tokens[offset + 2]);
 
     let (header_op, value, body_pattern, replacement) = match op_raw.as_str() {
         "header-add" if tokens.len() >= offset + 4 => {
@@ -1289,7 +1289,7 @@ fn parse_body_rewrite_line(out: &mut CompiledModule, line_no: usize, line: &str,
         id: format!("mod:{}:rw-{seq}", slug(&out.name)),
         name: format!("{} body rewrite #{seq}", out.name),
         tag: Some(out.name.clone()),
-        pattern: tokens[1].clone(),
+        pattern: unquote(&tokens[1]),
         action: action.to_owned(),
         target: None,
         header: None,
@@ -1306,7 +1306,7 @@ fn parse_map_local_line(out: &mut CompiledModule, line_no: usize, line: &str, se
         out.warn(line_no, line, "malformed [Map Local] directive");
         return;
     }
-    let pattern = tokens[0].clone();
+    let pattern = unquote(&tokens[0]);
     let mut data_type = "text".to_owned();
     let mut data = None::<String>;
     let mut status = 200u16;
@@ -1555,7 +1555,7 @@ fn parse_loon_script_line(out: &mut CompiledModule, line_no: usize, line: &str) 
     let head_kind = head_tokens[0].to_ascii_lowercase();
     let (script_type, url_match, cron, event) = match head_kind.as_str() {
         "http-request" | "http-response" => {
-            let pat = head_tokens.get(1).cloned().unwrap_or_default();
+            let pat = head_tokens.get(1).map(|s| unquote(s)).unwrap_or_default();
             (head_kind, pat, None, None)
         }
         "cron" => {
