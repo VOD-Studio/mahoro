@@ -289,27 +289,6 @@ const HANDSHAKE_RESP_SZ: usize = 92;
 const COOKIE_REPLY_SZ: usize = 64;
 const DATA_OVERHEAD_SZ: usize = 32;
 
-/// The wire sizes above, re-exported for the ingress tests in `device`.
-///
-/// `device::reply_policy` decides whether a cookie reply is larger than the
-/// packet that provoked it. The decision itself takes both lengths as
-/// arguments, so production needs none of these constants — but its tests do,
-/// and asserting against remembered numbers instead would leave a change to
-/// either packet size to be discovered in the field.
-///
-/// Gated rather than three `pub(crate)` constants, for the reason
-/// [`amnezia::conforming_initiation`] gives for living in `noise` at all:
-/// widening a protocol constant crate-wide and permanently, to serve a test,
-/// is a larger change than the test is worth. The `device` half of the gate
-/// matters too — without it these are dead code in every build of the crate
-/// that leaves the feature off.
-#[cfg(all(test, feature = "device"))]
-pub(crate) mod packet_sizes {
-    pub(crate) const HANDSHAKE_INIT_SZ: usize = super::HANDSHAKE_INIT_SZ;
-    pub(crate) const HANDSHAKE_RESP_SZ: usize = super::HANDSHAKE_RESP_SZ;
-    pub(crate) const COOKIE_REPLY_SZ: usize = super::COOKIE_REPLY_SZ;
-}
-
 #[derive(Debug)]
 pub struct HandshakeInit<'a> {
     sender_idx: u32,
@@ -380,20 +359,6 @@ impl Authenticated {
             Self::CookieReply(_) => AuthenticatedPacketKind::CookieReply,
             Self::Data { .. } => AuthenticatedPacketKind::Transport,
         }
-    }
-
-    /// Whether accepting this packet makes its source the peer's endpoint.
-    ///
-    /// Every authenticated handshake message and transport frame does; a
-    /// cookie reply does not, as in Linux and wireguard-go. Its key is derived
-    /// from our peer's *public* key and it is bound only to the index and mac1
-    /// of our last handshake message -- so anyone who saw that message and
-    /// knows that key can forge a valid reply from any address (see
-    /// [`AuthenticatedPacketKind::moves_endpoint`] for the AmneziaWG case).
-    /// Roaming on it would hand them the endpoint and the connected socket.
-    #[cfg(feature = "device")]
-    pub(crate) fn moves_endpoint(&self) -> bool {
-        self.kind().moves_endpoint()
     }
 }
 
@@ -839,72 +804,11 @@ impl Tunn {
         }
     }
 
-    /// Forget the observed UDP window: back to
-    /// [`amnezia::DEFAULT_UDP_WINDOW`].
-    ///
-    /// For the device, when a peer's endpoint *address* changes: the window
-    /// describes a path, and a new address is a new path. Not on a mere
-    /// re-registration of the same address -- amneziawg-go compares endpoint
-    /// objects rather than addresses, so it also resets whenever a fresh object
-    /// describes the same peer; that is not reproduced.
-    #[cfg(feature = "device")]
-    pub(crate) fn reset_udp_window(&self) {
-        self.udp_window
-            .store(amnezia::DEFAULT_UDP_WINDOW, AtomicOrdering::Relaxed);
-    }
-
-    /// Start the window afresh for a path a packet has just been
-    /// authenticated on, returning the window it replaces so the caller can
-    /// put it back with [`Self::restore_udp_window`] if that packet is not,
-    /// in the end, accepted.
-    #[cfg(any(feature = "device", feature = "ffi-bindings"))]
-    pub(crate) fn begin_new_path(&self) -> u32 {
-        self.udp_window
-            .swap(amnezia::DEFAULT_UDP_WINDOW, AtomicOrdering::Relaxed)
-    }
-
-    /// Put back a window [`Self::begin_new_path`] replaced.
-    #[cfg(any(feature = "device", feature = "ffi-bindings"))]
-    pub(crate) fn restore_udp_window(&self, window: u32) {
-        self.udp_window.store(window, AtomicOrdering::Relaxed);
-    }
-
-    /// Drop unverified auto-imitation evidence; a learned mode is kept. For
-    /// the device, when the peer's endpoint moves: the tunnel binds evidence
-    /// only to a source IP, so it would otherwise follow the peer to another
-    /// UDP port of the same host and shape a rekey there.
-    #[cfg(any(feature = "device", feature = "ffi-bindings"))]
-    pub(crate) fn discard_imitation_hint(&mut self) {
-        self.auto_imitation.clear_pending();
-    }
-
-    /// Reseed the handshake jitter, so two runs of the same tunnel retransmit
-    /// at the same times. For the device tests, which cannot see the field.
-    #[cfg(all(test, feature = "device"))]
-    pub(crate) fn seed_jitter(&mut self, seed: u64) {
-        self.timers.jitter_rng = rand_core::SeedableRng::seed_from_u64(seed);
-    }
-
-    /// Whether a pre-handshake burst is queued, the initiation behind it not
-    /// yet sent. For the device tests, which cannot see the field.
-    #[cfg(all(test, feature = "device"))]
-    pub(crate) fn has_pending_burst(&self) -> bool {
-        self.pending_amnezia_junk.is_some()
-    }
-
     /// Whether unverified auto-imitation evidence is held for this peer. For
     /// the tests, which cannot all see the field.
     #[cfg(test)]
     pub(crate) fn has_imitation_hint(&self) -> bool {
         self.auto_imitation.has_pending()
-    }
-
-    /// This tunnel's AmneziaWG configuration. For the device and FFI tests,
-    /// which cannot see the field -- the FFI ones to check what a constructor
-    /// actually built, not just what its parameter adapter returned.
-    #[cfg(all(test, any(feature = "device", feature = "ffi-bindings")))]
-    pub(crate) fn amnezia_config(&self) -> &AmneziaConfig {
-        &self.amnezia
     }
 
     #[cfg(test)]
@@ -936,73 +840,6 @@ impl Tunn {
         false
     }
 
-    /// Attach the owner holding `cap`, exclusively: `false`, changing
-    /// nothing, when another owner is attached.
-    #[cfg(feature = "ffi-bindings")]
-    pub(crate) fn pmtu_attach(&mut self, cap: &crate::pmtu::owner::Attachment) -> bool {
-        if self.pmtu_attached() {
-            return false;
-        }
-        self.meta.set_attachment(cap.token());
-        self.meta.take_legacy_refused();
-        true
-    }
-
-    /// Detach the owner holding `cap`, restoring legacy operation; another
-    /// owner's capability changes nothing.
-    #[cfg(feature = "ffi-bindings")]
-    pub(crate) fn pmtu_detach(&mut self, cap: &crate::pmtu::owner::Attachment) -> bool {
-        if !self.pmtu_owned_by(cap) {
-            return false;
-        }
-        self.meta.set_attachment(0);
-        self.meta.take_legacy_refused();
-        true
-    }
-
-    /// Whether `cap` is the capability of the owner attached to this tunnel.
-    #[cfg(feature = "ffi-bindings")]
-    pub(crate) fn pmtu_owned_by(&self, cap: &crate::pmtu::owner::Attachment) -> bool {
-        self.meta.attachment() == cap.token()
-    }
-
-    /// Legacy calls refused since the last take, for the owner's status.
-    #[cfg(feature = "ffi-bindings")]
-    pub(crate) fn pmtu_take_legacy_refused(&mut self) -> u32 {
-        self.meta.take_legacy_refused()
-    }
-
-    /// The attached owner's padding-MTU update (`wireguard_pmtu_update_v1`):
-    /// the same clamp the legacy setter stores, through the owner's
-    /// capability only.
-    #[cfg(feature = "ffi-bindings")]
-    pub(crate) fn pmtu_owned_padding_mtu(
-        &mut self,
-        cap: &crate::pmtu::owner::Attachment,
-        mtu: u16,
-    ) -> bool {
-        if !self.pmtu_owned_by(cap) {
-            return false;
-        }
-        self.amnezia.content_padding_mtu = mtu;
-        true
-    }
-
-    /// The attached owner's keepalive-range update, already normalized by
-    /// [`normalize_persistent_keepalive_range`] as the legacy setter does.
-    #[cfg(feature = "ffi-bindings")]
-    pub(crate) fn pmtu_owned_keepalive_range(
-        &mut self,
-        cap: &crate::pmtu::owner::Attachment,
-        range: (u16, u16),
-    ) -> bool {
-        if !self.pmtu_owned_by(cap) {
-            return false;
-        }
-        self.timers.set_persistent_keepalive_range(range);
-        true
-    }
-
     /// Update only the MTU the content padding is clamped against.
     ///
     /// The MTU is runtime link state, not obfuscation configuration, so this
@@ -1017,26 +854,6 @@ impl Tunn {
             return;
         }
         self.amnezia.content_padding_mtu = mtu;
-    }
-
-    /// The MTU `content_padding` currently clamps against.
-    ///
-    /// Test-only, and `pub(crate)` for the FFI setter's tests rather than for
-    /// production: nothing shipped needs to read this back -- the device holds
-    /// its own copy in `DeviceConfig` and compares against that. The tests do
-    /// need it, because the two failure modes that matter are invisible on the
-    /// wire. A refused value must not have been stored, and an oversize one
-    /// must saturate rather than truncate -- and a clamp of 0 pads a
-    /// 1280-byte packet exactly like a clamp of 65535 does, so no amount of
-    /// datagram measurement can tell `65536 as u16` from a correct saturation.
-    ///
-    /// `ffi-bindings` is in the gate as well as `test`, because those tests are
-    /// the only caller: a default-feature `cargo test` compiles no `ffi` module,
-    /// and a bare `#[cfg(test)]` left this carrying a `dead_code` warning on
-    /// every such build.
-    #[cfg(all(test, feature = "ffi-bindings"))]
-    pub(crate) fn content_padding_mtu(&self) -> u16 {
-        self.amnezia.content_padding_mtu
     }
 
     /// Update the persistent-keepalive interval.
@@ -1429,24 +1246,6 @@ impl Tunn {
         (result, self.meta.take_receive_input())
     }
 
-    /// [`Self::decapsulate`] under `budget`, for `wireguard_read_ex`: the
-    /// response is control output, the keepalive a response produces and a
-    /// drained queue head are transport. A decrypted plaintext is not output
-    /// and is never budgeted.
-    ///
-    /// No source address, as `wireguard_read_ex` has none -- so the limiter
-    /// answers `UnderLoad` rather than demanding a cookie, and the one producer
-    /// this does not budget, the cookie reply, is never reached with a budget.
-    #[cfg(feature = "ffi-bindings")]
-    pub(crate) fn decapsulate_with_budget<'a>(
-        &mut self,
-        datagram: &[u8],
-        dst: &'a mut [u8],
-        budget: OutputBudget,
-    ) -> TunnResult<'a> {
-        self.decapsulate_source(None, datagram, dst, budget)
-    }
-
     fn decapsulate_source<'a>(
         &mut self,
         source: Option<Source>,
@@ -1659,22 +1458,6 @@ impl Tunn {
         }
     }
 
-    /// Authenticate and act on one already-parsed packet, with no other
-    /// reading of its datagram to fall back on. For the device tests that
-    /// drive a responder from a parsed initiation; receive itself goes through
-    /// [`inbound::receive`], which may try several readings.
-    #[cfg(all(test, feature = "device"))]
-    pub(crate) fn handle_verified_packet<'a>(
-        &mut self,
-        packet: Packet,
-        dst: &'a mut [u8],
-    ) -> TunnResult<'a> {
-        match self.authenticate(packet, dst) {
-            Ok(packet) => self.commit(packet, dst),
-            Err(e) => TunnResult::Err(e),
-        }
-    }
-
     /// Authenticate `packet` as the kind it parsed as, without acting on it.
     ///
     /// The half of receive that may run for a reading of a datagram that turns
@@ -1691,7 +1474,7 @@ impl Tunn {
     ///
     /// Unbudgeted, for the device's anonymous ingress and the tests; receive
     /// uses [`Self::authenticate_with_budget`].
-    #[cfg(any(test, feature = "device"))]
+    #[cfg(test)]
     pub(crate) fn authenticate(
         &self,
         packet: Packet,
@@ -1820,26 +1603,6 @@ impl Tunn {
         }
     }
 
-    /// Act on a packet [`Self::authenticate`] accepted.
-    ///
-    /// Everything from here on is the packet's own business. A failure --
-    /// a transport plaintext that is not a well-formed IP packet, a `dst` too
-    /// small for the handshake response -- is reported, but the datagram has
-    /// been accepted as what it authenticated as, and is not read any other way.
-    ///
-    /// Unbudgeted, for the device tests that commit a packet directly; the
-    /// device's anonymous ingress commits through
-    /// [`Self::commit_with_imitation`], and receive uses
-    /// [`Self::commit_with_budget`].
-    #[cfg(all(test, feature = "device"))]
-    pub(crate) fn commit<'a>(
-        &mut self,
-        packet: Authenticated,
-        dst: &'a mut [u8],
-    ) -> TunnResult<'a> {
-        self.commit_with_budget(packet, dst, OutputBudget::UNBOUNDED)
-    }
-
     /// `commit` under the `budget` [`Self::authenticate_with_budget`]
     /// already admitted the answer against: it bounds only the optional
     /// trailer or padding of that answer.
@@ -1889,22 +1652,6 @@ impl Tunn {
         } else {
             self.amnezia.imitation.protocol
         }
-    }
-
-    /// Pin camouflage only while committing an authenticated initiation. The
-    /// hint and outer datagram are untrusted metadata, never authentication.
-    ///
-    /// Unbudgeted, for the device's anonymous ingress; receive uses
-    /// [`Self::commit_with_imitation_and_budget`].
-    #[cfg(feature = "device")]
-    pub(crate) fn commit_with_imitation<'a>(
-        &mut self,
-        packet: Authenticated,
-        datagram: &[u8],
-        hint: Option<amnezia::AmneziaImitationProtocol>,
-        dst: &'a mut [u8],
-    ) -> TunnResult<'a> {
-        self.commit_with_imitation_and_budget(packet, datagram, hint, dst, OutputBudget::UNBOUNDED)
     }
 
     /// `commit_with_imitation` under the `budget` the answer was admitted

@@ -7,9 +7,9 @@ The upstream [license](LICENSE.md) covers Cloudflare and WireSock contributions.
 The copy keeps the standalone Rust library, its unit tests, mock clock and
 packet fixtures. `Cargo.toml.orig` preserves the original package manifest.
 The local manifest builds an rlib and omits the device, FFI, JNI, CLI,
-benchmarks, packaging files and their dependencies. The crate root omits
-the three module declarations for the excluded source trees so rustfmt can
-resolve the library. Conditional compilation gates the remaining helpers. The parser uses `usize::MAX`.
+benchmarks, packaging files and their dependencies. Device- and FFI-only
+helpers, tests and PMTU owner modules are omitted too. The Rust PMTU
+controller and its tests remain. The parser uses `usize::MAX`.
 
 Mahoro invokes `Tunn::handshake_for_queued_data` after a second packet enters
 the outbound queue. This matches the pinned Go devices' `SendHandshakeInitiation(false)`.

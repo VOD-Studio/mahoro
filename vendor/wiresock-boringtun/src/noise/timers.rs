@@ -240,7 +240,7 @@ impl Timers {
 
     /// Whether a persistent keepalive is owed, and the stamp its deadline
     /// runs from. For the tests that check a refusal gives them back.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "mock-instant"))]
     pub(crate) fn persistent_keepalive_state(&self) -> (bool, Duration) {
         (self.persistent_keepalive_due, self[TimePersistentKeepalive])
     }
@@ -823,22 +823,6 @@ impl Tunn {
         )
     }
 
-    /// Everything a selected keepalive or handshake demand spends, exactly:
-    /// both armed instants, the persistent-keepalive stamp and whether a
-    /// persistent keepalive is owed. For the FFI tests that check a refusal
-    /// gives back what it took, not merely a demand of the same kind.
-    #[cfg(all(test, feature = "ffi-bindings", feature = "mock-instant"))]
-    pub(crate) fn timer_demand_state(
-        &self,
-    ) -> (Option<Duration>, Option<Duration>, Duration, bool) {
-        (
-            self.timers.want_handshake,
-            self.timers.want_keepalive,
-            self.timers[TimePersistentKeepalive],
-            self.timers.persistent_keepalive_due,
-        )
-    }
-
     pub fn time_since_last_handshake(&self) -> Option<Duration> {
         let current_session = self.current;
         if self.sessions[current_session % super::N_SESSIONS].is_some() {
@@ -849,119 +833,6 @@ impl Tunn {
         } else {
             None
         }
-    }
-
-    /// Whether a handshake cycle is under way in Noise: an initiation sent
-    /// and awaiting its response, or a burst prepared before its initiation.
-    /// For the DPLPMTUD owner, which hands an Activate demand over to it.
-    #[cfg(feature = "ffi-bindings")]
-    pub(crate) fn pmtu_handshake_underway(&self) -> bool {
-        self.handshake.timer().is_some() || self.pending_amnezia_junk.is_some()
-    }
-
-    /// How long until [`Self::update_timers_with_budget`] has something to do
-    /// on its own, as it would decide it then: the next datagram of a pending
-    /// burst, a handshake retransmission or the end of the cycle, a rekey, a
-    /// passive or persistent keepalive, a session's or the key material's
-    /// expiry, a cookie's expiry. `ZERO` when that is due now; `None` when
-    /// nothing is armed (an idle, expired cycle). Read-only, on Noise's own
-    /// clock, so the caller converts it into its clock at the same instant.
-    ///
-    /// For the DPLPMTUD owner: the legacy tick is refused while it is
-    /// attached, so it advertises this as its own next service deadline.
-    #[cfg(feature = "ffi-bindings")]
-    pub(crate) fn pmtu_timer_wakeup(&self) -> Option<Duration> {
-        let now = self.monotonic_now(Instant::now());
-        let until = |at: Duration| at.saturating_sub(now);
-        let mut next: Option<Duration> = None;
-        let mut arm = |d: Duration| next = Some(next.map_or(d, |n: Duration| n.min(d)));
-
-        // `update_session_timers`: a session goes one tick past the bound.
-        let reject_after_time = self.amnezia.timers.keychain_expire();
-        for (i, t) in self.timers.session_timers.iter().enumerate() {
-            if self.sessions[i].is_some() {
-                arm(until(*t + reject_after_time + Duration::from_millis(1)));
-            }
-        }
-
-        let burst_due = |p: &super::PendingAmneziaJunk| {
-            let delay = p
-                .imitation_datagrams
-                .front()
-                .map(|(d, _)| *d)
-                .unwrap_or_else(|| self.amnezia.pre_handshake_junk.delay());
-            p.last_packet_at
-                .map_or(Duration::ZERO, |last| delay.saturating_sub(last.elapsed()))
-        };
-        // The absolute bounds, as `expire_past_absolute_bounds` checks them.
-        let absolute = |arm: &mut dyn FnMut(Duration)| {
-            arm(until(
-                self.timers[TimeSessionEstablished] + self.amnezia.timers.keychain_expire() * 3,
-            ));
-            if self.handshake.timer().is_some()
-                && self.amnezia.timers.max_handshake_attempts == (0, 0)
-                && self.amnezia.timers.rekey_timeout == (0, 0)
-            {
-                arm(until(
-                    self.timers[TimeLastHandshakeStarted] + untuned_attempt_window(),
-                ));
-            }
-        };
-
-        if let Some(pending) = &self.pending_amnezia_junk {
-            // A burst intercepts every tick until its initiation leaves.
-            if !self.burst_owes_expired_reset() {
-                absolute(&mut arm);
-            }
-            arm(burst_due(pending));
-            return next;
-        }
-        if self.handshake.is_expired() {
-            if self.timers.persistent_keepalive_on() && self.timers.persistent_keepalive_due {
-                arm(Duration::ZERO);
-            }
-            return next;
-        }
-        if self.handshake.has_cookie() {
-            arm(until(
-                self.timers[TimeCookieReceived] + COOKIE_EXPIRATION_TIME,
-            ));
-        }
-        absolute(&mut arm);
-        if let Some(time_init_sent) = self.handshake.timer() {
-            // A retransmission, or -- its count spent -- the end of the cycle.
-            arm(self
-                .timers
-                .retransmit_current
-                .saturating_sub(time_init_sent.elapsed()));
-            return next;
-        }
-        let session_established = self.timers[TimeSessionEstablished];
-        if self.timers.is_initiator() {
-            if session_established < self.timers[TimeLastDataPacketSent] {
-                arm(until(session_established + self.timers.rekey_after_current));
-            }
-            if session_established < self.timers[TimeLastDataPacketReceived] {
-                arm(until(
-                    session_established + self.timers.refresh_receive_current,
-                ));
-            }
-        }
-        if let Some(armed) = self.timers.want_handshake {
-            arm(until(armed + self.timers.new_handshake_current));
-        }
-        if let Some(armed) = self.timers.want_keepalive {
-            arm(until(armed + self.timers.keepalive_current));
-        }
-        if self.timers.persistent_keepalive_on() {
-            arm(match self.timers.persistent_keepalive_due {
-                true => Duration::ZERO,
-                false => until(
-                    self.timers[TimePersistentKeepalive] + self.timers.persistent_keepalive_current,
-                ),
-            });
-        }
-        next
     }
 
     /// The persistent-keepalive interval in seconds, `None` when off. For a
@@ -984,7 +855,7 @@ impl Tunn {
 
     /// The interval the armed persistent keepalive waits. For the tests that
     /// pin which draw each rearm made.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "mock-instant"))]
     pub(crate) fn persistent_keepalive_interval(&self) -> Duration {
         self.timers.persistent_keepalive_current
     }

@@ -11,7 +11,7 @@ pub mod pmtu;
 #[cfg(not(feature = "mock-instant"))]
 pub(crate) mod sleepyinstant;
 
-#[cfg(any(test, feature = "device", feature = "ffi-bindings"))]
+#[cfg(test)]
 pub(crate) mod serialization;
 
 /// Serializes the tests that swap the thread-local tracing dispatcher.
@@ -40,13 +40,8 @@ pub(crate) mod serialization;
 /// taking it to its callers, which is why `device::api::tests::capture_awg3_key`
 /// does not take it and its caller does.
 ///
-/// The gate lists the features whose test modules hold capture tests -- every
-/// caller lives behind one of them, so in a bare `cargo test` this would be
-/// the dead code the crate gates against elsewhere.
-#[cfg(all(
-    test,
-    any(feature = "device", feature = "ffi-bindings", feature = "mock-instant")
-))]
+/// Only the mock-clock tests in this library capture tracing output.
+#[cfg(all(test, feature = "mock-instant"))]
 pub(crate) fn tracing_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     // A poisoned lock means an earlier test panicked while holding it, which

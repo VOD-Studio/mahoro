@@ -65,21 +65,9 @@
 mod controller;
 pub mod hints;
 pub(crate) mod inner;
-#[cfg(feature = "ffi-bindings")]
-pub(crate) mod owner;
-#[cfg(any(feature = "device", feature = "ffi-bindings"))]
-pub(crate) mod shared;
 mod types;
 pub use controller::Controller;
 pub use hints::ValidatedHint;
-#[cfg(feature = "ffi-bindings")]
-pub use owner::{
-    flags as event_flags, CallDisposition, CallLimits, CallOutcome, HostEvent, InnerFacts,
-    OutputKind, OwnerConfig, OwnerError, OwnerReason, OwnerStatus, PathFacts, PmtuTunnel,
-    ProfileUpdate, RefusedCode, RxFacts, HOST_ENCRYPTED_FRAGMENTS, HOST_FEEDBACK_INJECTION,
-    HOST_IPV6_UNSUPPORTED, QUAL_CACHE_BYPASS, QUAL_DIRECT_UDP, QUAL_EXACT_RECEIVE,
-    QUAL_NO_FRAGMENTATION, QUAL_ONE_DATAGRAM,
-};
 pub use types::*;
 #[cfg(test)]
 mod tests;

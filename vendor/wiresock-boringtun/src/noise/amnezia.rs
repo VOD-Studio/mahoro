@@ -6,10 +6,6 @@
 use super::timers::{
     KEEPALIVE_TIMEOUT, REJECT_AFTER_TIME, REKEY_AFTER_TIME, REKEY_ATTEMPT_TIME, REKEY_TIMEOUT,
 };
-// For `conforming_initiation` only, and gated exactly as it is: its caller is
-// `device::probe_reply`, which does not exist without the `device` feature.
-#[cfg(all(test, feature = "device"))]
-use super::HANDSHAKE_INIT;
 use super::{
     handshake::ObfuscationRanges, COOKIE_REPLY_SZ, DATA_OVERHEAD_SZ, HANDSHAKE_INIT_SZ,
     HANDSHAKE_RESP_SZ,
@@ -291,42 +287,6 @@ impl AmneziaImitation {
     }
 }
 
-/// A conforming AmneziaWG handshake initiation, before and after
-/// [`AmneziaConfig::prepend_outbound`].
-///
-/// Lives here, next to the padding rules, because `device::probe_reply`'s
-/// ordering test needs a datagram that is *simultaneously* valid AmneziaWG and a
-/// valid DNS query — which is exactly what this module produces under `ip=dns`.
-/// Building it there instead meant exporting `HANDSHAKE_INIT` and
-/// `HANDSHAKE_INIT_SZ` crate-wide for a test, permanently widening two
-/// protocol constants that nothing in production needs outside `noise`.
-///
-/// Gated on `device` as well as `test`, for the reason [`super::packet_sizes`]
-/// gives: the only caller is behind that feature, so a test build without it
-/// carries a `dead_code` warning for this function -- and `cargo hack test
-/// --each-feature`, which CI runs, compiles exactly that configuration.
-#[cfg(all(test, feature = "device"))]
-pub(crate) fn conforming_initiation(
-    cfg: &AmneziaConfig,
-    obf: ObfuscationRanges,
-    rng: &mut impl RngCore,
-) -> (Vec<u8>, Vec<u8>) {
-    let mut original = vec![0u8; HANDSHAKE_INIT_SZ];
-    original[..4].copy_from_slice(&HANDSHAKE_INIT.to_le_bytes());
-    for (i, byte) in original[4..].iter_mut().enumerate() {
-        *byte = (i as u8) ^ 0x5a;
-    }
-
-    let mut buffer = vec![0u8; HANDSHAKE_INIT_SZ + 1280];
-    buffer[..HANDSHAKE_INIT_SZ].copy_from_slice(&original);
-    let padded = cfg
-        .prepend_outbound(obf, &mut buffer, HANDSHAKE_INIT_SZ, rng)
-        .expect("S1 must leave room for the initiation")
-        .to_vec();
-
-    (original, padded)
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AmneziaConfig {
     pub(crate) init_packet_junk_size: u16,
@@ -522,30 +482,6 @@ impl AmneziaPreHandshakeJunk {
 
     pub fn delay(&self) -> Duration {
         Duration::from_millis(self.packet_delay_ms as u64)
-    }
-}
-
-/// The timer-ordering warning of one accepted configuration
-/// ([`AmneziaConfig::timer_ordering_warning`]): the text only -- field names
-/// and bounds, no key material and no reference to a device, peer or tunnel
-/// -- so the door that prepared it can carry it past its locks and emit it
-/// when the acceptance is complete.
-#[cfg(any(feature = "device", feature = "ffi-bindings"))]
-#[must_use = "a prepared timer-ordering warning is emitted once its configuration is accepted"]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TimerOrderingWarning(String);
-
-#[cfg(any(feature = "device", feature = "ffi-bindings"))]
-impl TimerOrderingWarning {
-    /// Log the warning at WARN. Call with no lock held that a logging
-    /// subscriber could need.
-    pub(crate) fn emit(self) {
-        tracing::warn!(
-            message = "AmneziaWG timer ranges are accepted as configured, but their \
-                       order can expire a session before it is renewed; traffic may \
-                       stall until a new handshake completes",
-            detail = %self.0
-        );
     }
 }
 
@@ -756,13 +692,6 @@ impl InboundCandidate {
 }
 
 impl InboundCandidates {
-    /// No reading fits: the datagram is not AmneziaWG traffic at all. What
-    /// the device's ingress asks before it lets probe classification look.
-    #[cfg(feature = "device")]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.iter().all(Option::is_none)
-    }
-
     pub(crate) fn iter(&self) -> impl Iterator<Item = &InboundCandidate> {
         self.0.iter().flatten()
     }
@@ -1267,16 +1196,6 @@ impl AmneziaConfig {
         }
     }
 
-    /// The header-protection key as lowercase hex, or `None` when unset.
-    ///
-    /// Deliberately the only way out of [`HeaderProtectionKey`]: it exists so
-    /// `get=1` can round-trip the configuration, and nothing else needs the
-    /// bytes. `Debug` on the key still refuses to render them.
-    #[cfg(any(feature = "device", feature = "ffi-bindings"))]
-    pub(crate) fn header_protection_key_hex(&self) -> Option<String> {
-        self.header_protection.to_hex()
-    }
-
     pub fn with_protocol_imitation(
         mut self,
         protocol: AmneziaImitationProtocol,
@@ -1505,7 +1424,7 @@ impl AmneziaConfig {
     /// one that could not connect. The values are applied exactly as
     /// configured. The text names the timers and their bounds and nothing
     /// else -- timers carry no key material.
-    #[cfg(any(test, feature = "device", feature = "ffi-bindings"))]
+    #[cfg(test)]
     pub(crate) fn timer_ordering_complaint(&self) -> Option<String> {
         let t = &self.timers;
         let eff = |range: (u32, u32), default: Duration| -> (u64, u64) {
@@ -1550,17 +1469,6 @@ impl AmneziaConfig {
         } else {
             Some(complaints.join("; "))
         }
-    }
-
-    /// The warning [`Self::timer_ordering_complaint`] words, prepared as owned
-    /// text so the door that accepts this configuration can log it once the
-    /// acceptance is complete: UAPI `set=1` after the device write lock and its
-    /// writer intent are released, the C struct constructor only for a tunnel
-    /// it actually built. Never per tick or packet, and never through
-    /// `last_tunnel_error()`.
-    #[cfg(any(feature = "device", feature = "ffi-bindings"))]
-    pub(crate) fn timer_ordering_warning(&self) -> Option<TimerOrderingWarning> {
-        self.timer_ordering_complaint().map(TimerOrderingWarning)
     }
 
     /// Adapt this configuration for the responder (server) side of a tunnel.
@@ -2071,7 +1979,7 @@ impl AmneziaConfig {
     /// reference implementations run.
     ///
     /// Gated the same way as the complaint, its only non-test caller.
-    #[cfg(any(test, feature = "device", feature = "ffi-bindings"))]
+    #[cfg(test)]
     fn cookie_amplification_bounds(&self) -> Vec<(&'static str, usize, usize)> {
         let reply = COOKIE_REPLY_SZ + self.cookie_packet_junk_size as usize;
         let mut bounds: Vec<(&'static str, usize, usize)> = [
@@ -2139,7 +2047,7 @@ impl AmneziaConfig {
     /// compares lengths through `cookie_reply_len`, which is unconditional.
     /// `test` is in the list so the message tests run on a default-feature
     /// `cargo test`.
-    #[cfg(any(test, feature = "device", feature = "ffi-bindings"))]
+    #[cfg(test)]
     pub(crate) fn cookie_amplification_complaint(&self) -> Option<String> {
         if self.disable_cookies {
             return None;

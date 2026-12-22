@@ -190,29 +190,6 @@ fn an_acceptance_on_the_legacy_path_is_not_reported_by_the_next_metadata_receive
     assert!(matches!(result, TunnResult::Err(_)));
 }
 
-#[cfg(feature = "device")]
-#[test]
-fn an_acceptance_on_the_device_path_is_not_reported_by_the_next_metadata_receive() {
-    // The device's anonymous ingress authenticates and commits through
-    // `authenticate` and `commit_with_imitation`, which record acceptance too.
-    let (mut mine, mut theirs) = pair(&AmneziaConfig::default(), None);
-    let mut buf = [0; 4096];
-    let init = network(mine.format_handshake_initiation(&mut buf, false));
-    let packet = Tunn::parse_incoming_packet(theirs.handshake.obf, &init).unwrap();
-    let packet = theirs.authenticate(packet, &mut buf).unwrap();
-    assert!(packet.moves_endpoint());
-    assert!(matches!(
-        theirs.commit_with_imitation(packet, &init, None, &mut buf),
-        TunnResult::WriteToNetwork(_)
-    ));
-    let (result, kind) = theirs.decapsulate_from_with_metadata(source(), &init, &mut buf);
-    assert_eq!(kind, None);
-    assert!(matches!(
-        result,
-        TunnResult::Err(WireGuardError::WrongTai64nTimestamp)
-    ));
-}
-
 #[test]
 fn authenticated_malformed_plaintext_retains_proof_without_ip_delivery() {
     profiles().iter().for_each(|config| {

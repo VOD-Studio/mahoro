@@ -2245,12 +2245,6 @@ pub(super) fn test_contradictions(c: &Controller) -> u8 {
 
 #[cfg(test)]
 impl Controller {
-    /// The (initial, floor, bootstrap) U of the current configuration.
-    #[cfg(any(feature = "device", feature = "ffi-bindings"))]
-    pub(super) fn test_sizes(&self) -> (u32, u32, u32) {
-        let c = &self.config;
-        (c.initial.get(), c.floor.get(), c.bootstrap.get())
-    }
     pub(super) fn test_early(&self) -> bool {
         self.pending.is_some_and(|p| p.early.is_some())
     }

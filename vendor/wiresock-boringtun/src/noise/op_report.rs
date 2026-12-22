@@ -225,18 +225,6 @@ impl OpState {
     pub(super) fn all_sessions_removed(&mut self) {
         self.slot_serial = [0; N_SESSIONS];
     }
-
-    /// Test seams: the sequence of the last operation, and a way to put it
-    /// near the low word's carry without running four billion operations.
-    #[cfg(all(test, feature = "ffi-bindings"))]
-    pub(crate) fn op_seq(&self) -> u64 {
-        self.op_seq
-    }
-
-    #[cfg(all(test, feature = "ffi-bindings"))]
-    pub(crate) fn set_op_seq(&mut self, op_seq: u64) {
-        self.op_seq = op_seq;
-    }
 }
 
 /// What `begin_op` saw at entry.
@@ -296,15 +284,6 @@ impl Tunn {
             op_seq: entry.op_seq,
             burst_due_ms: self.burst_due_ms(),
         }
-    }
-
-    /// The kind the latest network output was recorded as by the site that
-    /// produced it (`note_output`), whichever entry point produced it. The
-    /// DPLPMTUD owner reads it right after a producer returned network output,
-    /// to bound a timer output or WG answer by the right host cap.
-    #[cfg(any(feature = "ffi-bindings", feature = "device"))]
-    pub(crate) fn last_output_kind(&self) -> PacketKind {
-        self.meta.output_kind
     }
 
     /// The serial of the session in slot `current`, 0 when that slot is empty.
@@ -368,56 +347,5 @@ impl Tunn {
             .front()
             .map(|(d, _)| *d)
             .unwrap_or_else(|| self.amnezia.pre_handshake_junk.delay())
-    }
-
-    /// The pending burst as (imitation datagrams left, Jc items left), for the
-    /// FFI tests to check the emitted sequence against what was prepared.
-    #[cfg(all(test, feature = "ffi-bindings"))]
-    pub(crate) fn pending_burst_shape(&self) -> Option<(usize, u16)> {
-        self.pending_amnezia_junk
-            .as_ref()
-            .map(|p| (p.imitation_datagrams.len(), p.remaining))
-    }
-
-    #[cfg(all(test, feature = "ffi-bindings"))]
-    pub(crate) fn op_state_mut(&mut self) -> &mut OpState {
-        &mut self.meta
-    }
-
-    /// The selected session's serial (0 for none), and the serial of the
-    /// session in `slot`: which stored session a selection follows.
-    #[cfg(all(test, feature = "ffi-bindings"))]
-    pub(crate) fn selected_serial(&self) -> u64 {
-        self.selected_session_serial()
-    }
-
-    #[cfg(all(test, feature = "ffi-bindings"))]
-    pub(crate) fn serial_of_slot(&self, slot: usize) -> u64 {
-        self.meta.slot_serial[slot]
-    }
-
-    /// Plaintext packets the tunnel owns, waiting for a session or a drain.
-    #[cfg(all(test, feature = "ffi-bindings"))]
-    pub(crate) fn queued_len(&self) -> usize {
-        self.packet_queue.len()
-    }
-
-    /// The bytes of the pending burst's next imitation datagram, so a test
-    /// can check that a refused item is the one emitted later, unchanged.
-    #[cfg(all(test, feature = "ffi-bindings"))]
-    pub(crate) fn pending_front_imitation(&self) -> Option<Vec<u8>> {
-        self.pending_amnezia_junk
-            .as_ref()?
-            .imitation_datagrams
-            .front()
-            .map(|(_, d)| d.clone())
-    }
-
-    /// How far the handshake generator -- tags, S prefixes, junk sizes and
-    /// fills, imitation -- has advanced, so a test can tell a refusal that
-    /// drew nothing from one that did.
-    #[cfg(all(test, feature = "ffi-bindings"))]
-    pub(crate) fn rng_word_pos(&self) -> u128 {
-        self.handshake.rng.get_word_pos()
     }
 }

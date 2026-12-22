@@ -636,7 +636,7 @@ pub(crate) struct CookieDemand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::Ipv4Addr;
 
     fn limiter(limit: u64) -> RateLimiter {
         let secret = crate::x25519::StaticSecret::random_from_rng(OsRng);
@@ -781,7 +781,7 @@ mod tests {
 
         let l = limiter(100);
         for host in 0..20u16 {
-            let ip = Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, host);
+            let ip = std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, host);
             assert!(passes(&l, Source::Endpoint((ip, 443).into())));
         }
         assert!(!passes(&l, endpoint("[2001:db8:0:1::ffff]:443")));

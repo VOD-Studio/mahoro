@@ -68,7 +68,7 @@ impl Probe {
     }
 
     /// Does this detection correspond to the configured imitation protocol?
-    #[cfg(any(feature = "device", test))]
+    #[cfg(test)]
     pub(crate) fn is(self, configured: AmneziaImitationProtocol) -> bool {
         matches!(
             (self, configured),

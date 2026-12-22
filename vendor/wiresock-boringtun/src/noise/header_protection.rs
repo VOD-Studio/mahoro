@@ -102,7 +102,7 @@ impl HeaderProtectionKey {
     /// The single deliberate way to get the bytes back out, so that `get=1` can
     /// round-trip a configuration. Everything else about this type is built to
     /// keep the key in — see the `Debug` impl.
-    #[cfg(any(test, feature = "device", feature = "ffi-bindings"))]
+    #[cfg(test)]
     pub(crate) fn to_hex(self) -> Option<String> {
         if !self.is_set() {
             return None;
