@@ -509,7 +509,9 @@ pub struct SsStream<IO> {
     response_request_salt: Option<Vec<u8>>,
     write_nonce: [u8; MAX_NONCE_SIZE],
     write_buf: Vec<u8>,
-    write_pos: usize,
+    // TCP uploads keep the entire receive window initialized, even after
+    // short reads. Only this range contains ciphertext still to be sent.
+    write_pending: std::ops::Range<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -548,7 +550,7 @@ impl<IO> SsStream<IO> {
             response_request_salt: None,
             write_nonce: [0u8; MAX_NONCE_SIZE],
             write_buf: Vec::new(),
-            write_pos: 0,
+            write_pending: 0..0,
         }
     }
 
@@ -588,11 +590,16 @@ impl<IO> SsStream<IO> {
             rand::rng().fill(salt);
             self.write_aead = Some(self.session_cipher(salt)?);
             self.write_buf.extend_from_slice(salt);
+            self.write_pending = 0..self.write_buf.len();
         }
         Ok(())
     }
 
     pub(crate) fn queue_zero_chunk(&mut self) -> io::Result<()> {
+        if self.write_pending.is_empty() {
+            self.write_pending = 0..0;
+        }
+        self.write_buf.truncate(self.write_pending.end);
         self.init_writer()?;
         let aead = self
             .write_aead
@@ -600,6 +607,7 @@ impl<IO> SsStream<IO> {
             .expect("initialized by init_writer");
         // An empty embedded record has an encrypted length but no payload tag.
         aead.seal_into(&self.write_nonce, &[0; 2], &mut self.write_buf);
+        self.write_pending.end = self.write_buf.len();
         increment_nonce_le(&mut self.write_nonce);
         Ok(())
     }
@@ -919,40 +927,74 @@ impl<IO: AsyncWrite + Unpin> SsStream<IO> {
 
     /// For an established AEAD client, receive a TCP batch directly into
     /// payload slots, leaving space for the authenticated lengths and tags.
-    /// `None` leaves both streams untouched for the ordinary copy path.
+    /// Start with a single small record; only grow after filling it. Both
+    /// window limits include framing. `None` leaves both streams untouched.
     pub fn poll_tcp_upload(
         &mut self,
         cx: &mut Context<'_>,
         src: &tokio::net::TcpStream,
-        scratch: &mut [u8],
+        initial_window: usize,
+        max_window: usize,
     ) -> Option<Poll<io::Result<usize>>> {
         const HEADER: usize = 2 + TAG_SIZE;
-        const RECORD: usize = MAX_CHUNK_SIZE;
-        const PAYLOAD: usize = RECORD - HEADER - TAG_SIZE;
-        let (records, _) = scratch.as_chunks_mut::<RECORD>();
-        if records.is_empty()
+        const OVERHEAD: usize = HEADER + TAG_SIZE;
+        // Keep full payloads a whole number of cipher blocks without
+        // exceeding a 0x3fff-byte relay slot, including both tags.
+        const PAYLOAD: usize = (MAX_CHUNK_SIZE - OVERHEAD) / 64 * 64;
+        const RECORD: usize = PAYLOAD + OVERHEAD;
+        // Two records fit in 32 KiB, including the length fields and tags.
+        // Leave low-memory streams at a single record.
+        let initial = initial_window.min(max_window).min(RECORD);
+        if initial <= OVERHEAD
             || !matches!(self.format, StreamFormat::Sing)
             || self.response_request_salt.is_some()
             || !matches!(self.write_aead, Some(AeadInstance::Ring(_)))
         {
             return None;
         }
-        match self.poll_drain(cx, 0) {
-            Poll::Ready(Ok(_)) => {}
-            pending => return Some(pending),
+        if !self.write_pending.is_empty() {
+            match self.poll_drain(cx, 0) {
+                Poll::Ready(Ok(_)) => {}
+                pending => return Some(pending),
+            }
         }
-        let mut slices: [_; 4] = std::array::from_fn(|_| IoSliceMut::new(&mut []));
-        let count = records.len().min(slices.len());
-        for (slice, record) in slices.iter_mut().zip(&mut *records) {
-            *slice = IoSliceMut::new(&mut record[HEADER..HEADER + PAYLOAD]);
-        }
+        let limit = if max_window >= 2 * RECORD {
+            2 * RECORD
+        } else {
+            max_window.min(RECORD)
+        };
+        // Draining leaves the previous end intact. Once promoted, keep the
+        // large window even when a short read or backpressure interrupts it.
+        let window = if self.write_pending.end >= initial || self.write_buf.len() >= limit {
+            limit
+        } else {
+            initial
+        };
         let n = loop {
             match src.poll_read_ready(cx) {
                 Poll::Ready(Ok(())) => {}
                 Poll::Pending => return Some(Poll::Pending),
                 Poll::Ready(Err(error)) => return Some(Poll::Ready(Err(error))),
             }
-            match src.try_read_vectored(&mut slices[..count]) {
+            if self.write_buf.len() < window {
+                // No queued bytes survive promotion; don't copy the old window.
+                if self.write_buf.capacity() < window {
+                    self.write_buf = vec![0; window];
+                } else {
+                    self.write_buf.resize(window, 0);
+                }
+            }
+            let buf = &mut self.write_buf[..window];
+            let read = if window <= RECORD {
+                src.try_read(&mut buf[HEADER..window - TAG_SIZE])
+            } else {
+                let (first, second) = buf.split_at_mut(RECORD);
+                src.try_read_vectored(&mut [
+                    IoSliceMut::new(&mut first[HEADER..HEADER + PAYLOAD]),
+                    IoSliceMut::new(&mut second[HEADER..HEADER + PAYLOAD]),
+                ])
+            };
+            match read {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                 Ok(n) if n != 0 => break n,
                 result => return Some(Poll::Ready(result)),
@@ -961,58 +1003,45 @@ impl<IO: AsyncWrite + Unpin> SsStream<IO> {
         let Some(AeadInstance::Ring(key)) = &self.write_aead else {
             unreachable!()
         };
-        let mut remaining = n;
-        for record in records.iter_mut().take(n.div_ceil(PAYLOAD)) {
-            let size = remaining.min(PAYLOAD);
-            record[..2].copy_from_slice(&(size as u16).to_be_bytes());
+        let wire_len = n + n.div_ceil(PAYLOAD) * OVERHEAD;
+        for record in self.write_buf[..wire_len].chunks_mut(RECORD) {
             let (header, body) = record.split_at_mut(HEADER);
-            for field in [header, &mut body[..size + TAG_SIZE]] {
+            let size = body.len() - TAG_SIZE;
+            header[..2].copy_from_slice(&(size as u16).to_be_bytes());
+            for field in [header, body] {
                 let (data, tag) = field.split_at_mut(field.len() - TAG_SIZE);
                 let sealed = AeadInstance::seal_ring(key, &self.write_nonce, data);
                 tag.copy_from_slice(sealed.as_ref());
                 increment_nonce_le(&mut self.write_nonce);
             }
-            remaining -= size;
         }
-        let mut wire = &scratch[..n + n.div_ceil(PAYLOAD) * (HEADER + TAG_SIZE)];
-        while !wire.is_empty() {
-            match Pin::new(&mut self.io).poll_write(cx, wire) {
-                Poll::Ready(Ok(0)) => {
-                    return Some(Poll::Ready(Err(io::ErrorKind::WriteZero.into())));
-                }
-                Poll::Ready(Ok(sent)) => wire = &wire[sent..],
-                Poll::Ready(Err(error)) => return Some(Poll::Ready(Err(error))),
-                Poll::Pending => {
-                    self.write_buf.extend_from_slice(wire);
-                    break;
-                }
-            }
-        }
-        Some(Poll::Ready(Ok(n)))
+        self.write_pending = 0..wire_len;
+        Some(self.poll_drain(cx, n))
     }
 
     // Once a batch is accepted, Pending leaves its ciphertext queued for the next drain.
     fn poll_drain(&mut self, cx: &mut Context<'_>, accepted: usize) -> Poll<io::Result<usize>> {
-        while self.write_pos < self.write_buf.len() {
-            match Pin::new(&mut self.io).poll_write(cx, &self.write_buf[self.write_pos..]) {
+        while !self.write_pending.is_empty() {
+            match Pin::new(&mut self.io).poll_write(cx, &self.write_buf[self.write_pending.clone()])
+            {
                 Poll::Pending if accepted != 0 => return Poll::Ready(Ok(accepted)),
                 Poll::Ready(Err(e)) if accepted != 0 => {
-                    self.write_buf.clear();
-                    self.write_pos = 0;
+                    self.write_pending = 0..0;
                     return Poll::Ready(Err(e));
                 }
                 Poll::Ready(Ok(0)) => {
+                    if accepted != 0 {
+                        self.write_pending = 0..0;
+                    }
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "underlying SS stream closed",
                     )));
                 }
-                Poll::Ready(Ok(n)) => self.write_pos += n,
+                Poll::Ready(Ok(n)) => self.write_pending.start += n,
                 other => return other,
             }
         }
-        self.write_buf.clear();
-        self.write_pos = 0;
         Poll::Ready(Ok(accepted))
     }
 }
@@ -1024,7 +1053,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SsStream<IO> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if !this.write_buf.is_empty() {
+        if !this.write_pending.is_empty() {
             std::task::ready!(this.poll_drain(cx, 0))?;
         }
         if buf.is_empty() {
@@ -1049,6 +1078,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SsStream<IO> {
                 wire_len += 9 + salt.len();
             }
         }
+        this.write_buf.clear();
         this.write_buf.reserve_exact(wire_len);
         this.init_writer()?;
         let aead = this.write_aead.as_ref().expect("initialized above");
@@ -1069,6 +1099,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SsStream<IO> {
             aead.seal_into(&this.write_nonce, chunk, &mut this.write_buf);
             increment_nonce_le(&mut this.write_nonce);
         }
+        this.write_pending = 0..this.write_buf.len();
         this.poll_drain(cx, accepted)
     }
 
@@ -1080,7 +1111,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for SsStream<IO> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.write_pos < this.write_buf.len()
+        if !this.write_pending.is_empty()
             && let Poll::Pending = Pin::new(&mut *this).poll_flush(cx)?
         {
             return Poll::Pending;
@@ -1173,12 +1204,13 @@ mod tests {
             client.shutdown().await.unwrap();
         };
         let relay = async {
-            let mut scratch = vec![0; 4 * super::MAX_CHUNK_SIZE];
             sender.write_all(b"prefix").await.unwrap();
             let mut total = 0;
             loop {
                 let n = std::future::poll_fn(|cx| {
-                    sender.poll_tcp_upload(cx, &src, &mut scratch).unwrap()
+                    sender
+                        .poll_tcp_upload(cx, &src, 4096, 4 * super::MAX_CHUNK_SIZE)
+                        .unwrap()
                 })
                 .await
                 .unwrap();
@@ -1186,7 +1218,6 @@ mod tests {
                     break;
                 }
                 total += n;
-                scratch.fill(0);
             }
             assert_eq!(total, data.len());
             sender.write_all(b"suffix").await.unwrap();
@@ -1198,6 +1229,55 @@ mod tests {
         assert_eq!(&received[..6], b"prefix");
         assert_eq!(&received[6..6 + data.len()], &data);
         assert_eq!(&received[6 + data.len()..], b"suffix");
+    }
+
+    #[tokio::test]
+    async fn tcp_upload_interleaves_short_reads_and_ordinary_writes_before_source_eof() {
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, accepted) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let mut client = client.unwrap();
+        let (src, _) = accepted.unwrap();
+        let (send, recv) = tokio::io::duplex(1);
+        let kind = SsCipherKind::Aes256Gcm;
+        let key = vec![42; 32];
+        let target = SocksAddr::parse_host_port("127.0.0.1", 443);
+        let upload = async {
+            let mut ss = SsStream::connect(send, kind, key.clone(), &[], &target)
+                .await
+                .unwrap();
+            // The source stays open, and every write leaves queued ciphertext.
+            // Neither switching writers nor shutdown may lose or replay a tail.
+            for byte in b"ac" {
+                client.write_all(&[*byte]).await.unwrap();
+                let n = std::future::poll_fn(|cx| {
+                    ss.poll_tcp_upload(cx, &src, 4096, super::MAX_CHUNK_SIZE)
+                        .unwrap()
+                })
+                .await
+                .unwrap();
+                assert_eq!(n, 1);
+                if *byte == b'a' {
+                    ss.write_all(b"b").await.unwrap();
+                }
+            }
+            ss.shutdown().await.unwrap();
+        };
+        let receive = async {
+            let (mut ss, address, _) =
+                SsStream::accept_aead(recv, kind, std::slice::from_ref(&key))
+                    .await
+                    .unwrap();
+            assert_eq!(address, target);
+            let mut bytes = Vec::new();
+            ss.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, b"abc");
+        };
+        tokio::join!(upload, receive);
     }
 
     #[tokio::test]

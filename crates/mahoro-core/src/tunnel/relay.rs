@@ -241,12 +241,12 @@ pub(super) async fn relay_bidirectional(
                     let InboundStream::Tcp(tcp) = src else {
                         return None;
                     };
-                    if scratch.len() != RELAY_BUF_SIZE {
-                        return None;
-                    }
                     let transport = relay_transport(dst.as_mut())?;
                     if let Some(ss) = transport.downcast_mut::<SsStream<BoxedStream>>() {
-                        return ss.poll_tcp_upload(cx, tcp, scratch);
+                        return ss.poll_tcp_upload(cx, tcp, FIRST_PAYLOAD_LIMIT, RELAY_BUF_SIZE);
+                    }
+                    if scratch.len() != RELAY_BUF_SIZE {
+                        return None;
                     }
                     transport
                         .downcast_mut::<mahoro_transport::vmess::VmessStream<BoxedStream>>()?
