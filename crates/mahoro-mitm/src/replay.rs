@@ -16,7 +16,6 @@ use hyper::client::conn::{http1 as client_http1, http2 as client_http2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use url::Url;
 
-use crate::MitmError;
 use crate::capture::{
     CaptureEntry, CaptureStatus, CaptureStore, CaptureTimings, CapturedBody, current_unix_ms,
 };
@@ -1177,6 +1176,3 @@ fn format_version(version: Version) -> String {
 fn elapsed_ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
 }
-
-#[allow(dead_code)]
-fn _assert_mitm_error(_: MitmError) {}

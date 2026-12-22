@@ -528,7 +528,6 @@ async fn connect_tcp(
     ))
 }
 
-#[allow(unused_variables)]
 /// Applies outbound listener socket policy before binding a TCP or UDP socket.
 ///
 /// Use `None` when the configuration omitted the local address.

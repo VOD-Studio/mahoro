@@ -158,8 +158,6 @@ impl Table {
     }
 
     fn index_dynamic(&mut self, header: Header, statik: Option<(usize, bool)>) -> Index {
-        debug_assert!(self.assert_valid_state("one"));
-
         if header.len() + self.size < self.max_size || !header.is_sensitive() {
             // Only grow internal storage if needed
             self.reserve_one();
@@ -209,8 +207,6 @@ impl Table {
         mut index: usize,
         statik: Option<usize>,
     ) -> Index {
-        debug_assert!(self.assert_valid_state("top"));
-
         // There already is a match for the given header name. Check if a value
         // matches. The header will also only be inserted if the table is not at
         // capacity.
@@ -250,8 +246,6 @@ impl Table {
                 self.slots[new_real_idx].next = Some(idx);
             }
 
-            debug_assert!(self.assert_valid_state("bottom"));
-
             // Even if the previous header was evicted, we can still reference
             // it when inserting the new one...
             return if let Some(n) = statik {
@@ -275,7 +269,6 @@ impl Table {
             return Index::new(statik, header);
         }
 
-        debug_assert!(self.assert_valid_state("top"));
         debug_assert!(dist == 0 || self.indices[probe.wrapping_sub(1) & self.mask].is_some());
 
         // Passing in `usize::MAX` for prev_idx since there is no previous
@@ -300,8 +293,6 @@ impl Table {
             }
         }
 
-        debug_assert!(self.assert_valid_state("after update"));
-
         self.insert(header, hash);
 
         let pos_idx = 0usize.wrapping_sub(self.inserted);
@@ -324,8 +315,6 @@ impl Table {
                 };
             });
         }
-
-        debug_assert!(self.assert_valid_state("bottom"));
 
         if let Some((n, _)) = statik {
             Index::InsertedValue(n, 0)
@@ -379,7 +368,6 @@ impl Table {
         let pos_idx = (self.slots.len() - 1).wrapping_sub(self.inserted);
 
         debug_assert!(!self.slots.is_empty());
-        debug_assert!(self.assert_valid_state("one"));
 
         // Remove the header
         let slot = self.slots.pop_back().unwrap();
@@ -418,8 +406,6 @@ impl Table {
                 break;
             }
         });
-
-        debug_assert!(self.assert_valid_state("two"));
     }
 
     // Shifts all indices that were displaced by the header that has just been
@@ -441,8 +427,6 @@ impl Table {
 
             last_probe = probe;
         });
-
-        debug_assert!(self.assert_valid_state("two"));
     }
 
     fn reserve_one(&mut self) {
@@ -464,8 +448,6 @@ impl Table {
     fn grow(&mut self, new_raw_cap: usize) {
         // This path can never be reached when handling the first allocation in
         // the map.
-
-        debug_assert!(self.assert_valid_state("top"));
 
         // find first ideally placed element -- start of cluster
         let mut first_ideal = 0;
@@ -491,8 +473,6 @@ impl Table {
         for &pos in &old_indices[..first_ideal] {
             self.reinsert_entry_in_order(pos);
         }
-
-        debug_assert!(self.assert_valid_state("bottom"));
     }
 
     fn reinsert_entry_in_order(&mut self, pos: Option<Pos>) {
@@ -516,103 +496,6 @@ impl Table {
                 });
             });
         }
-    }
-
-    #[cfg(not(test))]
-    fn assert_valid_state(&self, _: &'static str) -> bool {
-        true
-    }
-
-    #[cfg(test)]
-    fn assert_valid_state(&self, _msg: &'static str) -> bool {
-        /*
-            // Checks that the internal map structure is valid
-            //
-            // Ensure all hash codes in indices match the associated slot
-            for pos in &self.indices {
-                if let Some(pos) = *pos {
-                    let real_idx = pos.index.wrapping_add(self.inserted);
-
-                    if real_idx.wrapping_add(1) != 0 {
-                        assert!(real_idx < self.slots.len(),
-                                "out of index; real={}; len={}, msg={}",
-                                real_idx, self.slots.len(), msg);
-
-                        assert_eq!(pos.hash, self.slots[real_idx].hash,
-                                   "index hash does not match slot; msg={}", msg);
-                    }
-                }
-            }
-
-            // Every index is only available once
-            for i in 0..self.indices.len() {
-                if self.indices[i].is_none() {
-                    continue;
-                }
-
-                for j in i+1..self.indices.len() {
-                    assert_ne!(self.indices[i], self.indices[j],
-                                "duplicate indices; msg={}", msg);
-                }
-            }
-
-            for (index, slot) in self.slots.iter().enumerate() {
-                let mut indexed = None;
-
-                // First, see if the slot is indexed
-                for (i, pos) in self.indices.iter().enumerate() {
-                    if let Some(pos) = *pos {
-                        let real_idx = pos.index.wrapping_add(self.inserted);
-                        if real_idx == index {
-                            indexed = Some(i);
-                            // Already know that there is no dup, so break
-                            break;
-                        }
-                    }
-                }
-
-                if let Some(actual) = indexed {
-                    // Ensure that it is accessible..
-                    let desired = desired_pos(self.mask, slot.hash);
-                    let mut probe = desired;
-                    let mut dist = 0;
-
-                    probe_loop!(probe < self.indices.len(), {
-                        assert!(self.indices[probe].is_some(),
-                                "unexpected empty slot; probe={}; hash={:?}; msg={}",
-                                probe, slot.hash, msg);
-
-                        let pos = self.indices[probe].unwrap();
-
-                        let their_dist = probe_distance(self.mask, pos.hash, probe);
-                        let real_idx = pos.index.wrapping_add(self.inserted);
-
-                        if real_idx == index {
-                            break;
-                        }
-
-                        assert!(dist <= their_dist,
-                                "could not find entry; actual={}; desired={}" +
-                                "probe={}, dist={}; their_dist={}; index={}; msg={}",
-                                actual, desired, probe, dist, their_dist,
-                                index.wrapping_sub(self.inserted), msg);
-
-                        dist += 1;
-                    });
-                } else {
-                    // There is exactly one next link
-                    let cnt = self.slots.iter().map(|s| s.next)
-                        .filter(|n| *n == Some(index.wrapping_sub(self.inserted)))
-                        .count();
-
-                    assert_eq!(1, cnt, "more than one node pointing here; msg={}", msg);
-                }
-            }
-        */
-
-        // TODO: Ensure linked lists are correct: no cycles, etc...
-
-        true
     }
 }
 
