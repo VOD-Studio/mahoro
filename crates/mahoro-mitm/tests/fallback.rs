@@ -24,13 +24,20 @@ use mahoro_mitm::upstream::{
     BoxedStream, UpstreamDialer, UpstreamTarget, UpstreamTlsConfig, UpstreamTlsConnector,
 };
 use mahoro_mitm::{BoxFuture, MitmError};
-use mahoro_tls::ca::{build_server_config, default_crypto_provider};
+use mahoro_tls::ca::build_server_config;
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::TlsAcceptor;
+
+#[path = "common/origin_cert.rs"]
+mod origin_cert;
+#[path = "common/tls_client.rs"]
+mod tls_client;
+
+use origin_cert::generate_cert as generate_origin_cert;
+use tls_client::client_connector_trusting;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -73,23 +80,6 @@ impl UpstreamDialer for CountingDialer {
             Ok(Box::new(stream) as BoxedStream)
         })
     }
-}
-
-fn generate_origin_cert(san: &str) -> (String, String) {
-    let certified = rcgen::generate_simple_self_signed(vec![san.to_owned()]).unwrap();
-    (certified.cert.pem(), certified.signing_key.serialize_pem())
-}
-
-fn client_connector_trusting(ca: &RootCa, alpn: Vec<Vec<u8>>) -> TlsConnector {
-    let mut roots = RootCertStore::empty();
-    roots.add(ca.cert_der().to_vec().into()).unwrap();
-    let mut cfg = ClientConfig::builder_with_provider(default_crypto_provider())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    cfg.alpn_protocols = alpn;
-    TlsConnector::from(Arc::new(cfg))
 }
 
 fn build_engine(

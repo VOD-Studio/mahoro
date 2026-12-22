@@ -1,14 +1,11 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use flate2::Compression;
-use flate2::write::{GzEncoder, ZlibEncoder};
 use futures_util::stream;
 use http::header::{
     CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HOST, HeaderName, HeaderValue,
@@ -17,7 +14,7 @@ use http::{Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::client::conn::{http1 as client_http1, http2 as client_http2};
-use hyper::server::conn::{http1 as server_http1, http2 as server_http2};
+use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use mahoro_mitm::http_engine::{ConnectionContext, HttpEngine};
@@ -26,70 +23,38 @@ use mahoro_mitm::interceptor::{
     RequestContext, ResponseAction, ResponseBodyAction, full_body,
 };
 use mahoro_mitm::upstream::{
-    BoxedStream, UpstreamDialer, UpstreamTarget, UpstreamTlsConfig, UpstreamTlsConnector,
+    UpstreamDialer, UpstreamTarget, UpstreamTlsConfig, UpstreamTlsConnector,
 };
 use mahoro_mitm::{BoxFuture, MitmError};
-use mahoro_tls::ca::build_server_config;
 use tokio::io::duplex;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
-use tokio_rustls::TlsAcceptor;
 
-struct RoutingDialer {
-    routes: HashMap<(String, u16), SocketAddr>,
-    default_addr: SocketAddr,
-    recorded: Mutex<Vec<UpstreamTarget>>,
-}
+#[path = "common/compression.rs"]
+mod compression;
+#[path = "common/http1.rs"]
+mod http1;
+#[path = "common/origin_cert.rs"]
+mod origin_cert;
+#[path = "common/routing_dialer.rs"]
+mod routing_dialer;
+#[path = "common/tls_origin.rs"]
+mod tls_origin;
+
+use compression::{brotli_bytes, gzip_bytes, zlib_bytes, zstd_raw_frame, zstd_rle_bomb_frame};
+use http1::send_h1 as send_h1_through_engine;
+use origin_cert::generate_cert;
+use routing_dialer::RoutingDialer;
+use tls_origin::spawn_tls_origin;
 
 impl RoutingDialer {
     fn single(addr: SocketAddr) -> Self {
-        Self {
-            routes: HashMap::new(),
-            default_addr: addr,
-            recorded: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn with_routes(default_addr: SocketAddr, routes: HashMap<(String, u16), SocketAddr>) -> Self {
-        Self {
-            routes,
-            default_addr,
-            recorded: Mutex::new(Vec::new()),
-        }
+        Self::with_routes(addr, HashMap::new())
     }
 
     fn recorded_targets(&self) -> Vec<UpstreamTarget> {
         self.recorded.lock().unwrap().clone()
     }
-
-    fn dial_count(&self) -> usize {
-        self.recorded.lock().unwrap().len()
-    }
-}
-
-impl UpstreamDialer for RoutingDialer {
-    fn dial<'a>(
-        &'a self,
-        target: &'a UpstreamTarget,
-    ) -> BoxFuture<'a, Result<BoxedStream, MitmError>> {
-        self.recorded.lock().unwrap().push(target.clone());
-        let addr = self
-            .routes
-            .get(&(target.host.to_ascii_lowercase(), target.port))
-            .copied()
-            .unwrap_or(self.default_addr);
-        Box::pin(async move {
-            let stream = TcpStream::connect(addr)
-                .await
-                .map_err(|e| MitmError::Upstream(format!("connect {addr}: {e}")))?;
-            Ok(Box::new(stream) as BoxedStream)
-        })
-    }
-}
-
-fn generate_cert(san: &str) -> (String, String) {
-    let certified = rcgen::generate_simple_self_signed(vec![san.to_owned()]).unwrap();
-    (certified.cert.pem(), certified.signing_key.serialize_pem())
 }
 
 fn build_tls_connector(custom_ca_pems: Vec<String>, h2: bool) -> Arc<UpstreamTlsConnector> {
@@ -105,47 +70,6 @@ fn build_tls_connector(custom_ca_pems: Vec<String>, h2: bool) -> Arc<UpstreamTls
         )
         .unwrap(),
     )
-}
-
-fn gzip_bytes(data: &[u8]) -> Vec<u8> {
-    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-    enc.write_all(data).unwrap();
-    enc.finish().unwrap()
-}
-
-fn zlib_bytes(data: &[u8]) -> Vec<u8> {
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-    enc.write_all(data).unwrap();
-    enc.finish().unwrap()
-}
-
-fn brotli_bytes(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    {
-        let mut writer = brotli::CompressorWriter::new(&mut out, 4096, 5, 22);
-        writer.write_all(data).unwrap();
-    }
-    out
-}
-
-fn zstd_raw_frame(data: &[u8]) -> Vec<u8> {
-    assert!(data.len() <= 255);
-    let mut frame = Vec::with_capacity(9 + data.len());
-    frame.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 0x20, data.len() as u8]);
-    let header: u32 = 1 | ((data.len() as u32) << 3);
-    frame.extend_from_slice(&header.to_le_bytes()[..3]);
-    frame.extend_from_slice(data);
-    frame
-}
-
-fn zstd_rle_bomb_frame(byte: u8, repeat: usize) -> Vec<u8> {
-    let mut frame = Vec::new();
-    frame.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 0xA0]);
-    frame.extend_from_slice(&(repeat as u32).to_le_bytes());
-    let header: u32 = 1 | (1 << 1) | ((repeat as u32) << 3);
-    frame.extend_from_slice(&header.to_le_bytes()[..3]);
-    frame.push(byte);
-    frame
 }
 
 async fn spawn_plain_http1_origin<F, Fut>(handler: F) -> SocketAddr
@@ -171,68 +95,6 @@ where
         }
     });
     addr
-}
-
-async fn spawn_tls_origin<F, Fut>(cert_pem: &str, key_pem: &str, h2: bool, handler: F) -> SocketAddr
-where
-    F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response<BoxBody>> + Send + 'static,
-{
-    let alpn = if h2 {
-        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-    } else {
-        vec![b"http/1.1".to_vec()]
-    };
-    let server_cfg = build_server_config(cert_pem.as_bytes(), key_pem.as_bytes(), alpn).unwrap();
-    let acceptor = TlsAcceptor::from(server_cfg);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handler = Arc::new(handler);
-    tokio::spawn(async move {
-        while let Ok((tcp, _)) = listener.accept().await {
-            let acceptor = acceptor.clone();
-            let handler = Arc::clone(&handler);
-            tokio::spawn(async move {
-                let Ok(tls) = acceptor.accept(tcp).await else {
-                    return;
-                };
-                let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
-                let svc = service_fn(move |req| {
-                    let handler = Arc::clone(&handler);
-                    async move { Ok::<_, Infallible>(handler(req).await) }
-                });
-                if is_h2 {
-                    let _ = server_http2::Builder::new(TokioExecutor::new())
-                        .serve_connection(TokioIo::new(tls), svc)
-                        .await;
-                } else {
-                    let _ = server_http1::Builder::new()
-                        .serve_connection(TokioIo::new(tls), svc)
-                        .await;
-                }
-            });
-        }
-    });
-    addr
-}
-
-async fn send_h1_through_engine(
-    engine: Arc<HttpEngine>,
-    ctx: ConnectionContext,
-    req: Request<BoxBody>,
-) -> Response<Incoming> {
-    let (client_io, server_io) = duplex(128 * 1024);
-    tokio::spawn(async move {
-        let _ = engine.serve_http1(server_io, ctx).await;
-    });
-    let (mut sender, conn) = client_http1::Builder::new()
-        .handshake(TokioIo::new(client_io))
-        .await
-        .unwrap();
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    sender.send_request(req).await.unwrap()
 }
 
 #[tokio::test]

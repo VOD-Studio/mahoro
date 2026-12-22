@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION};
 use http::{Method, Request, Response, StatusCode};
@@ -17,59 +17,19 @@ use mahoro_mitm::rewrite::{
     RedirectStatus, RejectKind, RewriteActionSpec, RewriteInterceptor, RewriteRuleSpec,
     TINY_GIF_1X1,
 };
-use mahoro_mitm::upstream::{
-    BoxedStream, UpstreamDialer, UpstreamTarget, UpstreamTlsConfig, UpstreamTlsConnector,
-};
-use mahoro_mitm::{BoxFuture, MitmError};
+use mahoro_mitm::upstream::{UpstreamDialer, UpstreamTlsConfig, UpstreamTlsConnector};
 use mahoro_tls::ca::build_server_config;
 use tokio::io::duplex;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
-struct RoutingDialer {
-    routes: HashMap<(String, u16), SocketAddr>,
-    default_addr: SocketAddr,
-    recorded: Mutex<Vec<UpstreamTarget>>,
-}
+#[path = "common/origin_cert.rs"]
+mod origin_cert;
+#[path = "common/routing_dialer.rs"]
+mod routing_dialer;
 
-impl RoutingDialer {
-    fn with_routes(default_addr: SocketAddr, routes: HashMap<(String, u16), SocketAddr>) -> Self {
-        Self {
-            routes,
-            default_addr,
-            recorded: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn dial_count(&self) -> usize {
-        self.recorded.lock().unwrap().len()
-    }
-}
-
-impl UpstreamDialer for RoutingDialer {
-    fn dial<'a>(
-        &'a self,
-        target: &'a UpstreamTarget,
-    ) -> BoxFuture<'a, Result<BoxedStream, MitmError>> {
-        self.recorded.lock().unwrap().push(target.clone());
-        let addr = self
-            .routes
-            .get(&(target.host.to_ascii_lowercase(), target.port))
-            .copied()
-            .unwrap_or(self.default_addr);
-        Box::pin(async move {
-            let stream = TcpStream::connect(addr)
-                .await
-                .map_err(|e| MitmError::Upstream(format!("connect {addr}: {e}")))?;
-            Ok(Box::new(stream) as BoxedStream)
-        })
-    }
-}
-
-fn generate_cert(san: &str) -> (String, String) {
-    let certified = rcgen::generate_simple_self_signed(vec![san.to_owned()]).unwrap();
-    (certified.cert.pem(), certified.signing_key.serialize_pem())
-}
+use origin_cert::generate_cert;
+use routing_dialer::RoutingDialer;
 
 async fn spawn_tls_origin(cert_pem: &str, key_pem: &str, label: &'static str) -> SocketAddr {
     let server_cfg = build_server_config(

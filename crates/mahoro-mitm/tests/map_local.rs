@@ -1,61 +1,29 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use base64::Engine as _;
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use hyper::client::conn::http1 as client_http1;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use mahoro_mitm::http_engine::{ConnectionContext, HttpEngine};
-use mahoro_mitm::interceptor::{BoxBody, Interceptor, InterceptorChain, full_body};
+use mahoro_mitm::interceptor::{Interceptor, InterceptorChain, full_body};
 use mahoro_mitm::map_local::{MapLocalInterceptor, MapLocalRuleSpec, MapLocalSource};
 use mahoro_mitm::rewrite::{RejectKind, RewriteActionSpec, RewriteInterceptor, RewriteRuleSpec};
-use mahoro_mitm::upstream::{
-    BoxedStream, UpstreamDialer, UpstreamTarget, UpstreamTlsConfig, UpstreamTlsConnector,
-};
-use mahoro_mitm::{BoxFuture, MitmError};
-use tokio::io::duplex;
-use tokio::net::{TcpListener, TcpStream};
+use mahoro_mitm::upstream::{UpstreamDialer, UpstreamTlsConfig, UpstreamTlsConnector};
+use tokio::net::TcpListener;
 
-struct CountingDialer {
-    origin: SocketAddr,
-    calls: AtomicUsize,
-}
+#[path = "common/counting_dialer.rs"]
+mod counting_dialer;
+#[path = "common/http1.rs"]
+mod http1;
 
-impl CountingDialer {
-    fn new(origin: SocketAddr) -> Self {
-        Self {
-            origin,
-            calls: AtomicUsize::new(0),
-        }
-    }
-
-    fn count(&self) -> usize {
-        self.calls.load(Ordering::SeqCst)
-    }
-}
-
-impl UpstreamDialer for CountingDialer {
-    fn dial<'a>(
-        &'a self,
-        _target: &'a UpstreamTarget,
-    ) -> BoxFuture<'a, Result<BoxedStream, MitmError>> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        let addr = self.origin;
-        Box::pin(async move {
-            let stream = TcpStream::connect(addr)
-                .await
-                .map_err(|e| MitmError::Upstream(format!("connect {addr}: {e}")))?;
-            Ok(Box::new(stream) as BoxedStream)
-        })
-    }
-}
+use counting_dialer::CountingDialer;
+use http1::send_h1;
 
 async fn spawn_origin() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -78,25 +46,6 @@ async fn spawn_origin() -> SocketAddr {
         }
     });
     addr
-}
-
-async fn send_h1(
-    engine: Arc<HttpEngine>,
-    ctx: ConnectionContext,
-    req: Request<BoxBody>,
-) -> Response<Incoming> {
-    let (client_io, server_io) = duplex(128 * 1024);
-    tokio::spawn(async move {
-        let _ = engine.serve_http1(server_io, ctx).await;
-    });
-    let (mut sender, conn) = client_http1::Builder::new()
-        .handshake(TokioIo::new(client_io))
-        .await
-        .unwrap();
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    sender.send_request(req).await.unwrap()
 }
 
 #[tokio::test]

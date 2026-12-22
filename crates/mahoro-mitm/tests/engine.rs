@@ -14,6 +14,7 @@ use hyper::client::conn::http1 as client_http1;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use mahoro_mitm::BoxFuture;
 use mahoro_mitm::ca::{RootCa, RootCaStore};
 use mahoro_mitm::cert::LazyCertIssuer;
 use mahoro_mitm::engine::{MitmEngine, MitmEngineConfig, PrefixedStream};
@@ -22,10 +23,7 @@ use mahoro_mitm::interceptor::{
     Interceptor, MitmEvent, NoopInterceptor, RequestAction, RequestContext, ResponseAction,
     full_body,
 };
-use mahoro_mitm::upstream::{
-    BoxedStream, UpstreamDialer, UpstreamTarget, UpstreamTlsConfig, UpstreamTlsConnector,
-};
-use mahoro_mitm::{BoxFuture, MitmError};
+use mahoro_mitm::upstream::{UpstreamTlsConfig, UpstreamTlsConnector};
 use mahoro_tls::ca::{build_server_config, default_crypto_provider};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
@@ -34,56 +32,16 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-struct CountingDialer {
-    origin_addr: SocketAddr,
-    calls: AtomicUsize,
-}
+#[path = "common/counting_dialer.rs"]
+mod counting_dialer;
+#[path = "common/origin_cert.rs"]
+mod origin_cert;
+#[path = "common/tls_client.rs"]
+mod tls_client;
 
-impl CountingDialer {
-    fn new(origin_addr: SocketAddr) -> Self {
-        Self {
-            origin_addr,
-            calls: AtomicUsize::new(0),
-        }
-    }
-
-    fn count(&self) -> usize {
-        self.calls.load(Ordering::SeqCst)
-    }
-}
-
-impl UpstreamDialer for CountingDialer {
-    fn dial<'a>(
-        &'a self,
-        _target: &'a UpstreamTarget,
-    ) -> BoxFuture<'a, Result<BoxedStream, MitmError>> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        let addr = self.origin_addr;
-        Box::pin(async move {
-            let stream = TcpStream::connect(addr)
-                .await
-                .map_err(|error| MitmError::Upstream(format!("connect {addr}: {error}")))?;
-            Ok(Box::new(stream) as BoxedStream)
-        })
-    }
-}
-
-fn generate_origin_cert(san: &str) -> (String, String) {
-    let certified = rcgen::generate_simple_self_signed(vec![san.to_owned()]).unwrap();
-    (certified.cert.pem(), certified.signing_key.serialize_pem())
-}
-
-fn client_connector_trusting(ca: &RootCa) -> TlsConnector {
-    let mut roots = RootCertStore::empty();
-    roots.add(ca.cert_der().to_vec().into()).unwrap();
-    let mut cfg = ClientConfig::builder_with_provider(default_crypto_provider())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    TlsConnector::from(Arc::new(cfg))
-}
+use counting_dialer::CountingDialer;
+use origin_cert::generate_cert as generate_origin_cert;
+use tls_client::client_connector_trusting;
 
 fn client_connector_untrusted() -> TlsConnector {
     let mut cfg = ClientConfig::builder_with_provider(default_crypto_provider())
@@ -284,7 +242,7 @@ async fn end_to_end_http1_get_post_keep_alive_and_header_mutation() {
 
     let proxy_addr = spawn_mitm_listener(engine, "origin.test".to_owned(), None, 443).await;
     let tcp = TcpStream::connect(proxy_addr).await.unwrap();
-    let tls = client_connector_trusting(&root_ca)
+    let tls = client_connector_trusting(&root_ca, vec![b"http/1.1".to_vec()])
         .connect(ServerName::try_from("origin.test").unwrap(), tcp)
         .await
         .expect("client TLS handshake");
@@ -377,7 +335,7 @@ async fn short_circuit_interceptor_replies_with_zero_upstream_dials() {
 
     let proxy_addr = spawn_mitm_listener(engine, "ads.example".to_owned(), None, 443).await;
     let tcp = TcpStream::connect(proxy_addr).await.unwrap();
-    let tls = client_connector_trusting(&root_ca)
+    let tls = client_connector_trusting(&root_ca, vec![b"http/1.1".to_vec()])
         .connect(ServerName::try_from("ads.example").unwrap(), tcp)
         .await
         .unwrap();
@@ -445,7 +403,7 @@ async fn streaming_response_passes_through_without_buffering_full_body() {
 
     let proxy_addr = spawn_mitm_listener(engine, "stream.test".to_owned(), None, 443).await;
     let tcp = TcpStream::connect(proxy_addr).await.unwrap();
-    let tls = client_connector_trusting(&root_ca)
+    let tls = client_connector_trusting(&root_ca, vec![b"http/1.1".to_vec()])
         .connect(ServerName::try_from("stream.test").unwrap(), tcp)
         .await
         .unwrap();
@@ -532,7 +490,7 @@ async fn ip_san_handshake_succeeds_without_sni_and_untrusted_client_emits_alert(
 
     // 1. Trusted client connecting by IP literal (no TLS SNI) succeeds.
     let tcp = TcpStream::connect(proxy_addr).await.unwrap();
-    let tls = client_connector_trusting(&root_ca)
+    let tls = client_connector_trusting(&root_ca, vec![b"http/1.1".to_vec()])
         .connect(ServerName::IpAddress(ip.into()), tcp)
         .await
         .expect("IP SAN handshake succeeds");

@@ -14,6 +14,7 @@ use hyper::client::conn::{http1 as client_http1, http2 as client_http2};
 use hyper::server::conn::{http1 as server_http1, http2 as server_http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use mahoro_mitm::BoxFuture;
 use mahoro_mitm::ca::{RootCa, RootCaStore};
 use mahoro_mitm::cert::LazyCertIssuer;
 use mahoro_mitm::engine::{MitmEngine, MitmEngineConfig};
@@ -21,70 +22,26 @@ use mahoro_mitm::http_engine::{ConnectionContext, HttpEngine};
 use mahoro_mitm::interceptor::{
     Interceptor, NoopInterceptor, RequestAction, RequestContext, ResponseAction, full_body,
 };
-use mahoro_mitm::upstream::{
-    BoxedStream, UpstreamDialer, UpstreamTarget, UpstreamTlsConfig, UpstreamTlsConnector,
-};
-use mahoro_mitm::{BoxFuture, MitmError};
-use mahoro_tls::ca::{build_server_config, default_crypto_provider};
+use mahoro_mitm::upstream::{UpstreamTlsConfig, UpstreamTlsConnector};
+use mahoro_tls::ca::build_server_config;
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify, Semaphore, mpsc};
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::TlsAcceptor;
+
+#[path = "common/counting_dialer.rs"]
+mod counting_dialer;
+#[path = "common/origin_cert.rs"]
+mod origin_cert;
+#[path = "common/tls_client.rs"]
+mod tls_client;
+
+use counting_dialer::CountingDialer;
+use origin_cert::generate_cert as generate_origin_cert;
+use tls_client::client_connector_trusting;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
-
-struct CountingDialer {
-    origin_addr: SocketAddr,
-    calls: AtomicUsize,
-}
-
-impl CountingDialer {
-    fn new(origin_addr: SocketAddr) -> Self {
-        Self {
-            origin_addr,
-            calls: AtomicUsize::new(0),
-        }
-    }
-
-    fn count(&self) -> usize {
-        self.calls.load(Ordering::SeqCst)
-    }
-}
-
-impl UpstreamDialer for CountingDialer {
-    fn dial<'a>(
-        &'a self,
-        _target: &'a UpstreamTarget,
-    ) -> BoxFuture<'a, Result<BoxedStream, MitmError>> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        let addr = self.origin_addr;
-        Box::pin(async move {
-            let stream = TcpStream::connect(addr)
-                .await
-                .map_err(|error| MitmError::Upstream(format!("connect {addr}: {error}")))?;
-            Ok(Box::new(stream) as BoxedStream)
-        })
-    }
-}
-
-fn generate_origin_cert(san: &str) -> (String, String) {
-    let certified = rcgen::generate_simple_self_signed(vec![san.to_owned()]).unwrap();
-    (certified.cert.pem(), certified.signing_key.serialize_pem())
-}
-
-fn client_connector_trusting(ca: &RootCa, alpn: Vec<Vec<u8>>) -> TlsConnector {
-    let mut roots = RootCertStore::empty();
-    roots.add(ca.cert_der().to_vec().into()).unwrap();
-    let mut cfg = ClientConfig::builder_with_provider(default_crypto_provider())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    cfg.alpn_protocols = alpn;
-    TlsConnector::from(Arc::new(cfg))
-}
 
 type TestBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
 
