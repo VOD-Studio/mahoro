@@ -306,18 +306,18 @@ impl Rule for DomainWildcardRule {
 
 // Keep typical domain/network labels and their targets inside the rule's
 // Arc allocation. Long labels still share one unbounded backing string.
-const INLINE_IP_TEXT: usize = 40;
+const INLINE_PATTERN_TEXT: usize = 40;
 
 #[derive(Debug)]
-enum IpText {
+enum PatternText {
     Inline {
-        text: ArrayString<INLINE_IP_TEXT>,
+        text: ArrayString<INLINE_PATTERN_TEXT>,
         split: u8,
     },
     Long(RuleText),
 }
 
-impl IpText {
+impl PatternText {
     fn domain(payload: &str, adapter: &str) -> Self {
         if !payload.is_ascii() {
             return Self::new(&go_to_lower(payload), adapter);
@@ -332,7 +332,7 @@ impl IpText {
     }
 
     fn new(payload: &str, adapter: &str) -> Self {
-        if payload.len() + adapter.len() > INLINE_IP_TEXT {
+        if payload.len() + adapter.len() > INLINE_PATTERN_TEXT {
             return Self::Long(RuleText::new(payload, adapter));
         }
         let mut text = ArrayString::new();
@@ -361,7 +361,7 @@ impl IpText {
 
 #[derive(Debug)]
 struct IpPattern {
-    text: IpText,
+    text: PatternText,
     prefix: IpPrefix,
     is_source_ip: bool,
     no_resolve: bool,
@@ -378,7 +378,7 @@ impl IpPattern {
             .parse()
             .map_err(|_| RuleError::InvalidPayload("payloadRule error".to_owned()))?;
         Ok(Self {
-            text: IpText::new(payload, adapter),
+            text: PatternText::new(payload, adapter),
             prefix,
             is_source_ip,
             no_resolve,
