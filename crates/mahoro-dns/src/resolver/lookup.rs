@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::Arc;
 
-use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::rdata::svcb::SvcParamValue;
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, rdata::CNAME};
 use hickory_proto::serialize::binary::BinEncodable;
@@ -28,7 +28,7 @@ use super::upstream::{
 };
 use crate::hosts::HostValue;
 use crate::policy::ResponseAction;
-use crate::wire_cache::WireAnswer;
+use crate::wire_cache::AddressAnswer;
 
 impl DnsResolver {
     /// Chooses one bootstrap address, preferring IPv4 when both families are available.
@@ -325,7 +325,7 @@ impl DnsResolver {
         domain: &str,
         question: &Query,
         capacity: usize,
-    ) -> ControlFlow<(Arc<WireAnswer>, u32), ServiceQuery> {
+    ) -> ControlFlow<(Arc<AddressAnswer>, u32), ServiceQuery> {
         let qtype = question.query_type();
         let primary = self.primary();
         if self.response_rules.is_empty()
@@ -337,25 +337,9 @@ impl DnsResolver {
                 .servers
                 .iter()
                 .any(|s| matches!(s.protocol, NameServerProtocol::Rcode(_)))
-            && let Some((answer, elapsed)) = primary.cache.try_udp_hit(question, |message| {
-                message.metadata.message_type == MessageType::Response
-                    && message.metadata.op_code == OpCode::Query
-                    && message.metadata.response_code == ResponseCode::NoError
-                    && message.authorities.is_empty()
-                    && message.additionals.is_empty()
-                    && !message.answers.is_empty()
-                    && message.answers.len() <= capacity
-                    && message.answers.iter().all(|record| {
-                        record.dns_class == DNSClass::IN
-                            && record.name.eq_case(question.name())
-                            && matches!(
-                                (qtype, &record.data),
-                                (RecordType::A, RData::A(_)) | (RecordType::AAAA, RData::AAAA(_))
-                            )
-                    })
-            })
+            && let Some((answer, elapsed)) = primary.cache.try_udp_hit(question, capacity)
         {
-            self.remember_upstream(domain, &answer.message);
+            self.remember_upstream(domain, answer.records.iter().map(|&(ip, _)| ip));
             return Break((answer, elapsed));
         }
         Continue(ServiceQuery {
@@ -588,18 +572,17 @@ impl DnsResolver {
                 RecordType::A | RecordType::AAAA | RecordType::CNAME
             )
         {
-            self.remember_upstream(domain, &response);
+            self.remember_upstream(
+                domain,
+                response.answers.iter().filter_map(|r| r.data.ip_addr()),
+            );
         }
         response.metadata.recursion_desired = req.metadata.recursion_desired;
         response.metadata.authoritative = true;
         Ok(response)
     }
 
-    fn remember_upstream(&self, domain: &str, response: &Message) {
-        let ips = response
-            .answers
-            .iter()
-            .filter_map(|record| record.data.ip_addr());
+    fn remember_upstream(&self, domain: &str, ips: impl Iterator<Item = IpAddr>) {
         self.remember_host(domain, ips.filter(|addr| upstream_mappable(*addr)));
     }
 

@@ -269,13 +269,12 @@ fn answer_udp_hosts(
         let question = Query::from_bytes(&wire[12..]).ok()?;
         match resolver.udp_after_hosts(domain, &question, capacity) {
             Break((answer, elapsed)) => {
-                let response = &answer.message;
+                let response = answer.metadata;
                 wire[3] = (u8::from(response.recursion_available) << 7)
                     | (u8::from(response.authentic_data) << 5)
                     | (u8::from(response.checking_disabled) << 4);
-                for record in &response.answers {
-                    let ip = record.data.ip_addr().expect("validated address record");
-                    emit(wire, ip, record.ttl.saturating_sub(elapsed).max(1));
+                for &(ip, ttl) in &answer.records {
+                    emit(wire, ip, ttl.saturating_sub(elapsed).max(1));
                 }
             }
             Continue(pending) => {

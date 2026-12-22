@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
+use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,8 +13,8 @@ use futures_util::{
     FutureExt,
     future::{BoxFuture, Shared},
 };
-use hickory_proto::op::{Message, Query, ResponseCode};
-use hickory_proto::rr::{Record, RecordType};
+use hickory_proto::op::{Message, MessageType, Metadata, OpCode, Query, ResponseCode};
+use hickory_proto::rr::{DNSClass, RData, Record, RecordType};
 use lru::LruCache;
 use mahoro_common::arc::ArcCache;
 use tokio::sync::watch;
@@ -60,9 +61,81 @@ struct InFlight {
     shared: bool,
 }
 
+/// Plain address RRsets share one exact owner and class. Keep the upstream
+/// spelling even though the cache key itself is case insensitive.
+#[derive(Debug)]
+pub(crate) struct AddressAnswer {
+    pub metadata: Metadata,
+    pub records: Box<[(IpAddr, u32)]>,
+    question: Query,
+    source: AnswerSource,
+    min_ttl: u32,
+}
+
+impl AddressAnswer {
+    fn new(query: &Query, answer: &WireAnswer, min_ttl: u32) -> Option<Self> {
+        let message = &answer.message;
+        let [question] = message.queries.as_slice() else {
+            return None;
+        };
+        if message.message_type != MessageType::Response
+            || message.op_code != OpCode::Query
+            || message.response_code != ResponseCode::NoError
+            || !message.authorities.is_empty()
+            || !message.additionals.is_empty()
+            || question.query_class() != DNSClass::IN
+            || question != query
+            || !matches!(question.query_type(), RecordType::A | RecordType::AAAA)
+            || !message.answers.iter().all(|record| {
+                record.dns_class == DNSClass::IN
+                    && record.name.eq_case(question.name())
+                    && matches!(
+                        (question.query_type(), &record.data),
+                        (RecordType::A, RData::A(_)) | (RecordType::AAAA, RData::AAAA(_))
+                    )
+            })
+        {
+            return None;
+        }
+        let records = message
+            .answers
+            .iter()
+            .map(|r| (r.data.ip_addr().expect("validated address record"), r.ttl))
+            .collect();
+        Some(Self {
+            metadata: message.metadata,
+            records,
+            question: question.clone(),
+            source: answer.source,
+            min_ttl,
+        })
+    }
+
+    fn expand(&self) -> WireAnswer {
+        let mut message = Message::response(self.metadata.id, self.metadata.op_code);
+        message.metadata = self.metadata;
+        message.queries = vec![self.question.clone()];
+        message.answers = self
+            .records
+            .iter()
+            .map(|&(ip, ttl)| Record::from_rdata(self.question.name().clone(), ttl, ip.into()))
+            .collect();
+        WireAnswer {
+            message,
+            source: self.source,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CachedAnswer {
+    Addresses(Arc<AddressAnswer>),
+    Full(Arc<WireAnswer>),
+}
+
 #[derive(Debug, Clone)]
 struct Entry {
-    response: Arc<WireAnswer>,
+    response: CachedAnswer,
     expires: Instant,
 }
 
@@ -90,14 +163,16 @@ impl Entry {
         if ttl == 0 {
             return None;
         }
-        // Share the singleflight result unless we need to strip client-specific
-        // OPT data. The DNS service adds its own OPT for the current client.
-        let response = if response.edns.is_some() {
+        // Never cache client-specific OPT data. Compact answers also let the
+        // last waiter take the original message without a deep clone.
+        let response = if let Some(addresses) = AddressAnswer::new(query, answer, ttl) {
+            CachedAnswer::Addresses(Arc::new(addresses))
+        } else if response.edns.is_some() {
             let mut copy = (**answer).clone();
             copy.message.edns = None;
-            Arc::new(copy)
+            CachedAnswer::Full(Arc::new(copy))
         } else {
-            Arc::clone(answer)
+            CachedAnswer::Full(Arc::clone(answer))
         };
         let mut expires = Instant::now() + Duration::from_secs(u64::from(ttl));
         if round_expiration {
@@ -111,7 +186,10 @@ impl Entry {
     }
 
     fn answer(self, now: Instant) -> WireAnswer {
-        let mut answer = Arc::unwrap_or_clone(self.response);
+        let mut answer = match self.response {
+            CachedAnswer::Addresses(addresses) => addresses.expand(),
+            CachedAnswer::Full(response) => Arc::unwrap_or_clone(response),
+        };
         let response = &mut answer.message;
         let stale = now >= self.expires;
         let remaining = self.expires.saturating_duration_since(now).as_secs() as u32;
@@ -132,17 +210,13 @@ impl Entry {
     }
 }
 
-fn section_elapsed(records: &[Record], remaining: u32) -> u32 {
-    records
+fn age_section(records: &mut [Record], remaining: u32) {
+    let elapsed = records
         .iter()
         .map(|record| record.ttl)
         .min()
         .unwrap_or(0)
-        .saturating_sub(remaining)
-}
-
-fn age_section(records: &mut [Record], remaining: u32) {
-    let elapsed = section_elapsed(records, remaining);
+        .saturating_sub(remaining);
     for record in records {
         record.ttl = record.ttl.saturating_sub(elapsed).max(1);
     }
@@ -301,8 +375,8 @@ impl WireCache {
     pub(crate) fn try_udp_hit(
         &self,
         query: &Query,
-        accepts: impl FnOnce(&Message) -> bool,
-    ) -> Option<(Arc<WireAnswer>, u32)> {
+        capacity: usize,
+    ) -> Option<(Arc<AddressAnswer>, u32)> {
         let mut state = self.0.try_lock().ok()?;
         let Entries::Lru(cache) = &mut state.entries else {
             return None;
@@ -312,17 +386,22 @@ impl WireCache {
             Some((_, entry)) => entry,
             None => cache.peek(query)?,
         };
+        let CachedAnswer::Addresses(addresses) = &entry.response else {
+            return None;
+        };
         let now = Instant::now();
-        if now >= entry.expires || !accepts(&entry.response.message) {
+        if now >= entry.expires
+            || addresses.records.len() > capacity
+            || !addresses.question.name().eq_case(query.name())
+        {
             return None;
         }
         let remaining = (entry.expires - now).as_secs() as u32;
-        let answer = Arc::clone(&entry.response);
+        let elapsed = addresses.min_ttl.saturating_sub(remaining);
+        let answer = Arc::clone(addresses);
         if hot.is_none() {
             cache.promote(query);
         }
-        drop(state);
-        let elapsed = section_elapsed(&answer.message.answers, remaining);
         Some((answer, elapsed))
     }
 
@@ -651,7 +730,7 @@ mod tests {
             assert_eq!(cache.cap().get(), 4096);
             cache.get_mut(&key).unwrap().expires = Instant::now();
         }
-        assert!(first.try_udp_hit(&key, |_| true).is_none());
+        assert!(first.try_udp_hit(&key, 1).is_none());
         let (release, wait) = oneshot::channel();
         let (stale, hit) = first
             .exchange(&key, || async {
@@ -666,6 +745,37 @@ mod tests {
         assert!(hit);
         assert_eq!(again.metadata.id, stale.metadata.id);
         release.send(()).unwrap();
+    }
+
+    #[test]
+    fn cached_addresses_keep_mapped_ipv6_owner_flags_and_upstream_on_stale_hits() {
+        use hickory_proto::serialize::binary::BinEncodable;
+
+        let key = Query::query(Name::from_ascii("v6.example.").unwrap(), RecordType::AAAA);
+        let owner = Name::from_ascii("V6.Example.").unwrap();
+        let mut message = Message::response(42, OpCode::Query);
+        message.metadata.authentic_data = true;
+        message.add_query(Query::query(owner.clone(), RecordType::AAAA));
+        for (ip, ttl) in [("::ffff:192.0.2.1", 120), ("2001:db8::1", 155)] {
+            let ip: IpAddr = ip.parse().unwrap();
+            message.add_answer(Record::from_rdata(owner.clone(), ttl, ip.into()));
+        }
+        let answer = Arc::new(WireAnswer {
+            message,
+            source: AnswerSource::Fallback(3),
+        });
+        let entry = Entry::new(&key, &answer, false).unwrap();
+        let expires = entry.expires;
+        let stale = entry.answer(expires);
+        assert!(matches!(stale.source, AnswerSource::Fallback(3)));
+        let mut expected = answer.message.clone();
+        for record in &mut expected.answers {
+            record.ttl = 1;
+        }
+        assert_eq!(
+            stale.message.to_bytes().unwrap(),
+            expected.to_bytes().unwrap()
+        );
     }
 
     #[tokio::test]
