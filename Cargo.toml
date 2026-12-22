@@ -251,6 +251,8 @@ quinn-proto-jls = { path = "vendor/quinn-proto-jls" }
 reed-solomon-erasure = { path = "vendor/reed-solomon-erasure" }
 # Preserve ShadowQUIC SNI and accept encrypted ClientHello on TLS and QUIC.
 rustls-jls = { path = "vendor/rustls-jls" }
+# Share the strict verifier. Only shaped-rustls explicitly opts into Go DNS constraints.
+rustls-webpki = { path = "vendor/rustls-webpki" }
 # Report accepted TLS writes when the transport blocks.
 tokio-rustls-jls = { path = "vendor/tokio-rustls-jls" }
 # Scope literal, ordered YAML entries to the DNS policy maps.
