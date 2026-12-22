@@ -75,28 +75,9 @@ features = [
 [dependencies.tracing]
 version = "0.1.44"
 
-[dependencies.tracing-subscriber]
-version = "0.3.22"
-
-[dev-dependencies.argh]
-version = "0.1.1"
-
 [dev-dependencies.futures-util]
 version = "0.3.1"
 
-[dev-dependencies.lazy_static]
-version = "1.1"
-
-[dev-dependencies.rcgen]
-version = "0.14"
-features = ["pem"]
-
 [dev-dependencies.tokio]
 version = "1.0"
-features = ["full"]
-
-[dev-dependencies.tokio-tfo]
-version = "0.4.3"
-
-[dev-dependencies.webpki-roots]
-version = "1"
+features = ["macros", "rt"]

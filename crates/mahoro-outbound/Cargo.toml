@@ -56,7 +56,7 @@ mahoro-dns.workspace = true
 mahoro-net.workspace = true
 mahoro-tls.workspace = true
 mahoro-transport.workspace = true
-mahoro-tun = { workspace = true, default-features = false, features = ["ip-stack"], optional = true }
+mahoro-tun = { workspace = true, features = ["ip-stack"], optional = true }
 mahoro-mieru.workspace = true
 mahoro-openvpn = { workspace = true, optional = true }
 publicsuffix = { version = "2.3.0", default-features = false, features = ["std"] }

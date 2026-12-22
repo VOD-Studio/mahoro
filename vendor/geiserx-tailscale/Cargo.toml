@@ -319,10 +319,6 @@ features = ["env-filter"]
 [dev-dependencies.tracing-test]
 version = "0.2"
 
-[dev-dependencies.ts_keys]
-version = "0.68.0"
-package = "geiserx_ts_keys"
-
 [dev-dependencies.ts_portmapper]
 version = "0.68.0"
 package = "geiserx_ts_portmapper"

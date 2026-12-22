@@ -112,9 +112,6 @@ default-features = false
 [dev-dependencies.rand]
 version = "0.8.4"
 
-[dev-dependencies.serde]
-version = "1.0.0"
-
 [dev-dependencies.serde_json]
 version = "1.0.0"
 
@@ -126,15 +123,6 @@ features = [
     "sync",
     "net",
 ]
-
-[dev-dependencies.tokio-rustls]
-version = "0.26"
-
-[dev-dependencies.walkdir]
-version = "2.3.2"
-
-[dev-dependencies.webpki-roots]
-version = "1"
 
 [lints.rust.unexpected_cfgs]
 level = "warn"

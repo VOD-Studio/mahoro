@@ -179,9 +179,6 @@ version = "1.8"
 version = "0.6"
 optional = true
 
-[dev-dependencies.base64]
-version = "0.22"
-
 [dev-dependencies.bencher]
 version = "0.1.5"
 
@@ -196,9 +193,6 @@ version = "0.4.8"
 
 [dev-dependencies.macro_rules_attribute]
 version = "0.2"
-
-[dev-dependencies.num-bigint]
-version = "0.4.4"
 
 [dev-dependencies.rcgen]
 version = "0.14"

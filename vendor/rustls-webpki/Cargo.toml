@@ -20,7 +20,6 @@ include = [
     "/LICENSE",
     "/README.md",
     "src/aws_lc_rs_algs.rs",
-    "src/calendar.rs",
     "src/cert.rs",
     "src/crl/mod.rs",
     "src/crl/types.rs",
@@ -34,10 +33,6 @@ include = [
     "src/subject_name/go_dns_constraints.rs",
     "src/subject_name/ip_address.rs",
     "src/subject_name/mod.rs",
-    "src/subject_name/name.rs",
-    "src/subject_name/verify.rs",
-    "src/name/verify.rs",
-    "src/name/name.rs",
     "src/signed_data.rs",
     "src/ring_algs.rs",
     "src/alg_tests.rs",
@@ -127,29 +122,10 @@ version = "0.9"
 [dev-dependencies.base64]
 version = "0.23"
 
-[dev-dependencies.bencher]
-version = "0.1.5"
-
-[dev-dependencies.bzip2]
-version = "0.6"
-
-[dev-dependencies.once_cell]
-version = "1.17.2"
-
 [dev-dependencies.rcgen]
 version = "0.14.2"
 features = ["aws_lc_rs"]
 default-features = false
-
-[dev-dependencies.serde]
-version = "1.0"
-features = ["derive"]
-
-[dev-dependencies.serde_json]
-version = "1.0"
-
-[dev-dependencies.x509-parser]
-version = "0.18.1"
 
 [lints.rust.unexpected_cfgs]
 level = "warn"

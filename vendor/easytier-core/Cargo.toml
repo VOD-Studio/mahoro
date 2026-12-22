@@ -50,7 +50,6 @@ petgraph = "0.8.3"
 pin-project-lite = "0.2.17"
 prefix-trie = { version = "0.10.1", features = ["cidr"] }
 prost = "0.14.4"
-prost-types = "0.14.4"
 rand = "0.8.8"
 quanta = "0.12"
 ring = { version = "0.17", optional = true }

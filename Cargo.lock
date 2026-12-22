@@ -677,11 +677,9 @@ name = "boringtun"
 version = "0.10.0"
 dependencies = [
  "aes 0.8.4",
- "base64 0.23.1",
  "blake2 0.10.6",
  "chacha20 0.9.1",
  "chacha20poly1305 0.10.1",
- "hex",
  "hmac 0.12.1",
  "libc",
  "nix 0.31.4",
@@ -692,7 +690,6 @@ dependencies = [
  "ring",
  "subtle",
  "tracing",
- "untrusted",
  "x25519-dalek 2.0.1",
 ]
 
@@ -1583,7 +1580,6 @@ dependencies = [
  "pin-project-lite",
  "prefix-trie",
  "prost",
- "prost-types",
  "quanta",
  "rand 0.8.8",
  "reed-solomon-erasure",
@@ -4050,7 +4046,6 @@ dependencies = [
  "mahoro-net",
  "mahoro-outbound",
  "mahoro-rules",
- "mahoro-script",
  "mahoro-tls",
  "rcgen",
  "rustls",
@@ -4467,7 +4462,6 @@ dependencies = [
  "prost",
  "regex",
  "serde",
- "serde-saphyr",
  "serde_json",
  "twox-hash",
  "zstd",
@@ -5034,15 +5028,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cbd044e85df3d939d8e32a1c35a3b737c7d0a4eeb7acd737bd207644e00f4e5f"
 dependencies = [
  "bitflags 2.13.2",
-]
-
-[[package]]
-name = "nu-ansi-term"
-version = "0.50.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
-dependencies = [
- "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7026,15 +7011,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sharded-slab"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
-dependencies = [
- "lazy_static",
-]
-
-[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7627,15 +7603,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "thread_local"
-version = "1.1.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
-dependencies = [
- "cfg-if",
-]
-
-[[package]]
 name = "time"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7740,7 +7707,6 @@ dependencies = [
  "rustls-jls",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -7957,34 +7923,6 @@ name = "tracing-core"
 version = "0.1.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
-dependencies = [
- "valuable",
-]
-
-[[package]]
-name = "tracing-log"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee855f1f400bd0e5c02d150ae5de3840039a3f54b025156404e34c23c03f47c3"
-dependencies = [
- "log",
- "once_cell",
- "tracing-core",
-]
-
-[[package]]
-name = "tracing-subscriber"
-version = "0.3.24"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
-dependencies = [
- "nu-ansi-term",
- "sharded-slab",
- "smallvec",
- "thread_local",
- "tracing-core",
- "tracing-log",
-]
 
 [[package]]
 name = "trackable"
@@ -8220,12 +8158,6 @@ dependencies = [
  "serde_core",
  "wasm-bindgen",
 ]
-
-[[package]]
-name = "valuable"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vcpkg"
