@@ -65,11 +65,39 @@ fn owner_path(
 }
 
 #[cfg(target_os = "macos")]
+fn executable(pid: u32) -> io::Result<PathBuf> {
+    resolve_executable(executable_from_proc_info(pid), || {
+        executable_from_proc_args(pid)
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn resolve_executable(
+    primary: io::Result<PathBuf>,
+    fallback: impl FnOnce() -> io::Result<PathBuf>,
+) -> io::Result<PathBuf> {
+    if let Ok(path) = &primary
+        && !path.as_os_str().is_empty()
+    {
+        return primary;
+    }
+    // proc_pidpath resolves the path from the process's vnode, which fails once the running
+    // binary has been replaced and unlinked (e.g. by a self-updater). KERN_PROCARGS2 still
+    // holds the path the process was started with.
+    if let Ok(path) = fallback()
+        && !path.as_os_str().is_empty()
+    {
+        return Ok(path);
+    }
+    primary
+}
+
+#[cfg(target_os = "macos")]
 #[expect(
     unsafe_code,
     reason = "Darwin resolves a process ID to its executable via libproc"
 )]
-fn executable(pid: u32) -> io::Result<PathBuf> {
+fn executable_from_proc_info(pid: u32) -> io::Result<PathBuf> {
     const PATH_BYTES: u32 = 1024;
     let mut buffer = [0u8; PATH_BYTES as usize];
     // SAFETY: the caller-owned output array is writable for PATH_BYTES bytes.
@@ -79,6 +107,29 @@ fn executable(pid: u32) -> io::Result<PathBuf> {
         return Err(io::Error::last_os_error());
     }
     Ok(super::sysctl::executable_path(&buffer))
+}
+
+#[cfg(target_os = "macos")]
+fn executable_from_proc_args(pid: u32) -> io::Result<PathBuf> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+    let buffer = super::sysctl::read_mib(&mut mib)?;
+    let path = parse_proc_args_exec_path(&buffer)?;
+    Ok(super::sysctl::executable_path(path))
+}
+
+/// Extracts `exec_path` from a `KERN_PROCARGS2` buffer, which starts with an
+/// `i32` `argc` followed by the NUL-terminated executable path.
+#[cfg(any(target_os = "macos", test))]
+fn parse_proc_args_exec_path(buf: &[u8]) -> io::Result<&[u8]> {
+    let rest = buf
+        .get(4..)
+        .filter(|rest| !rest.is_empty())
+        .ok_or_else(not_found)?;
+    let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    if end == 0 {
+        return Err(not_found());
+    }
+    Ok(&rest[..end])
 }
 
 #[cfg(test)]
@@ -180,6 +231,60 @@ mod tests {
             .unwrap_err()
             .kind(),
             io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn proc_args_parser_extracts_exec_path_and_rejects_short_or_empty_buffers() {
+        let mut buf = 2_i32.to_ne_bytes().to_vec();
+        buf.extend_from_slice(b"/Applications/Example.app/Contents/MacOS/Example\0\0arg0\0");
+        assert_eq!(
+            parse_proc_args_exec_path(&buf).unwrap(),
+            b"/Applications/Example.app/Contents/MacOS/Example"
+        );
+
+        let mut unterminated = 1_i32.to_ne_bytes().to_vec();
+        unterminated.extend_from_slice(b"/usr/local/bin/tool");
+        assert_eq!(
+            parse_proc_args_exec_path(&unterminated).unwrap(),
+            b"/usr/local/bin/tool"
+        );
+
+        for invalid in [&[][..], &[1, 0, 0, 0][..], &[1, 0, 0, 0, 0][..]] {
+            assert_eq!(
+                parse_proc_args_exec_path(invalid).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+    }
+
+    #[test]
+    fn executable_resolution_falls_back_to_proc_args_on_error_or_empty_path() {
+        assert_eq!(
+            resolve_executable(Ok(PathBuf::from("/bin/primary")), || {
+                panic!("fallback must not run when proc_pidpath succeeds")
+            })
+            .unwrap(),
+            PathBuf::from("/bin/primary")
+        );
+        assert_eq!(
+            resolve_executable(Err(io::ErrorKind::NotFound.into()), || {
+                Ok(PathBuf::from("/bin/fallback"))
+            })
+            .unwrap(),
+            PathBuf::from("/bin/fallback")
+        );
+        assert_eq!(
+            resolve_executable(Ok(PathBuf::new()), || Ok(PathBuf::from("/bin/fallback"))).unwrap(),
+            PathBuf::from("/bin/fallback")
+        );
+        assert_eq!(
+            resolve_executable(Err(io::ErrorKind::PermissionDenied.into()), || {
+                Err(io::ErrorKind::NotFound.into())
+            })
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
         );
     }
 }
