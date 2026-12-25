@@ -1,0 +1,24 @@
+pkgbase = mahoro
+	pkgdesc = Mihomo-compatible proxy kernel written in Rust
+	pkgver = 1.19.34
+	pkgrel = 1
+	url = https://github.com/VOD-Studio/mahoro
+	arch = x86_64
+	arch = aarch64
+	license = GPL-3.0-only
+	makedepends = cargo
+	makedepends = cmake
+	makedepends = git
+	makedepends = protobuf
+	depends = glibc
+	depends = libgcc
+	optdepends = libcap: grant CAP_NET_ADMIN/CAP_NET_BIND_SERVICE for non-root TUN mode
+	optdepends = nftables: automatic firewall redirection on Linux
+	optdepends = iptables: legacy firewall redirection fallback on Linux
+	conflicts = mahoro-bin
+	options = !lto
+	options = !debug
+	source = mahoro-1.19.34.tar.gz::https://github.com/VOD-Studio/mahoro/archive/refs/tags/v1.19.34.tar.gz
+	sha256sums = b81ad709f4682c0b1bbe370d64b06b65cd08e717a0142483c820b08d88a4e0fd
+
+pkgname = mahoro

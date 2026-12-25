@@ -1,0 +1,62 @@
+# Maintainer: xfy <i@rua.plus>
+#
+# Built from the GitHub source archive of release tag $_tag.
+# Run `scripts/aur.sh <tag>` to sync _tag, pkgver, checksums and .SRCINFO.
+pkgname=mahoro
+_tag=v1.19.34
+pkgver=1.19.34
+pkgrel=1
+pkgdesc='Mihomo-compatible proxy kernel written in Rust'
+arch=('x86_64' 'aarch64')
+url='https://github.com/VOD-Studio/mahoro'
+license=('GPL-3.0-only')
+depends=('glibc' 'libgcc')
+makedepends=('cargo' 'cmake' 'git' 'protobuf')
+optdepends=(
+  'libcap: grant CAP_NET_ADMIN/CAP_NET_BIND_SERVICE for non-root TUN mode'
+  'nftables: automatic firewall redirection on Linux'
+  'iptables: legacy firewall redirection fallback on Linux'
+)
+conflicts=('mahoro-bin')
+# makepkg's lto injects -flto into CFLAGS, which breaks linking C crypto crates
+# (aws-lc-sys, ring) with rust-lld. Mahoro enables Rust LTO in Cargo.toml.
+options=('!lto' '!debug')
+source=("$pkgname-${_tag#v}.tar.gz::$url/archive/refs/tags/$_tag.tar.gz")
+sha256sums=('b81ad709f4682c0b1bbe370d64b06b65cd08e717a0142483c820b08d88a4e0fd')
+
+prepare() {
+  cd "$pkgname-${_tag#v}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc --print host-tuple)"
+}
+
+build() {
+  cd "$pkgname-${_tag#v}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p mahoro-cli
+}
+
+check() {
+  cd "$pkgname-${_tag#v}"
+  ./target/release/mahoro -v
+  ./target/release/mahoro --compat-version
+  local tmp
+  tmp=$(mktemp -d)
+  printf 'mixed-port: 0\nmode: rule\nrules:\n  - MATCH,DIRECT\n' > "$tmp/config.yaml"
+  ./target/release/mahoro -t -d "$tmp" -f "$tmp/config.yaml"
+  rm -rf "$tmp"
+}
+
+package() {
+  cd "$pkgname-${_tag#v}"
+  install -Dm755 target/release/mahoro -t "$pkgdir/usr/bin/"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
+  install -Dm644 crates/mahoro-kcptun/LICENSE-kcp-go \
+    "$pkgdir/usr/share/licenses/$pkgname/mahoro-kcptun/LICENSE-kcp-go"
+  install -Dm644 crates/mahoro-kcptun-snappy/LICENSE \
+    "$pkgdir/usr/share/licenses/$pkgname/mahoro-kcptun-snappy/LICENSE"
+  install -Dm644 crates/mahoro-rules/src/mrs/zstd_block/LICENSE \
+    "$pkgdir/usr/share/licenses/$pkgname/mahoro-rules/zstd_block/LICENSE"
+  install -Dm644 README.md README.zh-CN.md -t "$pkgdir/usr/share/doc/$pkgname/"
+}

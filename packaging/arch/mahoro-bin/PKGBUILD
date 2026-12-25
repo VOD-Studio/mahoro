@@ -1,0 +1,47 @@
+# Maintainer: xfy <i@rua.plus>
+#
+# Repackages the upstream GitHub Release tarball of tag $_tag.
+# Run `scripts/aur.sh <tag>` to sync _tag, pkgver, checksums and .SRCINFO.
+pkgname=mahoro-bin
+_name=mahoro
+_tag=v1.19.34
+pkgver=1.19.34
+pkgrel=1
+pkgdesc='Mihomo-compatible proxy kernel written in Rust (prebuilt binary)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/VOD-Studio/mahoro'
+license=('GPL-3.0-only')
+depends=('glibc' 'libgcc')
+optdepends=(
+  'libcap: grant CAP_NET_ADMIN/CAP_NET_BIND_SERVICE for non-root TUN mode'
+  'nftables: automatic firewall redirection on Linux'
+  'iptables: legacy firewall redirection fallback on Linux'
+)
+provides=("$_name=$pkgver")
+conflicts=("$_name")
+options=('!strip' '!debug')
+source_x86_64=("$url/releases/download/$_tag/$_name-linux-amd64-$_tag.tar.gz")
+source_aarch64=("$url/releases/download/$_tag/$_name-linux-arm64-$_tag.tar.gz")
+sha256sums_x86_64=('3c3e4ec7dc9bcb4593719eb316f7039d780b2035943b67adb983960715902174')
+sha256sums_aarch64=('ea72d7a3be71309c3ed07e9fab4639dcad8661ee6920ebec4456cbd5cafec07a')
+
+check() {
+  ./mahoro -v
+  ./mahoro --compat-version
+  local tmp
+  tmp=$(mktemp -d)
+  printf 'mixed-port: 0\nmode: rule\nrules:\n  - MATCH,DIRECT\n' > "$tmp/config.yaml"
+  ./mahoro -t -d "$tmp" -f "$tmp/config.yaml"
+  rm -rf "$tmp"
+}
+
+package() {
+  install -Dm755 mahoro -t "$pkgdir/usr/bin/"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
+  install -Dm644 licenses/mahoro-kcptun/LICENSE-kcp-go \
+    "$pkgdir/usr/share/licenses/$pkgname/mahoro-kcptun/LICENSE-kcp-go"
+  install -Dm644 licenses/mahoro-kcptun-snappy/LICENSE \
+    "$pkgdir/usr/share/licenses/$pkgname/mahoro-kcptun-snappy/LICENSE"
+  install -Dm644 licenses/mahoro-rules/src/mrs/zstd_block/LICENSE \
+    "$pkgdir/usr/share/licenses/$pkgname/mahoro-rules/zstd_block/LICENSE"
+}
