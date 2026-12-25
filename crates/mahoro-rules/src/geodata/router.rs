@@ -190,6 +190,58 @@ pub trait DomainMatcher: Send + Sync {
     fn count(&self) -> usize;
 }
 
+/// Streaming builder for [`SuccinctDomainMatcher`] that feeds entries directly into
+/// [`DomainSetBuilder`] without materializing an intermediate `Vec<Domain>`.
+#[derive(Default)]
+pub(crate) struct SuccinctDomainMatcherBuilder {
+    builder: DomainSetBuilder,
+    plain_matchers: Vec<Box<str>>,
+    regex_patterns: Vec<String>,
+    suffix_buf: String,
+    count: usize,
+}
+
+impl SuccinctDomainMatcherBuilder {
+    pub(crate) fn push(&mut self, domain_type: DomainType, value: &str) -> Result<(), RouterError> {
+        match domain_type {
+            DomainType::Plain => {
+                self.plain_matchers.push(value.into());
+            }
+            DomainType::Regex => {
+                self.regex_patterns.push(value.to_owned());
+            }
+            DomainType::Domain => {
+                self.suffix_buf.clear();
+                self.suffix_buf.push_str("+.");
+                self.suffix_buf.push_str(value);
+                self.builder.insert(&self.suffix_buf)?;
+            }
+            DomainType::Full => {
+                self.builder.insert(value)?;
+            }
+        }
+        self.count += 1;
+        Ok(())
+    }
+
+    pub(crate) fn build(mut self) -> Result<SuccinctDomainMatcher, RouterError> {
+        let regex_refs: Vec<&str> = self.regex_patterns.iter().map(String::as_str).collect();
+        let regex_sets = compile_regex_set_chunks(&regex_refs)?
+            .into_iter()
+            .map(|(set, _)| set)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        drop(self.regex_patterns);
+        drop(self.suffix_buf);
+        Ok(SuccinctDomainMatcher {
+            set: self.builder.build(),
+            plain_matchers: self.plain_matchers.into_boxed_slice(),
+            regex_sets,
+            count: self.count,
+        })
+    }
+}
+
 /// Succinct-trie backed domain matcher (`NewSuccinctMatcherGroup`).
 #[derive(Debug)]
 pub struct SuccinctDomainMatcher {
@@ -202,43 +254,11 @@ pub struct SuccinctDomainMatcher {
 impl SuccinctDomainMatcher {
     /// Builds a succinct domain matcher from protobuf [`Domain`] entries.
     pub fn from_domains(domains: &[Domain]) -> Result<Self, RouterError> {
-        let mut builder = DomainSetBuilder::new();
-        let mut plain_matchers = Vec::new();
-        let mut regex_patterns = Vec::new();
-        let mut suffix_buf = String::new();
-
+        let mut acc = SuccinctDomainMatcherBuilder::default();
         for d in domains {
-            match d.domain_type()? {
-                DomainType::Plain => {
-                    plain_matchers.push(d.value.as_str().into());
-                }
-                DomainType::Regex => {
-                    regex_patterns.push(d.value.as_str());
-                }
-                DomainType::Domain => {
-                    suffix_buf.clear();
-                    suffix_buf.push_str("+.");
-                    suffix_buf.push_str(&d.value);
-                    builder.insert(&suffix_buf)?;
-                }
-                DomainType::Full => {
-                    builder.insert(&d.value)?;
-                }
-            }
+            acc.push(d.domain_type()?, &d.value)?;
         }
-
-        let regex_sets = compile_regex_set_chunks(&regex_patterns)?
-            .into_iter()
-            .map(|(set, _)| set)
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-
-        Ok(Self {
-            set: builder.build(),
-            plain_matchers: plain_matchers.into_boxed_slice(),
-            regex_sets,
-            count: domains.len(),
-        })
+        acc.build()
     }
 }
 
@@ -264,6 +284,38 @@ impl DomainMatcher for SuccinctDomainMatcher {
     }
 }
 
+/// Streaming builder for [`MphDomainMatcher`] without materializing `Vec<Domain>`.
+#[derive(Default)]
+pub(crate) struct MphDomainMatcherBuilder {
+    group: MatcherGroup,
+    regex_patterns: Vec<String>,
+    count: usize,
+}
+
+impl MphDomainMatcherBuilder {
+    pub(crate) fn push(&mut self, domain_type: DomainType, value: &str) -> Result<(), RouterError> {
+        match domain_type.to_matcher_type() {
+            MatcherType::Regex => self.regex_patterns.push(value.to_owned()),
+            mtype => {
+                self.group.add_pattern(value, mtype)?;
+            }
+        }
+        self.count += 1;
+        Ok(())
+    }
+
+    pub(crate) fn build(mut self) -> Result<MphDomainMatcher, RouterError> {
+        if !self.regex_patterns.is_empty() {
+            let regex_refs: Vec<&str> = self.regex_patterns.iter().map(String::as_str).collect();
+            self.group.add_regex_patterns(&regex_refs)?;
+        }
+        Ok(MphDomainMatcher {
+            group: self.group,
+            count: self.count,
+        })
+    }
+}
+
 /// Hash-indexed matcher group (`NewMphMatcherGroup`).
 #[derive(Debug)]
 pub struct MphDomainMatcher {
@@ -274,23 +326,11 @@ pub struct MphDomainMatcher {
 impl MphDomainMatcher {
     /// Builds an indexed domain matcher group from protobuf [`Domain`] entries.
     pub fn from_domains(domains: &[Domain]) -> Result<Self, RouterError> {
-        let mut group = MatcherGroup::new();
-        let mut regex_patterns = Vec::new();
+        let mut acc = MphDomainMatcherBuilder::default();
         for d in domains {
-            match d.domain_type()?.to_matcher_type() {
-                MatcherType::Regex => regex_patterns.push(d.value.as_str()),
-                mtype => {
-                    group.add_pattern(&d.value, mtype)?;
-                }
-            }
+            acc.push(d.domain_type()?, &d.value)?;
         }
-        if !regex_patterns.is_empty() {
-            group.add_regex_patterns(&regex_patterns)?;
-        }
-        Ok(Self {
-            group,
-            count: domains.len(),
-        })
+        acc.build()
     }
 }
 

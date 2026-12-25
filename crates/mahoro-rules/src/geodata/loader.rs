@@ -10,10 +10,14 @@ use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use prost::Message;
+use prost::encoding::{
+    DecodeContext, WireType, check_wire_type, decode_key, decode_varint, skip_field,
+};
 
 use crate::geodata::router::{
-    Cidr, Domain, DomainMatcher, GeoIp, GeoIpList, GeoIpMatcher, GeoSite, GeoSiteList, IpMatcher,
-    MphDomainMatcher, NotDomainMatcher, NotIpMatcher, RouterError, SuccinctDomainMatcher,
+    Cidr, Domain, DomainMatcher, DomainType, GeoIp, GeoIpList, GeoIpMatcher, GeoSite, GeoSiteList,
+    IpMatcher, MphDomainMatcher, MphDomainMatcherBuilder, NotDomainMatcher, NotIpMatcher,
+    RouterError, SuccinctDomainMatcher, SuccinctDomainMatcherBuilder,
 };
 
 #[cfg(feature = "embed")]
@@ -290,14 +294,21 @@ pub fn build_geosite_matcher_from_bytes(
     loader: LoaderKind,
     matcher_kind: SiteMatcherKind,
 ) -> Result<Box<dyn DomainMatcher>, GeodataError> {
-    build_geosite_matcher(query, matcher_kind, |list_name| match loader {
-        LoaderKind::Standard => load_site_standard(geosite_bytes, list_name),
+    let (negated, list_name, attrs) = parse_geosite_query(query)?;
+    match loader {
+        LoaderKind::Standard => {
+            let mut domains = load_site_standard(geosite_bytes, &list_name)?;
+            if !attrs.is_empty() {
+                domains.retain(|d| attrs.matches(d));
+            }
+            finish_geosite_domains(&domains, matcher_kind, negated)
+        }
         LoaderKind::MemConservative => {
             let mut cursor = Cursor::new(geosite_bytes);
-            let raw = emit_entry_bytes(&mut cursor, list_name)?;
-            Ok(GeoSite::decode(raw.as_slice())?.domain)
+            let raw = emit_entry_bytes(&mut cursor, &list_name)?;
+            build_geosite_matcher_streaming(raw, &attrs, matcher_kind, negated)
         }
-    })
+    }
 }
 
 /// Loads and compiles a GeoSite list using the configured file loader.
@@ -307,16 +318,24 @@ pub fn build_geosite_matcher_from_path(
     loader: LoaderKind,
     matcher_kind: SiteMatcherKind,
 ) -> Result<Box<dyn DomainMatcher>, GeodataError> {
-    build_geosite_matcher(query, matcher_kind, |list_name| {
-        load_site_from_path(path, list_name, loader)
-    })
+    let (negated, list_name, attrs) = parse_geosite_query(query)?;
+    match loader {
+        LoaderKind::Standard => {
+            let mut domains = load_site_from_path(path, &list_name, LoaderKind::Standard)?;
+            if !attrs.is_empty() {
+                domains.retain(|d| attrs.matches(d));
+            }
+            finish_geosite_domains(&domains, matcher_kind, negated)
+        }
+        LoaderKind::MemConservative => {
+            let mut file = File::open(path)?;
+            let raw = emit_entry_bytes(&mut file, &list_name)?;
+            build_geosite_matcher_streaming(raw, &attrs, matcher_kind, negated)
+        }
+    }
 }
 
-fn build_geosite_matcher(
-    query: &str,
-    matcher_kind: SiteMatcherKind,
-    load: impl FnOnce(&str) -> Result<Vec<Domain>, GeodataError>,
-) -> Result<Box<dyn DomainMatcher>, GeodataError> {
+fn parse_geosite_query(query: &str) -> Result<(bool, String, AttributeList), GeodataError> {
     if query.is_empty() {
         return Err(GeodataError::EmptyCode);
     }
@@ -335,16 +354,17 @@ fn build_geosite_matcher(
         return Err(GeodataError::EmptyCode);
     }
     let attrs = AttributeList::parse(parts);
+    Ok((negated, list_name.to_owned(), attrs))
+}
 
-    let mut domains = load(list_name)?;
-
-    if !attrs.is_empty() {
-        domains.retain(|d| attrs.matches(d));
-    }
-
+fn finish_geosite_domains(
+    domains: &[Domain],
+    matcher_kind: SiteMatcherKind,
+    negated: bool,
+) -> Result<Box<dyn DomainMatcher>, GeodataError> {
     match matcher_kind {
         SiteMatcherKind::Succinct => {
-            let m = SuccinctDomainMatcher::from_domains(&domains)?;
+            let m = SuccinctDomainMatcher::from_domains(domains)?;
             if negated {
                 Ok(Box::new(NotDomainMatcher(m)))
             } else {
@@ -352,7 +372,7 @@ fn build_geosite_matcher(
             }
         }
         SiteMatcherKind::Mph => {
-            let m = MphDomainMatcher::from_domains(&domains)?;
+            let m = MphDomainMatcher::from_domains(domains)?;
             if negated {
                 Ok(Box::new(NotDomainMatcher(m)))
             } else {
@@ -360,6 +380,111 @@ fn build_geosite_matcher(
             }
         }
     }
+}
+
+/// Streams protobuf `Domain` records directly from `raw` into the target matcher builder,
+/// dropping `raw` before BFS/regex compilation so raw wire bytes and build buffers never coexist.
+fn build_geosite_matcher_streaming(
+    raw: Vec<u8>,
+    attrs: &AttributeList,
+    matcher_kind: SiteMatcherKind,
+    negated: bool,
+) -> Result<Box<dyn DomainMatcher>, GeodataError> {
+    match matcher_kind {
+        SiteMatcherKind::Succinct => {
+            let mut acc = SuccinctDomainMatcherBuilder::default();
+            visit_geosite_entry_domains(&raw, attrs, |kind, value| acc.push(kind, value))?;
+            drop(raw);
+            let m = acc.build()?;
+            if negated {
+                Ok(Box::new(NotDomainMatcher(m)))
+            } else {
+                Ok(Box::new(m))
+            }
+        }
+        SiteMatcherKind::Mph => {
+            let mut acc = MphDomainMatcherBuilder::default();
+            visit_geosite_entry_domains(&raw, attrs, |kind, value| acc.push(kind, value))?;
+            drop(raw);
+            let m = acc.build()?;
+            if negated {
+                Ok(Box::new(NotDomainMatcher(m)))
+            } else {
+                Ok(Box::new(m))
+            }
+        }
+    }
+}
+
+fn proto_delimited<'a>(bytes: &mut &'a [u8], wire: WireType) -> Result<&'a [u8], GeodataError> {
+    check_wire_type(WireType::LengthDelimited, wire)?;
+    let len = prost::decode_length_delimiter(&mut *bytes)?;
+    bytes
+        .split_off(..len)
+        .ok_or(GeodataError::InvalidFile("truncated geodata field"))
+}
+
+fn visit_geosite_entry_domains(
+    mut entry: &[u8],
+    attrs: &AttributeList,
+    mut visit: impl FnMut(DomainType, &str) -> Result<(), RouterError>,
+) -> Result<(), GeodataError> {
+    let mut matched_attrs = vec![false; attrs.attrs.len()];
+    while !entry.is_empty() {
+        let (tag, wire) = decode_key(&mut entry)?;
+        match tag {
+            2 => {
+                let mut domain = proto_delimited(&mut entry, wire)?;
+                let mut kind: i32 = 0;
+                let mut value: &str = "";
+                if !matched_attrs.is_empty() {
+                    matched_attrs.fill(false);
+                }
+                while !domain.is_empty() {
+                    let (dtag, dwire) = decode_key(&mut domain)?;
+                    match dtag {
+                        1 => {
+                            check_wire_type(WireType::Varint, dwire)?;
+                            kind = decode_varint(&mut domain)? as i32;
+                        }
+                        2 => {
+                            let raw_value = proto_delimited(&mut domain, dwire)?;
+                            value = std::str::from_utf8(raw_value)
+                                .map_err(|_| GeodataError::InvalidFile("invalid geodata UTF-8"))?;
+                        }
+                        3 if !matched_attrs.is_empty() => {
+                            let mut attr = proto_delimited(&mut domain, dwire)?;
+                            while !attr.is_empty() {
+                                let (atag, awire) = decode_key(&mut attr)?;
+                                if atag == 1 {
+                                    let raw_key = proto_delimited(&mut attr, awire)?;
+                                    let key = std::str::from_utf8(raw_key).map_err(|_| {
+                                        GeodataError::InvalidFile("invalid geodata UTF-8")
+                                    })?;
+                                    for (slot, needle) in matched_attrs.iter_mut().zip(&attrs.attrs)
+                                    {
+                                        if key.eq_ignore_ascii_case(needle) {
+                                            *slot = true;
+                                        }
+                                    }
+                                } else {
+                                    skip_field(awire, atag, &mut attr, DecodeContext::default())?;
+                                }
+                            }
+                        }
+                        _ => skip_field(dwire, dtag, &mut domain, DecodeContext::default())?,
+                    }
+                }
+                if matched_attrs.iter().all(|&hit| hit) {
+                    let domain_type = DomainType::try_from(kind)
+                        .map_err(|_| RouterError::UnsupportedDomainType(kind))?;
+                    visit(domain_type, value)?;
+                }
+            }
+            _ => skip_field(wire, tag, &mut entry, DecodeContext::default())?,
+        }
+    }
+    Ok(())
 }
 
 /// Loads an [`IpMatcher`] from `geoip.dat` bytes, honoring `!` negation
@@ -551,6 +676,85 @@ mod tests {
             let ip_not_cn = build_geoip_matcher_from_bytes(&gi, "!cn", loader).unwrap();
             assert!(!ip_not_cn.match_ip("114.114.114.114".parse().unwrap()));
             assert!(ip_not_cn.match_ip("8.8.8.8".parse().unwrap()));
+        }
+    }
+
+    #[test]
+    fn streaming_geosite_matches_standard_across_all_types_and_multi_attrs() {
+        let list = GeoSiteList {
+            entry: vec![GeoSite {
+                country_code: "MIXED".to_owned(),
+                domain: vec![
+                    Domain {
+                        r#type: DomainType::Plain as i32,
+                        value: "keyword-hit".to_owned(),
+                        attribute: vec![
+                            DomainAttribute {
+                                key: "cn".to_owned(),
+                                typed_value: Some(TypedValue::BoolValue(true)),
+                            },
+                            DomainAttribute {
+                                key: "ads".to_owned(),
+                                typed_value: Some(TypedValue::IntValue(1)),
+                            },
+                        ],
+                    },
+                    Domain {
+                        r#type: DomainType::Regex as i32,
+                        value: r"^cdn[0-9]+\.stream\.test$".to_owned(),
+                        attribute: vec![DomainAttribute {
+                            key: "cn".to_owned(),
+                            typed_value: None,
+                        }],
+                    },
+                    Domain {
+                        r#type: DomainType::Domain as i32,
+                        value: "suffix.test".to_owned(),
+                        attribute: vec![],
+                    },
+                    Domain {
+                        r#type: DomainType::Full as i32,
+                        value: "exact.test".to_owned(),
+                        attribute: vec![DomainAttribute {
+                            key: "CN".to_owned(),
+                            typed_value: Some(TypedValue::BoolValue(true)),
+                        }],
+                    },
+                ],
+            }],
+        };
+        let bytes = list.encode_to_vec();
+
+        for query in ["mixed", "mixed@cn", "mixed@cn@ads", "!mixed@cn"] {
+            for kind in [SiteMatcherKind::Succinct, SiteMatcherKind::Mph] {
+                let std_m =
+                    build_geosite_matcher_from_bytes(&bytes, query, LoaderKind::Standard, kind)
+                        .unwrap();
+                let memc_m = build_geosite_matcher_from_bytes(
+                    &bytes,
+                    query,
+                    LoaderKind::MemConservative,
+                    kind,
+                )
+                .unwrap();
+                assert_eq!(std_m.count(), memc_m.count(), "{query} {kind:?}");
+                for host in [
+                    "a.keyword-hit.org",
+                    "cdn42.stream.test",
+                    "cdnx.stream.test",
+                    "a.suffix.test",
+                    "suffix.test",
+                    "exact.test",
+                    "sub.exact.test",
+                    "other.org",
+                ] {
+                    assert_eq!(
+                        std_m.apply_domain(host),
+                        memc_m.apply_domain(host),
+                        "{query} {kind:?} {host}"
+                    );
+                }
+            }
         }
     }
 }

@@ -363,7 +363,7 @@ pub struct DomainSet {
     labels: Vec<u8>,
     /// Prefix sum of set bits (`1`s) before each 64-bit word of `label_bitmap`.
     /// Length is `label_bitmap.len() + 1`, with `ranks[0] = 0`.
-    ranks: Vec<usize>,
+    ranks: Vec<u32>,
 }
 
 impl DomainSet {
@@ -561,10 +561,12 @@ impl DomainSet {
 
     fn init_index(&mut self) {
         self.ranks = Vec::with_capacity(self.label_bitmap.len() + 1);
-        let mut acc: usize = 0;
+        let mut acc: u32 = 0;
         self.ranks.push(0);
         for &word in &self.label_bitmap {
-            acc += word.count_ones() as usize;
+            acc = acc
+                .checked_add(word.count_ones())
+                .expect("domain set exceeds u32::MAX nodes");
             self.ranks.push(acc);
         }
     }
@@ -574,7 +576,7 @@ impl DomainSet {
     fn count_zeros(&self, i: usize) -> usize {
         let word_idx = i >> 6;
         let bit_idx = i & 63;
-        let mut ones = self.ranks[word_idx];
+        let mut ones = self.ranks[word_idx] as usize;
         if bit_idx > 0 {
             let mask = (1u64 << bit_idx) - 1;
             ones += (self.label_bitmap[word_idx] & mask).count_ones() as usize;
@@ -586,8 +588,9 @@ impl DomainSet {
     #[inline]
     fn select_ith_one(&self, i: usize) -> usize {
         // Find the word whose cumulative ones strictly exceed `i`.
-        let word_idx = self.ranks.partition_point(|&r| r <= i) - 1;
-        let mut rem = i - self.ranks[word_idx];
+        let target = i as u32;
+        let word_idx = self.ranks.partition_point(|&r| r <= target) - 1;
+        let mut rem = i - self.ranks[word_idx] as usize;
         let mut word = self.label_bitmap[word_idx];
         loop {
             let tz = word.trailing_zeros() as usize;
@@ -612,6 +615,9 @@ fn read_words<R: Read>(reader: &mut R) -> Result<Vec<u64>, DomainError> {
 }
 
 fn check_node_layout(bitmap: &[u64], labels: usize) -> Result<(), DomainError> {
+    if labels >= u32::MAX as usize {
+        return Err(DomainError::InvalidStructure);
+    }
     // Each stored node ends with a set bit. Each unset bit adds one edge and one child.
     let bits = labels
         .checked_mul(2)
