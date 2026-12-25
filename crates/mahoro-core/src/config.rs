@@ -20,8 +20,8 @@ use mahoro_net::listener::TcpListenOptions;
 use mahoro_outbound::adapter::RematchTarget;
 use mahoro_outbound::group::GroupPlan;
 use mahoro_outbound::outbound::{
-    HttpAdapter, parse_proxy_at, validate_easytier, validate_mieru_with_quote, validate_openvpn,
-    validate_ssh, validate_tailscale, validate_trusttunnel, validate_zerotier,
+    HttpAdapter, parse_proxy_at, validate_easytier, validate_mieru_with_quote, validate_naive,
+    validate_openvpn, validate_ssh, validate_tailscale, validate_trusttunnel, validate_zerotier,
 };
 use mahoro_rules::cidr::IpPrefix;
 use mahoro_rules::rule::logic::SubRulesMap;
@@ -1230,6 +1230,16 @@ fn validate_proxies(
                     validate_tailscale(proxy, home).map_err(diagnostic)?;
                 } else if kind.eq_ignore_ascii_case("trusttunnel") {
                     validate_trusttunnel(&decoder).map_err(diagnostic)?;
+                } else if kind.eq_ignore_ascii_case("naive") {
+                    let server = decoder
+                        .get_string_opt("server")
+                        .map_err(|error| diagnostic(error.to_string()))?
+                        .unwrap_or_default();
+                    let port = decoder
+                        .get_i64_opt("port")
+                        .map_err(|error| diagnostic(error.to_string()))?
+                        .unwrap_or_default();
+                    validate_naive(&server, port, &decoder).map_err(diagnostic)?;
                 } else if kind.eq_ignore_ascii_case("mieru") {
                     validate_mieru_with_quote(name, &decoder, quote_diagnostic)
                         .map_err(diagnostic)?;

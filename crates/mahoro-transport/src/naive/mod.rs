@@ -2,6 +2,7 @@
 //!
 //! Ported from `reference/mihomo/listener/naive/`.
 
+pub mod client;
 pub mod padding;
 pub mod quic;
 pub mod server;

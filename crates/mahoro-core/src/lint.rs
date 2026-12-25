@@ -114,6 +114,7 @@ pub struct BuildCapabilities {
     pub controller_ech: bool,
     pub utls_boring: bool,
     pub proto_faketcp: bool,
+    pub proto_naive: bool,
     pub proto_wireguard: bool,
     pub proto_easytier: bool,
     pub proto_masque: bool,
@@ -143,6 +144,7 @@ impl BuildCapabilities {
             controller_ech: mahoro_tls::OPENSSL_ECH_ENABLED,
             utls_boring: mahoro_tls::UTLS_BORING_ENABLED,
             proto_faketcp: mahoro_outbound::FAKETCP_ENABLED,
+            proto_naive: mahoro_outbound::NAIVE_ENABLED,
             proto_wireguard: mahoro_outbound::WIREGUARD_ENABLED,
             proto_easytier: mahoro_outbound::EASYTIER_ENABLED,
             proto_masque: mahoro_outbound::MASQUE_ENABLED,
@@ -158,6 +160,7 @@ impl BuildCapabilities {
     pub fn missing_proxy_feature(&self, kind: &str) -> Option<&'static str> {
         match kind {
             "wireguard" if !self.proto_wireguard => Some("proto-wireguard"),
+            "naive" if !self.proto_naive => Some("proto-naive"),
             "easytier" if !self.proto_easytier => Some("proto-easytier"),
             "masque" if !self.proto_masque => Some("proto-masque"),
             "openvpn" if !self.proto_openvpn => Some("proto-openvpn"),
@@ -182,6 +185,7 @@ impl BuildCapabilities {
             ("controller-ech", self.controller_ech),
             ("utls-boring", self.utls_boring),
             ("proto-faketcp", self.proto_faketcp),
+            ("proto-naive", self.proto_naive),
             ("proto-wireguard", self.proto_wireguard),
             ("proto-easytier", self.proto_easytier),
             ("proto-masque", self.proto_masque),

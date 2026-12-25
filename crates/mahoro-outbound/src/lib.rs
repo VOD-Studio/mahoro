@@ -31,10 +31,16 @@ pub const OPENVPN_ENABLED: bool = cfg!(feature = "proto-openvpn");
 /// Whether this build includes the FakeTCP transport for Hysteria.
 pub const FAKETCP_ENABLED: bool = cfg!(feature = "proto-faketcp");
 
+/// Whether this build includes the NaiveProxy outbound.
+pub const NAIVE_ENABLED: bool = cfg!(feature = "proto-naive");
+
 /// Returns enabled outbound compile-time feature tags (aligned with mihomo build tags).
 #[must_use]
 pub fn feature_tags() -> Vec<&'static str> {
     let mut tags = mahoro_transport::feature_tags();
+    if !NAIVE_ENABLED {
+        tags.push("no_naive");
+    }
     if !cfg!(feature = "proto-easytier") {
         tags.push("no_easytier");
     }

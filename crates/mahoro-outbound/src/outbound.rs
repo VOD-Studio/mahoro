@@ -29,6 +29,8 @@ mod kcptun;
 mod masque;
 mod mekya;
 mod mieru;
+#[cfg(feature = "proto-naive")]
+mod naive;
 #[cfg(feature = "proto-openvpn")]
 mod openvpn;
 mod quic_socket;
@@ -65,7 +67,7 @@ pub use direct::DirectAdapter;
 pub(crate) use direct::DirectStream;
 pub use factory::{
     parse_proxy, parse_proxy_at, parse_proxy_from_provider, validate_easytier, validate_mieru,
-    validate_mieru_with_quote, validate_openvpn, validate_ssh, validate_tailscale,
+    validate_mieru_with_quote, validate_naive, validate_openvpn, validate_ssh, validate_tailscale,
     validate_trusttunnel, validate_zerotier, zerotier_field_errors,
 };
 pub use http::HttpAdapter;

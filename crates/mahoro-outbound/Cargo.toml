@@ -12,7 +12,7 @@ authors.workspace = true
 workspace = true
 
 [features]
-default = ["proto-wireguard", "proto-faketcp", "proto-masque", "proto-openvpn"]
+default = ["proto-wireguard", "proto-faketcp", "proto-masque", "proto-openvpn", "proto-naive"]
 low-memory = ["mahoro-common/low-memory"]
 embed = ["mahoro-net/embed", "mahoro-dns/embed", "dep:serde_json", "tailscale?/network-monitor"]
 proto-wireguard = ["dep:blake2", "dep:boringtun-awg", "dep:chacha20", "dep:gotatun", "dep:hex", "dep:mahoro-tun", "dep:ipnet", "dep:tracing"]
@@ -24,6 +24,7 @@ proto-zerotier = ["dep:async-trait", "dep:getifs", "dep:hex", "dep:mahoro-tun", 
 proto-mieru = []
 proto-sudoku = ["mahoro-transport/proto-sudoku"]
 proto-ssh = ["dep:russh"]
+proto-naive = []
 proto-faketcp = ["mahoro-transport/proto-faketcp"]
 [dependencies]
 anyhow = { version = "1", optional = true }

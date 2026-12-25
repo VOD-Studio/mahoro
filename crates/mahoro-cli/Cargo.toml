@@ -16,7 +16,7 @@ path = "src/main.rs"
 workspace = true
 
 [features]
-default = ["tun-userspace", "mitm", "mitm-script", "proto-faketcp", "proto-wireguard", "proto-easytier", "proto-masque", "proto-openvpn"]
+default = ["tun-userspace", "mitm", "mitm-script", "proto-faketcp", "proto-wireguard", "proto-easytier", "proto-masque", "proto-openvpn", "proto-naive"]
 mitm = ["dep:mahoro-mitm", "mahoro-core/mitm", "mahoro-api/mitm"]
 mitm-script = ["mitm", "mahoro-core/mitm-script", "mahoro-api/mitm-script"]
 tun-userspace = ["mahoro-core/tun-userspace"]
@@ -34,6 +34,7 @@ proto-zerotier = ["mahoro-outbound/proto-zerotier"]
 proto-mieru = ["mahoro-outbound/proto-mieru"]
 proto-sudoku = ["mahoro-outbound/proto-sudoku"]
 proto-ssh = ["mahoro-outbound/proto-ssh"]
+proto-naive = ["mahoro-outbound/proto-naive"]
 
 [dependencies]
 mahoro-tls.workspace = true

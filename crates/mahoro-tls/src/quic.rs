@@ -19,7 +19,8 @@ use rustls_jls::{
 use subtle::ConstantTimeEq;
 
 use crate::ca::{
-    CaError, ClientAuthMode, default_crypto_provider, ephemeral_keypair, parse_pem_keypair,
+    CaError, ClientAuthMode, build_root_store, default_crypto_provider, ephemeral_keypair,
+    parse_pem_keypair,
 };
 use crate::client::{
     EchSource, TlsClientError, TlsClientOptions, custom_certificate_verifier_with_roots,
@@ -228,12 +229,18 @@ pub fn client_config(
     }
     .map_err(|error| CaError::Tls(error.to_string()))?;
 
-    let roots = || client_trust_roots(&options.custom_ca_pems);
+    let roots = || -> Result<rustls::RootCertStore, CaError> {
+        if options.disable_embed_ca {
+            build_root_store(false, &options.custom_ca_pems)
+        } else {
+            Ok(client_trust_roots(&options.custom_ca_pems))
+        }
+    };
     let verifier = custom_certificate_verifier_with_roots(
         options,
         options.certificate_name.as_deref(),
         default_crypto_provider(),
-        || Ok(roots()),
+        roots,
     )?;
     let builder = if let Some(certificates) = verifier {
         builder
@@ -244,7 +251,7 @@ pub fn client_config(
             }))
     } else {
         builder.with_root_certificates(RootCertStore {
-            roots: roots().roots,
+            roots: roots()?.roots,
         })
     };
     let mut tls = match (&options.client_cert_pem, &options.client_key_pem) {
