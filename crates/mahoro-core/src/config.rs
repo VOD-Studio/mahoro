@@ -82,7 +82,7 @@ pub use named_proxy::{
 };
 pub use named_realm::NamedRealm;
 pub use named_shadowquic::NamedShadowQuic;
-pub use named_sudoku::{NamedSudoku, SudokuServerTransport};
+pub use named_sudoku::{NamedSudoku, SudokuServerTransport, SudokuV2Config, SudokuV2UdpMode};
 pub use named_tuic::{NamedTuic, build_server_options as tuic_server_options};
 pub use named_tun::NamedTunConfig;
 pub use named_tunnel::{

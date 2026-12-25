@@ -9,11 +9,13 @@ use std::time::Duration;
 use mahoro_common::metadata::Metadata;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_dns::resolver::IpFamily;
+use mahoro_net::datagram_queue::wildcard_addr;
 use mahoro_net::interfaces::scoped_socket_address;
 use mahoro_tls::{
     ca::{global_trust_roots, system_trust_roots},
-    client::TlsClient,
+    client::{TlsClient, TlsClientOptions},
 };
+use mahoro_transport::hysteria::PATH_MTU_DISCOVERY_AVAILABLE;
 use mahoro_transport::socks5::SocksAddr;
 use mahoro_transport::sudoku::{
     httpmask,
@@ -31,8 +33,13 @@ use mahoro_transport::sudoku::{
     multiplex,
     raw::{self, ClientStream, EarlyClient},
     session::{SessionRequest, encode_address},
-    uot,
+    tsudoku, uot,
 };
+use mahoro_transport::trusttunnel::quic::{client_endpoint_config, client_transport_config};
+use mahoro_transport::xhttp::QuicDialed;
+use quinn_jls::ClientConfig;
+use quinn_jls::crypto::rustls::{QuicClientConfig, mihomo_quic_provider};
+use quinn_jls::rustls::client::Resumption;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
@@ -42,14 +49,47 @@ use crate::adapter::{
     resolve_udp_target, with_remote_ip,
 };
 
-use super::resolve_proxy_addrs;
+use super::{quic_socket, resolve_proxy_addrs, resolve_proxy_peer};
 
 pub(super) struct SudokuAdapter {
     name: String,
-    endpoint: Arc<Endpoint>,
-    multiplex: Option<Mutex<Option<CachedRoute>>>,
-    split_pool: Option<Mutex<Option<CachedSplitClient>>>,
+    mode: SudokuMode,
     delays: DelayStore,
+}
+
+enum SudokuMode {
+    V1 {
+        endpoint: Arc<Endpoint>,
+        multiplex: Option<Mutex<Option<CachedRoute>>>,
+        split_pool: Option<Mutex<Option<CachedSplitClient>>>,
+    },
+    V2(Arc<SudokuV2Outbound>),
+}
+
+struct SudokuV2Outbound {
+    host: String,
+    port: u16,
+    interface: Option<String>,
+    routing_mark: Option<u32>,
+    ip_preference: DirectIpPreference,
+    client: Arc<tsudoku::Client>,
+    httpht: Option<V2HttphtConfig>,
+    cached_httpht: Mutex<Option<CachedV2Httpht>>,
+    tcp_quic: bool,
+    udp_quic: bool,
+}
+
+struct V2HttphtConfig {
+    url: String,
+    tls: bool,
+    server_name: String,
+    server_key: String,
+    h3: bool,
+}
+
+struct CachedV2Httpht {
+    context: PooledDialContext,
+    dialer: Arc<tsudoku::httpht::Dialer>,
 }
 
 struct Endpoint {
@@ -93,6 +133,9 @@ impl SudokuAdapter {
         let key = text("key")?
             .filter(|key| !key.is_empty())
             .ok_or("key is required")?;
+        if let Some(server_key) = text("server-key")?.filter(|value| !value.is_empty()) {
+            return Self::from_v2_config(name, host, port, key, server_key, fields);
+        }
         if text("udp-mode")?.is_some_and(|mode| !mode.is_empty())
             || integer("conns")?.unwrap_or_default() != 0
         {
@@ -206,11 +249,149 @@ impl SudokuAdapter {
         .then(Mutex::default);
         Ok(Self {
             name,
-            endpoint: Arc::new(Endpoint {
+            mode: SudokuMode::V1 {
+                endpoint: Arc::new(Endpoint {
+                    host,
+                    port,
+                    config,
+                    mask,
+                    interface: text("interface-name")?.filter(|name| !name.is_empty()),
+                    routing_mark: integer("routing-mark")?
+                        .map(|mark| mark as u32)
+                        .filter(|mark| *mark != 0),
+                    ip_preference: DirectIpPreference::from_config(
+                        &text("ip-version")?.unwrap_or_default(),
+                    ),
+                }),
+                multiplex: (mux == "on").then(Mutex::default),
+                split_pool,
+            },
+            delays: DelayStore::new(),
+        })
+    }
+
+    fn from_v2_config(
+        name: String,
+        host: String,
+        port: u16,
+        key: String,
+        server_key: String,
+        fields: &StructureDecoder<'_>,
+    ) -> Result<Self, String> {
+        let text = |key| {
+            fields
+                .get_string_opt(key)
+                .map_err(|error| error.to_string())
+        };
+        let integer = |key| fields.get_i64_opt(key).map_err(|error| error.to_string());
+        let padding_rate = fields
+            .get_f64_opt("padding-rate")
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        if !(0.0..=1.0).contains(&padding_rate) {
+            return Err(format!("padding-rate {padding_rate} is outside [0, 1]"));
+        }
+        let udp_mode_raw = text("udp-mode")?.unwrap_or_default();
+        let udp_mode = match udp_mode_raw.as_str() {
+            "" => "on",
+            "on" | "off" | "force" => udp_mode_raw.as_str(),
+            other => return Err(format!(r#"udp-mode: {other:?}: "on", "off" or "force""#)),
+        };
+        let mut hs = tsudoku::session::Client::new(&server_key, &key, padding_rate)
+            .map_err(|error| format!("server-key or key: {error}"))?;
+        let table_type = text("table-type")?.unwrap_or_default();
+        match table_type.trim().to_ascii_lowercase().as_str() {
+            "" | "ascii" | "prefer_ascii" => {}
+            "entropy" | "prefer_entropy" => {
+                hs = hs.with_layout(tsudoku::Layout::LowEntropy);
+            }
+            _ => {
+                return Err(format!(
+                    "table-type {table_type:?}: sudoku v2 takes prefer_ascii or prefer_entropy"
+                ));
+            }
+        }
+        let conns = integer("conns")?.unwrap_or_default();
+        let conns = if conns <= 0 { 2 } else { conns as usize };
+        let addr = format!("{}:{port}", authority_host(&host));
+
+        let mut httpht = None;
+        match fields.get("httpmask") {
+            Some(DynValue::Map(mapping)) => {
+                let nested = StructureDecoder::new_proxy_or_inbound(mapping);
+                let disable = nested
+                    .get_bool_opt("disable")
+                    .map_err(|error| error.to_string())?
+                    .unwrap_or(false);
+                if !disable {
+                    let n_text = |key| {
+                        nested
+                            .get_string_opt(key)
+                            .map_err(|error| error.to_string())
+                    };
+                    let mode = n_text("mode")?.unwrap_or_default();
+                    let path_root = n_text("path-root")?.unwrap_or_default();
+                    let mux = n_text("multiplex")?.unwrap_or_default();
+                    if !mode.is_empty() || !path_root.is_empty() || !mux.is_empty() {
+                        return Err(
+                            "httpmask: mode, path-root and multiplex are for sudoku version 1"
+                                .to_owned(),
+                        );
+                    }
+                    let mask_host = n_text("host")?.unwrap_or_default();
+                    if mask_host.contains('/') {
+                        return Err(format!(
+                            "httpmask: host {mask_host:?} is not a domain or domain:port"
+                        ));
+                    }
+                    let tls = nested
+                        .get_bool_opt("tls")
+                        .map_err(|error| error.to_string())?
+                        .unwrap_or(false);
+                    if udp_mode == "force" && !tls {
+                        return Err(
+                            "httpmask: udp-mode force takes HTTP/3, which needs tls".to_owned()
+                        );
+                    }
+                    let scheme = if tls { "https" } else { "http" };
+                    let authority = if mask_host.is_empty() {
+                        addr.clone()
+                    } else {
+                        mask_host
+                    };
+                    let url_str = format!("{scheme}://{authority}/");
+                    let raw_host = split_host_port(&authority)
+                        .map(|(h, _)| h)
+                        .unwrap_or(&authority);
+                    let server_name = raw_host
+                        .strip_prefix('[')
+                        .and_then(|h| h.strip_suffix(']'))
+                        .unwrap_or(raw_host)
+                        .to_owned();
+                    httpht = Some(V2HttphtConfig {
+                        url: url_str,
+                        tls,
+                        server_name,
+                        server_key,
+                        h3: udp_mode == "force",
+                    });
+                }
+            }
+            None | Some(DynValue::Null) => {}
+            Some(_) => return Err("httpmask must be a mapping".to_owned()),
+        }
+
+        let (tcp_quic, udp_quic) = if httpht.is_some() {
+            (false, false)
+        } else {
+            (udp_mode == "force", udp_mode != "off")
+        };
+
+        Ok(Self {
+            name,
+            mode: SudokuMode::V2(Arc::new(SudokuV2Outbound {
                 host,
                 port,
-                config,
-                mask,
                 interface: text("interface-name")?.filter(|name| !name.is_empty()),
                 routing_mark: integer("routing-mark")?
                     .map(|mark| mark as u32)
@@ -218,15 +399,18 @@ impl SudokuAdapter {
                 ip_preference: DirectIpPreference::from_config(
                     &text("ip-version")?.unwrap_or_default(),
                 ),
-            }),
-            multiplex: (mux == "on").then(Mutex::default),
-            split_pool,
+                client: Arc::new(tsudoku::Client::new(hs, conns)),
+                httpht,
+                cached_httpht: Mutex::default(),
+                tcp_quic,
+                udp_quic,
+            })),
             delays: DelayStore::new(),
         })
     }
 
     fn mux_route(
-        &self,
+        endpoint: &Arc<Endpoint>,
         cached: &Mutex<Option<CachedRoute>>,
         context: &DialContext,
     ) -> Arc<MuxRoute> {
@@ -240,7 +424,7 @@ impl SudokuAdapter {
             return cached.route.clone();
         }
         let route = Arc::new(MuxRoute {
-            endpoint: self.endpoint.clone(),
+            endpoint: endpoint.clone(),
             context: PooledDialContext::new(context),
             live: AsyncMutex::default(),
         });
@@ -252,7 +436,7 @@ impl SudokuAdapter {
     }
 
     async fn open_mux(
-        &self,
+        endpoint: &Arc<Endpoint>,
         cache: &Mutex<Option<CachedRoute>>,
         context: &DialContext,
         target: &SocksAddr,
@@ -260,7 +444,7 @@ impl SudokuAdapter {
         let mut address = Vec::new();
         encode_address(target, &mut address)?;
         let address = bytes::Bytes::from(address);
-        let route = self.mux_route(cache, context);
+        let route = Self::mux_route(endpoint, cache, context);
         let (session, peer) = route.session(context).await?;
         let (stream, peer) = match session.open(address.clone()).await {
             Ok(stream) => (stream, peer),
@@ -981,17 +1165,23 @@ impl ProxyAdapter for SudokuAdapter {
         Box::pin(async move {
             validate_destination(metadata)?;
             let target = SocksAddr::parse_host_port(&metadata.host_or_ip(), metadata.dst_port);
-            if let Some(cache) = &self.multiplex {
-                return self.open_mux(cache, context, &target).await;
+            match &self.mode {
+                SudokuMode::V1 {
+                    endpoint,
+                    multiplex,
+                    split_pool,
+                } => {
+                    if let Some(cache) = multiplex {
+                        return Self::open_mux(endpoint, cache, context, &target).await;
+                    }
+                    let Connected {
+                        mut stream, peer, ..
+                    } = endpoint.connect(context, split_pool.as_ref()).await?;
+                    SessionRequest::Tcp(target).write(&mut stream).await?;
+                    Ok(with_remote_ip(Box::new(stream), peer))
+                }
+                SudokuMode::V2(v2) => v2.dial_tcp(&target, context).await,
             }
-            let Connected {
-                mut stream, peer, ..
-            } = self
-                .endpoint
-                .connect(context, self.split_pool.as_ref())
-                .await?;
-            SessionRequest::Tcp(target).write(&mut stream).await?;
-            Ok(with_remote_ip(Box::new(stream), peer))
         })
     }
 
@@ -1003,19 +1193,36 @@ impl ProxyAdapter for SudokuAdapter {
         Box::pin(async move {
             validate_destination(metadata)?;
             let destination = resolve_udp_target(&context.resolver, metadata).await?;
-            let Connected { mut stream, .. } = self
-                .endpoint
-                .connect(context, self.split_pool.as_ref())
-                .await?;
-            SessionRequest::UdpOverTcp.write(&mut stream).await?;
-            Ok(TrackedDatagram {
-                socket: Box::new(uot::Client::new(stream)),
-                destination,
-                direct_ip_preference: None,
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                remote_destination: self.endpoint.host.clone(),
-            })
+            match &self.mode {
+                SudokuMode::V1 {
+                    endpoint,
+                    split_pool,
+                    ..
+                } => {
+                    let Connected { mut stream, .. } =
+                        endpoint.connect(context, split_pool.as_ref()).await?;
+                    SessionRequest::UdpOverTcp.write(&mut stream).await?;
+                    Ok(TrackedDatagram {
+                        socket: Box::new(uot::Client::new(stream)),
+                        destination,
+                        direct_ip_preference: None,
+                        chain: crate::adapter::display_chain(self.name()),
+                        provider_chain: crate::adapter::provider_chain(self.provider_name()),
+                        remote_destination: endpoint.host.clone(),
+                    })
+                }
+                SudokuMode::V2(v2) => {
+                    let dgrams = v2.listen_datagrams(context).await?;
+                    Ok(TrackedDatagram {
+                        socket: Box::new(V2DatagramSocket(dgrams)),
+                        destination,
+                        direct_ip_preference: None,
+                        chain: crate::adapter::display_chain(self.name()),
+                        provider_chain: crate::adapter::provider_chain(self.provider_name()),
+                        remote_destination: v2.host.clone(),
+                    })
+                }
+            }
         })
     }
 
@@ -1029,6 +1236,272 @@ impl ProxyAdapter for SudokuAdapter {
 
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)
+    }
+}
+
+impl SudokuV2Outbound {
+    async fn dial_raw_tcp(&self, context: &DialContext) -> io::Result<BoxedStream> {
+        if let Some(upstream) = context.dial_via_proxy(&self.host, self.port).await? {
+            return Ok(upstream);
+        }
+        let targets = if let Some(address) = scoped_socket_address(&self.host, self.port) {
+            if self
+                .ip_preference
+                .only()
+                .is_some_and(|family| (family == IpFamily::V4) != address.is_ipv4())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "scoped address does not match configured IP family",
+                ));
+            }
+            vec![address]
+        } else {
+            resolve_proxy_addrs(
+                &self.host,
+                self.port,
+                self.ip_preference.only(),
+                &context.resolver,
+            )
+            .await?
+        };
+        let mut options = context.dialer.default_options().clone();
+        options.interface_name = self.interface.clone().or(options.interface_name);
+        options.routing_mark = self.routing_mark.or(options.routing_mark);
+        let stream = if let Some(family) = self.ip_preference.preferred() {
+            context
+                .dialer
+                .dial_tcp_preferred(&targets, family == IpFamily::V6, Some(&options))
+                .await?
+        } else {
+            context
+                .dialer
+                .dial_tcp_concurrent(&targets, Some(&options))
+                .await?
+        };
+        context.capture_brutal_socket(&stream);
+        Ok(Box::new(stream))
+    }
+
+    fn stream_dialer(self: &Arc<Self>, context: &DialContext) -> tsudoku::StreamDialFn {
+        if let Some(cfg) = &self.httpht {
+            let dialer = self.get_or_create_httpht(cfg, context);
+            return Arc::new(move || {
+                let dialer = dialer.clone();
+                Box::pin(async move {
+                    Ok(Box::new(dialer.dial()) as Box<dyn mahoro_transport::sing_mux::MuxStream>)
+                })
+            });
+        }
+        let this = self.clone();
+        let pooled = PooledDialContext::new(context);
+        Arc::new(move || {
+            let this = this.clone();
+            let ctx = pooled.context();
+            Box::pin(async move {
+                let stream = this.dial_raw_tcp(&ctx).await?;
+                Ok(Box::new(stream) as Box<dyn mahoro_transport::sing_mux::MuxStream>)
+            })
+        })
+    }
+
+    fn udp_dialer(self: &Arc<Self>, context: &DialContext) -> tsudoku::UdpDialFn {
+        let this = self.clone();
+        let pooled = PooledDialContext::new(context);
+        Arc::new(move || {
+            let this = this.clone();
+            let ctx = pooled.context();
+            Box::pin(async move {
+                let peer =
+                    resolve_proxy_peer(&this.host, this.port, this.ip_preference, &ctx.resolver)
+                        .await?;
+                let mut options = ctx.dialer.default_options().clone();
+                options.interface_name = this.interface.clone().or(options.interface_name);
+                options.routing_mark = this.routing_mark.or(options.routing_mark);
+                let socket = ctx
+                    .dialer
+                    .bind_udp_for(wildcard_addr(peer), peer, Some(&options))?;
+                Ok((socket, peer))
+            })
+        })
+    }
+
+    fn get_or_create_httpht(
+        self: &Arc<Self>,
+        cfg: &V2HttphtConfig,
+        context: &DialContext,
+    ) -> Arc<tsudoku::httpht::Dialer> {
+        let mut slot = self
+            .cached_httpht
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = slot.as_ref().filter(|c| c.context.matches(context)) {
+            return cached.dialer.clone();
+        }
+        let pooled = PooledDialContext::new(context);
+        let dialer = if cfg.h3 {
+            let this = self.clone();
+            let server_name = cfg.server_name.clone();
+            let h3_dial: tsudoku::httpht::H3DialFn = Arc::new(move || {
+                let this = this.clone();
+                let ctx = pooled.context();
+                let server_name = server_name.clone();
+                Box::pin(async move {
+                    let mut dial_options = ctx.dialer.default_options().clone();
+                    dial_options.interface_name =
+                        this.interface.clone().or(dial_options.interface_name);
+                    dial_options.routing_mark = this.routing_mark.or(dial_options.routing_mark);
+                    let mut tls_opts = TlsClientOptions {
+                        alpn: vec!["h3".to_owned()],
+                        ..Default::default()
+                    };
+                    tls_opts
+                        .custom_ca_pems
+                        .extend_from_slice(ctx.custom_trust_certificates());
+                    let mut tls =
+                        mahoro_tls::quic::client_config(&tls_opts, mihomo_quic_provider())
+                            .map_err(io::Error::other)?;
+                    tls.resumption = Resumption::disabled();
+                    let crypto = QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
+                    let mut config = ClientConfig::new(Arc::new(crypto));
+                    config.transport_config(Arc::new(client_transport_config()));
+                    let peer = resolve_proxy_peer(
+                        &this.host,
+                        this.port,
+                        this.ip_preference,
+                        &ctx.resolver,
+                    )
+                    .await?;
+                    let endpoint = quic_socket::open_endpoint_config(
+                        &ctx,
+                        peer,
+                        &dial_options,
+                        None,
+                        client_endpoint_config(),
+                        PATH_MTU_DISCOVERY_AVAILABLE,
+                    )
+                    .await?;
+                    let connection = endpoint
+                        .connect_with(config, peer, &server_name)
+                        .map_err(io::Error::other)?
+                        .await
+                        .map_err(io::Error::other)?;
+                    Ok(QuicDialed {
+                        connection,
+                        endpoint,
+                        peer: Some(peer.ip().to_canonical()),
+                    })
+                })
+            });
+            Arc::new(tsudoku::httpht::Dialer::new_h3(
+                &cfg.url,
+                &cfg.server_key,
+                h3_dial,
+            ))
+        } else {
+            let this = self.clone();
+            let use_tls = cfg.tls;
+            let server_name = cfg.server_name.clone();
+            let http_dial: tsudoku::httpht::HttpDialFn = Arc::new(move || {
+                let this = this.clone();
+                let ctx = pooled.context();
+                let server_name = server_name.clone();
+                Box::pin(async move {
+                    let stream = this.dial_raw_tcp(&ctx).await?;
+                    if use_tls {
+                        let roots = global_trust_roots(ctx.custom_trust_certificates());
+                        let tls = TlsClient::new_httpmask(roots, true).map_err(io::Error::other)?;
+                        let (wrapped, h2) = split_connect_tls(&tls, stream, &server_name).await?;
+                        Ok((
+                            Box::new(wrapped) as Box<dyn mahoro_transport::sing_mux::MuxStream>,
+                            h2,
+                        ))
+                    } else {
+                        Ok((
+                            Box::new(stream) as Box<dyn mahoro_transport::sing_mux::MuxStream>,
+                            false,
+                        ))
+                    }
+                })
+            });
+            Arc::new(tsudoku::httpht::Dialer::new_http(
+                &cfg.url,
+                &cfg.server_key,
+                http_dial,
+            ))
+        };
+        *slot = Some(CachedV2Httpht {
+            context: PooledDialContext::new(context),
+            dialer: dialer.clone(),
+        });
+        dialer
+    }
+
+    async fn dial_tcp(
+        self: &Arc<Self>,
+        target: &SocksAddr,
+        context: &DialContext,
+    ) -> io::Result<BoxedStream> {
+        if self.tcp_quic {
+            let udp = self.udp_dialer(context);
+            let stream = self.client.dial_quic_tcp(target, &udp).await?;
+            Ok(Box::new(stream))
+        } else {
+            let dial = self.stream_dialer(context);
+            let stream = self.client.dial_tcp(target, &dial).await?;
+            Ok(Box::new(stream))
+        }
+    }
+
+    async fn listen_datagrams(
+        self: &Arc<Self>,
+        context: &DialContext,
+    ) -> io::Result<tsudoku::Datagrams> {
+        if self.udp_quic {
+            let udp = self.udp_dialer(context);
+            self.client.listen_quic_udp(&udp).await
+        } else {
+            let dial = self.stream_dialer(context);
+            self.client.listen_udp(&dial).await
+        }
+    }
+}
+
+struct V2DatagramSocket(tsudoku::Datagrams);
+
+impl DatagramSocket for V2DatagramSocket {
+    fn send_to<'a>(
+        &'a self,
+        payload: &'a [u8],
+        target: SocketAddr,
+    ) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(async move {
+            let addr = SocksAddr::from_socket_addr(target);
+            if let Some(wire) = tsudoku::encode_datagram(&addr, payload) {
+                self.0.write_datagram(&wire)?;
+            }
+            Ok(payload.len())
+        })
+    }
+
+    fn recv_from<'a>(
+        &'a self,
+        buffer: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, SocketAddr)>> {
+        Box::pin(async move {
+            loop {
+                let msg = self.0.read_datagram().await?;
+                let Some((addr, payload)) = tsudoku::decode_datagram(&msg) else {
+                    continue;
+                };
+                let Some(sock) = addr.to_socket_addr() else {
+                    continue;
+                };
+                let n = payload.len().min(buffer.len());
+                buffer[..n].copy_from_slice(&payload[..n]);
+                return Ok((n, sock));
+            }
+        })
     }
 }
 
@@ -1149,5 +1622,78 @@ mod authority_tests {
             "127.0.0.1:7440"
         );
         assert!(scoped_socket_address("example.com%42", 7440).is_none());
+    }
+
+    #[test]
+    fn sudoku_v2_outbound_validates_options() {
+        let (_srv_priv, srv_pub) = tsudoku::session::generate_key().unwrap();
+        let (usr_priv, _) = tsudoku::session::generate_key().unwrap();
+
+        let make = |extra: Vec<(&str, DynValue)>| {
+            let mut map = indexmap::IndexMap::new();
+            map.insert(
+                "server".to_owned(),
+                DynValue::String("127.0.0.1".to_owned()),
+            );
+            map.insert("port".to_owned(), DynValue::Int(8443));
+            map.insert("key".to_owned(), DynValue::String(usr_priv.clone()));
+            map.insert("server-key".to_owned(), DynValue::String(srv_pub.clone()));
+            for (k, v) in extra {
+                map.insert(k.to_owned(), v);
+            }
+            let dec = StructureDecoder::new_proxy_or_inbound(&map);
+            SudokuAdapter::from_config("v2".to_owned(), &dec)
+        };
+
+        assert!(make(vec![]).is_ok());
+        assert!(
+            make(vec![(
+                "table-type",
+                DynValue::String("prefer_entropy".to_owned())
+            )])
+            .is_ok()
+        );
+        assert!(make(vec![("udp-mode", DynValue::String("force".to_owned()))]).is_ok());
+        assert!(make(vec![("udp-mode", DynValue::String("off".to_owned()))]).is_ok());
+        assert!(make(vec![("padding-rate", DynValue::Float(1.5))]).is_err());
+        assert!(make(vec![("udp-mode", DynValue::String("bad".to_owned()))]).is_err());
+        assert!(
+            make(vec![(
+                "table-type",
+                DynValue::String("up_ascii_down_entropy".to_owned())
+            )])
+            .is_err()
+        );
+
+        let mut hm_force_no_tls = indexmap::IndexMap::new();
+        hm_force_no_tls.insert(
+            "host".to_owned(),
+            DynValue::String("example.com".to_owned()),
+        );
+        assert!(
+            make(vec![
+                ("udp-mode", DynValue::String("force".to_owned())),
+                ("httpmask", DynValue::Map(hm_force_no_tls)),
+            ])
+            .is_err()
+        );
+
+        let mut hm_v1_mode = indexmap::IndexMap::new();
+        hm_v1_mode.insert("mode".to_owned(), DynValue::String("ws".to_owned()));
+        assert!(make(vec![("httpmask", DynValue::Map(hm_v1_mode))]).is_err());
+
+        let mut hm_valid = indexmap::IndexMap::new();
+        hm_valid.insert(
+            "host".to_owned(),
+            DynValue::String("example.com".to_owned()),
+        );
+        hm_valid.insert("tls".to_owned(), DynValue::Bool(true));
+        assert!(
+            make(vec![
+                ("udp-mode", DynValue::String("force".to_owned())),
+                ("httpmask", DynValue::Map(hm_valid)),
+            ])
+            .is_ok()
+        );
     }
 }

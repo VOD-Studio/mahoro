@@ -24,7 +24,7 @@ use crate::shadow_tls::{relay_shadow_tls_v1, relay_shadow_tls_v2, relay_shadow_t
 use crate::shadowsocks::ShadowsocksService;
 use crate::snell::SnellService;
 use crate::socks::{SocksUdpSessions, handle_socks_route, handle_socks_tcp_route};
-use crate::sudoku::SudokuService;
+use crate::sudoku::{OwnedProxyRoute as SudokuOwnedRoute, SudokuService};
 use crate::trojan::{
     TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route_current,
 };
@@ -379,7 +379,9 @@ impl Authentication {
             Ok(Self::Mieru(Arc::new(service)))
         } else if let Some(options) = &config.sudoku {
             Ok(Self::Sudoku(Arc::new(SudokuService::new(
-                options, config.mux,
+                options,
+                config.mux,
+                current_tunnel(),
             )?)))
         } else if config.protocol == NamedProxyProtocol::TrustTunnel {
             Ok(Self::TrustTunnel(Arc::new(AuthStore::from_credentials(
@@ -634,6 +636,18 @@ impl ProxyListeners {
                 NamedProxyProtocol::ShadowQuic
                 | NamedProxyProtocol::Hysteria2
                 | NamedProxyProtocol::Tuic => &[ListenerTransport::Udp],
+                NamedProxyProtocol::Sudoku => match active
+                    .config
+                    .sudoku
+                    .as_ref()
+                    .expect("Sudoku options")
+                    .transports()
+                {
+                    (true, true) => &[ListenerTransport::Tcp, ListenerTransport::Udp],
+                    (true, false) => &[ListenerTransport::Tcp],
+                    (false, true) => &[ListenerTransport::Udp],
+                    (false, false) => &[],
+                },
                 NamedProxyProtocol::TrustTunnel => match active
                     .config
                     .trusttunnel
@@ -696,6 +710,7 @@ impl ProxyListeners {
                     && matches!(
                         active.config.protocol,
                         NamedProxyProtocol::Shadowsocks { .. }
+                            | NamedProxyProtocol::Sudoku
                             | NamedProxyProtocol::TrustTunnel
                             | NamedProxyProtocol::Hysteria2
                             | NamedProxyProtocol::Tuic
@@ -747,7 +762,8 @@ impl ProxyListeners {
                     (BoundListener::Tcp(listener), _, None) => {
                         let managed = active.config.tlsmirror.is_some()
                             || active.config.mieru.is_some()
-                            || active.config.trusttunnel.is_some();
+                            || active.config.trusttunnel.is_some()
+                            || active.config.sudoku.as_ref().is_some_and(|s| s.is_v2());
                         let closing = managed.then(|| {
                             let (close, closing) = oneshot::channel();
                             stop = Some(close);
@@ -781,6 +797,28 @@ impl ProxyListeners {
                             active.tls.as_ref().map(|tls| tls.acceptor.clone()),
                             closing,
                         ))
+                    }
+                    (BoundListener::Udp(socket), None, _)
+                        if let Authentication::Sudoku(service) = &auth =>
+                    {
+                        let (close, closing) = oneshot::channel();
+                        stop = Some(close);
+                        let service = service.clone();
+                        let live = live.clone();
+                        let name = base.name.clone();
+                        let owned = SudokuOwnedRoute {
+                            name: base.name.clone(),
+                            proxy: base.proxy.clone(),
+                            rule: base.rule.clone(),
+                        };
+                        crate::listener::start_service(async move {
+                            let tunnel: CurrentTunnel = Arc::new(move || live().tunnel);
+                            if let Err(error) =
+                                service.serve_udp(socket, owned, tunnel, closing).await
+                            {
+                                daemon_error!("Listener {name} receive err: {error}");
+                            }
+                        })
                     }
                     (BoundListener::Udp(socket), None, _)
                         if let Authentication::Mieru(service) = &auth =>
@@ -1224,8 +1262,10 @@ async fn serve(
                             .brutal
                             .map(|_| BrutalSocket::capture(&stream).map(Arc::new));
                         let connection = ProxyConnection::new(peer, local, socket.as_ref());
-                        let current_tunnel = || live().tunnel;
-                        let _ = service.handle_tcp(stream, connection, route(&config), current_tunnel).await;
+                        let current_tunnel = move || live().tunnel;
+                        let _ = service
+                            .handle_tcp(stream, connection, route(&config), current_tunnel)
+                            .await;
                     });
                     continue;
                 }

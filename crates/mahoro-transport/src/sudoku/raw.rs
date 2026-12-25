@@ -406,7 +406,7 @@ pub struct PrefixedIo<IO> {
 }
 
 impl<IO> PrefixedIo<IO> {
-    pub(crate) fn new(io: IO, prefix: Vec<u8>) -> Self {
+    pub fn new(io: IO, prefix: Vec<u8>) -> Self {
         Self {
             io,
             prefix: Bytes::from(prefix),
