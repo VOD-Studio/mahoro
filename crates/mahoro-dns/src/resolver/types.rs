@@ -30,7 +30,7 @@ use crate::fallback::DnsFallback;
 use crate::hosts::{HostValue, HostsTable};
 use crate::policy::DnsPolicy;
 use crate::quic_socket::QuicSecurity;
-use crate::wire_cache::AnswerSource;
+use crate::wire_cache::{AddressAnswer, AnswerSource};
 
 #[cfg(not(feature = "embed"))]
 tokio::task_local! {
@@ -163,6 +163,18 @@ pub(super) fn trace_qtype_label(record_type: RecordType) -> &'static str {
     }
 }
 
+/// Inline UDP fast-path outcome after the Hosts stage.
+pub(crate) enum UdpFastAnswer {
+    FakeIp {
+        ip: Option<IpAddr>,
+        ttl: u32,
+    },
+    Cached {
+        answer: Arc<AddressAnswer>,
+        elapsed: u32,
+    },
+}
+
 /// The UDP listener can hand off a miss without looking up Hosts again.
 pub(crate) struct ServiceQuery {
     pub(super) state: Exchange,
@@ -170,8 +182,56 @@ pub(crate) struct ServiceQuery {
 }
 
 pub(super) enum ServiceTarget {
-    Original(String),
+    Original,
     Alias(String),
+}
+
+/// Writes an unescaped plain ASCII `Name` (without trailing dot) onto the stack,
+/// avoiding heap allocation for `Name::to_utf8()` on the DNS hot path.
+pub(super) fn name_to_stack_domain<'a>(name: &Name, buf: &'a mut [u8; 256]) -> Option<&'a str> {
+    let mut pos = 0usize;
+    for label in name.iter() {
+        let len = label.len();
+        if !(1..=63).contains(&len)
+            || label[0] == b'-'
+            || label.starts_with(b"xn--")
+            || !label
+                .iter()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return None;
+        }
+        if pos != 0 {
+            if pos >= buf.len() {
+                return None;
+            }
+            buf[pos] = b'.';
+            pos += 1;
+        }
+        if pos + len > buf.len() {
+            return None;
+        }
+        buf[pos..pos + len].copy_from_slice(label);
+        pos += len;
+    }
+    if pos == 0 {
+        return None;
+    }
+    Some(std::str::from_utf8(&buf[..pos]).expect("ASCII bytes are valid UTF-8"))
+}
+
+pub(super) fn query_domain<'a>(name: &Name, buf: &'a mut [u8; 256]) -> Cow<'a, str> {
+    if let Some(domain) = name_to_stack_domain(name, buf) {
+        Cow::Borrowed(domain)
+    } else {
+        let owned = name.to_utf8();
+        let trimmed = owned.trim_end_matches('.');
+        if trimmed.len() == owned.len() {
+            Cow::Owned(owned)
+        } else {
+            Cow::Owned(trimmed.to_owned())
+        }
+    }
 }
 
 pub(crate) fn lowercase(domain: &str) -> Cow<'_, str> {

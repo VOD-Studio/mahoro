@@ -165,14 +165,14 @@ impl DnsResolver {
         }
         if let (Some(mapping), Some(previous)) = (&self.reverse_mapping, &previous.reverse_mapping)
         {
-            let snapshot = previous.lock().expect("DNS mapping lock").clone();
-            *mapping.lock().expect("DNS mapping lock") = snapshot;
+            let snapshot = previous.lock().clone();
+            *mapping.lock() = snapshot;
         }
     }
 
     pub(super) fn remember_host(&self, domain: &str, ips: impl Iterator<Item = IpAddr>) {
         if let Some(mapping) = &self.reverse_mapping {
-            let mut mapping = mapping.lock().expect("DNS mapping lock");
+            let mut mapping = mapping.lock();
             for ip in ips {
                 let name = mapping.get_or_insert_mut(ip.to_canonical(), String::new);
                 if name != domain {
@@ -186,28 +186,35 @@ impl DnsResolver {
     #[must_use]
     pub fn mapped_host(&self, ip: IpAddr) -> Option<String> {
         let ip = ip.to_canonical();
-        self.lookup_fakeip_host(ip).or_else(|| {
-            self.reverse_mapping
-                .as_ref()?
-                .lock()
-                .expect("DNS mapping lock")
-                .get(&ip)
-                .cloned()
-        })
+        self.lookup_fakeip_host(ip)
+            .or_else(|| self.reverse_mapping.as_ref()?.lock().get(&ip).cloned())
     }
 
     /// Chooses one literal Hosts address, or returns the alias when no literal is registered.
     #[must_use]
     pub fn host_override(&self, host: &str) -> Option<HostValue> {
-        dns_hosts(
-            &self.config.hosts,
-            &host.trim_end_matches('.').to_ascii_lowercase(),
-            RecordType::A,
-        )
-        .ok()
-        .flatten()?
-        .into_iter()
-        .choose(&mut rand::rng())
+        if self.config.hosts.is_empty_fast() {
+            return None;
+        }
+        let normalized = host.trim_end_matches('.');
+        // Fast zero-alloc path when a direct configured entry is non-alias.
+        if let Some(fast) = self.config.hosts.with_configured(normalized, |hosts| {
+            if matches!(hosts, [HostValue::Domain(_)]) {
+                None
+            } else if hosts.len() == 1 {
+                Some(hosts[0].clone())
+            } else {
+                hosts.iter().choose(&mut rand::rng()).cloned()
+            }
+        }) && let Some(chosen) = fast
+        {
+            return Some(chosen);
+        }
+        dns_hosts(&self.config.hosts, normalized, RecordType::A)
+            .ok()
+            .flatten()?
+            .into_iter()
+            .choose(&mut rand::rng())
     }
 
     /// Looks up the configured alias before the destination is matched against domain rules.

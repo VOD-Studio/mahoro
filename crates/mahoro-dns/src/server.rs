@@ -17,7 +17,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use crate::resolver::{DEFAULT_DNS_TIMEOUT, DnsResolver, HOSTS_TTL, ServiceQuery};
+use crate::resolver::{DEFAULT_DNS_TIMEOUT, DnsResolver, HOSTS_TTL, ServiceQuery, UdpFastAnswer};
 
 const MAX_UDP_QUERIES: usize = 256;
 const UDP_READ_BURST: usize = 16;
@@ -261,10 +261,16 @@ fn answer_udp_addresses(
         wire[3] = 0x80; // RA
     } else {
         // The packet shape above excludes OPT, signatures and extra questions.
-        // Decode the cache key once; materialize a Message only for a miss.
-        let question = Query::from_bytes(&wire[12..]).ok()?;
-        match resolver.udp_after_hosts(domain, &question, capacity) {
-            Break((answer, elapsed)) => {
+        // Serve FakeIP and fresh cached answers inline; materialize a Message
+        // and Query only on a miss.
+        match resolver.udp_after_hosts(domain, qtype, capacity) {
+            Break(UdpFastAnswer::FakeIp { ip, ttl }) => {
+                wire[3] = 0x80; // RA
+                if let Some(ip) = ip {
+                    emit(wire, ip, ttl);
+                }
+            }
+            Break(UdpFastAnswer::Cached { answer, elapsed }) => {
                 let response = answer.metadata;
                 wire[3] = (u8::from(response.recursion_available) << 7)
                     | (u8::from(response.authentic_data) << 5)
@@ -274,6 +280,7 @@ fn answer_udp_addresses(
                 }
             }
             Continue(pending) => {
+                let question = Query::from_bytes(&wire[12..]).ok()?;
                 let mut query = Message::new(0, MessageType::Query, OpCode::Query);
                 query.metadata = Header::from_bytes(wire).ok()?.metadata;
                 query.add_query(question);
@@ -716,5 +723,87 @@ mod tests {
             Some(Break(()))
         ));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn udp_inline_fakeip_and_cached_policy_match_regular_exchange() {
+        use crate::fakeip::{DEFAULT_FAKEIP_RANGE_V4, FakeIpPool};
+        use crate::resolver::NameServer;
+        use hickory_proto::rr::{RData, Record};
+
+        let pool = Arc::new(FakeIpPool::new(DEFAULT_FAKEIP_RANGE_V4, 64).unwrap());
+        let fakeip_resolver = DnsResolver::new(ResolverConfig {
+            mode: DnsMode::FakeIp,
+            fakeip_v4: Some(pool),
+            fakeip_ttl: 7,
+            use_hosts: false,
+            ipv6: false,
+            ..Default::default()
+        });
+        for kind in [RecordType::A, RecordType::AAAA] {
+            let request = query("App.Example.COM", kind);
+            let mut fast_wire = request.clone();
+            assert!(matches!(
+                prepare_udp(&fakeip_resolver, &mut fast_wire),
+                Some(Break(()))
+            ));
+            let decoded_req = Message::from_bytes(&request).unwrap();
+            let full = fakeip_resolver.exchange(&decoded_req).await.unwrap();
+            assert_eq!(fast_wire, full.to_bytes().unwrap());
+        }
+
+        // Cached policy hit must also answer inline, while rcode:// policy bypasses cache.
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = NameServer::parse(&upstream.local_addr().unwrap().to_string()).unwrap();
+        let rcode = NameServer::parse("rcode://refused").unwrap();
+        let mut cfg = ResolverConfig {
+            mode: DnsMode::Normal,
+            nameservers: vec![server.clone()],
+            use_hosts: false,
+            ipv6: false,
+            ..Default::default()
+        };
+        cfg.add_policy("+.policy.test", vec![server]).unwrap();
+        cfg.add_policy("blocked.policy.test", vec![rcode]).unwrap();
+        let policy_resolver = DnsResolver::new(cfg);
+
+        let raw = query("api.policy.test", RecordType::A);
+        let req = Message::from_bytes(&raw).unwrap();
+        let question = req.queries[0].clone();
+        let mut upstream_resp = Message::response(req.id, OpCode::Query);
+        upstream_resp.metadata.recursion_available = true;
+        upstream_resp.add_query(question.clone());
+        upstream_resp.add_answer(Record::from_rdata(
+            question.name().clone(),
+            120,
+            RData::A(std::net::Ipv4Addr::new(198, 51, 100, 9).into()),
+        ));
+        let reply = async {
+            let mut buf = [0; 512];
+            let (_, peer) = upstream.recv_from(&mut buf).await.unwrap();
+            upstream
+                .send_to(&upstream_resp.to_bytes().unwrap(), peer)
+                .await
+                .unwrap();
+        };
+        let (res, ()) = tokio::join!(policy_resolver.exchange(&req), reply);
+        res.unwrap();
+
+        let mut fast_wire = raw.clone();
+        assert!(matches!(
+            prepare_udp(&policy_resolver, &mut fast_wire),
+            Some(Break(()))
+        ));
+        let parsed = Message::from_bytes(&fast_wire).unwrap();
+        assert_eq!(parsed.answers.len(), 1);
+
+        // rcode://refused domain must not be answered as a normal cache hit.
+        let mut refused_wire = query("blocked.policy.test", RecordType::A);
+        let Some(Continue((refused_q, pending))) = prepare_udp(&policy_resolver, &mut refused_wire)
+        else {
+            panic!("rcode policy must go through full service");
+        };
+        let refused_resp = answer_query(&policy_resolver, &refused_q, pending).await;
+        assert_eq!(refused_resp.metadata.response_code, ResponseCode::Refused);
     }
 }

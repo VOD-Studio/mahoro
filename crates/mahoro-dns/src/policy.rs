@@ -8,7 +8,7 @@ use hickory_proto::rr::{Name, RecordType};
 use mahoro_rules::geodata::router::DomainMatcher;
 use mahoro_rules::trie::{DomainError, DomainTrie};
 
-use crate::resolver::NameServer;
+use crate::resolver::{NameServer, NameServerProtocol};
 
 /// Terminal decisions for client queries only, never for a dial or bootstrap lookup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,6 +63,7 @@ impl fmt::Debug for ResponseRule {
 #[derive(Clone, Default)]
 pub struct DnsPolicy {
     blocks: Vec<PolicyBlock>,
+    has_rcode: bool,
 }
 
 #[derive(Clone)]
@@ -71,9 +72,15 @@ enum PolicyBlock {
     Matcher(Arc<dyn DomainMatcher>, Arc<[NameServer]>),
 }
 
+fn contains_rcode(servers: &[NameServer]) -> bool {
+    servers
+        .iter()
+        .any(|server| matches!(server.protocol, NameServerProtocol::Rcode(_)))
+}
+
 impl DnsPolicy {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.blocks.is_empty()
+    pub(crate) fn has_rcode(&self) -> bool {
+        self.has_rcode
     }
 
     pub fn add_domain(
@@ -81,17 +88,26 @@ impl DnsPolicy {
         pattern: &str,
         servers: Arc<[NameServer]>,
     ) -> Result<(), DomainError> {
+        let has_rcode = contains_rcode(&servers);
         if let Some(PolicyBlock::Domains(trie)) = self.blocks.last_mut() {
-            return trie.insert(pattern, servers);
+            trie.insert(pattern, servers)?;
+            self.has_rcode |= has_rcode;
+            return Ok(());
         }
         let mut trie = DomainTrie::new();
         trie.insert(pattern, servers)?;
         self.blocks.push(PolicyBlock::Domains(trie));
+        self.has_rcode |= has_rcode;
         Ok(())
     }
 
     pub fn add_matcher(&mut self, matcher: Arc<dyn DomainMatcher>, servers: Arc<[NameServer]>) {
+        self.has_rcode |= contains_rcode(&servers);
         self.blocks.push(PolicyBlock::Matcher(matcher, servers));
+    }
+
+    pub(crate) fn servers_for_domain(&self, domain: &str) -> Option<&[NameServer]> {
+        self.match_domain(domain)
     }
 
     pub(crate) fn servers_for(&self, name: &Name, domain: &str) -> Option<&[NameServer]> {

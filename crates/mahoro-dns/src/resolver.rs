@@ -24,7 +24,7 @@ pub use types::{
     CacheAlgorithm, DEFAULT_DNS_TIMEOUT, DnsError, IpFamily, NameServer, NameServerProtocol,
     QueryInitiator, ResolveResult, ResolverConfig, with_query_initiator,
 };
-pub(crate) use types::{HOSTS_TTL, ServiceQuery, lowercase};
+pub(crate) use types::{HOSTS_TTL, ServiceQuery, UdpFastAnswer, lowercase};
 pub use upstream::lookup_system_host;
 
 // Re-export internal items required by `nameserver.rs`.
@@ -33,11 +33,15 @@ use upstream::{BootstrapResolver, UpstreamOptions};
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
+#[cfg(feature = "embed")]
+use arc_swap::ArcSwap;
+use foldhash::fast::RandomState as FastRandomState;
 use lru::LruCache;
 use mahoro_common::constant::DnsMode;
 use mahoro_net::dialer::{DialOptions, Dialer};
+use parking_lot::Mutex;
 
 use crate::dhcp::DhcpPool;
 use crate::doh::{DohPlainPool, DohTcpPool};
@@ -69,16 +73,17 @@ pub struct DnsResolver {
     follow_global_ipv6: bool,
     tcp_concurrent: AtomicBool,
     #[cfg(feature = "embed")]
-    primary: RwLock<Arc<Primary>>,
+    primary: ArcSwap<Primary>,
     #[cfg(not(feature = "embed"))]
     primary: Primary,
+    has_fallback_rcode: bool,
     bootstrap: Arc<BootstrapResolver>,
     direct: Option<Box<DnsResolver>>,
     proxy_server: Option<Box<DnsResolver>>,
     upstream_router: Arc<OnceLock<Arc<dyn UpstreamRouter>>>,
     host_router: Arc<OnceLock<Arc<dyn UpstreamRouter>>>,
     system_dns: Arc<SystemDns>,
-    reverse_mapping: Option<Mutex<LruCache<IpAddr, String>>>,
+    reverse_mapping: Option<Mutex<LruCache<IpAddr, String, FastRandomState>>>,
 }
 
 pub trait UpstreamStatus: std::fmt::Debug + Send + Sync {
@@ -89,7 +94,14 @@ pub trait UpstreamStatus: std::fmt::Debug + Send + Sync {
 #[derive(Debug)]
 struct Primary {
     servers: Arc<[NameServer]>,
+    has_rcode: bool,
     cache: Arc<WireCache>,
+}
+
+fn servers_have_rcode(servers: &[NameServer]) -> bool {
+    servers
+        .iter()
+        .any(|server| matches!(server.protocol, NameServerProtocol::Rcode(_)))
 }
 
 #[cfg(feature = "embed")]
@@ -162,8 +174,11 @@ impl DnsResolver {
         implicit_system: bool,
     ) -> Self {
         let upstream_router = Arc::new(OnceLock::new());
+        let servers: Arc<[NameServer]> = std::mem::take(&mut config.nameservers).into();
+        let has_rcode = servers_have_rcode(&servers);
         let primary = Primary {
-            servers: std::mem::take(&mut config.nameservers).into(),
+            servers,
+            has_rcode,
             cache: if implicit_system {
                 SYSTEM_RESPONSE_CACHE
                     .get_or_init(|| Arc::new(WireCache::new(4096, CacheAlgorithm::Lru)))
@@ -175,6 +190,7 @@ impl DnsResolver {
                 ))
             },
         };
+        let has_fallback_rcode = servers_have_rcode(&config.fallback.nameservers);
         let fakeip_v6 = config
             .fakeip_v6
             .take()
@@ -189,9 +205,10 @@ impl DnsResolver {
             follow_global_ipv6: false,
             tcp_concurrent: AtomicBool::new(config.tcp_concurrent),
             #[cfg(feature = "embed")]
-            primary: RwLock::new(Arc::new(primary)),
+            primary: ArcSwap::from_pointee(primary),
             #[cfg(not(feature = "embed"))]
             primary,
+            has_fallback_rcode,
             fakeip_v6,
             bootstrap,
             direct: None,
@@ -205,23 +222,29 @@ impl DnsResolver {
             } else {
                 Arc::default()
             },
-            reverse_mapping: matches!(config.mode, DnsMode::Mapping | DnsMode::FakeIp)
-                .then(|| Mutex::new(LruCache::new(REVERSE_MAPPING_CAPACITY))),
+            reverse_mapping: matches!(config.mode, DnsMode::Mapping | DnsMode::FakeIp).then(|| {
+                Mutex::new(LruCache::with_hasher(
+                    REVERSE_MAPPING_CAPACITY,
+                    FastRandomState::default(),
+                ))
+            }),
             config,
         }
     }
 
     #[cfg(feature = "embed")]
-    fn primary(&self) -> Arc<Primary> {
-        self.primary
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+    fn primary(&self) -> arc_swap::Guard<Arc<Primary>> {
+        self.primary.load()
     }
 
     #[cfg(not(feature = "embed"))]
     fn primary(&self) -> &Primary {
         &self.primary
+    }
+
+    #[inline]
+    fn has_any_rcode_server(&self, primary_has_rcode: bool) -> bool {
+        primary_has_rcode || self.config.policy.has_rcode() || self.has_fallback_rcode
     }
 
     /// 关闭 IPv6 只暂停合成，不能释放仍被应用使用的地址或覆盖旧租约。
@@ -240,8 +263,11 @@ impl DnsResolver {
     ) -> ResolverUpdate {
         let primary =
             (!self.implicit_system && self.primary().servers.as_ref() != servers).then(|| {
+                let servers: Arc<[NameServer]> = servers.into();
+                let has_rcode = servers_have_rcode(&servers);
                 Arc::new(Primary {
-                    servers: servers.into(),
+                    servers,
+                    has_rcode,
                     cache: Arc::new(WireCache::new(
                         self.config.cache_max_size,
                         self.config.cache_algorithm,
@@ -263,14 +289,7 @@ impl DnsResolver {
             let _ = self.fakeip_v6.set(pool);
         }
         if let Some(primary) = update.primary {
-            // 旧缓存可能很大，释放它时不要阻塞新请求。
-            let old = std::mem::replace(
-                &mut *self
-                    .primary
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-                primary,
-            );
+            let old = self.primary.swap(primary);
             drop(old);
         }
     }

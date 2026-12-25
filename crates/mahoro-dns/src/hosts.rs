@@ -5,9 +5,11 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use foldhash::fast::RandomState as FastRandomState;
 use mahoro_common::metadata::ScopedIpv6;
 use mahoro_rules::trie::{DomainError, DomainTrie};
 
@@ -59,6 +61,8 @@ struct HostOverrides {
 #[derive(Debug)]
 pub struct HostsTable {
     trie: DomainTrie<Vec<HostValue>>,
+    has_entries: bool,
+    has_overlay: AtomicBool,
     overlay: RwLock<HostOverrides>,
     use_system_hosts: bool,
     system_hosts: Mutex<SystemHostsCache>,
@@ -76,6 +80,8 @@ impl HostsTable {
     pub fn new(use_system_hosts: bool) -> Self {
         Self {
             trie: DomainTrie::new(),
+            has_entries: false,
+            has_overlay: AtomicBool::new(false),
             overlay: RwLock::default(),
             use_system_hosts,
             system_hosts: Mutex::new(SystemHostsCache::new(default_system_hosts_path())),
@@ -87,10 +93,26 @@ impl HostsTable {
     pub fn with_system_hosts_path(path: impl Into<PathBuf>, use_system_hosts: bool) -> Self {
         Self {
             trie: DomainTrie::new(),
+            has_entries: false,
+            has_overlay: AtomicBool::new(false),
             overlay: RwLock::default(),
             use_system_hosts,
             system_hosts: Mutex::new(SystemHostsCache::new(path.into())),
         }
+    }
+
+    /// Returns `true` when no static entries, dynamic overlays, or system hosts are active.
+    #[must_use]
+    #[inline]
+    pub fn is_empty_fast(&self) -> bool {
+        !self.has_entries && !self.use_system_hosts && !self.has_overlay.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when either static entries or a dynamic overlay/configured table is present.
+    #[must_use]
+    #[inline]
+    pub fn has_configured_entries(&self) -> bool {
+        self.has_entries || self.has_overlay.load(Ordering::Acquire)
     }
 
     /// Atomically replaces the dynamic host override overlay (used by third-party MITM modules).
@@ -109,10 +131,16 @@ impl HostsTable {
             }
         }
         let next = (count > 0).then_some(trie);
-        self.overlay
+        let mut guard = self
+            .overlay
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .module = next;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.module = next;
+        #[cfg(feature = "embed")]
+        let active = guard.module.is_some() || guard.configured.is_some();
+        #[cfg(not(feature = "embed"))]
+        let active = guard.module.is_some();
+        self.has_overlay.store(active, Ordering::Release);
     }
 
     /// 校验别名时可直接借用静态表。发布后把它移入动态槽，首次热更新也能释放旧表。
@@ -122,6 +150,8 @@ impl HostsTable {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .configured = Some(std::mem::take(&mut self.trie));
+        self.has_entries = false;
+        self.has_overlay.store(true, Ordering::Release);
     }
 
     #[cfg(feature = "embed")]
@@ -132,6 +162,7 @@ impl HostsTable {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .configured
             .replace(next.trie);
+        self.has_overlay.store(true, Ordering::Release);
         drop(old);
     }
 
@@ -146,7 +177,9 @@ impl HostsTable {
         pattern: &str,
         values: Vec<HostValue>,
     ) -> Result<(), DomainError> {
-        self.trie.insert(pattern, values)
+        self.trie.insert(pattern, values)?;
+        self.has_entries = true;
+        Ok(())
     }
 
     /// Inserts a single IP or domain alias for `pattern`.
@@ -157,6 +190,9 @@ impl HostsTable {
     /// Looks up `host` in custom hosts first, then system `/etc/hosts` if enabled.
     #[must_use]
     pub fn lookup(&self, host: &str) -> Option<Vec<HostValue>> {
+        if self.is_empty_fast() {
+            return None;
+        }
         let normalized = host.trim_end_matches('.');
         self.lookup_configured(normalized)
             .or_else(|| self.lookup_system(normalized))
@@ -181,6 +217,12 @@ impl HostsTable {
         host: &str,
         read: impl FnOnce(&[HostValue]) -> T,
     ) -> Option<T> {
+        if !self.has_overlay.load(Ordering::Acquire) {
+            if !self.has_entries {
+                return None;
+            }
+            return self.trie.search(host).map(|values| read(values));
+        }
         let overrides = self
             .overlay
             .read()
@@ -209,6 +251,9 @@ impl HostsTable {
     /// overlay entry (such as an IP address) shadows any static alias and returns `None`.
     #[must_use]
     pub fn configured_alias_owned(&self, host: &str) -> Option<String> {
+        if !self.has_configured_entries() {
+            return None;
+        }
         self.with_configured(host, |values| match values {
             [HostValue::Domain(alias)] => Some(alias.clone()),
             _ => None,
@@ -231,8 +276,8 @@ impl HostsTable {
 #[derive(Debug)]
 struct SystemHostsCache {
     path: PathBuf,
-    by_name: HashMap<String, Vec<IpAddr>>,
-    by_addr: HashMap<IpAddr, Vec<String>>,
+    by_name: HashMap<String, Vec<IpAddr>, FastRandomState>,
+    by_addr: HashMap<IpAddr, Vec<String>, FastRandomState>,
     expires_at: Option<Instant>,
     mtime: Option<SystemTime>,
     size: u64,
@@ -242,8 +287,8 @@ impl SystemHostsCache {
     fn new(path: PathBuf) -> Self {
         Self {
             path,
-            by_name: HashMap::new(),
-            by_addr: HashMap::new(),
+            by_name: HashMap::with_hasher(FastRandomState::default()),
+            by_addr: HashMap::with_hasher(FastRandomState::default()),
             expires_at: None,
             mtime: None,
             size: 0,
@@ -300,10 +345,17 @@ fn default_system_hosts_path() -> PathBuf {
     }
 }
 
+type ParsedHostsMaps = (
+    HashMap<String, Vec<IpAddr>, FastRandomState>,
+    HashMap<IpAddr, Vec<String>, FastRandomState>,
+);
+
 /// Parses an `/etc/hosts`-formatted file into forward and reverse maps.
-fn parse_hosts_file(path: &Path) -> (HashMap<String, Vec<IpAddr>>, HashMap<IpAddr, Vec<String>>) {
-    let mut by_name: HashMap<String, Vec<IpAddr>> = HashMap::new();
-    let mut by_addr: HashMap<IpAddr, Vec<String>> = HashMap::new();
+fn parse_hosts_file(path: &Path) -> ParsedHostsMaps {
+    let mut by_name: HashMap<String, Vec<IpAddr>, FastRandomState> =
+        HashMap::with_hasher(FastRandomState::default());
+    let mut by_addr: HashMap<IpAddr, Vec<String>, FastRandomState> =
+        HashMap::with_hasher(FastRandomState::default());
 
     let Ok(contents) = std::fs::read_to_string(path) else {
         return (by_name, by_addr);

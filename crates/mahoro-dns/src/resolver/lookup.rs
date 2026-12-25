@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::Arc;
 
-use hickory_proto::op::{Message, Query, ResponseCode};
+use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::rdata::svcb::SvcParamValue;
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, rdata::CNAME};
 use hickory_proto::serialize::binary::BinEncodable;
@@ -19,16 +19,16 @@ use super::observation::{self, QueryTrace};
 use super::types::{
     DEFAULT_DNS_TIMEOUT, DnsError, Exchange, HOSTS_TTL, IpFamily, MAX_ALIAS_DEPTH,
     MAX_CACHE_TTL_SECS, MIN_CACHE_TTL_SECS, NameServerProtocol, QueryInitiator, ResolveResult,
-    ServiceQuery, ServiceTarget, add_ip_answer, build_ip_response, build_query_message,
-    current_query_initiator, dns_hosts, extract_ips_and_ttl, lowercase, sanitized_answer_source,
-    sanitized_dns_error, trace_qtype_label, upstream_mappable, with_query_initiator,
+    ServiceQuery, ServiceTarget, UdpFastAnswer, add_ip_answer, build_ip_response,
+    build_query_message, current_query_initiator, dns_hosts, extract_ips_and_ttl, lowercase,
+    query_domain, sanitized_answer_source, sanitized_dns_error, trace_qtype_label,
+    upstream_mappable, with_query_initiator,
 };
 use super::upstream::{
     Comparison, UpstreamRace, Upstreams, resolve_bootstrap_addrs, synthetic_response,
 };
 use crate::hosts::HostValue;
 use crate::policy::ResponseAction;
-use crate::wire_cache::AddressAnswer;
 
 impl DnsResolver {
     /// Chooses one bootstrap address, preferring IPv4 when both families are available.
@@ -318,33 +318,98 @@ impl DnsResolver {
         Some(Continue(()))
     }
 
-    /// Only after the UDP Hosts/observer check. Any live rule, synthetic
-    /// server or FakeIP decision must still precede an upstream cache hit.
+    /// Only after the UDP Hosts/observer check. Handles inline FakeIP leases
+    /// and fresh upstream cache hits (including `nameserver-policy` and
+    /// `fallback` resolvers when no synthetic `rcode://` server applies).
     pub(crate) fn udp_after_hosts(
         &self,
         domain: &str,
-        question: &Query,
+        qtype: RecordType,
         capacity: usize,
-    ) -> ControlFlow<(Arc<AddressAnswer>, u32), ServiceQuery> {
-        let qtype = question.query_type();
-        let primary = self.primary();
-        if self.response_rules.is_empty()
-            && self.config.mode != DnsMode::FakeIp
-            && (qtype != RecordType::AAAA || self.ipv6_enabled())
-            && self.config.policy.is_empty()
-            && self.config.fallback.nameservers.is_empty()
-            && !primary
-                .servers
-                .iter()
-                .any(|s| matches!(s.protocol, NameServerProtocol::Rcode(_)))
-            && let Some((answer, elapsed)) = primary.cache.try_udp_hit(question, capacity)
-        {
-            self.remember_upstream(domain, answer.records.iter().map(|&(ip, _)| ip));
-            return Break((answer, elapsed));
+    ) -> ControlFlow<UdpFastAnswer, ServiceQuery> {
+        if self.response_rules.is_empty() {
+            if self.config.mode == DnsMode::FakeIp && !self.config.fakeip_filter.should_skip(domain)
+            {
+                match qtype {
+                    RecordType::A => {
+                        if let Some(pool) = &self.config.fakeip_v4
+                            && !pool.is_persistent()
+                            && capacity >= 1
+                            && let Ok(ip) = pool.lookup(domain)
+                        {
+                            return Break(UdpFastAnswer::FakeIp {
+                                ip: Some(ip),
+                                ttl: self.config.fakeip_ttl,
+                            });
+                        }
+                    }
+                    RecordType::AAAA => {
+                        if self.fake_ipv6_enabled() {
+                            if let Some(pool) = self.fakeip_v6.get()
+                                && !pool.is_persistent()
+                                && capacity >= 1
+                                && let Ok(ip) = pool.lookup(domain)
+                            {
+                                return Break(UdpFastAnswer::FakeIp {
+                                    ip: Some(ip),
+                                    ttl: self.config.fakeip_ttl,
+                                });
+                            }
+                        } else if self.config.fakeip_v4.is_some() {
+                            return Break(UdpFastAnswer::FakeIp { ip: None, ttl: 0 });
+                        }
+                    }
+                    _ => {}
+                }
+                return Continue(ServiceQuery {
+                    state: Exchange::default(),
+                    target: ServiceTarget::Original,
+                });
+            }
+
+            if qtype != RecordType::AAAA || self.ipv6_enabled() {
+                let primary = self.primary();
+                let rcode_bypass = if !self.has_any_rcode_server(primary.has_rcode) {
+                    false
+                } else {
+                    let policy = self.config.policy.servers_for_domain(domain);
+                    let fallback = &self.config.fallback;
+                    let may_fallback = policy.is_none() && !fallback.nameservers.is_empty();
+                    let fallback_only = may_fallback && fallback.matches_domain(domain);
+                    let compare_fallback = may_fallback && !fallback_only;
+                    if compare_fallback {
+                        false
+                    } else {
+                        let servers = if let Some(policy) = policy {
+                            policy
+                        } else if fallback_only {
+                            fallback.nameservers.as_slice()
+                        } else {
+                            primary.servers.as_ref()
+                        };
+                        servers.iter().any(|s| {
+                            matches!(s.protocol, NameServerProtocol::Rcode(_))
+                                && s.disabled_types.is_empty()
+                                && s.ecs.is_none()
+                        })
+                    }
+                };
+                if !rcode_bypass
+                    && let Some((answer, elapsed)) =
+                        primary.cache.try_udp_hit_ascii(domain, qtype, capacity)
+                {
+                    let disable_mapping =
+                        self.config.mode == DnsMode::FakeIp && self.config.fakeip_disable_mapping;
+                    if !disable_mapping {
+                        self.remember_upstream(domain, answer.records.iter().map(|&(ip, _)| ip));
+                    }
+                    return Break(UdpFastAnswer::Cached { answer, elapsed });
+                }
+            }
         }
         Continue(ServiceQuery {
             state: Exchange::default(),
-            target: ServiceTarget::Original(domain.to_owned()),
+            target: ServiceTarget::Original,
         })
     }
 
@@ -376,32 +441,59 @@ impl DnsResolver {
         let Some(question) = req.queries.first() else {
             return Err(DnsError::Proto("empty DNS query".to_string()));
         };
-        let name = question.name().to_utf8();
-        let domain = name.trim_end_matches('.');
         let qtype = question.query_type();
         if self.config.use_hosts
+            && !self.config.hosts.is_empty_fast()
             && question.query_class() == DNSClass::IN
             && matches!(qtype, RecordType::A | RecordType::AAAA | RecordType::CNAME)
-            && let Some(hosts) = dns_hosts(&self.config.hosts, &lowercase(domain), qtype)?
         {
-            if let Some(ips) = self.host_addresses(domain, &hosts, qtype) {
-                let mut response = build_ip_response(req, question);
-                for ip in ips {
-                    add_ip_answer(&mut response, question, ip, HOSTS_TTL);
+            let mut domain_buf = [0u8; 256];
+            let domain = query_domain(question.name(), &mut domain_buf);
+            // Zero-clone fast path for direct non-alias configured hosts entries.
+            if let Some(Some(outcome)) = self.config.hosts.with_configured(&domain, |hosts| {
+                if qtype != RecordType::CNAME && matches!(hosts, [HostValue::Domain(_)]) {
+                    return None;
                 }
-                return Ok(Break(response));
-            }
-            if let Some(target) = hosts.into_iter().find_map(|host| match host {
-                HostValue::Domain(target) => Some(target),
-                _ => None,
+                if let Some(ips) = self.host_addresses(&domain, hosts, qtype) {
+                    let mut response = build_ip_response(req, question);
+                    for ip in ips {
+                        add_ip_answer(&mut response, question, ip, HOSTS_TTL);
+                    }
+                    return Some(Break(response));
+                }
+                if let Some(target) = hosts.iter().find_map(|host| match host {
+                    HostValue::Domain(target) => Some(target.clone()),
+                    _ => None,
+                }) {
+                    return Some(Continue(ServiceTarget::Alias(target)));
+                }
+                if matches!(qtype, RecordType::A | RecordType::AAAA) {
+                    return Some(Break(build_ip_response(req, question)));
+                }
+                Some(Continue(ServiceTarget::Original))
             }) {
-                return Ok(Continue(ServiceTarget::Alias(target)));
+                return Ok(outcome);
             }
-            if matches!(qtype, RecordType::A | RecordType::AAAA) {
-                return Ok(Break(build_ip_response(req, question)));
+            if let Some(hosts) = dns_hosts(&self.config.hosts, &domain, qtype)? {
+                if let Some(ips) = self.host_addresses(&domain, &hosts, qtype) {
+                    let mut response = build_ip_response(req, question);
+                    for ip in ips {
+                        add_ip_answer(&mut response, question, ip, HOSTS_TTL);
+                    }
+                    return Ok(Break(response));
+                }
+                if let Some(target) = hosts.into_iter().find_map(|host| match host {
+                    HostValue::Domain(target) => Some(target),
+                    _ => None,
+                }) {
+                    return Ok(Continue(ServiceTarget::Alias(target)));
+                }
+                if matches!(qtype, RecordType::A | RecordType::AAAA) {
+                    return Ok(Break(build_ip_response(req, question)));
+                }
             }
         }
-        Ok(Continue(ServiceTarget::Original(name)))
+        Ok(Continue(ServiceTarget::Original))
     }
 
     /// Serves a DNS query with the configured Hosts and FakeIP overlays.
@@ -451,8 +543,10 @@ impl DnsResolver {
     ) -> Result<Message, DnsError> {
         let question = &req.queries[0];
         let name = match target {
-            ServiceTarget::Original(name) => {
-                return self.exchange_without_hosts(req, &name, state).await;
+            ServiceTarget::Original => {
+                let mut domain_buf = [0u8; 256];
+                let domain = query_domain(question.name(), &mut domain_buf);
+                return self.exchange_without_hosts(req, &domain, state).await;
             }
             ServiceTarget::Alias(target) => {
                 let target = target.trim_end_matches('.');
@@ -673,6 +767,24 @@ impl DnsResolver {
         state: &mut Exchange,
     ) -> Result<Message, DnsError> {
         let question = &req.queries[0];
+        let upstream = self.primary();
+        let can_fast_cache = req.signature.is_none()
+            && !self.has_any_rcode_server(upstream.has_rcode)
+            && !state.trace_enabled
+            && {
+                #[cfg(feature = "embed")]
+                {
+                    state.trace.is_none()
+                }
+                #[cfg(not(feature = "embed"))]
+                {
+                    true
+                }
+            };
+        if can_fast_cache && let Some((response, _source)) = upstream.cache.try_exchange_hit(req) {
+            state.cached = true;
+            return Ok(response);
+        }
         let policy = self.config.policy.servers_for(question.name(), domain);
         let fallback = &self.config.fallback;
         let may_fallback = policy.is_none()
@@ -683,7 +795,6 @@ impl DnsResolver {
                 RecordType::A | RecordType::AAAA | RecordType::CNAME
             );
         let fallback_only = may_fallback && fallback.matches_domain(domain);
-        let upstream = self.primary();
         let servers = if let Some(policy) = policy {
             policy
         } else if fallback_only {

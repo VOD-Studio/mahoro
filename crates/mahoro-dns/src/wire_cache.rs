@@ -1,22 +1,25 @@
 //! Shared upstream DNS responses, including negative answers and stale revalidation.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use foldhash::fast::RandomState as FastRandomState;
 #[cfg(feature = "embed")]
 use futures_util::{
     FutureExt,
     future::{BoxFuture, Shared},
 };
 use hickory_proto::op::{Message, MessageType, Metadata, OpCode, Query, ResponseCode};
-use hickory_proto::rr::{DNSClass, RData, Record, RecordType};
+use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use lru::LruCache;
 use mahoro_common::arc::ArcCache;
+use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use crate::resolver::{CacheAlgorithm, DnsError};
@@ -61,6 +64,56 @@ struct InFlight {
     shared: bool,
 }
 
+/// Extracts an unescaped plain ASCII hostname (without trailing dot) if eligible
+/// for the inline UDP fast path.
+fn plain_ascii_owner(name: &Name) -> Option<String> {
+    let mut out = String::new();
+    for label in name.iter() {
+        let len = label.len();
+        if !(1..=63).contains(&len)
+            || label[0] == b'-'
+            || label.starts_with(b"xn--")
+            || !label
+                .iter()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return None;
+        }
+        if !out.is_empty() {
+            out.push('.');
+        }
+        out.push_str(std::str::from_utf8(label).ok()?);
+    }
+    if out.is_empty() || out.len() > 253 {
+        return None;
+    }
+    Some(out)
+}
+
+#[inline]
+fn lower_ascii_stack<'a>(domain: &'a str, buf: &'a mut [u8; 256]) -> Cow<'a, str> {
+    let bytes = domain.as_bytes();
+    if bytes.len() <= buf.len() && bytes.is_ascii() {
+        let mut has_upper = false;
+        for &b in bytes {
+            if b.is_ascii_uppercase() {
+                has_upper = true;
+                break;
+            }
+        }
+        if !has_upper {
+            return Cow::Borrowed(domain);
+        }
+        for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+            *dst = src.to_ascii_lowercase();
+        }
+        return Cow::Borrowed(
+            std::str::from_utf8(&buf[..bytes.len()]).expect("ASCII bytes are valid UTF-8"),
+        );
+    }
+    Cow::Owned(domain.to_ascii_lowercase())
+}
+
 /// Plain address RRsets share one exact owner and class. Keep the upstream
 /// spelling even though the cache key itself is case insensitive.
 #[derive(Debug)]
@@ -68,6 +121,7 @@ pub(crate) struct AddressAnswer {
     pub metadata: Metadata,
     pub records: Box<[(IpAddr, u32)]>,
     question: Query,
+    owner_exact: Option<Box<str>>,
     source: AnswerSource,
     min_ttl: u32,
 }
@@ -102,10 +156,12 @@ impl AddressAnswer {
             .iter()
             .map(|r| (r.data.ip_addr().expect("validated address record"), r.ttl))
             .collect();
+        let owner_exact = plain_ascii_owner(question.name()).map(String::into_boxed_str);
         Some(Self {
             metadata: message.metadata,
             records,
             question: question.clone(),
+            owner_exact,
             source: answer.source,
             min_ttl,
         })
@@ -124,6 +180,24 @@ impl AddressAnswer {
             message,
             source: self.source,
         }
+    }
+
+    fn expand_for_request(&self, req: &Message, remaining: u32) -> (Message, AnswerSource) {
+        let elapsed = self.min_ttl.saturating_sub(remaining);
+        let mut message = Message::response(req.metadata.id, self.metadata.op_code);
+        message.metadata = self.metadata;
+        message.metadata.id = req.metadata.id;
+        message.queries.clone_from(&req.queries);
+        let mut answers = Vec::with_capacity(self.records.len());
+        for &(ip, ttl) in &self.records {
+            answers.push(Record::from_rdata(
+                self.question.name().clone(),
+                ttl.saturating_sub(elapsed).max(1),
+                ip.into(),
+            ));
+        }
+        message.answers = answers;
+        (message, self.source)
     }
 }
 
@@ -224,7 +298,7 @@ fn age_section(records: &mut [Record], remaining: u32) {
 
 #[derive(Debug)]
 enum Entries {
-    Lru(LruCache<Query, Entry>),
+    Lru(LruCache<Query, Entry, FastRandomState>),
     Arc(Box<ArcCache<Query, Entry>>),
 }
 
@@ -236,11 +310,65 @@ impl Entries {
         }
     }
 
-    fn put(&mut self, query: Query, response: &Arc<WireAnswer>) {
+    fn put(
+        &mut self,
+        query: Query,
+        response: &Arc<WireAnswer>,
+        udp_a: &mut HashMap<Box<str>, Query, FastRandomState>,
+        udp_aaaa: &mut HashMap<Box<str>, Query, FastRandomState>,
+    ) {
         if let Some(entry) = Entry::new(&query, response, matches!(self, Self::Arc(_))) {
             match self {
                 Self::Lru(cache) => {
-                    cache.put(query, entry);
+                    let udp_target = match &entry.response {
+                        CachedAnswer::Addresses(addr) => addr.owner_exact.as_ref().map(|owner| {
+                            (
+                                owner.to_ascii_lowercase().into_boxed_str(),
+                                addr.question.query_type(),
+                            )
+                        }),
+                        CachedAnswer::Full(_) => None,
+                    };
+                    if let Some((evicted_key, evicted_entry)) = cache.push(query.clone(), entry)
+                        && let CachedAnswer::Addresses(addr) = &evicted_entry.response
+                        && let Some(owner) = &addr.owner_exact
+                    {
+                        let lower = owner.to_ascii_lowercase();
+                        match evicted_key.query_type() {
+                            RecordType::A => {
+                                udp_a.remove(lower.as_str());
+                            }
+                            RecordType::AAAA => {
+                                udp_aaaa.remove(lower.as_str());
+                            }
+                            _ => {}
+                        }
+                    }
+                    match udp_target {
+                        Some((lower, RecordType::A)) => {
+                            udp_a.insert(lower, query);
+                        }
+                        Some((lower, RecordType::AAAA)) => {
+                            udp_aaaa.insert(lower, query);
+                        }
+                        _ => {
+                            if query.query_class() == DNSClass::IN
+                                && matches!(query.query_type(), RecordType::A | RecordType::AAAA)
+                                && let Some(owner) = plain_ascii_owner(query.name())
+                            {
+                                let lower = owner.to_ascii_lowercase();
+                                match query.query_type() {
+                                    RecordType::A => {
+                                        udp_a.remove(lower.as_str());
+                                    }
+                                    RecordType::AAAA => {
+                                        udp_aaaa.remove(lower.as_str());
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                 }
                 Self::Arc(cache) => cache.put(query, entry),
             }
@@ -258,12 +386,14 @@ impl Entries {
 #[derive(Debug)]
 struct State {
     entries: Entries,
+    udp_a: HashMap<Box<str>, Query, FastRandomState>,
+    udp_aaaa: HashMap<Box<str>, Query, FastRandomState>,
     configured_capacity: NonZeroUsize,
     effective_capacity: NonZeroUsize,
     pause_background: bool,
-    pending: HashMap<Query, InFlight>,
+    pending: HashMap<Query, InFlight, FastRandomState>,
     #[cfg(feature = "embed")]
-    forwarding: HashMap<Query, std::sync::Weak<ForwardingFlight>>,
+    forwarding: HashMap<Query, std::sync::Weak<ForwardingFlight>, FastRandomState>,
 }
 
 #[cfg(feature = "embed")]
@@ -285,7 +415,7 @@ struct ForwardingFlight {
 #[cfg(feature = "embed")]
 impl Drop for ForwardingFlight {
     fn drop(&mut self) {
-        let mut state = self.cache.0.lock().expect("DNS cache lock");
+        let mut state = self.cache.0.lock();
         if state
             .forwarding
             .get(&self.key)
@@ -293,7 +423,13 @@ impl Drop for ForwardingFlight {
             && let Some((key, _)) = state.forwarding.remove_entry(&self.key)
             && let Some(Ok(answer)) = self.result.peek()
         {
-            state.entries.put(key, answer);
+            let State {
+                entries,
+                udp_a,
+                udp_aaaa,
+                ..
+            } = &mut *state;
+            entries.put(key, answer, udp_a, udp_aaaa);
         }
     }
 }
@@ -316,37 +452,45 @@ impl WireCache {
             effective_capacity: capacity,
             pause_background: false,
             entries: match algorithm {
-                CacheAlgorithm::Lru => Entries::Lru(LruCache::new(capacity)),
+                CacheAlgorithm::Lru => {
+                    Entries::Lru(LruCache::with_hasher(capacity, FastRandomState::default()))
+                }
                 CacheAlgorithm::Arc => Entries::Arc(Box::new(ArcCache::new(capacity))),
             },
-            pending: HashMap::new(),
+            udp_a: HashMap::with_hasher(FastRandomState::default()),
+            udp_aaaa: HashMap::with_hasher(FastRandomState::default()),
+            pending: HashMap::with_hasher(FastRandomState::default()),
             #[cfg(feature = "embed")]
-            forwarding: HashMap::new(),
+            forwarding: HashMap::with_hasher(FastRandomState::default()),
         }))
     }
 
     pub(crate) fn budget(&self) -> usize {
-        self.0
-            .lock()
-            .expect("DNS cache lock")
-            .effective_capacity
-            .get()
+        self.0.lock().effective_capacity.get()
     }
 
     /// Retire stale responses and enforce a fraction of the configured size
     /// without invalidating singleflight channels or changing cache policy.
     pub(crate) fn trim(&self, divisor: NonZeroUsize, pause_background: bool) -> (usize, usize) {
-        let mut state = self.0.lock().expect("DNS cache lock");
+        let mut state = self.0.lock();
         let capacity = NonZeroUsize::new(state.configured_capacity.get().div_ceil(divisor.get()))
             .expect("nonempty DNS cache");
         state.pause_background = pause_background;
         state.effective_capacity = capacity;
         let now = Instant::now();
-        let removed = match &mut state.entries {
+        let State {
+            entries,
+            udp_a,
+            udp_aaaa,
+            ..
+        } = &mut *state;
+        let removed = match entries {
             Entries::Lru(cache) => {
                 let before = cache.len();
                 cache.retain(|_, entry| now < entry.expires);
                 cache.resize(capacity);
+                udp_a.retain(|_, key| cache.contains(key));
+                udp_aaaa.retain(|_, key| cache.contains(key));
                 before - cache.len()
             }
             Entries::Arc(cache) => cache.trim(capacity, |entry| now < entry.expires),
@@ -355,29 +499,108 @@ impl WireCache {
     }
 
     pub(crate) fn clear(&self) {
-        let mut state = self.0.lock().expect("DNS cache lock");
+        let mut state = self.0.lock();
         state.entries.clear();
+        state.udp_a.clear();
+        state.udp_aaaa.clear();
         state.pending.clear();
         #[cfg(feature = "embed")]
         state.forwarding.clear();
     }
 
     pub(crate) fn reset_pending(&self) {
-        let mut state = self.0.lock().expect("DNS cache lock");
+        let mut state = self.0.lock();
         state.pending.clear();
         #[cfg(feature = "embed")]
         state.forwarding.clear();
     }
 
+    /// Zero-allocation UDP cache probe for plain ASCII IN A/AAAA queries.
+    pub(crate) fn try_udp_hit_ascii(
+        &self,
+        domain: &str,
+        qtype: RecordType,
+        capacity: usize,
+    ) -> Option<(Arc<AddressAnswer>, u32)> {
+        let mut buf = [0u8; 256];
+        let lower = lower_ascii_stack(domain, &mut buf);
+        let mut state = self.0.try_lock()?;
+        let State {
+            entries,
+            udp_a,
+            udp_aaaa,
+            ..
+        } = &mut *state;
+        let Entries::Lru(cache) = entries else {
+            return None;
+        };
+        let query = match qtype {
+            RecordType::A => udp_a.get(lower.as_ref())?,
+            RecordType::AAAA => udp_aaaa.get(lower.as_ref())?,
+            _ => return None,
+        };
+        let hot = cache.peek_mru().filter(|(key, _)| *key == query);
+        let entry = match hot {
+            Some((_, entry)) => entry,
+            None => cache.peek(query)?,
+        };
+        let CachedAnswer::Addresses(addresses) = &entry.response else {
+            return None;
+        };
+        let now = Instant::now();
+        if now >= entry.expires
+            || addresses.records.len() > capacity
+            || addresses.owner_exact.as_deref() != Some(domain)
+        {
+            return None;
+        }
+        let remaining = (entry.expires - now).as_secs() as u32;
+        let elapsed = addresses.min_ttl.saturating_sub(remaining);
+        let answer = Arc::clone(addresses);
+        if hot.is_none() {
+            cache.promote(query);
+        }
+        Some((answer, elapsed))
+    }
+
+    /// Synchronous fresh-cache probe for `DnsResolver::exchange`, avoiding `Entry`
+    /// cloning and double-cloning `req.queries`.
+    pub(crate) fn try_exchange_hit(&self, req: &Message) -> Option<(Message, AnswerSource)> {
+        let query = req.queries.first()?;
+        let mut state = self.0.lock();
+        let now = Instant::now();
+        let entry = state.entries.get(query)?;
+        if now >= entry.expires {
+            return None;
+        }
+        match &entry.response {
+            CachedAnswer::Addresses(addresses) => {
+                let remaining = (entry.expires - now).as_secs() as u32;
+                let addresses = Arc::clone(addresses);
+                drop(state);
+                Some(addresses.expand_for_request(req, remaining))
+            }
+            CachedAnswer::Full(_) => {
+                let entry = entry.clone();
+                drop(state);
+                let mut answer = entry.answer(now);
+                answer.message.metadata.id = req.metadata.id;
+                answer.message.queries.clone_from(&req.queries);
+                Some((answer.message, answer.source))
+            }
+        }
+    }
+
     /// Probe without waiting behind a cache fill or promoting a deferred
     /// request twice. ARC history lookups can evict entries even on a miss,
     /// so leave those and all stale refreshes to the normal exchange.
+    #[cfg(test)]
     pub(crate) fn try_udp_hit(
         &self,
         query: &Query,
         capacity: usize,
     ) -> Option<(Arc<AddressAnswer>, u32)> {
-        let mut state = self.0.try_lock().ok()?;
+        let mut state = self.0.try_lock()?;
         let Entries::Lru(cache) = &mut state.entries else {
             return None;
         };
@@ -467,7 +690,7 @@ impl WireCache {
         #[cfg(feature = "embed")]
         if crate::resolver::scoped_request() {
             let request = {
-                let mut state = self.0.lock().expect("DNS cache lock");
+                let mut state = self.0.lock();
                 let now = Instant::now();
                 if let Some(entry) = state.entries.get(query)
                     && now < entry.expires
@@ -518,7 +741,7 @@ impl WireCache {
             };
         }
         let (stale, mut pending) = {
-            let mut state = self.0.lock().expect("DNS cache lock");
+            let mut state = self.0.lock();
             // Under critical pressure a stale hit becomes a normal foreground
             // miss. Do not serve stale answers forever with refresh disabled.
             let pause_background = state.pause_background;
@@ -598,7 +821,7 @@ impl WireCache {
         answer: &PendingResult,
         may_retry: bool,
     ) -> Option<(PendingSender, PendingQuery)> {
-        let mut state = self.0.lock().expect("DNS cache lock");
+        let mut state = self.0.lock();
         let may_retry = may_retry && !state.pause_background;
         let pending = state.pending.get_mut(key)?;
         if !pending.query.same_channel(request) {
@@ -613,7 +836,13 @@ impl WireCache {
         }
         let (key, _) = state.pending.remove_entry(key)?;
         if let Ok(answer) = answer {
-            state.entries.put(key, answer);
+            let State {
+                entries,
+                udp_a,
+                udp_aaaa,
+                ..
+            } = &mut *state;
+            entries.put(key, answer, udp_a, udp_aaaa);
         }
         None
     }
@@ -639,7 +868,7 @@ mod tests {
         cache.exchange(&hot, fetch).await.unwrap();
         cache.exchange(&cold, fetch).await.unwrap();
         {
-            let mut state = cache.0.lock().unwrap();
+            let mut state = cache.0.lock();
             let Entries::Lru(entries) = &mut state.entries else {
                 unreachable!()
             };
@@ -723,7 +952,7 @@ mod tests {
             assert_eq!(reply.metadata.id, id);
         }
         {
-            let mut state = first.0.lock().unwrap();
+            let mut state = first.0.lock();
             let Entries::Lru(cache) = &mut state.entries else {
                 panic!("expected the default LRU cache")
             };
@@ -872,7 +1101,7 @@ mod tests {
         let (first, other) = tokio::join!(biased; first, other);
         assert!(first.is_err() && other.is_err());
         assert_eq!(count.load(Ordering::Relaxed), 1);
-        assert!(cache.0.lock().unwrap().pending.is_empty());
+        assert!(cache.0.lock().pending.is_empty());
     }
 
     #[tokio::test]

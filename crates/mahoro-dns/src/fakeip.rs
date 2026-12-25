@@ -2,17 +2,24 @@
 //!
 //! Ported from `reference/mihomo/component/fakeip/{pool.go,memory.go}`.
 
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use lru::LruCache;
+use arc_swap::ArcSwap;
+use foldhash::fast::RandomState as FastRandomState;
+use mahoro_common::atomic::AtomicU64;
 use mahoro_common::metadata::Metadata;
 use mahoro_rules::geodata::router::DomainMatcher;
 use mahoro_rules::trie::{DomainError, DomainTrie};
+use parking_lot::Mutex;
 
 /// Default mihomo IPv4 FakeIP CIDR (`198.18.0.1/16`).
 pub const DEFAULT_FAKEIP_RANGE_V4: &str = "198.18.0.1/16";
@@ -127,6 +134,9 @@ impl FakeIpFilter {
     /// Returns `true` when `host` should skip FakeIP and use real DNS resolution.
     #[must_use]
     pub fn should_skip(&self, host: &str) -> bool {
+        if self.rules.is_empty() && self.matchers.is_empty() && self.trie.is_empty() {
+            return matches!(self.mode, FakeIpFilterMode::Whitelist);
+        }
         let host = host.trim_end_matches('.');
         if !self.rules.is_empty() {
             let mut metadata = Metadata {
@@ -249,12 +259,187 @@ impl CidrBounds {
     }
 }
 
-#[derive(Debug, Clone)]
+thread_local! {
+    static LOCAL_HIT_SEQ: Cell<u32> = const { Cell::new(0) };
+}
+
+#[inline]
+fn next_hit_stamp(miss_epoch: &AtomicU64) -> u64 {
+    let epoch = miss_epoch.load(Ordering::Acquire);
+    let (epoch, seq) = LOCAL_HIT_SEQ.with(|cell| {
+        let next = cell.get().wrapping_add(1);
+        if next == 0 {
+            let bumped = miss_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            cell.set(1);
+            (bumped, 1)
+        } else {
+            cell.set(next);
+            (epoch, next)
+        }
+    });
+    (epoch << 32) | u64::from(seq)
+}
+
+#[inline]
+fn normalize_host_stack<'a>(host: &'a str, buf: &'a mut [u8; 256]) -> Cow<'a, str> {
+    let trimmed = host.trim_end_matches('.');
+    let bytes = trimmed.as_bytes();
+    if bytes.len() <= buf.len() && bytes.is_ascii() {
+        let mut has_upper = false;
+        for &b in bytes {
+            if b.is_ascii_uppercase() {
+                has_upper = true;
+                break;
+            }
+        }
+        if !has_upper {
+            return Cow::Borrowed(trimmed);
+        }
+        for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+            *dst = src.to_ascii_lowercase();
+        }
+        return Cow::Borrowed(
+            std::str::from_utf8(&buf[..bytes.len()]).expect("ASCII bytes are valid UTF-8"),
+        );
+    }
+    Cow::Owned(trimmed.to_ascii_lowercase())
+}
+
+/// Cache-line-aligned lease record shared between the writer state and wait-free read snapshots.
+#[repr(align(64))]
+#[derive(Debug)]
+struct LeaseEntry {
+    host: Arc<str>,
+    ip: IpAddr,
+    alive: AtomicBool,
+    touched_seq: AtomicU64,
+}
+
+impl LeaseEntry {
+    fn new(host: Arc<str>, ip: IpAddr, stamp: u64) -> Self {
+        Self {
+            host,
+            ip,
+            alive: AtomicBool::new(true),
+            touched_seq: AtomicU64::new(stamp),
+        }
+    }
+}
+
+/// Immutable bidirectional lookup index published via `ArcSwap` for wait-free concurrent reads.
+#[derive(Debug)]
+struct LeaseSnapshot {
+    by_host: HashMap<Arc<str>, u32, FastRandomState>,
+    by_ip: HashMap<IpAddr, u32, FastRandomState>,
+    entries: Box<[Arc<LeaseEntry>]>,
+}
+
+impl LeaseSnapshot {
+    fn empty() -> Self {
+        Self {
+            by_host: HashMap::with_hasher(FastRandomState::default()),
+            by_ip: HashMap::with_hasher(FastRandomState::default()),
+            entries: Box::new([]),
+        }
+    }
+
+    fn from_leases(leases: &[Arc<LeaseEntry>]) -> Self {
+        let mut by_host =
+            HashMap::with_capacity_and_hasher(leases.len(), FastRandomState::default());
+        let mut by_ip = HashMap::with_capacity_and_hasher(leases.len(), FastRandomState::default());
+        let mut entries = Vec::with_capacity(leases.len());
+        for (idx, lease) in leases.iter().enumerate() {
+            let idx32 = idx as u32;
+            by_host.insert(Arc::clone(&lease.host), idx32);
+            by_ip.insert(lease.ip, idx32);
+            entries.push(Arc::clone(lease));
+        }
+        Self {
+            by_host,
+            by_ip,
+            entries: entries.into_boxed_slice(),
+        }
+    }
+}
+
+#[derive(Debug)]
 struct PoolState {
+    cap: usize,
     offset: u128,
     cycle: bool,
-    host_to_ip: LruCache<String, IpAddr>,
-    ip_to_host: LruCache<IpAddr, String>,
+    leases: Vec<Arc<LeaseEntry>>,
+    host_to_idx: HashMap<Arc<str>, usize, FastRandomState>,
+    ip_to_idx: HashMap<IpAddr, usize, FastRandomState>,
+    unindexed_changes: usize,
+    slow_hits: usize,
+}
+
+impl PoolState {
+    fn new(cap: usize, offset: u128) -> Self {
+        Self {
+            cap,
+            offset,
+            cycle: false,
+            leases: Vec::new(),
+            host_to_idx: HashMap::with_hasher(FastRandomState::default()),
+            ip_to_idx: HashMap::with_hasher(FastRandomState::default()),
+            unindexed_changes: 0,
+            slow_hits: 0,
+        }
+    }
+
+    fn remove_at(&mut self, pos: usize) -> Arc<LeaseEntry> {
+        let removed = self.leases.swap_remove(pos);
+        removed.alive.store(false, Ordering::Release);
+        self.host_to_idx.remove(&removed.host);
+        self.ip_to_idx.remove(&removed.ip);
+        if let Some(moved) = self.leases.get(pos) {
+            self.host_to_idx.insert(Arc::clone(&moved.host), pos);
+            self.ip_to_idx.insert(moved.ip, pos);
+        }
+        removed
+    }
+
+    fn evict_lru(&mut self) {
+        if self.leases.is_empty() {
+            return;
+        }
+        let mut min_pos = 0usize;
+        let mut min_stamp = self.leases[0].touched_seq.load(Ordering::Acquire);
+        for (pos, lease) in self.leases.iter().enumerate().skip(1) {
+            let stamp = lease.touched_seq.load(Ordering::Acquire);
+            if stamp < min_stamp {
+                min_stamp = stamp;
+                min_pos = pos;
+            }
+        }
+        self.remove_at(min_pos);
+    }
+
+    fn maybe_publish_snapshot(&mut self, mem: &MemoryPool, force: bool) {
+        if self.unindexed_changes == 0 {
+            return;
+        }
+        let should_publish = force
+            || self.slow_hits >= 4
+            || (self.leases.len() <= 64 && self.unindexed_changes >= 16)
+            || (self.unindexed_changes >= 64 && self.unindexed_changes * 2 >= self.leases.len());
+        if should_publish {
+            let snap = Arc::new(LeaseSnapshot::from_leases(&self.leases));
+            mem.snapshot.store(snap);
+            mem.has_unindexed.store(false, Ordering::Release);
+            self.unindexed_changes = 0;
+            self.slow_hits = 0;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MemoryPool {
+    snapshot: ArcSwap<LeaseSnapshot>,
+    miss_epoch: AtomicU64,
+    has_unindexed: AtomicBool,
+    state: Mutex<PoolState>,
 }
 
 /// A persistent FakeIP store for one address family.
@@ -267,7 +452,7 @@ pub trait FakeIpLeaseStore: fmt::Debug + Send + Sync {
 
 #[derive(Debug)]
 enum LeaseStorage {
-    Memory(Mutex<PoolState>),
+    Memory(MemoryPool),
     Persistent(Arc<dyn FakeIpLeaseStore>),
 }
 
@@ -289,15 +474,17 @@ impl FakeIpPool {
     /// (`max_entries == 0` defaults to `1000`, matching mihomo's `fakeip.Options{Size: 1000}`).
     pub fn new(cidr: &str, max_entries: usize) -> Result<Self, FakeIpError> {
         let bounds = CidrBounds::parse(cidr)?;
-        let cap = NonZeroUsize::new(max_entries).unwrap_or(NonZeroUsize::new(1000).unwrap());
+        let cap = NonZeroUsize::new(max_entries)
+            .unwrap_or(NonZeroUsize::new(1000).unwrap())
+            .get();
         Ok(Self {
             bounds,
-            storage: LeaseStorage::Memory(Mutex::new(PoolState {
-                offset: bounds.first - 1,
-                cycle: false,
-                host_to_ip: LruCache::new(cap),
-                ip_to_host: LruCache::new(cap),
-            })),
+            storage: LeaseStorage::Memory(MemoryPool {
+                snapshot: ArcSwap::from_pointee(LeaseSnapshot::empty()),
+                miss_epoch: AtomicU64::new(0),
+                has_unindexed: AtomicBool::new(false),
+                state: Mutex::new(PoolState::new(cap, bounds.first - 1)),
+            }),
         })
     }
 
@@ -337,17 +524,38 @@ impl FakeIpPool {
 
     /// Allocates or retrieves the FakeIP assigned to `host` (case-insensitive per RFC 4343).
     pub fn lookup(&self, host: &str) -> io::Result<IpAddr> {
-        let key = host.trim_end_matches('.').to_ascii_lowercase();
-        let state = match &self.storage {
-            LeaseStorage::Memory(state) => state,
+        let mut stack_buf = [0u8; 256];
+        let key = normalize_host_stack(host, &mut stack_buf);
+        let mem = match &self.storage {
+            LeaseStorage::Memory(mem) => mem,
             LeaseStorage::Persistent(store) => {
                 return store.allocate(&key, self.allocation_range());
             }
         };
-        let mut state = state.lock().expect("fakeip pool lock poisoned");
 
-        if let Some(&ip) = state.host_to_ip.get(&key) {
-            state.ip_to_host.promote(&ip);
+        // Wait-free read path via immutable snapshot.
+        {
+            let snap = mem.snapshot.load();
+            if let Some(&idx) = snap.by_host.get(key.as_ref()) {
+                let entry = &snap.entries[idx as usize];
+                if entry.alive.load(Ordering::Acquire) {
+                    let stamp = next_hit_stamp(&mem.miss_epoch);
+                    entry.touched_seq.store(stamp, Ordering::Release);
+                    if entry.alive.load(Ordering::Acquire) {
+                        return Ok(entry.ip);
+                    }
+                }
+            }
+        }
+
+        let mut state = mem.state.lock();
+        if let Some(&pos) = state.host_to_idx.get(key.as_ref()) {
+            let lease = &state.leases[pos];
+            let stamp = next_hit_stamp(&mem.miss_epoch);
+            lease.touched_seq.store(stamp, Ordering::Release);
+            let ip = lease.ip;
+            state.slow_hits += 1;
+            state.maybe_publish_snapshot(mem, false);
             return Ok(ip);
         }
 
@@ -359,78 +567,169 @@ impl FakeIpPool {
         }
         let ip = self.bounds.to_ip(state.offset);
 
+        // Publish that unindexed state exists before mutating leases.
+        mem.has_unindexed.store(true, Ordering::Release);
+
         // Evict existing owner of `ip` if the ring has wrapped.
-        if let Some(old_host) = state.ip_to_host.pop(&ip) {
-            state.host_to_ip.pop(&old_host);
+        if let Some(&old_pos) = state.ip_to_idx.get(&ip) {
+            state.remove_at(old_pos);
+        }
+        // Evict least-recently-used entry if at capacity.
+        while state.leases.len() >= state.cap {
+            state.evict_lru();
         }
 
-        state.host_to_ip.put(key.clone(), ip);
-        state.ip_to_host.put(ip, key);
+        let epoch = mem.miss_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let host_arc: Arc<str> = Arc::from(key.as_ref());
+        let lease = Arc::new(LeaseEntry::new(Arc::clone(&host_arc), ip, epoch << 32));
+        let pos = state.leases.len();
+        state.leases.push(lease);
+        state.host_to_idx.insert(host_arc, pos);
+        state.ip_to_idx.insert(ip, pos);
+        state.unindexed_changes += 1;
+        state.maybe_publish_snapshot(mem, false);
         Ok(ip)
     }
 
     /// Reverse-looks up the domain name previously mapped to `ip`.
     #[must_use]
     pub fn look_back(&self, ip: IpAddr) -> Option<String> {
-        match &self.storage {
-            LeaseStorage::Memory(state) => {
-                let mut state = state.lock().expect("fakeip pool lock poisoned");
-                let host = state.ip_to_host.get(&ip)?.clone();
-                state.host_to_ip.promote(&host);
-                Some(host)
-            }
+        let mem = match &self.storage {
+            LeaseStorage::Memory(mem) => mem,
             LeaseStorage::Persistent(store) => {
-                store.lookup_ip(ip, self.allocation_range()).ok().flatten()
+                return store.lookup_ip(ip, self.allocation_range()).ok().flatten();
+            }
+        };
+
+        // Wait-free read path via immutable snapshot.
+        {
+            let unindexed = mem.has_unindexed.load(Ordering::Acquire);
+            let snap = mem.snapshot.load();
+            if let Some(&idx) = snap.by_ip.get(&ip) {
+                let entry = &snap.entries[idx as usize];
+                if entry.alive.load(Ordering::Acquire) {
+                    let stamp = next_hit_stamp(&mem.miss_epoch);
+                    entry.touched_seq.store(stamp, Ordering::Release);
+                    if entry.alive.load(Ordering::Acquire) {
+                        return Some(entry.host.to_string());
+                    }
+                }
+            } else if !unindexed {
+                return None;
             }
         }
+
+        let mut state = mem.state.lock();
+        let &pos = state.ip_to_idx.get(&ip)?;
+        let lease = &state.leases[pos];
+        let stamp = next_hit_stamp(&mem.miss_epoch);
+        lease.touched_seq.store(stamp, Ordering::Release);
+        let host = lease.host.to_string();
+        state.slow_hits += 1;
+        state.maybe_publish_snapshot(mem, false);
+        Some(host)
     }
 
     /// Returns `true` if `ip` currently has an active lease in the pool.
     #[must_use]
     pub fn exist(&self, ip: IpAddr) -> bool {
-        match &self.storage {
-            LeaseStorage::Memory(state) => state
-                .lock()
-                .expect("fakeip pool lock poisoned")
-                .ip_to_host
-                .contains(&ip),
-            LeaseStorage::Persistent(store) => store
-                .lookup_ip(ip, self.allocation_range())
-                .is_ok_and(|host| host.is_some()),
+        let mem = match &self.storage {
+            LeaseStorage::Memory(mem) => mem,
+            LeaseStorage::Persistent(store) => {
+                return store
+                    .lookup_ip(ip, self.allocation_range())
+                    .is_ok_and(|host| host.is_some());
+            }
+        };
+
+        let unindexed = mem.has_unindexed.load(Ordering::Acquire);
+        let snap = mem.snapshot.load();
+        if let Some(&idx) = snap.by_ip.get(&ip) {
+            if snap.entries[idx as usize].alive.load(Ordering::Acquire) {
+                return true;
+            }
+        } else if !unindexed {
+            return false;
         }
+        mem.state.lock().ip_to_idx.contains_key(&ip)
     }
 
     /// Copies the old pool's leases and carries its cursor forward for the same range.
     pub(crate) fn inherit_leases(&self, previous: &Self) {
-        let (LeaseStorage::Memory(state), LeaseStorage::Memory(previous_state)) =
+        let (LeaseStorage::Memory(mem), LeaseStorage::Memory(prev_mem)) =
             (&self.storage, &previous.storage)
         else {
             return;
         };
-        let previous_state = previous_state
-            .lock()
-            .expect("fakeip pool lock poisoned")
-            .clone();
-        let mut state = state.lock().expect("fakeip pool lock poisoned");
-        state.host_to_ip = previous_state.host_to_ip;
-        state.ip_to_host = previous_state.ip_to_host;
-        if self.bounds == previous.bounds {
-            state.offset = previous_state.offset;
-            state.cycle = previous_state.cycle;
+        let (prev_leases, prev_offset, prev_cycle, prev_epoch) = {
+            let prev_state = prev_mem.state.lock();
+            let leases: Vec<(Arc<str>, IpAddr, u64)> = prev_state
+                .leases
+                .iter()
+                .map(|lease| {
+                    (
+                        Arc::clone(&lease.host),
+                        lease.ip,
+                        lease.touched_seq.load(Ordering::Acquire),
+                    )
+                })
+                .collect();
+            (
+                leases,
+                prev_state.offset,
+                prev_state.cycle,
+                prev_mem.miss_epoch.load(Ordering::Acquire),
+            )
+        };
+        let mut state = mem.state.lock();
+        for lease in state.leases.drain(..) {
+            lease.alive.store(false, Ordering::Release);
         }
+        state.host_to_idx.clear();
+        state.ip_to_idx.clear();
+
+        let mut items = prev_leases;
+        if items.len() > state.cap {
+            // Keep the most recently touched entries up to `state.cap`.
+            items.sort_unstable_by_key(|&(_, _, stamp)| std::cmp::Reverse(stamp));
+            items.truncate(state.cap);
+        }
+        for (host, ip, stamp) in items {
+            let pos = state.leases.len();
+            state
+                .leases
+                .push(Arc::new(LeaseEntry::new(Arc::clone(&host), ip, stamp)));
+            state.host_to_idx.insert(host, pos);
+            state.ip_to_idx.insert(ip, pos);
+        }
+        if self.bounds == previous.bounds {
+            state.offset = prev_offset;
+            state.cycle = prev_cycle;
+        }
+        mem.miss_epoch.fetch_max(prev_epoch, Ordering::AcqRel);
+        state.unindexed_changes = state.leases.len().max(1);
+        state.maybe_publish_snapshot(mem, true);
     }
 
     /// Clears all leases and resets the allocation cursor (`POST /cache/fakeip/flush`).
     pub fn flush(&self) -> io::Result<()> {
-        let state = match &self.storage {
-            LeaseStorage::Memory(state) => state,
+        let mem = match &self.storage {
+            LeaseStorage::Memory(mem) => mem,
             LeaseStorage::Persistent(store) => return store.flush(self.allocation_range()),
         };
-        let mut state = state.lock().expect("fakeip pool lock poisoned");
-        state.host_to_ip.clear();
-        state.ip_to_host.clear();
+        let mut state = mem.state.lock();
+        for lease in state.leases.drain(..) {
+            lease.alive.store(false, Ordering::Release);
+        }
+        state.host_to_idx.clear();
+        state.ip_to_idx.clear();
         state.cycle = false;
         state.offset = self.bounds.first - 1;
+        state.unindexed_changes = 0;
+        state.slow_hits = 0;
+        mem.snapshot.store(Arc::new(LeaseSnapshot::empty()));
+        mem.has_unindexed.store(false, Ordering::Release);
+        mem.miss_epoch.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 }
@@ -512,5 +811,42 @@ mod tests {
         wl.insert("+.openai.com").unwrap();
         assert!(!wl.should_skip("api.openai.com"));
         assert!(wl.should_skip("example.com"));
+    }
+
+    #[test]
+    fn snapshot_preserves_lru_eviction_and_concurrent_consistency() {
+        let pool = std::sync::Arc::new(FakeIpPool::new(DEFAULT_FAKEIP_RANGE_V4, 64).unwrap());
+        let mut expected = Vec::new();
+        for i in 0..64 {
+            let host = format!("Host{i}.Example.COM");
+            let ip = pool.lookup(&host).unwrap();
+            expected.push((format!("host{i}.example.com"), ip));
+        }
+        // Trigger snapshot publication and verify concurrent lookups + lookbacks.
+        std::thread::scope(|scope| {
+            for t in 0..4 {
+                let pool = std::sync::Arc::clone(&pool);
+                let expected = &expected;
+                scope.spawn(move || {
+                    for round in 0..32 {
+                        let idx = (t * 7 + round) % expected.len();
+                        let (host, ip) = &expected[idx];
+                        assert_eq!(pool.lookup(host).unwrap(), *ip);
+                        assert_eq!(pool.look_back(*ip).as_deref(), Some(host.as_str()));
+                        assert!(pool.exist(*ip));
+                    }
+                });
+            }
+        });
+
+        // Refresh host 0, then insert a 65th host: host 0 must survive while an older entry is evicted.
+        assert_eq!(pool.lookup("host0.example.com").unwrap(), expected[0].1);
+        let extra = pool.lookup("overflow.example.com").unwrap();
+        assert!(pool.exist(expected[0].1));
+        assert!(pool.exist(extra));
+
+        pool.flush().unwrap();
+        assert!(!pool.exist(expected[0].1));
+        assert_eq!(pool.look_back(expected[0].1), None);
     }
 }
