@@ -45,7 +45,7 @@ impl MieruService {
                 .map(|(name, password)| (name.as_str(), password.as_bytes())),
             replay,
         )?
-        .with_mandatory_hint(config.user_hint_is_mandatory)
+        .with_mandatory_hint(true)
         .with_traffic_pattern(config.traffic_pattern().map_err(io::Error::other)?);
         Ok(Self {
             listener,

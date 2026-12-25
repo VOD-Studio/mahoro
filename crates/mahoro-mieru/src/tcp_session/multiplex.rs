@@ -447,6 +447,7 @@ pub(super) async fn write_carrier(
     profile: &TrafficPattern,
 ) -> io::Result<()> {
     let mut buffer = Vec::new();
+    let mut first_write = true;
     while let Some(frame) = outgoing.recv().await {
         buffer.clear();
         cipher.append_profiled(
@@ -456,11 +457,11 @@ pub(super) async fn write_carrier(
             profile,
             frame.low_entropy,
         )?;
-        if matches!(frame.metadata.kind, SegmentKind::Session { .. }) {
-            profile.write_control(&mut carrier, &buffer).await?;
-        } else {
-            carrier.write_all(&buffer).await?;
-        }
+        let is_session = matches!(frame.metadata.kind, SegmentKind::Session { .. });
+        profile
+            .write_segment(&mut carrier, &buffer, is_session, first_write)
+            .await?;
+        first_write = false;
     }
     carrier.shutdown().await
 }

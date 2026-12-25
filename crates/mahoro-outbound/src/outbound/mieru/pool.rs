@@ -32,7 +32,7 @@ static IDLE: LazyLock<Duration> = LazyLock::new(|| {
 fn idle_duration(hostname: &[u8]) -> Duration {
     let mut hash = Sha256::new();
     hash.update(hostname);
-    hash.update(b" 3.39.0");
+    hash.update(b" 3.41.0");
     let hash = hash.finalize();
     let sample = u32::from_be_bytes([hash[0] & 0x7f, hash[1], hash[2], hash[3]]);
     Duration::from_secs(120 + u64::from(sample % 61))
