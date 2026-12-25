@@ -160,7 +160,7 @@ impl RuleProvider {
         else {
             return false;
         };
-        !GeoRuleLists::from_rules(&rules).is_empty()
+        !GeoRuleLists::from_rules(rules.rules()).is_empty()
     }
 
     pub(crate) async fn prepare_payload(&self) -> Result<(), String> {
@@ -184,7 +184,13 @@ impl RuleProvider {
             .geo
             .as_ref()
             .expect("classical rule provider")
-            .prepare_provider(&self.name, ProviderRules::Classical(rules.clone()), false)
+            .prepare_provider(
+                &self.name,
+                ProviderRules::Classical(mahoro_rules::provider::ClassicalRules::new(
+                    rules.rules().to_vec(),
+                )),
+                false,
+            )
             .await?;
         self.state
             .write()

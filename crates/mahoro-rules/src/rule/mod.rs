@@ -19,7 +19,7 @@ use mahoro_common::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mahoro_common::constant::RuleType;
-use mahoro_common::metadata::Metadata;
+use mahoro_common::metadata::{InboundType, Metadata, Network};
 
 /// Errors produced during rule parsing or compilation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,18 +79,43 @@ pub struct RuleMatchHelper<'a> {
     pub sub_rules: Option<&'a SubRulesMap>,
 }
 
+/// Port field matched by a [`RuleIndexKind::Port`] rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortRuleKind {
+    Dst,
+    Src,
+    In,
+}
+
 /// Side-effect-free rule pattern that can be indexed in [`CompiledRuleTable`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleIndexKind<'a> {
-    /// Exact lowercase ASCII domain match (`DOMAIN`).
+    /// Exact lowercase domain match (`DOMAIN`).
     Domain(&'a str),
-    /// Lowercase ASCII domain suffix match (`DOMAIN-SUFFIX`).
+    /// Lowercase domain suffix match (`DOMAIN-SUFFIX`, non-empty, no leading `.`).
     DomainSuffix(&'a str),
+    /// Lowercase domain substring match (`DOMAIN-KEYWORD`, non-empty).
+    DomainKeyword(&'a str),
+    /// RE2-compatible domain regular expression (`DOMAIN-REGEX`, case-insensitive default).
+    DomainRegex(&'a str),
+    /// Lowercase byte-level domain wildcard (`DOMAIN-WILDCARD`).
+    DomainWildcard(&'a str),
     /// Side-effect-free CIDR match (`IP-CIDR`/`IP-CIDR6` with `no-resolve`, or `SRC-IP-CIDR`).
     IpCidrNoResolve {
         prefix: IpPrefix,
         is_source_ip: bool,
     },
+    /// Port range match (`DST-PORT` / `SRC-PORT` / `IN-PORT`).
+    Port {
+        kind: PortRuleKind,
+        ranges: &'a [std::ops::RangeInclusive<u16>],
+    },
+    /// Transport network match (`NETWORK`).
+    Network(Network),
+    /// Inbound listener type match (`IN-TYPE`).
+    InboundTypes(&'a [InboundType]),
+    /// IP DSCP range match (`DSCP`, empty slice matches all 0..=63).
+    Dscp(&'a [std::ops::RangeInclusive<u8>]),
 }
 
 /// Core routing rule interface mirroring `constant.Rule` (`constant/rule.go:126`).
@@ -110,6 +135,12 @@ pub trait Rule: Send + Sync + fmt::Debug {
     /// Returns an indexable pattern when this rule can participate in O(1)/O(bits) lookup
     /// without triggering DNS or process-lookup side effects.
     fn index_kind(&self) -> Option<RuleIndexKind<'_>> {
+        None
+    }
+
+    /// Returns the destination IP prefix for an `IP-CIDR`/`IP-CIDR6` rule that requires DNS
+    /// resolution when `metadata.dst_ip` is absent (i.e. without `no-resolve` or `src`).
+    fn resolve_ip_cidr(&self) -> Option<IpPrefix> {
         None
     }
 
@@ -156,6 +187,11 @@ impl RuleWrapper {
     /// Enables or disables this rule at runtime (`/rules/disable` API).
     pub fn set_disabled(&self, disabled: bool) {
         self.disabled.store(disabled, Ordering::Relaxed);
+    }
+
+    /// Atomically updates the disabled state and returns the previous value.
+    pub fn swap_disabled(&self, disabled: bool) -> bool {
+        self.disabled.swap(disabled, Ordering::Relaxed)
     }
 
     /// Returns `true` if this rule is currently disabled.

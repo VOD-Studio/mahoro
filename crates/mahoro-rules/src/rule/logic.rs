@@ -126,7 +126,7 @@ impl Rule for LogicRule {
             RuleType::And => {
                 for r in &self.rules {
                     if !r.matches(metadata, helper).0 {
-                        return (false, self.adapter.clone());
+                        return (false, String::new());
                     }
                 }
                 (true, self.adapter.clone())

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use mahoro_rules::mmdb::{AsnReader, IpReader};
-use mahoro_rules::provider::ProviderRules;
+use mahoro_rules::provider::{ClassicalRules, ProviderRules};
 
 use crate::config::RawConfig;
 use crate::dns_config::{Geodata, GeodataSettings, required_geodata};
@@ -219,7 +219,7 @@ impl GeoRuntime {
         let ProviderRules::Classical(rules) = rules else {
             return Ok(rules);
         };
-        let required = self.required(&GeoRuleLists::from_rules(&rules));
+        let required = self.required(&GeoRuleLists::from_rules(rules.rules()));
         if required == 0 {
             return Ok(ProviderRules::Classical(rules));
         }
@@ -251,6 +251,7 @@ impl GeoRuntime {
         let name = name.to_owned();
         tokio::task::spawn_blocking(move || {
             let rules = rules
+                .into_rules()
                 .into_iter()
                 .filter(|rule| {
                     let lists = GeoRuleLists::from_rules(std::iter::once(rule));
@@ -275,7 +276,7 @@ impl GeoRuntime {
                     true
                 })
                 .collect();
-            ProviderRules::Classical(rules)
+            ProviderRules::Classical(ClassicalRules::new(rules))
         })
         .await
         .map_err(|error| error.to_string())

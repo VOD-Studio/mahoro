@@ -1,258 +1,1610 @@
-//! Order-preserving rule index and O(1) lazy miss accounting for top-level rule lists.
+//! Order-preserving multi-index rule engine and O(1) lazy miss accounting.
+//!
+//! Indexes all side-effect-free rule types (`DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`,
+//! `DOMAIN-REGEX` (RE2-compatible), `DOMAIN-WILDCARD`, `no-resolve` `IP-CIDR`/`SRC-IP-CIDR`,
+//! `DST-PORT`/`SRC-PORT`/`IN-PORT`, `NETWORK`, `IN-TYPE`, `DSCP`) while preserving exact
+//! rule priority, duplicate handling, runtime disable toggles, and `GET /rules` counters.
 
-use std::collections::HashMap;
-use std::hash::{BuildHasher, RandomState};
+use std::collections::HashMap as StdHashMap;
+use std::hash::BuildHasher;
 use std::net::IpAddr;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hashbrown::HashTable;
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use foldhash::fast::RandomState as FastRandomState;
+use hashbrown::{HashMap, HashTable};
 use mahoro_common::atomic::AtomicU64;
-use mahoro_common::metadata::Metadata;
+use mahoro_common::metadata::{InboundType, Metadata, Network};
+use regex::{RegexSet, RegexSetBuilder};
 
 use crate::cidr::IpPrefix;
-use crate::rule::{RuleIndexKind, RuleWrapper};
+use crate::rule::{PortRuleKind, Rule, RuleIndexKind, RuleWrapper};
 
-/// Minimum number of indexable rules required before allocating hash/trie indexes.
-const INDEX_THRESHOLD: usize = 16;
+/// Minimum number of indexable rules required before allocating hash/trie/automaton indexes.
+const INDEX_THRESHOLD: usize = 8;
 const NONE_IDX: u32 = u32::MAX;
 
-// The first position uniquely identifies a group. Only duplicates need a
-// side entry, and the common enabled-first lookup never probes this map.
-type Duplicates = HashMap<u32, Vec<u32>>;
+trait DisableCheck {
+    const MAY_HAVE_DISABLED: bool;
+    fn is_disabled(&self, idx: usize) -> bool;
+}
 
-#[derive(Debug, Clone, Copy)]
-struct RuleSlot(u32);
+pub(crate) struct NoDisabled;
 
-impl RuleSlot {
-    fn push(self, idx: u32, duplicates: &mut Duplicates) {
-        duplicates.entry(self.0).or_default().push(idx);
-    }
+impl DisableCheck for NoDisabled {
+    const MAY_HAVE_DISABLED: bool = false;
 
-    fn first_enabled(
-        self,
-        rules: &[Arc<RuleWrapper>],
-        duplicates: &Duplicates,
-        min_idx: usize,
-    ) -> Option<usize> {
-        let first = self.0 as usize;
-        if first >= min_idx && !rules[first].is_disabled() {
-            return Some(first);
-        }
-        duplicates
-            .get(&self.0)?
-            .iter()
-            .map(|&idx| idx as usize)
-            .find(|&idx| idx >= min_idx && !rules[idx].is_disabled())
+    #[inline(always)]
+    fn is_disabled(&self, _idx: usize) -> bool {
+        false
     }
 }
 
-/// Store only rule numbers in the hash table. The first rule owns the key;
-/// duplicate slots remain valid even when that rule is disabled.
-#[derive(Debug, Default)]
+struct WrapperDisabled<'a>(&'a [Arc<RuleWrapper>]);
+
+impl DisableCheck for WrapperDisabled<'_> {
+    const MAY_HAVE_DISABLED: bool = true;
+
+    #[inline(always)]
+    fn is_disabled(&self, idx: usize) -> bool {
+        self.0[idx].is_disabled()
+    }
+}
+
+#[inline]
+fn first_enabled_slot<D: DisableCheck>(
+    first: u32,
+    overflow: Option<&[u32]>,
+    min_idx: usize,
+    disabled: &D,
+) -> Option<usize> {
+    if first == NONE_IDX {
+        return None;
+    }
+    let idx = first as usize;
+    if idx >= min_idx && (!D::MAY_HAVE_DISABLED || !disabled.is_disabled(idx)) {
+        return Some(idx);
+    }
+    let list = overflow?;
+    if !D::MAY_HAVE_DISABLED {
+        // Overflow lists are strictly ascending (inserted in rule index order).
+        let pos = list.partition_point(|&v| (v as usize) < min_idx);
+        return list.get(pos).map(|&v| v as usize);
+    }
+    list.iter()
+        .map(|&v| v as usize)
+        .find(|&v| v >= min_idx && !disabled.is_disabled(v))
+}
+
+#[inline]
+fn update_best(best: &mut Option<usize>, candidate: usize) {
+    *best = Some(best.map_or(candidate, |prev| prev.min(candidate)));
+}
+
+#[inline]
+fn should_skip_index(
+    min_rule: usize,
+    max_rule: usize,
+    min_idx: usize,
+    best: Option<usize>,
+) -> bool {
+    min_rule == usize::MAX || max_rule < min_idx || best.is_some_and(|b| b <= min_rule)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ArenaEntry {
+    off: u32,
+    len: u32,
+    first: u32,
+}
+
+/// Flat contiguous-arena hash index for `DOMAIN` and `DOMAIN-SUFFIX` rules.
+///
+/// Storing keys in a single byte arena avoids chasing `Arc<RuleWrapper>` / `Arc<dyn Rule>`
+/// pointers and vtable calls on every hash probe.
+#[derive(Debug)]
 struct DomainIndex {
-    slots: HashTable<RuleSlot>,
-    hash: RandomState,
+    arena: Vec<u8>,
+    entries: HashTable<ArenaEntry>,
+    overflow: HashMap<u32, Vec<u32>, FastRandomState>,
+    hash: FastRandomState,
     min_len: usize,
     max_len: usize,
+    len_mask: u128,
+    min_rule: usize,
+    max_rule: usize,
+}
+
+impl Default for DomainIndex {
+    fn default() -> Self {
+        Self {
+            arena: Vec::new(),
+            entries: HashTable::new(),
+            overflow: HashMap::with_hasher(FastRandomState::default()),
+            hash: FastRandomState::default(),
+            min_len: usize::MAX,
+            max_len: 0,
+            len_mask: 0,
+            min_rule: usize::MAX,
+            max_rule: 0,
+        }
+    }
 }
 
 impl DomainIndex {
     fn with_capacity(n: usize) -> Self {
         Self {
-            slots: HashTable::with_capacity(n),
-            min_len: usize::MAX,
+            arena: Vec::with_capacity(n.saturating_mul(20)),
+            entries: HashTable::with_capacity(n),
             ..Self::default()
         }
     }
 
-    fn key<'a>(slot: &RuleSlot, rules: &'a [Arc<RuleWrapper>]) -> &'a str {
-        match rules[slot.0 as usize].unwrap_inner().index_kind() {
-            Some(RuleIndexKind::Domain(key) | RuleIndexKind::DomainSuffix(key)) => key,
-            _ => unreachable!("non-domain rule in domain index"),
-        }
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
-    fn insert(
-        &mut self,
-        key: &str,
-        idx: u32,
-        rules: &[Arc<RuleWrapper>],
-        overflow: &mut Duplicates,
-    ) {
-        self.min_len = self.min_len.min(key.len());
-        self.max_len = self.max_len.max(key.len());
-        let hash = self.hash.hash_one(key);
-        if let Some(slot) = self.slots.find(hash, |s| Self::key(s, rules) == key) {
-            slot.push(idx, overflow);
+    #[inline]
+    fn key<'a>(entry: &ArenaEntry, arena: &'a [u8]) -> &'a [u8] {
+        let start = entry.off as usize;
+        &arena[start..start + entry.len as usize]
+    }
+
+    fn insert(&mut self, key: &str, idx: u32) {
+        let kb = key.as_bytes();
+        let len = kb.len();
+        self.min_len = self.min_len.min(len);
+        self.max_len = self.max_len.max(len);
+        if len < 128 {
+            self.len_mask |= 1u128 << len;
+        }
+        let idx_usize = idx as usize;
+        self.min_rule = self.min_rule.min(idx_usize);
+        self.max_rule = self.max_rule.max(idx_usize);
+
+        let hash = self.hash.hash_one(kb);
+        let arena = &self.arena;
+        if let Some(entry) = self.entries.find(hash, |e| Self::key(e, arena) == kb) {
+            self.overflow.entry(entry.first).or_default().push(idx);
         } else {
-            self.slots.insert_unique(hash, RuleSlot(idx), |s| {
-                self.hash.hash_one(Self::key(s, rules))
-            });
+            let off = u32::try_from(self.arena.len()).expect("domain index arena exceeds 4 GiB");
+            self.arena.extend_from_slice(kb);
+            let entry = ArenaEntry {
+                off,
+                len: len as u32,
+                first: idx,
+            };
+            let arena = &self.arena;
+            let hasher = &self.hash;
+            self.entries
+                .insert_unique(hash, entry, |e| hasher.hash_one(Self::key(e, arena)));
         }
     }
 
-    fn get(&self, key: &str, rules: &[Arc<RuleWrapper>]) -> Option<RuleSlot> {
-        if key.len() < self.min_len || key.len() > self.max_len {
+    fn finish(&mut self) {
+        self.arena.shrink_to_fit();
+    }
+
+    #[inline]
+    fn has_len(&self, len: usize) -> bool {
+        if len < self.min_len || len > self.max_len {
+            return false;
+        }
+        len >= 128 || (self.len_mask & (1u128 << len)) != 0
+    }
+
+    #[inline]
+    fn get_enabled<D: DisableCheck>(
+        &self,
+        key: &[u8],
+        min_idx: usize,
+        disabled: &D,
+    ) -> Option<usize> {
+        if !self.has_len(key.len()) {
             return None;
         }
-        self.slots
-            .find(self.hash.hash_one(key), |s| Self::key(s, rules) == key)
-            .copied()
+        let hash = self.hash.hash_one(key);
+        let arena = &self.arena;
+        let entry = self.entries.find(hash, |e| Self::key(e, arena) == key)?;
+        let overflow = if self.overflow.is_empty() {
+            None
+        } else {
+            self.overflow.get(&entry.first).map(Vec::as_slice)
+        };
+        first_enabled_slot(entry.first, overflow, min_idx, disabled)
     }
 }
 
+/// Multi-pattern Aho-Corasick index for `DOMAIN-KEYWORD` rules.
+#[derive(Debug)]
+struct KeywordIndex {
+    ac: Option<AhoCorasick>,
+    slots: Box<[u32]>,
+    overflow: HashMap<u32, Vec<u32>, FastRandomState>,
+    min_rule: usize,
+    max_rule: usize,
+}
+
+impl Default for KeywordIndex {
+    fn default() -> Self {
+        Self {
+            ac: None,
+            slots: Box::new([]),
+            overflow: HashMap::with_hasher(FastRandomState::default()),
+            min_rule: usize::MAX,
+            max_rule: 0,
+        }
+    }
+}
+
+impl KeywordIndex {
+    fn build(items: &[(u32, &str)], fallback: &mut Vec<usize>) -> Self {
+        if items.is_empty() {
+            return Self::default();
+        }
+        let mut unique: Vec<&str> = Vec::with_capacity(items.len());
+        let mut slots: Vec<u32> = Vec::with_capacity(items.len());
+        let mut seen: HashMap<&str, u32, FastRandomState> =
+            HashMap::with_capacity_and_hasher(items.len(), FastRandomState::default());
+        let mut overflow: HashMap<u32, Vec<u32>, FastRandomState> =
+            HashMap::with_hasher(FastRandomState::default());
+        let mut min_rule = usize::MAX;
+        let mut max_rule = 0usize;
+
+        for &(idx, pat) in items {
+            let iu = idx as usize;
+            min_rule = min_rule.min(iu);
+            max_rule = max_rule.max(iu);
+            if let Some(&pat_id) = seen.get(pat) {
+                overflow.entry(pat_id).or_default().push(idx);
+            } else {
+                let pat_id = unique.len() as u32;
+                seen.insert(pat, pat_id);
+                unique.push(pat);
+                slots.push(idx);
+            }
+        }
+
+        match AhoCorasickBuilder::new()
+            .match_kind(MatchKind::Standard)
+            .build(&unique)
+        {
+            Ok(ac) => Self {
+                ac: Some(ac),
+                slots: slots.into_boxed_slice(),
+                overflow,
+                min_rule,
+                max_rule,
+            },
+            Err(_) => {
+                for &(idx, _) in items {
+                    fallback.push(idx as usize);
+                }
+                Self::default()
+            }
+        }
+    }
+
+    fn first_match<D: DisableCheck>(
+        &self,
+        lower: &str,
+        min_idx: usize,
+        best: &mut Option<usize>,
+        disabled: &D,
+    ) {
+        let Some(ac) = &self.ac else {
+            return;
+        };
+        if lower.is_empty() || should_skip_index(self.min_rule, self.max_rule, min_idx, *best) {
+            return;
+        }
+        for mat in ac.find_overlapping_iter(lower) {
+            let pat_id = mat.pattern().as_usize();
+            let first = self.slots[pat_id];
+            let overflow = if self.overflow.is_empty() {
+                None
+            } else {
+                self.overflow.get(&(pat_id as u32)).map(Vec::as_slice)
+            };
+            if let Some(idx) = first_enabled_slot(first, overflow, min_idx, disabled) {
+                update_best(best, idx);
+                if *best == Some(min_idx) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Compiled chunk of RE2-compatible `DOMAIN-REGEX` rules.
+#[derive(Debug)]
+struct RegexChunk {
+    set: RegexSet,
+    slots: Box<[u32]>,
+    min_rule: usize,
+    max_rule: usize,
+}
+
+/// Shared `RegexSet` index for RE2-compatible `DOMAIN-REGEX` rules.
+#[derive(Debug)]
+struct RegexIndex {
+    chunks: Box<[RegexChunk]>,
+    overflow: HashMap<u32, Vec<u32>, FastRandomState>,
+    matches_empty: bool,
+    min_rule: usize,
+    max_rule: usize,
+}
+
+impl Default for RegexIndex {
+    fn default() -> Self {
+        Self {
+            chunks: Box::new([]),
+            overflow: HashMap::with_hasher(FastRandomState::default()),
+            matches_empty: false,
+            min_rule: usize::MAX,
+            max_rule: 0,
+        }
+    }
+}
+
+impl RegexIndex {
+    fn build(items: &[(u32, &str)], fallback: &mut Vec<usize>) -> Self {
+        if items.is_empty() {
+            return Self::default();
+        }
+        let mut unique: Vec<&str> = Vec::with_capacity(items.len());
+        let mut first_slots: Vec<u32> = Vec::with_capacity(items.len());
+        let mut seen: HashMap<&str, u32, FastRandomState> =
+            HashMap::with_capacity_and_hasher(items.len(), FastRandomState::default());
+        let mut overflow: HashMap<u32, Vec<u32>, FastRandomState> =
+            HashMap::with_hasher(FastRandomState::default());
+
+        for &(idx, pat) in items {
+            if let Some(&first_rule) = seen.get(pat) {
+                overflow.entry(first_rule).or_default().push(idx);
+            } else {
+                seen.insert(pat, idx);
+                unique.push(pat);
+                first_slots.push(idx);
+            }
+        }
+
+        let mut chunks = Vec::new();
+        compile_str_regex_chunks(&unique, &first_slots, &overflow, &mut chunks, fallback);
+        let mut min_rule = usize::MAX;
+        let mut max_rule = 0usize;
+        let mut matches_empty = false;
+        for chunk in &chunks {
+            min_rule = min_rule.min(chunk.min_rule);
+            max_rule = max_rule.max(chunk.max_rule);
+            if chunk.set.is_match("") {
+                matches_empty = true;
+            }
+        }
+        Self {
+            chunks: chunks.into_boxed_slice(),
+            overflow,
+            matches_empty,
+            min_rule,
+            max_rule,
+        }
+    }
+
+    fn first_match<D: DisableCheck>(
+        &self,
+        lower: &str,
+        min_idx: usize,
+        best: &mut Option<usize>,
+        disabled: &D,
+    ) {
+        if self.chunks.is_empty()
+            || (lower.is_empty() && !self.matches_empty)
+            || should_skip_index(self.min_rule, self.max_rule, min_idx, *best)
+        {
+            return;
+        }
+        for chunk in &self.chunks {
+            if should_skip_index(chunk.min_rule, chunk.max_rule, min_idx, *best) {
+                continue;
+            }
+            if !chunk.set.is_match(lower) {
+                continue;
+            }
+            for pat_idx in chunk.set.matches(lower) {
+                let first = chunk.slots[pat_idx];
+                let overflow = if self.overflow.is_empty() {
+                    None
+                } else {
+                    self.overflow.get(&first).map(Vec::as_slice)
+                };
+                if let Some(idx) = first_enabled_slot(first, overflow, min_idx, disabled) {
+                    update_best(best, idx);
+                    if *best == Some(min_idx) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn compile_str_regex_chunks(
+    patterns: &[&str],
+    slots: &[u32],
+    overflow: &HashMap<u32, Vec<u32>, FastRandomState>,
+    out: &mut Vec<RegexChunk>,
+    fallback: &mut Vec<usize>,
+) {
+    if patterns.is_empty() {
+        return;
+    }
+    match RegexSetBuilder::new(patterns)
+        .case_insensitive(true)
+        .build()
+    {
+        Ok(set) => {
+            let (min_rule, max_rule) = slot_bounds(slots, overflow);
+            out.push(RegexChunk {
+                set,
+                slots: slots.to_vec().into_boxed_slice(),
+                min_rule,
+                max_rule,
+            });
+        }
+        Err(_) if patterns.len() > 1 => {
+            let mid = patterns.len() / 2;
+            compile_str_regex_chunks(&patterns[..mid], &slots[..mid], overflow, out, fallback);
+            compile_str_regex_chunks(&patterns[mid..], &slots[mid..], overflow, out, fallback);
+        }
+        Err(_) => {
+            let first = slots[0];
+            fallback.push(first as usize);
+            if let Some(dups) = overflow.get(&first) {
+                fallback.extend(dups.iter().map(|&idx| idx as usize));
+            }
+        }
+    }
+}
+
+/// Compiled chunk of byte-level `DOMAIN-WILDCARD` rules.
+#[derive(Debug)]
+struct ByteRegexChunk {
+    set: regex::bytes::RegexSet,
+    slots: Box<[u32]>,
+    min_rule: usize,
+    max_rule: usize,
+}
+
+/// Shared byte-level `RegexSet` index for `DOMAIN-WILDCARD` rules.
+///
+/// Each wildcard is compiled as `\A...\z` with `unicode(false)` and `dot_matches_new_line(true)`,
+/// matching `wildcard::match_bytes` byte-for-byte.
+#[derive(Debug)]
+struct WildcardIndex {
+    chunks: Box<[ByteRegexChunk]>,
+    overflow: HashMap<u32, Vec<u32>, FastRandomState>,
+    matches_empty: bool,
+    min_rule: usize,
+    max_rule: usize,
+}
+
+impl Default for WildcardIndex {
+    fn default() -> Self {
+        Self {
+            chunks: Box::new([]),
+            overflow: HashMap::with_hasher(FastRandomState::default()),
+            matches_empty: false,
+            min_rule: usize::MAX,
+            max_rule: 0,
+        }
+    }
+}
+
+fn wildcard_to_byte_regex(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len() * 2 + 4);
+    out.push_str(r"\A");
+    let mut prev_star = false;
+    for &b in pattern.as_bytes() {
+        if b == b'*' {
+            if !prev_star {
+                out.push_str(".*");
+                prev_star = true;
+            }
+            continue;
+        }
+        prev_star = false;
+        if b == b'?' {
+            out.push('.');
+        } else if (0x20..=0x7e).contains(&b) {
+            if matches!(
+                b,
+                b'\\'
+                    | b'.'
+                    | b'+'
+                    | b'*'
+                    | b'?'
+                    | b'('
+                    | b')'
+                    | b'|'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | b'^'
+                    | b'$'
+                    | b'#'
+                    | b'&'
+                    | b'-'
+                    | b'~'
+            ) {
+                out.push('\\');
+            }
+            out.push(char::from(b));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "\\x{b:02x}");
+        }
+    }
+    out.push_str(r"\z");
+    out
+}
+
+impl WildcardIndex {
+    fn build(items: &[(u32, &str)], fallback: &mut Vec<usize>) -> Self {
+        if items.is_empty() {
+            return Self::default();
+        }
+        let mut unique: Vec<String> = Vec::with_capacity(items.len());
+        let mut first_slots: Vec<u32> = Vec::with_capacity(items.len());
+        let mut seen: HashMap<&str, u32, FastRandomState> =
+            HashMap::with_capacity_and_hasher(items.len(), FastRandomState::default());
+        let mut overflow: HashMap<u32, Vec<u32>, FastRandomState> =
+            HashMap::with_hasher(FastRandomState::default());
+
+        for &(idx, pat) in items {
+            if let Some(&first_rule) = seen.get(pat) {
+                overflow.entry(first_rule).or_default().push(idx);
+            } else {
+                seen.insert(pat, idx);
+                unique.push(wildcard_to_byte_regex(pat));
+                first_slots.push(idx);
+            }
+        }
+
+        let refs: Vec<&str> = unique.iter().map(String::as_str).collect();
+        let mut chunks = Vec::new();
+        compile_byte_regex_chunks(&refs, &first_slots, &overflow, &mut chunks, fallback);
+        let mut min_rule = usize::MAX;
+        let mut max_rule = 0usize;
+        let mut matches_empty = false;
+        for chunk in &chunks {
+            min_rule = min_rule.min(chunk.min_rule);
+            max_rule = max_rule.max(chunk.max_rule);
+            if chunk.set.is_match(b"") {
+                matches_empty = true;
+            }
+        }
+        Self {
+            chunks: chunks.into_boxed_slice(),
+            overflow,
+            matches_empty,
+            min_rule,
+            max_rule,
+        }
+    }
+
+    fn first_match<D: DisableCheck>(
+        &self,
+        lower: &[u8],
+        min_idx: usize,
+        best: &mut Option<usize>,
+        disabled: &D,
+    ) {
+        if self.chunks.is_empty()
+            || (lower.is_empty() && !self.matches_empty)
+            || should_skip_index(self.min_rule, self.max_rule, min_idx, *best)
+        {
+            return;
+        }
+        for chunk in &self.chunks {
+            if should_skip_index(chunk.min_rule, chunk.max_rule, min_idx, *best) {
+                continue;
+            }
+            if !chunk.set.is_match(lower) {
+                continue;
+            }
+            for pat_idx in chunk.set.matches(lower) {
+                let first = chunk.slots[pat_idx];
+                let overflow = if self.overflow.is_empty() {
+                    None
+                } else {
+                    self.overflow.get(&first).map(Vec::as_slice)
+                };
+                if let Some(idx) = first_enabled_slot(first, overflow, min_idx, disabled) {
+                    update_best(best, idx);
+                    if *best == Some(min_idx) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn compile_byte_regex_chunks(
+    patterns: &[&str],
+    slots: &[u32],
+    overflow: &HashMap<u32, Vec<u32>, FastRandomState>,
+    out: &mut Vec<ByteRegexChunk>,
+    fallback: &mut Vec<usize>,
+) {
+    if patterns.is_empty() {
+        return;
+    }
+    match regex::bytes::RegexSetBuilder::new(patterns)
+        .unicode(false)
+        .dot_matches_new_line(true)
+        .build()
+    {
+        Ok(set) => {
+            let (min_rule, max_rule) = slot_bounds(slots, overflow);
+            out.push(ByteRegexChunk {
+                set,
+                slots: slots.to_vec().into_boxed_slice(),
+                min_rule,
+                max_rule,
+            });
+        }
+        Err(_) if patterns.len() > 1 => {
+            let mid = patterns.len() / 2;
+            compile_byte_regex_chunks(&patterns[..mid], &slots[..mid], overflow, out, fallback);
+            compile_byte_regex_chunks(&patterns[mid..], &slots[mid..], overflow, out, fallback);
+        }
+        Err(_) => {
+            let first = slots[0];
+            fallback.push(first as usize);
+            if let Some(dups) = overflow.get(&first) {
+                fallback.extend(dups.iter().map(|&idx| idx as usize));
+            }
+        }
+    }
+}
+
+fn slot_bounds(
+    slots: &[u32],
+    overflow: &HashMap<u32, Vec<u32>, FastRandomState>,
+) -> (usize, usize) {
+    let mut min_rule = usize::MAX;
+    let mut max_rule = 0usize;
+    for &first in slots {
+        let iu = first as usize;
+        min_rule = min_rule.min(iu);
+        max_rule = max_rule.max(iu);
+        if let Some(dups) = overflow.get(&first)
+            && let Some(&last) = dups.last()
+        {
+            max_rule = max_rule.max(last as usize);
+        }
+    }
+    (min_rule, max_rule)
+}
+
+/// 4-bit stride radix trie node for IPv4/IPv6 CIDR rules.
 #[derive(Debug, Clone, Copy)]
 struct CidrNode {
-    children: [u32; 2],
-    slot: RuleSlot,
+    children: [u32; 16],
+    slot: u32,
 }
 
 impl CidrNode {
     const fn empty() -> Self {
         Self {
-            children: [NONE_IDX, NONE_IDX],
-            slot: RuleSlot(NONE_IDX),
+            children: [NONE_IDX; 16],
+            slot: NONE_IDX,
         }
     }
 }
 
-/// Compact flat binary prefix trie returning the smallest enabled matching rule index.
-#[derive(Debug, Default)]
-struct IpCidrTrie {
+/// Compact 4-bit stride prefix trie returning the smallest enabled matching rule index.
+///
+/// Reduces IPv4 lookups from up to 32 dependent loads to at most 8 (often 4–6) and IPv6
+/// lookups from up to 128 to at most 32. Overflow lists are keyed by `node_idx` so
+/// prefix lengths that expand across sibling nibbles stay strictly isolated.
+#[derive(Debug)]
+pub(crate) struct IpCidrTrie {
     nodes: Vec<CidrNode>,
-    overflow: Duplicates,
+    overflow: HashMap<u32, Vec<u32>, FastRandomState>,
     shared_prefix: u128,
-    shared_bits: u32,
+    shared_nibbles: u32,
+    min_rule: usize,
+    max_rule: usize,
+}
+
+impl Default for IpCidrTrie {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            overflow: HashMap::with_hasher(FastRandomState::default()),
+            shared_prefix: 0,
+            shared_nibbles: 0,
+            min_rule: usize::MAX,
+            max_rule: 0,
+        }
+    }
 }
 
 impl IpCidrTrie {
-    fn is_empty(&self) -> bool {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
 
-    fn finish(&mut self) {
-        // A common leading path has consecutive nodes from the first
-        // insertion. Stop at *any* rule, including a disabled one: the
-        // wrapper can change independently of this immutable index.
-        for node in &self.nodes {
-            if node.slot.0 != NONE_IDX {
+    pub(crate) fn finish(&mut self) {
+        let mut node_idx = 0usize;
+        while node_idx < self.nodes.len() {
+            let node = &self.nodes[node_idx];
+            if node.slot != NONE_IDX {
                 break;
             }
-            let bit = match node.children {
-                [NONE_IDX, NONE_IDX] => break,
-                [_, NONE_IDX] => 0,
-                [NONE_IDX, _] => 1,
-                _ => break,
+            let mut single: Option<(u32, u32)> = None;
+            let mut multiple = false;
+            for (nibble, &child) in node.children.iter().enumerate() {
+                if child != NONE_IDX {
+                    if single.is_some() {
+                        multiple = true;
+                        break;
+                    }
+                    single = Some((nibble as u32, child));
+                }
+            }
+            let Some((nibble, child)) = single else {
+                break;
             };
-            self.shared_prefix = (self.shared_prefix << 1) | bit;
-            self.shared_bits += 1;
+            if multiple || child as usize != node_idx + 1 {
+                break;
+            }
+            self.shared_prefix = (self.shared_prefix << 4) | u128::from(nibble);
+            self.shared_nibbles += 1;
+            node_idx += 1;
         }
         self.nodes.shrink_to_fit();
     }
 
-    fn insert_v4(&mut self, addr: u32, bits: u8, rule_idx: u32) {
+    pub(crate) fn insert_v4(&mut self, addr: u32, bits: u8, rule_idx: u32) {
+        let iu = rule_idx as usize;
+        self.min_rule = self.min_rule.min(iu);
+        self.max_rule = self.max_rule.max(iu);
         if self.nodes.is_empty() {
             self.nodes.push(CidrNode::empty());
         }
+        let full_nibbles = usize::from(bits / 4);
+        let rem_bits = bits % 4;
         let mut node = 0usize;
-        for shift in (32 - u32::from(bits)..32).rev() {
-            let bit = ((addr >> shift) & 1) as usize;
-            let next = self.nodes[node].children[bit];
-            if next == NONE_IDX {
-                let created = self.nodes.len() as u32;
-                self.nodes.push(CidrNode::empty());
-                self.nodes[node].children[bit] = created;
-                node = created as usize;
-            } else {
-                node = next as usize;
+        for step in 0..full_nibbles {
+            let shift = 28 - (step * 4) as u32;
+            let nibble = ((addr >> shift) & 0xf) as usize;
+            node = self.ensure_child(node, nibble);
+        }
+        if rem_bits == 0 {
+            self.push_rule(node, rule_idx);
+        } else {
+            let shift = 28 - (full_nibbles * 4) as u32;
+            let top = ((addr >> shift) & 0xf) as usize;
+            let host_bits = 4 - rem_bits;
+            let mask = !((1usize << host_bits) - 1) & 0xf;
+            let base = top & mask;
+            let span = 1usize << host_bits;
+            for nibble in base..base + span {
+                let child = self.ensure_child(node, nibble);
+                self.push_rule(child, rule_idx);
             }
         }
-        self.push_rule(node, rule_idx);
     }
 
-    fn insert_v6(&mut self, addr: u128, bits: u8, rule_idx: u32) {
+    pub(crate) fn insert_v6(&mut self, addr: u128, bits: u8, rule_idx: u32) {
+        let iu = rule_idx as usize;
+        self.min_rule = self.min_rule.min(iu);
+        self.max_rule = self.max_rule.max(iu);
         if self.nodes.is_empty() {
             self.nodes.push(CidrNode::empty());
         }
+        let full_nibbles = usize::from(bits / 4);
+        let rem_bits = bits % 4;
         let mut node = 0usize;
-        for shift in (128 - u32::from(bits)..128).rev() {
-            let bit = ((addr >> shift) & 1) as usize;
-            let next = self.nodes[node].children[bit];
-            if next == NONE_IDX {
-                let created = self.nodes.len() as u32;
-                self.nodes.push(CidrNode::empty());
-                self.nodes[node].children[bit] = created;
-                node = created as usize;
-            } else {
-                node = next as usize;
+        for step in 0..full_nibbles {
+            let shift = 124 - (step * 4) as u32;
+            let nibble = ((addr >> shift) & 0xf) as usize;
+            node = self.ensure_child(node, nibble);
+        }
+        if rem_bits == 0 {
+            self.push_rule(node, rule_idx);
+        } else {
+            let shift = 124 - (full_nibbles * 4) as u32;
+            let top = ((addr >> shift) & 0xf) as usize;
+            let host_bits = 4 - rem_bits;
+            let mask = !((1usize << host_bits) - 1) & 0xf;
+            let base = top & mask;
+            let span = 1usize << host_bits;
+            for nibble in base..base + span {
+                let child = self.ensure_child(node, nibble);
+                self.push_rule(child, rule_idx);
             }
         }
-        self.push_rule(node, rule_idx);
+    }
+
+    #[inline]
+    fn ensure_child(&mut self, node: usize, nibble: usize) -> usize {
+        let next = self.nodes[node].children[nibble];
+        if next == NONE_IDX {
+            let created = self.nodes.len() as u32;
+            self.nodes.push(CidrNode::empty());
+            self.nodes[node].children[nibble] = created;
+            created as usize
+        } else {
+            next as usize
+        }
     }
 
     fn push_rule(&mut self, node: usize, rule_idx: u32) {
         let slot = &mut self.nodes[node].slot;
-        if slot.0 == NONE_IDX {
-            *slot = RuleSlot(rule_idx);
-        } else {
-            slot.push(rule_idx, &mut self.overflow);
+        if *slot == NONE_IDX {
+            *slot = rule_idx;
+        } else if *slot != rule_idx {
+            let list = self.overflow.entry(node as u32).or_default();
+            if list.last().copied() != Some(rule_idx) {
+                list.push(rule_idx);
+            }
         }
     }
 
-    fn best_on_node(
+    #[inline]
+    fn check_node<D: DisableCheck>(
         &self,
         node: usize,
-        rules: &[Arc<RuleWrapper>],
         min_idx: usize,
         best: &mut Option<usize>,
+        disabled: &D,
     ) {
         let slot = self.nodes[node].slot;
-        if slot.0 != NONE_IDX
-            && let Some(idx) = slot.first_enabled(rules, &self.overflow, min_idx)
+        if slot == NONE_IDX {
+            return;
+        }
+        let overflow = if self.overflow.is_empty() {
+            None
+        } else {
+            self.overflow.get(&(node as u32)).map(Vec::as_slice)
+        };
+        if let Some(idx) = first_enabled_slot(slot, overflow, min_idx, disabled) {
+            update_best(best, idx);
+        }
+    }
+
+    fn match_v4<D: DisableCheck>(&self, addr: u32, min_idx: usize, disabled: &D) -> Option<usize> {
+        let rem_nibbles = 8 - self.shared_nibbles;
+        let rem_bits = rem_nibbles * 4;
+        if self.shared_nibbles != 0 {
+            let prefix = if rem_bits == 0 {
+                addr
+            } else {
+                addr >> rem_bits
+            };
+            if prefix != self.shared_prefix as u32 {
+                return None;
+            }
+        }
+        let mut best = None;
+        let mut node = self.shared_nibbles as usize;
+        self.check_node(node, min_idx, &mut best, disabled);
+        let mut shift = rem_bits;
+        while shift >= 4 {
+            shift -= 4;
+            let nibble = ((addr >> shift) & 0xf) as usize;
+            let next = self.nodes[node].children[nibble];
+            if next == NONE_IDX {
+                break;
+            }
+            node = next as usize;
+            self.check_node(node, min_idx, &mut best, disabled);
+        }
+        best
+    }
+
+    fn match_v6<D: DisableCheck>(&self, addr: u128, min_idx: usize, disabled: &D) -> Option<usize> {
+        let rem_nibbles = 32 - self.shared_nibbles;
+        let rem_bits = rem_nibbles * 4;
+        if self.shared_nibbles != 0 {
+            let prefix = if rem_bits == 0 {
+                addr
+            } else {
+                addr >> rem_bits
+            };
+            if prefix != self.shared_prefix {
+                return None;
+            }
+        }
+        let mut best = None;
+        let mut node = self.shared_nibbles as usize;
+        self.check_node(node, min_idx, &mut best, disabled);
+        let mut shift = rem_bits;
+        while shift >= 4 {
+            shift -= 4;
+            let nibble = ((addr >> shift) & 0xf) as usize;
+            let next = self.nodes[node].children[nibble];
+            if next == NONE_IDX {
+                break;
+            }
+            node = next as usize;
+            self.check_node(node, min_idx, &mut best, disabled);
+        }
+        best
+    }
+
+    pub(crate) fn match_ip_no_disabled(&self, ip: IpAddr, min_idx: usize) -> Option<usize> {
+        if self.is_empty() || self.max_rule < min_idx {
+            return None;
+        }
+        match ip {
+            IpAddr::V4(v4) => self.match_v4(u32::from(v4), min_idx, &NoDisabled),
+            IpAddr::V6(v6) => self.match_v6(u128::from(v6), min_idx, &NoDisabled),
+        }
+    }
+}
+
+/// O(1) exact-port hash map + range slice for `DST-PORT` / `SRC-PORT` / `IN-PORT`.
+#[derive(Debug)]
+struct PortIndex {
+    exact: HashMap<u16, u32, FastRandomState>,
+    exact_overflow: HashMap<u16, Vec<u32>, FastRandomState>,
+    ranges: Vec<(u16, u16, u32)>,
+    min_rule: usize,
+    max_rule: usize,
+}
+
+impl Default for PortIndex {
+    fn default() -> Self {
+        Self {
+            exact: HashMap::with_hasher(FastRandomState::default()),
+            exact_overflow: HashMap::with_hasher(FastRandomState::default()),
+            ranges: Vec::new(),
+            min_rule: usize::MAX,
+            max_rule: 0,
+        }
+    }
+}
+
+impl PortIndex {
+    fn insert(&mut self, ranges: &[RangeInclusive<u16>], idx: u32) {
+        let iu = idx as usize;
+        self.min_rule = self.min_rule.min(iu);
+        self.max_rule = self.max_rule.max(iu);
+        for range in ranges {
+            let (start, end) = (*range.start(), *range.end());
+            if start == end {
+                if let Some(&first) = self.exact.get(&start) {
+                    if first != idx {
+                        let list = self.exact_overflow.entry(start).or_default();
+                        if list.last().copied() != Some(idx) {
+                            list.push(idx);
+                        }
+                    }
+                } else {
+                    self.exact.insert(start, idx);
+                }
+            } else {
+                self.ranges.push((start, end, idx));
+            }
+        }
+    }
+
+    fn first_match<D: DisableCheck>(
+        &self,
+        port: u16,
+        min_idx: usize,
+        best: &mut Option<usize>,
+        disabled: &D,
+    ) {
+        if should_skip_index(self.min_rule, self.max_rule, min_idx, *best) {
+            return;
+        }
+        if let Some(&first) = self.exact.get(&port) {
+            let overflow = if self.exact_overflow.is_empty() {
+                None
+            } else {
+                self.exact_overflow.get(&port).map(Vec::as_slice)
+            };
+            if let Some(idx) = first_enabled_slot(first, overflow, min_idx, disabled) {
+                update_best(best, idx);
+            }
+        }
+        for &(start, end, idx) in &self.ranges {
+            let iu = idx as usize;
+            if best.is_some_and(|b| iu >= b) {
+                break;
+            }
+            if iu >= min_idx
+                && port >= start
+                && port <= end
+                && (!D::MAY_HAVE_DISABLED || !disabled.is_disabled(iu))
+            {
+                update_best(best, iu);
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct NetworkIndex {
+    slots: [u32; 2],
+    overflow: [Vec<u32>; 2],
+    min_rule: usize,
+    max_rule: usize,
+}
+
+impl Default for NetworkIndex {
+    fn default() -> Self {
+        Self {
+            slots: [NONE_IDX; 2],
+            overflow: [Vec::new(), Vec::new()],
+            min_rule: usize::MAX,
+            max_rule: 0,
+        }
+    }
+}
+
+impl NetworkIndex {
+    fn insert(&mut self, net: Network, idx: u32) {
+        let bucket = match net {
+            Network::Tcp => 0,
+            Network::Udp => 1,
+            _ => return,
+        };
+        let iu = idx as usize;
+        self.min_rule = self.min_rule.min(iu);
+        self.max_rule = self.max_rule.max(iu);
+        if self.slots[bucket] == NONE_IDX {
+            self.slots[bucket] = idx;
+        } else {
+            self.overflow[bucket].push(idx);
+        }
+    }
+
+    fn first_match<D: DisableCheck>(
+        &self,
+        net: Network,
+        min_idx: usize,
+        best: &mut Option<usize>,
+        disabled: &D,
+    ) {
+        if should_skip_index(self.min_rule, self.max_rule, min_idx, *best) {
+            return;
+        }
+        let bucket = match net {
+            Network::Tcp => 0,
+            Network::Udp => 1,
+            _ => return,
+        };
+        let overflow =
+            (!self.overflow[bucket].is_empty()).then_some(self.overflow[bucket].as_slice());
+        if let Some(idx) = first_enabled_slot(self.slots[bucket], overflow, min_idx, disabled) {
+            update_best(best, idx);
+        }
+    }
+}
+
+const INBOUND_TYPE_COUNT: usize = 21;
+
+const fn inbound_type_bucket(kind: InboundType) -> usize {
+    match kind {
+        InboundType::Http => 0,
+        InboundType::Https => 1,
+        InboundType::Socks4 => 2,
+        InboundType::Socks5 => 3,
+        InboundType::Shadowsocks => 4,
+        InboundType::Snell => 5,
+        InboundType::Vmess => 6,
+        InboundType::Vless => 7,
+        InboundType::Redir => 8,
+        InboundType::TProxy => 9,
+        InboundType::Trojan => 10,
+        InboundType::Tunnel => 11,
+        InboundType::Tun => 12,
+        InboundType::Tuic => 13,
+        InboundType::Hysteria2 => 14,
+        InboundType::AnyTls => 15,
+        InboundType::Mieru => 16,
+        InboundType::Sudoku => 17,
+        InboundType::TrustTunnel => 18,
+        InboundType::ShadowQuic => 19,
+        InboundType::Inner => 20,
+    }
+}
+
+#[derive(Debug)]
+struct InboundTypeIndex {
+    slots: [u32; INBOUND_TYPE_COUNT],
+    overflow: HashMap<u8, Vec<u32>, FastRandomState>,
+    min_rule: usize,
+    max_rule: usize,
+}
+
+impl Default for InboundTypeIndex {
+    fn default() -> Self {
+        Self {
+            slots: [NONE_IDX; INBOUND_TYPE_COUNT],
+            overflow: HashMap::with_hasher(FastRandomState::default()),
+            min_rule: usize::MAX,
+            max_rule: 0,
+        }
+    }
+}
+
+impl InboundTypeIndex {
+    fn insert(&mut self, types: &[InboundType], idx: u32) {
+        let iu = idx as usize;
+        self.min_rule = self.min_rule.min(iu);
+        self.max_rule = self.max_rule.max(iu);
+        for &kind in types {
+            let bucket = inbound_type_bucket(kind);
+            if self.slots[bucket] == NONE_IDX {
+                self.slots[bucket] = idx;
+            } else if self.slots[bucket] != idx {
+                let list = self.overflow.entry(bucket as u8).or_default();
+                if list.last().copied() != Some(idx) {
+                    list.push(idx);
+                }
+            }
+        }
+    }
+
+    fn first_match<D: DisableCheck>(
+        &self,
+        kind: InboundType,
+        min_idx: usize,
+        best: &mut Option<usize>,
+        disabled: &D,
+    ) {
+        if should_skip_index(self.min_rule, self.max_rule, min_idx, *best) {
+            return;
+        }
+        let bucket = inbound_type_bucket(kind);
+        let overflow = if self.overflow.is_empty() {
+            None
+        } else {
+            self.overflow.get(&(bucket as u8)).map(Vec::as_slice)
+        };
+        if let Some(idx) = first_enabled_slot(self.slots[bucket], overflow, min_idx, disabled) {
+            update_best(best, idx);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DscpIndex {
+    slots: [u32; 64],
+    overflow: HashMap<u8, Vec<u32>, FastRandomState>,
+    min_rule: usize,
+    max_rule: usize,
+}
+
+impl Default for DscpIndex {
+    fn default() -> Self {
+        Self {
+            slots: [NONE_IDX; 64],
+            overflow: HashMap::with_hasher(FastRandomState::default()),
+            min_rule: usize::MAX,
+            max_rule: 0,
+        }
+    }
+}
+
+impl DscpIndex {
+    fn insert(&mut self, ranges: &[RangeInclusive<u8>], idx: u32) {
+        let iu = idx as usize;
+        self.min_rule = self.min_rule.min(iu);
+        self.max_rule = self.max_rule.max(iu);
+        let mut push_code = |code: u8| {
+            let b = usize::from(code);
+            if b >= 64 {
+                return;
+            }
+            if self.slots[b] == NONE_IDX {
+                self.slots[b] = idx;
+            } else if self.slots[b] != idx {
+                let list = self.overflow.entry(code).or_default();
+                if list.last().copied() != Some(idx) {
+                    list.push(idx);
+                }
+            }
+        };
+        if ranges.is_empty() {
+            for code in 0..64u8 {
+                push_code(code);
+            }
+        } else {
+            for range in ranges {
+                for code in *range.start()..=*range.end() {
+                    push_code(code);
+                }
+            }
+        }
+    }
+
+    fn first_match<D: DisableCheck>(
+        &self,
+        dscp: u8,
+        min_idx: usize,
+        best: &mut Option<usize>,
+        disabled: &D,
+    ) {
+        if should_skip_index(self.min_rule, self.max_rule, min_idx, *best) || dscp >= 64 {
+            return;
+        }
+        let b = usize::from(dscp);
+        let overflow = if self.overflow.is_empty() {
+            None
+        } else {
+            self.overflow.get(&dscp).map(Vec::as_slice)
+        };
+        if let Some(idx) = first_enabled_slot(self.slots[b], overflow, min_idx, disabled) {
+            update_best(best, idx);
+        }
+    }
+}
+
+/// Only positions and patterns survive reload. Targets, disable flags and
+/// counters are always read from the current generation's wrappers.
+#[derive(Debug)]
+pub(crate) struct RuleIndex {
+    domains: DomainIndex,
+    domain_suffixes: DomainIndex,
+    keywords: KeywordIndex,
+    regexes: RegexIndex,
+    wildcards: WildcardIndex,
+    dst_cidr_v4: IpCidrTrie,
+    dst_cidr_v6: IpCidrTrie,
+    src_cidr_v4: IpCidrTrie,
+    src_cidr_v6: IpCidrTrie,
+    dst_ports: PortIndex,
+    src_ports: PortIndex,
+    in_ports: PortIndex,
+    networks: NetworkIndex,
+    in_types: InboundTypeIndex,
+    dscp: DscpIndex,
+    has_host_indexes: bool,
+}
+
+impl RuleIndex {
+    pub(crate) fn build(rules: &[&dyn Rule], threshold: usize) -> (Option<Self>, Vec<usize>) {
+        let len = rules.len();
+        let mut domain_count = 0usize;
+        let mut suffix_count = 0usize;
+        let mut indexable_count = 0usize;
+        for &rule in rules {
+            match rule.index_kind() {
+                Some(RuleIndexKind::Domain(_)) => {
+                    domain_count += 1;
+                    indexable_count += 1;
+                }
+                Some(RuleIndexKind::DomainSuffix(_)) => {
+                    suffix_count += 1;
+                    indexable_count += 1;
+                }
+                Some(_) => {
+                    indexable_count += 1;
+                }
+                None => {}
+            }
+        }
+        if indexable_count < threshold || len > u32::MAX as usize {
+            return (None, (0..len).collect());
+        }
+
+        let mut domains = DomainIndex::with_capacity(domain_count);
+        let mut domain_suffixes = DomainIndex::with_capacity(suffix_count);
+        let mut keyword_items: Vec<(u32, &str)> = Vec::new();
+        let mut regex_items: Vec<(u32, &str)> = Vec::new();
+        let mut wildcard_items: Vec<(u32, &str)> = Vec::new();
+        let mut dst_cidr_v4 = IpCidrTrie::default();
+        let mut dst_cidr_v6 = IpCidrTrie::default();
+        let mut src_cidr_v4 = IpCidrTrie::default();
+        let mut src_cidr_v6 = IpCidrTrie::default();
+        let mut dst_ports = PortIndex::default();
+        let mut src_ports = PortIndex::default();
+        let mut in_ports = PortIndex::default();
+        let mut networks = NetworkIndex::default();
+        let mut in_types = InboundTypeIndex::default();
+        let mut dscp = DscpIndex::default();
+        let mut fallback = Vec::with_capacity(len - indexable_count);
+
+        for (idx, &rule) in rules.iter().enumerate() {
+            let idx32 = idx as u32;
+            match rule.index_kind() {
+                Some(RuleIndexKind::Domain(domain)) => domains.insert(domain, idx32),
+                Some(RuleIndexKind::DomainSuffix(suffix)) => {
+                    domain_suffixes.insert(suffix, idx32);
+                }
+                Some(RuleIndexKind::DomainKeyword(kw)) => keyword_items.push((idx32, kw)),
+                Some(RuleIndexKind::DomainRegex(re)) => regex_items.push((idx32, re)),
+                Some(RuleIndexKind::DomainWildcard(wc)) => wildcard_items.push((idx32, wc)),
+                Some(RuleIndexKind::IpCidrNoResolve {
+                    prefix,
+                    is_source_ip,
+                }) => insert_cidr(
+                    prefix,
+                    idx32,
+                    if is_source_ip {
+                        (&mut src_cidr_v4, &mut src_cidr_v6)
+                    } else {
+                        (&mut dst_cidr_v4, &mut dst_cidr_v6)
+                    },
+                ),
+                Some(RuleIndexKind::Port { kind, ranges }) => match kind {
+                    PortRuleKind::Dst => dst_ports.insert(ranges, idx32),
+                    PortRuleKind::Src => src_ports.insert(ranges, idx32),
+                    PortRuleKind::In => in_ports.insert(ranges, idx32),
+                },
+                Some(RuleIndexKind::Network(net)) => networks.insert(net, idx32),
+                Some(RuleIndexKind::InboundTypes(types)) => in_types.insert(types, idx32),
+                Some(RuleIndexKind::Dscp(ranges)) => dscp.insert(ranges, idx32),
+                None => fallback.push(idx),
+            }
+        }
+
+        let fb_before = fallback.len();
+        let keywords = KeywordIndex::build(&keyword_items, &mut fallback);
+        let regexes = RegexIndex::build(&regex_items, &mut fallback);
+        let wildcards = WildcardIndex::build(&wildcard_items, &mut fallback);
+        if fallback.len() != fb_before {
+            fallback.sort_unstable();
+        }
+
+        domains.finish();
+        domain_suffixes.finish();
+        for trie in [
+            &mut dst_cidr_v4,
+            &mut dst_cidr_v6,
+            &mut src_cidr_v4,
+            &mut src_cidr_v6,
+        ] {
+            trie.finish();
+        }
+
+        let has_host_indexes = !domains.is_empty()
+            || !domain_suffixes.is_empty()
+            || keywords.ac.is_some()
+            || !regexes.chunks.is_empty()
+            || !wildcards.chunks.is_empty();
+
+        (
+            Some(Self {
+                domains,
+                domain_suffixes,
+                keywords,
+                regexes,
+                wildcards,
+                dst_cidr_v4,
+                dst_cidr_v6,
+                src_cidr_v4,
+                src_cidr_v6,
+                dst_ports,
+                src_ports,
+                in_ports,
+                networks,
+                in_types,
+                dscp,
+                has_host_indexes,
+            }),
+            fallback,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn first_match_no_disabled(
+        &self,
+        metadata: &Metadata,
+        min_idx: usize,
+    ) -> Option<usize> {
+        self.first_match_impl(metadata, min_idx, &NoDisabled)
+    }
+
+    #[inline]
+    fn first_match_impl<D: DisableCheck>(
+        &self,
+        metadata: &Metadata,
+        min_idx: usize,
+        disabled: &D,
+    ) -> Option<usize> {
+        let mut best: Option<usize> = None;
+
+        // 1. Cheapest O(1) metadata attribute checks first to establish a tight `best` bound.
+        self.networks
+            .first_match(metadata.network, min_idx, &mut best, disabled);
+        self.in_types
+            .first_match(metadata.inbound_type, min_idx, &mut best, disabled);
+        self.dscp
+            .first_match(metadata.dscp, min_idx, &mut best, disabled);
+        self.dst_ports
+            .first_match(metadata.dst_port, min_idx, &mut best, disabled);
+        self.src_ports
+            .first_match(metadata.src_port, min_idx, &mut best, disabled);
+        self.in_ports
+            .first_match(metadata.in_port, min_idx, &mut best, disabled);
+        if best == Some(min_idx) {
+            return best;
+        }
+
+        // 2. Host-based indexes share a single lowercase conversion pass.
+        if self.has_host_indexes {
+            let need_domains =
+                !should_skip_index(self.domains.min_rule, self.domains.max_rule, min_idx, best);
+            let need_suffixes = !should_skip_index(
+                self.domain_suffixes.min_rule,
+                self.domain_suffixes.max_rule,
+                min_idx,
+                best,
+            );
+            let need_keywords = !should_skip_index(
+                self.keywords.min_rule,
+                self.keywords.max_rule,
+                min_idx,
+                best,
+            );
+            let need_wildcards = !should_skip_index(
+                self.wildcards.min_rule,
+                self.wildcards.max_rule,
+                min_idx,
+                best,
+            );
+            let need_regexes =
+                !should_skip_index(self.regexes.min_rule, self.regexes.max_rule, min_idx, best);
+
+            if need_domains || need_suffixes || need_keywords || need_wildcards || need_regexes {
+                let host = metadata.rule_host();
+                let mut stack_buf = [0u8; 256];
+                let owned;
+                let lower: &str = if host.is_empty() {
+                    ""
+                } else if !host.is_ascii() {
+                    owned = crate::case::go_to_lower(host);
+                    &owned
+                } else if !host.bytes().any(|b| b.is_ascii_uppercase()) {
+                    host
+                } else if host.len() <= stack_buf.len() {
+                    for (dst, &src) in stack_buf[..host.len()].iter_mut().zip(host.as_bytes()) {
+                        *dst = src.to_ascii_lowercase();
+                    }
+                    std::str::from_utf8(&stack_buf[..host.len()])
+                        .expect("ASCII lowercase preserves UTF-8")
+                } else {
+                    owned = host.to_ascii_lowercase();
+                    &owned
+                };
+                let lower_bytes = lower.as_bytes();
+
+                if !lower_bytes.is_empty() {
+                    if need_domains
+                        && let Some(idx) = self.domains.get_enabled(lower_bytes, min_idx, disabled)
+                    {
+                        update_best(&mut best, idx);
+                        if best == Some(min_idx) {
+                            return best;
+                        }
+                    }
+
+                    if need_suffixes
+                        && !should_skip_index(
+                            self.domain_suffixes.min_rule,
+                            self.domain_suffixes.max_rule,
+                            min_idx,
+                            best,
+                        )
+                    {
+                        if let Some(idx) =
+                            self.domain_suffixes
+                                .get_enabled(lower_bytes, min_idx, disabled)
+                        {
+                            update_best(&mut best, idx);
+                            if best == Some(min_idx) {
+                                return best;
+                            }
+                        }
+                        for dot in memchr::memchr_iter(b'.', lower_bytes) {
+                            let tail = &lower_bytes[dot + 1..];
+                            if tail.len() < self.domain_suffixes.min_len {
+                                break;
+                            }
+                            if let Some(idx) =
+                                self.domain_suffixes.get_enabled(tail, min_idx, disabled)
+                            {
+                                update_best(&mut best, idx);
+                                if best == Some(min_idx) {
+                                    return best;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Multi-pattern automata (skipped automatically if `best <= min_rule`).
+                if need_keywords {
+                    self.keywords
+                        .first_match(lower, min_idx, &mut best, disabled);
+                    if best == Some(min_idx) {
+                        return best;
+                    }
+                }
+                if need_wildcards {
+                    self.wildcards
+                        .first_match(lower_bytes, min_idx, &mut best, disabled);
+                    if best == Some(min_idx) {
+                        return best;
+                    }
+                }
+                if need_regexes {
+                    self.regexes
+                        .first_match(lower, min_idx, &mut best, disabled);
+                    if best == Some(min_idx) {
+                        return best;
+                    }
+                }
+            }
+        }
+
+        // 4. 4-bit stride CIDR tries (skipped automatically if `best <= min_rule`).
+        if let Some(dst_ip) = metadata.dst_ip
+            && let Some(idx) = self.first_dst_ip_match_impl(dst_ip, min_idx, best, disabled)
         {
-            *best = Some(best.map_or(idx, |prev| prev.min(idx)));
-        }
-    }
-
-    fn match_v4(&self, addr: u32, rules: &[Arc<RuleWrapper>], min_idx: usize) -> Option<usize> {
-        let remaining = 32 - self.shared_bits;
-        if self.shared_bits != 0 && addr >> remaining != self.shared_prefix as u32 {
-            return None;
-        }
-        let mut best = None;
-        let mut node = self.shared_bits as usize;
-        self.best_on_node(node, rules, min_idx, &mut best);
-        for shift in (0..remaining).rev() {
-            let bit = ((addr >> shift) & 1) as usize;
-            let next = self.nodes[node].children[bit];
-            if next == NONE_IDX {
-                break;
+            update_best(&mut best, idx);
+            if best == Some(min_idx) {
+                return best;
             }
-            node = next as usize;
-            self.best_on_node(node, rules, min_idx, &mut best);
         }
+
+        if let Some(src_ip) = metadata.src_ip
+            && let Some(idx) = match_ip_trie(
+                src_ip,
+                &self.src_cidr_v4,
+                &self.src_cidr_v6,
+                min_idx,
+                best,
+                disabled,
+            )
+        {
+            update_best(&mut best, idx);
+        }
+
         best
     }
 
-    fn match_v6(&self, addr: u128, rules: &[Arc<RuleWrapper>], min_idx: usize) -> Option<usize> {
-        let remaining = 128 - self.shared_bits;
-        if self.shared_bits != 0 && addr >> remaining != self.shared_prefix {
-            return None;
-        }
-        let mut best = None;
-        let mut node = self.shared_bits as usize;
-        self.best_on_node(node, rules, min_idx, &mut best);
-        for shift in (0..remaining).rev() {
-            let bit = ((addr >> shift) & 1) as usize;
-            let next = self.nodes[node].children[bit];
-            if next == NONE_IDX {
-                break;
-            }
-            node = next as usize;
-            self.best_on_node(node, rules, min_idx, &mut best);
-        }
-        best
+    #[inline]
+    fn first_dst_ip_match_impl<D: DisableCheck>(
+        &self,
+        ip: IpAddr,
+        min_idx: usize,
+        best: Option<usize>,
+        disabled: &D,
+    ) -> Option<usize> {
+        match_ip_trie(
+            ip,
+            &self.dst_cidr_v4,
+            &self.dst_cidr_v6,
+            min_idx,
+            best,
+            disabled,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn first_dst_ip_match_no_disabled(
+        &self,
+        ip: IpAddr,
+        min_idx: usize,
+    ) -> Option<usize> {
+        self.first_dst_ip_match_impl(ip, min_idx, None, &NoDisabled)
     }
 }
 
@@ -262,6 +1614,7 @@ pub struct CompiledRuleTable {
     rules: Vec<Arc<RuleWrapper>>,
     index: Option<Arc<RuleIndex>>,
     fallback: Vec<usize>,
+    disabled_count: AtomicUsize,
     /// Slot i represents one miss for every enabled rule in 0..=i.
     pending: Box<[PrefixMiss]>,
     pending_end: AtomicUsize,
@@ -271,19 +1624,6 @@ pub struct CompiledRuleTable {
 struct PrefixMiss {
     count: AtomicU64,
     at: AtomicU64,
-}
-
-/// Only positions and patterns survive reload. Targets, disable flags and
-/// counters are always read from the current generation's wrappers.
-#[derive(Debug)]
-struct RuleIndex {
-    domains: DomainIndex,
-    domain_suffixes: DomainIndex,
-    str_overflow: Duplicates,
-    dst_cidr_v4: IpCidrTrie,
-    dst_cidr_v6: IpCidrTrie,
-    src_cidr_v4: IpCidrTrie,
-    src_cidr_v6: IpCidrTrie,
 }
 
 impl Default for CompiledRuleTable {
@@ -306,6 +1646,8 @@ impl CompiledRuleTable {
         let len = rules.len();
         let pending = (0..len).map(|_| PrefixMiss::default()).collect();
         let pending_end = AtomicUsize::new(0);
+        let initial_disabled = rules.iter().filter(|r| r.is_disabled()).count();
+        let disabled_count = AtomicUsize::new(initial_disabled);
 
         if let Some(old) = previous
             && let Some(index) = &old.index
@@ -319,91 +1661,20 @@ impl CompiledRuleTable {
                 rules,
                 index: Some(index.clone()),
                 fallback: old.fallback.clone(),
+                disabled_count,
                 pending,
                 pending_end,
             };
         }
 
-        let mut domain_count = 0usize;
-        let mut suffix_count = 0usize;
-        let mut cidr_count = 0usize;
-        for rule in &rules {
-            match rule.unwrap_inner().index_kind() {
-                Some(RuleIndexKind::Domain(_)) => domain_count += 1,
-                Some(RuleIndexKind::DomainSuffix(_)) => suffix_count += 1,
-                Some(RuleIndexKind::IpCidrNoResolve { .. }) => cidr_count += 1,
-                None => {}
-            }
-        }
-        let indexable_count = domain_count + suffix_count + cidr_count;
-
-        if indexable_count < INDEX_THRESHOLD || len > u32::MAX as usize {
-            return Self {
-                rules,
-                index: None,
-                fallback: (0..len).collect(),
-                pending,
-                pending_end,
-            };
-        }
-
-        let mut domains = DomainIndex::with_capacity(domain_count);
-        let mut domain_suffixes = DomainIndex::with_capacity(suffix_count);
-        let mut str_overflow = Duplicates::new();
-        let mut dst_cidr_v4 = IpCidrTrie::default();
-        let mut dst_cidr_v6 = IpCidrTrie::default();
-        let mut src_cidr_v4 = IpCidrTrie::default();
-        let mut src_cidr_v6 = IpCidrTrie::default();
-        let mut fallback = Vec::with_capacity(len - indexable_count);
-
-        for (idx, rule) in rules.iter().enumerate() {
-            let idx32 = idx as u32;
-            match rule.unwrap_inner().index_kind() {
-                Some(RuleIndexKind::Domain(domain)) => {
-                    domains.insert(domain, idx32, &rules, &mut str_overflow);
-                }
-                Some(RuleIndexKind::DomainSuffix(suffix)) => {
-                    domain_suffixes.insert(suffix, idx32, &rules, &mut str_overflow);
-                }
-                Some(RuleIndexKind::IpCidrNoResolve {
-                    prefix,
-                    is_source_ip,
-                }) => insert_cidr(
-                    prefix,
-                    idx32,
-                    if is_source_ip {
-                        (&mut src_cidr_v4, &mut src_cidr_v6)
-                    } else {
-                        (&mut dst_cidr_v4, &mut dst_cidr_v6)
-                    },
-                ),
-                None => fallback.push(idx),
-            }
-        }
-
-        // No nodes can be inserted after publication. Avoid carrying the
-        // final growth slack through every generation that reuses this index.
-        for trie in [
-            &mut dst_cidr_v4,
-            &mut dst_cidr_v6,
-            &mut src_cidr_v4,
-            &mut src_cidr_v6,
-        ] {
-            trie.finish();
-        }
+        let refs: Vec<&dyn Rule> = rules.iter().map(|r| r.unwrap_inner().as_ref()).collect();
+        let (index, fallback) = RuleIndex::build(&refs, INDEX_THRESHOLD);
 
         Self {
             rules,
-            index: Some(Arc::new(RuleIndex {
-                domains,
-                domain_suffixes,
-                str_overflow,
-                dst_cidr_v4,
-                dst_cidr_v6,
-                src_cidr_v4,
-                src_cidr_v6,
-            })),
+            index: index.map(Arc::new),
             fallback,
+            disabled_count,
             pending,
             pending_end,
         }
@@ -424,105 +1695,32 @@ impl CompiledRuleTable {
         &self.fallback
     }
 
+    /// Returns `true` if no rules are currently disabled in this table.
+    #[must_use]
+    pub fn has_disabled_rules(&self) -> bool {
+        self.disabled_count.load(Ordering::Relaxed) != 0
+    }
+
     /// Finds the earliest enabled indexed rule (`>= min_idx`) matching `metadata`.
     #[must_use]
     pub fn first_indexed_match(&self, metadata: &Metadata, min_idx: usize) -> Option<usize> {
         let index = self.index.as_ref()?;
-        let mut best: Option<usize> = None;
-
-        let host = metadata.rule_host();
-        if !index.domains.slots.is_empty() || !index.domain_suffixes.slots.is_empty() {
-            let mut stack_buf = [0u8; 256];
-            let owned;
-            let lower: &str = if !host.is_ascii() {
-                owned = crate::case::go_to_lower(host);
-                &owned
-            } else if host.bytes().all(|b| !b.is_ascii_uppercase()) {
-                host
-            } else if host.len() <= stack_buf.len() {
-                for (dst, &src) in stack_buf[..host.len()].iter_mut().zip(host.as_bytes()) {
-                    *dst = src.to_ascii_lowercase();
-                }
-                std::str::from_utf8(&stack_buf[..host.len()])
-                    .expect("ASCII lowercase preserves UTF-8")
-            } else {
-                owned = host.to_ascii_lowercase();
-                &owned
-            };
-
-            // A match at the lower bound wins outright, even over a more
-            // specific suffix or exact match later in the index.
-            if let Some(rule) = self.rules.get(min_idx)
-                && !rule.is_disabled()
-            {
-                match rule.unwrap_inner().index_kind() {
-                    Some(RuleIndexKind::Domain(key)) if lower == key => return Some(min_idx),
-                    Some(RuleIndexKind::DomainSuffix(key))
-                        if lower
-                            .strip_suffix(key)
-                            .is_some_and(|head| head.is_empty() || head.ends_with('.')) =>
-                    {
-                        return Some(min_idx);
-                    }
-                    _ => {}
-                }
-            }
-
-            if let Some(slot) = index.domains.get(lower, &self.rules)
-                && let Some(idx) = slot.first_enabled(&self.rules, &index.str_overflow, min_idx)
-            {
-                best = Some(idx);
-            }
-
-            let mut suffix = lower;
-            while suffix.len() >= index.domain_suffixes.min_len {
-                if let Some(slot) = index.domain_suffixes.get(suffix, &self.rules)
-                    && let Some(idx) = slot.first_enabled(&self.rules, &index.str_overflow, min_idx)
-                {
-                    best = Some(best.map_or(idx, |prev| prev.min(idx)));
-                }
-                if best == Some(min_idx) {
-                    return best;
-                }
-                let Some((_, tail)) = suffix.split_once('.') else {
-                    break;
-                };
-                suffix = tail;
-            }
+        if self.disabled_count.load(Ordering::Relaxed) == 0 {
+            index.first_match_impl(metadata, min_idx, &NoDisabled)
+        } else {
+            index.first_match_impl(metadata, min_idx, &WrapperDisabled(&self.rules))
         }
-
-        if let Some(dst_ip) = metadata.dst_ip
-            && let Some(idx) = self.first_dst_ip_match(dst_ip, min_idx)
-        {
-            best = Some(best.map_or(idx, |prev| prev.min(idx)));
-        }
-
-        if let Some(src_ip) = metadata.src_ip
-            && let Some(idx) = match_ip_trie(
-                src_ip,
-                &index.src_cidr_v4,
-                &index.src_cidr_v6,
-                &self.rules,
-                min_idx,
-            )
-        {
-            best = Some(best.map_or(idx, |prev| prev.min(idx)));
-        }
-
-        best
     }
 
     /// Queries the `no-resolve` destination IP-CIDR index for `ip` at index `>= min_idx`.
     #[must_use]
     pub fn first_dst_ip_match(&self, ip: IpAddr, min_idx: usize) -> Option<usize> {
         let index = self.index.as_ref()?;
-        match_ip_trie(
-            ip,
-            &index.dst_cidr_v4,
-            &index.dst_cidr_v6,
-            &self.rules,
-            min_idx,
-        )
+        if self.disabled_count.load(Ordering::Relaxed) == 0 {
+            index.first_dst_ip_match_impl(ip, min_idx, None, &NoDisabled)
+        } else {
+            index.first_dst_ip_match_impl(ip, min_idx, None, &WrapperDisabled(&self.rules))
+        }
     }
 
     /// Records one miss for every enabled rule in `0..end_exclusive` in O(1) time.
@@ -563,33 +1761,47 @@ impl CompiledRuleTable {
 
     /// Flushes pending misses before mutating rule disable flags so disabled rules
     /// never lose prior misses or receive subsequent ones.
-    pub fn set_rules_disabled(&self, updates: &HashMap<usize, bool>) {
+    pub fn set_rules_disabled(&self, updates: &StdHashMap<usize, bool>) {
         self.flush_pending_misses();
         for (&idx, &disabled) in updates {
             if let Some(rule) = self.rules.get(idx) {
-                rule.set_disabled(disabled);
+                let was = rule.swap_disabled(disabled);
+                if !was && disabled {
+                    self.disabled_count.fetch_add(1, Ordering::Relaxed);
+                } else if was && !disabled {
+                    self.disabled_count.fetch_sub(1, Ordering::Relaxed);
+                }
             }
         }
     }
 }
 
-fn insert_cidr(prefix: IpPrefix, idx: u32, (v4, v6): (&mut IpCidrTrie, &mut IpCidrTrie)) {
+pub(crate) fn insert_cidr(
+    prefix: IpPrefix,
+    idx: u32,
+    (v4, v6): (&mut IpCidrTrie, &mut IpCidrTrie),
+) {
     match prefix.addr() {
         IpAddr::V4(ip) => v4.insert_v4(u32::from(ip), prefix.bits(), idx),
         IpAddr::V6(ip) => v6.insert_v6(u128::from(ip), prefix.bits(), idx),
     }
 }
 
-fn match_ip_trie(
+fn match_ip_trie<D: DisableCheck>(
     ip: IpAddr,
     v4: &IpCidrTrie,
     v6: &IpCidrTrie,
-    rules: &[Arc<RuleWrapper>],
     min_idx: usize,
+    best: Option<usize>,
+    disabled: &D,
 ) -> Option<usize> {
     match ip {
-        IpAddr::V4(addr) if !v4.is_empty() => v4.match_v4(u32::from(addr), rules, min_idx),
-        IpAddr::V6(addr) if !v6.is_empty() => v6.match_v6(u128::from(addr), rules, min_idx),
+        IpAddr::V4(addr) if !should_skip_index(v4.min_rule, v4.max_rule, min_idx, best) => {
+            v4.match_v4(u32::from(addr), min_idx, disabled)
+        }
+        IpAddr::V6(addr) if !should_skip_index(v6.min_rule, v6.max_rule, min_idx, best) => {
+            v6.match_v6(u128::from(addr), min_idx, disabled)
+        }
         _ => None,
     }
 }
@@ -600,7 +1812,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::Arc;
 
-    use mahoro_common::metadata::Metadata;
+    use mahoro_common::metadata::{InboundType, Metadata, Network};
 
     use super::CompiledRuleTable;
     use crate::rule::parser::parse_rule_line;
@@ -690,6 +1902,159 @@ mod tests {
         assert_eq!(table.first_indexed_match(&meta, 2), Some(2));
         table.set_rules_disabled(&HashMap::from([(0, true)]));
         assert_eq!(table.first_indexed_match(&meta, 0), Some(2));
+    }
+
+    #[test]
+    fn mixed_keywords_regex_wildcards_ports_and_non_nibble_cidrs_match_linear() {
+        let lines = [
+            "DOMAIN-KEYWORD,tracker,KW-1",
+            "DOMAIN-KEYWORD,track,KW-2",
+            "DOMAIN-REGEX,^cdn[0-9]+\\.edge\\.test$,RE-STD",
+            "DOMAIN-REGEX,(?-i)^LOWER\\.test$,RE-CASE",
+            "DOMAIN-REGEX,^look(?=[0-9]+)[0-9]+\\.test$,RE-FANCY",
+            "DOMAIN-WILDCARD,*.cdn-?.test,WC-1",
+            "DOMAIN-WILDCARD,????,WC-UTF8",
+            "IP-CIDR,10.0.0.128/25,CIDR-25,no-resolve",
+            "IP-CIDR,10.0.0.128/28,CIDR-28,no-resolve",
+            "IP-CIDR,192.0.2.9/32,CIDR-32,no-resolve",
+            "DST-PORT,80/443/8000-8080,PORT-DST",
+            "SRC-PORT,50000,PORT-SRC",
+            "NETWORK,UDP,NET-UDP",
+            "IN-TYPE,SOCKS5/HTTP,IN-T",
+            "DSCP,46,DSCP-46",
+            "MATCH,FINAL",
+        ];
+        let table = build_table(&lines);
+        assert!(table.is_indexed());
+        // Only lookaround regex (4) and MATCH (15) remain in fallback.
+        assert_eq!(table.fallback(), &[4, 15]);
+
+        let linear_match = |meta: &Metadata| -> Option<usize> {
+            let mut helper = RuleMatchHelper::default();
+            for (i, rw) in table.rules().iter().enumerate() {
+                if rw.is_disabled() {
+                    continue;
+                }
+                let mut m = meta.clone();
+                if rw.unwrap_inner().matches(&mut m, &mut helper).0 {
+                    return Some(i);
+                }
+            }
+            None
+        };
+
+        let table_match = |meta: &Metadata| -> Option<usize> {
+            let indexed = table.first_indexed_match(meta, 0);
+            let mut helper = RuleMatchHelper::default();
+            for &fb in table.fallback() {
+                if indexed.is_some_and(|b| fb >= b) {
+                    break;
+                }
+                if table.rules()[fb].is_disabled() {
+                    continue;
+                }
+                let mut m = meta.clone();
+                if table.rules()[fb]
+                    .unwrap_inner()
+                    .matches(&mut m, &mut helper)
+                    .0
+                {
+                    return Some(fb);
+                }
+            }
+            indexed
+        };
+
+        let cases = [
+            Metadata {
+                host: "my.tracker.org".into(),
+                inbound_type: InboundType::Tun,
+                ..Default::default()
+            },
+            Metadata {
+                host: "my.track.org".into(),
+                inbound_type: InboundType::Tun,
+                ..Default::default()
+            },
+            Metadata {
+                host: "CDN99.EDGE.TEST".into(),
+                inbound_type: InboundType::Tun,
+                ..Default::default()
+            },
+            Metadata {
+                host: "lower.test".into(),
+                inbound_type: InboundType::Tun,
+                ..Default::default()
+            },
+            Metadata {
+                host: "look42.test".into(),
+                inbound_type: InboundType::Tun,
+                ..Default::default()
+            },
+            Metadata {
+                host: "a.cdn-x.test".into(),
+                inbound_type: InboundType::Tun,
+                ..Default::default()
+            },
+            Metadata {
+                host: "😃".into(),
+                inbound_type: InboundType::Tun,
+                ..Default::default()
+            },
+            Metadata {
+                dst_ip: Some("10.0.0.130".parse().unwrap()),
+                inbound_type: InboundType::Tun,
+                ..Default::default()
+            },
+            Metadata {
+                dst_ip: Some("10.0.0.200".parse().unwrap()),
+                inbound_type: InboundType::Tun,
+                ..Default::default()
+            },
+            Metadata {
+                dst_ip: Some("192.0.2.9".parse().unwrap()),
+                inbound_type: InboundType::Tun,
+                ..Default::default()
+            },
+            Metadata {
+                dst_port: 8042,
+                inbound_type: InboundType::Tun,
+                ..Default::default()
+            },
+            Metadata {
+                src_port: 50000,
+                inbound_type: InboundType::Tun,
+                ..Default::default()
+            },
+            Metadata {
+                network: Network::Udp,
+                inbound_type: InboundType::Tun,
+                ..Default::default()
+            },
+            Metadata {
+                inbound_type: InboundType::Socks5,
+                ..Default::default()
+            },
+            Metadata {
+                dscp: 46,
+                inbound_type: InboundType::Tun,
+                ..Default::default()
+            },
+        ];
+
+        for meta in &cases {
+            assert_eq!(table_match(meta), linear_match(meta), "meta={meta:?}");
+        }
+
+        // Disable /25 rule #7 -> 10.0.0.130 falls through to /28 rule #8, while 10.0.0.200 must NOT hit #8!
+        table.set_rules_disabled(&HashMap::from([(7, true), (0, true)]));
+        for meta in &cases {
+            assert_eq!(
+                table_match(meta),
+                linear_match(meta),
+                "disabled meta={meta:?}"
+            );
+        }
     }
 
     #[test]

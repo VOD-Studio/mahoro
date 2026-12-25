@@ -14,7 +14,7 @@ use mahoro_common::metadata::{InboundType, Metadata, Network};
 
 use crate::case::{equal_fold, go_to_lower, go_to_lower_cow};
 use crate::cidr::{IpPrefix, is_lan};
-use crate::rule::{Rule, RuleError, RuleIndexKind, RuleMatchHelper};
+use crate::rule::{PortRuleKind, Rule, RuleError, RuleIndexKind, RuleMatchHelper};
 use crate::wildcard;
 
 /// Parses `no-resolve` and `src` rule parameters (`rules/common/base.go:27`).
@@ -205,7 +205,11 @@ impl Rule for DomainKeywordRule {
         _helper: &mut RuleMatchHelper<'_>,
     ) -> (bool, String) {
         let domain = go_to_lower_cow(metadata.rule_host());
-        (domain.contains(self.payload()), self.adapter().to_owned())
+        if domain.contains(self.payload()) {
+            (true, self.adapter().to_owned())
+        } else {
+            (false, String::new())
+        }
     }
 
     fn adapter(&self) -> &str {
@@ -215,12 +219,18 @@ impl Rule for DomainKeywordRule {
     fn payload(&self) -> &str {
         self.0.payload()
     }
+
+    fn index_kind(&self) -> Option<RuleIndexKind<'_>> {
+        let keyword = self.payload();
+        (!keyword.is_empty()).then_some(RuleIndexKind::DomainKeyword(keyword))
+    }
 }
 
 /// `DOMAIN-REGEX,<regex>,<adapter>` (supports lookaround/backreferences via `fancy-regex`).
 pub struct DomainRegexRule {
     text: RuleText,
     regex: FancyRegex,
+    standard_regex: bool,
 }
 
 impl fmt::Debug for DomainRegexRule {
@@ -236,11 +246,26 @@ impl DomainRegexRule {
     pub fn new(pattern: &str, adapter: &str) -> Result<Self, RuleError> {
         let regex =
             mahoro_common::regexp::compile(pattern, true).map_err(RuleError::InvalidPayload)?;
+        let standard_regex = is_standard_regex_pattern(pattern);
         Ok(Self {
             text: RuleText::new(pattern, adapter),
             regex,
+            standard_regex,
         })
     }
+}
+
+fn is_standard_regex_pattern(pattern: &str) -> bool {
+    pattern.is_ascii()
+        && !pattern.contains("\\Z")
+        && !pattern.contains("\\G")
+        && !pattern.contains("\\K")
+        && !pattern.contains("\\R")
+        && !pattern.contains("\\k")
+        && regex::RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .build()
+            .is_ok()
 }
 
 impl Rule for DomainRegexRule {
@@ -254,8 +279,11 @@ impl Rule for DomainRegexRule {
         _helper: &mut RuleMatchHelper<'_>,
     ) -> (bool, String) {
         let domain = go_to_lower_cow(metadata.rule_host());
-        let matched = self.regex.is_match(domain.as_ref()).unwrap_or(false);
-        (matched, self.adapter().to_owned())
+        if self.regex.is_match(domain.as_ref()).unwrap_or(false) {
+            (true, self.adapter().to_owned())
+        } else {
+            (false, String::new())
+        }
     }
 
     fn adapter(&self) -> &str {
@@ -264,6 +292,11 @@ impl Rule for DomainRegexRule {
 
     fn payload(&self) -> &str {
         self.text.payload()
+    }
+
+    fn index_kind(&self) -> Option<RuleIndexKind<'_>> {
+        self.standard_regex
+            .then_some(RuleIndexKind::DomainRegex(self.payload()))
     }
 }
 
@@ -289,10 +322,11 @@ impl Rule for DomainWildcardRule {
         _helper: &mut RuleMatchHelper<'_>,
     ) -> (bool, String) {
         let host = go_to_lower_cow(metadata.rule_host());
-        (
-            wildcard::r#match(self.payload(), &host),
-            self.adapter().to_owned(),
-        )
+        if wildcard::r#match(self.payload(), &host) {
+            (true, self.adapter().to_owned())
+        } else {
+            (false, String::new())
+        }
     }
 
     fn adapter(&self) -> &str {
@@ -301,6 +335,10 @@ impl Rule for DomainWildcardRule {
 
     fn payload(&self) -> &str {
         self.0.payload()
+    }
+
+    fn index_kind(&self) -> Option<RuleIndexKind<'_>> {
+        Some(RuleIndexKind::DomainWildcard(self.payload()))
     }
 }
 
@@ -477,6 +515,10 @@ impl Rule for IpCidrRule {
             None
         }
     }
+
+    fn resolve_ip_cidr(&self) -> Option<IpPrefix> {
+        (!self.0.no_resolve && !self.0.is_source_ip).then_some(self.0.prefix)
+    }
 }
 
 /// `IP-SUFFIX` / `SRC-IP-SUFFIX` (matches trailing `bits` of IPv4/IPv6 address).
@@ -558,22 +600,29 @@ impl Rule for GeoIpRule {
             } else {
                 metadata.dst_ip
             };
-            return (address.is_some_and(is_lan), self.adapter().to_owned());
+            return if address.is_some_and(is_lan) {
+                (true, self.adapter().to_owned())
+            } else {
+                (false, String::new())
+            };
         }
         if let Some(matches) = helper.match_geoip {
-            return (
-                matches(country, metadata, self.is_source_ip),
-                self.adapter().to_owned(),
-            );
+            return if matches(country, metadata, self.is_source_ip) {
+                (true, self.adapter().to_owned())
+            } else {
+                (false, String::new())
+            };
         }
         let codes = if self.is_source_ip {
             metadata.src_geo_ip.as_deref()
         } else {
             metadata.dst_geo_ip.as_deref()
         };
-        let matched =
-            codes.is_some_and(|list| list.iter().any(|c| c.eq_ignore_ascii_case(country)));
-        (matched, self.adapter().to_owned())
+        if codes.is_some_and(|list| list.iter().any(|c| c.eq_ignore_ascii_case(country))) {
+            (true, self.adapter().to_owned())
+        } else {
+            (false, String::new())
+        }
     }
 
     fn adapter(&self) -> &str {
@@ -607,11 +656,15 @@ impl Rule for GeoSiteRule {
 
     fn matches(&self, metadata: &mut Metadata, helper: &mut RuleMatchHelper<'_>) -> (bool, String) {
         let host = go_to_lower_cow(metadata.rule_host());
-        let matched = !host.is_empty()
+        if !host.is_empty()
             && helper
                 .match_geosite
-                .is_some_and(|matches| matches(self.payload(), &host));
-        (matched, self.adapter().to_owned())
+                .is_some_and(|matches| matches(self.payload(), &host))
+        {
+            (true, self.adapter().to_owned())
+        } else {
+            (false, String::new())
+        }
     }
 
     fn adapter(&self) -> &str {
@@ -666,18 +719,22 @@ impl Rule for IpAsnRule {
             resolve(metadata);
         }
         if let Some(matches) = helper.match_asn {
-            return (
-                matches(self.payload(), metadata, self.is_source_ip),
-                self.adapter().to_owned(),
-            );
+            return if matches(self.payload(), metadata, self.is_source_ip) {
+                (true, self.adapter().to_owned())
+            } else {
+                (false, String::new())
+            };
         }
         let field = if self.is_source_ip {
             &metadata.src_ip_asn
         } else {
             &metadata.dst_ip_asn
         };
-        let matched = field.split_whitespace().next() == Some(self.payload());
-        (matched, self.adapter().to_owned())
+        if field.split_whitespace().next() == Some(self.payload()) {
+            (true, self.adapter().to_owned())
+        } else {
+            (false, String::new())
+        }
     }
 
     fn adapter(&self) -> &str {
@@ -737,6 +794,18 @@ impl Rule for PortRule {
     fn payload(&self) -> &str {
         self.text.payload()
     }
+
+    fn index_kind(&self) -> Option<RuleIndexKind<'_>> {
+        let kind = match self.rule_type {
+            RuleType::InPort => PortRuleKind::In,
+            RuleType::SrcPort => PortRuleKind::Src,
+            _ => PortRuleKind::Dst,
+        };
+        Some(RuleIndexKind::Port {
+            kind,
+            ranges: &self.ranges,
+        })
+    }
 }
 
 /// `DSCP,<range list>,<adapter>`
@@ -772,12 +841,16 @@ impl Rule for DscpRule {
         metadata: &mut Metadata,
         _helper: &mut RuleMatchHelper<'_>,
     ) -> (bool, String) {
-        let matched = self.ranges.is_empty()
+        if self.ranges.is_empty()
             || self
                 .ranges
                 .iter()
-                .any(|range| range.contains(&metadata.dscp));
-        (matched, self.adapter().to_owned())
+                .any(|range| range.contains(&metadata.dscp))
+        {
+            (true, self.adapter().to_owned())
+        } else {
+            (false, String::new())
+        }
     }
 
     fn adapter(&self) -> &str {
@@ -786,6 +859,10 @@ impl Rule for DscpRule {
 
     fn payload(&self) -> &str {
         self.text.payload()
+    }
+
+    fn index_kind(&self) -> Option<RuleIndexKind<'_>> {
+        Some(RuleIndexKind::Dscp(&self.ranges))
     }
 }
 
@@ -820,8 +897,11 @@ impl NameList {
 
     fn matches(&self, name: &str) -> (bool, String) {
         let payload = self.text.payload();
-        let matched = self.spans.iter().any(|span| &payload[span.clone()] == name);
-        (matched, self.text.adapter().to_owned())
+        if self.spans.iter().any(|span| &payload[span.clone()] == name) {
+            (true, self.text.adapter().to_owned())
+        } else {
+            (false, String::new())
+        }
     }
 }
 
@@ -935,8 +1015,11 @@ impl Rule for InTypeRule {
         metadata: &mut Metadata,
         _helper: &mut RuleMatchHelper<'_>,
     ) -> (bool, String) {
-        let matched = self.types.contains(&metadata.inbound_type);
-        (matched, self.adapter().to_owned())
+        if self.types.contains(&metadata.inbound_type) {
+            (true, self.adapter().to_owned())
+        } else {
+            (false, String::new())
+        }
     }
 
     fn adapter(&self) -> &str {
@@ -945,6 +1028,10 @@ impl Rule for InTypeRule {
 
     fn payload(&self) -> &str {
         self.text.payload()
+    }
+
+    fn index_kind(&self) -> Option<RuleIndexKind<'_>> {
+        Some(RuleIndexKind::InboundTypes(&self.types))
     }
 }
 
@@ -1018,7 +1105,11 @@ impl Rule for ProcessRule {
                 wildcard::r#match(pattern, &go_to_lower_cow(target))
             }
         };
-        (matched, self.adapter().to_owned())
+        if matched {
+            (true, self.adapter().to_owned())
+        } else {
+            (false, String::new())
+        }
     }
 
     fn adapter(&self) -> &str {
@@ -1065,7 +1156,11 @@ impl Rule for NetworkTypeRule {
         metadata: &mut Metadata,
         _helper: &mut RuleMatchHelper<'_>,
     ) -> (bool, String) {
-        (metadata.network == self.network, self.adapter.clone())
+        if metadata.network == self.network {
+            (true, self.adapter.clone())
+        } else {
+            (false, String::new())
+        }
     }
 
     fn adapter(&self) -> &str {
@@ -1074,6 +1169,10 @@ impl Rule for NetworkTypeRule {
 
     fn payload(&self) -> &str {
         self.network.as_str()
+    }
+
+    fn index_kind(&self) -> Option<RuleIndexKind<'_>> {
+        Some(RuleIndexKind::Network(self.network))
     }
 }
 
@@ -1213,7 +1312,11 @@ impl Rule for RuleSetRefRule {
         if self.is_source_ip {
             metadata.swap_src_dst();
         }
-        (matched, self.adapter().to_owned())
+        if matched {
+            (true, self.adapter().to_owned())
+        } else {
+            (false, String::new())
+        }
     }
 
     fn adapter(&self) -> &str {
