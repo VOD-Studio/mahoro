@@ -115,6 +115,19 @@ fn try_decode_base64(encoded: &[u8]) -> Result<Vec<u8>, base64::DecodeError> {
     }
 }
 
+// Go's convert.TryDecodeBase64 selects padded vs raw by length % 4 and tries standard then URL-safe.
+fn try_decode_base64_any(encoded: &[u8]) -> Result<Vec<u8>, base64::DecodeError> {
+    if encoded.len().is_multiple_of(4) {
+        STANDARD_PADDED
+            .decode(encoded)
+            .or_else(|_| URL_PADDED.decode(encoded))
+    } else {
+        STANDARD_RAW
+            .decode(encoded)
+            .or_else(|_| URL_RAW.decode(encoded))
+    }
+}
+
 fn valid_url_escapes(body: &str) -> bool {
     let mut bytes = body.as_bytes().iter();
     while let Some(byte) = bytes.next() {
@@ -213,7 +226,7 @@ fn shadowsocks(body: &str, names: &mut HashMap<String, usize>) -> Option<Definit
     );
     let legacy;
     let endpoint = if endpoint.port.is_empty() {
-        legacy = STANDARD_RAW.decode(endpoint.server.as_bytes()).ok()?;
+        legacy = try_decode_base64_any(endpoint.server.as_bytes()).ok()?;
         Endpoint::parse(std::str::from_utf8(&legacy).ok()?)?
     } else {
         endpoint
@@ -372,7 +385,7 @@ fn trojan(body: &str, names: &mut HashMap<String, usize>) -> Option<Definition> 
                 &mut definition,
                 &network,
                 get("path"),
-                "",
+                get("host"),
                 random_user_agent(),
             );
             definition.insert("ws-opts".to_owned(), DynValue::Map(options));
@@ -1027,5 +1040,71 @@ mod tests {
             text("00112233-4455-6677-8899-aabbccddeeff")
         );
         assert_eq!(empty_pass["password"], text(""));
+    }
+
+    #[test]
+    fn trojan_ws_and_httpupgrade_links_preserve_host_header() {
+        for (link, expected_host, http_upgrade) in [
+            (
+                "trojan://secret@192.0.2.1:443?security=tls&type=ws&host=cdn.example.com&path=%2Fws#trojan-ws",
+                Some("cdn.example.com"),
+                false,
+            ),
+            (
+                "trojan://secret@192.0.2.1:443?security=tls&sni=front.example.com&type=ws&host=cdn.example.com&path=%2Fws#trojan-ws",
+                Some("cdn.example.com"),
+                false,
+            ),
+            (
+                "trojan://secret@192.0.2.1:443?security=tls&type=ws&path=%2Fws#trojan-ws",
+                None,
+                false,
+            ),
+            (
+                "trojan://secret@192.0.2.1:443?security=tls&type=httpupgrade&host=cdn.example.com&path=%2Fup#trojan-up",
+                Some("cdn.example.com"),
+                true,
+            ),
+        ] {
+            let definitions = convert(link.as_bytes()).unwrap();
+            assert_eq!(definitions.len(), 1);
+            assert_eq!(definitions[0]["network"], text("ws"));
+            let DynValue::Map(ws_opts) = &definitions[0]["ws-opts"] else {
+                panic!("missing ws-opts");
+            };
+            assert_eq!(
+                ws_opts.get("v2ray-http-upgrade"),
+                http_upgrade.then_some(&DynValue::Bool(true))
+            );
+            let DynValue::Map(headers) = &ws_opts["headers"] else {
+                panic!("missing ws-opts.headers");
+            };
+            assert_eq!(
+                headers.get("Host"),
+                expected_host.map(text).as_ref(),
+                "{link}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_ss_share_links_decode_padded_and_url_safe_base64() {
+        use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+
+        let plain = b"aes-256-gcm:~~~~@192.0.2.1:8888";
+        for encoded in [
+            STANDARD.encode(plain),
+            STANDARD_NO_PAD.encode(plain),
+            URL_SAFE.encode(plain),
+            URL_SAFE_NO_PAD.encode(plain),
+        ] {
+            let link = format!("ss://{encoded}#ss-legacy");
+            let definitions = convert(link.as_bytes()).unwrap();
+            assert_eq!(definitions.len(), 1, "{link}");
+            assert_eq!(definitions[0]["server"], text("192.0.2.1"));
+            assert_eq!(definitions[0]["port"], text("8888"));
+            assert_eq!(definitions[0]["cipher"], text("aes-256-gcm"));
+            assert_eq!(definitions[0]["password"], text("~~~~"));
+        }
     }
 }
