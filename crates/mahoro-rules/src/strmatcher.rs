@@ -5,8 +5,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::ops::Range;
 
-use regex::Regex;
+use regex::{Regex, RegexSet};
 
 /// Matcher kind mirroring `component/geodata/strmatcher.Type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -76,17 +77,53 @@ fn match_domain_suffix(pattern: &str, s: &str) -> bool {
     s.len() == pattern.len() || s.as_bytes()[s.len() - pattern.len() - 1] == b'.'
 }
 
+/// Compiles `patterns` into the fewest [`RegexSet`]s allowed by `regex`'s size budget.
+///
+/// Almost all real-world lists compile into a single [`RegexSet`]. If a huge custom list
+/// hits [`regex::Error::CompiledTooBig`], it is split recursively so valid lists keep working.
+pub(crate) fn compile_regex_set_chunks(
+    patterns: &[&str],
+) -> Result<Vec<(RegexSet, Range<usize>)>, regex::Error> {
+    fn build(
+        patterns: &[&str],
+        offset: usize,
+        out: &mut Vec<(RegexSet, Range<usize>)>,
+    ) -> Result<(), regex::Error> {
+        if patterns.is_empty() {
+            return Ok(());
+        }
+        match RegexSet::new(patterns) {
+            Ok(set) => {
+                out.push((set, offset..offset + patterns.len()));
+                Ok(())
+            }
+            Err(regex::Error::CompiledTooBig(_)) if patterns.len() > 1 => {
+                let mid = patterns.len() / 2;
+                build(&patterns[..mid], offset, out)?;
+                build(&patterns[mid..], offset + mid, out)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    let mut out = Vec::new();
+    build(patterns, 0, &mut out)?;
+    Ok(out)
+}
+
 /// Multi-pattern indexed matcher group mirroring `strmatcher.MphMatcherGroup` / `IndexMatcher`.
 ///
 /// Full and domain-suffix patterns are indexed in O(1) hash tables by domain/suffix labels;
-/// substring and regex patterns are scanned sequentially. Returns 1-based pattern IDs matching
-/// mihomo's `AddPattern` convention.
+/// substring patterns are scanned sequentially and batch-added regexes share compiled
+/// [`RegexSet`]s. Returns 1-based pattern IDs matching mihomo's `AddPattern` convention.
 #[derive(Debug, Default)]
 pub struct MatcherGroup {
     next_id: u32,
     full_map: HashMap<String, Vec<u32>>,
     domain_map: HashMap<String, Vec<u32>>,
-    linear: Vec<(u32, StrMatcher)>,
+    substrs: Vec<(u32, Box<str>)>,
+    regex_sets: Vec<(RegexSet, Box<[u32]>)>,
+    regexes: Vec<(u32, Regex)>,
 }
 
 impl MatcherGroup {
@@ -102,27 +139,56 @@ impl MatcherGroup {
         pattern: &str,
         matcher_type: MatcherType,
     ) -> Result<u32, regex::Error> {
-        self.next_id += 1;
-        let id = self.next_id;
         match matcher_type {
             MatcherType::Full => {
+                self.next_id += 1;
+                let id = self.next_id;
                 self.full_map
                     .entry(pattern.to_owned())
                     .or_default()
                     .push(id);
+                Ok(id)
             }
             MatcherType::Domain => {
+                self.next_id += 1;
+                let id = self.next_id;
                 self.domain_map
                     .entry(pattern.to_owned())
                     .or_default()
                     .push(id);
+                Ok(id)
             }
-            MatcherType::Substr | MatcherType::Regex => {
-                let matcher = StrMatcher::new(matcher_type, pattern)?;
-                self.linear.push((id, matcher));
+            MatcherType::Substr => {
+                self.next_id += 1;
+                let id = self.next_id;
+                self.substrs.push((id, pattern.into()));
+                Ok(id)
+            }
+            MatcherType::Regex => {
+                let re = Regex::new(pattern)?;
+                self.next_id += 1;
+                let id = self.next_id;
+                self.regexes.push((id, re));
+                Ok(id)
             }
         }
-        Ok(id)
+    }
+
+    /// Compiles and adds a batch of regex patterns as shared [`RegexSet`]s, returning
+    /// their 1-based identifiers in input order.
+    pub fn add_regex_patterns(&mut self, patterns: &[&str]) -> Result<Vec<u32>, regex::Error> {
+        if patterns.is_empty() {
+            return Ok(Vec::new());
+        }
+        let chunks = compile_regex_set_chunks(patterns)?;
+        let base = self.next_id;
+        let ids: Vec<u32> = (1..=patterns.len() as u32).map(|n| base + n).collect();
+        self.next_id += patterns.len() as u32;
+        for (set, range) in chunks {
+            self.regex_sets
+                .push((set, ids[range].to_vec().into_boxed_slice()));
+        }
+        Ok(ids)
     }
 
     /// Returns all pattern IDs that match `input`.
@@ -149,8 +215,20 @@ impl MatcherGroup {
             }
         }
 
-        for (id, matcher) in &self.linear {
-            if matcher.is_match(input) {
+        for (id, pat) in &self.substrs {
+            if input.contains(pat.as_ref()) {
+                out.push(*id);
+            }
+        }
+
+        for (set, ids) in &self.regex_sets {
+            for idx in set.matches(input) {
+                out.push(ids[idx]);
+            }
+        }
+
+        for (id, re) in &self.regexes {
+            if re.is_match(input) {
                 out.push(*id);
             }
         }
@@ -178,7 +256,11 @@ impl MatcherGroup {
                 }
             }
         }
-        self.linear.iter().any(|(_, m)| m.is_match(input))
+        self.substrs
+            .iter()
+            .any(|(_, pat)| input.contains(pat.as_ref()))
+            || self.regex_sets.iter().any(|(set, _)| set.is_match(input))
+            || self.regexes.iter().any(|(_, re)| re.is_match(input))
     }
 
     /// Returns the total number of patterns added to this group.
@@ -239,5 +321,28 @@ mod tests {
         assert_eq!(g.match_ids("ad.tracker.example"), vec![id_sub]);
         assert_eq!(g.match_ids("api-7.net"), vec![id_re]);
         assert!(g.match_ids("unmatched.test").is_empty());
+    }
+
+    #[test]
+    fn matcher_group_batch_regex_preserves_ids_and_validation() {
+        let mut g = MatcherGroup::new();
+        let id_full = g.add_pattern("exact.org", MatcherType::Full).unwrap();
+        let batch_ids = g
+            .add_regex_patterns(&[r"^cdn[0-9]+\.example\.com$", r"^cdn42\.", r"\.internal$"])
+            .unwrap();
+        assert_eq!(batch_ids, vec![2, 3, 4]);
+        assert_eq!(g.len(), 4);
+
+        assert_eq!(g.match_ids("exact.org"), vec![id_full]);
+        assert_eq!(g.match_ids("cdn42.example.com"), vec![2, 3]);
+        assert_eq!(g.match_ids("db.internal"), vec![4]);
+        assert!(g.is_match("cdn9.example.com"));
+        assert!(!g.is_match("cdnx.example.com"));
+
+        // Invalid regex rejects without advancing next_id.
+        assert!(g.add_regex_patterns(&[r"^ok$", r"["]).is_err());
+        assert_eq!(g.len(), 4);
+        assert!(g.add_pattern(r"[", MatcherType::Regex).is_err());
+        assert_eq!(g.len(), 4);
     }
 }

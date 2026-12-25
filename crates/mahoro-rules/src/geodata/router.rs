@@ -6,9 +6,10 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use prost::{Enumeration, Message, Oneof};
+use regex::RegexSet;
 
 use crate::cidr::{CidrError, IpCidrSet, IpPrefix};
-use crate::strmatcher::{MatcherGroup, MatcherType, StrMatcher};
+use crate::strmatcher::{MatcherGroup, MatcherType, compile_regex_set_chunks};
 use crate::trie::{DomainError, DomainSet, DomainSetBuilder};
 
 /// Protobuf `Domain.Type` (`config.proto:12`).
@@ -193,7 +194,8 @@ pub trait DomainMatcher: Send + Sync {
 #[derive(Debug)]
 pub struct SuccinctDomainMatcher {
     set: Option<DomainSet>,
-    other_matchers: Vec<StrMatcher>,
+    plain_matchers: Box<[Box<str>]>,
+    regex_sets: Box<[RegexSet]>,
     count: usize,
 }
 
@@ -201,18 +203,23 @@ impl SuccinctDomainMatcher {
     /// Builds a succinct domain matcher from protobuf [`Domain`] entries.
     pub fn from_domains(domains: &[Domain]) -> Result<Self, RouterError> {
         let mut builder = DomainSetBuilder::new();
-        let mut other_matchers = Vec::new();
+        let mut plain_matchers = Vec::new();
+        let mut regex_patterns = Vec::new();
+        let mut suffix_buf = String::new();
 
         for d in domains {
             match d.domain_type()? {
                 DomainType::Plain => {
-                    other_matchers.push(StrMatcher::new(MatcherType::Substr, &d.value)?);
+                    plain_matchers.push(d.value.as_str().into());
                 }
                 DomainType::Regex => {
-                    other_matchers.push(StrMatcher::new(MatcherType::Regex, &d.value)?);
+                    regex_patterns.push(d.value.as_str());
                 }
                 DomainType::Domain => {
-                    builder.insert(&format!("+.{}", d.value))?;
+                    suffix_buf.clear();
+                    suffix_buf.push_str("+.");
+                    suffix_buf.push_str(&d.value);
+                    builder.insert(&suffix_buf)?;
                 }
                 DomainType::Full => {
                     builder.insert(&d.value)?;
@@ -220,9 +227,16 @@ impl SuccinctDomainMatcher {
             }
         }
 
+        let regex_sets = compile_regex_set_chunks(&regex_patterns)?
+            .into_iter()
+            .map(|(set, _)| set)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+
         Ok(Self {
             set: builder.build(),
-            other_matchers,
+            plain_matchers: plain_matchers.into_boxed_slice(),
+            regex_sets,
             count: domains.len(),
         })
     }
@@ -235,11 +249,14 @@ impl DomainMatcher for SuccinctDomainMatcher {
         {
             return true;
         }
-        if self.other_matchers.is_empty() {
+        if self.plain_matchers.is_empty() && self.regex_sets.is_empty() {
             return false;
         }
         let lowered = crate::case::go_to_lower_cow(domain);
-        self.other_matchers.iter().any(|m| m.is_match(&lowered))
+        self.plain_matchers
+            .iter()
+            .any(|pat| lowered.contains(pat.as_ref()))
+            || self.regex_sets.iter().any(|set| set.is_match(&lowered))
     }
 
     fn count(&self) -> usize {
@@ -258,9 +275,17 @@ impl MphDomainMatcher {
     /// Builds an indexed domain matcher group from protobuf [`Domain`] entries.
     pub fn from_domains(domains: &[Domain]) -> Result<Self, RouterError> {
         let mut group = MatcherGroup::new();
+        let mut regex_patterns = Vec::new();
         for d in domains {
-            let mtype = d.domain_type()?.to_matcher_type();
-            group.add_pattern(&d.value, mtype)?;
+            match d.domain_type()?.to_matcher_type() {
+                MatcherType::Regex => regex_patterns.push(d.value.as_str()),
+                mtype => {
+                    group.add_pattern(&d.value, mtype)?;
+                }
+            }
+        }
+        if !regex_patterns.is_empty() {
+            group.add_regex_patterns(&regex_patterns)?;
         }
         Ok(Self {
             group,
@@ -462,5 +487,48 @@ mod tests {
 
         let not_ip = NotIpMatcher(ip_matcher);
         assert!(not_ip.match_ip("1.1.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn merged_regex_set_matches_multiple_patterns_and_rejects_invalid() {
+        let domains = vec![
+            Domain {
+                r#type: DomainType::Regex as i32,
+                value: r"^img[0-9]+\.cdn\.example$".to_owned(),
+                attribute: vec![],
+            },
+            Domain {
+                r#type: DomainType::Regex as i32,
+                value: r"^video-[a-z]+\.stream\.net$".to_owned(),
+                attribute: vec![],
+            },
+            Domain {
+                r#type: DomainType::Plain as i32,
+                value: "analytics".to_owned(),
+                attribute: vec![],
+            },
+        ];
+
+        let succinct = SuccinctDomainMatcher::from_domains(&domains).unwrap();
+        let mph = MphDomainMatcher::from_domains(&domains).unwrap();
+        for (host, expected) in [
+            ("img01.cdn.example", true),
+            ("IMG99.CDN.EXAMPLE", true),
+            ("video-hk.stream.net", true),
+            ("a.analytics.org", true),
+            ("imgx.cdn.example", false),
+            ("video-123.stream.net", false),
+        ] {
+            assert_eq!(succinct.apply_domain(host), expected, "succinct {host}");
+            assert_eq!(mph.apply_domain(host), expected, "mph {host}");
+        }
+
+        let invalid = [Domain {
+            r#type: DomainType::Regex as i32,
+            value: "[unclosed".to_owned(),
+            attribute: vec![],
+        }];
+        assert!(SuccinctDomainMatcher::from_domains(&invalid).is_err());
+        assert!(MphDomainMatcher::from_domains(&invalid).is_err());
     }
 }

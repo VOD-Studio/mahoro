@@ -233,24 +233,27 @@ impl<T> DomainTrie<T> {
     /// Compiles this trie into an immutable, MRSv1-compatible succinct [`DomainSet`].
     #[must_use]
     pub fn to_domain_set(&self) -> Option<DomainSet> {
-        let mut keys = Vec::new();
+        let mut buf = Vec::new();
+        let mut spans = Vec::new();
         self.foreach(|domain, _| {
-            let internal = if domain.starts_with(DOMAIN_STEP) {
-                format!("{COMPLEX_WILDCARD}{domain}")
-            } else {
-                domain
-            };
-            keys.push(reverse_runes(&internal));
+            let start = u32::try_from(buf.len()).expect("domain set arena exceeds 4 GiB");
+            push_reversed_runes(&mut buf, &domain);
+            if domain.starts_with(DOMAIN_STEP) {
+                buf.push(COMPLEX_WILDCARD_BYTE);
+            }
+            let end = u32::try_from(buf.len()).expect("domain set arena exceeds 4 GiB");
+            spans.push((start, end));
             true
         });
-        build_domain_set(keys)
+        build_domain_set(buf, spans)
     }
 }
 
 /// Incremental builder for an immutable succinct [`DomainSet`].
 #[derive(Debug, Default)]
 pub struct DomainSetBuilder {
-    keys: Vec<String>,
+    buf: Vec<u8>,
+    spans: Vec<(u32, u32)>,
 }
 
 impl DomainSetBuilder {
@@ -260,55 +263,93 @@ impl DomainSetBuilder {
         Self::default()
     }
 
+    fn reserve_span(&mut self, additional: usize) -> Result<u32, DomainError> {
+        let start = self.buf.len();
+        let end = start.checked_add(additional);
+        if end.is_none_or(|len| len > u32::MAX as usize) {
+            return Err(invalid_domain("", "domain set exceeds 4 GiB limit"));
+        }
+        Ok(start as u32)
+    }
+
     /// Validates and adds a domain pattern (same syntax as [`DomainTrie::insert`]).
     pub fn insert(&mut self, domain: &str) -> Result<(), DomainError> {
+        validate_domain(domain)?;
         if domain.is_ascii() {
-            validate_domain(domain)?;
             let bytes = domain.as_bytes();
             if bytes.starts_with(b"+.") {
-                self.keys.push(reverse_ascii_lower(&bytes[2..], None));
-                self.keys.push(reverse_ascii_lower(bytes, None));
+                let start = self.reserve_span(bytes.len())?;
+                self.buf
+                    .extend(bytes.iter().rev().map(u8::to_ascii_lowercase));
+                let end = self.buf.len() as u32;
+                // Reversed `+.domain` ends with `.+`, so `start..end - 2` is reversed `domain`.
+                self.spans.push((start, end - 2));
+                self.spans.push((start, end));
             } else if bytes.starts_with(b".") {
-                self.keys
-                    .push(reverse_ascii_lower(bytes, Some(COMPLEX_WILDCARD_BYTE)));
+                let start = self.reserve_span(bytes.len() + 1)?;
+                self.buf
+                    .extend(bytes.iter().rev().map(u8::to_ascii_lowercase));
+                self.buf.push(COMPLEX_WILDCARD_BYTE);
+                let end = self.buf.len() as u32;
+                self.spans.push((start, end));
             } else {
-                self.keys.push(reverse_ascii_lower(bytes, None));
+                let start = self.reserve_span(bytes.len())?;
+                self.buf
+                    .extend(bytes.iter().rev().map(u8::to_ascii_lowercase));
+                let end = self.buf.len() as u32;
+                self.spans.push((start, end));
             }
             return Ok(());
         }
-        let mut parts = valid_and_split_domain(domain)?;
-        if parts[0] == COMPLEX_WILDCARD {
-            self.insert_parts(&parts[1..]);
-            self.insert_parts(&parts);
+        let lowered = go_to_lower_cow(domain);
+        if lowered.starts_with("+.") {
+            let start = self.reserve_span(lowered.len())?;
+            push_reversed_runes(&mut self.buf, &lowered);
+            let end = self.buf.len() as u32;
+            self.spans.push((start, end - 2));
+            self.spans.push((start, end));
+        } else if lowered.starts_with('.') {
+            let start = self.reserve_span(lowered.len() + 1)?;
+            push_reversed_runes(&mut self.buf, &lowered);
+            self.buf.push(COMPLEX_WILDCARD_BYTE);
+            let end = self.buf.len() as u32;
+            self.spans.push((start, end));
         } else {
-            if parts[0] == DOT_WILDCARD {
-                parts[0] = COMPLEX_WILDCARD.to_owned();
-            }
-            self.insert_parts(&parts);
+            let start = self.reserve_span(lowered.len())?;
+            push_reversed_runes(&mut self.buf, &lowered);
+            let end = self.buf.len() as u32;
+            self.spans.push((start, end));
         }
         Ok(())
     }
 
+    #[cfg(test)]
     fn insert_parts(&mut self, parts: &[String]) {
-        self.keys.push(reverse_runes(&parts.join(DOMAIN_STEP)));
+        let joined = parts.join(DOMAIN_STEP);
+        let start = u32::try_from(self.buf.len()).expect("domain set arena exceeds 4 GiB");
+        push_reversed_runes(&mut self.buf, &joined);
+        let end = u32::try_from(self.buf.len()).expect("domain set arena exceeds 4 GiB");
+        self.spans.push((start, end));
     }
 
     /// Returns `true` if no domain patterns have been collected.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        self.spans.is_empty()
     }
 
     /// Discards all collected domain patterns.
     pub fn reset(&mut self) {
-        self.keys.clear();
+        self.buf.clear();
+        self.spans.clear();
     }
 
     /// Consumes accumulated patterns and constructs an immutable [`DomainSet`].
     #[must_use]
     pub fn build(&mut self) -> Option<DomainSet> {
-        let keys = std::mem::take(&mut self.keys);
-        build_domain_set(keys)
+        let buf = std::mem::take(&mut self.buf);
+        let spans = std::mem::take(&mut self.spans);
+        build_domain_set(buf, spans)
     }
 }
 
@@ -495,8 +536,8 @@ impl DomainSet {
             return Err(DomainError::InvalidVersion(version[0]));
         }
 
-        let leaves = read_words(r)?;
-        let label_bitmap = read_words(r)?;
+        let mut leaves = read_words(r)?;
+        let mut label_bitmap = read_words(r)?;
         let labels_len = read_pos_len(r)?;
         let mut labels = Vec::new();
         r.take(labels_len as u64).read_to_end(&mut labels)?;
@@ -504,6 +545,9 @@ impl DomainSet {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
         check_node_layout(&label_bitmap, labels_len)?;
+        leaves.shrink_to_fit();
+        label_bitmap.shrink_to_fit();
+        labels.shrink_to_fit();
 
         let mut ds = Self {
             leaves,
@@ -662,44 +706,48 @@ fn validate_domain(domain: &str) -> Result<(), DomainError> {
     Ok(())
 }
 
-fn reverse_ascii_lower(bytes: &[u8], suffix: Option<u8>) -> String {
-    let mut out = Vec::with_capacity(bytes.len() + usize::from(suffix.is_some()));
-    out.extend(bytes.iter().rev().map(u8::to_ascii_lowercase));
-    if let Some(byte) = suffix {
-        out.push(byte);
+fn push_reversed_runes(out: &mut Vec<u8>, s: &str) {
+    out.reserve(s.len());
+    let mut utf8 = [0u8; 4];
+    for ch in s.chars().rev() {
+        out.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
     }
-    String::from_utf8(out).expect("ASCII bytes are valid UTF-8")
 }
 
-fn build_domain_set(mut keys: Vec<String>) -> Option<DomainSet> {
-    if keys.is_empty() {
+#[inline]
+fn key_bytes(buf: &[u8], span: (u32, u32)) -> &[u8] {
+    &buf[span.0 as usize..span.1 as usize]
+}
+
+fn build_domain_set(buf: Vec<u8>, mut spans: Vec<(u32, u32)>) -> Option<DomainSet> {
+    if spans.is_empty() {
         return None;
     }
-    keys.sort_unstable();
-    keys.dedup();
+    spans.sort_unstable_by(|&a, &b| key_bytes(&buf, a).cmp(key_bytes(&buf, b)));
+    spans.dedup_by(|a, b| key_bytes(&buf, *a) == key_bytes(&buf, *b));
 
     let mut leaves: Vec<u64> = Vec::new();
     let mut label_bitmap: Vec<u64> = Vec::new();
     let mut labels: Vec<u8> = Vec::new();
 
+    let count = u32::try_from(spans.len()).expect("domain set exceeds u32::MAX entries");
     let mut l_idx: usize = 0;
     let mut node_id: usize = 0;
-    let mut queue: Vec<(usize, usize)> = Vec::with_capacity(keys.len());
-    queue.push((0, keys.len()));
-    let mut next: Vec<(usize, usize)> = Vec::with_capacity(keys.len());
+    let mut queue: Vec<(u32, u32)> = vec![(0, count)];
+    let mut next: Vec<(u32, u32)> = Vec::new();
 
     let mut col: usize = 0;
     while !queue.is_empty() {
         for &(mut s, e) in &queue {
-            if col == keys[s].len() {
+            if col == key_bytes(&buf, spans[s as usize]).len() {
                 s += 1;
                 set_bit(&mut leaves, node_id, true);
             }
             let mut j = s;
             while j < e {
                 let frm = j;
-                let byte = keys[frm].as_bytes()[col];
-                while j < e && keys[j].as_bytes()[col] == byte {
+                let byte = key_bytes(&buf, spans[frm as usize])[col];
+                while j < e && key_bytes(&buf, spans[j as usize])[col] == byte {
                     j += 1;
                 }
                 next.push((frm, j));
@@ -715,6 +763,10 @@ fn build_domain_set(mut keys: Vec<String>) -> Option<DomainSet> {
         next.clear();
         col += 1;
     }
+
+    leaves.shrink_to_fit();
+    label_bitmap.shrink_to_fit();
+    labels.shrink_to_fit();
 
     let mut ds = DomainSet {
         leaves,
@@ -989,5 +1041,48 @@ mod tests {
         for domain in invalid_inputs {
             assert!(fast.insert(domain).is_err(), "accepted {domain:?}");
         }
+    }
+
+    #[test]
+    fn domain_set_builder_dedups_and_trims_backing_vectors() {
+        let mut builder = DomainSetBuilder::new();
+        for pat in [
+            "+.example.com",
+            "+.EXAMPLE.COM",
+            "example.com",
+            ".sub.测试.org",
+            "+.测试.org",
+            "*.cdn.example.net",
+        ] {
+            builder.insert(pat).unwrap();
+        }
+        builder.reset();
+        assert!(builder.is_empty());
+        assert!(builder.build().is_none());
+
+        for i in 0..200 {
+            builder.insert(&format!("+.host-{i}.example.com")).unwrap();
+        }
+        builder.insert("+.测试.example").unwrap();
+        builder.insert(".only-sub.测试.org").unwrap();
+        let ds = builder.build().unwrap();
+
+        assert_eq!(ds.leaves.capacity(), ds.leaves.len());
+        assert_eq!(ds.label_bitmap.capacity(), ds.label_bitmap.len());
+        assert_eq!(ds.labels.capacity(), ds.labels.len());
+        assert!(ds.has("host-42.example.com"));
+        assert!(ds.has("a.host-42.example.com"));
+        assert!(ds.has("测试.example"));
+        assert!(ds.has("sub.测试.example"));
+        assert!(!ds.has("only-sub.测试.org"));
+        assert!(ds.has("a.only-sub.测试.org"));
+
+        let mut buf = Vec::new();
+        ds.write_bin(&mut buf).unwrap();
+        let decoded = DomainSet::read_bin(&mut Cursor::new(&buf)).unwrap();
+        assert_eq!(decoded, ds);
+        assert_eq!(decoded.leaves.capacity(), decoded.leaves.len());
+        assert_eq!(decoded.label_bitmap.capacity(), decoded.label_bitmap.len());
+        assert_eq!(decoded.labels.capacity(), decoded.labels.len());
     }
 }
