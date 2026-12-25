@@ -42,16 +42,8 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
                     payload,
                     frame_len,
                 }) => {
-                    let size = payload.len();
-                    output
-                        .get_mut(..size)
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "packet read buffer too small",
-                            )
-                        })?
-                        .copy_from_slice(payload);
+                    let size = payload.len().min(output.len());
+                    output[..size].copy_from_slice(&payload[..size]);
                     self.buffer.drain(..frame_len);
                     return Ok((size, source));
                 }

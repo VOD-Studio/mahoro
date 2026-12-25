@@ -56,7 +56,6 @@ impl UotVersion {
 }
 
 pub struct UotClient<IO> {
-    version: UotVersion,
     reader: Mutex<PacketReader<ReadHalf<IO>>>,
     writer: Mutex<WriteHalf<IO>>,
 }
@@ -75,7 +74,6 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> UotClient<IO> {
         }
         let (reader, writer) = tokio::io::split(stream);
         Ok(Self {
-            version,
             reader: Mutex::new(PacketReader::new(reader)),
             writer: Mutex::new(writer),
         })
@@ -93,11 +91,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> UotClient<IO> {
         let mut writer = self.writer.lock().await;
         writer.write_all(&frame).await?;
         writer.flush().await?;
-        // Match the legacy unvectored writer's statistics.
-        Ok(match self.version {
-            UotVersion::Legacy => frame.len(),
-            UotVersion::V2 => payload.len(),
-        })
+        Ok(payload.len())
     }
 
     pub async fn recv_from(&self, output: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
@@ -165,5 +159,37 @@ mod tests {
             uot.recv_from(&mut output).await.unwrap(),
             (0, "127.0.0.1:54".parse().unwrap())
         );
+    }
+
+    #[tokio::test]
+    async fn short_receive_buffer_silently_truncates_and_legacy_send_returns_payload_len() {
+        let target: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let (client, mut upstream) = tokio::io::duplex(1024);
+        let uot = UotClient::connect(client, UotVersion::Legacy, target)
+            .await
+            .unwrap();
+
+        let written = uot.send_to(b"hello", target).await.unwrap();
+        assert_eq!(written, 5);
+        let mut wire = [0; 14];
+        upstream.read_exact(&mut wire).await.unwrap();
+        assert_eq!(&wire[9..], b"hello");
+
+        // Send a 6-byte datagram followed by a 2-byte datagram and read with a 4-byte buffer.
+        upstream
+            .write_all(&[
+                0, 127, 0, 0, 1, 0, 53, 0, 6, b'a', b'b', b'c', b'd', b'e', b'f', 0, 127, 0, 0, 1,
+                0, 54, 0, 2, b'o', b'k',
+            ])
+            .await
+            .unwrap();
+        let mut small = [0; 4];
+        let (n, peer) = uot.recv_from(&mut small).await.unwrap();
+        assert_eq!((n, peer), (4, "127.0.0.1:53".parse().unwrap()));
+        assert_eq!(&small, b"abcd");
+
+        let (n, peer) = uot.recv_from(&mut small).await.unwrap();
+        assert_eq!((n, peer), (2, "127.0.0.1:54".parse().unwrap()));
+        assert_eq!(&small[..2], b"ok");
     }
 }
