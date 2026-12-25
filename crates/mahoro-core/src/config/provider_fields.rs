@@ -228,7 +228,7 @@ pub(super) fn proxy(fields: &StructureDecoder<'_>) -> Result<(), String> {
     if let Some(DynValue::Map(options)) = fields.get("health-check") {
         let health = StructureDecoder::new_weak(options);
         let expected = decode_text(&health, "expected-status", "health-check.expected-status")?;
-        parse_unsigned_ranges(&expected, |code| code as u16)?;
+        parse_unsigned_ranges::<u16>(&expected)?;
     }
     match decode_text(fields, "type", "type")?.as_str() {
         "file" | "http" | "inline" => Ok(()),

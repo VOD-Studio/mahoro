@@ -364,25 +364,7 @@ impl Protocol {
 }
 
 fn parse_ports(list: &[String]) -> Result<Vec<RangeInclusive<u16>>, String> {
-    list.iter()
-        .filter(|port| !port.is_empty())
-        .map(|port| {
-            let port = port.trim();
-            if port.is_empty() {
-                return Ok(0..=0);
-            }
-            let (start, end) = port.split_once('-').unwrap_or((port, port));
-            let parse = |value: &str| {
-                value
-                    .trim_matches(['[', ']', ' '])
-                    .parse::<u64>()
-                    .map(|number| number as u16)
-                    .map_err(|_| format!("invalid range: {port}"))
-            };
-            let (start, end) = (parse(start)?, parse(end)?);
-            Ok(start.min(end)..=start.max(end))
-        })
-        .collect()
+    mahoro_common::integer_ranges::parse_unsigned_ranges_from_list::<u16>(list)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

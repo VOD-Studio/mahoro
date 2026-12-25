@@ -26,24 +26,10 @@ pub(super) struct Hopping {
 
 impl Hopping {
     pub(super) fn parse(ports: &str, interval: &str) -> Result<Option<Self>, String> {
-        let ports = ports.trim();
-        if ports.is_empty() || ports == "*" {
-            return Ok(None);
-        }
-        let mut count = 0;
-        let mut ranges = Vec::new();
-        for segment in ports.split([',', '/']) {
-            count += 1;
-            if count > 28 {
-                return Err(
-                    "intRanges error, too many ranges to use, maximum support 28 ranges".to_owned(),
-                );
-            }
-            if !segment.is_empty() {
-                let (start, end) = range(segment)?;
-                ranges.push((start as u16, end as u16));
-            }
-        }
+        let ranges: Vec<_> = mahoro_common::integer_ranges::parse_unsigned_ranges::<u16>(ports)?
+            .into_iter()
+            .map(|r| (*r.start(), *r.end()))
+            .collect();
         if ranges.is_empty() {
             return Ok(None);
         }
@@ -213,5 +199,7 @@ mod tests {
         }
         assert!(Hopping::parse("*", "invalid").unwrap().is_none());
         assert!(Hopping::parse("443", "unparseable").is_err());
+        assert!(Hopping::parse("65536", "").is_err());
+        assert!(Hopping::parse("80-65536", "").is_err());
     }
 }
