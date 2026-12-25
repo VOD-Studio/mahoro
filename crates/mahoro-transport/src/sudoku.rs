@@ -20,6 +20,7 @@ pub mod obfs;
 pub mod raw;
 pub mod session;
 pub mod session_keys;
+pub mod tsudoku;
 pub mod uot;
 
 const HEADER_LEN: usize = 12;
