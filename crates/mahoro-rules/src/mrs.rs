@@ -269,8 +269,52 @@ impl MrsRuleset {
             return Self::decode_mrs(buf, behavior);
         }
 
-        let lines = parse_rule_lines(buf, format)?;
-        Self::from_lines(lines.iter().map(String::as_str), behavior)
+        let mut pending = PendingMrsBuilder::new(behavior)?;
+        let mut insert_err = None;
+        visit_rule_lines(buf, format, |rule| {
+            if insert_err.is_none()
+                && let Err(error) = pending.insert(rule, &mut |_| {})
+            {
+                insert_err = Some(error);
+            }
+        })?;
+        if let Some(error) = insert_err {
+            return Err(error);
+        }
+        pending.finish()
+    }
+
+    /// Parses a ruleset from owned `text`, `yaml`, or `mrs` bytes, dropping
+    /// the raw input buffer before compiling or finalizing the matcher.
+    pub fn parse_owned(
+        buf: Vec<u8>,
+        behavior: RuleBehavior,
+        format: RuleFormat,
+    ) -> Result<Self, MrsError> {
+        if behavior == RuleBehavior::Classical {
+            return Err(MrsError::InvalidFormat(
+                "classical behavior is not supported by MRS".to_owned(),
+            ));
+        }
+
+        if format == RuleFormat::Mrs {
+            return Self::decode_mrs_owned(buf, behavior);
+        }
+
+        let mut pending = PendingMrsBuilder::new(behavior)?;
+        let mut insert_err = None;
+        visit_rule_lines(&buf, format, |rule| {
+            if insert_err.is_none()
+                && let Err(error) = pending.insert(rule, &mut |_| {})
+            {
+                insert_err = Some(error);
+            }
+        })?;
+        drop(buf);
+        if let Some(error) = insert_err {
+            return Err(error);
+        }
+        pending.finish()
     }
 
     pub(crate) fn from_lines<'a>(
@@ -285,53 +329,11 @@ impl MrsRuleset {
         behavior: RuleBehavior,
         warn: &mut dyn FnMut(RuleWarning<'_>),
     ) -> Result<Self, MrsError> {
-        match behavior {
-            RuleBehavior::Domain => {
-                let mut builder = DomainSetBuilder::new();
-                let mut count = 0usize;
-                for rule in lines {
-                    if rule.contains('/') {
-                        warn(RuleWarning::Domain {
-                            rule,
-                            reason: "slash is not allowed",
-                        });
-                        continue;
-                    }
-                    match builder.insert(rule) {
-                        Ok(()) => count += 1,
-                        Err(DomainError::InvalidDomain { reason, .. }) => {
-                            warn(RuleWarning::Domain {
-                                rule,
-                                reason: &reason,
-                            });
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                if count == 0 {
-                    return Err(MrsError::EmptyRule);
-                }
-                let set = builder.build().ok_or(MrsError::EmptyRule)?;
-                Ok(Self::Domain { count, set })
-            }
-            RuleBehavior::IpCidr => {
-                let mut set = IpCidrSet::new();
-                let mut count = 0usize;
-                for rule in lines {
-                    if set.add_ip_cidr_str(rule).is_ok() {
-                        count += 1;
-                    } else {
-                        warn(RuleWarning::IpCidr(rule));
-                    }
-                }
-                if count == 0 {
-                    return Err(MrsError::EmptyRule);
-                }
-                set.merge();
-                Ok(Self::IpCidr { count, set })
-            }
-            RuleBehavior::Classical => Err(MrsError::InvalidFormat("classical".to_owned())),
+        let mut pending = PendingMrsBuilder::new(behavior)?;
+        for rule in lines {
+            pending.insert(rule, warn)?;
         }
+        pending.finish()
     }
 
     /// Decodes a Zstandard-compressed MRSv1 ruleset, validating magic and expected behavior.
@@ -343,42 +345,47 @@ impl MrsRuleset {
         }
 
         let mut decoder = Decoder::for_mrs(buf);
-
-        if read_header_field(&mut decoder)? != MRS_MAGIC {
-            return Err(MrsError::InvalidMagic);
-        }
-
-        let [actual] = read_header_field(&mut decoder)?;
-        if actual != expected_behavior.wire_byte() {
-            return Err(MrsError::BehaviorMismatch {
-                expected: expected_behavior.wire_byte(),
-                actual,
-            });
-        }
-
-        let count_i64 = i64::from_be_bytes(read_header_field(&mut decoder)?);
-        if count_i64 < 0 {
-            return Err(MrsError::InvalidLength(count_i64));
-        }
-        let count = usize::try_from(count_i64).map_err(|_| MrsError::InvalidLength(count_i64))?;
-        let extra_len = i64::from_be_bytes(read_header_field(&mut decoder)?);
-        if extra_len < 0 {
-            return Err(MrsError::InvalidLength(extra_len));
-        }
-        let extra_len = extra_len as u64;
-        if io::copy(&mut decoder.by_ref().take(extra_len), &mut io::sink())? != extra_len {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
-        }
+        let count = read_mrs_header(&mut decoder, expected_behavior)?;
 
         match expected_behavior {
             RuleBehavior::Domain => {
-                let set = DomainSet::read_bin(&mut decoder)?;
-                Ok(Self::Domain { count, set })
+                let raw = DomainSet::read_bin_raw(&mut decoder)?;
+                drop(decoder);
+                Ok(Self::Domain {
+                    count,
+                    set: raw.finalize(),
+                })
             }
             RuleBehavior::IpCidr => {
                 let set = IpCidrSet::read_bin(&mut decoder)?;
                 Ok(Self::IpCidr { count, set })
             }
+            RuleBehavior::Classical => Err(MrsError::InvalidFormat("classical".to_owned())),
+        }
+    }
+
+    fn decode_mrs_owned(buf: Vec<u8>, expected_behavior: RuleBehavior) -> Result<Self, MrsError> {
+        if expected_behavior == RuleBehavior::Classical {
+            return Err(MrsError::InvalidFormat(
+                "classical behavior is not supported by MRS".to_owned(),
+            ));
+        }
+
+        match expected_behavior {
+            RuleBehavior::Domain => {
+                let (count, raw) = {
+                    let mut decoder = Decoder::for_mrs(buf.as_slice());
+                    let count = read_mrs_header(&mut decoder, expected_behavior)?;
+                    let raw = DomainSet::read_bin_raw(&mut decoder)?;
+                    (count, raw)
+                };
+                drop(buf);
+                Ok(Self::Domain {
+                    count,
+                    set: raw.finalize(),
+                })
+            }
+            RuleBehavior::IpCidr => Self::decode_mrs(&buf, expected_behavior),
             RuleBehavior::Classical => Err(MrsError::InvalidFormat("classical".to_owned())),
         }
     }
@@ -456,6 +463,121 @@ impl MrsRuleset {
     }
 }
 
+enum PendingMrsBuilder {
+    Domain {
+        count: usize,
+        builder: DomainSetBuilder,
+    },
+    IpCidr {
+        count: usize,
+        set: IpCidrSet,
+    },
+}
+
+impl PendingMrsBuilder {
+    fn new(behavior: RuleBehavior) -> Result<Self, MrsError> {
+        match behavior {
+            RuleBehavior::Domain => Ok(Self::Domain {
+                count: 0,
+                builder: DomainSetBuilder::new(),
+            }),
+            RuleBehavior::IpCidr => Ok(Self::IpCidr {
+                count: 0,
+                set: IpCidrSet::new(),
+            }),
+            RuleBehavior::Classical => Err(MrsError::InvalidFormat("classical".to_owned())),
+        }
+    }
+
+    fn insert(
+        &mut self,
+        rule: &str,
+        warn: &mut dyn FnMut(RuleWarning<'_>),
+    ) -> Result<(), MrsError> {
+        match self {
+            Self::Domain { count, builder } => {
+                if rule.contains('/') {
+                    warn(RuleWarning::Domain {
+                        rule,
+                        reason: "slash is not allowed",
+                    });
+                    return Ok(());
+                }
+                match builder.insert(rule) {
+                    Ok(()) => *count += 1,
+                    Err(DomainError::InvalidDomain { reason, .. }) => {
+                        warn(RuleWarning::Domain {
+                            rule,
+                            reason: &reason,
+                        });
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+                Ok(())
+            }
+            Self::IpCidr { count, set } => {
+                if set.add_ip_cidr_str(rule).is_ok() {
+                    *count += 1;
+                } else {
+                    warn(RuleWarning::IpCidr(rule));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(self) -> Result<MrsRuleset, MrsError> {
+        match self {
+            Self::Domain { count, mut builder } => {
+                if count == 0 {
+                    return Err(MrsError::EmptyRule);
+                }
+                let set = builder.build().ok_or(MrsError::EmptyRule)?;
+                Ok(MrsRuleset::Domain { count, set })
+            }
+            Self::IpCidr { count, mut set } => {
+                if count == 0 {
+                    return Err(MrsError::EmptyRule);
+                }
+                set.merge();
+                Ok(MrsRuleset::IpCidr { count, set })
+            }
+        }
+    }
+}
+
+fn read_mrs_header<R: Read>(
+    decoder: &mut R,
+    expected_behavior: RuleBehavior,
+) -> Result<usize, MrsError> {
+    if read_header_field(decoder)? != MRS_MAGIC {
+        return Err(MrsError::InvalidMagic);
+    }
+
+    let [actual] = read_header_field(decoder)?;
+    if actual != expected_behavior.wire_byte() {
+        return Err(MrsError::BehaviorMismatch {
+            expected: expected_behavior.wire_byte(),
+            actual,
+        });
+    }
+
+    let count_i64 = i64::from_be_bytes(read_header_field(decoder)?);
+    if count_i64 < 0 {
+        return Err(MrsError::InvalidLength(count_i64));
+    }
+    let count = usize::try_from(count_i64).map_err(|_| MrsError::InvalidLength(count_i64))?;
+    let extra_len = i64::from_be_bytes(read_header_field(decoder)?);
+    if extra_len < 0 {
+        return Err(MrsError::InvalidLength(extra_len));
+    }
+    let extra_len = extra_len as u64;
+    if io::copy(&mut decoder.by_ref().take(extra_len), &mut io::sink())? != extra_len {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+    }
+    Ok(count)
+}
+
 fn read_header_field<const N: usize>(reader: &mut impl Read) -> Result<[u8; N], MrsError> {
     let mut field = [0; N];
     if reader.read(&mut field[..1])? == 0 {
@@ -519,13 +641,25 @@ pub fn run_cli_with_warnings(
     let mut output = create_target(target).map_err(|error| file_error("open", target, error))?;
 
     let ruleset = if format == RuleFormat::Mrs {
-        MrsRuleset::decode_mrs(&bytes, behavior)?
-    } else {
+        MrsRuleset::decode_mrs_owned(bytes, behavior)?
+    } else if behavior == RuleBehavior::Classical {
         let lines = parse_rule_lines(&bytes, format)?;
-        if behavior == RuleBehavior::Classical {
-            return reject_classical_conversion(lines, warn);
+        return reject_classical_conversion(lines, warn);
+    } else {
+        let mut pending = PendingMrsBuilder::new(behavior)?;
+        let mut insert_err = None;
+        visit_rule_lines(&bytes, format, |rule| {
+            if insert_err.is_none()
+                && let Err(error) = pending.insert(rule, &mut warn)
+            {
+                insert_err = Some(error);
+            }
+        })?;
+        drop(bytes);
+        if let Some(error) = insert_err {
+            return Err(error);
         }
-        MrsRuleset::from_lines_with_warnings(lines.iter().map(String::as_str), behavior, &mut warn)?
+        pending.finish()?
     };
     if ruleset.count() == 0 {
         return Err(MrsError::EmptyRule);
@@ -623,23 +757,32 @@ where
     ))
 }
 
-pub(crate) fn parse_rule_lines(buf: &[u8], format: RuleFormat) -> Result<Vec<String>, MrsError> {
+pub(crate) fn visit_rule_lines(
+    buf: &[u8],
+    format: RuleFormat,
+    mut visit: impl FnMut(&str),
+) -> Result<(), MrsError> {
     let text = String::from_utf8_lossy(buf);
     match format {
         RuleFormat::Text => {
-            let mut out = Vec::new();
             for line in text.lines() {
                 let trimmed = line.trim();
                 if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
                     continue;
                 }
-                out.push(trimmed.to_owned());
+                visit(trimmed);
             }
-            Ok(out)
+            Ok(())
         }
-        RuleFormat::Yaml => yaml_rule_lines(&text),
+        RuleFormat::Yaml => visit_yaml_rule_lines(&text, visit),
         RuleFormat::Mrs => Err(MrsError::InvalidFormat("mrs".to_owned())),
     }
+}
+
+pub(crate) fn parse_rule_lines(buf: &[u8], format: RuleFormat) -> Result<Vec<String>, MrsError> {
+    let mut out = Vec::new();
+    visit_rule_lines(buf, format, |line| out.push(line.to_owned()))?;
+    Ok(out)
 }
 
 #[derive(Clone, Copy)]
@@ -815,14 +958,13 @@ fn fast_yaml_seq_item(line: &str, header_indent: usize) -> Option<&str> {
     }
 }
 
-fn yaml_rule_lines(text: &str) -> Result<Vec<String>, MrsError> {
+fn visit_yaml_rule_lines(text: &str, mut visit: impl FnMut(&str)) -> Result<(), MrsError> {
     // The reference scans for a standalone list header, then decodes each
     // physical rule line with that header and skips malformed entries.
     let mut header = None;
     let mut fast_header = None;
     let mut document = String::new();
     let mut schema = RulePayload::default();
-    let mut lines = Vec::new();
     for line in text.split_inclusive('\n') {
         if header.is_none() && !line.ends_with('\n') {
             return Err(MrsError::NoPayload);
@@ -840,7 +982,7 @@ fn yaml_rule_lines(text: &str) -> Result<Vec<String>, MrsError> {
                         .is_some_and(|items| !items.is_empty());
                 if !payload_shadows_rules && let Some(rule) = fast_yaml_seq_item(line, indent) {
                     // 快路径覆盖单双引号与常见纯文本列表项，行为与逐行 YAML 解析等价。
-                    lines.push(rule.to_owned());
+                    visit(rule);
                     continue;
                 }
             }
@@ -850,7 +992,7 @@ fn yaml_rule_lines(text: &str) -> Result<Vec<String>, MrsError> {
             if let Ok(parsed) = mahoro_common::yaml::from_str(&document) {
                 schema.update(parsed);
                 if let Some(rule) = schema.first_rule().filter(|rule| !rule.is_empty()) {
-                    lines.push(rule.clone());
+                    visit(rule);
                 }
             }
         } else {
@@ -866,6 +1008,13 @@ fn yaml_rule_lines(text: &str) -> Result<Vec<String>, MrsError> {
             }
         }
     }
+    Ok(())
+}
+
+#[cfg(test)]
+fn yaml_rule_lines(text: &str) -> Result<Vec<String>, MrsError> {
+    let mut lines = Vec::new();
+    visit_yaml_rule_lines(text, |rule| lines.push(rule.to_owned()))?;
     Ok(lines)
 }
 

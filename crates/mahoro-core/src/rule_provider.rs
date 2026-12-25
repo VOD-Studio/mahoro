@@ -116,7 +116,8 @@ impl RuleProvider {
         };
         let rules =
             ProviderRules::from_payload(&payload, behavior).map_err(|error| error.to_string())?;
-        let updated_at = if matches!(source, Source::Inline) {
+        let is_inline = matches!(source, Source::Inline);
+        let updated_at = if is_inline {
             local_time::now()
         } else {
             local_time::GO_ZERO
@@ -127,7 +128,7 @@ impl RuleProvider {
             format,
             source,
             bundle,
-            payload,
+            payload: if is_inline { payload } else { Vec::new() },
             geo: (behavior == RuleBehavior::Classical).then_some(geo),
             updates: RwLock::new(Updates {
                 sender: updates,
@@ -163,7 +164,7 @@ impl RuleProvider {
     }
 
     pub(crate) async fn prepare_payload(&self) -> Result<(), String> {
-        if self.payload.is_empty() || self.behavior != RuleBehavior::Classical {
+        if self.behavior != RuleBehavior::Classical {
             return Ok(());
         }
         let _update = self.update_lock.lock().await;
@@ -176,6 +177,9 @@ impl RuleProvider {
         let ProviderRules::Classical(rules) = rules.as_ref() else {
             return Ok(());
         };
+        if rules.is_empty() {
+            return Ok(());
+        }
         let prepared = self
             .geo
             .as_ref()
@@ -455,22 +459,25 @@ impl RuleProvider {
         let format = self.format;
         let previous = self.hash();
         let (rules, hash, modified, staged) = tokio::task::spawn_blocking(move || {
-            let parse = |bytes: &[u8], modified| {
-                let hash = Sha256::digest(bytes).into();
+            let parse_owned = |bytes: Vec<u8>, modified| {
+                let hash = Sha256::digest(&bytes).into();
                 let rules = (Some(hash) != previous)
-                    .then(|| parse_rules(bytes, behavior, format))
+                    .then(|| parse_rules_owned(bytes, behavior, format))
                     .transpose()?;
                 Ok::<_, String>((rules, hash, modified, None))
             };
             let local = file
                 .read()
-                .and_then(|(bytes, modified)| parse(&bytes, modified));
+                .and_then(|(bytes, modified)| parse_owned(bytes, modified));
             let Some(bundle) = bundle.filter(|_| local.is_err()) else {
                 return local;
             };
             let extract = || {
                 let (bytes, modified) = bundle.read()?;
-                let (rules, hash, modified, _) = parse(&bytes, modified)?;
+                let hash = Sha256::digest(&bytes).into();
+                let rules = (Some(hash) != previous)
+                    .then(|| parse_rules(&bytes, behavior, format))
+                    .transpose()?;
                 Ok::<_, String>((rules, hash, modified, Some(file.stage(&bytes)?)))
             };
             match extract() {
@@ -535,6 +542,19 @@ fn parse_rules(
     format: RuleFormat,
 ) -> Result<ProviderRules, String> {
     let rules = ProviderRules::parse(bytes, behavior, format).map_err(|error| error.to_string())?;
+    if cfg!(feature = "embed") && rules.count() == 0 {
+        return Err("rule provider contains no usable rules".to_owned());
+    }
+    Ok(rules)
+}
+
+fn parse_rules_owned(
+    bytes: Vec<u8>,
+    behavior: RuleBehavior,
+    format: RuleFormat,
+) -> Result<ProviderRules, String> {
+    let rules =
+        ProviderRules::parse_owned(bytes, behavior, format).map_err(|error| error.to_string())?;
     if cfg!(feature = "embed") && rules.count() == 0 {
         return Err("rule provider contains no usable rules".to_owned());
     }

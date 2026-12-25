@@ -17,6 +17,14 @@ const REMOTE_LIMIT: usize = if cfg!(feature = "embed") && PROVIDER_LOAD_CONCURRE
     PROVIDER_LOAD_CONCURRENCY
 };
 
+// Serialize local disk provider loads under embed so large rule sets compile on
+// a single allocator arena without overlapping transient build spikes.
+const LOCAL_LOAD_CONCURRENCY: usize = if cfg!(feature = "embed") {
+    1
+} else {
+    PROVIDER_LOAD_CONCURRENCY
+};
+
 #[cfg(feature = "embed")]
 pub(super) fn rule_load_order(
     dns: &std::collections::HashSet<String>,
@@ -131,7 +139,7 @@ impl Tunnel {
                 }
             }
         });
-        load_providers("proxy", PROVIDER_LOAD_CONCURRENCY, local).await;
+        load_providers("proxy", LOCAL_LOAD_CONCURRENCY, local).await;
         if let Err(error) = self
             .provider_tasks
             .watch(self.proxy_providers.values(), self.proxy_dialer.clone())
@@ -167,7 +175,7 @@ impl Tunnel {
                 }
             }
         });
-        load_providers("rule", PROVIDER_LOAD_CONCURRENCY, local).await;
+        load_providers("rule", LOCAL_LOAD_CONCURRENCY, local).await;
         if let Err(error) = self
             .provider_tasks
             .watch(self.rule_providers.values(), self.proxy_dialer.clone())

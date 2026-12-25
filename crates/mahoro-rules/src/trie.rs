@@ -353,6 +353,33 @@ impl DomainSetBuilder {
     }
 }
 
+/// Deserialized [`DomainSet`] backing buffers prior to compaction and rank indexing.
+///
+/// Splitting decoding from [`Self::finalize`] allows callers (such as MRS
+/// decoding) to drop the Zstandard frame decoder and compressed input before
+/// shrinking buffers and allocating the rank table.
+pub(crate) struct RawDomainSet {
+    leaves: Vec<u64>,
+    label_bitmap: Vec<u64>,
+    labels: Vec<u8>,
+}
+
+impl RawDomainSet {
+    pub(crate) fn finalize(mut self) -> DomainSet {
+        self.leaves.shrink_to_fit();
+        self.label_bitmap.shrink_to_fit();
+        self.labels.shrink_to_fit();
+        let mut ds = DomainSet {
+            leaves: self.leaves,
+            label_bitmap: self.label_bitmap,
+            labels: self.labels,
+            ranks: Vec::new(),
+        };
+        ds.init_index();
+        ds
+    }
+}
+
 /// Immutable, succinct LOUDS trie for domain matching and MRSv1 serialization.
 ///
 /// Mirrors `component/trie.DomainSet` (`domain_set.go`, `domain_set_bin.go`).
@@ -530,14 +557,18 @@ impl DomainSet {
 
     /// Deserializes mihomo's exact MRSv1 binary format (`domain_set_bin.go`).
     pub fn read_bin<R: Read>(r: &mut R) -> Result<Self, DomainError> {
+        Self::read_bin_raw(r).map(RawDomainSet::finalize)
+    }
+
+    pub(crate) fn read_bin_raw<R: Read>(r: &mut R) -> Result<RawDomainSet, DomainError> {
         let mut version = [0u8; 1];
         r.read_exact(&mut version)?;
         if version[0] != 1 {
             return Err(DomainError::InvalidVersion(version[0]));
         }
 
-        let mut leaves = read_words(r)?;
-        let mut label_bitmap = read_words(r)?;
+        let leaves = read_words(r)?;
+        let label_bitmap = read_words(r)?;
         let labels_len = read_pos_len(r)?;
         let mut labels = Vec::new();
         r.take(labels_len as u64).read_to_end(&mut labels)?;
@@ -545,18 +576,11 @@ impl DomainSet {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
         check_node_layout(&label_bitmap, labels_len)?;
-        leaves.shrink_to_fit();
-        label_bitmap.shrink_to_fit();
-        labels.shrink_to_fit();
-
-        let mut ds = Self {
+        Ok(RawDomainSet {
             leaves,
             label_bitmap,
             labels,
-            ranks: Vec::new(),
-        };
-        ds.init_index();
-        Ok(ds)
+        })
     }
 
     fn init_index(&mut self) {
@@ -769,6 +793,12 @@ fn build_domain_set(buf: Vec<u8>, mut spans: Vec<(u32, u32)>) -> Option<DomainSe
         next.clear();
         col += 1;
     }
+
+    // Free build temporaries before shrinking output buffers and allocating the rank table.
+    drop(buf);
+    drop(spans);
+    drop(queue);
+    drop(next);
 
     leaves.shrink_to_fit();
     label_bitmap.shrink_to_fit();

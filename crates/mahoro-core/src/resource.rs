@@ -23,9 +23,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::dial_proxy::{RuntimeProxyDialer, runtime_log};
 
-pub(crate) const PROVIDER_LOAD_CONCURRENCY: usize = if cfg!(feature = "embed") {
-    4
-} else if cfg!(any(
+pub(crate) const PROVIDER_LOAD_CONCURRENCY: usize = if cfg!(any(
     target_arch = "x86",
     target_arch = "x86_64",
     target_arch = "aarch64"
