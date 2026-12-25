@@ -135,6 +135,11 @@ pub(crate) struct StagedFile {
 }
 
 impl StagedFile {
+    #[cfg(feature = "embed")]
+    pub(crate) fn path(&self) -> &Path {
+        self.temporary.path()
+    }
+
     // 校验、写入和 fsync 都在后台完成；最终重命名与内存发布之间没有 await。
     pub(crate) fn commit(self) -> Result<(), String> {
         self.temporary

@@ -9,6 +9,7 @@ use std::path::Path;
 
 use maxminddb::{MaxMindDbError, Reader};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 /// Detected GeoIP MMDB schema kind (`mmdb.go:15-19`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,24 +69,80 @@ struct IpInfoAsn {
     name: String,
 }
 
+#[derive(Debug)]
+enum MmdbReader {
+    Owned(Reader<Vec<u8>>),
+    #[cfg(all(unix, feature = "mmap"))]
+    Mapped(Reader<maxminddb::Mmap>),
+}
+
+impl MmdbReader {
+    fn open(path: &Path) -> Result<Self, MaxMindDbError> {
+        #[cfg(all(unix, feature = "mmap"))]
+        {
+            // SAFETY: Mahoro and its embed host only replace MMDB files atomically via
+            // rename/exchange and never truncate or modify a mapped database file in place.
+            #[expect(
+                unsafe_code,
+                reason = "maxminddb::Reader::open_mmap maps immutable geodata files read-only on Unix"
+            )]
+            match unsafe { Reader::open_mmap(path) } {
+                Ok(reader) => return Ok(Self::Mapped(reader)),
+                Err(MaxMindDbError::Mmap(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Reader::open_readfile(path).map(Self::Owned)
+    }
+
+    fn from_bytes(bytes: Vec<u8>) -> Result<Self, MaxMindDbError> {
+        Reader::from_source(bytes).map(Self::Owned)
+    }
+
+    fn metadata(&self) -> &maxminddb::Metadata {
+        match self {
+            Self::Owned(reader) => reader.metadata(),
+            #[cfg(all(unix, feature = "mmap"))]
+            Self::Mapped(reader) => reader.metadata(),
+        }
+    }
+
+    fn lookup_decode<T: DeserializeOwned>(&self, ip: IpAddr) -> Option<T> {
+        match self {
+            Self::Owned(reader) => reader.lookup(ip).ok()?.decode::<T>().ok().flatten(),
+            #[cfg(all(unix, feature = "mmap"))]
+            Self::Mapped(reader) => reader.lookup(ip).ok()?.decode::<T>().ok().flatten(),
+        }
+    }
+
+    #[cfg(feature = "embed")]
+    fn verify_candidate(&self) -> Result<(), String> {
+        match self {
+            Self::Owned(reader) => verify_candidate(reader),
+            #[cfg(all(unix, feature = "mmap"))]
+            Self::Mapped(reader) => verify_candidate(reader),
+        }
+    }
+}
+
 /// GeoIP country-code MMDB reader mirroring `component/mmdb.IPReader`.
 #[derive(Debug)]
 pub struct IpReader {
-    reader: Reader<Vec<u8>>,
+    reader: MmdbReader,
     kind: GeoIpDatabaseKind,
 }
 
 impl IpReader {
     /// Opens an MMDB file from disk.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MaxMindDbError> {
-        let reader = Reader::open_readfile(path)?;
+        let reader = MmdbReader::open(path.as_ref())?;
         let kind = GeoIpDatabaseKind::from_database_type(&reader.metadata().database_type);
         Ok(Self { reader, kind })
     }
 
     /// Loads an MMDB database from an in-memory byte buffer.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, MaxMindDbError> {
-        let reader = Reader::from_source(bytes)?;
+        let reader = MmdbReader::from_bytes(bytes)?;
         let kind = GeoIpDatabaseKind::from_database_type(&reader.metadata().database_type);
         Ok(Self { reader, kind })
     }
@@ -94,7 +151,15 @@ impl IpReader {
     #[cfg(feature = "embed")]
     pub fn from_candidate(bytes: Vec<u8>) -> Result<Self, String> {
         let candidate = Self::from_bytes(bytes).map_err(|e| e.to_string())?;
-        verify_candidate(&candidate.reader)?;
+        candidate.reader.verify_candidate()?;
+        Ok(candidate)
+    }
+
+    /// 校验已暂存到磁盘的国家库，成功后直接复用这个 reader。
+    #[cfg(feature = "embed")]
+    pub fn open_candidate(path: impl AsRef<Path>) -> Result<Self, String> {
+        let candidate = Self::open(path).map_err(|e| e.to_string())?;
+        candidate.reader.verify_candidate()?;
         Ok(candidate)
     }
 
@@ -107,13 +172,9 @@ impl IpReader {
     /// Looks up all country/tag codes associated with `ip` (`IPReader.LookupCode`).
     #[must_use]
     pub fn lookup_code(&self, ip: IpAddr) -> Vec<String> {
-        let Ok(lookup) = self.reader.lookup(ip) else {
-            return Vec::new();
-        };
-
         match self.kind {
             GeoIpDatabaseKind::MaxMind => {
-                let Ok(Some(record)) = lookup.decode::<GeoIp2Country>() else {
+                let Some(record) = self.reader.lookup_decode::<GeoIp2Country>(ip) else {
                     return Vec::new();
                 };
                 if record.country.iso_code.is_empty() {
@@ -123,7 +184,7 @@ impl IpReader {
                 }
             }
             GeoIpDatabaseKind::Sing => {
-                let Ok(Some(code)) = lookup.decode::<String>() else {
+                let Some(code) = self.reader.lookup_decode::<String>(ip) else {
                     return Vec::new();
                 };
                 if code.is_empty() {
@@ -132,10 +193,10 @@ impl IpReader {
                     vec![code]
                 }
             }
-            GeoIpDatabaseKind::MetaV0 => match lookup.decode::<MetaV0Record>() {
-                Ok(Some(MetaV0Record::Single(s))) => vec![s],
-                Ok(Some(MetaV0Record::List(list))) => list,
-                _ => Vec::new(),
+            GeoIpDatabaseKind::MetaV0 => match self.reader.lookup_decode::<MetaV0Record>(ip) {
+                Some(MetaV0Record::Single(s)) => vec![s],
+                Some(MetaV0Record::List(list)) => list,
+                None => Vec::new(),
             },
         }
     }
@@ -144,19 +205,19 @@ impl IpReader {
 /// ASN MMDB reader mirroring `component/mmdb.ASNReader`.
 #[derive(Debug)]
 pub struct AsnReader {
-    reader: Reader<Vec<u8>>,
+    reader: MmdbReader,
 }
 
 impl AsnReader {
     /// Opens an ASN MMDB file from disk.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MaxMindDbError> {
-        let reader = Reader::open_readfile(path)?;
+        let reader = MmdbReader::open(path.as_ref())?;
         Ok(Self { reader })
     }
 
     /// Loads an ASN MMDB database from an in-memory byte buffer.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, MaxMindDbError> {
-        let reader = Reader::from_source(bytes)?;
+        let reader = MmdbReader::from_bytes(bytes)?;
         Ok(Self { reader })
     }
 
@@ -164,14 +225,27 @@ impl AsnReader {
     #[cfg(feature = "embed")]
     pub fn from_candidate(bytes: Vec<u8>) -> Result<Self, String> {
         let candidate = Self::from_bytes(bytes).map_err(|e| e.to_string())?;
+        candidate.validate_candidate()?;
+        Ok(candidate)
+    }
+
+    /// 只接受查询路径能识别的已暂存 ASN 数据库，成功后直接复用这个 reader。
+    #[cfg(feature = "embed")]
+    pub fn open_candidate(path: impl AsRef<Path>) -> Result<Self, String> {
+        let candidate = Self::open(path).map_err(|e| e.to_string())?;
+        candidate.validate_candidate()?;
+        Ok(candidate)
+    }
+
+    #[cfg(feature = "embed")]
+    fn validate_candidate(&self) -> Result<(), String> {
         if !matches!(
-            candidate.reader.metadata().database_type.as_str(),
+            self.reader.metadata().database_type.as_str(),
             "GeoLite2-ASN" | "DBIP-ASN-Lite (compat=GeoLite2-ASN)" | "ipinfo generic_asn_free.mmdb"
         ) {
             return Err("unsupported ASN database type".into());
         }
-        verify_candidate(&candidate.reader)?;
-        Ok(candidate)
+        self.reader.verify_candidate()
     }
 
     /// Looks up `(asn_number, organization_name)` for `ip` (`ASNReader.LookupASN`).
@@ -182,9 +256,7 @@ impl AsnReader {
             "GeoLite2-ASN" | "DBIP-ASN-Lite (compat=GeoLite2-ASN)" => {
                 let record = self
                     .reader
-                    .lookup(ip)
-                    .ok()
-                    .and_then(|res| res.decode::<GeoLite2Asn>().ok().flatten())
+                    .lookup_decode::<GeoLite2Asn>(ip)
                     .unwrap_or_default();
                 (
                     record.autonomous_system_number.to_string(),
@@ -194,9 +266,7 @@ impl AsnReader {
             "ipinfo generic_asn_free.mmdb" => {
                 let record = self
                     .reader
-                    .lookup(ip)
-                    .ok()
-                    .and_then(|res| res.decode::<IpInfoAsn>().ok().flatten())
+                    .lookup_decode::<IpInfoAsn>(ip)
                     .unwrap_or_default();
                 let asn = strip_ipinfo_as_prefix(&record.asn);
                 (asn.to_owned(), record.name)
@@ -207,7 +277,7 @@ impl AsnReader {
 }
 
 #[cfg(feature = "embed")]
-fn verify_candidate(reader: &Reader<Vec<u8>>) -> Result<(), String> {
+fn verify_candidate<S: AsRef<[u8]>>(reader: &Reader<S>) -> Result<(), String> {
     let meta = reader.metadata();
     // Reader 已检查主版本、节点数、地址族、记录宽度和搜索树边界。
     if meta.binary_format_minor_version != 0 || meta.database_type.trim().is_empty() {
@@ -246,7 +316,7 @@ fn verify_candidate(reader: &Reader<Vec<u8>>) -> Result<(), String> {
 /// Validates whether `path` points to a readable MaxMind DB file (`mmdb.Verify`).
 #[must_use]
 pub fn verify(path: impl AsRef<Path>) -> bool {
-    Reader::open_readfile(path).is_ok()
+    MmdbReader::open(path.as_ref()).is_ok()
 }
 
 /// Safely strips `"AS"` (or any 2-byte prefix if longer) matching mihomo's `result.ASN[2:]`
@@ -290,5 +360,63 @@ mod tests {
     fn invalid_mmdb_bytes_and_missing_path_rejected() {
         assert!(IpReader::from_bytes(b"not-a-valid-mmdb".to_vec()).is_err());
         assert!(!verify("/nonexistent/mahoro-missing.mmdb"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_survives_atomic_rename_replacement() {
+        fn encode_str(value: &str) -> Vec<u8> {
+            let mut out = vec![0x40 + value.len() as u8];
+            out.extend_from_slice(value.as_bytes());
+            out
+        }
+        fn encode_map(fields: &[(&str, Vec<u8>)]) -> Vec<u8> {
+            let mut out = vec![0xe0 + fields.len() as u8];
+            for (k, v) in fields {
+                out.extend(encode_str(k));
+                out.extend(v);
+            }
+            out
+        }
+        fn country_mmdb(code: &str) -> Vec<u8> {
+            let mut bytes = vec![0, 0, 1, 0, 0, 17];
+            bytes.extend([0; 16]);
+            bytes.extend(encode_str(code));
+            bytes.extend(b"\xab\xcd\xefMaxMind.com");
+            bytes.extend(encode_map(&[
+                ("binary_format_major_version", vec![0xa1, 2]),
+                ("binary_format_minor_version", vec![0xa1, 0]),
+                ("build_epoch", vec![1, 2, 1]),
+                ("database_type", encode_str("Meta-geoip0")),
+                ("description", encode_map(&[])),
+                ("ip_version", vec![0xa1, 4]),
+                ("languages", vec![0, 4]),
+                ("node_count", vec![0xc1, 1]),
+                ("record_size", vec![0xa1, 24]),
+            ]));
+            bytes
+        }
+
+        let dir = std::env::temp_dir().join(format!("mahoro-mmdb-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let active = dir.join("geoip.metadb");
+        let staged = dir.join("geoip.metadb.new");
+        std::fs::write(&active, country_mmdb("cn")).unwrap();
+
+        let old_reader = IpReader::open(&active).unwrap();
+        #[cfg(feature = "mmap")]
+        assert!(matches!(old_reader.reader, super::MmdbReader::Mapped(_)));
+        assert!(verify(&active));
+
+        // Atomically replace the active path with a new inode while `old_reader` stays alive.
+        std::fs::write(&staged, country_mmdb("us")).unwrap();
+        std::fs::rename(&staged, &active).unwrap();
+
+        let ip = "192.0.2.1".parse().unwrap();
+        assert_eq!(old_reader.lookup_code(ip), vec!["cn"]);
+        let new_reader = IpReader::open(&active).unwrap();
+        assert_eq!(new_reader.lookup_code(ip), vec!["us"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

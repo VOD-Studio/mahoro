@@ -12,9 +12,10 @@ authors.workspace = true
 workspace = true
 
 [features]
-embed = []
+embed = ["mmap"]
 default = []
-low-memory = []
+low-memory = ["mmap"]
+mmap = ["maxminddb/mmap"]
 
 [dependencies]
 arrayvec = "0.7"

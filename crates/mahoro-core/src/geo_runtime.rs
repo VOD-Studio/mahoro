@@ -48,6 +48,20 @@ impl GeoContent {
             )?))),
         }
     }
+
+    /// 落盘提交后重新以只读文件映射打开 MMDB，避免在线更新路径在堆上保留整库副本。
+    #[cfg(unix)]
+    pub(crate) fn reopen_file(self, path: &Path) -> Self {
+        match self {
+            Self::Mmdb(existing) => IpReader::open(path)
+                .map(|reader| Self::Mmdb(Arc::new(reader)))
+                .unwrap_or(Self::Mmdb(existing)),
+            Self::Asn(existing) => AsnReader::open(path)
+                .map(|reader| Self::Asn(Arc::new(reader)))
+                .unwrap_or(Self::Asn(existing)),
+            other => other,
+        }
+    }
 }
 
 /// 已校验且已落盘的候选；丢弃会清理临时文件，并释放同目录同资源的更新锁。
@@ -132,9 +146,19 @@ impl GeoRuntime {
             };
             let name = path.file_name().ok_or("missing geodata filename")?;
             let target = crate::resource::ResourceFile::geodata(&runtime.home, Path::new(name))?;
-            // 文件先写到同目录临时路径，随后将原缓冲区直接移交给 MMDB reader。
+            // 文件先写到同目录临时路径；MMDB/ASN 随即释放堆缓冲区并直接基于暂存文件只读映射校验。
             let file = target.stage(&bytes)?;
-            let content = GeoContent::validate(kind, bytes.into())?;
+            let content = match kind {
+                Geodata::Mmdb => {
+                    drop(bytes);
+                    GeoContent::Mmdb(Arc::new(IpReader::open_candidate(file.path())?))
+                }
+                Geodata::Asn => {
+                    drop(bytes);
+                    GeoContent::Asn(Arc::new(AsnReader::open_candidate(file.path())?))
+                }
+                Geodata::GeoIp | Geodata::GeoSite => GeoContent::validate(kind, bytes.into())?,
+            };
             Ok(GeoCandidate {
                 owner: Arc::downgrade(&runtime),
                 file,

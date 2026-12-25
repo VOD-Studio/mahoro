@@ -196,11 +196,22 @@ impl Geodata {
             .map_err(|error| format!("can't save {label} database file: {error}"))?;
         let resource = HttpResource::for_geo_update(self.url(&settings.urls), file)
             .map_err(|error| format!("can't download {label} database file: {error}"))?;
-        resource
+        let content = resource
             .update_geodata(tunnel, &settings.http.load_full(), label, move |bytes| {
                 self.validate(bytes, LoaderKind::Standard, SiteMatcherKind::Succinct)
             })
-            .await
+            .await?;
+        #[cfg(all(unix, feature = "embed"))]
+        let content = match content {
+            Some(content @ (GeoContent::Mmdb(_) | GeoContent::Asn(_))) => {
+                let reopened = tokio::task::spawn_blocking(move || content.reopen_file(&path))
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Some(reopened)
+            }
+            other => other,
+        };
+        Ok(content)
     }
 
     /// 需要下载时交回已验证的内容，避免提交后再次打开数据库。
@@ -242,6 +253,14 @@ impl Geodata {
             return Ok(None);
         };
         update.file.commit()?;
+        #[cfg(all(unix, feature = "embed"))]
+        if matches!(update.content, GeoContent::Mmdb(_) | GeoContent::Asn(_)) {
+            let content = update.content;
+            let reopened = tokio::task::spawn_blocking(move || content.reopen_file(&path))
+                .await
+                .map_err(|error| error.to_string())?;
+            return Ok(Some(reopened));
+        }
         Ok(Some(update.content))
     }
 }
