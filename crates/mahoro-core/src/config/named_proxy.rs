@@ -58,7 +58,39 @@ pub struct NamedProxyConfig {
     pub hysteria2: Option<NamedHysteria2>,
     pub tuic: Option<NamedTuic>,
     pub trusttunnel: Option<NamedTrustTunnel>,
+    pub naive: Option<NamedNaive>,
     pub realm: Option<super::NamedRealm>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedNaive {
+    pub network: Vec<String>,
+    pub congestion_controller: String,
+    pub cwnd: i64,
+    pub bbr_profile: String,
+}
+
+impl NamedNaive {
+    pub fn validate_transports(&self) -> Result<(bool, bool), String> {
+        if self.network.is_empty() {
+            return Ok((true, false));
+        }
+        let mut tcp = false;
+        let mut udp = false;
+        for network in &self.network {
+            match network.to_ascii_lowercase().as_str() {
+                "tcp" => tcp = true,
+                "udp" => udp = true,
+                _ => return Err(format!("naive: unsupported network {network:?}")),
+            }
+        }
+        Ok((tcp, udp))
+    }
+
+    #[must_use]
+    pub fn transports(&self) -> (bool, bool) {
+        self.validate_transports().unwrap_or((false, false))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,6 +443,7 @@ pub enum NamedProxyProtocol {
     Hysteria2,
     Tuic,
     TrustTunnel,
+    Naive,
     Realm,
 }
 
@@ -439,6 +472,7 @@ impl NamedProxyConfig {
         let is_hysteria2 = kind == "hysteria2";
         let is_tuic = kind == "tuic";
         let is_trusttunnel = kind == "trusttunnel";
+        let is_naive = kind == "naive";
         let is_realm = kind == "hysteria2-realm";
         let mut errors = Vec::new();
         let mut reality = None;
@@ -502,6 +536,7 @@ impl NamedProxyConfig {
         let mut hysteria2 = None;
         let mut tuic = None;
         let mut trusttunnel = None;
+        let mut naive = None;
         let mut realm = None;
         let mut padding_scheme = String::new();
         let protocol = if matches!(kind, "socks" | "mixed") {
@@ -527,6 +562,22 @@ impl NamedProxyConfig {
                 ),
             });
             NamedProxyProtocol::TrustTunnel
+        } else if is_naive {
+            tls = decode_tls(&fields, &mut errors);
+            naive = Some(NamedNaive {
+                network: collect_error(&mut errors, decode_string_list(&fields, "network"))
+                    .unwrap_or_default(),
+                congestion_controller: collect_error(
+                    &mut errors,
+                    decode_text(&fields, "congestion-controller", "congestion-controller"),
+                ),
+                cwnd: collect_error(&mut errors, decode_int(&fields, "cwnd")),
+                bbr_profile: collect_error(
+                    &mut errors,
+                    decode_text(&fields, "bbr-profile", "bbr-profile"),
+                ),
+            });
+            NamedProxyProtocol::Naive
         } else if is_mieru {
             mieru = Some(NamedMieru::decode(&fields, &mut errors));
             NamedProxyProtocol::Mieru
@@ -703,7 +754,7 @@ impl NamedProxyConfig {
                 transport_options::reality(fields.get("reality-config")),
             );
         }
-        let required: &[&str] = if trojan || is_vless || is_vmess {
+        let required: &[&str] = if trojan || is_vless || is_vmess || is_naive {
             &["name", "users"]
         } else if is_shadowquic {
             &["jls-upstream", "name"]
@@ -725,6 +776,16 @@ impl NamedProxyConfig {
         let listener = NamedListenerConfig::decode(index, &fields, errors, required)?;
         if let Some(mieru) = &mieru {
             mieru.validate(index, &listener)?;
+        }
+        if is_naive && let Some(naive_users) = users.as_deref() {
+            let mut seen = std::collections::HashSet::with_capacity(naive_users.len());
+            for (username, _) in naive_users {
+                if !seen.insert(username.as_str()) {
+                    return Err(ConfigError::ReferenceDiagnostic(format!(
+                        "listener {index}: naive: duplicate username {username:?}"
+                    )));
+                }
+            }
         }
         if let Some(sudoku) = &sudoku
             && let Err(message) = sudoku.validate()
@@ -778,6 +839,7 @@ impl NamedProxyConfig {
             hysteria2,
             tuic,
             trusttunnel,
+            naive,
             realm,
         })
     }
@@ -1013,6 +1075,7 @@ mod tests {
             ("socks", "'reality-config' expected a map, got 'bool'"),
             ("mixed", "'reality-config' expected a map, got 'bool'"),
             ("trusttunnel", "'network' is not a slice"),
+            ("naive", "'network' is not a slice"),
         ] {
             let error = NamedProxyConfig::parse(0, &entry, kind).unwrap_err();
             assert_eq!(
@@ -1073,5 +1136,33 @@ mod tests {
                 format!("shadow-tls: unknown protocol version: {version}"),
             );
         }
+    }
+
+    #[test]
+    fn naive_listener_validates_required_users_and_duplicate_usernames() {
+        let missing: IndexMap<String, DynValue> = serde_json::from_str(r#"{"name":"n"}"#).unwrap();
+        let err = NamedProxyConfig::parse(0, &missing, "naive").unwrap_err();
+        assert!(err.to_string().contains("users"), "{err}");
+
+        let dup: IndexMap<String, DynValue> = serde_json::from_str(
+            r#"{"name":"n","users":[{"username":"alice","password":"a"},{"username":"alice","password":"b"}]}"#,
+        )
+        .unwrap();
+        let err = NamedProxyConfig::parse(0, &dup, "naive").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "listener 0: naive: duplicate username \"alice\""
+        );
+
+        let valid: IndexMap<String, DynValue> = serde_json::from_str(
+            r#"{"name":"n","users":[{"username":"alice","password":"secret"}],"network":["tcp","UDP"]}"#,
+        )
+        .unwrap();
+        let parsed = NamedProxyConfig::parse(0, &valid, "naive").unwrap();
+        assert_eq!(parsed.protocol, NamedProxyProtocol::Naive);
+        assert_eq!(
+            parsed.naive.as_ref().unwrap().validate_transports(),
+            Ok((true, true))
+        );
     }
 }

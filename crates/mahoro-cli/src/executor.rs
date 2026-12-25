@@ -963,7 +963,7 @@ pub fn ensure_supported_inbounds(config: &ValidatedConfig) -> Result<(), String>
     // Global ss-config is interpreted when its listener starts. A bad cipher
     // disables that listener and leaves the other services running.
     if raw.listeners.iter().any(|listener| {
-            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "tun" | "redir" | "tproxy" | "trojan" | "anytls" | "shadowsocks" | "snell" | "mieru" | "sudoku" | "trusttunnel" | "vless" | "vmess" | "shadowquic" | "hysteria2" | "hysteria2-realm" | "tuic"))
+            !matches!(listener.get("type"), Some(DynValue::String(kind)) if matches!(kind.as_str(), "http" | "socks" | "mixed" | "tunnel" | "tun" | "redir" | "tproxy" | "trojan" | "anytls" | "shadowsocks" | "snell" | "mieru" | "sudoku" | "trusttunnel" | "naive" | "vless" | "vmess" | "shadowquic" | "hysteria2" | "hysteria2-realm" | "tuic"))
         })
     {
         return Err("requested inbound type is unavailable".to_owned());

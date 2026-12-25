@@ -101,6 +101,7 @@ pub enum InboundType {
     Mieru,
     Sudoku,
     TrustTunnel,
+    Naive,
     ShadowQuic,
     Inner,
 }
@@ -129,6 +130,7 @@ impl InboundType {
             Self::Mieru => "Mieru",
             Self::Sudoku => "Sudoku",
             Self::TrustTunnel => "TrustTunnel",
+            Self::Naive => "Naive",
             Self::ShadowQuic => "ShadowQuic",
             Self::Inner => "Inner",
         }
@@ -156,6 +158,7 @@ impl InboundType {
             "MIERU" => Ok(Self::Mieru),
             "SUDOKU" => Ok(Self::Sudoku),
             "TRUSTTUNNEL" => Ok(Self::TrustTunnel),
+            "NAIVE" => Ok(Self::Naive),
             "SHADOWQUIC" => Ok(Self::ShadowQuic),
             "INNER" => Ok(Self::Inner),
             _ => Err(format!("unknown type: {s}")),

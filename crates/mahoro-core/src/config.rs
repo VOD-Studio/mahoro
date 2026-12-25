@@ -1354,6 +1354,7 @@ impl RawConfig {
                             | "hysteria2-realm"
                             | "tuic"
                             | "trusttunnel"
+                            | "naive"
                             | "vless"
                             | "vmess"
                     ) =>

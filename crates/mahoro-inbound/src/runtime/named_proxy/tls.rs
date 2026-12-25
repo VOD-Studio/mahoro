@@ -228,6 +228,7 @@ pub(super) struct HttpProtocols {
     pub grpc: bool,
     pub mekya: bool,
     pub xhttp: bool,
+    pub naive: bool,
 }
 
 impl HttpProtocols {
@@ -236,7 +237,7 @@ impl HttpProtocols {
         if self.xhttp && self.grpc && !self.websocket {
             return vec![b"http/1.1".to_vec(), b"h2".to_vec()];
         }
-        let both = self.mekya || self.xhttp;
+        let both = self.mekya || self.xhttp || self.naive;
         match (self.grpc || both, self.websocket || both) {
             (true, true) => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
             (true, false) => vec![b"h2".to_vec()],
@@ -250,7 +251,7 @@ impl HttpProtocols {
         if self.xhttp && self.grpc && !self.websocket {
             return Some(b"\x08http/1.1\x02h2");
         }
-        let both = self.mekya || self.xhttp;
+        let both = self.mekya || self.xhttp || self.naive;
         match (self.grpc || both, self.websocket || both) {
             (true, true) => Some(b"\x02h2\x08http/1.1"),
             (true, false) => Some(b"\x02h2"),
@@ -258,6 +259,59 @@ impl HttpProtocols {
             (false, false) => None,
         }
     }
+}
+
+/// Validates NaiveProxy TLS, mTLS, ECH, and QUIC prerequisites matching `listener/naive/server.go`.
+/// Returns `Ok(true)` when TLS certificates are configured, `Ok(false)` for cleartext TCP.
+pub(super) fn validate_naive_tls(
+    home: &Path,
+    options: &RawTls,
+    listen_udp: bool,
+) -> Result<bool, String> {
+    let has_cert = !options.certificate.is_empty();
+    let has_key = !options.private_key.is_empty();
+    if has_cert != has_key {
+        return Err("naive: certificate and private-key must be set together".to_owned());
+    }
+    if !has_cert
+        && (!options.ech_key.is_empty()
+            || !options.client_auth_type.is_empty()
+            || !options.client_auth_cert.is_empty())
+    {
+        return Err("naive: ECH and client authentication require TLS".to_owned());
+    }
+    if !options.client_auth_type.is_empty()
+        && !matches!(
+            options.client_auth_type.as_str(),
+            "request" | "require-any" | "verify-if-given" | "require-and-verify"
+        )
+    {
+        return Err(format!(
+            "naive: invalid client-auth-type {:?}",
+            options.client_auth_type
+        ));
+    }
+    let mode = ClientAuthMode::from_config(
+        &options.client_auth_type,
+        !options.client_auth_cert.is_empty(),
+    );
+    if mode.verifies_chain() {
+        if options.client_auth_cert.is_empty() {
+            return Err(
+                "naive: client-auth-cert is required for client certificate verification"
+                    .to_owned(),
+            );
+        }
+        let ca_pem = Pem::from_config(home, &options.client_auth_cert)?;
+        let ca_bytes = ca_pem.read(home)?;
+        if !mahoro_tls::ca::pem_has_certificates(&ca_bytes) {
+            return Err("naive: client-auth-cert contains no certificates".to_owned());
+        }
+    }
+    if listen_udp && !has_cert {
+        return Err("naive: QUIC requires a certificate and private-key".to_owned());
+    }
+    Ok(has_cert)
 }
 
 impl ProxyTls {

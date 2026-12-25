@@ -235,6 +235,15 @@ pub fn global_trust_roots(certificates: &[String]) -> RootCertStore {
     roots
 }
 
+/// Returns `true` if `data` contains at least one parsable PEM certificate.
+#[must_use]
+pub fn pem_has_certificates(data: &[u8]) -> bool {
+    pem::ReadIter::<_, CertificateDer<'static>>::new(data)
+        .flatten()
+        .next()
+        .is_some()
+}
+
 /// Appends one or more PEM certificates (or a single raw DER certificate) into `store`.
 pub fn add_certificates_to_store(store: &mut RootCertStore, data: &[u8]) -> Result<(), CaError> {
     if data.is_empty() {
