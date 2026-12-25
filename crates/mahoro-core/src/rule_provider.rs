@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use indexmap::IndexMap;
 use mahoro_common::local_time;
 use mahoro_common::metadata::Metadata;
@@ -38,6 +39,7 @@ pub struct RuleProvider {
     update_lock: tokio::sync::Mutex<()>,
     payload: Vec<String>,
     geo: Option<Arc<GeoRuntime>>,
+    rules_fast: ArcSwap<ProviderRules>,
     state: RwLock<ProviderState>,
     updates: RwLock<Updates>,
 }
@@ -114,8 +116,9 @@ impl RuleProvider {
         } else {
             BundleEntry::new(home, get("path-in-bundle")?)
         };
-        let rules =
-            ProviderRules::from_payload(&payload, behavior).map_err(|error| error.to_string())?;
+        let rules = Arc::new(
+            ProviderRules::from_payload(&payload, behavior).map_err(|error| error.to_string())?,
+        );
         let is_inline = matches!(source, Source::Inline);
         let updated_at = if is_inline {
             local_time::now()
@@ -136,8 +139,9 @@ impl RuleProvider {
                 resolver: std::sync::Weak::new(),
             }),
             update_lock: tokio::sync::Mutex::new(()),
+            rules_fast: ArcSwap::new(Arc::clone(&rules)),
             state: RwLock::new(ProviderState {
-                rules: Arc::new(rules),
+                rules,
                 hash: None,
                 updated_at,
             }),
@@ -192,10 +196,12 @@ impl RuleProvider {
                 false,
             )
             .await?;
+        let prepared = Arc::new(prepared);
+        self.rules_fast.store(Arc::clone(&prepared));
         self.state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .rules = Arc::new(prepared);
+            .rules = prepared;
         Ok(())
     }
 
@@ -430,11 +436,13 @@ impl RuleProvider {
         if let Some(file) = staged {
             file.commit()?;
         }
+        let rules = Arc::new(rules);
+        self.rules_fast.store(Arc::clone(&rules));
         *self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = ProviderState {
-            rules: Arc::new(rules),
+            rules,
             hash: Some(hash),
             updated_at: modified.unwrap_or_else(local_time::now),
         };
@@ -532,13 +540,7 @@ impl RuleProvider {
     }
 
     pub fn matches(&self, metadata: &mut Metadata, helper: &mut RuleMatchHelper<'_>) -> bool {
-        let rules = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .rules
-            .clone();
-        rules.matches(metadata, helper)
+        self.rules_fast.load().matches(metadata, helper)
     }
 }
 
@@ -587,11 +589,7 @@ impl DomainMatcher for RuleProvider {
     }
 
     fn count(&self) -> usize {
-        self.state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .rules
-            .count()
+        self.rules_fast.load().count()
     }
 }
 

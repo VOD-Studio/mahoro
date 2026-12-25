@@ -53,10 +53,9 @@ impl Tunnel {
             return Err(io::Error::other("lookup required"));
         }
         let total = probe.total.unwrap_or_else(|| {
-            self.sub_rules.get(&metadata.special_rules).map_or_else(
-                || self.rules.read().map_or(0, |table| table.rules().len()),
-                Vec::len,
-            )
+            self.sub_rules
+                .get(&metadata.special_rules)
+                .map_or_else(|| self.rules.load().rules().len(), Vec::len)
         });
         let mut leaf = matched.adapter;
         let mut chain = vec![leaf.name().to_owned()];

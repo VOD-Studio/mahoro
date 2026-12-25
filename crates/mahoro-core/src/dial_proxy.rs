@@ -1,14 +1,16 @@
 //! Named outbound dialing and statistics for the proxy's transport connection.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, ready};
 
+use arc_swap::ArcSwap;
+use foldhash::fast::RandomState as FastRandomState;
 use indexmap::IndexMap;
 use mahoro_common::constant::LogLevel;
 use mahoro_common::metadata::{InboundType, Metadata, Network};
@@ -23,8 +25,35 @@ use crate::proxy_provider::ProxyProviders;
 use crate::stats::{ConnectionManager, ConnectionTracker, NewTrackerParams};
 use crate::tunnel::MatchOutcome;
 
+/// Immutable proxy table published via `ArcSwap` for wait-free hot-path lookups
+/// while preserving `IndexMap` insertion order for controller snapshots.
+pub(crate) struct ProxyMap {
+    ordered: IndexMap<String, Arc<dyn ProxyAdapter>>,
+    by_name: HashMap<Box<str>, Arc<dyn ProxyAdapter>, FastRandomState>,
+}
+
+impl ProxyMap {
+    pub(crate) fn new(ordered: IndexMap<String, Arc<dyn ProxyAdapter>>) -> Self {
+        let mut by_name =
+            HashMap::with_capacity_and_hasher(ordered.len(), FastRandomState::default());
+        for (name, adapter) in &ordered {
+            by_name.insert(name.as_str().into(), Arc::clone(adapter));
+        }
+        Self { ordered, by_name }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, name: &str) -> Option<&Arc<dyn ProxyAdapter>> {
+        self.by_name.get(name)
+    }
+
+    pub(crate) fn ordered(&self) -> &IndexMap<String, Arc<dyn ProxyAdapter>> {
+        &self.ordered
+    }
+}
+
 pub(crate) struct RuntimeProxyDialer {
-    pub(crate) proxies: RwLock<IndexMap<String, Arc<dyn ProxyAdapter>>>,
+    pub(crate) proxies: ArcSwap<ProxyMap>,
     pub(crate) providers: OnceLock<Arc<ProxyProviders>>,
     pub(crate) stats: Arc<ConnectionManager>,
     pub(crate) unified_delay: AtomicBool,
@@ -307,17 +336,12 @@ impl RuntimeProxyDialer {
     }
 
     fn proxy(&self, name: &str) -> io::Result<Arc<dyn ProxyAdapter>> {
-        self.proxies
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(name)
-            .cloned()
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("proxyName[{name}] not found"),
-                )
-            })
+        self.proxies.load().get(name).cloned().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("proxyName[{name}] not found"),
+            )
+        })
     }
 }
 
@@ -556,7 +580,7 @@ mod tests {
             .unwrap();
         let (mut peer, _) = listener.accept().await.unwrap();
         let runtime = RuntimeProxyDialer {
-            proxies: RwLock::default(),
+            proxies: ArcSwap::from_pointee(ProxyMap::new(IndexMap::new())),
             providers: OnceLock::new(),
             stats: ConnectionManager::new(),
             unified_delay: AtomicBool::new(false),

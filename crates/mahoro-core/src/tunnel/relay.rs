@@ -100,7 +100,7 @@ impl CopyDir {
             // Don't reserve two full relay windows for idle or one-way streams.
             // Grow only after forwarding a full initial read, never mid-write.
             if self.cap != 0 && self.cap == self.buf.len() && self.cap < RELAY_BUF_SIZE {
-                self.buf = PooledBuffer::new(RELAY_BUF_SIZE);
+                self.buf = PooledBuffer::new_unzeroed(RELAY_BUF_SIZE);
             }
             self.pos = 0;
             self.cap = 0;
@@ -144,7 +144,7 @@ impl CopyDir {
 
             // Borrowed plaintext needs no second window, even for the first read.
             if self.buf.is_empty() {
-                self.buf = PooledBuffer::new(FIRST_PAYLOAD_LIMIT);
+                self.buf = PooledBuffer::new_unzeroed(FIRST_PAYLOAD_LIMIT);
             }
             // Framed readers may expose one record at a time.
             // Batch ready bulk records, never wait for another one or split

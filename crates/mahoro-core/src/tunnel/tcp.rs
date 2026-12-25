@@ -433,7 +433,7 @@ impl Tunnel {
             tokio::join!(
                 async {
                     if relay_prefix.is_empty() {
-                        let mut buffer = PooledBuffer::new(RELAY_BUF_SIZE);
+                        let mut buffer = PooledBuffer::new_unzeroed(RELAY_BUF_SIZE);
                         let _ = reader.read(&mut buffer).await;
                     }
                     tracker.close();

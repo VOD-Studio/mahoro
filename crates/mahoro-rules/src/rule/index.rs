@@ -1608,6 +1608,44 @@ impl RuleIndex {
     }
 }
 
+const COUNTER_STRIPES: usize = 32;
+
+static NEXT_COUNTER_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static THREAD_COUNTER_STRIPE: usize =
+        NEXT_COUNTER_STRIPE.fetch_add(1, Ordering::Relaxed) & (COUNTER_STRIPES - 1);
+}
+
+#[inline]
+fn current_counter_stripe() -> usize {
+    THREAD_COUNTER_STRIPE.try_with(|&id| id).unwrap_or(0)
+}
+
+#[derive(Debug)]
+struct StripeSlot {
+    /// Winning rule index for `start_idx == 0` hits, `rules.len()` for full miss, `usize::MAX` when empty.
+    win_idx: usize,
+    count: u64,
+    at: u64,
+}
+
+impl Default for StripeSlot {
+    fn default() -> Self {
+        Self {
+            win_idx: usize::MAX,
+            count: 0,
+            at: 0,
+        }
+    }
+}
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct CounterStripe {
+    slot: parking_lot::Mutex<StripeSlot>,
+}
+
 /// Compiled rule table preserving exact rule priority and `GET /rules` hit/miss counters.
 #[derive(Debug)]
 pub struct CompiledRuleTable {
@@ -1618,6 +1656,8 @@ pub struct CompiledRuleTable {
     /// Slot i represents one miss for every enabled rule in 0..=i.
     pending: Box<[PrefixMiss]>,
     pending_end: AtomicUsize,
+    /// Cache-line-padded per-thread coalescing stripes for hot `start_idx == 0` outcomes.
+    stripes: Box<[CounterStripe]>,
 }
 
 #[derive(Debug, Default)]
@@ -1646,6 +1686,9 @@ impl CompiledRuleTable {
         let len = rules.len();
         let pending = (0..len).map(|_| PrefixMiss::default()).collect();
         let pending_end = AtomicUsize::new(0);
+        let stripes = (0..COUNTER_STRIPES)
+            .map(|_| CounterStripe::default())
+            .collect();
         let initial_disabled = rules.iter().filter(|r| r.is_disabled()).count();
         let disabled_count = AtomicUsize::new(initial_disabled);
 
@@ -1664,6 +1707,7 @@ impl CompiledRuleTable {
                 disabled_count,
                 pending,
                 pending_end,
+                stripes,
             };
         }
 
@@ -1677,6 +1721,7 @@ impl CompiledRuleTable {
             disabled_count,
             pending,
             pending_end,
+            stripes,
         }
     }
 
@@ -1725,28 +1770,90 @@ impl CompiledRuleTable {
 
     /// Records one miss for every enabled rule in `0..end_exclusive` in O(1) time.
     pub fn record_prefix_misses(&self, end_exclusive: usize, now: u64) {
+        self.add_prefix_misses(end_exclusive, 1, now);
+    }
+
+    fn add_prefix_misses(&self, end_exclusive: usize, count: u64, now: u64) {
         let end = end_exclusive.min(self.pending.len());
-        if end == 0 {
+        if end == 0 || count == 0 {
             return;
         }
         let slot = &self.pending[end - 1];
         if slot.at.load(Ordering::Relaxed) < now {
             slot.at.fetch_max(now, Ordering::Relaxed);
         }
-        slot.count.fetch_add(1, Ordering::Relaxed);
-        // Publish even if another writer covered a longer prefix: a concurrent
-        // snapshot may already have claimed that earlier batch.
-        self.pending_end.fetch_max(end, Ordering::Release);
+        if slot.count.fetch_add(count, Ordering::Release) == 0 {
+            // Publish whenever this slot transitions 0 -> non-zero so any concurrent
+            // or subsequent drain is guaranteed to observe the accumulated batch.
+            self.pending_end.fetch_max(end, Ordering::Release);
+        }
     }
 
-    /// Materializes all pending O(1) prefix misses into each `RuleWrapper`.
+    /// Coalesces a `start_idx == 0` hit (prefix misses on `0..win_idx` plus one hit
+    /// on `win_idx`, or a full miss when `win_idx == rules.len()`) in a thread-striped
+    /// cache line to avoid cross-core atomic contention. Flushed by [`Self::flush_pending_misses`].
+    pub fn record_first_outcome(&self, win_idx: usize, now: u64) {
+        let stripe = &self.stripes[current_counter_stripe()];
+        let evicted = {
+            let mut slot = stripe.slot.lock();
+            if slot.win_idx == win_idx {
+                slot.count += 1;
+                if slot.at < now {
+                    slot.at = now;
+                }
+                return;
+            }
+            let prev = if slot.count > 0 {
+                Some((slot.win_idx, slot.count, slot.at))
+            } else {
+                None
+            };
+            slot.win_idx = win_idx;
+            slot.count = 1;
+            slot.at = now;
+            prev
+        };
+        if let Some((old_idx, old_count, old_at)) = evicted {
+            self.flush_outcome_batch(old_idx, old_count, old_at);
+        }
+    }
+
+    fn flush_outcome_batch(&self, win_idx: usize, count: u64, at: u64) {
+        if count == 0 {
+            return;
+        }
+        self.add_prefix_misses(win_idx, count, at);
+        if let Some(rule) = self.rules.get(win_idx) {
+            rule.add_hits(count, at);
+        }
+    }
+
+    /// Materializes all pending O(1) prefix misses and striped hits into each `RuleWrapper`.
     pub fn flush_pending_misses(&self) {
+        for stripe in &self.stripes {
+            let batch = {
+                let mut slot = stripe.slot.lock();
+                if slot.count == 0 {
+                    None
+                } else {
+                    let batch = (slot.win_idx, slot.count, slot.at);
+                    slot.win_idx = usize::MAX;
+                    slot.count = 0;
+                    slot.at = 0;
+                    Some(batch)
+                }
+            };
+            if let Some((idx, count, at)) = batch {
+                self.flush_outcome_batch(idx, count, at);
+            }
+        }
+
         let end = self.pending_end.swap(0, Ordering::Acquire);
         let mut suffix_count = 0u64;
         let mut suffix_at = 0u64;
         for (slot, rule) in self.pending[..end].iter().zip(&self.rules).rev() {
             if slot.count.load(Ordering::Relaxed) != 0 {
-                let count = slot.count.swap(0, Ordering::Relaxed);
+                let count = slot.count.swap(0, Ordering::Acquire);
                 if count != 0 {
                     suffix_count = suffix_count.saturating_add(count);
                     // Keep the monotone timestamp for writers racing this drain.

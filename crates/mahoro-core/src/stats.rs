@@ -4,17 +4,50 @@
 //! Produces JSON payloads wire-compatible with `/connections`, `/traffic`, and `/memory`.
 
 use mahoro_common::atomic::{AtomicI64, AtomicU64};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use dashmap::DashMap;
+use foldhash::fast::RandomState as FastRandomState;
 use mahoro_common::conn_trace::{self, ConnectionTraceStore, FlowMetadataInit, FlowTraceGuard};
 use mahoro_common::metadata::Metadata;
 #[cfg(feature = "embed")]
 use mahoro_common::observer::ObserverSlot;
+use parking_lot::Mutex;
 use serde::Serialize;
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+const TRAFFIC_STRIPES: usize = 64;
+
+static NEXT_TRAFFIC_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static THREAD_TRAFFIC_STRIPE: usize =
+        NEXT_TRAFFIC_STRIPE.fetch_add(1, Ordering::Relaxed) & (TRAFFIC_STRIPES - 1);
+}
+
+#[inline]
+fn current_traffic_stripe() -> usize {
+    THREAD_TRAFFIC_STRIPE.try_with(|&id| id).unwrap_or(0)
+}
+
+/// Generates an RFC 4122 v4 UUID from the thread-local CSPRNG without an OS syscall per call.
+#[inline]
+pub(crate) fn fast_uuid_v4() -> Uuid {
+    let mut bytes = [0u8; 16];
+    rand::fill(&mut bytes);
+    uuid::Builder::from_random_bytes(bytes).into_uuid()
+}
+
+#[repr(align(64))]
+#[derive(Default)]
+struct TrafficStripe {
+    upload_temp: AtomicI64,
+    download_temp: AtomicI64,
+    upload_total: AtomicI64,
+    download_total: AtomicI64,
+}
 
 /// Point-in-time JSON snapshot of a single tracked connection (`tunnel/statistic.TrackerInfo`).
 #[derive(Debug, Clone, Serialize)]
@@ -100,7 +133,8 @@ pub struct ConnectionTracker {
     #[cfg(feature = "embed")]
     opened_or_removed: AtomicBool,
     closed: AtomicBool,
-    on_close: RwLock<Option<CloseCallback>>,
+    has_on_close: AtomicBool,
+    on_close: Mutex<Option<CloseCallback>>,
     ledger: Option<Box<crate::cache::ledger::Recorder>>,
     manager: Arc<ConnectionManager>,
 }
@@ -230,13 +264,13 @@ impl ConnectionTracker {
     where
         F: Fn() + Send + Sync + 'static,
     {
-        if let Ok(mut guard) = self.on_close.write() {
-            if self.is_closed() {
-                drop(guard);
-                callback();
-            } else {
-                *guard = Some(Box::new(callback));
-            }
+        let mut guard = self.on_close.lock();
+        self.has_on_close.store(true, Ordering::SeqCst);
+        if self.closed.load(Ordering::SeqCst) {
+            drop(guard);
+            callback();
+        } else {
+            *guard = Some(Box::new(callback));
         }
     }
 
@@ -248,13 +282,15 @@ impl ConnectionTracker {
 
     /// Closes this connection, triggers any registered cancellation callback, and unregisters it.
     pub fn close(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
+        if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
         self.manager.leave(&self.id);
-        let cb = self.on_close.write().ok().and_then(|mut g| g.take());
-        if let Some(callback) = cb {
-            callback();
+        if self.has_on_close.load(Ordering::SeqCst) {
+            let cb = self.on_close.lock().take();
+            if let Some(callback) = cb {
+                callback();
+            }
         }
     }
 
@@ -278,18 +314,15 @@ impl ConnectionTracker {
 
 /// Global connection registry and traffic statistics manager (`tunnel/statistic.Manager`).
 pub struct ConnectionManager {
-    connections: DashMap<Uuid, Arc<ConnectionTracker>>,
+    connections: DashMap<Uuid, Arc<ConnectionTracker>, FastRandomState>,
     traces: Arc<ConnectionTraceStore>,
     headless: AtomicBool,
     logbook: arc_swap::ArcSwapOption<crate::cache::logbook::Logbook>,
     #[cfg(feature = "embed")]
     observer: ObserverSlot<dyn ConnectionObserver>,
-    upload_temp: AtomicI64,
-    download_temp: AtomicI64,
+    traffic: Box<[TrafficStripe]>,
     upload_blip: AtomicI64,
     download_blip: AtomicI64,
-    upload_total: AtomicI64,
-    download_total: AtomicI64,
     memory: AtomicU64,
     ledger: arc_swap::ArcSwapOption<crate::cache::ledger::Ledger>,
 }
@@ -297,19 +330,18 @@ pub struct ConnectionManager {
 impl Default for ConnectionManager {
     fn default() -> Self {
         Self {
-            connections: DashMap::new(),
+            connections: DashMap::with_hasher_and_shard_amount(FastRandomState::default(), 64),
             traces: ConnectionTraceStore::new_arc(),
             headless: AtomicBool::default(),
             logbook: arc_swap::ArcSwapOption::empty(),
             ledger: arc_swap::ArcSwapOption::empty(),
             #[cfg(feature = "embed")]
             observer: ObserverSlot::default(),
-            upload_temp: AtomicI64::default(),
-            download_temp: AtomicI64::default(),
+            traffic: (0..TRAFFIC_STRIPES)
+                .map(|_| TrafficStripe::default())
+                .collect(),
             upload_blip: AtomicI64::default(),
             download_blip: AtomicI64::default(),
-            upload_total: AtomicI64::default(),
-            download_total: AtomicI64::default(),
             memory: AtomicU64::default(),
         }
     }
@@ -317,13 +349,11 @@ impl Default for ConnectionManager {
 
 impl std::fmt::Debug for ConnectionManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (upload_total, download_total) = self.total();
         f.debug_struct("ConnectionManager")
             .field("active_connections", &self.len())
-            .field("upload_total", &self.upload_total.load(Ordering::Relaxed))
-            .field(
-                "download_total",
-                &self.download_total.load(Ordering::Relaxed),
-            )
+            .field("upload_total", &upload_total)
+            .field("download_total", &download_total)
             .finish()
     }
 }
@@ -371,7 +401,7 @@ impl ConnectionManager {
     ) -> impl Future<Output = F::Output> {
         use futures_util::future::Either::{Left, Right};
         if self.traces.is_enabled() {
-            let id = Uuid::new_v4();
+            let id = fast_uuid_v4();
             if let Some(guard) = self.traces.begin_flow(|| FlowMetadataInit {
                 id: id.to_string(),
                 network: metadata.network.as_str().to_owned(),
@@ -433,7 +463,7 @@ impl ConnectionManager {
 
     /// Creates, registers, and returns a new [`ConnectionTracker`].
     pub fn track(self: &Arc<Self>, params: NewTrackerParams) -> Arc<ConnectionTracker> {
-        self.track_with_id(Uuid::new_v4(), params)
+        self.track_with_id(fast_uuid_v4(), params)
     }
 
     /// Creates, registers, and returns a new [`ConnectionTracker`] with an explicit correlation UUID.
@@ -492,7 +522,8 @@ impl ConnectionManager {
             #[cfg(feature = "embed")]
             opened_or_removed: AtomicBool::new(false),
             closed: AtomicBool::new(false),
-            on_close: RwLock::new(None),
+            has_on_close: AtomicBool::new(false),
+            on_close: Mutex::new(None),
             ledger,
             manager: Arc::clone(self),
         });
@@ -584,22 +615,30 @@ impl ConnectionManager {
     }
 
     /// Adds uploaded bytes to both cumulative and per-second blip counters.
+    #[inline]
     pub fn push_uploaded(&self, size: i64) {
-        self.upload_temp.fetch_add(size, Ordering::Relaxed);
-        self.upload_total.fetch_add(size, Ordering::Relaxed);
+        let stripe = &self.traffic[current_traffic_stripe()];
+        stripe.upload_temp.fetch_add(size, Ordering::Relaxed);
+        stripe.upload_total.fetch_add(size, Ordering::Relaxed);
     }
 
     /// Adds downloaded bytes to both cumulative and per-second blip counters.
+    #[inline]
     pub fn push_downloaded(&self, size: i64) {
-        self.download_temp.fetch_add(size, Ordering::Relaxed);
-        self.download_total.fetch_add(size, Ordering::Relaxed);
+        let stripe = &self.traffic[current_traffic_stripe()];
+        stripe.download_temp.fetch_add(size, Ordering::Relaxed);
+        stripe.download_total.fetch_add(size, Ordering::Relaxed);
     }
 
     /// Advances the 1-second traffic window: moves `*_temp` into `*_blip` and resets `*_temp`.
     /// Call once per second from a background ticker task.
     pub fn tick(&self) -> TrafficBlip {
-        let up = self.upload_temp.swap(0, Ordering::AcqRel);
-        let down = self.download_temp.swap(0, Ordering::AcqRel);
+        let mut up = 0i64;
+        let mut down = 0i64;
+        for stripe in &self.traffic {
+            up = up.wrapping_add(stripe.upload_temp.swap(0, Ordering::AcqRel));
+            down = down.wrapping_add(stripe.download_temp.swap(0, Ordering::AcqRel));
+        }
         self.upload_blip.store(up, Ordering::Release);
         self.download_blip.store(down, Ordering::Release);
         let _ = self.traces.prune_expired();
@@ -618,10 +657,13 @@ impl ConnectionManager {
     /// Returns cumulative `(upload_total, download_total)` bytes (`Manager.Total()`).
     #[must_use]
     pub fn total(&self) -> (i64, i64) {
-        (
-            self.upload_total.load(Ordering::Relaxed),
-            self.download_total.load(Ordering::Relaxed),
-        )
+        let mut up = 0i64;
+        let mut down = 0i64;
+        for stripe in &self.traffic {
+            up = up.wrapping_add(stripe.upload_total.load(Ordering::Relaxed));
+            down = down.wrapping_add(stripe.download_total.load(Ordering::Relaxed));
+        }
+        (up, down)
     }
 
     /// Refreshes and returns current process RSS memory in bytes (`Manager.Memory()`).
@@ -642,12 +684,14 @@ impl ConnectionManager {
 
     /// Resets all upload/download counters to zero (`Manager.ResetStatistic()`).
     pub fn reset_statistic(&self) {
-        self.upload_temp.store(0, Ordering::Relaxed);
+        for stripe in &self.traffic {
+            stripe.upload_temp.store(0, Ordering::Relaxed);
+            stripe.upload_total.store(0, Ordering::Relaxed);
+            stripe.download_temp.store(0, Ordering::Relaxed);
+            stripe.download_total.store(0, Ordering::Relaxed);
+        }
         self.upload_blip.store(0, Ordering::Relaxed);
-        self.upload_total.store(0, Ordering::Relaxed);
-        self.download_temp.store(0, Ordering::Relaxed);
         self.download_blip.store(0, Ordering::Relaxed);
-        self.download_total.store(0, Ordering::Relaxed);
     }
 
     /// Builds a point-in-time [`Snapshot`] for `GET /connections` and `WS /connections`.
@@ -658,9 +702,10 @@ impl ConnectionManager {
             .iter()
             .filter_map(|entry| entry.info())
             .collect();
+        let (upload_total, download_total) = self.total();
         Snapshot {
-            download_total: self.download_total.load(Ordering::Relaxed),
-            upload_total: self.upload_total.load(Ordering::Relaxed),
+            download_total,
+            upload_total,
             connections,
             memory: self.memory.load(Ordering::Relaxed),
         }

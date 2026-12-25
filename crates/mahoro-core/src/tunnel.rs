@@ -56,7 +56,7 @@ use time::OffsetDateTime;
 use tokio::sync::{mpsc, watch};
 
 use crate::cache::CacheStore;
-use crate::dial_proxy::{RuntimeProxyDialer, runtime_log};
+use crate::dial_proxy::{ProxyMap, RuntimeProxyDialer, runtime_log};
 use crate::dns_config::Geodata;
 use crate::geo_runtime::GeoRuntime;
 use crate::proxy_provider::ProxyProviders;
@@ -107,7 +107,7 @@ pub struct Tunnel {
     find_process_mode: AtomicU8,
     sniffer_enabled: AtomicBool,
     sniffer: Sniffer,
-    rules: RwLock<Arc<CompiledRuleTable>>,
+    rules: arc_swap::ArcSwap<CompiledRuleTable>,
     sub_rules: SubRulesMap,
     geo: Option<Arc<GeoRuntime>>,
     rule_providers: RuleProviders,
@@ -182,7 +182,7 @@ impl Tunnel {
             find_process_mode: AtomicU8::new(FindProcessMode::Strict as u8),
             sniffer_enabled: AtomicBool::new(false),
             sniffer: Sniffer::default(),
-            rules: RwLock::new(Arc::new(CompiledRuleTable::default())),
+            rules: arc_swap::ArcSwap::from_pointee(CompiledRuleTable::default()),
             geo: None,
             rule_providers: RuleProviders::new(),
             rule_provider_updates: watch::Sender::new(()),
@@ -197,7 +197,7 @@ impl Tunnel {
             provider_http,
             proxy_providers: providers.clone(),
             proxy_dialer: Arc::new(RuntimeProxyDialer {
-                proxies: RwLock::new(registry.proxies),
+                proxies: arc_swap::ArcSwap::from_pointee(ProxyMap::new(registry.proxies)),
                 providers: OnceLock::from(providers),
                 stats,
                 unified_delay: AtomicBool::new(false),
@@ -322,29 +322,29 @@ impl Tunnel {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
         }
-        if let Ok(mut guard) = self.rules.write() {
-            *guard = compiled;
-        }
+        self.rules.store(compiled);
     }
 
     /// Replaces the active proxy registry atomically.
     pub fn update_proxies(&self, proxies: IndexMap<String, Arc<dyn ProxyAdapter>>) {
-        if let Ok(mut guard) = self.proxy_dialer.proxies.write() {
-            *guard = proxies;
-        }
+        self.proxy_dialer
+            .proxies
+            .store(Arc::new(ProxyMap::new(proxies)));
     }
 
     /// Registers a single proxy or group by name.
     pub fn insert_proxy(&self, adapter: Arc<dyn ProxyAdapter>) {
-        if let Ok(mut guard) = self.proxy_dialer.proxies.write() {
-            guard.insert(adapter.name().to_string(), adapter);
-        }
+        self.proxy_dialer.proxies.rcu(|current| {
+            let mut ordered = current.ordered().clone();
+            ordered.insert(adapter.name().to_string(), Arc::clone(&adapter));
+            ProxyMap::new(ordered)
+        });
     }
 
     /// Looks up a proxy or group by name.
     #[must_use]
     pub fn get_proxy(&self, name: &str) -> Option<Arc<dyn ProxyAdapter>> {
-        self.proxy_dialer.proxies.read().ok()?.get(name).cloned()
+        self.proxy_dialer.proxies.load().get(name).cloned()
     }
 
     /// Returns the current state of all registered proxies.
@@ -359,11 +359,7 @@ impl Tunnel {
     /// Clones the registered adapter handles without evaluating group selections.
     #[must_use]
     pub fn proxies_snapshot(&self) -> IndexMap<String, Arc<dyn ProxyAdapter>> {
-        self.proxy_dialer
-            .proxies
-            .read()
-            .map(|proxies| proxies.clone())
-            .unwrap_or_default()
+        self.proxy_dialer.proxies.load().ordered().clone()
     }
 
     /// Applies and persists a selection without rechecking the member.
@@ -406,9 +402,7 @@ impl Tunnel {
     /// Returns snapshots of all compiled rules (`GET /rules`).
     #[must_use]
     pub fn rules_info(&self) -> Vec<RuleInfo> {
-        let Ok(guard) = self.rules.read() else {
-            return Vec::new();
-        };
+        let guard = self.rules.load();
         guard.flush_pending_misses();
         guard
             .rules()
@@ -443,9 +437,7 @@ impl Tunnel {
 
     /// Toggles disabled state on specific rule indices (`PATCH /rules/disable`).
     pub fn set_rules_disabled(&self, updates: &HashMap<usize, bool>) {
-        if let Ok(guard) = self.rules.read() {
-            guard.set_rules_disabled(updates);
-        }
+        self.rules.load().set_rules_disabled(updates);
     }
 
     /// Returns the shared [`DnsResolver`].
@@ -528,7 +520,7 @@ impl Tunnel {
             }
         }
         self.stats().track_via(
-            trace_id.unwrap_or_else(uuid::Uuid::new_v4),
+            trace_id.unwrap_or_else(crate::stats::fast_uuid_v4),
             params,
             |route| {
                 let leaf = route.chains.first()?;

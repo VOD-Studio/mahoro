@@ -236,10 +236,18 @@ impl RuleWrapper {
 
     /// Records a hit at Unix timestamp `now`.
     pub fn record_hit_at(&self, now: u64) {
-        if self.hit_at.load(Ordering::Relaxed) < now {
-            self.hit_at.fetch_max(now, Ordering::Relaxed);
+        self.add_hits(1, now);
+    }
+
+    /// Adds `count` hits observed up through Unix timestamp `at`.
+    pub fn add_hits(&self, count: u64, at: u64) {
+        if count == 0 {
+            return;
         }
-        self.hit_count.fetch_add(1, Ordering::Relaxed);
+        if self.hit_at.load(Ordering::Relaxed) < at {
+            self.hit_at.fetch_max(at, Ordering::Relaxed);
+        }
+        self.hit_count.fetch_add(count, Ordering::Relaxed);
     }
 
     /// Adds `count` misses observed up through Unix timestamp `at`.

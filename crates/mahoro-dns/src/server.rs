@@ -137,7 +137,7 @@ async fn tcp_client(
     loop {
         let wire = timeout(TCP_IDLE, async {
             let size = stream.read_u16().await?;
-            let mut wire = PooledBuffer::new(usize::from(size));
+            let mut wire = PooledBuffer::new_unzeroed(usize::from(size));
             stream.read_exact(&mut wire).await?;
             Ok::<_, io::Error>(wire)
         })

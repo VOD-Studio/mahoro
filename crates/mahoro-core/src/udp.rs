@@ -453,8 +453,9 @@ impl Tunnel {
                         let (payload, from) = read.await?;
                         return Ok(prepare(from, Cow::Owned(payload)));
                     }
-                    let buffer =
-                        buffer.get_or_insert_with(|| PooledBuffer::new(socket.recv_buffer_size()));
+                    let buffer = buffer.get_or_insert_with(|| {
+                        PooledBuffer::new_unzeroed(socket.recv_buffer_size())
+                    });
                     let (size, from) = socket.recv_from(buffer).await?;
                     Ok(prepare(from, Cow::Borrowed(&buffer[..size])))
                 };

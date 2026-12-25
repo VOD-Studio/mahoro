@@ -163,18 +163,12 @@ impl Tunnel {
         if *prefix_len == 0 && new_prefix_len == 0 {
             return;
         }
-        let existing = self
-            .rules
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let existing = self.rules.load_full();
         let all_existing = existing.rules();
         let strip = (*prefix_len).min(all_existing.len());
         next_rules.extend(all_existing[strip..].iter().cloned());
         let compiled = Arc::new(CompiledRuleTable::new(next_rules));
-        if let Ok(mut guard) = self.rules.write() {
-            *guard = compiled;
-        }
+        self.rules.store(compiled);
         *prefix_len = new_prefix_len;
     }
 

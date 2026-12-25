@@ -93,15 +93,19 @@ enum RuleLookup {
 }
 
 fn find_proxy_in_chain(
-    mut adapter: Arc<dyn ProxyAdapter>,
+    adapter: &Arc<dyn ProxyAdapter>,
     metadata: &Metadata,
     kinds: &[ProxyType],
 ) -> Option<Arc<dyn ProxyAdapter>> {
+    if kinds.contains(&adapter.proxy_type()) {
+        return Some(Arc::clone(adapter));
+    }
+    let mut current = adapter.unwrap_member(metadata)?;
     loop {
-        if kinds.contains(&adapter.proxy_type()) {
-            return Some(adapter);
+        if kinds.contains(&current.proxy_type()) {
+            return Some(current);
         }
-        adapter = adapter.unwrap_member(metadata)?;
+        current = current.unwrap_member(metadata)?;
     }
 }
 
@@ -237,9 +241,13 @@ impl Tunnel {
                 }
             }
             TunnelMode::Rule => {
-                let mut rematched = HashSet::new();
+                let mut rematched: Option<HashSet<String>> = None;
                 loop {
-                    let sub_rules = self.sub_rules.get(&metadata.special_rules);
+                    let sub_rules = if self.sub_rules.is_empty() {
+                        None
+                    } else {
+                        self.sub_rules.get(&metadata.special_rules)
+                    };
                     if let Some(probe) = probe.as_deref_mut() {
                         probe.index = 0;
                         probe.total = sub_rules.map(Vec::len);
@@ -256,11 +264,7 @@ impl Tunnel {
                         )
                         .await
                     } else {
-                        let table = self
-                            .rules
-                            .read()
-                            .map(|rules| Arc::clone(&rules))
-                            .unwrap_or_default();
+                        let table = self.rules.load();
                         self.match_compiled_rules(
                             metadata,
                             &table,
@@ -292,7 +296,10 @@ impl Tunnel {
                     let Some(target) = matched.adapter.rematch_target() else {
                         return matched;
                     };
-                    if !rematched.insert(matched.adapter.name().to_owned()) {
+                    if !rematched
+                        .get_or_insert_with(HashSet::new)
+                        .insert(matched.adapter.name().to_owned())
+                    {
                         return matched;
                     }
                     if let Some(name) = &target.name {
@@ -428,19 +435,29 @@ impl Tunnel {
             } else if let Some(idx) = best_indexed {
                 (idx, rules[idx].adapter())
             } else {
-                record_misses(start_idx, rules.len());
+                if let Some(now) = now {
+                    if start_idx == 0 {
+                        table.record_first_outcome(rules.len(), now);
+                    } else {
+                        record_misses(start_idx, rules.len());
+                    }
+                }
                 return None;
             };
 
-            record_misses(start_idx, win_idx);
             if let Some(now) = now {
-                rules[win_idx].record_hit_at(now);
+                if start_idx == 0 {
+                    table.record_first_outcome(win_idx, now);
+                } else {
+                    record_misses(start_idx, win_idx);
+                    rules[win_idx].record_hit_at(now);
+                }
             }
 
             if let Some(adapter) = self.get_proxy(adapter_name) {
                 let rule = rules[win_idx].unwrap_inner();
                 let adapter = match find_proxy_in_chain(
-                    Arc::clone(&adapter),
+                    &adapter,
                     metadata,
                     &[ProxyType::Pass, ProxyType::Rematch],
                 ) {
@@ -551,7 +568,7 @@ impl Tunnel {
                 let sub_rule_name =
                     (!metadata.special_rules.is_empty()).then_some(metadata.special_rules.as_str());
                 let adapter = match find_proxy_in_chain(
-                    Arc::clone(&adapter),
+                    &adapter,
                     metadata,
                     &[ProxyType::Pass, ProxyType::Rematch],
                 ) {
@@ -721,7 +738,7 @@ impl Tunnel {
             resolve_ip: Some(&mut resolve_ip),
             check_pass_rule: Some(&|name, metadata| {
                 self.get_proxy(name).is_some_and(|proxy| {
-                    find_proxy_in_chain(proxy, metadata, &[ProxyType::PassRule]).is_some()
+                    find_proxy_in_chain(&proxy, metadata, &[ProxyType::PassRule]).is_some()
                 })
             }),
             match_rule_set: Some(&match_rule_set),

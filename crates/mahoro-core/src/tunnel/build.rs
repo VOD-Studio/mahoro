@@ -1,8 +1,8 @@
 //! Configuration-driven [`Tunnel`] construction, reload continuity, and hot runtime updates.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, RwLock};
 
 use indexmap::IndexMap;
 use mahoro_common::constant::DnsMode;
@@ -210,8 +210,8 @@ impl Tunnel {
     /// Validate a replacement against its own proxy and provider definitions,
     /// reusing immutable rule patterns from the active generation where possible.
     pub fn parse_reload_at(&self, buf: &[u8], home: &Path) -> Result<ValidatedConfig, ConfigError> {
-        let previous = self.rules.read().ok().map(|table| table.clone());
-        crate::config::parse_with_home(buf, Some(home), previous.as_deref(), &mut |_| Ok(()))
+        let previous = self.rules.load_full();
+        crate::config::parse_with_home(buf, Some(home), Some(previous.as_ref()), &mut |_| Ok(()))
     }
 
     /// Rebuilds the live tunnel and retains unchanged named Tailscale devices.
@@ -297,9 +297,7 @@ impl Tunnel {
             None
         };
         let previous_rules = match &continuity {
-            TunnelContinuity::Reload { tunnel, .. } => {
-                tunnel.rules.read().ok().map(|table| table.clone())
-            }
+            TunnelContinuity::Reload { tunnel, .. } => Some(tunnel.rules.load_full()),
             _ => None,
         };
         #[cfg(feature = "embed")]
@@ -513,7 +511,7 @@ impl Tunnel {
             .into_iter()
             .map(|rule| Arc::new(RuleWrapper::new(rule)))
             .collect();
-        tunnel.rules = RwLock::new(Arc::new(CompiledRuleTable::compile(
+        tunnel.rules.store(Arc::new(CompiledRuleTable::compile(
             wrapped,
             previous_rules.as_deref(),
         )));
