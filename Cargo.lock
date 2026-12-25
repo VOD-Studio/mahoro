@@ -4454,11 +4454,14 @@ dependencies = [
 name = "mahoro-rules"
 version = "1.19.35"
 dependencies = [
+ "aho-corasick",
  "arrayvec",
  "fancy-regex",
+ "foldhash 0.2.0",
  "hashbrown 0.17.2",
  "mahoro-common",
  "maxminddb",
+ "memchr",
  "prost",
  "regex",
  "serde",

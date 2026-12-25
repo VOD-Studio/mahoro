@@ -3,10 +3,13 @@
 //! Ported from `reference/mihomo/component/geodata/strmatcher/` (`strmatcher.go`, `matchers.go`,
 //! `mph_matcher.go`). Uses linear-time RE2-compatible `regex::Regex` matching Go's `regexp`.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
+use std::sync::OnceLock;
 
+use aho_corasick::AhoCorasick;
+use foldhash::fast::RandomState as FastRandomState;
+use hashbrown::HashMap;
 use regex::{Regex, RegexSet};
 
 /// Matcher kind mirroring `component/geodata/strmatcher.Type`.
@@ -114,16 +117,38 @@ pub(crate) fn compile_regex_set_chunks(
 /// Multi-pattern indexed matcher group mirroring `strmatcher.MphMatcherGroup` / `IndexMatcher`.
 ///
 /// Full and domain-suffix patterns are indexed in O(1) hash tables by domain/suffix labels;
-/// substring patterns are scanned sequentially and batch-added regexes share compiled
-/// [`RegexSet`]s. Returns 1-based pattern IDs matching mihomo's `AddPattern` convention.
-#[derive(Debug, Default)]
+/// substring patterns are compiled into a single Aho-Corasick automaton on first lookup;
+/// batch-added regexes share compiled [`RegexSet`]s. Returns 1-based pattern IDs matching
+/// mihomo's `AddPattern` convention.
+#[derive(Debug)]
 pub struct MatcherGroup {
     next_id: u32,
-    full_map: HashMap<String, Vec<u32>>,
-    domain_map: HashMap<String, Vec<u32>>,
+    full_map: HashMap<Box<str>, Vec<u32>, FastRandomState>,
+    domain_map: HashMap<Box<str>, Vec<u32>, FastRandomState>,
+    domain_min_len: usize,
+    domain_max_len: usize,
+    domain_len_mask: u128,
     substrs: Vec<(u32, Box<str>)>,
+    substr_ac: OnceLock<Option<AhoCorasick>>,
     regex_sets: Vec<(RegexSet, Box<[u32]>)>,
     regexes: Vec<(u32, Regex)>,
+}
+
+impl Default for MatcherGroup {
+    fn default() -> Self {
+        Self {
+            next_id: 0,
+            full_map: HashMap::with_hasher(FastRandomState::default()),
+            domain_map: HashMap::with_hasher(FastRandomState::default()),
+            domain_min_len: usize::MAX,
+            domain_max_len: 0,
+            domain_len_mask: 0,
+            substrs: Vec::new(),
+            substr_ac: OnceLock::new(),
+            regex_sets: Vec::new(),
+            regexes: Vec::new(),
+        }
+    }
 }
 
 impl MatcherGroup {
@@ -143,25 +168,34 @@ impl MatcherGroup {
             MatcherType::Full => {
                 self.next_id += 1;
                 let id = self.next_id;
-                self.full_map
-                    .entry(pattern.to_owned())
-                    .or_default()
-                    .push(id);
+                if let Some(ids) = self.full_map.get_mut(pattern) {
+                    ids.push(id);
+                } else {
+                    self.full_map.insert(pattern.into(), vec![id]);
+                }
                 Ok(id)
             }
             MatcherType::Domain => {
                 self.next_id += 1;
                 let id = self.next_id;
-                self.domain_map
-                    .entry(pattern.to_owned())
-                    .or_default()
-                    .push(id);
+                let len = pattern.len();
+                self.domain_min_len = self.domain_min_len.min(len);
+                self.domain_max_len = self.domain_max_len.max(len);
+                if len < 128 {
+                    self.domain_len_mask |= 1u128 << len;
+                }
+                if let Some(ids) = self.domain_map.get_mut(pattern) {
+                    ids.push(id);
+                } else {
+                    self.domain_map.insert(pattern.into(), vec![id]);
+                }
                 Ok(id)
             }
             MatcherType::Substr => {
                 self.next_id += 1;
                 let id = self.next_id;
                 self.substrs.push((id, pattern.into()));
+                self.substr_ac = OnceLock::new();
                 Ok(id)
             }
             MatcherType::Regex => {
@@ -191,23 +225,47 @@ impl MatcherGroup {
         Ok(ids)
     }
 
+    #[inline]
+    fn has_domain_len(&self, len: usize) -> bool {
+        if len < self.domain_min_len || len > self.domain_max_len {
+            return false;
+        }
+        len >= 128 || (self.domain_len_mask & (1u128 << len)) != 0
+    }
+
+    fn substr_automaton(&self) -> Option<&AhoCorasick> {
+        if self.substrs.is_empty() {
+            return None;
+        }
+        self.substr_ac
+            .get_or_init(|| AhoCorasick::new(self.substrs.iter().map(|(_, pat)| pat.as_ref())).ok())
+            .as_ref()
+    }
+
     /// Returns all pattern IDs that match `input`.
     #[must_use]
     pub fn match_ids(&self, input: &str) -> Vec<u32> {
         let mut out = Vec::new();
-        if let Some(ids) = self.full_map.get(input) {
+        if !self.full_map.is_empty()
+            && let Some(ids) = self.full_map.get(input)
+        {
             out.extend_from_slice(ids);
         }
 
         // Check `input` itself and every dot-delimited suffix against `domain_map`.
         if !self.domain_map.is_empty() {
-            if let Some(ids) = self.domain_map.get(input) {
+            if self.has_domain_len(input.len())
+                && let Some(ids) = self.domain_map.get(input)
+            {
                 out.extend_from_slice(ids);
             }
             let bytes = input.as_bytes();
-            for (idx, &b) in bytes.iter().enumerate() {
-                if b == b'.'
-                    && idx + 1 < bytes.len()
+            for idx in memchr::memchr_iter(b'.', bytes) {
+                let tail_len = bytes.len() - (idx + 1);
+                if tail_len < self.domain_min_len {
+                    break;
+                }
+                if self.has_domain_len(tail_len)
                     && let Some(ids) = self.domain_map.get(&input[idx + 1..])
                 {
                     out.extend_from_slice(ids);
@@ -239,27 +297,37 @@ impl MatcherGroup {
     /// Returns `true` if any pattern in the group matches `input`.
     #[must_use]
     pub fn is_match(&self, input: &str) -> bool {
-        if self.full_map.contains_key(input) {
+        if !self.full_map.is_empty() && self.full_map.contains_key(input) {
             return true;
         }
         if !self.domain_map.is_empty() {
-            if self.domain_map.contains_key(input) {
+            if self.has_domain_len(input.len()) && self.domain_map.contains_key(input) {
                 return true;
             }
             let bytes = input.as_bytes();
-            for (idx, &b) in bytes.iter().enumerate() {
-                if b == b'.'
-                    && idx + 1 < bytes.len()
-                    && self.domain_map.contains_key(&input[idx + 1..])
+            for idx in memchr::memchr_iter(b'.', bytes) {
+                let tail_len = bytes.len() - (idx + 1);
+                if tail_len < self.domain_min_len {
+                    break;
+                }
+                if self.has_domain_len(tail_len) && self.domain_map.contains_key(&input[idx + 1..])
                 {
                     return true;
                 }
             }
         }
-        self.substrs
+        if let Some(ac) = self.substr_automaton() {
+            if ac.is_match(input) {
+                return true;
+            }
+        } else if self
+            .substrs
             .iter()
             .any(|(_, pat)| input.contains(pat.as_ref()))
-            || self.regex_sets.iter().any(|(set, _)| set.is_match(input))
+        {
+            return true;
+        }
+        self.regex_sets.iter().any(|(set, _)| set.is_match(input))
             || self.regexes.iter().any(|(_, re)| re.is_match(input))
     }
 

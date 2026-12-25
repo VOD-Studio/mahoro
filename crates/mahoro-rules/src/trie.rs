@@ -4,9 +4,11 @@
 //! `domain_set_bin.go`). Produces byte-for-byte identical MRSv1 binary payloads
 //! to mihomo's `DomainSet.WriteBin` and supports exact wildcard backtracking.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
+
+use foldhash::fast::RandomState as FastRandomState;
+use hashbrown::HashMap;
 
 use crate::case::{go_to_lower, go_to_lower_cow};
 
@@ -95,14 +97,20 @@ pub fn valid_and_split_domain(domain: &str) -> Result<Vec<String>, DomainError> 
 #[derive(Debug, Clone)]
 struct TrieNode<T> {
     data: Option<T>,
-    children: HashMap<String, TrieNode<T>>,
+    /// Dedicated single-label `*` child (avoids HashMap probe per label).
+    wildcard: Option<Box<TrieNode<T>>>,
+    /// Dedicated leading-`.` suffix wildcard data (avoids HashMap probe per label).
+    dot_wildcard: Option<T>,
+    children: HashMap<Box<str>, TrieNode<T>, FastRandomState>,
 }
 
 impl<T> Default for TrieNode<T> {
     fn default() -> Self {
         Self {
             data: None,
-            children: HashMap::new(),
+            wildcard: None,
+            dot_wildcard: None,
+            children: HashMap::with_hasher(FastRandomState::default()),
         }
     }
 }
@@ -113,6 +121,10 @@ impl<T> Default for TrieNode<T> {
 #[derive(Debug, Clone)]
 pub struct DomainTrie<T> {
     root: TrieNode<T>,
+    /// Fast O(1) lookup table for exact (non-wildcard) domain patterns.
+    /// Exact full-domain matches always take highest priority over `*` and `.` wildcards.
+    exact: HashMap<Box<str>, T, FastRandomState>,
+    has_wildcards: bool,
 }
 
 impl<T> Default for DomainTrie<T> {
@@ -127,6 +139,8 @@ impl<T> DomainTrie<T> {
     pub fn new() -> Self {
         Self {
             root: TrieNode::default(),
+            exact: HashMap::with_hasher(FastRandomState::default()),
+            has_wildcards: false,
         }
     }
 
@@ -139,9 +153,17 @@ impl<T> DomainTrie<T> {
         validate_domain(domain)?;
         let domain = go_to_lower_cow(domain);
         if let Some(suffix) = domain.strip_prefix("+.") {
+            self.has_wildcards = true;
+            if !suffix.contains('*') {
+                self.exact.insert(suffix.into(), data.clone());
+            }
             self.insert_parts(suffix, data.clone());
             self.insert_parts(&domain[1..], data);
+        } else if domain.starts_with('.') || domain.contains('*') {
+            self.has_wildcards = true;
+            self.insert_parts(&domain, data);
         } else {
+            self.exact.insert(domain.as_ref().into(), data.clone());
             self.insert_parts(&domain, data);
         }
         Ok(())
@@ -150,7 +172,18 @@ impl<T> DomainTrie<T> {
     fn insert_parts(&mut self, domain: &str, data: T) {
         let mut node = &mut self.root;
         for part in domain.rsplit('.') {
-            node = node.children.entry(part.to_owned()).or_default();
+            if part.is_empty() {
+                node.dot_wildcard = Some(data);
+                return;
+            }
+            if part == WILDCARD {
+                node = node.wildcard.get_or_insert_with(Box::default);
+            } else {
+                if !node.children.contains_key(part) {
+                    node.children.insert(part.into(), TrieNode::default());
+                }
+                node = node.children.get_mut(part).expect("just inserted");
+            }
         }
         node.data = Some(data);
     }
@@ -158,12 +191,79 @@ impl<T> DomainTrie<T> {
     /// Searches for `domain` with priority: static label > `*` wildcard > `.` dot-wildcard.
     #[must_use]
     pub fn search(&self, domain: &str) -> Option<&T> {
-        if self.is_empty() || domain.starts_with('.') {
+        if self.is_empty() {
+            return None;
+        }
+        // Single-pass ASCII validation + lowercase into a stack buffer for the common case.
+        if domain.is_ascii() {
+            let bytes = domain.as_bytes();
+            let len = bytes.len();
+            if len == 0 || bytes[0] == b'.' || bytes[len - 1] == b'.' {
+                return None;
+            }
+            if bytes[0].is_ascii_whitespace() || bytes[len - 1].is_ascii_whitespace() {
+                return None;
+            }
+            let mut has_upper = false;
+            let mut has_wild_char = false;
+            let mut prev_dot = false;
+            for &b in bytes {
+                if b == b'.' {
+                    if prev_dot {
+                        return None;
+                    }
+                    prev_dot = true;
+                } else {
+                    prev_dot = false;
+                    if b.is_ascii_uppercase() {
+                        has_upper = true;
+                    } else if b == b'*' || b == b'+' {
+                        has_wild_char = true;
+                    }
+                }
+            }
+            if has_wild_char && validate_domain(domain).is_err() {
+                return None;
+            }
+            let mut stack_buf = [0u8; 256];
+            let owned;
+            let lower: &str = if !has_upper {
+                domain
+            } else if len <= stack_buf.len() {
+                for (dst, &src) in stack_buf[..len].iter_mut().zip(bytes) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                std::str::from_utf8(&stack_buf[..len]).expect("ASCII lowercase preserves UTF-8")
+            } else {
+                owned = domain.to_ascii_lowercase();
+                &owned
+            };
+            if !has_wild_char {
+                if let Some(found) = self.exact.get(lower) {
+                    return Some(found);
+                }
+                if !self.has_wildcards {
+                    return None;
+                }
+            }
+            return Self::search_node(&self.root, lower);
+        }
+
+        if domain.starts_with('.') {
             return None;
         }
         // Check the entire name before a suffix wildcard can accept it.
         validate_domain(domain).ok()?;
-        Self::search_node(&self.root, &go_to_lower_cow(domain))
+        let lowered = go_to_lower_cow(domain);
+        if !lowered.contains('*') {
+            if let Some(found) = self.exact.get(lowered.as_ref()) {
+                return Some(found);
+            }
+            if !self.has_wildcards {
+                return None;
+            }
+        }
+        Self::search_node(&self.root, &lowered)
     }
 
     fn search_node<'a>(node: &'a TrieNode<T>, domain: &str) -> Option<&'a T> {
@@ -171,24 +271,33 @@ impl<T> DomainTrie<T> {
             return node.data.as_ref();
         }
         let (rest, last) = domain.rsplit_once('.').unwrap_or(("", domain));
+        if last == WILDCARD {
+            if let Some(child) = node.wildcard.as_deref()
+                && let Some(found) = Self::search_node(child, rest)
+            {
+                return Some(found);
+            }
+            return node.dot_wildcard.as_ref();
+        }
         if let Some(child) = node.children.get(last)
             && let Some(found) = Self::search_node(child, rest)
         {
             return Some(found);
         }
-        if last != WILDCARD
-            && let Some(child) = node.children.get(WILDCARD)
+        if let Some(child) = node.wildcard.as_deref()
             && let Some(found) = Self::search_node(child, rest)
         {
             return Some(found);
         }
-        node.children.get(DOT_WILDCARD)?.data.as_ref()
+        node.dot_wildcard.as_ref()
     }
 
     /// Returns `true` if no entries have been inserted.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.root.children.is_empty()
+            && self.root.wildcard.is_none()
+            && self.root.dot_wildcard.is_none()
     }
 
     /// Iterates over all stored patterns (exact and leading-`.` suffix entries) until `f` returns `false`.
@@ -196,13 +305,29 @@ impl<T> DomainTrie<T> {
     where
         F: FnMut(String, &T) -> bool,
     {
+        if let Some(ref data) = self.root.dot_wildcard
+            && !f(String::new(), data)
+        {
+            return;
+        }
+        if let Some(ref wild) = self.root.wildcard {
+            let mut items = vec![WILDCARD];
+            if !Self::foreach_rec(&mut items, wild, &mut f) {
+                return;
+            }
+            if let Some(ref data) = wild.data
+                && !f(WILDCARD.to_owned(), data)
+            {
+                return;
+            }
+        }
         for (key, node) in &self.root.children {
-            let mut items = vec![key.as_str()];
+            let mut items = vec![key.as_ref()];
             if !Self::foreach_rec(&mut items, node, &mut f) {
                 return;
             }
             if let Some(ref data) = node.data
-                && !f(key.clone(), data)
+                && !f(key.as_ref().to_owned(), data)
             {
                 return;
             }
@@ -213,8 +338,30 @@ impl<T> DomainTrie<T> {
     where
         F: FnMut(String, &T) -> bool,
     {
+        if let Some(ref data) = node.dot_wildcard {
+            items.insert(0, DOT_WILDCARD);
+            let cont = f(items.join(DOMAIN_STEP), data);
+            items.remove(0);
+            if !cont {
+                return false;
+            }
+        }
+        if let Some(ref wild) = node.wildcard {
+            items.insert(0, WILDCARD);
+            if let Some(ref data) = wild.data
+                && !f(items.join(DOMAIN_STEP), data)
+            {
+                items.remove(0);
+                return false;
+            }
+            let cont = Self::foreach_rec(items, wild, f);
+            items.remove(0);
+            if !cont {
+                return false;
+            }
+        }
         for (key, child) in &node.children {
-            items.insert(0, key.as_str());
+            items.insert(0, key.as_ref());
             if let Some(ref data) = child.data
                 && !f(items.join(DOMAIN_STEP), data)
             {
@@ -364,6 +511,14 @@ pub(crate) struct RawDomainSet {
     labels: Vec<u8>,
 }
 
+const SELECT_SAMPLE_SHIFT: u32 = 8;
+const SELECT_SAMPLE_STEP: usize = 1 << SELECT_SAMPLE_SHIFT;
+const FAST_NODE_CACHE_LIMIT: usize = if cfg!(feature = "low-memory") {
+    512
+} else {
+    4096
+};
+
 impl RawDomainSet {
     pub(crate) fn finalize(mut self) -> DomainSet {
         self.leaves.shrink_to_fit();
@@ -374,6 +529,9 @@ impl RawDomainSet {
             label_bitmap: self.label_bitmap,
             labels: self.labels,
             ranks: Vec::new(),
+            select_samples: Box::new([]),
+            node_bm_start: Box::new([]),
+            sorted_edges: false,
         };
         ds.init_index();
         ds
@@ -383,7 +541,7 @@ impl RawDomainSet {
 /// Immutable, succinct LOUDS trie for domain matching and MRSv1 serialization.
 ///
 /// Mirrors `component/trie.DomainSet` (`domain_set.go`, `domain_set_bin.go`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct DomainSet {
     leaves: Vec<u64>,
     label_bitmap: Vec<u64>,
@@ -391,6 +549,69 @@ pub struct DomainSet {
     /// Prefix sum of set bits (`1`s) before each 64-bit word of `label_bitmap`.
     /// Length is `label_bitmap.len() + 1`, with `ranks[0] = 0`.
     ranks: Vec<u32>,
+    /// Word index in `label_bitmap` containing every 256th `1`-bit, enabling O(1) `select_ith_one`.
+    select_samples: Box<[u32]>,
+    /// Precomputed `bm_idx` of the first edge for top BFS nodes (`node_id < node_bm_start.len()`).
+    /// Eliminates `select_ith_one` calls for TLD / high-fanout prefix levels.
+    node_bm_start: Box<[u32]>,
+    /// `true` when every node's outgoing edges in `labels` are strictly ascending by byte.
+    sorted_edges: bool,
+}
+
+impl PartialEq for DomainSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.leaves == other.leaves
+            && self.label_bitmap == other.label_bitmap
+            && self.labels == other.labels
+            && self.ranks == other.ranks
+    }
+}
+
+impl Eq for DomainSet {}
+
+/// Stack-allocated wildcard backtracking stack that avoids heap allocation in the common case.
+struct WildcardStack {
+    inline: [(usize, usize); 16],
+    len: usize,
+    spill: Vec<(usize, usize)>,
+}
+
+impl WildcardStack {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [(0, 0); 16],
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0 && self.spill.is_empty()
+    }
+
+    #[inline]
+    fn push(&mut self, item: (usize, usize)) {
+        if self.len < self.inline.len() {
+            self.inline[self.len] = item;
+            self.len += 1;
+        } else {
+            self.spill.push(item);
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<(usize, usize)> {
+        if let Some(item) = self.spill.pop() {
+            return Some(item);
+        }
+        if self.len > 0 {
+            self.len -= 1;
+            return Some(self.inline[self.len]);
+        }
+        None
+    }
 }
 
 impl DomainSet {
@@ -410,7 +631,7 @@ impl DomainSet {
         let len = key.len();
         let mut node_id: usize = 0;
         let mut bm_idx: usize = 0;
-        let mut stack: Vec<(usize, usize)> = Vec::new(); // (bm_idx, index)
+        let mut stack = WildcardStack::new(); // (bm_idx, index)
 
         let mut i: usize = 0;
         while i < len {
@@ -419,56 +640,28 @@ impl DomainSet {
                 restart = false;
                 let c = rev_lower_at(key, i);
 
-                loop {
-                    if get_bit(&self.label_bitmap, bm_idx) {
-                        let mut resumed = false;
-                        while let Some((cursor_bm, cursor_idx)) = stack.pop() {
-                            let next_node_id = self.count_zeros(cursor_bm + 1);
-                            let mut j = cursor_idx;
-                            while j < len && rev_lower_at(key, j) != DOMAIN_STEP_BYTE {
-                                j += 1;
-                            }
-                            if j == len {
-                                if get_bit(&self.leaves, next_node_id) {
-                                    return true;
-                                }
-                                continue;
-                            }
-                            let mut next_bm_idx = self.select_ith_one(next_node_id - 1) + 1;
-                            while !get_bit(&self.label_bitmap, next_bm_idx) {
-                                if self.labels[next_bm_idx - next_node_id] == DOMAIN_STEP_BYTE {
-                                    bm_idx = next_bm_idx;
-                                    node_id = next_node_id;
-                                    i = j;
-                                    resumed = true;
-                                    break;
-                                }
-                                next_bm_idx += 1;
-                            }
-                            if resumed {
-                                break;
-                            }
-                        }
-                        if resumed {
+                let matched_bm = if self.sorted_edges {
+                    self.find_edge_sorted(node_id, bm_idx, c, i, &mut stack)
+                } else {
+                    self.find_edge_linear(node_id, bm_idx, c, i, &mut stack)
+                };
+
+                match matched_bm {
+                    EdgeMatch::ComplexWildcard => return true,
+                    EdgeMatch::Found(hit_bm) => {
+                        bm_idx = hit_bm;
+                    }
+                    EdgeMatch::Miss => match self.backtrack_wildcard(key, &mut stack) {
+                        Backtrack::Matched => return true,
+                        Backtrack::Resume(next_node, next_bm, next_i) => {
+                            node_id = next_node;
+                            bm_idx = next_bm;
+                            i = next_i;
                             restart = true;
-                            break;
+                            continue;
                         }
-                        return false;
-                    }
-
-                    let edge_label = self.labels[bm_idx - node_id];
-                    if edge_label == COMPLEX_WILDCARD_BYTE {
-                        return true;
-                    } else if edge_label == WILDCARD_BYTE {
-                        stack.push((bm_idx, i));
-                    } else if edge_label == c {
-                        break;
-                    }
-                    bm_idx += 1;
-                }
-
-                if restart {
-                    continue;
+                        Backtrack::Exhausted => return false,
+                    },
                 }
 
                 node_id = bm_idx - node_id + 1;
@@ -479,16 +672,142 @@ impl DomainSet {
                     if stack.is_empty() {
                         return false;
                     }
-                    bm_idx = self.select_ith_one(node_id);
-                    restart = true;
-                    continue;
+                    match self.backtrack_wildcard(key, &mut stack) {
+                        Backtrack::Matched => return true,
+                        Backtrack::Resume(next_node, next_bm, next_i) => {
+                            node_id = next_node;
+                            bm_idx = next_bm;
+                            i = next_i;
+                            restart = true;
+                            continue;
+                        }
+                        Backtrack::Exhausted => return false,
+                    }
                 }
-                bm_idx = self.select_ith_one(node_id - 1) + 1;
+                bm_idx = self.node_first_edge(node_id);
             }
             i += 1;
         }
 
         get_bit(&self.leaves, node_id)
+    }
+
+    #[inline]
+    fn find_edge_sorted(
+        &self,
+        node_id: usize,
+        bm_idx: usize,
+        c: u8,
+        i: usize,
+        stack: &mut WildcardStack,
+    ) -> EdgeMatch {
+        let end_bm = self.next_one_bit(bm_idx);
+        let degree = end_bm - bm_idx;
+        if degree == 0 {
+            return EdgeMatch::Miss;
+        }
+        let edge_start = bm_idx - node_id;
+        let edges = &self.labels[edge_start..edge_start + degree];
+
+        // Common case: first byte > '+' (43) means neither '*' (42) nor '+' (43) is present.
+        let search_offset = if edges[0] <= COMPLEX_WILDCARD_BYTE {
+            let mut pos = 0;
+            while pos < edges.len() {
+                let b = edges[pos];
+                if b == COMPLEX_WILDCARD_BYTE {
+                    return EdgeMatch::ComplexWildcard;
+                } else if b == WILDCARD_BYTE {
+                    stack.push((bm_idx + pos, i));
+                } else if b == c {
+                    return EdgeMatch::Found(bm_idx + pos);
+                } else if b > COMPLEX_WILDCARD_BYTE {
+                    break;
+                }
+                pos += 1;
+            }
+            if c <= COMPLEX_WILDCARD_BYTE {
+                return EdgeMatch::Miss;
+            }
+            pos
+        } else {
+            0
+        };
+
+        let tail = &edges[search_offset..];
+        if tail.len() <= 12 {
+            for (k, &b) in tail.iter().enumerate() {
+                if b == c {
+                    return EdgeMatch::Found(bm_idx + search_offset + k);
+                }
+                if b > c {
+                    return EdgeMatch::Miss;
+                }
+            }
+            EdgeMatch::Miss
+        } else {
+            match tail.binary_search(&c) {
+                Ok(k) => EdgeMatch::Found(bm_idx + search_offset + k),
+                Err(_) => EdgeMatch::Miss,
+            }
+        }
+    }
+
+    fn find_edge_linear(
+        &self,
+        node_id: usize,
+        mut bm_idx: usize,
+        c: u8,
+        i: usize,
+        stack: &mut WildcardStack,
+    ) -> EdgeMatch {
+        loop {
+            if get_bit(&self.label_bitmap, bm_idx) {
+                return EdgeMatch::Miss;
+            }
+            let edge_label = self.labels[bm_idx - node_id];
+            if edge_label == COMPLEX_WILDCARD_BYTE {
+                return EdgeMatch::ComplexWildcard;
+            } else if edge_label == WILDCARD_BYTE {
+                stack.push((bm_idx, i));
+            } else if edge_label == c {
+                return EdgeMatch::Found(bm_idx);
+            }
+            bm_idx += 1;
+        }
+    }
+
+    fn backtrack_wildcard(&self, key: &[u8], stack: &mut WildcardStack) -> Backtrack {
+        let len = key.len();
+        while let Some((cursor_bm, cursor_idx)) = stack.pop() {
+            let next_node_id = self.count_zeros(cursor_bm + 1);
+            let mut j = cursor_idx;
+            while j < len && rev_lower_at(key, j) != DOMAIN_STEP_BYTE {
+                j += 1;
+            }
+            if j == len {
+                if get_bit(&self.leaves, next_node_id) {
+                    return Backtrack::Matched;
+                }
+                continue;
+            }
+            let mut next_bm_idx = self.node_first_edge(next_node_id);
+            let end_bm = self.next_one_bit(next_bm_idx);
+            let edge_start = next_bm_idx - next_node_id;
+            let edges = &self.labels[edge_start..edge_start + (end_bm - next_bm_idx)];
+            if self.sorted_edges {
+                if let Ok(pos) = edges.binary_search(&DOMAIN_STEP_BYTE) {
+                    return Backtrack::Resume(next_node_id, next_bm_idx + pos, j);
+                }
+            } else {
+                while next_bm_idx < end_bm {
+                    if self.labels[next_bm_idx - next_node_id] == DOMAIN_STEP_BYTE {
+                        return Backtrack::Resume(next_node_id, next_bm_idx, j);
+                    }
+                    next_bm_idx += 1;
+                }
+            }
+        }
+        Backtrack::Exhausted
     }
 
     /// Alias matching `C.DomainMatcher.MatchDomain`.
@@ -593,6 +912,83 @@ impl DomainSet {
                 .expect("domain set exceeds u32::MAX nodes");
             self.ranks.push(acc);
         }
+        let total_ones = acc as usize;
+
+        // Build sampled select1 table (word index for every 256th set bit).
+        let sample_count = (total_ones >> SELECT_SAMPLE_SHIFT) + 2;
+        let mut samples = Vec::with_capacity(sample_count);
+        let mut next_target: u32 = 0;
+        for (word_idx, &word_end_rank) in self.ranks[1..].iter().enumerate() {
+            while next_target < word_end_rank {
+                samples.push(word_idx as u32);
+                next_target = next_target.saturating_add(SELECT_SAMPLE_STEP as u32);
+                if (next_target as usize) >= total_ones {
+                    break;
+                }
+            }
+            if (next_target as usize) >= total_ones {
+                break;
+            }
+        }
+        samples.push(self.label_bitmap.len().saturating_sub(1) as u32);
+        self.select_samples = samples.into_boxed_slice();
+
+        // Precompute first-edge bm_idx for top BFS nodes and verify sorted edges in one pass.
+        let cached_nodes = total_ones.min(FAST_NODE_CACHE_LIMIT);
+        let mut node_bm_start = Vec::with_capacity(cached_nodes);
+        let mut sorted = true;
+        let mut bm_idx = 0usize;
+        let mut node_id = 0usize;
+        let total_bits = self.labels.len() + total_ones;
+        while node_id < total_ones && bm_idx < total_bits {
+            if node_id < cached_nodes {
+                node_bm_start.push(bm_idx as u32);
+            }
+            let end_bm = self.next_one_bit(bm_idx);
+            let degree = end_bm - bm_idx;
+            if sorted && degree > 1 {
+                let start = bm_idx - node_id;
+                let edges = &self.labels[start..start + degree];
+                if !edges.windows(2).all(|w| w[0] < w[1]) {
+                    sorted = false;
+                }
+            }
+            bm_idx = end_bm + 1;
+            node_id += 1;
+        }
+        self.node_bm_start = node_bm_start.into_boxed_slice();
+        self.sorted_edges = sorted;
+    }
+
+    #[inline]
+    fn node_first_edge(&self, node_id: usize) -> usize {
+        if let Some(&bm) = self.node_bm_start.get(node_id) {
+            bm as usize
+        } else {
+            self.select_ith_one(node_id - 1) + 1
+        }
+    }
+
+    #[inline]
+    fn next_one_bit(&self, bm_idx: usize) -> usize {
+        let mut word_idx = bm_idx >> 6;
+        let bit_idx = bm_idx & 63;
+        if word_idx >= self.label_bitmap.len() {
+            return bm_idx;
+        }
+        let masked = self.label_bitmap[word_idx] >> bit_idx;
+        if masked != 0 {
+            return bm_idx + masked.trailing_zeros() as usize;
+        }
+        word_idx += 1;
+        while word_idx < self.label_bitmap.len() {
+            let w = self.label_bitmap[word_idx];
+            if w != 0 {
+                return (word_idx << 6) + w.trailing_zeros() as usize;
+            }
+            word_idx += 1;
+        }
+        bm_idx
     }
 
     /// Counts the number of `0` bits strictly before bit index `i` in `label_bitmap`.
@@ -611,20 +1007,76 @@ impl DomainSet {
     /// Returns the bit index of the `i`-th (0-indexed) `1` bit in `label_bitmap`.
     #[inline]
     fn select_ith_one(&self, i: usize) -> usize {
-        // Find the word whose cumulative ones strictly exceed `i`.
         let target = i as u32;
-        let word_idx = self.ranks.partition_point(|&r| r <= target) - 1;
-        let mut rem = i - self.ranks[word_idx] as usize;
-        let mut word = self.label_bitmap[word_idx];
-        loop {
-            let tz = word.trailing_zeros() as usize;
-            if rem == 0 {
-                return (word_idx << 6) + tz;
+        let sample_idx = i >> SELECT_SAMPLE_SHIFT;
+        let lo = self.select_samples[sample_idx] as usize;
+        let hi = self.select_samples[sample_idx + 1] as usize;
+        let word_idx = if hi - lo <= 16 {
+            let mut idx = lo;
+            while idx < hi && self.ranks[idx + 1] <= target {
+                idx += 1;
             }
-            word &= word - 1;
-            rem -= 1;
-        }
+            idx
+        } else {
+            lo + self.ranks[lo..=hi + 1].partition_point(|&r| r <= target) - 1
+        };
+        let rem = i - self.ranks[word_idx] as usize;
+        (word_idx << 6) + select_in_word(self.label_bitmap[word_idx], rem)
     }
+}
+
+#[derive(Clone, Copy)]
+enum EdgeMatch {
+    ComplexWildcard,
+    Found(usize),
+    Miss,
+}
+
+#[derive(Clone, Copy)]
+enum Backtrack {
+    Matched,
+    Resume(usize, usize, usize),
+    Exhausted,
+}
+
+#[inline]
+fn select_in_word(mut word: u64, mut rem: usize) -> usize {
+    let mut pos = 0usize;
+    let c32 = (word as u32).count_ones() as usize;
+    if rem >= c32 {
+        rem -= c32;
+        word >>= 32;
+        pos += 32;
+    }
+    let c16 = (word as u16).count_ones() as usize;
+    if rem >= c16 {
+        rem -= c16;
+        word >>= 16;
+        pos += 16;
+    }
+    let c8 = (word as u8).count_ones() as usize;
+    if rem >= c8 {
+        rem -= c8;
+        word >>= 8;
+        pos += 8;
+    }
+    let c4 = ((word & 0xf) as u8).count_ones() as usize;
+    if rem >= c4 {
+        rem -= c4;
+        word >>= 4;
+        pos += 4;
+    }
+    let c2 = ((word & 0x3) as u8).count_ones() as usize;
+    if rem >= c2 {
+        rem -= c2;
+        word >>= 2;
+        pos += 2;
+    }
+    let c1 = (word & 1) as usize;
+    if rem >= c1 {
+        pos += 1;
+    }
+    pos
 }
 
 fn read_words<R: Read>(reader: &mut R) -> Result<Vec<u64>, DomainError> {
@@ -809,6 +1261,9 @@ fn build_domain_set(buf: Vec<u8>, mut spans: Vec<(u32, u32)>) -> Option<DomainSe
         label_bitmap,
         labels,
         ranks: Vec::new(),
+        select_samples: Box::new([]),
+        node_bm_start: Box::new([]),
+        sorted_edges: false,
     };
     ds.init_index();
     Some(ds)
@@ -1120,5 +1575,55 @@ mod tests {
         assert_eq!(decoded.leaves.capacity(), decoded.leaves.len());
         assert_eq!(decoded.label_bitmap.capacity(), decoded.label_bitmap.len());
         assert_eq!(decoded.labels.capacity(), decoded.labels.len());
+    }
+
+    #[test]
+    fn select_in_word_and_large_domain_set_match_trie() {
+        for word in [
+            1u64,
+            1u64 << 63,
+            u64::MAX,
+            0xAAAA_AAAA_AAAA_AAAA,
+            0x5555_5555_5555_5555,
+            0x8000_0001_0001_0001,
+            0x0123_4567_89AB_CDEF,
+        ] {
+            let mut expected = Vec::new();
+            for bit in 0..64 {
+                if (word >> bit) & 1 != 0 {
+                    expected.push(bit);
+                }
+            }
+            for (rank, &bit) in expected.iter().enumerate() {
+                assert_eq!(
+                    super::select_in_word(word, rank),
+                    bit,
+                    "word={word:#x} rank={rank}"
+                );
+            }
+        }
+
+        // Large set exercising multiple select_samples buckets and beyond FAST_NODE_CACHE_LIMIT.
+        let mut trie = DomainTrie::new();
+        let mut builder = DomainSetBuilder::new();
+        for i in 0..2_000 {
+            let pat = format!("+.sub{i:04}.zone{}.example.com", i % 17);
+            trie.insert(&pat, i).unwrap();
+            builder.insert(&pat).unwrap();
+        }
+        trie.insert("*.wild.example.org", 9999).unwrap();
+        builder.insert("*.wild.example.org").unwrap();
+        let ds = builder.build().unwrap();
+        assert!(ds.sorted_edges);
+
+        for i in [0, 1, 333, 1024, 1999] {
+            let hit = format!("a.b.sub{i:04}.zone{}.example.com", i % 17);
+            assert!(ds.has(&hit), "missing hit {hit}");
+            assert_eq!(trie.search(&hit), Some(&i));
+        }
+        assert!(ds.has("node1.wild.example.org"));
+        assert!(!ds.has("a.b.wild.example.org"));
+        assert!(!ds.has("sub9999.zone0.example.com"));
+        assert_eq!(trie.search("sub9999.zone0.example.com"), None);
     }
 }

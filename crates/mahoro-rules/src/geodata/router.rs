@@ -5,6 +5,7 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use aho_corasick::AhoCorasick;
 use prost::{Enumeration, Message, Oneof};
 use regex::RegexSet;
 
@@ -233,9 +234,20 @@ impl SuccinctDomainMatcherBuilder {
             .into_boxed_slice();
         drop(self.regex_patterns);
         drop(self.suffix_buf);
+        let plain_ac = if self.plain_matchers.is_empty() {
+            None
+        } else {
+            AhoCorasick::new(self.plain_matchers.iter().map(Box::as_ref)).ok()
+        };
+        let plain_fallback = if plain_ac.is_some() {
+            Box::new([])
+        } else {
+            self.plain_matchers.into_boxed_slice()
+        };
         Ok(SuccinctDomainMatcher {
             set: self.builder.build(),
-            plain_matchers: self.plain_matchers.into_boxed_slice(),
+            plain_ac,
+            plain_matchers: plain_fallback,
             regex_sets,
             count: self.count,
         })
@@ -246,6 +258,7 @@ impl SuccinctDomainMatcherBuilder {
 #[derive(Debug)]
 pub struct SuccinctDomainMatcher {
     set: Option<DomainSet>,
+    plain_ac: Option<AhoCorasick>,
     plain_matchers: Box<[Box<str>]>,
     regex_sets: Box<[RegexSet]>,
     count: usize,
@@ -269,13 +282,17 @@ impl DomainMatcher for SuccinctDomainMatcher {
         {
             return true;
         }
-        if self.plain_matchers.is_empty() && self.regex_sets.is_empty() {
+        if self.plain_ac.is_none() && self.plain_matchers.is_empty() && self.regex_sets.is_empty() {
             return false;
         }
         let lowered = crate::case::go_to_lower_cow(domain);
-        self.plain_matchers
-            .iter()
-            .any(|pat| lowered.contains(pat.as_ref()))
+        self.plain_ac
+            .as_ref()
+            .is_some_and(|ac| ac.is_match(lowered.as_ref()))
+            || self
+                .plain_matchers
+                .iter()
+                .any(|pat| lowered.contains(pat.as_ref()))
             || self.regex_sets.iter().any(|set| set.is_match(&lowered))
     }
 

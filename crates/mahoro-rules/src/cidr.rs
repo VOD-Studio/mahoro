@@ -306,12 +306,31 @@ impl PartialOrd for IpRange {
     }
 }
 
+const CIDR_BUCKET_BITS: u32 = 12;
+const CIDR_BUCKET_COUNT: usize = 1 << CIDR_BUCKET_BITS;
+
 /// Compact, sorted, merged IPv4/IPv6 CIDR set matching `component/cidr.IpCidrSet`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct IpCidrSet {
     ranges: Vec<IpRange>,
+    /// Compact sorted IPv4 `[from, to]` ranges (8 bytes/entry) built on merge/load.
+    v4: Vec<(u32, u32)>,
+    /// Compact sorted IPv6 `[from, to]` ranges (32 bytes/entry) built on merge/load.
+    v6: Vec<(u128, u128)>,
+    /// Top-12-bit prefix bucket index into `v4` (`len == 4097` when `v4.len() >= 16`).
+    v4_buckets: Box<[u32]>,
+    /// Top-12-bit prefix bucket index into `v6` (`len == 4097` when `v6.len() >= 32`).
+    v6_buckets: Box<[u32]>,
     merged: bool,
 }
+
+impl PartialEq for IpCidrSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.merged == other.merged && self.ranges == other.ranges
+    }
+}
+
+impl Eq for IpCidrSet {}
 
 impl IpCidrSet {
     /// Creates an empty [`IpCidrSet`].
@@ -319,6 +338,10 @@ impl IpCidrSet {
     pub fn new() -> Self {
         Self {
             ranges: Vec::new(),
+            v4: Vec::new(),
+            v6: Vec::new(),
+            v4_buckets: Box::new([]),
+            v6_buckets: Box::new([]),
             merged: true,
         }
     }
@@ -332,14 +355,25 @@ impl IpCidrSet {
 
     /// Appends a validated [`IpPrefix`] range.
     pub fn add_ip_cidr(&mut self, prefix: IpPrefix) {
-        self.ranges.push(prefix.to_range());
-        self.merged = self.ranges.len() <= 1;
+        let range = prefix.to_range();
+        self.ranges.push(range);
+        if self.ranges.len() == 1 {
+            self.merged = true;
+            self.rebuild_index();
+        } else {
+            self.merged = false;
+            self.v4.clear();
+            self.v6.clear();
+            self.v4_buckets = Box::new([]);
+            self.v6_buckets = Box::new([]);
+        }
     }
 
     /// Sorts ranges (IPv4 before IPv6) and coalesces overlapping or adjacent ranges.
     pub fn merge(&mut self) {
         if self.ranges.len() <= 1 {
             self.merged = true;
+            self.rebuild_index();
             return;
         }
         self.ranges.sort_unstable();
@@ -366,6 +400,30 @@ impl IpCidrSet {
         }
         self.ranges = merged;
         self.merged = true;
+        self.rebuild_index();
+    }
+
+    fn rebuild_index(&mut self) {
+        self.v4.clear();
+        self.v6.clear();
+        for &r in &self.ranges {
+            match r {
+                IpRange::V4(from, to) => self.v4.push((from, to)),
+                IpRange::V6(from, to) => self.v6.push((from, to)),
+            }
+        }
+        self.v4.shrink_to_fit();
+        self.v6.shrink_to_fit();
+        self.v4_buckets = if self.v4.len() >= 16 && self.v4.len() <= u32::MAX as usize {
+            build_v4_buckets(&self.v4)
+        } else {
+            Box::new([])
+        };
+        self.v6_buckets = if self.v6.len() >= 32 && self.v6.len() <= u32::MAX as usize {
+            build_v6_buckets(&self.v6)
+        } else {
+            Box::new([])
+        };
     }
 
     /// Returns `true` if `ip_string` parses as an IP (stripping any `%zone` suffix) and is contained.
@@ -387,21 +445,64 @@ impl IpCidrSet {
         if !self.merged {
             return self.ranges.iter().any(|r| r.contains(ip));
         }
-        let key = match ip {
+        match ip {
             IpAddr::V4(v4) => {
+                if self.v4.is_empty() {
+                    return false;
+                }
                 let v = u32::from(v4);
-                IpRange::V4(v, v)
+                let slice = if !self.v4_buckets.is_empty() {
+                    let b = (v >> (32 - CIDR_BUCKET_BITS)) as usize;
+                    let start = self.v4_buckets[b] as usize;
+                    let end = (self.v4_buckets[b + 1] as usize + 1).min(self.v4.len());
+                    &self.v4[start..end]
+                } else {
+                    &self.v4
+                };
+                if slice.len() <= 8 {
+                    for &(from, to) in slice {
+                        if v < from {
+                            return false;
+                        }
+                        if v <= to {
+                            return true;
+                        }
+                    }
+                    false
+                } else {
+                    let idx = slice.partition_point(|&(from, _)| from <= v);
+                    idx > 0 && v <= slice[idx - 1].1
+                }
             }
             IpAddr::V6(v6) => {
+                if self.v6.is_empty() {
+                    return false;
+                }
                 let v = u128::from(v6);
-                IpRange::V6(v, v)
+                let slice = if !self.v6_buckets.is_empty() {
+                    let b = (v >> (128 - CIDR_BUCKET_BITS)) as usize;
+                    let start = self.v6_buckets[b] as usize;
+                    let end = (self.v6_buckets[b + 1] as usize + 1).min(self.v6.len());
+                    &self.v6[start..end]
+                } else {
+                    &self.v6
+                };
+                if slice.len() <= 8 {
+                    for &(from, to) in slice {
+                        if v < from {
+                            return false;
+                        }
+                        if v <= to {
+                            return true;
+                        }
+                    }
+                    false
+                } else {
+                    let idx = slice.partition_point(|&(from, _)| from <= v);
+                    idx > 0 && v <= slice[idx - 1].1
+                }
             }
-        };
-        // Find the first range whose `from` > `ip`; the candidate is the preceding range.
-        let idx = self
-            .ranges
-            .partition_point(|r| cmp_range_start(*r, key) != Ordering::Greater);
-        idx > 0 && self.ranges[idx - 1].contains(ip)
+        }
     }
 
     /// Alias matching `C.IpMatcher.MatchIp`.
@@ -481,22 +582,55 @@ impl IpCidrSet {
             ranges.push(IpRange::from_wire_pair(from_buf, to_buf)?);
         }
 
-        let is_sorted = ranges.windows(2).all(|w| w[0] <= w[1]);
-        Ok(Self {
+        let is_disjoint_sorted = ranges.windows(2).all(|w| match (w[0], w[1]) {
+            (IpRange::V4(_, t1), IpRange::V4(f2, _)) => t1 < f2,
+            (IpRange::V4(..), IpRange::V6(..)) => true,
+            (IpRange::V6(_, t1), IpRange::V6(f2, _)) => t1 < f2,
+            (IpRange::V6(..), IpRange::V4(..)) => false,
+        });
+        let mut set = Self {
             ranges,
-            merged: is_sorted,
-        })
+            v4: Vec::new(),
+            v6: Vec::new(),
+            v4_buckets: Box::new([]),
+            v6_buckets: Box::new([]),
+            merged: is_disjoint_sorted,
+        };
+        if is_disjoint_sorted {
+            set.rebuild_index();
+        }
+        Ok(set)
     }
 }
 
-#[inline]
-fn cmp_range_start(a: IpRange, b: IpRange) -> Ordering {
-    match (a, b) {
-        (IpRange::V4(f1, _), IpRange::V4(f2, _)) => f1.cmp(&f2),
-        (IpRange::V4(..), IpRange::V6(..)) => Ordering::Less,
-        (IpRange::V6(..), IpRange::V4(..)) => Ordering::Greater,
-        (IpRange::V6(f1, _), IpRange::V6(f2, _)) => f1.cmp(&f2),
+fn build_v4_buckets(v4: &[(u32, u32)]) -> Box<[u32]> {
+    let mut buckets = vec![0u32; CIDR_BUCKET_COUNT + 1];
+    let shift = 32 - CIDR_BUCKET_BITS;
+    let mut pos = 0usize;
+    for (b, slot) in buckets.iter_mut().enumerate().take(CIDR_BUCKET_COUNT) {
+        let lo = (b as u32) << shift;
+        while pos < v4.len() && v4[pos].1 < lo {
+            pos += 1;
+        }
+        *slot = pos as u32;
     }
+    buckets[CIDR_BUCKET_COUNT] = v4.len() as u32;
+    buckets.into_boxed_slice()
+}
+
+fn build_v6_buckets(v6: &[(u128, u128)]) -> Box<[u32]> {
+    let mut buckets = vec![0u32; CIDR_BUCKET_COUNT + 1];
+    let shift = 128 - CIDR_BUCKET_BITS;
+    let mut pos = 0usize;
+    for (b, slot) in buckets.iter_mut().enumerate().take(CIDR_BUCKET_COUNT) {
+        let lo = (b as u128) << shift;
+        while pos < v6.len() && v6[pos].1 < lo {
+            pos += 1;
+        }
+        *slot = pos as u32;
+    }
+    buckets[CIDR_BUCKET_COUNT] = v6.len() as u32;
+    buckets.into_boxed_slice()
 }
 
 /// Encodes an [`IpAddr`] as Go's `netip.Addr.As16()` (IPv4 as `::ffff:a.b.c.d`).
@@ -604,5 +738,53 @@ mod tests {
             true
         });
         assert_eq!(p, vec!["0.0.0.0/0", "::/0"]);
+    }
+
+    #[test]
+    fn bucketed_lookup_matches_linear_scan_across_boundaries_and_spanning_ranges() {
+        let mut s = IpCidrSet::new();
+        // Mix a wide /8 spanning 16 /12 buckets, bucket-boundary /24s, single /32s, and IPv6 ranges.
+        s.add_ip_cidr_str("10.0.0.0/8").unwrap();
+        s.add_ip_cidr_str("11.15.255.0/24").unwrap(); // ends right at /12 boundary
+        s.add_ip_cidr_str("11.16.0.0/24").unwrap(); // starts right at next /12 boundary
+        s.add_ip_cidr_str("11.15.254.0/23").unwrap(); // straddles /12 boundary when merged
+        for i in 0..64u32 {
+            s.add_ip_cidr_str(&format!("{}.{}.128.0/24", 100 + (i / 8), (i % 8) * 16))
+                .unwrap();
+        }
+        for i in 0..48u32 {
+            s.add_ip_cidr_str(&format!("2001:db8:{:x}::/48", i * 3))
+                .unwrap();
+        }
+        s.add_ip_cidr_str("fe80::/10").unwrap(); // spans 4 IPv6 /12 buckets
+        s.merge();
+
+        let linear = |ip: std::net::IpAddr| s.ranges().iter().any(|r| r.contains(ip));
+        for probe in [
+            "0.0.0.0",
+            "9.255.255.255",
+            "10.0.0.0",
+            "10.128.0.1",
+            "10.255.255.255",
+            "11.15.253.255",
+            "11.15.254.0",
+            "11.15.255.255",
+            "11.16.0.0",
+            "11.16.0.255",
+            "11.16.1.0",
+            "100.0.128.1",
+            "100.0.129.1",
+            "107.112.128.255",
+            "255.255.255.255",
+            "2001:db8::1",
+            "2001:db8:1::1",
+            "2001:db8:3::1",
+            "fe80::1",
+            "febf:ffff::1",
+            "fec0::1",
+        ] {
+            let ip: std::net::IpAddr = probe.parse().unwrap();
+            assert_eq!(s.is_contain(ip), linear(ip), "mismatch for {probe}");
+        }
     }
 }
