@@ -30,6 +30,7 @@ use crate::mkcp;
 
 const BUNDLE_OVERHEAD: usize = 2;
 const PACKET_QUEUE: usize = 256;
+const DEFAULT_POLLING_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone)]
 pub struct ClientOptions {
@@ -40,6 +41,13 @@ pub struct ClientOptions {
 }
 
 impl ClientOptions {
+    fn effective_polling_interval(&self) -> Duration {
+        if self.polling_interval.is_zero() {
+            DEFAULT_POLLING_INTERVAL
+        } else {
+            self.polling_interval
+        }
+    }
     /// Open one mKCP conversation using an HTTP exchange that supports streaming responses.
     pub fn connect<Exchange, Task, B>(
         &self,
@@ -251,7 +259,7 @@ async fn request_body(
     next_packet: &mut Option<Bytes>,
 ) -> Option<Bytes> {
     let mut body = BytesMut::new();
-    let timer = sleep(options.polling_interval);
+    let timer = sleep(options.effective_polling_interval());
     tokio::pin!(timer);
     loop {
         let packet = match next_packet.take() {

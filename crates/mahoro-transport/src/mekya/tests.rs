@@ -66,6 +66,24 @@ async fn request_limit_carries_the_next_datagram_into_the_next_poll() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn zero_polling_interval_defaults_to_200ms_instead_of_busy_looping() {
+    let options = ClientOptions {
+        url: "https://localhost/mekya".parse().unwrap(),
+        polling_interval: Duration::ZERO,
+        write_delay: Duration::from_millis(10),
+        max_request_size: 4096,
+    };
+    let (_send, mut receive) = mpsc::channel(1);
+    let mut next = None;
+    let started = tokio::time::Instant::now();
+    let body = request_body(&options, &mut receive, &mut next)
+        .await
+        .unwrap();
+    assert!(body.is_empty());
+    assert_eq!(started.elapsed(), Duration::from_millis(200));
+}
+
 struct GoPeer(Child);
 
 impl Drop for GoPeer {
