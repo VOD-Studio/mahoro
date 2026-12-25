@@ -20,6 +20,7 @@ use tcpip::{Clock, Interface, ListenOptions, Local, Prefix, Route, TcpOptions, U
 use tokio::task::JoinSet;
 
 pub use bytes::Bytes;
+pub use tcpip::buffer::Pool as BufferPool;
 pub use tcpip::{Datagram, Ping, Pings, TcpListener, TcpStream, UdpSocket};
 
 #[cfg(target_os = "linux")]
@@ -164,9 +165,14 @@ impl TunDevice {
         let mut seed = [0; 32];
         getrandom::fill(&mut seed).map_err(|error| io::Error::other(error.to_string()))?;
         let clock = Clock::real();
-        let stack = tcpip::Stack::builder(seed)
-            .clock(clock.clone())
-            .build(clock.now());
+        let builder = tcpip::Stack::builder(seed).clock(clock.clone());
+        #[cfg(any(target_env = "ohos", target_os = "android"))]
+        let builder = {
+            // Mobile embeds run a single TUN queue without GSO and a small worker pool;
+            // cap idle buffer retention (~1.75 MiB) and shard count without throttling live I/O.
+            builder.pool_keep([128, 32, 16]).shards(16)
+        };
+        let stack = builder.build(clock.now());
         let mtu = usize::try_from(mtu).map_err(io::Error::other)?;
         let interface = stack.add_interface(
             Interface::ip()
@@ -275,6 +281,16 @@ impl TunDevice {
     /// The echo requests the host sends through the interface.
     pub fn pings(&self) -> io::Result<Pings> {
         Ok(self.stack.pings()?)
+    }
+
+    /// Returns a handle to the userspace stack's shared payload buffer pool.
+    pub fn buffer_pool(&self) -> BufferPool {
+        self.stack.pool().clone()
+    }
+
+    /// Drops idle payload blocks beyond `keep` for each size class and returns the bytes freed.
+    pub fn trim_buffers(&self, keep: [usize; 3]) -> usize {
+        self.stack.pool().trim(keep)
     }
 
     /// Stops the stack and releases the device after the packet queues stop.

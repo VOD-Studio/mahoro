@@ -23,11 +23,11 @@ use mahoro_core::tunnel::Tunnel;
 use mahoro_dns::{SystemDnsBlacklist, server::relay_dns_message};
 use mahoro_net::dialer::IcmpSocket;
 use mahoro_transport::socks5::SocksAddr;
-pub use mahoro_tun::device::Congestion;
 #[cfg(any(target_os = "macos", target_os = "ios", windows))]
 pub use mahoro_tun::device::InstalledRoutes;
 #[cfg(windows)]
 pub use mahoro_tun::device::WindowsNetwork;
+pub use mahoro_tun::device::{BufferPool, Congestion};
 use mahoro_tun::device::{
     Datagram, DeviceConfig, Ping, Pings, TcpListener, TcpStream, TunDevice, UdpSocket,
 };
@@ -236,6 +236,16 @@ impl TunListener {
     /// The name of the interface.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Returns a handle to the TUN stack's shared payload buffer pool.
+    pub fn buffer_pool(&self) -> BufferPool {
+        self.device.buffer_pool()
+    }
+
+    /// Drops idle payload blocks beyond `keep` for each size class and returns the bytes freed.
+    pub fn trim_buffers(&self, keep: [usize; 3]) -> usize {
+        self.device.trim_buffers(keep)
     }
 
     /// The kernel index of the open interface.

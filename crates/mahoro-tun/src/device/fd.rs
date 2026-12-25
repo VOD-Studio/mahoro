@@ -91,9 +91,9 @@ impl TunDevice {
         let queue = register(fd)?;
         let mut drivers = JoinSet::new();
         let addresses = loopback_addresses.to_vec();
+        let pool = stack.pool().clone();
         drivers.spawn(async move {
             let port = interface.port(0);
-            let pool = Pool::new();
             let reflected = (!addresses.is_empty()).then(|| Mutex::new(VecDeque::new()));
             let reader = Reader {
                 fd: &queue,

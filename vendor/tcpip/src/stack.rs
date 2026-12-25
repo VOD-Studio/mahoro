@@ -358,6 +358,7 @@ pub struct Builder {
     seed: [u8; 32],
     memory_limit: u64,
     shards: usize,
+    pool_keep: Option<[usize; 3]>,
     connections: usize,
     let_go: usize,
     clock: Option<Clock>,
@@ -447,6 +448,12 @@ impl Builder {
         self
     }
 
+    /// How many idle blocks of each size class the stack's buffer pool retains.
+    pub fn pool_keep(mut self, keep: [usize; 3]) -> Builder {
+        self.pool_keep = Some(keep);
+        self
+    }
+
     /// The stack, at the moment `now`.
     pub fn build(self, now: Instant) -> Stack {
         assert!(self.shards > 0, "a stack has at least one shard");
@@ -455,10 +462,11 @@ impl Builder {
         let identifications = (0..IDENTIFICATIONS).map(|_| AtomicU32::new(numbers.next_u32())).collect();
         let config = Config::new(&keys);
         let alarm = Arc::new(Alarm::default());
+        let pool = self.pool_keep.map_or_else(Pool::new, Pool::keeping);
         Stack {
             inner: Arc::new(Inner {
                 numbers: Mutex::new(numbers),
-                pool: Pool::new(),
+                pool,
                 memory: Memory::new(self.memory_limit),
                 stats: Stats::default(),
                 now: AtomicU64::new(now.as_nanos()),
@@ -692,7 +700,7 @@ impl Stack {
     /// keys of the hash tables follow from the seed: a stack that faces a network needs one
     /// that nobody else knows, and a simulation gives the same one to get the same run.
     pub fn builder(seed: [u8; 32]) -> Builder {
-        Builder { seed, memory_limit: 256 << 20, shards: 64, connections: 262_144, let_go: 16_384, clock: None, probe: None }
+        Builder { seed, memory_limit: 256 << 20, shards: 64, pool_keep: None, connections: 262_144, let_go: 16_384, clock: None, probe: None }
     }
 
     /// Adds an interface.
@@ -796,8 +804,7 @@ impl Stack {
     }
 
     /// The blocks that payload is copied into.
-    #[cfg(feature = "tokio")]
-    pub(crate) fn pool(&self) -> &Pool {
+    pub fn pool(&self) -> &Pool {
         &self.inner.pool
     }
 

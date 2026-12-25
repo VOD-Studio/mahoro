@@ -101,6 +101,21 @@ impl Pool {
     pub fn free(&self) -> [usize; 3] {
         [0, 1, 2].map(|class| self.0.free[class].lock().unwrap_or_else(PoisonError::into_inner).len())
     }
+
+    /// Drops idle blocks beyond `keep` for each size class and returns the bytes freed.
+    pub fn trim(&self, keep: [usize; 3]) -> usize {
+        let mut released = 0;
+        for (class, limit) in keep.into_iter().enumerate() {
+            let mut free = self.0.free[class].lock().unwrap_or_else(PoisonError::into_inner);
+            if free.len() > limit {
+                let dropped = free.len() - limit;
+                free.truncate(limit);
+                free.shrink_to_fit();
+                released += dropped * CLASSES[class];
+            }
+        }
+        released
+    }
 }
 
 impl std::fmt::Debug for Pool {
@@ -468,6 +483,25 @@ mod tests {
         let large = pool.block(64 << 10).freeze();
         drop((blocks, large));
         assert_eq!(pool.free(), [1, 0, 0]);
+    }
+
+    #[test]
+    fn trimming_a_pool_drops_excess_idle_blocks_without_disturbing_live_bytes() {
+        let pool = Pool::keeping([4, 2, 2]);
+        let live = pool.block(2 << 10).freeze();
+        let idle_small: Vec<_> = (0..3).map(|_| pool.block(2 << 10).freeze()).collect();
+        let idle_mid: Vec<_> = (0..2).map(|_| pool.block(16 << 10).freeze()).collect();
+        let idle_large: Vec<_> = (0..2).map(|_| pool.block(64 << 10).freeze()).collect();
+        drop((idle_small, idle_mid, idle_large));
+        assert_eq!(pool.free(), [3, 2, 2]);
+
+        let released = pool.trim([1, 1, 0]);
+        assert_eq!(released, 2 * CLASSES[0] + CLASSES[1] + 2 * CLASSES[2]);
+        assert_eq!(pool.free(), [1, 1, 0]);
+        assert_eq!(pool.trim([1, 1, 0]), 0);
+
+        drop(live);
+        assert_eq!(pool.free(), [2, 1, 0]);
     }
 
     #[test]
