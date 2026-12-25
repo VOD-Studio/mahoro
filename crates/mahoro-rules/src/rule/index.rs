@@ -12,7 +12,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
 use foldhash::fast::RandomState as FastRandomState;
 use hashbrown::{HashMap, HashTable};
 use mahoro_common::atomic::AtomicU64;
@@ -21,10 +21,37 @@ use regex::{RegexSet, RegexSetBuilder};
 
 use crate::cidr::IpPrefix;
 use crate::rule::{PortRuleKind, Rule, RuleIndexKind, RuleWrapper};
+use crate::wildcard;
 
 /// Minimum number of indexable rules required before allocating hash/trie/automaton indexes.
 const INDEX_THRESHOLD: usize = 8;
 const NONE_IDX: u32 = u32::MAX;
+const AC_DFA_MAX_PATTERN_BYTES: usize = if cfg!(feature = "low-memory") {
+    4_096
+} else {
+    32_768
+};
+
+fn build_fast_aho_corasick<I, P>(
+    patterns: I,
+    total_bytes: usize,
+) -> Result<AhoCorasick, aho_corasick::BuildError>
+where
+    I: IntoIterator<Item = P> + Clone,
+    P: AsRef<[u8]>,
+{
+    if total_bytes <= AC_DFA_MAX_PATTERN_BYTES
+        && let Ok(dfa) = AhoCorasickBuilder::new()
+            .kind(Some(AhoCorasickKind::DFA))
+            .match_kind(MatchKind::Standard)
+            .build(patterns.clone())
+    {
+        return Ok(dfa);
+    }
+    AhoCorasickBuilder::new()
+        .match_kind(MatchKind::Standard)
+        .build(patterns)
+}
 
 trait DisableCheck {
     const MAY_HAVE_DISABLED: bool;
@@ -268,10 +295,8 @@ impl KeywordIndex {
             }
         }
 
-        match AhoCorasickBuilder::new()
-            .match_kind(MatchKind::Standard)
-            .build(&unique)
-        {
+        let total_bytes: usize = unique.iter().map(|s| s.len()).sum();
+        match build_fast_aho_corasick(unique.iter().copied(), total_bytes) {
             Ok(ac) => Self {
                 ac: Some(ac),
                 slots: slots.into_boxed_slice(),
@@ -478,12 +503,20 @@ struct ByteRegexChunk {
     max_rule: usize,
 }
 
-/// Shared byte-level `RegexSet` index for `DOMAIN-WILDCARD` rules.
-///
-/// Each wildcard is compiled as `\A...\z` with `unicode(false)` and `dot_matches_new_line(true)`,
-/// matching `wildcard::match_bytes` byte-for-byte.
+/// Candidate byte-wildcard verified when its required literal segment matches.
+#[derive(Debug)]
+struct WildcardCandidate {
+    pattern: Box<[u8]>,
+    first_slot: u32,
+}
+
+/// Shared `DOMAIN-WILDCARD` index combining a frequency-weighted literal DFA
+/// prefilter (with exact `wildcard::match_bytes` verification) and byte-level
+/// `RegexSet` fallback for literal-free wildcards (e.g. `*`, `?`, `a*b`).
 #[derive(Debug)]
 struct WildcardIndex {
+    literal_ac: Option<AhoCorasick>,
+    literal_buckets: Box<[Box<[WildcardCandidate]>]>,
     chunks: Box<[ByteRegexChunk]>,
     overflow: HashMap<u32, Vec<u32>, FastRandomState>,
     matches_empty: bool,
@@ -494,6 +527,8 @@ struct WildcardIndex {
 impl Default for WildcardIndex {
     fn default() -> Self {
         Self {
+            literal_ac: None,
+            literal_buckets: Box::new([]),
             chunks: Box::new([]),
             overflow: HashMap::with_hasher(FastRandomState::default()),
             matches_empty: false,
@@ -501,6 +536,12 @@ impl Default for WildcardIndex {
             max_rule: 0,
         }
     }
+}
+
+fn wildcard_literal_segments(pattern: &[u8]) -> impl Iterator<Item = &[u8]> {
+    pattern
+        .split(|&b| b == b'*' || b == b'?')
+        .filter(|seg| seg.len() >= 2)
 }
 
 fn wildcard_to_byte_regex(pattern: &str) -> String {
@@ -557,7 +598,7 @@ impl WildcardIndex {
         if items.is_empty() {
             return Self::default();
         }
-        let mut unique: Vec<String> = Vec::with_capacity(items.len());
+        let mut unique_pats: Vec<&str> = Vec::with_capacity(items.len());
         let mut first_slots: Vec<u32> = Vec::with_capacity(items.len());
         let mut seen: HashMap<&str, u32, FastRandomState> =
             HashMap::with_capacity_and_hasher(items.len(), FastRandomState::default());
@@ -569,17 +610,95 @@ impl WildcardIndex {
                 overflow.entry(first_rule).or_default().push(idx);
             } else {
                 seen.insert(pat, idx);
-                unique.push(wildcard_to_byte_regex(pat));
+                unique_pats.push(pat);
                 first_slots.push(idx);
             }
         }
 
-        let refs: Vec<&str> = unique.iter().map(String::as_str).collect();
+        // Count literal segment frequency across all patterns so each wildcard picks
+        // its rarest (and longest) required literal for the DFA prefilter.
+        let mut seg_freq: HashMap<&[u8], u32, FastRandomState> =
+            HashMap::with_hasher(FastRandomState::default());
+        for &pat in &unique_pats {
+            for seg in wildcard_literal_segments(pat.as_bytes()) {
+                *seg_freq.entry(seg).or_insert(0) += 1;
+            }
+        }
+
+        let mut lit_to_id: HashMap<&[u8], usize, FastRandomState> =
+            HashMap::with_hasher(FastRandomState::default());
+        let mut literals: Vec<&[u8]> = Vec::new();
+        let mut literal_buckets: Vec<Vec<WildcardCandidate>> = Vec::new();
+        let mut regex_pats: Vec<String> = Vec::new();
+        let mut regex_slots: Vec<u32> = Vec::new();
+
+        for (&pat, &slot) in unique_pats.iter().zip(&first_slots) {
+            let best_seg = wildcard_literal_segments(pat.as_bytes()).min_by(|a, b| {
+                let fa = seg_freq.get(a).copied().unwrap_or(u32::MAX);
+                let fb = seg_freq.get(b).copied().unwrap_or(u32::MAX);
+                fa.cmp(&fb).then_with(|| b.len().cmp(&a.len()))
+            });
+            if let Some(seg) = best_seg {
+                let id = if let Some(&id) = lit_to_id.get(seg) {
+                    id
+                } else {
+                    let id = literals.len();
+                    lit_to_id.insert(seg, id);
+                    literals.push(seg);
+                    literal_buckets.push(Vec::new());
+                    id
+                };
+                literal_buckets[id].push(WildcardCandidate {
+                    pattern: pat.as_bytes().into(),
+                    first_slot: slot,
+                });
+            } else {
+                regex_pats.push(wildcard_to_byte_regex(pat));
+                regex_slots.push(slot);
+            }
+        }
+
+        let mut literal_ac = None;
+        let mut final_buckets = Vec::new();
+        if !literals.is_empty() {
+            let total_lit_bytes: usize = literals.iter().map(|s| s.len()).sum();
+            if let Ok(ac) = build_fast_aho_corasick(literals.iter().copied(), total_lit_bytes) {
+                literal_ac = Some(ac);
+                final_buckets = literal_buckets
+                    .into_iter()
+                    .map(Vec::into_boxed_slice)
+                    .collect();
+            } else {
+                // Fall back cleanly to byte RegexSet if automaton compilation fails.
+                for bucket in literal_buckets {
+                    for cand in bucket {
+                        let pat = std::str::from_utf8(&cand.pattern).unwrap_or_default();
+                        regex_pats.push(wildcard_to_byte_regex(pat));
+                        regex_slots.push(cand.first_slot);
+                    }
+                }
+            }
+        }
+
+        let refs: Vec<&str> = regex_pats.iter().map(String::as_str).collect();
         let mut chunks = Vec::new();
-        compile_byte_regex_chunks(&refs, &first_slots, &overflow, &mut chunks, fallback);
+        compile_byte_regex_chunks(&refs, &regex_slots, &overflow, &mut chunks, fallback);
+
         let mut min_rule = usize::MAX;
         let mut max_rule = 0usize;
         let mut matches_empty = false;
+        for bucket in &final_buckets {
+            for cand in bucket {
+                let iu = cand.first_slot as usize;
+                min_rule = min_rule.min(iu);
+                max_rule = max_rule.max(iu);
+                if let Some(dups) = overflow.get(&cand.first_slot)
+                    && let Some(&last) = dups.last()
+                {
+                    max_rule = max_rule.max(last as usize);
+                }
+            }
+        }
         for chunk in &chunks {
             min_rule = min_rule.min(chunk.min_rule);
             max_rule = max_rule.max(chunk.max_rule);
@@ -588,6 +707,8 @@ impl WildcardIndex {
             }
         }
         Self {
+            literal_ac,
+            literal_buckets: final_buckets.into_boxed_slice(),
             chunks: chunks.into_boxed_slice(),
             overflow,
             matches_empty,
@@ -603,11 +724,45 @@ impl WildcardIndex {
         best: &mut Option<usize>,
         disabled: &D,
     ) {
-        if self.chunks.is_empty()
+        if (self.literal_ac.is_none() && self.chunks.is_empty())
             || (lower.is_empty() && !self.matches_empty)
             || should_skip_index(self.min_rule, self.max_rule, min_idx, *best)
         {
             return;
+        }
+        if let Some(ac) = &self.literal_ac
+            && !lower.is_empty()
+        {
+            for mat in ac.find_overlapping_iter(lower) {
+                let bucket = &self.literal_buckets[mat.pattern().as_usize()];
+                for cand in bucket {
+                    let first = cand.first_slot;
+                    if let Some(b) = *best
+                        && (first as usize) >= b
+                    {
+                        break;
+                    }
+                    let overflow = if self.overflow.is_empty() {
+                        None
+                    } else {
+                        self.overflow.get(&first).map(Vec::as_slice)
+                    };
+                    let Some(idx) = first_enabled_slot(first, overflow, min_idx, disabled) else {
+                        continue;
+                    };
+                    if let Some(b) = *best
+                        && idx >= b
+                    {
+                        continue;
+                    }
+                    if wildcard::match_bytes(&cand.pattern, lower) {
+                        update_best(best, idx);
+                        if *best == Some(min_idx) {
+                            return;
+                        }
+                    }
+                }
+            }
         }
         for chunk in &self.chunks {
             if should_skip_index(chunk.min_rule, chunk.max_rule, min_idx, *best) {
@@ -1529,7 +1684,7 @@ impl RuleIndex {
                     }
                 }
 
-                // 3. Multi-pattern automata (skipped automatically if `best <= min_rule`).
+                // 3. Multi-pattern automata (ordered by `min_rule` for maximal early pruning).
                 if need_keywords {
                     self.keywords
                         .first_match(lower, min_idx, &mut best, disabled);
@@ -1537,18 +1692,35 @@ impl RuleIndex {
                         return best;
                     }
                 }
-                if need_wildcards {
-                    self.wildcards
-                        .first_match(lower_bytes, min_idx, &mut best, disabled);
-                    if best == Some(min_idx) {
-                        return best;
+                if self.regexes.min_rule <= self.wildcards.min_rule {
+                    if need_regexes {
+                        self.regexes
+                            .first_match(lower, min_idx, &mut best, disabled);
+                        if best == Some(min_idx) {
+                            return best;
+                        }
                     }
-                }
-                if need_regexes {
-                    self.regexes
-                        .first_match(lower, min_idx, &mut best, disabled);
-                    if best == Some(min_idx) {
-                        return best;
+                    if need_wildcards {
+                        self.wildcards
+                            .first_match(lower_bytes, min_idx, &mut best, disabled);
+                        if best == Some(min_idx) {
+                            return best;
+                        }
+                    }
+                } else {
+                    if need_wildcards {
+                        self.wildcards
+                            .first_match(lower_bytes, min_idx, &mut best, disabled);
+                        if best == Some(min_idx) {
+                            return best;
+                        }
+                    }
+                    if need_regexes {
+                        self.regexes
+                            .first_match(lower, min_idx, &mut best, disabled);
+                        if best == Some(min_idx) {
+                            return best;
+                        }
                     }
                 }
             }

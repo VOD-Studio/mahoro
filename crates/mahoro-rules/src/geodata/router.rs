@@ -5,7 +5,7 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use aho_corasick::AhoCorasick;
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
 use prost::{Enumeration, Message, Oneof};
 use regex::RegexSet;
 
@@ -237,7 +237,22 @@ impl SuccinctDomainMatcherBuilder {
         let plain_ac = if self.plain_matchers.is_empty() {
             None
         } else {
-            AhoCorasick::new(self.plain_matchers.iter().map(Box::as_ref)).ok()
+            const DFA_BUDGET: usize = if cfg!(feature = "low-memory") {
+                4_096
+            } else {
+                32_768
+            };
+            let total_bytes: usize = self.plain_matchers.iter().map(|p| p.len()).sum();
+            if total_bytes <= DFA_BUDGET
+                && let Ok(dfa) = AhoCorasickBuilder::new()
+                    .kind(Some(AhoCorasickKind::DFA))
+                    .match_kind(MatchKind::Standard)
+                    .build(self.plain_matchers.iter().map(Box::as_ref))
+            {
+                Some(dfa)
+            } else {
+                AhoCorasick::new(self.plain_matchers.iter().map(Box::as_ref)).ok()
+            }
         };
         let plain_fallback = if plain_ac.is_some() {
             Box::new([])

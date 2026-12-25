@@ -7,7 +7,7 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::OnceLock;
 
-use aho_corasick::AhoCorasick;
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
 use foldhash::fast::RandomState as FastRandomState;
 use hashbrown::HashMap;
 use regex::{Regex, RegexSet};
@@ -238,7 +238,23 @@ impl MatcherGroup {
             return None;
         }
         self.substr_ac
-            .get_or_init(|| AhoCorasick::new(self.substrs.iter().map(|(_, pat)| pat.as_ref())).ok())
+            .get_or_init(|| {
+                const DFA_BUDGET: usize = if cfg!(feature = "low-memory") {
+                    4_096
+                } else {
+                    32_768
+                };
+                let total_bytes: usize = self.substrs.iter().map(|(_, p)| p.len()).sum();
+                if total_bytes <= DFA_BUDGET
+                    && let Ok(dfa) = AhoCorasickBuilder::new()
+                        .kind(Some(AhoCorasickKind::DFA))
+                        .match_kind(MatchKind::Standard)
+                        .build(self.substrs.iter().map(|(_, pat)| pat.as_ref()))
+                {
+                    return Some(dfa);
+                }
+                AhoCorasick::new(self.substrs.iter().map(|(_, pat)| pat.as_ref())).ok()
+            })
             .as_ref()
     }
 
