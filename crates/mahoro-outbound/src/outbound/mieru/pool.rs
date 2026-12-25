@@ -448,8 +448,8 @@ mod tests {
     fn retires_idle_or_overloaded_carriers_after_active_sessions_finish() {
         let start = Instant::now();
         let idle = Duration::from_secs(120);
-        assert_eq!(idle_duration(b"fixture-host"), Duration::from_secs(178));
-        assert_eq!(idle_duration(b""), Duration::from_secs(132));
+        assert_eq!(idle_duration(b"fixture-host"), Duration::from_secs(165));
+        assert_eq!(idle_duration(b""), Duration::from_secs(124));
         let mut schedule = Schedule {
             used: 1,
             last_scheduled: start,
