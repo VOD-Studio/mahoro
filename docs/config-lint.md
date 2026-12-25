@@ -91,7 +91,7 @@ Pass `--json` or `--format json` to emit a single JSON document on stdout:
 ```json
 {
   "schema_version": 1,
-  "mahoro_version": "v1.19.35",
+  "mahoro_version": "v1.19.36",
   "source": "config.yaml",
   "profile": {
     "target_os": "linux",
