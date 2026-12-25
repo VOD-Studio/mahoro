@@ -33,8 +33,7 @@ pub struct Options {
     pub table_type: String,
     pub custom_table: String,
     pub custom_tables: Vec<String>,
-    pub padding_min: i32,
-    pub padding_max: i32,
+    pub padding_rate: f64,
     pub pure_downlink: bool,
     pub handshake_timeout: Duration,
 }
@@ -47,11 +46,17 @@ impl Default for Options {
             table_type: String::new(),
             custom_table: String::new(),
             custom_tables: Vec::new(),
-            padding_min: 10,
-            padding_max: 30,
+            padding_rate: 0.0,
             pure_downlink: true,
             handshake_timeout: DEFAULT_TIMEOUT,
         }
+    }
+}
+
+impl Options {
+    pub(crate) fn padding_max(&self) -> i32 {
+        let rate = self.padding_rate.clamp(0.0, 1.0);
+        (rate * 100.0 + 0.5) as i32
     }
 }
 
@@ -85,20 +90,10 @@ impl Config {
                 options.method
             )));
         }
-        for (name, padding) in [
-            ("padding-min", options.padding_min),
-            ("padding-max", options.padding_max),
-        ] {
-            if !(0..=100).contains(&padding) {
-                return Err(invalid_input(format!(
-                    "{name} must be between 0 and 100, got {padding}"
-                )));
-            }
-        }
-        if options.padding_max < options.padding_min {
+        if !(0.0..=1.0).contains(&options.padding_rate) {
             return Err(invalid_input(format!(
-                "padding-max ({}) must be >= padding-min ({})",
-                options.padding_max, options.padding_min
+                "padding-rate must be between 0 and 1, got {}",
+                options.padding_rate
             )));
         }
         if options.handshake_timeout.is_zero() {
@@ -132,8 +127,8 @@ impl Config {
         let obfs = ObfsStream::client(
             io,
             table,
-            self.options.padding_min,
-            self.options.padding_max,
+            0,
+            self.options.padding_max(),
             self.options.pure_downlink,
         );
         kip::client_handshake(
@@ -247,8 +242,8 @@ impl Config {
             if table != resolved {
                 obfs.replace_server_table(
                     resolved.clone(),
-                    self.options.padding_min,
-                    self.options.padding_max,
+                    0,
+                    self.options.padding_max(),
                     self.options.pure_downlink,
                 )?;
             }
@@ -287,8 +282,8 @@ impl Config {
         ObfsStream::server(
             io,
             table,
-            self.options.padding_min,
-            self.options.padding_max,
+            0,
+            self.options.padding_max(),
             self.options.pure_downlink,
             record,
         )

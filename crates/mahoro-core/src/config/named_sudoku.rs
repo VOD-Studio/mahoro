@@ -3,18 +3,18 @@
 use std::fmt;
 use std::time::Duration;
 
+use mahoro_common::structure::fields::decode_f64;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_transport::sudoku::httpmask::TunnelMode;
 use mahoro_transport::sudoku::raw;
 
 use super::named_tunnel::{collect_error, decode_flag, decode_int, decode_text, go_kind};
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct NamedSudoku {
     key: String,
     aead_method: String,
-    padding_min: Option<i64>,
-    padding_max: Option<i64>,
+    padding_rate: f64,
     table_type: String,
     handshake_timeout: Option<i64>,
     pure_downlink: bool,
@@ -24,6 +24,37 @@ pub struct NamedSudoku {
     mask_mode: String,
     path_root: String,
     pub fallback: String,
+    udp_mode: String,
+}
+
+impl PartialEq for NamedSudoku {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.aead_method == other.aead_method
+            && canonical_f64_bits(self.padding_rate) == canonical_f64_bits(other.padding_rate)
+            && self.table_type == other.table_type
+            && self.handshake_timeout == other.handshake_timeout
+            && self.pure_downlink == other.pure_downlink
+            && self.custom_table == other.custom_table
+            && self.custom_tables == other.custom_tables
+            && self.mask_disabled == other.mask_disabled
+            && self.mask_mode == other.mask_mode
+            && self.path_root == other.path_root
+            && self.fallback == other.fallback
+            && self.udp_mode == other.udp_mode
+    }
+}
+
+impl Eq for NamedSudoku {}
+
+fn canonical_f64_bits(value: f64) -> u64 {
+    if value == 0.0 {
+        0.0f64.to_bits()
+    } else if value.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        value.to_bits()
+    }
 }
 
 /// Table setup belongs to listener creation. Some protocol options are
@@ -38,6 +69,7 @@ impl fmt::Debug for NamedSudoku {
         formatter
             .debug_struct("NamedSudoku")
             .field("aead_method", &self.aead_method)
+            .field("padding_rate", &self.padding_rate)
             .field("table_type", &self.table_type)
             .field("mask_disabled", &self.mask_disabled)
             .field("mask_mode", &self.mask_mode)
@@ -49,8 +81,7 @@ impl NamedSudoku {
     pub(super) fn decode(fields: &StructureDecoder<'_>, errors: &mut Vec<String>) -> Self {
         let key = collect_error(errors, decode_text(fields, "key", "key"));
         let aead_method = collect_error(errors, decode_text(fields, "aead-method", "aead-method"));
-        let padding_min = collect_error(errors, optional_int(fields, "padding-min"));
-        let padding_max = collect_error(errors, optional_int(fields, "padding-max"));
+        let padding_rate = collect_error(errors, decode_f64(fields, "padding-rate"));
         let table_type = collect_error(errors, decode_text(fields, "table-type", "table-type"));
         let handshake_timeout = collect_error(errors, optional_int(fields, "handshake-timeout"));
         let pure_downlink =
@@ -66,6 +97,7 @@ impl NamedSudoku {
         );
         let mut path_root = collect_error(errors, decode_text(fields, "path-root", "path-root"));
         let fallback = collect_error(errors, decode_text(fields, "fallback", "fallback"));
+        let udp_mode = collect_error(errors, decode_text(fields, "udp-mode", "udp-mode"));
         if let Some(nested) = collect_error(errors, mask_fields(fields)) {
             let disable = nested.get_bool_opt("disable").map_err(|_| {
                 format!(
@@ -89,8 +121,7 @@ impl NamedSudoku {
         Self {
             key,
             aead_method,
-            padding_min,
-            padding_max,
+            padding_rate,
             table_type,
             handshake_timeout,
             pure_downlink,
@@ -100,11 +131,18 @@ impl NamedSudoku {
             mask_mode,
             path_root: path_root.trim().to_owned(),
             fallback: fallback.trim().to_owned(),
+            udp_mode,
         }
     }
 
-    pub(super) fn missing_key(&self) -> bool {
-        self.key.is_empty()
+    pub(super) fn validate(&self) -> Result<(), &'static str> {
+        if self.key.is_empty() {
+            return Err("sudoku inbound requires key");
+        }
+        if !self.udp_mode.is_empty() {
+            return Err("udp-mode is for sudoku v2, which takes users");
+        }
+        Ok(())
     }
 
     pub fn uses_legacy_mask(&self) -> bool {
@@ -130,11 +168,18 @@ impl NamedSudoku {
     }
 
     pub fn server_transport(&self) -> Result<SudokuServerTransport, String> {
+        if !(0.0..=1.0).contains(&self.padding_rate) {
+            return Err(format!(
+                "padding-rate {} is outside [0, 1]",
+                self.padding_rate
+            ));
+        }
         let mut options = raw::Options::default();
         options.key.clone_from(&self.key);
         options.table_type.clone_from(&self.table_type);
         options.custom_table.clone_from(&self.custom_table);
         options.custom_tables.clone_from(&self.custom_tables);
+        options.padding_rate = self.padding_rate;
         options.pure_downlink = self.pure_downlink;
         // When these options fail, Config::new still validates table setup with
         // the default handshake values, as the reference does before accepting.
@@ -155,22 +200,6 @@ impl NamedSudoku {
             return Err(format!(
                 "invalid aead-method: {}, must be one of: aes-128-gcm, chacha20-poly1305, none",
                 self.aead_method
-            ));
-        }
-        let min = self.padding_min.unwrap_or_else(|| {
-            i64::from(options.padding_min).min(self.padding_max.unwrap_or(i64::MAX))
-        });
-        let max = self.padding_max.unwrap_or_else(|| {
-            i64::from(options.padding_max).max(self.padding_min.unwrap_or(i64::MIN))
-        });
-        for (name, padding) in [("padding-min", min), ("padding-max", max)] {
-            if !(0..=100).contains(&padding) {
-                return Err(format!("{name} must be between 0 and 100, got {padding}"));
-            }
-        }
-        if max < min {
-            return Err(format!(
-                "padding-max ({max}) must be >= padding-min ({min})"
             ));
         }
         let timeout = if let Some(seconds) = self.handshake_timeout {
@@ -196,8 +225,6 @@ impl NamedSudoku {
         if !self.aead_method.is_empty() {
             options.method.clone_from(&self.aead_method);
         }
-        options.padding_min = min as i32;
-        options.padding_max = max as i32;
         options.handshake_timeout = timeout;
         Ok(())
     }
@@ -270,7 +297,7 @@ mod tests {
         ));
 
         let raw = parse_and_validate(&config(
-            "  key: sudoku\n  http-mask-mode: poll\n  httpmask: {disable: true}\n  padding-max: 2\n",
+            "  key: sudoku\n  http-mask-mode: poll\n  httpmask: {disable: true}\n  padding-rate: 0.2\n",
         ))
         .unwrap();
         let raw = raw.named_proxy[0].sudoku.as_ref().unwrap();
@@ -295,12 +322,29 @@ mod tests {
                 "  key: sudoku\n  httpmask: {path-root: []}\n",
                 "listener 0: 'httpmask.path-root' expected type 'string', got unconvertible type '[]interface {}'",
             ),
+            (
+                "  key: sudoku\n  udp-mode: force\n",
+                "listener 0: udp-mode is for sudoku v2, which takes users",
+            ),
         ] {
             assert!(matches!(
                 parse_and_validate(&config(options)),
                 Err(ConfigError::ReferenceDiagnostic(error)) if error == expected,
             ));
         }
+
+        let bad_padding =
+            parse_and_validate(&config("  key: sudoku\n  padding-rate: 1.5\n")).unwrap();
+        assert_eq!(
+            bad_padding.named_proxy[0]
+                .sudoku
+                .as_ref()
+                .unwrap()
+                .server_transport()
+                .err()
+                .as_deref(),
+            Some("padding-rate 1.5 is outside [0, 1]")
+        );
 
         let invalid =
             parse_and_validate(&config("  key: sudoku\n  handshake-timeout: -1\n")).unwrap();

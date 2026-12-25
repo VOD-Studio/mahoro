@@ -726,9 +726,11 @@ impl NamedProxyConfig {
         if let Some(mieru) = &mieru {
             mieru.validate(index, &listener)?;
         }
-        if sudoku.as_ref().is_some_and(NamedSudoku::missing_key) {
+        if let Some(sudoku) = &sudoku
+            && let Err(message) = sudoku.validate()
+        {
             return Err(ConfigError::ReferenceDiagnostic(format!(
-                "listener {index}: sudoku inbound requires key"
+                "listener {index}: {message}"
             )));
         }
         if let Some(snell) = &snell

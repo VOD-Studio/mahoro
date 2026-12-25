@@ -607,7 +607,21 @@ def verify_generators(original, build):
         private, public = output(binary, "sudoku-keypair").splitlines()
         assert re.fullmatch(r"PrivateKey: [0-9a-f]{128}", private)
         assert re.fullmatch(r"PublicKey: [0-9a-f]{64}", public)
-    print("CLI generator parity 4/4")
+        v2_lines = output(binary, "sudoku-v2-keypair").splitlines()
+        assert len(v2_lines) == 7, v2_lines
+        assert re.fullmatch(r"PrivateKey: [A-Za-z0-9_-]{43}", v2_lines[0])
+        assert re.fullmatch(r"PublicKey: [A-Za-z0-9_-]{43}", v2_lines[1])
+        assert v2_lines[2:5] == ["-----------------------", "      Lazy-Config      ", "-----------------------"]
+        assert v2_lines[5] == f'[Server] key: "{v2_lines[0].removeprefix("PrivateKey: ")}"'
+        assert v2_lines[6] == f'[Client] server-key: "{v2_lines[1].removeprefix("PublicKey: ")}"'
+        user_lines = output(binary, "sudoku-v2-user").splitlines()
+        assert len(user_lines) == 7, user_lines
+        assert re.fullmatch(r"PrivateKey: [A-Za-z0-9_-]{43}", user_lines[0])
+        assert re.fullmatch(r"Credential: [A-Za-z0-9_-]{54}", user_lines[1])
+        assert user_lines[2:5] == ["-----------------------", "      Lazy-Config      ", "-----------------------"]
+        assert user_lines[5] == f'[Server] users: [{{key: "{user_lines[1].removeprefix("Credential: ")}"}}]'
+        assert user_lines[6] == f'[Client] key: "{user_lines[0].removeprefix("PrivateKey: ")}"'
+    print("CLI generator parity 6/6")
 
 
 def main():

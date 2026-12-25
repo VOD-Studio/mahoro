@@ -149,6 +149,17 @@ impl<'a> StructureDecoder<'a> {
             .ok_or_else(|| StructureError::UnsetField(key.to_owned()))
     }
 
+    /// Decodes an optional `f64` (`None` or `Null` returns `Ok(None)` so caller keeps default).
+    pub fn get_f64_opt(&self, key: &str) -> Result<Option<f64>, StructureError> {
+        let Some(val) = self.get(key) else {
+            return Ok(None);
+        };
+        if matches!(val, DynValue::Null) {
+            return Ok(None);
+        }
+        decode_f64(key, val, self.weak).map(Some)
+    }
+
     /// Decodes an optional `u64` (`None` or `Null` preserves default).
     pub fn get_u64_opt(&self, key: &str) -> Result<Option<u64>, StructureError> {
         let Some(val) = self.get(key) else {
@@ -304,6 +315,22 @@ fn decode_i64(field: &str, val: &DynValue, weak: bool) -> Result<i64, StructureE
         _ => Err(StructureError::TypeMismatch {
             field: field.to_owned(),
             reason: "expected integer".to_owned(),
+        }),
+    }
+}
+
+fn decode_f64(field: &str, val: &DynValue, weak: bool) -> Result<f64, StructureError> {
+    match val {
+        DynValue::Float(f) => Ok(*f),
+        DynValue::Uint(n) => Ok(*n as f64),
+        DynValue::Int(n) if weak => Ok(*n as f64),
+        DynValue::String(s) if weak => s.parse::<f64>().map_err(|_| StructureError::TypeMismatch {
+            field: field.to_owned(),
+            reason: format!("cannot parse {s:?} as float"),
+        }),
+        _ => Err(StructureError::TypeMismatch {
+            field: field.to_owned(),
+            reason: "expected float".to_owned(),
         }),
     }
 }

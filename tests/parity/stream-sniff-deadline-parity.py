@@ -89,7 +89,7 @@ for name, network in (("trust-h1", "tcp"), ("trust-h2", "tcp"), ("trust-h3", "ud
         "TrustTunnel", trust["USER"], tls=True,
     )
 
-sudoku_options = {"type": "sudoku", "aead-method": "aes-128-gcm", "padding-max": 0}
+sudoku_options = {"type": "sudoku", "aead-method": "aes-128-gcm", "padding-rate": 0}
 sudoku_listener = sudoku_options | {"key": sudoku["PUBLIC_KEY"]}
 sudoku_proxy = sudoku_options | {"key": sudoku["MASTER_KEY"]}
 for name, multiplex in (("sudoku-raw", "off"), ("sudoku-raw-mux", "on")):

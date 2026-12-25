@@ -93,6 +93,11 @@ impl SudokuAdapter {
         let key = text("key")?
             .filter(|key| !key.is_empty())
             .ok_or("key is required")?;
+        if text("udp-mode")?.is_some_and(|mode| !mode.is_empty())
+            || integer("conns")?.unwrap_or_default() != 0
+        {
+            return Err("udp-mode and conns are for sudoku v2, which takes server-key".to_owned());
+        }
         let mut options = raw::Options {
             key,
             ..raw::Options::default()
@@ -106,21 +111,14 @@ impl SudokuAdapter {
             .get_string_slice_opt("custom-tables")
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
-        let min = integer("padding-min")?;
-        let max = integer("padding-max")?;
-        let default_min = i64::from(options.padding_min);
-        let default_max = i64::from(options.padding_max);
-        let padding_min =
-            min.unwrap_or_else(|| max.map_or(default_min, |max| default_min.min(max)));
-        let padding_max =
-            max.unwrap_or_else(|| min.map_or(default_max, |min| default_max.max(min)));
-        for (name, padding) in [("padding-min", padding_min), ("padding-max", padding_max)] {
-            if !(0..=100).contains(&padding) {
-                return Err(format!("{name} must be between 0 and 100, got {padding}"));
-            }
+        let padding_rate = fields
+            .get_f64_opt("padding-rate")
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default();
+        if !(0.0..=1.0).contains(&padding_rate) {
+            return Err(format!("padding-rate {padding_rate} is outside [0, 1]"));
         }
-        options.padding_min = padding_min as i32;
-        options.padding_max = padding_max as i32;
+        options.padding_rate = padding_rate;
         options.pure_downlink = flag("enable-pure-downlink")?.unwrap_or(options.pure_downlink);
 
         let mut mask = flag("http-mask")?.unwrap_or(true);
