@@ -36,6 +36,10 @@ pub const SCRIPT_STORE_VALUE_SIZE_LIMIT: usize = 256 * 1024;
 /// Maximum total byte budget across all entries in `script_store` (16 MiB).
 pub const SCRIPT_STORE_TOTAL_SIZE_LIMIT: usize = 16 * 1024 * 1024;
 
+/// Embedded `redb` page cache limit (4 MiB instead of `redb`'s 1 GiB default).
+#[cfg(feature = "embed")]
+const EMBED_CACHE_SIZE_BYTES: usize = 4 * 1024 * 1024;
+
 pub mod ledger;
 
 const TABLE_SELECTED: TableDefinition<&str, &str> = TableDefinition::new("selected");
@@ -157,9 +161,23 @@ impl CacheStore {
     #[cfg(feature = "embed")]
     pub fn in_memory() -> Result<Self, CacheError> {
         let db = Database::builder()
+            .set_cache_size(EMBED_CACHE_SIZE_BYTES)
             .create_with_backend(redb::backends::InMemoryBackend::new())
             .map_err(|e| CacheError::Db(e.to_string()))?;
         Self::initialize(db, None, None)
+    }
+
+    fn create_disk_db(path: &Path) -> Result<Database, redb::DatabaseError> {
+        #[cfg(feature = "embed")]
+        {
+            Database::builder()
+                .set_cache_size(EMBED_CACHE_SIZE_BYTES)
+                .create(path)
+        }
+        #[cfg(not(feature = "embed"))]
+        {
+            Database::create(path)
+        }
     }
 
     fn open_disk(path: &Path, store_selected: Option<AtomicBool>) -> Result<Self, CacheError> {
@@ -169,12 +187,12 @@ impl CacheStore {
             std::fs::create_dir_all(parent)?;
         }
 
-        let db = match Database::create(path) {
+        let db = match Self::create_disk_db(path) {
             Ok(db) => db,
             // 只有普通缓存可以删除并重建文件，否则文件占用等错误也会抹掉已有选择。
             Err(first_err) if store_selected.is_some() && path.exists() => {
                 let _ = std::fs::remove_file(path);
-                Database::create(path)
+                Self::create_disk_db(path)
                     .map_err(|err| CacheError::Db(format!("{first_err}; recreate: {err}")))?
             }
             Err(err) => return Err(CacheError::Db(err.to_string())),
