@@ -4,7 +4,7 @@ mod h3;
 
 pub use h3::serve_h3;
 
-use std::future::{Future, poll_fn};
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -14,10 +14,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use http::header::{CONTENT_LENGTH, DATE, PROXY_AUTHORIZATION};
 use http::{HeaderValue, Method, Request, Response, StatusCode, Version};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::timeout;
 
 use crate::h2stream::Http2Stream;
+use crate::http_tunnel::{self, HTTP2_PREFACE};
 use crate::sing_mux::MuxStream;
 use crate::sudoku::raw::PrefixedIo;
 
@@ -138,7 +138,6 @@ fn dispatch<'a>(
 }
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const HTTP1_DRAIN_LIMIT: u64 = 256 * 1024;
 
 pub async fn serve(
@@ -175,7 +174,15 @@ async fn serve_until_inner(
             return serve_h1(PrefixedIo::new(io, prefix), handler.as_ref(), shutdown).await;
         }
     }
-    serve_h2(PrefixedIo::new(io, prefix), handler, shutdown).await
+    const MAX_HEADER_LIST_SIZE: u32 = (1 << 20) + 320;
+    http_tunnel::serve_h2(
+        PrefixedIo::new(io, prefix),
+        shutdown,
+        MAX_HEADER_LIST_SIZE,
+        IDLE_TIMEOUT,
+        move |request, sender| serve_h2_request(request, sender, handler.clone()),
+    )
+    .await
 }
 
 async fn serve_h1(
@@ -258,61 +265,11 @@ async fn serve_h1(
     writer.shutdown().await
 }
 
-async fn serve_h2(
-    io: PrefixedIo<Box<dyn MuxStream>>,
-    handler: Arc<dyn Handler>,
-    mut shutdown: Pin<&mut (dyn Future<Output = ()> + Send)>,
-) -> io::Result<()> {
-    const WINDOW_SIZE: u32 = 1 << 20;
-    const MAX_HEADER_LIST_SIZE: u32 = (1 << 20) + 320;
-    let mut connection = h2::server::Builder::new()
-        .max_concurrent_streams(250)
-        .initial_window_size(WINDOW_SIZE)
-        .initial_connection_window_size(WINDOW_SIZE)
-        .max_frame_size(1 << 20)
-        .max_header_list_size(MAX_HEADER_LIST_SIZE)
-        .header_table_size(4096)
-        .handshake(io)
-        .await
-        .map_err(io::Error::other)?;
-    let mut streams = JoinSet::new();
-    let idle = sleep(IDLE_TIMEOUT);
-    let mut draining = false;
-    tokio::pin!(idle);
-    loop {
-        tokio::select! {
-            () = &mut shutdown, if !draining => {
-                draining = true;
-                connection.graceful_shutdown();
-            }
-            incoming = connection.accept() => {
-                let Some((request, response)) = incoming.transpose().map_err(io::Error::other)? else {
-                    return Ok(());
-                };
-                let handler = handler.clone();
-                streams.spawn(async move {
-                    let _ = serve_h2_request(request, response, handler.as_ref()).await;
-                });
-            }
-            _ = streams.join_next(), if !streams.is_empty() => {
-                if streams.is_empty() {
-                    idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
-                }
-            }
-            () = &mut idle, if streams.is_empty() => {
-                connection.graceful_shutdown();
-                let _ = timeout(Duration::from_secs(1), poll_fn(|cx| connection.poll_closed(cx))).await;
-                return Ok(());
-            }
-        }
-    }
-}
-
-async fn serve_h2_request(
-    request: Request<h2::RecvStream>,
-    mut sender: h2::server::SendResponse<bytes::Bytes>,
-    handler: &dyn Handler,
-) -> io::Result<()> {
+fn dispatch_stream<'a>(
+    handler: &'a dyn Handler,
+    request: &Request<impl Sized>,
+    version: Version,
+) -> io::Result<(Dispatch<'a>, Response<()>)> {
     let authority = request
         .uri()
         .authority()
@@ -326,17 +283,28 @@ async fn serve_h2_request(
     let mut response = Response::builder()
         .status(result.status())
         .header(DATE, httpdate::fmt_http_date(SystemTime::now()));
-    if request.method() != Method::HEAD && matches!(&result, Dispatch::Reply { flush: false, .. }) {
+    // Only HTTP/2 omits the zero content length for HEAD.
+    if (version != Version::HTTP_2 || request.method() != Method::HEAD)
+        && matches!(&result, Dispatch::Reply { flush: false, .. })
+    {
         response = response.header(CONTENT_LENGTH, "0");
     }
-    let response = response.body(()).map_err(io::Error::other)?;
+    Ok((result, response.body(()).map_err(io::Error::other)?))
+}
+
+async fn serve_h2_request(
+    request: Request<h2::RecvStream>,
+    mut sender: h2::server::SendResponse<bytes::Bytes>,
+    handler: Arc<dyn Handler>,
+) -> io::Result<()> {
+    let (result, response) = dispatch_stream(handler.as_ref(), &request, Version::HTTP_2)?;
     let end_stream = matches!(&result, Dispatch::Reply { .. });
     let send = sender
         .send_response(response, end_stream)
         .map_err(io::Error::other)?;
     if !end_stream {
         let mut stream = Http2Stream::from_bodies(send, request.into_body());
-        result.relay(handler, &mut stream).await;
+        result.relay(handler.as_ref(), &mut stream).await;
         stream.shutdown().await?;
     }
     Ok(())

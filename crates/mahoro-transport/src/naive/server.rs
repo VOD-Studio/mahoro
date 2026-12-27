@@ -6,7 +6,7 @@ mod h3;
 
 pub use h3::serve_h3;
 
-use std::future::{Future, poll_fn};
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
@@ -21,10 +21,10 @@ use http::header::{
 };
 use http::{HeaderMap, Method, Request, Response, StatusCode, Version};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::timeout;
 
 use crate::h2stream::Http2Stream;
+use crate::http_tunnel::{self, HTTP2_PREFACE};
 use crate::sing_mux::MuxStream;
 use crate::socks5::SocksAddr;
 use crate::sudoku::raw::PrefixedIo;
@@ -34,7 +34,6 @@ use super::padding::{HEADER_PADDING, HEADER_PADDING_TYPE_REPLY, PaddingStream, n
 pub(crate) const MAX_HEADER_BYTES: usize = 64 << 10;
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const READ_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
-const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const NOT_FOUND_BODY: &[u8] = b"404 page not found\n";
 const PROXY_AUTH_REALM: &str = "Basic realm=\"Naive\"";
 const X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
@@ -297,7 +296,14 @@ async fn serve_until_inner(
             return serve_h1(PrefixedIo::new(io, prefix), handler.as_ref(), shutdown).await;
         }
     }
-    serve_h2(PrefixedIo::new(io, prefix), handler, shutdown).await
+    http_tunnel::serve_h2(
+        PrefixedIo::new(io, prefix),
+        shutdown,
+        MAX_HEADER_BYTES as u32,
+        IDLE_TIMEOUT,
+        move |request, sender| serve_h2_request(request, sender, handler.clone()),
+    )
+    .await
 }
 
 struct H1RequestHead {
@@ -566,75 +572,54 @@ async fn serve_h1(
     }
 }
 
-async fn serve_h2(
-    io: PrefixedIo<Box<dyn MuxStream>>,
-    handler: Arc<dyn Handler>,
-    mut shutdown: Pin<&mut (dyn Future<Output = ()> + Send)>,
-) -> io::Result<()> {
-    const WINDOW_SIZE: u32 = 1 << 20;
-    let mut connection = h2::server::Builder::new()
-        .max_concurrent_streams(250)
-        .initial_window_size(WINDOW_SIZE)
-        .initial_connection_window_size(WINDOW_SIZE)
-        .max_frame_size(1 << 20)
-        .max_header_list_size(MAX_HEADER_BYTES as u32)
-        .header_table_size(4096)
-        .handshake(io)
-        .await
-        .map_err(io::Error::other)?;
-    let mut streams = JoinSet::new();
-    let idle = sleep(IDLE_TIMEOUT);
-    let mut draining = false;
-    tokio::pin!(idle);
-    loop {
-        tokio::select! {
-            () = &mut shutdown, if !draining => {
-                draining = true;
-                connection.graceful_shutdown();
-            }
-            incoming = connection.accept() => {
-                let Some((request, response)) = incoming.transpose().map_err(io::Error::other)? else {
-                    return Ok(());
-                };
-                let handler = handler.clone();
-                streams.spawn(async move {
-                    let _ = serve_h2_request(request, response, handler.as_ref()).await;
-                });
-            }
-            _ = streams.join_next(), if !streams.is_empty() => {
-                if streams.is_empty() {
-                    idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
-                }
-            }
-            () = &mut idle, if streams.is_empty() => {
-                connection.graceful_shutdown();
-                let _ = timeout(Duration::from_secs(1), poll_fn(|cx| connection.poll_closed(cx))).await;
-                return Ok(());
-            }
+impl Dispatch {
+    fn response(&self) -> io::Result<Response<()>> {
+        let (status, headers) = match self {
+            Self::Reply {
+                status, headers, ..
+            } => (*status, headers),
+            Self::Tunnel { headers, .. } => (StatusCode::OK, headers),
+        };
+        let mut builder = Response::builder()
+            .status(status)
+            .header(DATE, httpdate::fmt_http_date(SystemTime::now()));
+        if let Self::Reply { body, .. } = self {
+            builder = builder.header(CONTENT_LENGTH, body.len().to_string());
         }
+        for (name, value) in headers {
+            builder = builder.header(name, value);
+        }
+        builder.body(()).map_err(io::Error::other)
     }
+}
+
+async fn relay_tunnel(
+    handler: &dyn Handler,
+    target: SocksAddr,
+    user: String,
+    padded: bool,
+    stream: &mut dyn MuxStream,
+) -> io::Result<()> {
+    let mut padding;
+    let stream: &mut dyn MuxStream = if padded {
+        padding = PaddingStream::new(stream);
+        &mut padding
+    } else {
+        stream
+    };
+    let _ = handler.relay(target, user, stream).await;
+    stream.shutdown().await
 }
 
 async fn serve_h2_request(
     request: Request<h2::RecvStream>,
     mut sender: h2::server::SendResponse<Bytes>,
-    handler: &dyn Handler,
+    handler: Arc<dyn Handler>,
 ) -> io::Result<()> {
-    match dispatch_h2_or_h3(handler, &request) {
-        Dispatch::Reply {
-            status,
-            headers,
-            body,
-            ..
-        } => {
-            let mut builder = Response::builder()
-                .status(status)
-                .header(DATE, httpdate::fmt_http_date(SystemTime::now()))
-                .header(CONTENT_LENGTH, body.len().to_string());
-            for (name, value) in &headers {
-                builder = builder.header(name, value);
-            }
-            let response = builder.body(()).map_err(io::Error::other)?;
+    let result = dispatch_h2_or_h3(handler.as_ref(), &request);
+    let response = result.response()?;
+    match result {
+        Dispatch::Reply { body, .. } => {
             let end_stream = body.is_empty();
             let mut send = sender
                 .send_response(response, end_stream)
@@ -649,29 +634,13 @@ async fn serve_h2_request(
             target,
             user,
             padded,
-            headers,
+            ..
         } => {
-            let mut builder = Response::builder()
-                .status(StatusCode::OK)
-                .header(DATE, httpdate::fmt_http_date(SystemTime::now()));
-            for (name, value) in &headers {
-                builder = builder.header(name, value);
-            }
-            let response = builder.body(()).map_err(io::Error::other)?;
             let send = sender
                 .send_response(response, false)
                 .map_err(io::Error::other)?;
-            let stream = Http2Stream::from_bodies(send, request.into_body());
-            if padded {
-                let mut stream = PaddingStream::new(stream);
-                let _ = handler.relay(target, user, &mut stream).await;
-                stream.shutdown().await?;
-            } else {
-                let mut stream = stream;
-                let _ = handler.relay(target, user, &mut stream).await;
-                stream.shutdown().await?;
-            }
-            Ok(())
+            let mut stream = Http2Stream::from_bodies(send, request.into_body());
+            relay_tunnel(handler.as_ref(), target, user, padded, &mut stream).await
         }
     }
 }

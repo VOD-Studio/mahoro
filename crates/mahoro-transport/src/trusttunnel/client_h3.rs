@@ -8,24 +8,22 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
-use bytes::{Buf, Bytes};
-use h3::client::{self, RequestStream, SendRequest};
+use bytes::Bytes;
+use h3::client::{RequestStream, SendRequest};
 use h3::error::{Code, StreamError};
 use http::{Request, StatusCode};
-use quinn_jls::{Connection, Endpoint, VarInt};
+use quinn_jls::{Connection, Endpoint};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::hysteria2::http3::{Bidi, Http3Connection, Open, Receive, Transmit};
+use crate::http_tunnel::client_h3::{self, ReceiveBody, SendBody};
+use crate::hysteria2::http3::{Bidi, Open};
 use crate::stream_limits::StreamLimits;
 use crate::xhttp::QuicDialed;
 
 use super::health::HealthTimer;
 use super::health_status;
-
-const MAX_RESPONSE_HEADER_SIZE: u64 = 10 << 20;
-const WRITE_CHUNK: usize = 16 * 1024;
 
 pub(super) struct H3Pool {
     limits: StreamLimits,
@@ -133,15 +131,7 @@ struct Carrier {
 
 impl Carrier {
     async fn new(dialed: QuicDialed) -> io::Result<Self> {
-        let (mut connection, sender) = client::builder()
-            .max_field_section_size(MAX_RESPONSE_HEADER_SIZE)
-            .send_grease(false)
-            .build(Http3Connection::new(dialed.connection.clone()))
-            .await
-            .map_err(io::Error::other)?;
-        let driver = tokio::spawn(async move {
-            let _ = connection.wait_idle().await;
-        });
+        let (sender, driver) = client_h3::start(&dialed.connection).await?;
         Ok(Self {
             sender: Mutex::new(sender),
             connection: dialed.connection,
@@ -162,11 +152,7 @@ impl Carrier {
 
 impl Drop for Carrier {
     fn drop(&mut self) {
-        self.connection.close(
-            VarInt::from_u32(Code::H3_NO_ERROR.value() as u32),
-            b"client closed",
-        );
-        self.driver.abort();
+        client_h3::close(&self.connection, &self.driver);
     }
 }
 
@@ -235,9 +221,8 @@ enum ResponseBody {
 
 /// A logical CONNECT request whose upload may start before the response headers arrive.
 pub struct H3BodyStream {
-    send: RequestStream<Transmit, Bytes>,
+    send: SendBody,
     response: ResponseBody,
-    write_finished: bool,
     _lease: Lease,
 }
 
@@ -278,17 +263,9 @@ impl H3BodyStream {
             Box::pin(receive_head)
         };
         Self {
-            send,
+            send: SendBody::new(send),
             response: ResponseBody::Waiting(response),
-            write_finished: false,
             _lease: lease,
-        }
-    }
-
-    fn stop_upload(&mut self) {
-        if !self.write_finished {
-            self.send.stop_stream(Code::H3_REQUEST_CANCELLED);
-            self.write_finished = true;
         }
     }
 }
@@ -308,7 +285,7 @@ impl AsyncRead for H3BodyStream {
                 Ok(body) => self.response = ResponseBody::Reading(body),
                 Err(error) => {
                     self.response = ResponseBody::Ended;
-                    self.stop_upload();
+                    self.send.stop();
                     return Poll::Ready(Err(error));
                 }
             }
@@ -326,80 +303,20 @@ impl AsyncWrite for H3BodyStream {
         cx: &mut Context<'_>,
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if input.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        if self.write_finished {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        ready!(self.send.poll_send_ready(cx)).map_err(io::Error::other)?;
-        let count = input.len().min(WRITE_CHUNK);
-        self.send
-            .start_send_data(Bytes::copy_from_slice(&input[..count]))
-            .map_err(io::Error::other)?;
-        if let Poll::Ready(result) = self.send.poll_send_ready(cx) {
-            result.map_err(io::Error::other)?;
-        }
-        Poll::Ready(Ok(count))
+        self.send.poll_write(cx, input)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.send.poll_send_ready(cx).map_err(io::Error::other)
+        self.send.poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if !self.write_finished {
-            ready!(self.send.poll_finish(cx)).map_err(io::Error::other)?;
-            self.write_finished = true;
-        }
-        Poll::Ready(Ok(()))
+        self.send.poll_shutdown(cx)
     }
 }
 
 impl Drop for H3BodyStream {
     fn drop(&mut self) {
-        self.stop_upload();
-    }
-}
-
-struct ReceiveBody {
-    stream: Box<RequestStream<Receive, Bytes>>,
-    buffered: Bytes,
-    ended: bool,
-}
-
-impl ReceiveBody {
-    fn new(stream: RequestStream<Receive, Bytes>) -> Self {
-        Self {
-            stream: Box::new(stream),
-            buffered: Bytes::new(),
-            ended: false,
-        }
-    }
-
-    fn poll_read(&mut self, cx: &mut Context<'_>, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        if self.ended {
-            return Poll::Ready(Ok(()));
-        }
-        while self.buffered.is_empty() {
-            let Some(mut data) =
-                ready!(self.stream.poll_recv_data(cx)).map_err(io::Error::other)?
-            else {
-                self.ended = true;
-                return Poll::Ready(Ok(()));
-            };
-            self.buffered = data.copy_to_bytes(data.remaining());
-        }
-        let count = out.remaining().min(self.buffered.len());
-        out.put_slice(&self.buffered.split_to(count));
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl Drop for ReceiveBody {
-    fn drop(&mut self) {
-        if !self.ended {
-            self.stream.stop_sending(Code::H3_REQUEST_CANCELLED);
-        }
+        self.send.stop();
     }
 }

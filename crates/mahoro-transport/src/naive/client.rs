@@ -6,22 +6,22 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use bytes::{Buf, Bytes};
-use h3::client::{self as h3_client, RequestStream, SendRequest as H3SendRequest};
-use h3::error::Code;
+use bytes::Bytes;
+use h3::client::SendRequest as H3SendRequest;
 use http::header::{HOST, HeaderName, HeaderValue, PROXY_AUTHORIZATION};
 use http::{HeaderMap, Request, StatusCode, Version};
-use quinn_jls::{Connection, Endpoint, VarInt};
+use quinn_jls::{Connection, Endpoint};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
 use crate::h2stream::Http2Stream;
-use crate::hysteria2::http3::{Http3Connection, Open, Receive, Transmit};
+use crate::http_tunnel::client_h3::{self, ReceiveBody, SendBody};
+use crate::hysteria2::http3::Open;
 use crate::sing_mux::MuxStream;
 use crate::xhttp::QuicDialed;
 
@@ -30,9 +30,6 @@ use super::padding::{
     padding_header,
 };
 use super::server::MAX_HEADER_BYTES;
-
-const H3_MAX_RESPONSE_HEADER_SIZE: u64 = 10 << 20;
-const H3_WRITE_CHUNK: usize = 16 * 1024;
 
 /// Default tunnel inactivity timeout (matches `naiveproxy-go`: 10 min, 5 min on Android).
 pub const DEFAULT_IDLE_TIMEOUT: Duration = if cfg!(target_os = "android") {
@@ -465,11 +462,7 @@ struct H3SessionHandle {
 
 impl Drop for H3SessionHandle {
     fn drop(&mut self) {
-        self.connection.close(
-            VarInt::from_u32(Code::H3_NO_ERROR.value() as u32),
-            b"client closed",
-        );
-        self.driver.abort();
+        client_h3::close(&self.connection, &self.driver);
     }
 }
 
@@ -566,15 +559,7 @@ impl H3Pool {
                 (sender, session.handle.clone(), session.peer)
             } else {
                 let dialed = dial().await?;
-                let (mut conn, sender) = h3_client::builder()
-                    .max_field_section_size(H3_MAX_RESPONSE_HEADER_SIZE)
-                    .send_grease(false)
-                    .build(Http3Connection::new(dialed.connection.clone()))
-                    .await
-                    .map_err(io::Error::other)?;
-                let driver = tokio::spawn(async move {
-                    let _ = conn.wait_idle().await;
-                });
+                let (sender, driver) = client_h3::start(&dialed.connection).await?;
                 let handle = Arc::new(H3SessionHandle {
                     connection: dialed.connection,
                     _endpoint: dialed.endpoint,
@@ -623,7 +608,11 @@ async fn open_h3_connect(
         .map_err(|error| H2OpenError::Fatal(io::Error::other(error)))?;
     check_connect_status(response.status()).map_err(H2OpenError::Fatal)?;
     let padded = parse_padding_reply(response.headers()).map_err(H2OpenError::Fatal)?;
-    let stream = H3NaiveStream::new(send, recv, handle);
+    let stream = H3NaiveStream {
+        send: SendBody::new(send),
+        recv: ReceiveBody::new(recv),
+        _handle: handle,
+    };
     if padded {
         Ok(Box::new(PaddingStream::new(stream)))
     } else {
@@ -632,29 +621,9 @@ async fn open_h3_connect(
 }
 
 struct H3NaiveStream {
-    send: RequestStream<Transmit, Bytes>,
-    recv: Box<RequestStream<Receive, Bytes>>,
-    buffered: Bytes,
-    read_finished: bool,
-    write_finished: bool,
+    send: SendBody,
+    recv: ReceiveBody,
     _handle: Arc<H3SessionHandle>,
-}
-
-impl H3NaiveStream {
-    fn new(
-        send: RequestStream<Transmit, Bytes>,
-        recv: RequestStream<Receive, Bytes>,
-        handle: Arc<H3SessionHandle>,
-    ) -> Self {
-        Self {
-            send,
-            recv: Box::new(recv),
-            buffered: Bytes::new(),
-            read_finished: false,
-            write_finished: false,
-            _handle: handle,
-        }
-    }
 }
 
 impl AsyncRead for H3NaiveStream {
@@ -663,20 +632,7 @@ impl AsyncRead for H3NaiveStream {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.read_finished || out.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        while self.buffered.is_empty() {
-            let Some(mut data) = ready!(self.recv.poll_recv_data(cx)).map_err(io::Error::other)?
-            else {
-                self.read_finished = true;
-                return Poll::Ready(Ok(()));
-            };
-            self.buffered = data.copy_to_bytes(data.remaining());
-        }
-        let count = out.remaining().min(self.buffered.len());
-        out.put_slice(&self.buffered.split_to(count));
-        Poll::Ready(Ok(()))
+        self.recv.poll_read(cx, out)
     }
 }
 
@@ -686,44 +642,22 @@ impl AsyncWrite for H3NaiveStream {
         cx: &mut Context<'_>,
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if input.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        if self.write_finished {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        ready!(self.send.poll_send_ready(cx)).map_err(io::Error::other)?;
-        let count = input.len().min(H3_WRITE_CHUNK);
-        self.send
-            .start_send_data(Bytes::copy_from_slice(&input[..count]))
-            .map_err(io::Error::other)?;
-        if let Poll::Ready(result) = self.send.poll_send_ready(cx) {
-            result.map_err(io::Error::other)?;
-        }
-        Poll::Ready(Ok(count))
+        self.send.poll_write(cx, input)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.send.poll_send_ready(cx).map_err(io::Error::other)
+        self.send.poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if !self.write_finished {
-            ready!(self.send.poll_finish(cx)).map_err(io::Error::other)?;
-            self.write_finished = true;
-        }
-        Poll::Ready(Ok(()))
+        self.send.poll_shutdown(cx)
     }
 }
 
 impl Drop for H3NaiveStream {
     fn drop(&mut self) {
-        if !self.read_finished {
-            self.recv.stop_sending(Code::H3_REQUEST_CANCELLED);
-        }
-        if !self.write_finished {
-            self.send.stop_stream(Code::H3_REQUEST_CANCELLED);
-        }
+        self.recv.stop();
+        self.send.stop();
     }
 }
 

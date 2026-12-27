@@ -8,6 +8,7 @@ pub mod http1stream;
 pub mod http_connect;
 pub mod http_connection;
 mod http_path;
+mod http_tunnel;
 pub mod hysteria;
 pub mod hysteria2;
 pub mod masque;
