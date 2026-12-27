@@ -1,9 +1,8 @@
 //! Compile-time Cargo feature and target-OS compatibility lint checks.
 
 use mahoro_common::structure::StructureDecoder;
-use mahoro_rules::rule::parser::parse_rule_payload;
 
-use crate::config::{RawConfig, RawTun};
+use crate::config::{ListenerConfig, RawConfig, RawTun};
 
 use super::super::yaml_ast::{YamlNode, span_location};
 use super::super::{BuildCapabilities, Finding, Severity, SourceLocation};
@@ -13,6 +12,7 @@ pub(crate) fn check_features_and_platform(
     raw: &RawConfig,
     root_ast: Option<&YamlNode>,
     build: &BuildCapabilities,
+    listeners: Option<&ListenerConfig>,
     findings: &mut Vec<Finding>,
 ) {
     // 1. MITM & HTTP Engine Cargo feature checks.
@@ -200,44 +200,34 @@ pub(crate) fn check_features_and_platform(
             .ok()
             .flatten()
             .unwrap_or_default();
-        let listener_ast = listeners_seq.and_then(|s| s.get(idx)).map(|s| &s.value);
-        let loc = listeners_seq
-            .and_then(|s| s.get(idx))
-            .and_then(span_location);
-        if kind == "tproxy" && matches!(build.target_os.as_str(), "windows" | "macos") {
-            findings.push(Finding {
-                code: "platform.unsupported".to_owned(),
-                severity: Severity::Warning,
-                path: format!("listeners[{idx}].type"),
-                location: listener_ast
+        let entry = listeners_seq.and_then(|s| s.get(idx));
+        let listener_ast = entry.map(|s| &s.value);
+        let unsupported = match kind.as_str() {
+            "tproxy" if matches!(build.target_os.as_str(), "windows" | "macos") => {
+                Some("Transparent TPROXY listeners require Linux/BSD kernel support.")
+            }
+            "redir" if build.target_os == "windows" => {
+                Some("Transparent REDIR listeners are unavailable on Windows.")
+            }
+            _ => None,
+        };
+        if let Some(explanation) = unsupported {
+            findings.push(unsupported_platform(
+                Severity::Warning,
+                format!("listeners[{idx}].type"),
+                listener_ast
                     .and_then(|a| a.value_location_proxy("type"))
-                    .or(loc),
-                message: format!(
-                    "`tproxy` listener is not supported on `{}`",
+                    .or_else(|| entry.and_then(span_location)),
+                format!(
+                    "`{kind}` listener is not supported on `{}`",
                     build.target_os
                 ),
-                explanation: "Transparent TPROXY listeners require Linux/BSD kernel support."
-                    .to_owned(),
-                related: Vec::new(),
-            });
-        } else if kind == "redir" && build.target_os == "windows" {
-            findings.push(Finding {
-                code: "platform.unsupported".to_owned(),
-                severity: Severity::Warning,
-                path: format!("listeners[{idx}].type"),
-                location: listener_ast
-                    .and_then(|a| a.value_location_proxy("type"))
-                    .or(loc),
-                message: "`redir` listener is not supported on `windows`".to_owned(),
-                explanation: "Transparent REDIR listeners are unavailable on Windows.".to_owned(),
-                related: Vec::new(),
-            });
+                explanation,
+            ));
         } else if kind == "tun"
-            && let Ok(parsed) = raw.parse_listeners()
-            && let Some(named_tun) = parsed.named_tun.iter().find(|t| {
-                decoder.get_string_opt("name").ok().flatten().as_deref()
-                    == Some(t.listener.name.as_str())
-            })
+            && let Some(parsed) = listeners
+            && let Ok(Some(name)) = decoder.get_string_opt("name")
+            && let Some(named_tun) = parsed.named_tun.iter().find(|t| t.listener.name == name)
         {
             check_tun_capabilities(
                 &named_tun.tun,
@@ -251,189 +241,106 @@ pub(crate) fn check_features_and_platform(
 
     // 6. Platform-specific top-level & controller checks.
     if build.target_os == "windows" && !raw.external_controller_unix.is_empty() {
-        findings.push(Finding {
-            code: "platform.unsupported".to_owned(),
-            severity: Severity::Error,
-            path: "external-controller-unix".to_owned(),
-            location: root_ast.and_then(|n| n.value_location("external-controller-unix")),
-            message: "`external-controller-unix` is unavailable on `windows`".to_owned(),
-            explanation: "Unix domain socket controllers are only supported on Unix platforms."
-                .to_owned(),
-            related: Vec::new(),
-        });
+        findings.push(unsupported_platform(
+            Severity::Error,
+            "external-controller-unix",
+            root_ast.and_then(|n| n.value_location("external-controller-unix")),
+            "`external-controller-unix` is unavailable on `windows`".to_owned(),
+            "Unix domain socket controllers are only supported on Unix platforms.",
+        ));
     }
     if build.target_os != "windows" && !raw.external_controller_pipe.is_empty() {
-        findings.push(Finding {
-            code: "platform.unsupported".to_owned(),
-            severity: Severity::Warning,
-            path: "external-controller-pipe".to_owned(),
-            location: root_ast.and_then(|n| n.value_location("external-controller-pipe")),
-            message: format!(
+        findings.push(unsupported_platform(
+            Severity::Warning,
+            "external-controller-pipe",
+            root_ast.and_then(|n| n.value_location("external-controller-pipe")),
+            format!(
                 "`external-controller-pipe` is Windows-only and ignored on `{}`",
                 build.target_os
             ),
-            explanation: "Named pipe controllers are only available on Windows; use `external-controller-unix` on Unix systems.".to_owned(),
-            related: Vec::new(),
-        });
+            "Named pipe controllers are only available on Windows; use `external-controller-unix` on Unix systems.",
+        ));
     }
     if raw.iptables.enable && build.target_os != "linux" {
-        findings.push(Finding {
-            code: "platform.unsupported".to_owned(),
-            severity: Severity::Warning,
-            path: "iptables.enable".to_owned(),
-            location: root_ast.and_then(|n| n.get("iptables")).and_then(|(_, v)| {
+        findings.push(unsupported_platform(
+            Severity::Warning,
+            "iptables.enable",
+            root_ast.and_then(|n| n.get("iptables")).and_then(|(_, v)| {
                 v.value
                     .value_location("enable")
                     .or_else(|| span_location(v))
             }),
-            message: format!(
+            format!(
                 "`iptables.enable: true` is Linux-only and inactive on `{}`",
                 build.target_os
             ),
-            explanation: "Automatic iptables rules are only configured on Linux hosts.".to_owned(),
-            related: Vec::new(),
-        });
+            "Automatic iptables rules are only configured on Linux hosts.",
+        ));
     }
     if raw.tproxy_port != 0 && matches!(build.target_os.as_str(), "windows" | "macos") {
-        findings.push(Finding {
-            code: "platform.unsupported".to_owned(),
-            severity: Severity::Warning,
-            path: "tproxy-port".to_owned(),
-            location: root_ast.and_then(|n| n.value_location("tproxy-port")),
-            message: format!("`tproxy-port` is not supported on `{}`", build.target_os),
-            explanation: "Transparent TPROXY sockets require Linux/BSD kernel support.".to_owned(),
-            related: Vec::new(),
-        });
+        findings.push(unsupported_platform(
+            Severity::Warning,
+            "tproxy-port",
+            root_ast.and_then(|n| n.value_location("tproxy-port")),
+            format!("`tproxy-port` is not supported on `{}`", build.target_os),
+            "Transparent TPROXY sockets require Linux/BSD kernel support.",
+        ));
     }
     if raw.redir_port != 0 && build.target_os == "windows" {
-        findings.push(Finding {
-            code: "platform.unsupported".to_owned(),
-            severity: Severity::Warning,
-            path: "redir-port".to_owned(),
-            location: root_ast.and_then(|n| n.value_location("redir-port")),
-            message: "`redir-port` is not supported on `windows`".to_owned(),
-            explanation: "Transparent REDIR sockets are not available on Windows.".to_owned(),
-            related: Vec::new(),
-        });
+        findings.push(unsupported_platform(
+            Severity::Warning,
+            "redir-port",
+            root_ast.and_then(|n| n.value_location("redir-port")),
+            "`redir-port` is not supported on `windows`".to_owned(),
+            "Transparent REDIR sockets are not available on Windows.",
+        ));
     }
     if !build.is_linux_or_android() {
-        if raw.routing_mark != 0 {
-            findings.push(Finding {
-                code: "platform.unsupported".to_owned(),
-                severity: Severity::Warning,
-                path: "routing-mark".to_owned(),
-                location: root_ast.and_then(|n| n.value_location("routing-mark")),
-                message: format!(
-                    "`routing-mark` (`SO_MARK`) is Linux/Android-only and ignored on `{}`",
+        for (path, mark) in [
+            ("routing-mark", raw.routing_mark),
+            (
+                "external-controller-routing-mark",
+                raw.external_controller_routing_mark,
+            ),
+            ("dns.listen-routing-mark", raw.dns.listen_routing_mark),
+        ] {
+            if mark == 0 {
+                continue;
+            }
+            let location = root_ast.and_then(|root| match path.split_once('.') {
+                Some((section, key)) => root.get(section)?.1.value.value_location(key),
+                None => root.value_location(path),
+            });
+            let suffix = if path == "routing-mark" {
+                " (`SO_MARK`)"
+            } else {
+                ""
+            };
+            findings.push(unsupported_platform(
+                Severity::Warning,
+                path,
+                location,
+                format!(
+                    "`{path}`{suffix} is Linux/Android-only and ignored on `{}`",
                     build.target_os
                 ),
-                explanation:
-                    "Socket firewall marks (`SO_MARK`) are only supported on Linux and Android."
-                        .to_owned(),
-                related: Vec::new(),
-            });
-        }
-        if raw.external_controller_routing_mark != 0 {
-            findings.push(Finding {
-                code: "platform.unsupported".to_owned(),
-                severity: Severity::Warning,
-                path: "external-controller-routing-mark".to_owned(),
-                location: root_ast
-                    .and_then(|n| n.value_location("external-controller-routing-mark")),
-                message: format!(
-                    "`external-controller-routing-mark` is Linux/Android-only and ignored on `{}`",
-                    build.target_os
-                ),
-                explanation:
-                    "Socket firewall marks (`SO_MARK`) are only supported on Linux and Android."
-                        .to_owned(),
-                related: Vec::new(),
-            });
-        }
-        if raw.dns.listen_routing_mark != 0 {
-            findings.push(Finding {
-                code: "platform.unsupported".to_owned(),
-                severity: Severity::Warning,
-                path: "dns.listen-routing-mark".to_owned(),
-                location: root_ast
-                    .and_then(|n| n.get("dns"))
-                    .and_then(|(_, v)| v.value.value_location("listen-routing-mark")),
-                message: format!(
-                    "`dns.listen-routing-mark` is Linux/Android-only and ignored on `{}`",
-                    build.target_os
-                ),
-                explanation:
-                    "Socket firewall marks (`SO_MARK`) are only supported on Linux and Android."
-                        .to_owned(),
-                related: Vec::new(),
-            });
+                "Socket firewall marks (`SO_MARK`) are only supported on Linux and Android.",
+            ));
         }
     }
     if raw.clash_for_android.append_system_dns && build.target_os != "android" {
-        findings.push(Finding {
-            code: "platform.unsupported".to_owned(),
-            severity: Severity::Warning,
-            path: "clash-for-android.append-system-dns".to_owned(),
-            location: root_ast
+        findings.push(unsupported_platform(
+            Severity::Warning,
+            "clash-for-android.append-system-dns",
+            root_ast
                 .and_then(|n| n.get("clash-for-android"))
                 .and_then(|(_, v)| v.value.value_location("append-system-dns")),
-            message: format!(
+            format!(
                 "`clash-for-android.append-system-dns` only applies on Android, not `{}`",
                 build.target_os
             ),
-            explanation: "This setting is specific to Clash for Android / Android CMFA builds."
-                .to_owned(),
-            related: Vec::new(),
-        });
-    }
-
-    // 7. UID rules on non-Linux/non-Android platforms (including nested sub-rules and logic rules).
-    if !build.is_linux_or_android() {
-        let rules_seq = root_ast
-            .and_then(|n| n.get("rules"))
-            .and_then(|(_, v)| v.value.as_seq());
-        for (idx, line) in raw.rules.iter().enumerate() {
-            if rule_line_contains_uid(line) {
-                findings.push(Finding {
-                    code: "platform.unsupported".to_owned(),
-                    severity: Severity::Error,
-                    path: format!("rules[{idx}]"),
-                    location: rules_seq.and_then(|s| s.get(idx)).and_then(span_location),
-                    message: format!(
-                        "rule #{} uses `UID`, which is not supported on `{}`",
-                        idx + 1,
-                        build.target_os
-                    ),
-                    explanation: "`UID` routing rules are only supported on Linux and Android and fail validation on other platforms.".to_owned(),
-                    related: Vec::new(),
-                });
-            }
-        }
-        let sub_rules_map = root_ast
-            .and_then(|n| n.get("sub-rules"))
-            .and_then(|(_, v)| v.value.as_map());
-        for (name, lines) in &raw.sub_rules {
-            let seq = sub_rules_map
-                .and_then(|m| m.iter().find(|(k, _)| k.value.as_str() == name))
-                .and_then(|(_, v)| v.value.as_seq());
-            for (idx, line) in lines.iter().enumerate() {
-                if rule_line_contains_uid(line) {
-                    findings.push(Finding {
-                        code: "platform.unsupported".to_owned(),
-                        severity: Severity::Error,
-                        path: format!("sub-rules[{name}][{idx}]"),
-                        location: seq.and_then(|s| s.get(idx)).and_then(span_location),
-                        message: format!(
-                            "sub-rule `{name}` #{} uses `UID`, which is not supported on `{}`",
-                            idx + 1,
-                            build.target_os
-                        ),
-                        explanation: "`UID` routing rules are only supported on Linux and Android and fail validation on other platforms.".to_owned(),
-                        related: Vec::new(),
-                    });
-                }
-            }
-        }
+            "This setting is specific to Clash for Android / Android CMFA builds.",
+        ));
     }
 }
 
@@ -451,17 +358,13 @@ fn check_tun_capabilities(
         build.target_os.as_str(),
         "linux" | "android" | "macos" | "ios" | "windows"
     ) {
-        findings.push(Finding {
-            code: "platform.unsupported".to_owned(),
-            severity: Severity::Error,
-            path: format!("{prefix}.enable"),
-            location: tun_ast.and_then(|a| a.value_location("enable")),
-            message: format!("TUN is unavailable on platform `{}`", build.target_os),
-            explanation:
-                "TUN interfaces are only supported on Linux, Android, macOS, iOS, and Windows."
-                    .to_owned(),
-            related: Vec::new(),
-        });
+        findings.push(unsupported_platform(
+            Severity::Error,
+            format!("{prefix}.enable"),
+            tun_ast.and_then(|a| a.value_location("enable")),
+            format!("TUN is unavailable on platform `{}`", build.target_os),
+            "TUN interfaces are only supported on Linux, Android, macOS, iOS, and Windows.",
+        ));
         return;
     }
     if !build.tun_userspace && matches!(tun.stack.to_ascii_lowercase().as_str(), "gvisor" | "mixed")
@@ -482,18 +385,16 @@ fn check_tun_capabilities(
         });
     }
     if tun.auto_redirect && !build.is_linux_or_android() {
-        findings.push(Finding {
-            code: "platform.unsupported".to_owned(),
-            severity: Severity::Warning,
-            path: format!("{prefix}.auto-redirect"),
-            location: tun_ast.and_then(|a| a.value_location("auto-redirect")),
-            message: format!(
+        findings.push(unsupported_platform(
+            Severity::Warning,
+            format!("{prefix}.auto-redirect"),
+            tun_ast.and_then(|a| a.value_location("auto-redirect")),
+            format!(
                 "`{prefix}.auto-redirect` is Linux/Android-only and inactive on `{}`",
                 build.target_os
             ),
-            explanation: "TUN `auto-redirect` uses Linux/Android firewall redirection and has no effect on other operating systems.".to_owned(),
-            related: Vec::new(),
-        });
+            "TUN `auto-redirect` uses Linux/Android firewall redirection and has no effect on other operating systems.",
+        ));
     }
     if !build.is_linux_or_android() {
         let linux_only = [
@@ -506,18 +407,16 @@ fn check_tun_capabilities(
         ];
         for (field, active) in linux_only {
             if active {
-                findings.push(Finding {
-                    code: "platform.unsupported".to_owned(),
-                    severity: Severity::Warning,
-                    path: format!("{prefix}.{field}"),
-                    location: tun_ast.and_then(|a| a.key_location(field)),
-                    message: format!(
+                findings.push(unsupported_platform(
+                    Severity::Warning,
+                    format!("{prefix}.{field}"),
+                    tun_ast.and_then(|a| a.key_location(field)),
+                    format!(
                         "`{prefix}.{field}` is Linux/Android-only and ignored on `{}`",
                         build.target_os
                     ),
-                    explanation: "Policy-routing table indices and UID filters are only applied on Linux and Android.".to_owned(),
-                    related: Vec::new(),
-                });
+                    "Policy-routing table indices and UID filters are only applied on Linux and Android.",
+                ));
             }
         }
     }
@@ -528,19 +427,16 @@ fn check_tun_capabilities(
             ("exclude-package", !tun.exclude_package.is_empty()),
         ] {
             if active {
-                findings.push(Finding {
-                    code: "platform.unsupported".to_owned(),
-                    severity: Severity::Warning,
-                    path: format!("{prefix}.{field}"),
-                    location: tun_ast.and_then(|a| a.key_location(field)),
-                    message: format!(
+                findings.push(unsupported_platform(
+                    Severity::Warning,
+                    format!("{prefix}.{field}"),
+                    tun_ast.and_then(|a| a.key_location(field)),
+                    format!(
                         "`{prefix}.{field}` is Android-only and ignored on `{}`",
                         build.target_os
                     ),
-                    explanation: "Android package/user TUN exclusions only take effect on Android."
-                        .to_owned(),
-                    related: Vec::new(),
-                });
+                    "Android package/user TUN exclusions only take effect on Android.",
+                ));
             }
         }
     }
@@ -565,14 +461,20 @@ fn feature_disabled(
     }
 }
 
-pub(super) fn rule_line_contains_uid(line: &str) -> bool {
-    let (kind, payload, _, _) = parse_rule_payload(line, true);
-    if kind == "UID" {
-        return true;
+pub(super) fn unsupported_platform(
+    severity: Severity,
+    path: impl Into<String>,
+    location: Option<SourceLocation>,
+    message: String,
+    explanation: &str,
+) -> Finding {
+    Finding {
+        code: "platform.unsupported".to_owned(),
+        severity,
+        path: path.into(),
+        location,
+        message,
+        explanation: explanation.to_owned(),
+        related: Vec::new(),
     }
-    if matches!(kind.as_str(), "AND" | "OR" | "NOT" | "SUB-RULE") {
-        let upper = payload.to_ascii_uppercase();
-        return upper.contains("(UID,");
-    }
-    false
 }

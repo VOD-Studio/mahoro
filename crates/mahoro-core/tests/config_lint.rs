@@ -212,6 +212,55 @@ sub-rules:
 }
 
 #[test]
+fn provider_key_spelling_and_independent_sub_rule_errors_survive_linting() {
+    let yaml = br#"proxy-providers:
+  servers:
+    type: inline
+    payload: []
+    HEALTH-CHECK:
+      ENABLE: false
+      BadKey: true
+rule-providers:
+  sites:
+    type: inline
+    behavior: domain
+    payload: [example.org]
+    Health-Check: {}
+sub-rules:
+  corp:
+    - AND,((UID,1000),(NETWORK,TCP)),UnknownProxy
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let options = LintOptions {
+        home: dir.path().to_owned(),
+        build: BuildCapabilities {
+            target_os: "macos".to_owned(),
+            ..BuildCapabilities::default()
+        },
+        ..LintOptions::default()
+    };
+    let report = lint_bytes(yaml, &options);
+    let has = |code: &str, path: &str, line: usize| {
+        report.findings.iter().any(|f| {
+            f.code == code && f.path == path && f.location.as_ref().is_some_and(|l| l.line == line)
+        })
+    };
+    assert!(has(
+        "config.unknown-option",
+        "proxy-providers.servers.HEALTH-CHECK.BadKey",
+        7
+    ));
+    assert!(!report.findings.iter().any(|f| f.path.ends_with(".ENABLE")));
+    assert!(has(
+        "config.misplaced-option",
+        "rule-providers.sites.Health-Check",
+        13
+    ));
+    assert!(has("platform.unsupported", "sub-rules[corp][0]", 16));
+    assert!(has("config.validation-error", "sub-rules[corp][0]", 16));
+}
+
+#[test]
 fn feature_and_platform_mismatches_reproduce_across_default_and_reduced_profiles() {
     let yaml = br#"
 mitm:

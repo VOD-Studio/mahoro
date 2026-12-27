@@ -3,12 +3,13 @@
 use std::collections::HashSet;
 use std::fmt;
 
+use mahoro_common::yaml::Spanned;
 use serde::Deserializer;
 use serde::de::{self, DeserializeOwned, Visitor};
 
 use crate::config::*;
 
-use super::yaml_ast::{YamlNode, normalize_proxy_key, span_location};
+use super::yaml_ast::{YamlKey, YamlNode, normalize_proxy_key, span_location};
 use super::{Finding, Severity};
 
 /// Capture the exact YAML field names (including aliases) from Serde without
@@ -273,39 +274,26 @@ fn check_root_section(key: &str, value: &YamlNode, findings: &mut Vec<Finding>) 
         "dns" => check_dns_section(value, findings),
         "tun" => check_tun_section(value, findings),
         "sniffer" => check_sniffer_section(value, findings),
-        "tls" => check_exact_map(key, value, fields::<RawTls>(), |_| None, findings),
-        "ntp" => check_exact_map(key, value, fields::<RawNtp>(), |_| None, findings),
-        "iptables" => check_exact_map(key, value, fields::<RawIpTables>(), |_| None, findings),
+        "tls" => check_exact_map(key, value, fields::<RawTls>(), findings),
+        "ntp" => check_exact_map(key, value, fields::<RawNtp>(), findings),
+        "iptables" => check_exact_map(key, value, fields::<RawIpTables>(), findings),
         "experimental" => check_experimental_section(value, findings),
-        "profile" => check_exact_map(key, value, fields::<RawProfile>(), |_| None, findings),
-        "geox-url" => check_exact_map(key, value, fields::<RawGeoXUrl>(), |_| None, findings),
-        "tuic-server" => check_exact_map(key, value, fields::<RawTuicServer>(), |_| None, findings),
-        "external-controller-cors" => {
-            check_exact_map(key, value, fields::<RawCors>(), |_| None, findings)
+        "profile" => check_exact_map(key, value, fields::<RawProfile>(), findings),
+        "geox-url" => check_exact_map(key, value, fields::<RawGeoXUrl>(), findings),
+        "tuic-server" => check_exact_map(key, value, fields::<RawTuicServer>(), findings),
+        "external-controller-cors" => check_exact_map(key, value, fields::<RawCors>(), findings),
+        "clash-for-android" => {
+            check_exact_map(key, value, fields::<RawClashForAndroid>(), findings)
         }
-        "clash-for-android" => check_exact_map(
-            key,
-            value,
-            fields::<RawClashForAndroid>(),
-            |_| None,
-            findings,
-        ),
-        "mitm" => check_exact_map(key, value, fields::<RawMitm>(), |_| None, findings),
-        "http-engine" => check_exact_map(key, value, fields::<RawHttpEngine>(), |_| None, findings),
-        "capture" => check_exact_map(key, value, fields::<RawCapture>(), |_| None, findings),
+        "mitm" => check_exact_map(key, value, fields::<RawMitm>(), findings),
+        "http-engine" => check_exact_map(key, value, fields::<RawHttpEngine>(), findings),
+        "capture" => check_exact_map(key, value, fields::<RawCapture>(), findings),
         "rewrite" => check_seq_of_maps(key, value, fields::<RawRewriteRule>(), findings),
         "map-local" => check_seq_of_maps(key, value, fields::<RawMapLocalRule>(), findings),
         "scripts" => check_seq_of_maps(key, value, fields::<RawScriptRule>(), findings),
         "modules" => check_seq_of_maps(key, value, fields::<RawModule>(), findings),
-        "connection-trace" => check_exact_map(
-            key,
-            value,
-            fields::<RawConnectionTrace>(),
-            |_| None,
-            findings,
-        ),
-        "proxy-providers" => check_proxy_providers(value, findings),
-        "rule-providers" => check_rule_providers(value, findings),
+        "connection-trace" => check_exact_map(key, value, fields::<RawConnectionTrace>(), findings),
+        "proxy-providers" | "rule-providers" => check_providers(key, value, findings),
         "proxy-groups" => check_proxy_groups(value, findings),
         "proxies" => check_proxies(value, findings),
         "tunnels" => check_seq_of_maps(key, value, fields::<TunnelConfig>(), findings),
@@ -354,23 +342,27 @@ fn check_dns_section(value: &YamlNode, findings: &mut Vec<Finding>) {
     };
     for (k, v) in entries {
         let key = k.value.as_str();
-        let path = format!("dns.{key}");
-        let loc = span_location(k);
         if fields::<RawDns>().contains(&key) {
             if key == "fallback-filter" {
-                check_exact_map(
-                    "dns.fallback-filter",
-                    &v.value,
-                    fields::<RawFallbackFilter>(),
-                    |k| {
-                        if fields::<RawDns>().contains(&k) {
-                            Some(format!("dns.{k}"))
-                        } else {
-                            None
-                        }
-                    },
-                    findings,
-                );
+                let allowed = fields::<RawFallbackFilter>();
+                for (field, _) in v.value.as_map().unwrap_or_default() {
+                    let name = field.value.as_str();
+                    if allowed.contains(&name) {
+                        continue;
+                    }
+                    let section = "dns.fallback-filter";
+                    if fields::<RawDns>().contains(&name) {
+                        findings.push(misplaced_key(
+                            section,
+                            field,
+                            format!(
+                                "`{name}` belongs at `dns.{name}` rather than under `{section}`."
+                            ),
+                        ));
+                    } else {
+                        findings.push(unknown_key(section, field, allowed));
+                    }
+                }
             } else if key == "cache-algorithm"
                 && let Some(algo) = v.value.as_str()
                 && !algo.is_empty()
@@ -379,8 +371,8 @@ fn check_dns_section(value: &YamlNode, findings: &mut Vec<Finding>) {
                 findings.push(Finding {
                     code: "config.unsupported-option".to_owned(),
                     severity: Severity::Warning,
-                    path,
-                    location: span_location(v).or(loc),
+                    path: format!("dns.{key}"),
+                    location: span_location(v).or_else(|| span_location(k)),
                     message: format!("unsupported `dns.cache-algorithm` value `{algo}`"),
                     explanation:
                         "Supported `dns.cache-algorithm` values are `lru` and `arc` (or empty for default)."
@@ -391,34 +383,18 @@ fn check_dns_section(value: &YamlNode, findings: &mut Vec<Finding>) {
             continue;
         }
         if fields::<RawFallbackFilter>().contains(&key) {
-            findings.push(Finding {
-                code: "config.misplaced-option".to_owned(),
-                severity: Severity::Warning,
-                path,
-                location: loc,
-                message: format!("option `{key}` is misplaced under `dns`"),
-                explanation: format!(
+            findings.push(misplaced_key("dns", k, format!(
                     "`{key}` belongs under `dns.fallback-filter.{key}`, not directly under `dns`, so it is ignored here."
-                ),
-                related: Vec::new(),
-            });
+                )));
             continue;
         }
         if fields::<RawConfig>().contains(&key) {
-            findings.push(Finding {
-                code: "config.misplaced-option".to_owned(),
-                severity: Severity::Warning,
-                path,
-                location: loc,
-                message: format!("option `{key}` is misplaced under `dns`"),
-                explanation: format!(
+            findings.push(misplaced_key("dns", k, format!(
                     "`{key}` is a top-level configuration option, not a `dns` key, so it is ignored here."
-                ),
-                related: Vec::new(),
-            });
+                )));
             continue;
         }
-        emit_unknown_key(&path, "dns", key, fields::<RawDns>(), loc, findings);
+        findings.push(unknown_key("dns", k, fields::<RawDns>()));
     }
 }
 
@@ -428,8 +404,6 @@ fn check_tun_section(value: &YamlNode, findings: &mut Vec<Finding>) {
     };
     for (k, v) in entries {
         let key = k.value.as_str();
-        let path = format!("tun.{key}");
-        let loc = span_location(k);
         if fields::<RawTun>().contains(&key) {
             if key == "dns-mode"
                 && let Some(mode) = v.value.as_str()
@@ -438,8 +412,8 @@ fn check_tun_section(value: &YamlNode, findings: &mut Vec<Finding>) {
                 findings.push(Finding {
                     code: "config.unsupported-option".to_owned(),
                     severity: Severity::Error,
-                    path,
-                    location: span_location(v).or(loc),
+                    path: format!("tun.{key}"),
+                    location: span_location(v).or_else(|| span_location(k)),
                     message: format!("unsupported `tun.dns-mode` value `{mode}`"),
                     explanation:
                         "Valid `tun.dns-mode` values are `disabled`, `native`, `hijack`, or empty."
@@ -453,8 +427,8 @@ fn check_tun_section(value: &YamlNode, findings: &mut Vec<Finding>) {
             findings.push(Finding {
                 code: "config.unsupported-option".to_owned(),
                 severity: Severity::Warning,
-                path,
-                location: loc,
+                path: format!("tun.{key}"),
+                location: span_location(k),
                 message: "`tun.inet4-address` is ignored on top-level `tun`".to_owned(),
                 explanation: "Mihomo/Mahoro derives the top-level TUN IPv4 address from `dns.fake-ip-range` (`inet4-address` is only used on named `listeners` entries with `type: tun`).".to_owned(),
                 related: Vec::new(),
@@ -462,18 +436,14 @@ fn check_tun_section(value: &YamlNode, findings: &mut Vec<Finding>) {
             continue;
         }
         if fields::<RawIpTables>().contains(&key) && key != "enable" {
-            findings.push(Finding {
-                code: "config.misplaced-option".to_owned(),
-                severity: Severity::Warning,
-                path,
-                location: loc,
-                message: format!("option `{key}` is misplaced under `tun`"),
-                explanation: format!("`{key}` belongs under `iptables.{key}`, not `tun`."),
-                related: Vec::new(),
-            });
+            findings.push(misplaced_key(
+                "tun",
+                k,
+                format!("`{key}` belongs under `iptables.{key}`, not `tun`."),
+            ));
             continue;
         }
-        emit_unknown_key(&path, "tun", key, fields::<RawTun>(), loc, findings);
+        findings.push(unknown_key("tun", k, fields::<RawTun>()));
     }
 }
 
@@ -483,8 +453,6 @@ fn check_sniffer_section(value: &YamlNode, findings: &mut Vec<Finding>) {
     };
     for (k, v) in entries {
         let key = k.value.as_str();
-        let path = format!("sniffer.{key}");
-        let loc = span_location(k);
         if fields::<RawSniffer>().contains(&key) {
             if key == "sniff"
                 && let Some(protos) = v.value.as_map()
@@ -509,7 +477,6 @@ fn check_sniffer_section(value: &YamlNode, findings: &mut Vec<Finding>) {
                         &proto_path,
                         &pv.value,
                         fields::<RawSniffingConfig>(),
-                        |_| None,
                         findings,
                     );
                 }
@@ -517,18 +484,10 @@ fn check_sniffer_section(value: &YamlNode, findings: &mut Vec<Finding>) {
             continue;
         }
         if key == "ports" {
-            findings.push(Finding {
-                code: "config.misplaced-option".to_owned(),
-                severity: Severity::Warning,
-                path,
-                location: loc,
-                message: "option `ports` is misplaced under `sniffer`".to_owned(),
-                explanation: "Use `sniffer.port-whitelist` at the sniffer level, or `sniffer.sniff.<HTTP|TLS|QUIC>.ports` per protocol.".to_owned(),
-                related: Vec::new(),
-            });
+            findings.push(misplaced_key("sniffer", k, "Use `sniffer.port-whitelist` at the sniffer level, or `sniffer.sniff.<HTTP|TLS|QUIC>.ports` per protocol."));
             continue;
         }
-        emit_unknown_key(&path, "sniffer", key, fields::<RawSniffer>(), loc, findings);
+        findings.push(unknown_key("sniffer", k, fields::<RawSniffer>()));
     }
 }
 
@@ -538,8 +497,6 @@ fn check_experimental_section(value: &YamlNode, findings: &mut Vec<Finding>) {
     };
     for (k, _) in entries {
         let key = k.value.as_str();
-        let path = format!("experimental.{key}");
-        let loc = span_location(k);
         if fields::<RawExperimental>().contains(&key) {
             continue;
         }
@@ -547,132 +504,60 @@ fn check_experimental_section(value: &YamlNode, findings: &mut Vec<Finding>) {
             findings.push(Finding {
                 code: "config.unsupported-option".to_owned(),
                 severity: Severity::Warning,
-                path,
-                location: loc,
+                path: format!("experimental.{key}"),
+                location: span_location(k),
                 message: "unsupported option `experimental.ignore-resolve-fail`".to_owned(),
                 explanation: "`experimental.ignore-resolve-fail` is a legacy option that is ignored by Mihomo/Mahoro.".to_owned(),
                 related: Vec::new(),
             });
             continue;
         }
-        emit_unknown_key(
-            &path,
-            "experimental",
-            key,
-            fields::<RawExperimental>(),
-            loc,
-            findings,
-        );
+        findings.push(unknown_key("experimental", k, fields::<RawExperimental>()));
     }
 }
 
-fn check_proxy_providers(value: &YamlNode, findings: &mut Vec<Finding>) {
-    let Some(providers) = value.as_map() else {
-        return;
+fn check_providers(section: &str, value: &YamlNode, findings: &mut Vec<Finding>) {
+    let allowed = if section == "proxy-providers" {
+        PROXY_PROVIDER_KEYS
+    } else {
+        RULE_PROVIDER_KEYS
     };
-    for (name_node, def_node) in providers {
-        let name = name_node.value.as_str();
-        let prefix = format!("proxy-providers.{name}");
-        let Some(entries) = def_node.value.as_map() else {
-            continue;
-        };
-        for (k, v) in entries {
+    for (name, definition) in value.as_map().unwrap_or_default() {
+        let prefix = format!("{section}.{}", name.value.as_str());
+        for (k, v) in definition.value.as_map().unwrap_or_default() {
             let key = k.value.as_str();
             let lower = key.to_ascii_lowercase();
-            let path = format!("{prefix}.{key}");
-            let loc = span_location(k);
-            if PROXY_PROVIDER_KEYS.contains(&lower.as_str()) {
-                if lower == "health-check" {
-                    check_ci_map(
-                        &path,
-                        &v.value,
-                        PROXY_PROVIDER_HEALTH_KEYS,
-                        |_| None,
-                        findings,
-                    );
-                } else if lower == "override" {
-                    check_ci_map(
-                        &path,
-                        &v.value,
-                        PROXY_PROVIDER_OVERRIDE_KEYS,
-                        |_| None,
-                        findings,
-                    );
+            if allowed.contains(&lower.as_str()) {
+                let nested = match lower.as_str() {
+                    "health-check" => PROXY_PROVIDER_HEALTH_KEYS,
+                    "override" => PROXY_PROVIDER_OVERRIDE_KEYS,
+                    _ => continue,
+                };
+                for (field, _) in v.value.as_map().unwrap_or_default() {
+                    if !nested
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(field.value.as_str()))
+                    {
+                        findings.push(unknown_key(&format!("{prefix}.{key}"), field, nested));
+                    }
                 }
                 continue;
             }
-            if matches!(lower.as_str(), "behavior" | "format") {
-                findings.push(Finding {
-                    code: "config.misplaced-option".to_owned(),
-                    severity: Severity::Warning,
-                    path,
-                    location: loc,
-                    message: format!("option `{key}` is misplaced under `{prefix}`"),
-                    explanation: format!(
-                        "`{key}` belongs on `rule-providers`, not `proxy-providers`, and is ignored here."
-                    ),
-                    related: Vec::new(),
-                });
-                continue;
-            }
-            if lower == "proxies" {
-                findings.push(Finding {
-                    code: "config.misplaced-option".to_owned(),
-                    severity: Severity::Warning,
-                    path,
-                    location: loc,
-                    message: format!("option `{key}` is misplaced under `{prefix}`"),
-                    explanation: "Inline proxy providers use `payload`, while `proxies` belongs in `proxy-groups`.".to_owned(),
-                    related: Vec::new(),
-                });
-                continue;
-            }
-            emit_unknown_key(&path, &prefix, key, PROXY_PROVIDER_KEYS, loc, findings);
-        }
-    }
-}
-
-fn check_rule_providers(value: &YamlNode, findings: &mut Vec<Finding>) {
-    let Some(providers) = value.as_map() else {
-        return;
-    };
-    for (name_node, def_node) in providers {
-        let name = name_node.value.as_str();
-        let prefix = format!("rule-providers.{name}");
-        let Some(entries) = def_node.value.as_map() else {
-            continue;
-        };
-        for (k, _) in entries {
-            let key = k.value.as_str();
-            let lower = key.to_ascii_lowercase();
-            let path = format!("{prefix}.{key}");
-            let loc = span_location(k);
-            if RULE_PROVIDER_KEYS.contains(&lower.as_str()) {
-                continue;
-            }
-            if matches!(
-                lower.as_str(),
-                "health-check"
-                    | "override"
-                    | "filter"
-                    | "exclude-filter"
-                    | "exclude-type"
-                    | "dialer-proxy"
-            ) {
-                findings.push(Finding {
-                    code: "config.misplaced-option".to_owned(),
-                    severity: Severity::Warning,
-                    path,
-                    location: loc,
-                    message: format!("option `{key}` is misplaced under `{prefix}`"),
-                    explanation: format!(
-                        "`{key}` belongs on `proxy-providers`, not `rule-providers`, and is ignored here."
-                    ),
-                    related: Vec::new(),
-                });
-                continue;
-            }
-            emit_unknown_key(&path, &prefix, key, RULE_PROVIDER_KEYS, loc, findings);
+            let reason = match (section, lower.as_str()) {
+                ("proxy-providers", "behavior" | "format") => format!(
+                    "`{key}` belongs on `rule-providers`, not `proxy-providers`, and is ignored here."
+                ),
+                ("proxy-providers", "proxies") =>
+                    "Inline proxy providers use `payload`, while `proxies` belongs in `proxy-groups`.".to_owned(),
+                ("rule-providers", "health-check" | "override" | "filter" | "exclude-filter" | "exclude-type" | "dialer-proxy") => format!(
+                    "`{key}` belongs on `proxy-providers`, not `rule-providers`, and is ignored here."
+                ),
+                _ => {
+                    findings.push(unknown_key(&prefix, k, allowed));
+                    continue;
+                }
+            };
+            findings.push(misplaced_key(&prefix, k, reason));
         }
     }
 }
@@ -695,8 +580,6 @@ fn check_proxy_groups(value: &YamlNode, findings: &mut Vec<Finding>) {
         for (k, v) in entries {
             let key = k.value.as_str();
             let lower = key.to_ascii_lowercase();
-            let path = format!("{prefix}.{key}");
-            let loc = span_location(k);
 
             if lower == "type"
                 && let Some(kind) = v.value.as_str()
@@ -705,8 +588,8 @@ fn check_proxy_groups(value: &YamlNode, findings: &mut Vec<Finding>) {
                     findings.push(Finding {
                         code: "config.unsupported-option".to_owned(),
                         severity: Severity::Error,
-                        path,
-                        location: span_location(v).or(loc),
+                        path: format!("{prefix}.{key}"),
+                        location: span_location(v).or_else(|| span_location(k)),
                         message: "unsupported proxy-group type `relay`".to_owned(),
                         explanation: "The `relay` proxy-group type was removed in Mihomo/Mahoro; chain proxies using `dialer-proxy` instead.".to_owned(),
                         related: Vec::new(),
@@ -720,8 +603,8 @@ fn check_proxy_groups(value: &YamlNode, findings: &mut Vec<Finding>) {
                     findings.push(Finding {
                         code: "config.unsupported-option".to_owned(),
                         severity: Severity::Error,
-                        path,
-                        location: span_location(v).or(loc),
+                        path: format!("{prefix}.{key}"),
+                        location: span_location(v).or_else(|| span_location(k)),
                         message: format!("unsupported proxy-group type `{kind}`"),
                         explanation: "Supported `proxy-groups` types are `select`, `url-test`, `fallback`, `load-balance`, and `smart`.".to_owned(),
                         related: Vec::new(),
@@ -732,7 +615,7 @@ fn check_proxy_groups(value: &YamlNode, findings: &mut Vec<Finding>) {
 
             if PROXY_GROUP_KEYS.contains(&lower.as_str()) {
                 // Check variant-specific misplaced options on valid group types.
-                if let Some(ref kind) = group_type {
+                if let Some(kind) = &group_type {
                     let applies_to = match lower.as_str() {
                         "tolerance" if !matches!(kind.as_str(), "url-test" | "smart") => {
                             "`url-test` and `smart`"
@@ -749,8 +632,8 @@ fn check_proxy_groups(value: &YamlNode, findings: &mut Vec<Finding>) {
                     findings.push(Finding {
                         code: "config.misplaced-option".to_owned(),
                         severity: Severity::Warning,
-                        path,
-                        location: loc,
+                        path: format!("{prefix}.{key}"),
+                        location: span_location(k),
                         message: format!("option `{key}` has no effect on `{kind}` proxy group"),
                         explanation: format!("`{key}` only applies to {applies_to} proxy groups."),
                         related: Vec::new(),
@@ -760,35 +643,23 @@ fn check_proxy_groups(value: &YamlNode, findings: &mut Vec<Finding>) {
             }
 
             if lower == "udp" {
-                findings.push(Finding {
-                    code: "config.misplaced-option".to_owned(),
-                    severity: Severity::Warning,
-                    path,
-                    location: loc,
-                    message: format!("option `{key}` is misplaced under `{prefix}`"),
-                    explanation: "Proxy groups use `disable-udp: true|false` rather than `udp` (which belongs on individual `proxies` entries).".to_owned(),
-                    related: Vec::new(),
-                });
+                findings.push(misplaced_key(&prefix, k, "Proxy groups use `disable-udp: true|false` rather than `udp` (which belongs on individual `proxies` entries)."));
                 continue;
             }
             if matches!(
                 lower.as_str(),
                 "server" | "port" | "cipher" | "password" | "uuid"
             ) {
-                findings.push(Finding {
-                    code: "config.misplaced-option".to_owned(),
-                    severity: Severity::Warning,
-                    path,
-                    location: loc,
-                    message: format!("option `{key}` is misplaced under `{prefix}`"),
-                    explanation: format!(
+                findings.push(misplaced_key(
+                    &prefix,
+                    k,
+                    format!(
                         "`{key}` belongs on an outbound entry in `proxies`, not in `proxy-groups`."
                     ),
-                    related: Vec::new(),
-                });
+                ));
                 continue;
             }
-            emit_unknown_key(&path, &prefix, key, PROXY_GROUP_KEYS, loc, findings);
+            findings.push(unknown_key(&prefix, k, PROXY_GROUP_KEYS));
         }
     }
 }
@@ -805,8 +676,6 @@ fn check_proxies(value: &YamlNode, findings: &mut Vec<Finding>) {
         for (k, _) in entries {
             let key = k.value.as_str();
             let norm = normalize_proxy_key(key);
-            let path = format!("{prefix}.{key}");
-            let loc = span_location(k);
             let misplaced = match norm.as_str() {
                 "disable-udp" => Some(
                     "`disable-udp` belongs on `proxy-groups`; individual proxies use `udp: true|false`.",
@@ -823,15 +692,7 @@ fn check_proxies(value: &YamlNode, findings: &mut Vec<Finding>) {
                 _ => None,
             };
             if let Some(reason) = misplaced {
-                findings.push(Finding {
-                    code: "config.misplaced-option".to_owned(),
-                    severity: Severity::Warning,
-                    path,
-                    location: loc,
-                    message: format!("option `{key}` is misplaced under `{prefix}`"),
-                    explanation: reason.to_owned(),
-                    related: Vec::new(),
-                });
+                findings.push(misplaced_key(&prefix, k, reason));
             }
         }
     }
@@ -843,114 +704,49 @@ fn check_seq_of_maps(
     allowed: &[&str],
     findings: &mut Vec<Finding>,
 ) {
-    let Some(items) = value.as_seq() else {
-        return;
-    };
-    for (idx, item) in items.iter().enumerate() {
-        check_exact_map(
-            &format!("{section}[{idx}]"),
-            &item.value,
-            allowed,
-            |_| None,
-            findings,
-        );
+    for (idx, item) in value.as_seq().unwrap_or_default().iter().enumerate() {
+        check_exact_map(&format!("{section}[{idx}]"), &item.value, allowed, findings);
     }
 }
 
-fn check_exact_map(
-    section: &str,
-    value: &YamlNode,
-    allowed: &[&str],
-    misplaced: impl Fn(&str) -> Option<String>,
-    findings: &mut Vec<Finding>,
-) {
-    let Some(entries) = value.as_map() else {
-        return;
-    };
-    for (k, _) in entries {
-        let key = k.value.as_str();
-        if allowed.contains(&key) {
-            continue;
+fn check_exact_map(section: &str, value: &YamlNode, allowed: &[&str], findings: &mut Vec<Finding>) {
+    for (k, _) in value.as_map().unwrap_or_default() {
+        if !allowed.contains(&k.value.as_str()) {
+            findings.push(unknown_key(section, k, allowed));
         }
-        let path = format!("{section}.{key}");
-        let loc = span_location(k);
-        if let Some(target) = misplaced(key) {
-            findings.push(Finding {
-                code: "config.misplaced-option".to_owned(),
-                severity: Severity::Warning,
-                path,
-                location: loc,
-                message: format!("option `{key}` is misplaced under `{section}`"),
-                explanation: format!(
-                    "`{key}` belongs at `{target}` rather than under `{section}`."
-                ),
-                related: Vec::new(),
-            });
-            continue;
-        }
-        emit_unknown_key(&path, section, key, allowed, loc, findings);
     }
 }
 
-fn check_ci_map(
-    section: &str,
-    value: &YamlNode,
-    allowed: &[&str],
-    misplaced: impl Fn(&str) -> Option<String>,
-    findings: &mut Vec<Finding>,
-) {
-    let Some(entries) = value.as_map() else {
-        return;
-    };
-    for (k, _) in entries {
-        let key = k.value.as_str();
-        let lower = key.to_ascii_lowercase();
-        if allowed.contains(&lower.as_str()) {
-            continue;
-        }
-        let path = format!("{section}.{key}");
-        let loc = span_location(k);
-        if let Some(target) = misplaced(&lower) {
-            findings.push(Finding {
-                code: "config.misplaced-option".to_owned(),
-                severity: Severity::Warning,
-                path,
-                location: loc,
-                message: format!("option `{key}` is misplaced under `{section}`"),
-                explanation: format!(
-                    "`{key}` belongs at `{target}` rather than under `{section}`."
-                ),
-                related: Vec::new(),
-            });
-            continue;
-        }
-        emit_unknown_key(&path, section, key, allowed, loc, findings);
+fn misplaced_key(section: &str, k: &Spanned<YamlKey>, explanation: impl Into<String>) -> Finding {
+    let key = k.value.as_str();
+    Finding {
+        code: "config.misplaced-option".to_owned(),
+        severity: Severity::Warning,
+        path: format!("{section}.{key}"),
+        location: span_location(k),
+        message: format!("option `{key}` is misplaced under `{section}`"),
+        explanation: explanation.into(),
+        related: Vec::new(),
     }
 }
 
-fn emit_unknown_key(
-    path: &str,
-    section: &str,
-    key: &str,
-    allowed: &[&str],
-    location: Option<super::SourceLocation>,
-    findings: &mut Vec<Finding>,
-) {
+fn unknown_key(section: &str, k: &Spanned<YamlKey>, allowed: &[&str]) -> Finding {
+    let key = k.value.as_str();
     let explanation = match suggest_key(key, allowed) {
         Some(best) => format!(
             "Option `{key}` is not recognized under `{section}` and is ignored. Did you mean `{best}`?"
         ),
         None => format!("Option `{key}` is not recognized under `{section}` and is ignored."),
     };
-    findings.push(Finding {
+    Finding {
         code: "config.unknown-option".to_owned(),
         severity: Severity::Warning,
-        path: path.to_owned(),
-        location,
+        path: format!("{section}.{key}"),
+        location: span_location(k),
         message: format!("unknown option `{key}` under `{section}`"),
         explanation,
         related: Vec::new(),
-    });
+    }
 }
 
 fn misplaced_root_target(key: &str) -> Option<&'static str> {

@@ -412,7 +412,14 @@ pub fn lint_bytes(bytes: &[u8], options: &LintOptions) -> LintReport {
     }
 
     // 6. Feature & platform capability mismatches.
-    capabilities::check_features_and_platform(&raw, root_ast, &options.build, &mut findings);
+    let listeners = raw.parse_listeners();
+    capabilities::check_features_and_platform(
+        &raw,
+        root_ast,
+        &options.build,
+        listeners.as_ref().ok(),
+        &mut findings,
+    );
 
     // 7. Ineffective DNS fallback options.
     capabilities::check_dns_fallback(&raw, root_ast, &mut findings);
@@ -428,7 +435,7 @@ pub fn lint_bytes(bytes: &[u8], options: &LintOptions) -> LintReport {
     capabilities::check_missing_data(&raw, root_ast, &options.home, &mut findings);
 
     // 11. Read-only semantic validation bridge.
-    capabilities::check_semantic_validation(&raw, root_ast, &options.home, options, &mut findings);
+    capabilities::check_semantic_validation(&raw, root_ast, listeners, options, &mut findings);
 
     build_report(options, findings, &redactor)
 }

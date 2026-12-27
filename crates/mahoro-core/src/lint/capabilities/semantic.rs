@@ -1,39 +1,54 @@
 //! Read-only semantic validation bridge matching the existing config pipeline.
 
 use std::collections::HashSet;
-use std::path::Path;
 
 use mahoro_common::constant::RuleType;
 use mahoro_common::structure::{DynValue, StructureDecoder};
 use mahoro_outbound::group::GroupPlan;
 use mahoro_rules::cidr::IpPrefix;
-use mahoro_rules::rule::parser::RuleFields;
+use mahoro_rules::rule::parser::{RuleFields, parse_rule_payload};
 
-use crate::config::{RawConfig, StringOrVec, check_dns_mode, parse_dns_hijack};
+use crate::config::{
+    ConfigError, ListenerConfig, RawConfig, StringOrVec, check_dns_mode, parse_dns_hijack,
+};
 
 use super::super::yaml_ast::{YamlNode, span_location};
-use super::super::{BuildCapabilities, Finding, LintOptions, Severity};
-use super::platform::rule_line_contains_uid;
+use super::super::{BuildCapabilities, Finding, LintOptions, Severity, SourceLocation};
+use super::platform::unsupported_platform;
+
+fn validation_error(
+    path: impl Into<String>,
+    location: Option<SourceLocation>,
+    message: String,
+    explanation: &str,
+) -> Finding {
+    Finding {
+        code: "config.validation-error".to_owned(),
+        severity: Severity::Error,
+        path: path.into(),
+        location,
+        message,
+        explanation: explanation.to_owned(),
+        related: Vec::new(),
+    }
+}
 
 /// Runs read-only semantic validation matching the existing config pipeline without
 /// duplicating already-emitted `feature.disabled` or `platform.unsupported` errors.
 pub(crate) fn check_semantic_validation(
     raw: &RawConfig,
     root_ast: Option<&YamlNode>,
-    home: &Path,
+    listeners: Result<ListenerConfig, ConfigError>,
     options: &LintOptions,
     findings: &mut Vec<Finding>,
 ) {
     for (path, message) in super::super::schema::invalid_limits(raw) {
-        findings.push(Finding {
-            code: "config.validation-error".to_owned(),
-            severity: Severity::Error,
-            path: path.to_owned(),
-            location: root_ast.and_then(|n| n.key_location(path)),
+        findings.push(validation_error(
+            path,
+            root_ast.and_then(|n| n.key_location(path)),
             message,
-            explanation: "Check the configured resource limits for this section.".to_owned(),
-            related: Vec::new(),
-        });
+            "Check the configured resource limits for this section.",
+        ));
     }
 
     // 1. Proxy group plan validation (checks missing proxies/providers, cycles, invalid options).
@@ -56,33 +71,26 @@ pub(crate) fn check_semantic_validation(
     for (idx, proxy) in raw.proxies.iter().enumerate() {
         let mut copy = proxy.clone();
         if let Err(err) = crate::config::validate_proxy_entry(&mut copy) {
-            findings.push(Finding {
-                code: "config.validation-error".to_owned(),
-                severity: Severity::Error,
-                path: format!("proxies[{idx}]"),
-                location: proxies_seq.and_then(|s| s.get(idx)).and_then(span_location),
-                message: format!("invalid proxy entry at `proxies[{idx}]`: {err}"),
-                explanation: "This proxy entry fails Mihomo/Mahoro proxy option validation."
-                    .to_owned(),
-                related: Vec::new(),
-            });
+            findings.push(validation_error(
+                format!("proxies[{idx}]"),
+                proxies_seq.and_then(|s| s.get(idx)).and_then(span_location),
+                format!("invalid proxy entry at `proxies[{idx}]`: {err}"),
+                "This proxy entry fails Mihomo/Mahoro proxy option validation.",
+            ));
         }
         if let Some(DynValue::String(name)) = copy.get("name")
             && !adapters.insert(name.clone())
         {
-            findings.push(Finding {
-                code: "config.validation-error".to_owned(),
-                severity: Severity::Error,
-                path: format!("proxies[{idx}].name"),
-                location: proxies_seq.and_then(|s| s.get(idx)).and_then(|p| {
+            findings.push(validation_error(
+                format!("proxies[{idx}].name"),
+                proxies_seq.and_then(|s| s.get(idx)).and_then(|p| {
                     p.value
                         .value_location_proxy("name")
                         .or_else(|| span_location(p))
                 }),
-                message: format!("duplicate proxy name `{name}`"),
-                explanation: "Every proxy and built-in adapter name must be unique.".to_owned(),
-                related: Vec::new(),
-            });
+                format!("duplicate proxy name `{name}`"),
+                "Every proxy and built-in adapter name must be unique.",
+            ));
         }
     }
 
@@ -93,16 +101,12 @@ pub(crate) fn check_semantic_validation(
     ) {
         // Avoid duplicating `config.unsupported-option` for `relay` / unknown group type.
         if !err.contains("unsupported type:") {
-            findings.push(Finding {
-                code: "config.validation-error".to_owned(),
-                severity: Severity::Error,
-                path: "proxy-groups".to_owned(),
-                location: root_ast.and_then(|n| n.key_location("proxy-groups")),
-                message: err,
-                explanation: "Fix the proxy-group definition or referenced proxy/provider names."
-                    .to_owned(),
-                related: Vec::new(),
-            });
+            findings.push(validation_error(
+                "proxy-groups",
+                root_ast.and_then(|n| n.key_location("proxy-groups")),
+                err,
+                "Fix the proxy-group definition or referenced proxy/provider names.",
+            ));
         }
     } else {
         for group in &raw.proxy_groups {
@@ -114,58 +118,49 @@ pub(crate) fn check_semantic_validation(
 
     // 2. Proxy & rule provider schema/type validation.
     if let Err(err) = crate::config::validate_provider_options(raw) {
-        findings.push(Finding {
-            code: "config.validation-error".to_owned(),
-            severity: Severity::Error,
-            path: "proxy-providers".to_owned(),
-            location: root_ast
+        findings.push(validation_error(
+            "proxy-providers",
+            root_ast
                 .and_then(|n| n.key_location("proxy-providers"))
                 .or_else(|| root_ast.and_then(|n| n.key_location("rule-providers"))),
-            message: err.to_string(),
-            explanation: "Provider options failed validation.".to_owned(),
-            related: Vec::new(),
-        });
+            err.to_string(),
+            "Provider options failed validation.",
+        ));
     }
 
     // 3. Listeners & tunnels validation.
-    match raw.parse_listeners() {
+    match listeners {
         Ok(listeners) => {
             let tunnels_seq = root_ast
                 .and_then(|n| n.get("tunnels"))
                 .and_then(|(_, v)| v.value.as_seq());
             for (idx, tunnel) in listeners.tunnels.iter().enumerate() {
                 if !tunnel.proxy.is_empty() && !adapters.contains(&tunnel.proxy) {
-                    findings.push(Finding {
-                        code: "config.validation-error".to_owned(),
-                        severity: Severity::Error,
-                        path: format!("tunnels[{idx}]"),
-                        location: tunnels_seq.and_then(|s| s.get(idx)).and_then(span_location),
-                        message: format!("tunnel proxy `{}` not found", tunnel.proxy),
-                        explanation: "Define the referenced proxy or proxy group, or use a built-in target such as `DIRECT`.".to_owned(),
-                        related: Vec::new(),
-                    });
+                    findings.push(validation_error(
+                        format!("tunnels[{idx}]"),
+                        tunnels_seq.and_then(|s| s.get(idx)).and_then(span_location),
+                        format!("tunnel proxy `{}` not found", tunnel.proxy),
+                        "Define the referenced proxy or proxy group, or use a built-in target such as `DIRECT`.",
+                    ));
                 }
             }
         }
         Err(err) => {
-            findings.push(Finding {
-                code: "config.validation-error".to_owned(),
-                severity: Severity::Error,
-                path: "listeners".to_owned(),
-                location: root_ast
+            findings.push(validation_error(
+                "listeners",
+                root_ast
                     .and_then(|n| n.key_location("listeners"))
                     .or_else(|| root_ast.and_then(|n| n.key_location("tunnels"))),
-                message: err.to_string(),
-                explanation: "Listener or tunnel configuration failed validation.".to_owned(),
-                related: Vec::new(),
-            });
+                err.to_string(),
+                "Listener or tunnel configuration failed validation.",
+            ));
         }
     }
 
     // 4. Individual rule syntax / target / provider reference checks (skipping UID when platform mismatch was already emitted).
     validate_rule_list_semantics(
         &raw.rules,
-        "rules",
+        None,
         root_ast
             .and_then(|n| n.get("rules"))
             .and_then(|(_, v)| v.value.as_seq()),
@@ -183,7 +178,7 @@ pub(crate) fn check_semantic_validation(
             .and_then(|(_, v)| v.value.as_seq());
         validate_rule_list_semantics(
             lines,
-            &format!("sub-rules[{name}]"),
+            Some(name),
             seq,
             raw,
             &adapters,
@@ -197,15 +192,12 @@ pub(crate) fn check_semantic_validation(
     if let Err(err) = raw.dns.validate_nameservers()
         && !(!options.build.proto_tailscale && err.contains("Tailscale nameserver is unavailable"))
     {
-        findings.push(Finding {
-            code: "config.validation-error".to_owned(),
-            severity: Severity::Error,
-            path: "dns".to_owned(),
-            location: root_ast.and_then(|n| n.key_location("dns")),
-            message: err,
-            explanation: "DNS upstream or FakeIP prefix configuration is invalid.".to_owned(),
-            related: Vec::new(),
-        });
+        findings.push(validation_error(
+            "dns",
+            root_ast.and_then(|n| n.key_location("dns")),
+            err,
+            "DNS upstream or FakeIP prefix configuration is invalid.",
+        ));
     }
     if !raw.dns.fallback.is_empty() {
         for (idx, cidr) in raw.dns.fallback_filter.ipcidr.iter().enumerate() {
@@ -214,15 +206,12 @@ pub(crate) fn check_semantic_validation(
                     .and_then(|d| d.get("fallback-filter"))
                     .and_then(|(_, f)| f.value.get("ipcidr"))
                     .and_then(|(_, v)| v.value.seq_item_location(idx));
-                findings.push(Finding {
-                    code: "config.validation-error".to_owned(),
-                    severity: Severity::Error,
-                    path: format!("dns.fallback-filter.ipcidr[{idx}]"),
-                    location: loc,
-                    message: format!("invalid CIDR `{cidr}` in `dns.fallback-filter.ipcidr`"),
-                    explanation: "Each entry in `dns.fallback-filter.ipcidr` must be a valid IPv4 or IPv6 CIDR prefix.".to_owned(),
-                    related: Vec::new(),
-                });
+                findings.push(validation_error(
+                    format!("dns.fallback-filter.ipcidr[{idx}]"),
+                    loc,
+                    format!("invalid CIDR `{cidr}` in `dns.fallback-filter.ipcidr`"),
+                    "Each entry in `dns.fallback-filter.ipcidr` must be a valid IPv4 or IPv6 CIDR prefix.",
+                ));
             }
         }
     }
@@ -238,17 +227,14 @@ pub(crate) fn check_semantic_validation(
                 let loc = dns_ast
                     .and_then(|d| d.get(field))
                     .and_then(|(_, v)| v.value.value_location(key));
-                findings.push(Finding {
-                    code: "config.validation-error".to_owned(),
-                    severity: Severity::Error,
-                    path: format!("dns.{field}.{key}"),
-                    location: loc,
-                    message: format!(
+                findings.push(validation_error(
+                    format!("dns.{field}.{key}"),
+                    loc,
+                    format!(
                         "invalid value for `dns.{field}.{key}`: must be string or array"
                     ),
-                    explanation: "DNS policy entries map a domain/geosite/rule-set selector to a nameserver string or list of strings.".to_owned(),
-                    related: Vec::new(),
-                });
+                    "DNS policy entries map a domain/geosite/rule-set selector to a nameserver string or list of strings.",
+                ));
             }
         }
     }
@@ -261,49 +247,37 @@ pub(crate) fn check_semantic_validation(
                 .iter()
                 .any(|f| f.path == "tun.dns-mode" && f.code == "config.unsupported-option")
             {
-                findings.push(Finding {
-                    code: "config.validation-error".to_owned(),
-                    severity: Severity::Error,
-                    path: "tun.dns-mode".to_owned(),
-                    location: root_ast
+                findings.push(validation_error(
+                    "tun.dns-mode",
+                    root_ast
                         .and_then(|n| n.get("tun"))
                         .and_then(|(_, v)| v.value.value_location("dns-mode")),
-                    message: err,
-                    explanation: "Fix `tun.dns-mode` to `disabled`, `native`, or `hijack`."
-                        .to_owned(),
-                    related: Vec::new(),
-                });
+                    err,
+                    "Fix `tun.dns-mode` to `disabled`, `native`, or `hijack`.",
+                ));
             }
         }
         if let Err(err) = parse_dns_hijack(&raw.tun.dns_hijack) {
-            findings.push(Finding {
-                code: "config.validation-error".to_owned(),
-                severity: Severity::Error,
-                path: "tun.dns-hijack".to_owned(),
-                location: root_ast
+            findings.push(validation_error(
+                "tun.dns-hijack",
+                root_ast
                     .and_then(|n| n.get("tun"))
                     .and_then(|(_, v)| v.value.key_location("dns-hijack")),
-                message: err,
-                explanation:
-                    "Each `tun.dns-hijack` entry must be an `ip:port` or `any:port` endpoint."
-                        .to_owned(),
-                related: Vec::new(),
-            });
+                err,
+                "Each `tun.dns-hijack` entry must be an `ip:port` or `any:port` endpoint.",
+            ));
         }
     }
 
     // 7. Hosts validation.
     let mut host_warnings = Vec::new();
     if let Err(err) = raw.validate_hosts(|w| host_warnings.push(w)) {
-        findings.push(Finding {
-            code: "config.validation-error".to_owned(),
-            severity: Severity::Error,
-            path: "hosts".to_owned(),
-            location: root_ast.and_then(|n| n.key_location("hosts")),
-            message: err,
-            explanation: "Fix the invalid entry in `hosts`.".to_owned(),
-            related: Vec::new(),
-        });
+        findings.push(validation_error(
+            "hosts",
+            root_ast.and_then(|n| n.key_location("hosts")),
+            err,
+            "Fix the invalid entry in `hosts`.",
+        ));
     }
     for warning in host_warnings {
         findings.push(Finding {
@@ -319,28 +293,24 @@ pub(crate) fn check_semantic_validation(
 
     // 8. MITM & script validation when compiled in (purely read-only; never executes scripts).
     #[cfg(feature = "mitm")]
+    let home = &options.home;
+    #[cfg(feature = "mitm")]
     if options.build.mitm {
         if let Err(err) = crate::config::validate_mitm(&raw.mitm, Some(home)) {
-            findings.push(Finding {
-                code: "config.validation-error".to_owned(),
-                severity: Severity::Error,
-                path: "mitm".to_owned(),
-                location: root_ast.and_then(|n| n.key_location("mitm")),
-                message: err.to_string(),
-                explanation: "MITM configuration failed read-only validation.".to_owned(),
-                related: Vec::new(),
-            });
+            findings.push(validation_error(
+                "mitm",
+                root_ast.and_then(|n| n.key_location("mitm")),
+                err.to_string(),
+                "MITM configuration failed read-only validation.",
+            ));
         }
         if let Err(err) = crate::config::validate_http_engine(&raw.http_engine) {
-            findings.push(Finding {
-                code: "config.validation-error".to_owned(),
-                severity: Severity::Error,
-                path: "http-engine".to_owned(),
-                location: root_ast.and_then(|n| n.key_location("http-engine")),
-                message: err.to_string(),
-                explanation: "HTTP engine configuration failed validation.".to_owned(),
-                related: Vec::new(),
-            });
+            findings.push(validation_error(
+                "http-engine",
+                root_ast.and_then(|n| n.key_location("http-engine")),
+                err.to_string(),
+                "HTTP engine configuration failed validation.",
+            ));
         }
         if let Err(err) = crate::config::compile_mitm_rules(
             &raw.rewrite,
@@ -348,69 +318,53 @@ pub(crate) fn check_semantic_validation(
             crate::config::DEFAULT_HTTP_ENGINE_MAX_BODY_SIZE,
             Some(home),
         ) {
-            findings.push(Finding {
-                code: "config.validation-error".to_owned(),
-                severity: Severity::Error,
-                path: if !raw.rewrite.is_empty() {
+            findings.push(validation_error(
+                if !raw.rewrite.is_empty() {
                     "rewrite".to_owned()
                 } else {
                     "map-local".to_owned()
                 },
-                location: root_ast.and_then(|n| {
+                root_ast.and_then(|n| {
                     n.key_location("rewrite")
                         .or_else(|| n.key_location("map-local"))
                 }),
-                message: err.to_string(),
-                explanation: "Rewrite or map-local rule failed validation.".to_owned(),
-                related: Vec::new(),
-            });
+                err.to_string(),
+                "Rewrite or map-local rule failed validation.",
+            ));
         }
         if let Err(err) = crate::config::validate_capture(&raw.capture) {
-            findings.push(Finding {
-                code: "config.validation-error".to_owned(),
-                severity: Severity::Error,
-                path: "capture".to_owned(),
-                location: root_ast.and_then(|n| n.key_location("capture")),
-                message: err.to_string(),
-                explanation: "Capture configuration failed validation.".to_owned(),
-                related: Vec::new(),
-            });
+            findings.push(validation_error(
+                "capture",
+                root_ast.and_then(|n| n.key_location("capture")),
+                err.to_string(),
+                "Capture configuration failed validation.",
+            ));
         }
     }
     #[cfg(feature = "mitm-script")]
     if options.build.mitm_script {
         if let Err(err) = crate::config::validate_scripts(&raw.scripts, Some(home)) {
-            findings.push(Finding {
-                code: "config.validation-error".to_owned(),
-                severity: Severity::Error,
-                path: "scripts".to_owned(),
-                location: root_ast.and_then(|n| n.key_location("scripts")),
-                message: err.to_string(),
-                explanation:
-                    "Script rule failed read-only validation (no script code was executed)."
-                        .to_owned(),
-                related: Vec::new(),
-            });
+            findings.push(validation_error(
+                "scripts",
+                root_ast.and_then(|n| n.key_location("scripts")),
+                err.to_string(),
+                "Script rule failed read-only validation (no script code was executed).",
+            ));
         }
         if let Err(err) = crate::config::validate_modules(&raw.modules, Some(home)) {
-            findings.push(Finding {
-                code: "config.validation-error".to_owned(),
-                severity: Severity::Error,
-                path: "modules".to_owned(),
-                location: root_ast.and_then(|n| n.key_location("modules")),
-                message: err.to_string(),
-                explanation: "Module configuration failed read-only validation.".to_owned(),
-                related: Vec::new(),
-            });
+            findings.push(validation_error(
+                "modules",
+                root_ast.and_then(|n| n.key_location("modules")),
+                err.to_string(),
+                "Module configuration failed read-only validation.",
+            ));
         }
     }
-    #[cfg(not(feature = "mitm"))]
-    let _ = home;
 }
 
 fn validate_rule_list_semantics(
     lines: &[String],
-    prefix: &str,
+    sub_rule: Option<&str>,
     seq: Option<&[mahoro_common::yaml::Spanned<YamlNode>]>,
     raw: &RawConfig,
     adapters: &HashSet<String>,
@@ -418,80 +372,91 @@ fn validate_rule_list_semantics(
     findings: &mut Vec<Finding>,
 ) {
     for (idx, line) in lines.iter().enumerate() {
-        let loc = seq.and_then(|s| s.get(idx)).and_then(span_location);
-        let path = format!("{prefix}[{idx}]");
+        let location = || seq.and_then(|s| s.get(idx)).and_then(span_location);
+        let path = || match sub_rule {
+            Some(name) => format!("sub-rules[{name}][{idx}]"),
+            None => format!("rules[{idx}]"),
+        };
         let fields = RuleFields::parse(line, true);
+        // Report the platform mismatch even when the target is also invalid.
+        let unsupported_uid = !build.is_linux_or_android()
+            && match fields.kind() {
+                "UID" => true,
+                "AND" | "OR" | "NOT" | "SUB-RULE" => {
+                    let (_, payload, _, _) = parse_rule_payload(line, true);
+                    payload.to_ascii_uppercase().contains("(UID,")
+                }
+                _ => false,
+            };
+        if unsupported_uid {
+            let label = match sub_rule {
+                Some(name) => format!("sub-rule `{name}`"),
+                None => "rule".to_owned(),
+            };
+            findings.push(unsupported_platform(
+                Severity::Error,
+                path(),
+                location(),
+                format!("{label} #{} uses `UID`, which is not supported on `{}`", idx + 1, build.target_os),
+                "`UID` routing rules are only supported on Linux and Android and fail validation on other platforms.",
+            ));
+        }
         let target = fields.target();
         if target.is_empty() {
-            findings.push(Finding {
-                code: "config.validation-error".to_owned(),
-                severity: Severity::Error,
-                path,
-                location: loc,
-                message: format!("rule #{} has invalid format (missing target)", idx + 1),
-                explanation: "Each rule must specify a target adapter or sub-rule name.".to_owned(),
-                related: Vec::new(),
-            });
+            findings.push(validation_error(
+                path(),
+                location(),
+                format!("rule #{} has invalid format (missing target)", idx + 1),
+                "Each rule must specify a target adapter or sub-rule name.",
+            ));
             continue;
         }
         if fields.kind() == "SUB-RULE" {
             if !raw.sub_rules.contains_key(target) {
-                findings.push(Finding {
-                    code: "config.validation-error".to_owned(),
-                    severity: Severity::Error,
-                    path,
-                    location: loc,
-                    message: format!("rule #{} references unknown sub-rule `{target}`", idx + 1),
-                    explanation: "Define the target chain under `sub-rules`.".to_owned(),
-                    related: Vec::new(),
-                });
+                findings.push(validation_error(
+                    path(),
+                    location(),
+                    format!("rule #{} references unknown sub-rule `{target}`", idx + 1),
+                    "Define the target chain under `sub-rules`.",
+                ));
                 continue;
             }
         } else if !adapters.contains(target) {
-            findings.push(Finding {
-                code: "config.validation-error".to_owned(),
-                severity: Severity::Error,
-                path,
-                location: loc,
-                message: format!("rule #{} references unknown proxy `{target}`", idx + 1),
-                explanation: "Define the referenced proxy or proxy group, or use a built-in target such as `DIRECT` or `REJECT`.".to_owned(),
-                related: Vec::new(),
-            });
+            findings.push(validation_error(
+                path(),
+                location(),
+                format!("rule #{} references unknown proxy `{target}`", idx + 1),
+                "Define the referenced proxy or proxy group, or use a built-in target such as `DIRECT` or `REJECT`.",
+            ));
             continue;
         }
 
         // Skip compile error if UID platform mismatch was already reported.
-        if !build.is_linux_or_android() && rule_line_contains_uid(line) {
+        if unsupported_uid {
             continue;
         }
 
         match fields.compile(None) {
             Ok(rule) => {
                 if let Some(missing) = find_missing_rule_provider(&rule, raw) {
-                    findings.push(Finding {
-                        code: "config.validation-error".to_owned(),
-                        severity: Severity::Error,
-                        path,
-                        location: loc,
-                        message: format!(
+                    findings.push(validation_error(
+                        path(),
+                        location(),
+                        format!(
                             "rule #{} references undefined rule-set `{missing}`",
                             idx + 1
                         ),
-                        explanation: "Declare the rule provider under `rule-providers`.".to_owned(),
-                        related: Vec::new(),
-                    });
+                        "Declare the rule provider under `rule-providers`.",
+                    ));
                 }
             }
             Err(err) => {
-                findings.push(Finding {
-                    code: "config.validation-error".to_owned(),
-                    severity: Severity::Error,
-                    path,
-                    location: loc,
-                    message: format!("rule #{} is invalid: {err}", idx + 1),
-                    explanation: "Fix the rule type or payload syntax.".to_owned(),
-                    related: Vec::new(),
-                });
+                findings.push(validation_error(
+                    path(),
+                    location(),
+                    format!("rule #{} is invalid: {err}", idx + 1),
+                    "Fix the rule type or payload syntax.",
+                ));
             }
         }
     }

@@ -21,125 +21,73 @@ pub(crate) fn check_missing_data(
     home: &Path,
     findings: &mut Vec<Finding>,
 ) {
-    // 1. Proxy providers (`http` remote or missing local `file`).
-    let pp_ast = root_ast
-        .and_then(|n| n.get("proxy-providers"))
-        .and_then(|(_, v)| v.value.as_map());
-    for (name, def) in &raw.proxy_providers {
-        let decoder = StructureDecoder::new_weak(def);
-        let vehicle = decoder
-            .get_string_opt("type")
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let entry_ast = pp_ast
-            .and_then(|m| m.iter().find(|(k, _)| k.value.as_str() == name))
-            .map(|(k, v)| (span_location(k), &v.value));
-        if vehicle == "http" {
-            let safe_host = decoder
-                .get_string_opt("url")
-                .ok()
-                .flatten()
-                .map(|u| Redactor::sanitize_url(&u));
-            let host_note = safe_host
-                .as_deref()
-                .map(|s| format!(" (remote source `{s}`)"))
-                .unwrap_or_default();
-            findings.push(Finding {
-                code: "data.remote-provider-unverified".to_owned(),
-                severity: Severity::Info,
-                path: format!("proxy-providers.{name}"),
-                location: entry_ast.and_then(|(k, _)| k),
-                message: format!(
-                    "remote proxy-provider `{name}` is not fetched during offline lint"
-                ),
-                explanation: format!(
-                    "Linting never performs network requests{host_note}; proxies supplied by `{name}` are treated as unresolved rather than defective."
-                ),
-                related: Vec::new(),
-            });
-        } else if vehicle == "file"
-            && let Ok(Some(path_str)) = decoder.get_string_opt("path")
-            && !path_str.is_empty()
-            && let Ok(rf) = ResourceFile::new(home, Path::new(&path_str))
-            && !rf.path().exists()
-        {
-            findings.push(Finding {
-                code: "data.local-file-missing".to_owned(),
-                severity: Severity::Info,
-                path: format!("proxy-providers.{name}.path"),
-                location: entry_ast
-                    .and_then(|(k, v)| v.value_location_ci("path").or(k)),
-                message: format!(
-                    "local proxy-provider file for `{name}` was not found in the lint directory"
-                ),
-                explanation: "The file may be generated or mounted at deployment time; proxies from this provider are treated as unresolved rather than defective.".to_owned(),
-                related: Vec::new(),
-            });
+    for (section, kind, providers) in [
+        ("proxy-providers", "proxy-provider", &raw.proxy_providers),
+        ("rule-providers", "rule-provider", &raw.rule_providers),
+    ] {
+        let provider_ast = root_ast.and_then(|n| n.get(section)).map(|(_, v)| &v.value);
+        for (name, def) in providers {
+            let decoder = StructureDecoder::new_weak(def);
+            let Ok(Some(vehicle)) = decoder.get_string_opt("type") else {
+                continue;
+            };
+            let entry = || provider_ast.and_then(|map| map.get(name));
+            if vehicle.eq_ignore_ascii_case("http") {
+                let host_note = decoder
+                    .get_string_opt("url")
+                    .ok()
+                    .flatten()
+                    .map(|url| format!(" (remote source `{}`)", Redactor::sanitize_url(&url)))
+                    .unwrap_or_default();
+                let explanation = if section == "proxy-providers" {
+                    format!(
+                        "Linting never performs network requests{host_note}; proxies supplied by `{name}` are treated as unresolved rather than defective."
+                    )
+                } else {
+                    format!(
+                        "Linting never performs network requests{host_note}; `RULE-SET,{name}` rules are treated as unresolved and will not be flagged as unconditional blockers."
+                    )
+                };
+                findings.push(Finding {
+                    code: "data.remote-provider-unverified".to_owned(),
+                    severity: Severity::Info,
+                    path: format!("{section}.{name}"),
+                    location: entry().and_then(|(k, _)| span_location(k)),
+                    message: format!("remote {kind} `{name}` is not fetched during offline lint"),
+                    explanation,
+                    related: Vec::new(),
+                });
+            } else if vehicle.eq_ignore_ascii_case("file")
+                && let Ok(Some(path)) = decoder.get_string_opt("path")
+                && !path.is_empty()
+                && let Ok(file) = ResourceFile::new(home, Path::new(&path))
+                && !file.path().exists()
+            {
+                let explanation = if section == "proxy-providers" {
+                    "The file may be generated or mounted at deployment time; proxies from this provider are treated as unresolved rather than defective."
+                } else {
+                    "`RULE-SET` references to this provider are treated as unresolved rather than defective during offline lint."
+                };
+                findings.push(Finding {
+                    code: "data.local-file-missing".to_owned(),
+                    severity: Severity::Info,
+                    path: format!("{section}.{name}.path"),
+                    location: entry().and_then(|(k, v)| {
+                        v.value
+                            .value_location_ci("path")
+                            .or_else(|| span_location(k))
+                    }),
+                    message: format!(
+                        "local {kind} file for `{name}` was not found in the lint directory"
+                    ),
+                    explanation: explanation.to_owned(),
+                    related: Vec::new(),
+                });
+            }
         }
     }
 
-    // 2. Rule providers (`http` remote or missing local `file`).
-    let rp_ast = root_ast
-        .and_then(|n| n.get("rule-providers"))
-        .and_then(|(_, v)| v.value.as_map());
-    for (name, def) in &raw.rule_providers {
-        let decoder = StructureDecoder::new_weak(def);
-        let vehicle = decoder
-            .get_string_opt("type")
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let entry_ast = rp_ast
-            .and_then(|m| m.iter().find(|(k, _)| k.value.as_str() == name))
-            .map(|(k, v)| (span_location(k), &v.value));
-        if vehicle == "http" {
-            let safe_host = decoder
-                .get_string_opt("url")
-                .ok()
-                .flatten()
-                .map(|u| Redactor::sanitize_url(&u));
-            let host_note = safe_host
-                .as_deref()
-                .map(|s| format!(" (remote source `{s}`)"))
-                .unwrap_or_default();
-            findings.push(Finding {
-                code: "data.remote-provider-unverified".to_owned(),
-                severity: Severity::Info,
-                path: format!("rule-providers.{name}"),
-                location: entry_ast.and_then(|(k, _)| k),
-                message: format!(
-                    "remote rule-provider `{name}` is not fetched during offline lint"
-                ),
-                explanation: format!(
-                    "Linting never performs network requests{host_note}; `RULE-SET,{name}` rules are treated as unresolved and will not be flagged as unconditional blockers."
-                ),
-                related: Vec::new(),
-            });
-        } else if vehicle == "file"
-            && let Ok(Some(path_str)) = decoder.get_string_opt("path")
-            && !path_str.is_empty()
-            && let Ok(rf) = ResourceFile::new(home, Path::new(&path_str))
-            && !rf.path().exists()
-        {
-            findings.push(Finding {
-                code: "data.local-file-missing".to_owned(),
-                severity: Severity::Info,
-                path: format!("rule-providers.{name}.path"),
-                location: entry_ast
-                    .and_then(|(k, v)| v.value_location_ci("path").or(k)),
-                message: format!(
-                    "local rule-provider file for `{name}` was not found in the lint directory"
-                ),
-                explanation: "`RULE-SET` references to this provider are treated as unresolved rather than defective during offline lint.".to_owned(),
-                related: Vec::new(),
-            });
-        }
-    }
-
-    // 3. Remote modules (`modules[i].url`).
+    // Remote modules (`modules[i].url`).
     let modules_seq = root_ast
         .and_then(|n| n.get("modules"))
         .and_then(|(_, v)| v.value.as_seq());
@@ -165,7 +113,7 @@ pub(crate) fn check_missing_data(
         }
     }
 
-    // 4. Geodata files (GeoIP / GeoSite / MMDB / ASN) absent in `home`.
+    // Geodata files (GeoIP / GeoSite / MMDB / ASN) absent in `home`.
     let routing_geo = collect_routing_geodata(raw);
     for kind in dns_config::required_geodata(raw, &routing_geo) {
         let path = kind.path(home);
