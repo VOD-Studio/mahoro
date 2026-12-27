@@ -177,7 +177,22 @@ def summarize(row):
                 metrics[f"{phase}_{key}"] = total
                 if phase == "setup":
                     metrics[f"setup_{key}_per_flow"] = total / x[-1]
-    metrics["peak_rss_bytes"] = row["recovered"]["peak_rss_bytes"]
+    # Linux's approximate VmHWM can lag a smaps_rollup sample, even after
+    # recovery. Never publish a peak lower than an observed resident set.
+    samples = [row["startup"], row["fixed"], *row["reloads"], row["first_drain"],
+               row["drained"], row["recovered"]]
+    for level in (*levels, row["churn"]):
+        samples.append(level["retained"])
+        if "before_poll" in level:
+            samples.append(level["before_poll"])
+    if cycles := row.get("soak"):
+        for cycle in cycles:
+            samples.extend((cycle["loaded"], cycle["recovered"]))
+        first, last = cycles[0]["recovered"], cycles[-1]["recovered"]
+        for key in ("rss_bytes", "anonymous_bytes", "live_usable_bytes", "live_blocks"):
+            if key in last:
+                metrics[f"soak_delta_{key}"] = last[key] - first[key]
+    metrics["peak_rss_bytes"] = max(max(s["rss_bytes"], s["peak_rss_bytes"]) for s in samples)
     return metrics
 
 
@@ -195,12 +210,6 @@ def soak(load, process, counter, args, row):
         load.verify_sockets(process)
         samples.append({"elapsed_s": time.monotonic() - start, "loaded": level["retained"],
                         "recovered": sample(process.pid, counter)})
-    metrics = row["metrics"]
-    last = samples[-1]["recovered"]
-    metrics["peak_rss_bytes"] = last["peak_rss_bytes"]
-    for key in ("rss_bytes", "anonymous_bytes", "live_usable_bytes", "live_blocks"):
-        if key in last:
-            metrics[f"soak_delta_{key}"] = last[key] - samples[0]["recovered"][key]
 
 
 def run(binary, library, args, row):
@@ -243,9 +252,9 @@ def run(binary, library, args, row):
         time.sleep(args.recovery_ms / 1000)
         row["remaining"] = load.verify_sockets(process)
         row["recovered"] = sample(process.pid, counter)
-        row["metrics"] = summarize(row)
         if args.soak_cycles:
             soak(load, process, counter, args, row)
+        row["metrics"] = summarize(row)
 
 
 def main():
