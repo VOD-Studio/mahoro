@@ -4,6 +4,7 @@
 
 pub mod anytls;
 mod brutal;
+mod connect;
 pub mod http;
 pub mod hysteria2;
 pub mod jls;
@@ -13,6 +14,7 @@ pub use listener::{ListenerHandle, spawn_connection};
 pub mod mieru;
 pub mod mixed;
 pub mod naive;
+mod quic;
 pub mod reality;
 pub mod realm;
 pub mod restls;

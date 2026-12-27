@@ -1,17 +1,16 @@
+use std::borrow::Cow;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use mahoro_common::metadata::{InboundType, Network};
+use mahoro_common::metadata::InboundType;
 use mahoro_core::tunnel::Tunnel;
-use mahoro_core::udp::UDP_QUEUE_CAPACITY;
 use mahoro_transport::sing_mux::MuxOptions;
 use mahoro_transport::socks5::SocksAddr;
-use mahoro_transport::tuic::server::{Request, ServerAssociation};
-use tokio::sync::mpsc;
+use mahoro_transport::tuic::server::Request;
 
-use crate::socks::socks_addr_to_metadata;
-use crate::trojan::{DatagramInput, relay_sing_tcp_with_routes, route_datagrams};
+use crate::quic::{local_addr, relay_udp};
+use crate::trojan::relay_sing_tcp_with_routes;
 use crate::{CurrentTunnel, ProxyConnection, ProxyRoute};
 
 pub async fn handle_request(
@@ -22,23 +21,16 @@ pub async fn handle_request(
     tunnel: Arc<Tunnel>,
     current_tunnel: CurrentTunnel,
 ) -> io::Result<()> {
-    let metadata = |target, peer, local, user: &str| {
-        let mut metadata = socks_addr_to_metadata(
-            target,
-            InboundType::Tuic,
-            peer,
-            local,
-            route.name,
-            user.to_owned(),
-        );
-        metadata.special_proxy = route.proxy.to_owned();
-        metadata.special_rules = route.rule.to_owned();
-        metadata
-    };
     match request {
         Request::Tcp(request) => {
-            let local = SocketAddr::new(request.local_ip.unwrap_or(local.ip()), local.port());
-            let metadata = metadata(&request.target, request.peer, local, &request.user);
+            let local = local_addr(local, request.local_ip);
+            let metadata = route.metadata(
+                &request.target,
+                InboundType::Tuic,
+                request.peer,
+                local,
+                request.user.to_string(),
+            );
             let connection = ProxyConnection::new(request.peer, local, None);
             let mut stream = request.accept().await?;
             relay_sing_tcp_with_routes(
@@ -52,43 +44,26 @@ pub async fn handle_request(
             .await
         }
         Request::Udp(request) => {
-            let local = SocketAddr::new(request.local_ip.unwrap_or(local.ip()), local.port());
-            let mut metadata = metadata(
+            let local = local_addr(local, request.local_ip);
+            let metadata = route.metadata(
                 &SocksAddr::from_socket_addr(local),
+                InboundType::Tuic,
                 request.peer,
                 local,
-                &request.user,
+                request.user.to_string(),
             );
-            metadata.network = Network::Udp;
-            metadata.raw_dst_addr = None;
             let association = &request.association;
-            let (replies, mut outgoing) =
-                mpsc::channel::<(SocketAddr, Vec<u8>)>(UDP_QUEUE_CAPACITY);
-            let send = async {
-                while let Some((source, payload)) = outgoing.recv().await {
+            relay_udp(
+                metadata,
+                || Cow::Borrowed(&tunnel),
+                || association.recv_from(),
+                |payload, source| async move {
                     association
                         .send_to(&payload, &SocksAddr::from_socket_addr(source))
-                        .await?;
-                }
-                Ok(())
-            };
-            tokio::select! {
-                result = send => result,
-                result = route_datagrams(Input(association), metadata, tunnel, replies) => result,
-            }
+                        .await
+                },
+            )
+            .await
         }
-    }
-}
-
-struct Input<'a>(&'a ServerAssociation);
-
-impl DatagramInput for Input<'_> {
-    fn can_reply(&self) -> bool {
-        true
-    }
-
-    async fn receive(&mut self) -> io::Result<(SocksAddr, Vec<u8>)> {
-        let (payload, target) = self.0.recv_from().await?;
-        Ok((target, payload))
     }
 }

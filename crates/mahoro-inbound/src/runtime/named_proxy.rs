@@ -1,11 +1,10 @@
+mod connect;
 pub(super) mod forwarding;
 mod hysteria2;
 mod kcptun;
-mod naive_quic;
 mod realm;
 mod shadowquic;
 mod tls;
-mod trusttunnel_quic;
 mod tuic;
 
 pub use tuic::GlobalTuic;
@@ -21,7 +20,6 @@ use crate::anytls::AnyTlsService;
 use crate::http::handle_http_route;
 use crate::mieru::{MieruService, ServerReplay};
 use crate::mixed::{handle_mixed_route, handle_mixed_tcp_route};
-use crate::naive;
 use crate::shadow_tls::{relay_shadow_tls_v1, relay_shadow_tls_v2, relay_shadow_tls_v3};
 use crate::shadowsocks::ShadowsocksService;
 use crate::snell::SnellService;
@@ -30,17 +28,18 @@ use crate::sudoku::{OwnedProxyRoute as SudokuOwnedRoute, SudokuService};
 use crate::trojan::{
     TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route_current,
 };
-use crate::trusttunnel;
 use crate::vless::VlessService;
 use crate::vmess::VmessService;
 use crate::{CurrentTunnel, PrefixedStream, ProxyConnection, ProxyHttpOptions, ProxyRoute};
 use axum_server::accept::Accept;
+use futures_util::FutureExt;
 use mahoro_common::constant::LogLevel;
 use mahoro_common::metadata::InboundType;
 use mahoro_core::config::{
     GlobalShadowsocksConfig, GlobalVmessConfig, NamedProxyConfig, NamedProxyProtocol,
     NamedShadowQuic, RawConfig, ShadowTls,
 };
+use mahoro_core::tunnel::Tunnel;
 use mahoro_net::auth::AuthStore;
 use mahoro_net::tcp_brutal::{self, BrutalSocket};
 use mahoro_tls::ca::ClientAuthMode;
@@ -48,8 +47,8 @@ use mahoro_transport::shadowquic::ServerOptions as ShadowQuicOptions;
 use mahoro_transport::sing_mux::MuxStream;
 use mahoro_transport::{mekya, mkcp};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, watch};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::{
@@ -72,8 +71,7 @@ struct ActiveProxyListener {
     auth: Authentication,
     realm: Option<realm::Service>,
     shadowquic: Option<ShadowQuicOptions>,
-    trusttunnel_quic: Option<Arc<trusttunnel_quic::Security>>,
-    naive_quic: Option<Arc<naive_quic::Security>>,
+    http3: Option<Arc<connect::Security>>,
 }
 
 struct ListenerTask {
@@ -346,8 +344,7 @@ enum Authentication {
     Snell(Arc<SnellService>),
     Mieru(Arc<MieruService>),
     Sudoku(Arc<SudokuService>),
-    TrustTunnel(Arc<AuthStore>),
-    Naive(Arc<AuthStore>),
+    Connect(Arc<AuthStore>),
 }
 
 impl Authentication {
@@ -387,23 +384,25 @@ impl Authentication {
                 config.mux,
                 current_tunnel(),
             )?)))
-        } else if config.protocol == NamedProxyProtocol::TrustTunnel {
-            Ok(Self::TrustTunnel(Arc::new(AuthStore::from_credentials(
-                config.users.iter().flatten().cloned(),
-            ))))
-        } else if config.protocol == NamedProxyProtocol::Naive {
+        } else if matches!(
+            config.protocol,
+            NamedProxyProtocol::TrustTunnel | NamedProxyProtocol::Naive
+        ) {
             let users = config.users.as_deref().unwrap_or_default();
-            if users.is_empty() {
-                return Err("naive: at least one user is required".to_owned());
-            }
-            for (username, _) in users {
-                if username.is_empty() || username.contains(':') {
-                    return Err(
-                        "naive: username must be nonempty and cannot contain a colon".to_owned(),
-                    );
+            if config.protocol == NamedProxyProtocol::Naive {
+                if users.is_empty() {
+                    return Err("naive: at least one user is required".to_owned());
+                }
+                for (username, _) in users {
+                    if username.is_empty() || username.contains(':') {
+                        return Err(
+                            "naive: username must be nonempty and cannot contain a colon"
+                                .to_owned(),
+                        );
+                    }
                 }
             }
-            Ok(Self::Naive(Arc::new(AuthStore::from_credentials(
+            Ok(Self::Connect(Arc::new(AuthStore::from_credentials(
                 users.iter().cloned(),
             ))))
         } else if matches!(config.protocol, NamedProxyProtocol::AnyTls { .. }) {
@@ -451,6 +450,92 @@ impl Authentication {
 }
 
 impl ActiveProxyListener {
+    fn prepare(
+        config: NamedProxyConfig,
+        shadowquic: Option<ShadowQuicOptions>,
+        udp_sessions: &SocksUdpSessions,
+        mieru_replay: &ServerReplay,
+        live: &Live,
+        home: &Path,
+    ) -> Result<Self, String> {
+        let auth = Authentication::from_config(&config, udp_sessions, mieru_replay, live)?;
+        let tls = load_tls(home, &config)?;
+        let http3 = connect::Security::load(home, &config)?;
+        let realm = config.realm.clone().map(realm::Service::new).transpose()?;
+        Ok(Self {
+            config: Arc::new(config),
+            tasks: HashMap::new(),
+            tls,
+            auth,
+            realm,
+            shadowquic,
+            http3,
+        })
+    }
+
+    fn spawn_udp(
+        &self,
+        socket: UdpSocket,
+        live: Live,
+        home: &Path,
+        roots: &[String],
+        udp_sessions: &SocksUdpSessions,
+    ) -> Result<ListenerTask, String> {
+        let config = self.config.clone();
+        let result = if let Some(server) = &self.shadowquic {
+            shadowquic::spawn(socket, server, config, live)
+        } else if config.hysteria2.is_some() {
+            hysteria2::spawn(socket, config, live, home, roots)
+        } else if config.tuic.is_some() {
+            tuic::spawn(socket, config, live, home)
+        } else if let (Some(security), Authentication::Connect(users)) = (&self.http3, &self.auth) {
+            connect::spawn(socket, config, users.clone(), live, security.clone())
+        } else if let (Some(kcp), Authentication::Shadowsocks(service, _)) = (
+            config.shadowsocks.as_ref().and_then(|s| s.kcptun.as_ref()),
+            &self.auth,
+        ) {
+            kcptun::spawn(socket, kcp.server_options()?, service.clone(), config, live)
+        } else {
+            let auth = self.auth.clone();
+            let udp_sessions = udp_sessions.clone();
+            let task = crate::listener::start_service(async move {
+                let route = route(&config);
+                let tunnel = || live().tunnel;
+                let result = match auth {
+                    Authentication::Shadowsocks(service, sessions) => {
+                        service.serve_udp(socket, route, sessions, tunnel).await
+                    }
+                    Authentication::Global if crate::listener::managed() => {
+                        udp_sessions
+                            .serve_routed(
+                                socket,
+                                |peer| {
+                                    let current = live();
+                                    current
+                                        .access
+                                        .accepts(peer.ip())
+                                        .then(|| (route.name.to_owned(), current.tunnel))
+                                },
+                                route.rule,
+                                route.proxy,
+                            )
+                            .await
+                    }
+                    _ => udp_sessions.serve_named(socket, route, tunnel).await,
+                };
+                if let Err(error) = result {
+                    daemon_error!("Listener {} receive err: {error}", route.name);
+                }
+            });
+            return Ok(ListenerTask { task, stop: None });
+        };
+        let (task, stop) = result.map_err(|error| error.to_string())?;
+        Ok(ListenerTask {
+            task,
+            stop: Some(stop),
+        })
+    }
+
     async fn close(mut self) {
         #[cfg(windows)]
         if let Ok(ip) = self.config.listener.listen.parse() {
@@ -461,17 +546,7 @@ impl ActiveProxyListener {
             }
         }
         // TrustTunnel and Naive close HTTP/3 after the TCP service has drained.
-        if self
-            .config
-            .trusttunnel
-            .as_ref()
-            .is_some_and(|options| options.transports() == (true, true))
-            || self
-                .config
-                .naive
-                .as_ref()
-                .is_some_and(|options| options.transports() == (true, true))
-        {
+        if self.http3.is_some() {
             let tcp = self
                 .tasks
                 .extract_if(|(_, transport), _| *transport == ListenerTransport::Tcp)
@@ -576,68 +651,20 @@ impl ProxyListeners {
                             continue;
                         }
                     };
-                    let auth = match Authentication::from_config(
-                        &config,
+                    match ActiveProxyListener::prepare(
+                        config,
+                        shadowquic,
                         udp_sessions,
                         &self.mieru_replay,
                         &live,
+                        home,
                     ) {
-                        Ok(auth) => auth,
+                        Ok(listener) => entry.insert(listener),
                         Err(error) => {
-                            report(&config.listener.name, &error)?;
+                            report(entry.key(), &error)?;
                             continue;
                         }
-                    };
-                    let tls = match load_tls(home, &config) {
-                        Ok(tls) => tls,
-                        Err(error) => {
-                            report(&config.listener.name, &error)?;
-                            continue;
-                        }
-                    };
-                    let trusttunnel_quic = match config
-                        .trusttunnel
-                        .as_ref()
-                        .filter(|options| options.transports().1)
-                        .map(|_| trusttunnel_quic::Security::load(home, &config.tls))
-                        .transpose()
-                    {
-                        Ok(security) => security,
-                        Err(error) => {
-                            report(&config.listener.name, &error)?;
-                            continue;
-                        }
-                    };
-                    let naive_quic = match config
-                        .naive
-                        .as_ref()
-                        .filter(|options| options.transports().1)
-                        .map(|_| naive_quic::Security::load(home, &config.tls))
-                        .transpose()
-                    {
-                        Ok(security) => security,
-                        Err(error) => {
-                            report(&config.listener.name, &error)?;
-                            continue;
-                        }
-                    };
-                    let realm = match config.realm.clone().map(realm::Service::new).transpose() {
-                        Ok(realm) => realm,
-                        Err(error) => {
-                            report(&config.listener.name, &error)?;
-                            continue;
-                        }
-                    };
-                    entry.insert(ActiveProxyListener {
-                        config: Arc::new(config),
-                        tasks: HashMap::new(),
-                        tls,
-                        auth,
-                        realm,
-                        shadowquic,
-                        trusttunnel_quic,
-                        naive_quic,
-                    })
+                    }
                 }
             };
             active
@@ -645,73 +672,7 @@ impl ProxyListeners {
                 .retain(|_, listener| !listener.task.is_finished());
             let base = &active.config.listener;
             let auth = active.auth.clone();
-            let kcp = active
-                .config
-                .shadowsocks
-                .as_ref()
-                .and_then(|options| options.kcptun.as_ref());
-            let transports: &'static [ListenerTransport] = match active.config.protocol {
-                NamedProxyProtocol::Shadowsocks { .. } if kcp.is_some() => {
-                    &[ListenerTransport::Udp]
-                }
-                NamedProxyProtocol::Socks { udp: true }
-                | NamedProxyProtocol::Mixed { udp: true }
-                | NamedProxyProtocol::Shadowsocks { udp: true } => {
-                    &[ListenerTransport::Tcp, ListenerTransport::Udp]
-                }
-                NamedProxyProtocol::Vmess if active.config.mkcp.is_some() => {
-                    &[ListenerTransport::Udp]
-                }
-                NamedProxyProtocol::Mieru
-                    if active
-                        .config
-                        .mieru
-                        .as_ref()
-                        .is_some_and(|options| options.packet_transport()) =>
-                {
-                    &[ListenerTransport::Udp]
-                }
-                NamedProxyProtocol::ShadowQuic
-                | NamedProxyProtocol::Hysteria2
-                | NamedProxyProtocol::Tuic => &[ListenerTransport::Udp],
-                NamedProxyProtocol::Sudoku => match active
-                    .config
-                    .sudoku
-                    .as_ref()
-                    .expect("Sudoku options")
-                    .transports()
-                {
-                    (true, true) => &[ListenerTransport::Tcp, ListenerTransport::Udp],
-                    (true, false) => &[ListenerTransport::Tcp],
-                    (false, true) => &[ListenerTransport::Udp],
-                    (false, false) => &[],
-                },
-                NamedProxyProtocol::TrustTunnel => match active
-                    .config
-                    .trusttunnel
-                    .as_ref()
-                    .expect("TrustTunnel options")
-                    .transports()
-                {
-                    (true, true) => &[ListenerTransport::Tcp, ListenerTransport::Udp],
-                    (true, false) => &[ListenerTransport::Tcp],
-                    (false, true) => &[ListenerTransport::Udp],
-                    (false, false) => &[],
-                },
-                NamedProxyProtocol::Naive => match active
-                    .config
-                    .naive
-                    .as_ref()
-                    .expect("Naive options")
-                    .transports()
-                {
-                    (true, true) => &[ListenerTransport::Tcp, ListenerTransport::Udp],
-                    (true, false) => &[ListenerTransport::Tcp],
-                    (false, true) => &[ListenerTransport::Udp],
-                    (false, false) => &[],
-                },
-                _ => &[ListenerTransport::Tcp],
-            };
+            let transports = transports(&active.config);
             let bindings = base.ports.iter().cloned().flatten().flat_map(|port| {
                 transports
                     .iter()
@@ -748,8 +709,7 @@ impl ProxyListeners {
                             || active.config.shadowquic.is_some()
                             || active.config.hysteria2.is_some()
                             || active.config.tuic.is_some()
-                            || active.config.trusttunnel.is_some()
-                            || active.config.naive.is_some()
+                            || matches!(auth, Authentication::Connect(_))
                             || active.realm.is_some()
                         {
                             bound.clear();
@@ -814,8 +774,7 @@ impl ProxyListeners {
                     (BoundListener::Tcp(listener), _, None) => {
                         let managed = active.config.tlsmirror.is_some()
                             || active.config.mieru.is_some()
-                            || active.config.trusttunnel.is_some()
-                            || active.config.naive.is_some()
+                            || matches!(auth, Authentication::Connect(_))
                             || active.config.sudoku.as_ref().is_some_and(|s| s.is_v2());
                         let closing = managed.then(|| {
                             let (close, closing) = oneshot::channel();
@@ -888,150 +847,23 @@ impl ProxyListeners {
                             }
                         })
                     }
-                    (BoundListener::Udp(socket), None, _) if active.shadowquic.is_some() => {
-                        let server = active.shadowquic.as_ref().expect("ShadowQUIC options");
-                        match shadowquic::spawn(socket, server, active.config.clone(), live.clone())
-                        {
-                            Ok((task, close)) => {
-                                stop = Some(close);
-                                task
-                            }
-                            Err(error) => {
-                                report(&base.name, &error)?;
-                                continue;
-                            }
-                        }
-                    }
-                    (BoundListener::Udp(socket), None, _) if active.config.hysteria2.is_some() => {
-                        match hysteria2::spawn(
+                    (BoundListener::Udp(socket), None, _) => {
+                        match active.spawn_udp(
                             socket,
-                            active.config.clone(),
                             live.clone(),
                             home,
                             &settings.tls.custom_certificates,
+                            udp_sessions,
                         ) {
-                            Ok((task, close)) => {
-                                stop = Some(close);
-                                task
+                            Ok(listener) => {
+                                stop = listener.stop;
+                                listener.task
                             }
                             Err(error) => {
                                 report(&base.name, &error)?;
                                 continue;
                             }
                         }
-                    }
-                    (BoundListener::Udp(socket), None, _) if active.config.tuic.is_some() => {
-                        match tuic::spawn(socket, active.config.clone(), live.clone(), home) {
-                            Ok((task, close)) => {
-                                stop = Some(close);
-                                task
-                            }
-                            Err(error) => {
-                                report(&base.name, &error)?;
-                                continue;
-                            }
-                        }
-                    }
-                    (BoundListener::Udp(socket), None, _)
-                        if let (Some(security), Authentication::TrustTunnel(users)) =
-                            (&active.trusttunnel_quic, &auth) =>
-                    {
-                        match trusttunnel_quic::spawn(
-                            socket,
-                            active.config.clone(),
-                            users.clone(),
-                            live.clone(),
-                            security.clone(),
-                        ) {
-                            Ok((task, close)) => {
-                                stop = Some(close);
-                                task
-                            }
-                            Err(error) => {
-                                report(&base.name, &error)?;
-                                continue;
-                            }
-                        }
-                    }
-                    (BoundListener::Udp(socket), None, _)
-                        if let (Some(security), Authentication::Naive(users)) =
-                            (&active.naive_quic, &auth) =>
-                    {
-                        match naive_quic::spawn(
-                            socket,
-                            active.config.clone(),
-                            users.clone(),
-                            live.clone(),
-                            security.clone(),
-                        ) {
-                            Ok((task, close)) => {
-                                stop = Some(close);
-                                task
-                            }
-                            Err(error) => {
-                                report(&base.name, &error)?;
-                                continue;
-                            }
-                        }
-                    }
-                    (BoundListener::Udp(socket), None, _)
-                        if let (Some(kcp), Authentication::Shadowsocks(service, _)) =
-                            (kcp, &auth) =>
-                    {
-                        let result = kcp.server_options().and_then(|options| {
-                            kcptun::spawn(
-                                socket,
-                                options,
-                                service.clone(),
-                                active.config.clone(),
-                                live.clone(),
-                            )
-                            .map_err(|error| error.to_string())
-                        });
-                        match result {
-                            Ok((task, close)) => {
-                                stop = Some(close);
-                                task
-                            }
-                            Err(error) => {
-                                report(&base.name, &error)?;
-                                continue;
-                            }
-                        }
-                    }
-                    (BoundListener::Udp(socket), None, _) => {
-                        let config = active.config.clone();
-                        let udp_sessions = udp_sessions.clone();
-                        let live = live.clone();
-                        let auth = auth.clone();
-                        crate::listener::start_service(async move {
-                            let route = route(&config);
-                            let tunnel = || live().tunnel;
-                            let result = match auth {
-                                Authentication::Shadowsocks(service, sessions) => {
-                                    service.serve_udp(socket, route, sessions, tunnel).await
-                                }
-                                Authentication::Global if crate::listener::managed() => {
-                                    udp_sessions
-                                        .serve_routed(
-                                            socket,
-                                            |peer| {
-                                                let current = live();
-                                                current.access.accepts(peer.ip()).then(|| {
-                                                    (route.name.to_owned(), current.tunnel)
-                                                })
-                                            },
-                                            route.rule,
-                                            route.proxy,
-                                        )
-                                        .await
-                                }
-                                _ => udp_sessions.serve_named(socket, route, tunnel).await,
-                            };
-                            if let Err(error) = result {
-                                daemon_error!("Listener {} receive err: {error}", route.name);
-                            }
-                        })
                     }
                 };
                 active
@@ -1102,6 +934,50 @@ impl Drop for ProxyListeners {
                 task.task.abort();
             }
         }
+    }
+}
+
+fn transports(config: &NamedProxyConfig) -> &'static [ListenerTransport] {
+    use ListenerTransport::{Tcp, Udp};
+    use NamedProxyProtocol::{
+        Hysteria2, Mieru, Mixed, Naive, ShadowQuic, Shadowsocks, Socks, Sudoku, TrustTunnel, Tuic,
+        Vmess,
+    };
+
+    let enabled = match config.protocol {
+        Shadowsocks { .. }
+            if config
+                .shadowsocks
+                .as_ref()
+                .is_some_and(|s| s.kcptun.is_some()) =>
+        {
+            (false, true)
+        }
+        Socks { udp } | Mixed { udp } | Shadowsocks { udp } => (true, udp),
+        Vmess if config.mkcp.is_some() => (false, true),
+        Mieru
+            if config
+                .mieru
+                .as_ref()
+                .is_some_and(|options| options.packet_transport()) =>
+        {
+            (false, true)
+        }
+        ShadowQuic | Hysteria2 | Tuic => (false, true),
+        Sudoku => config.sudoku.as_ref().expect("Sudoku options").transports(),
+        TrustTunnel => config
+            .trusttunnel
+            .as_ref()
+            .expect("TrustTunnel options")
+            .transports(),
+        Naive => config.naive.as_ref().expect("Naive options").transports(),
+        _ => (true, false),
+    };
+    match enabled {
+        (true, true) => &[Tcp, Udp],
+        (true, false) => &[Tcp],
+        (false, true) => &[Udp],
+        (false, false) => &[],
     }
 }
 
@@ -1316,10 +1192,7 @@ async fn serve(
             &tls,
             Some(tls::Acceptor::Jls(_) | tls::Acceptor::Restls(_) | tls::Acceptor::Reality(_))
         ) || matches!(&config.shadow_tls, Some(ShadowTls::V3(_)))
-            || matches!(
-                &auth,
-                Authentication::TrustTunnel(_) | Authentication::Naive(_)
-            ))
+            || matches!(&auth, Authentication::Connect(_)))
         .then(|| watch::channel(()))
         .unzip();
     let managed = stop.is_some();
@@ -1369,13 +1242,9 @@ async fn serve(
                             let current_tunnel = move || live().tunnel;
                             let _ = service.serve(stream, connection, current_tunnel).await;
                         }
-                        Authentication::TrustTunnel(users) => {
-                            let closing = listener_shutdown.expect("TrustTunnel shutdown");
-                            serve_trusttunnel(stream, connection, &config, users, live, tls, closing).await;
-                        }
-                        Authentication::Naive(users) => {
-                            let closing = listener_shutdown.expect("Naive shutdown");
-                            serve_naive(stream, connection, &config, users, live, tls, closing).await;
+                        Authentication::Connect(users) => {
+                            let closing = listener_shutdown.expect("CONNECT shutdown");
+                            connect::serve_tcp(stream, connection, &config, users, live, tls, closing).await;
                         }
                         _ if tls.is_none()
                             && config.shadow_tls.is_none()
@@ -1413,10 +1282,7 @@ async fn serve(
             _ = connections.join_next(), if !connections.is_empty() => {}
         }
     }
-    if matches!(
-        auth,
-        Authentication::TrustTunnel(_) | Authentication::Naive(_)
-    ) {
+    if matches!(auth, Authentication::Connect(_)) {
         drop(listener);
         drop(listener_lifetime);
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1427,79 +1293,39 @@ async fn serve(
     connections.shutdown().await;
 }
 
-async fn serve_trusttunnel(
-    stream: TcpStream,
-    connection: ProxyConnection,
-    config: &NamedProxyConfig,
-    users: Arc<AuthStore>,
+// TUIC and Hysteria 2 multiplex authenticated requests from many connections.
+async fn serve_requests<Server, Incoming, Request, Session, Relay>(
+    server: Server,
     live: Live,
-    tls: Option<tls::Acceptor>,
-    mut closing: watch::Receiver<()>,
-) {
-    use mahoro_transport::trusttunnel::server::serve_until;
-
-    let handler = trusttunnel::handler(
-        users,
-        move || connection.clone(),
-        route(config),
-        move || live().tunnel,
-    );
-    let shutdown = async move {
-        let _ = closing.changed().await;
-    };
-    match tls {
-        Some(tls::Acceptor::Rustls(tls_config)) => {
-            let acceptor = tokio_rustls::TlsAcceptor::from(tls_config.get_inner());
-            if let Ok(stream) = acceptor.accept(stream).await {
-                let _ = serve_until(stream, handler, shutdown).await;
+    mut closing: oneshot::Receiver<()>,
+    accept: impl AsyncFn(&Server) -> Option<Incoming>,
+    run: impl Fn(Incoming, mpsc::Sender<Request>) -> Session,
+    close: impl AsyncFnOnce(Server),
+    handle: impl Fn(Request, Arc<Tunnel>, CurrentTunnel) -> Relay,
+) where
+    Session: Future + Send + 'static,
+    Relay: Future + Send + 'static,
+{
+    let mut tasks = JoinSet::new();
+    let (sender, mut requests) = mpsc::channel(64);
+    let current_tunnel: CurrentTunnel = Arc::new(move || live().tunnel);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut closing => break,
+            _ = tasks.join_next(), if !tasks.is_empty() => {},
+            incoming = accept(&server) => {
+                let Some(incoming) = incoming else { break };
+                tasks.spawn(run(incoming, sender.clone()).map(drop));
+            }
+            Some(request) = requests.recv() => {
+                tasks.spawn(handle(request, current_tunnel(), current_tunnel.clone()).map(drop));
             }
         }
-        Some(tls::Acceptor::Ech(acceptor)) => {
-            if let Ok((stream, ())) = acceptor.accept(stream, ()).await {
-                let _ = serve_until(stream, handler, shutdown).await;
-            }
-        }
-        _ => unreachable!("the TrustTunnel listener requires TLS certificates"),
     }
-}
-
-async fn serve_naive(
-    stream: TcpStream,
-    connection: ProxyConnection,
-    config: &NamedProxyConfig,
-    users: Arc<AuthStore>,
-    live: Live,
-    tls: Option<tls::Acceptor>,
-    mut closing: watch::Receiver<()>,
-) {
-    use mahoro_transport::naive::server::serve_until;
-
-    let handler = naive::handler(
-        users,
-        move || connection.clone(),
-        route(config),
-        move || live().tunnel,
-    );
-    let shutdown = async move {
-        let _ = closing.changed().await;
-    };
-    match tls {
-        None => {
-            let _ = serve_until(stream, handler, shutdown).await;
-        }
-        Some(tls::Acceptor::Rustls(tls_config)) => {
-            let acceptor = tokio_rustls::TlsAcceptor::from(tls_config.get_inner());
-            if let Ok(stream) = acceptor.accept(stream).await {
-                let _ = serve_until(stream, handler, shutdown).await;
-            }
-        }
-        Some(tls::Acceptor::Ech(acceptor)) => {
-            if let Ok((stream, ())) = acceptor.accept(stream, ()).await {
-                let _ = serve_until(stream, handler, shutdown).await;
-            }
-        }
-        _ => unreachable!("unexpected TLS acceptor on Naive listener"),
-    }
+    // Keep the request queue alive until the server has released its socket.
+    close(server).await;
+    tasks.shutdown().await;
 }
 
 async fn serve_mkcp(
@@ -1938,12 +1764,7 @@ async fn handle_proxy(
         }
         Authentication::Sudoku(_) => unreachable!("the named listener handles Sudoku directly"),
         Authentication::Mieru(_) => unreachable!("the named listener handles Mieru directly"),
-        Authentication::TrustTunnel(_) => {
-            unreachable!("the named listener handles TrustTunnel directly")
-        }
-        Authentication::Naive(_) => {
-            unreachable!("the named listener handles Naive directly")
-        }
+        Authentication::Connect(_) => unreachable!("the named listener handles CONNECT directly"),
         Authentication::Trojan {
             users,
             current_tunnel,

@@ -67,7 +67,7 @@ async fn serve(
                             stream = session.accept_stream() => {
                                 let Ok((send, receive)) = stream else { break };
                                 let peer = session.peer_addr();
-                                let local = SocketAddr::new(session.local_ip().unwrap_or(local.ip()), local.port());
+                                let local = crate::quic::local_addr(local, session.local_ip());
                                 let config = config.clone();
                                 let current_tunnel = current_tunnel.clone();
                                 let session = session.clone();

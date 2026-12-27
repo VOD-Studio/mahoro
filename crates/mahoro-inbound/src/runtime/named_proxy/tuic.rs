@@ -3,54 +3,16 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::{CurrentTunnel, ProxyRoute};
 use mahoro_core::config::{NamedProxyConfig, RawTls, RawTuicServer, tuic_server_options};
-use mahoro_transport::sing_mux::MuxOptions;
-use mahoro_transport::tuic::server::{Server, ServerOptions};
+use mahoro_transport::tuic::server::{Incoming, Server, ServerOptions};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 use super::super::{BoundListener, ListenerTransport, bind_endpoint, share_udp_port};
-use super::{Live, tls};
+use super::{Live, route, serve_requests, tls};
 
 const GLOBAL_TUIC_NAME: &str = "DEFAULT-TUIC";
-
-#[derive(Clone)]
-struct RouteSpec {
-    name: String,
-    rule: String,
-    proxy: String,
-    mux: MuxOptions,
-}
-
-impl RouteSpec {
-    fn from_named(config: &NamedProxyConfig) -> Self {
-        Self {
-            name: config.listener.name.clone(),
-            rule: config.listener.rule.clone(),
-            proxy: config.listener.proxy.clone(),
-            mux: config.mux,
-        }
-    }
-
-    fn global() -> Self {
-        Self {
-            name: GLOBAL_TUIC_NAME.to_owned(),
-            rule: String::new(),
-            proxy: String::new(),
-            mux: MuxOptions::default(),
-        }
-    }
-
-    fn as_route(&self) -> ProxyRoute<'_> {
-        ProxyRoute {
-            name: &self.name,
-            rule: &self.rule,
-            proxy: &self.proxy,
-        }
-    }
-}
 
 fn server_alpn(configured: &[String]) -> std::borrow::Cow<'_, [String]> {
     if configured.is_empty() {
@@ -72,11 +34,10 @@ pub(super) fn spawn(
     let local = socket.local_addr()?;
     let server_options = options.server_options(config.users.as_deref());
     let server = Server::bind(socket, tls, server_options)?;
-    let route = RouteSpec::from_named(&config);
     let (stop, closing) = oneshot::channel();
     let task = crate::listener::start_service(async move {
         let _reload = reload;
-        serve(server, local, route, live, closing).await;
+        serve(server, local, Some(config), live, closing).await;
     });
     Ok((task, stop))
 }
@@ -172,7 +133,7 @@ impl GlobalTuic {
             let (stop, closing) = oneshot::channel();
             let task = crate::listener::start_service(async move {
                 let _reload = reload;
-                serve(server, local, RouteSpec::global(), live, closing).await;
+                serve(server, local, None, live, closing).await;
             });
             self.tasks.push((task, stop));
         }
@@ -205,41 +166,28 @@ impl Drop for GlobalTuic {
 async fn serve(
     server: Server,
     local: SocketAddr,
-    route: RouteSpec,
+    config: Option<Arc<NamedProxyConfig>>,
     live: Live,
-    mut closing: oneshot::Receiver<()>,
+    closing: oneshot::Receiver<()>,
 ) {
-    let mut tasks = JoinSet::new();
-    let (sender, mut requests) = mpsc::channel(64);
-    let current_tunnel: CurrentTunnel = Arc::new(move || live().tunnel);
-    loop {
-        tokio::select! {
-            biased;
-            _ = &mut closing => break,
-            _ = tasks.join_next(), if !tasks.is_empty() => {},
-            incoming = server.accept() => {
-                let Some(incoming) = incoming else { break };
-                let sender = sender.clone();
-                tasks.spawn(async move { incoming.run(sender).await; });
+    serve_requests(
+        server,
+        live,
+        closing,
+        Server::accept,
+        Incoming::run,
+        Server::close_and_release,
+        |request, tunnel, current_tunnel| {
+            let config = config.clone();
+            async move {
+                let (route, mux) = match &config {
+                    Some(config) => (route(config), config.mux),
+                    None => (GLOBAL_TUIC_NAME.into(), Default::default()),
+                };
+                crate::tuic::handle_request(request, local, route, mux, tunnel, current_tunnel)
+                    .await
             }
-            Some(request) = requests.recv() => {
-                let route = route.clone();
-                let tunnel = current_tunnel();
-                let current_tunnel = current_tunnel.clone();
-                tasks.spawn(async move {
-                    let _ = crate::tuic::handle_request(
-                        request,
-                        local,
-                        route.as_route(),
-                        route.mux,
-                        tunnel,
-                        current_tunnel,
-                    )
-                    .await;
-                });
-            }
-        }
-    }
-    server.close_and_release().await;
-    tasks.shutdown().await;
+        },
+    )
+    .await;
 }

@@ -140,6 +140,22 @@ pub(crate) fn socks_addr_to_metadata(
     }
 }
 
+impl ProxyRoute<'_> {
+    pub(crate) fn metadata(
+        self,
+        target: &SocksAddr,
+        inbound: InboundType,
+        peer: SocketAddr,
+        local: SocketAddr,
+        user: String,
+    ) -> Metadata {
+        let mut metadata = socks_addr_to_metadata(target, inbound, peer, local, self.name, user);
+        metadata.special_proxy = self.proxy.to_owned();
+        metadata.special_rules = self.rule.to_owned();
+        metadata
+    }
+}
+
 impl SocksUdpSessions {
     pub async fn serve(
         self,
