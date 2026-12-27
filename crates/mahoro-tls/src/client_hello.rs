@@ -6,20 +6,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustls_shaped as shaped_rustls;
-use shaped_rustls::client::danger::{
-    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-};
+use shaped_rustls::client::danger::{ServerCertVerified, ServerCertVerifier};
 use shaped_rustls::client::{
     ClientHelloContext, ClientHelloCustomizer, ClientHelloPlan, EchConfig, EchMode,
     FinalizesClientHello, Resumption,
 };
+use shaped_rustls::crypto::CryptoProvider;
 use shaped_rustls::crypto::tls12::LegacyClientConfig;
-use shaped_rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use shaped_rustls::pki_types::{CertificateDer, EchConfigListBytes, ServerName, UnixTime};
 use shaped_rustls::sign::SingleCertAndKey;
-use shaped_rustls::{
-    ClientConfig, ClientConnection, DigitallySignedStruct, Error, SignatureScheme,
-};
+use shaped_rustls::{ClientConfig, ClientConnection, Error};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::ca::{CaError, build_root_store, default_crypto_provider, parse_pem_keypair};
@@ -92,39 +88,7 @@ impl ServerCertVerifier for CertificatePolicy {
             .map_err(|error| Error::General(error.to_string()))
     }
 
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls12_signature(
-            message,
-            cert,
-            signature,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls13_signature(
-            message,
-            cert,
-            signature,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
+    provider_signatures!(shaped_rustls);
 }
 
 /// Builds a shaped TLS client with the same certificate policy as the standard client.

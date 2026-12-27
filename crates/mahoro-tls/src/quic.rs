@@ -3,19 +3,16 @@
 use std::sync::{Arc, RwLock};
 
 pub use rustls_jls::ServerConfig as QuicTlsServerConfig;
-use rustls_jls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls_jls::client::danger::{ServerCertVerified, ServerCertVerifier};
 use rustls_jls::client::{EchConfig, EchMode};
-use rustls_jls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls_jls::crypto::CryptoProvider;
 use rustls_jls::pki_types::{
     CertificateDer, EchConfigListBytes, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime,
 };
 use rustls_jls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls_jls::server::{ClientHello, ResolvesServerCert};
 use rustls_jls::sign::{CertifiedKey, SingleCertAndKey};
-use rustls_jls::{
-    ClientConfig, DigitallySignedStruct, DistinguishedName, Error, NamedGroup, RootCertStore,
-    SignatureScheme,
-};
+use rustls_jls::{ClientConfig, DistinguishedName, Error, NamedGroup, RootCertStore};
 use subtle::ConstantTimeEq;
 
 use crate::ca::{
@@ -172,39 +169,7 @@ impl ClientCertVerifier for ClientVerifier {
             .map_err(|error| Error::General(error.to_string()))
     }
 
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls12_signature(
-            message,
-            cert,
-            signature,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls13_signature(
-            message,
-            cert,
-            signature,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
+    provider_signatures!(rustls_jls);
 }
 
 /// Builds QUIC TLS with the same certificate policies as the stream client.
@@ -292,39 +257,7 @@ impl ServerCertVerifier for QuicVerifier {
             .map_err(|error| Error::General(error.to_string()))
     }
 
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls12_signature(
-            message,
-            cert,
-            signature,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls13_signature(
-            message,
-            cert,
-            signature,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
+    provider_signatures!(rustls_jls);
 }
 
 /// Ed25519 PKCS#8 v1 prefix preceding a 32-byte raw seed (RFC 8410).
@@ -443,37 +376,5 @@ impl ServerCertVerifier for TsudokuVerifier {
         Ok(ServerCertVerified::assertion())
     }
 
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls12_signature(
-            message,
-            cert,
-            signature,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls13_signature(
-            message,
-            cert,
-            signature,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
+    provider_signatures!(rustls_jls);
 }

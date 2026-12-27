@@ -4,19 +4,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustls_jls::jls::JlsUser;
-use rustls_shaped::client::danger::{
-    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-};
+use rustls_shaped::client::danger::{ServerCertVerified, ServerCertVerifier};
 use rustls_shaped::client::{
     CapturesServerHello, ClientHelloContext, ClientHelloCustomizer, ClientHelloPlan,
     FinalizesClientHello, WebPkiServerVerifier,
 };
-use rustls_shaped::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls_shaped::crypto::CryptoProvider;
 use rustls_shaped::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls_shaped::{
-    CertificateError, ClientConnection, DigitallySignedStruct, Error, ProtocolVersion,
-    RootCertStore, SignatureScheme,
-};
+use rustls_shaped::{CertificateError, ClientConnection, Error, ProtocolVersion, RootCertStore};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::client::TlsClientOptions;
@@ -247,39 +242,7 @@ impl ServerCertVerifier for Verifier {
         }
     }
 
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls12_signature(
-            message,
-            cert,
-            signature,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls13_signature(
-            message,
-            cert,
-            signature,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
+    provider_signatures!(rustls_shaped);
 }
 
 async fn http_fallback<IO: AsyncRead + AsyncWrite + Unpin + Send>(

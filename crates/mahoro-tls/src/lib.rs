@@ -1,6 +1,46 @@
 //! TLS abstraction (`rustls` default + optional `utls-boring`), custom CA & certificate
 //! fingerprint pinning, and ECHConfigList parser.
 
+// Each rustls backend has distinct verifier traits and signature types. Keep
+// certificate policy in the verifier and use its provider for both TLS versions.
+macro_rules! provider_signatures {
+    ($tls:ident) => {
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &$tls::pki_types::CertificateDer<'_>,
+            signature: &$tls::DigitallySignedStruct,
+        ) -> Result<$tls::client::danger::HandshakeSignatureValid, $tls::Error> {
+            $tls::crypto::verify_tls12_signature(
+                message,
+                cert,
+                signature,
+                &self.provider.signature_verification_algorithms,
+            )
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &$tls::pki_types::CertificateDer<'_>,
+            signature: &$tls::DigitallySignedStruct,
+        ) -> Result<$tls::client::danger::HandshakeSignatureValid, $tls::Error> {
+            $tls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                signature,
+                &self.provider.signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<$tls::SignatureScheme> {
+            self.provider
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    };
+}
+
 pub mod ca;
 pub mod client;
 mod client_hello;

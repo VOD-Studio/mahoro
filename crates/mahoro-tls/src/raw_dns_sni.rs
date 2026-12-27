@@ -3,20 +3,17 @@
 use std::io;
 use std::sync::Arc;
 
-use rustls_shaped::client::danger::{
-    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-};
+use rustls_shaped::client::danger::{ServerCertVerified, ServerCertVerifier};
 use rustls_shaped::client::{
     ClientHelloContext, ClientHelloCustomizer, ClientHelloExactExtension,
     ClientHelloExactExtensions, ClientHelloPlan, Resumption,
     verify_server_cert_signed_by_trust_anchor_with_go_dns_constraints,
 };
-use rustls_shaped::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls_shaped::crypto::CryptoProvider;
 use rustls_shaped::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls_shaped::server::ParsedCertificate;
 use rustls_shaped::{
-    CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, Error, OtherError,
-    RootCertStore, SignatureScheme,
+    CertificateError, ClientConfig, ClientConnection, Error, OtherError, RootCertStore,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use x509_parser::extensions::GeneralName;
@@ -198,39 +195,7 @@ impl ServerCertVerifier for RawNameVerifier {
         Ok(ServerCertVerified::assertion())
     }
 
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls12_signature(
-            message,
-            cert,
-            signature,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls13_signature(
-            message,
-            cert,
-            signature,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
+    provider_signatures!(rustls_shaped);
 }
 
 #[cfg(test)]

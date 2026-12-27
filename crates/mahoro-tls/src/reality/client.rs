@@ -9,21 +9,17 @@ use std::time::{Duration, UNIX_EPOCH};
 use ml_kem::ml_kem_768::{Ciphertext, DecapsulationKey};
 use ml_kem::{Decapsulate, Kem, KeyExport, MlKem768};
 use rand::RngExt;
-use rustls_shaped::client::danger::{
-    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-};
+use rustls_shaped::client::danger::{ServerCertVerified, ServerCertVerifier};
 use rustls_shaped::client::{
     ClientHelloContext, ClientHelloCustomizer, ClientHelloPlan, FinalizesClientHello,
     StartsKeyExchange, WebPkiServerVerifier,
 };
-use rustls_shaped::crypto::{
-    ActiveKeyExchange, CryptoProvider, SharedSecret, verify_tls12_signature, verify_tls13_signature,
-};
+use rustls_shaped::crypto::{ActiveKeyExchange, CryptoProvider, SharedSecret};
 use rustls_shaped::ffdhe_groups::FfdheGroup;
 use rustls_shaped::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls_shaped::{
-    CertificateError, ClientConnection, DigitallySignedStruct, Error, NamedGroup, PeerMisbehaved,
-    ProtocolVersion, RootCertStore, SignatureScheme,
+    CertificateError, ClientConnection, Error, NamedGroup, PeerMisbehaved, ProtocolVersion,
+    RootCertStore,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
@@ -509,39 +505,7 @@ impl ServerCertVerifier for RealityVerifier {
             .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
     }
 
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls12_signature(
-            message,
-            cert,
-            signature,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls13_signature(
-            message,
-            cert,
-            signature,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
+    provider_signatures!(rustls_shaped);
 }
 
 /// Active-probe client fallback matching `component/tls/reality.go:realityClientFallback`.
