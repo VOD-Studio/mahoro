@@ -36,28 +36,14 @@ where
         tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
         return Ok(());
     }
-    let route = route.into();
-    let mut meta = socks_addr_to_metadata(
+    let meta = route.into().metadata(
         &target,
         InboundType::Socks5,
         peer_addr,
         local_addr,
-        route.name,
         user.unwrap_or_default(),
     );
-    meta.special_proxy = route.proxy.to_owned();
-    meta.special_rules = route.rule.to_owned();
-    let mut slot = Some(stream);
-    if let Some(tcp) = (&mut slot as &mut dyn std::any::Any)
-        .downcast_mut::<Option<TcpStream>>()
-        .and_then(Option::take)
-    {
-        tunnel.handle_tcp_stream(tcp, meta).await
-    } else {
-        tunnel
-            .handle_tcp(slot.expect("stream still present"), meta)
-            .await
-    }
+    relay_socks(stream, &tunnel, meta).await
 }
 
 /// Handles a single accepted SOCKS4 / SOCKS4a connection.
@@ -73,27 +59,32 @@ where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (target, user) = socks4::server_handshake(&mut stream, auth).await?;
-    let route = route.into();
-    let mut meta = socks_addr_to_metadata(
-        &target,
-        InboundType::Socks4,
-        peer_addr,
-        local_addr,
-        route.name,
-        user,
-    );
-    meta.special_proxy = route.proxy.to_owned();
-    meta.special_rules = route.rule.to_owned();
+    let meta = route
+        .into()
+        .metadata(&target, InboundType::Socks4, peer_addr, local_addr, user);
+    relay_socks(stream, &tunnel, meta).await
+}
+
+// Select the relay before suspending so neither handshake keeps a second
+// routing record or an unused stream slot throughout the connection.
+fn relay_socks<IO>(
+    stream: IO,
+    tunnel: &Tunnel,
+    meta: Metadata,
+) -> impl Future<Output = io::Result<()>>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    use futures_util::future::Either;
+
     let mut slot = Some(stream);
     if let Some(tcp) = (&mut slot as &mut dyn std::any::Any)
         .downcast_mut::<Option<TcpStream>>()
         .and_then(Option::take)
     {
-        tunnel.handle_tcp_stream(tcp, meta).await
+        Either::Left(tunnel.handle_tcp_stream(tcp, meta))
     } else {
-        tunnel
-            .handle_tcp(slot.expect("stream still present"), meta)
-            .await
+        Either::Right(tunnel.handle_tcp(slot.expect("stream still present"), meta))
     }
 }
 

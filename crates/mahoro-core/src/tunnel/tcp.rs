@@ -136,35 +136,47 @@ impl AsyncWrite for InboundStream<'_> {
 impl Tunnel {
     /// Handles an accepted inbound TCP connection: optional SNI sniffing, rule matching,
     /// outbound dialing, live statistics registration, and cancellable bidirectional relay.
-    pub async fn handle_tcp<S>(&self, mut inbound: S, mut metadata: Metadata) -> io::Result<()>
+    pub fn handle_tcp<S>(
+        &self,
+        mut inbound: S,
+        mut metadata: Metadata,
+    ) -> impl Future<Output = io::Result<()>> + Send
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        self.forward_inbound(
-            metadata.inbound_type,
-            self.trace_flow(
-                "tcp",
-                self.handle_tcp_inner(InboundStream::Dyn(&mut inbound), &mut metadata),
-            ),
-        )
-        .await
+        let kind = metadata.inbound_type;
+        // The async block borrows the captured metadata in place. Admission
+        // and trace selection still happen on the first poll, not at creation.
+        async move {
+            self.forward_inbound(
+                kind,
+                self.trace_flow(
+                    "tcp",
+                    self.handle_tcp_inner(InboundStream::Dyn(&mut inbound), &mut metadata),
+                ),
+            )
+            .await
+        }
     }
 
     /// Handles an accepted raw [`TcpStream`], enabling zero-copy kernel `splice(2)` when
     /// relaying to a direct TCP outbound on Linux/Android.
-    pub async fn handle_tcp_stream(
+    pub fn handle_tcp_stream(
         &self,
         inbound: TcpStream,
         mut metadata: Metadata,
-    ) -> io::Result<()> {
-        self.forward_inbound(
-            metadata.inbound_type,
-            self.trace_flow(
-                "tcp",
-                self.handle_tcp_inner(InboundStream::Tcp(inbound), &mut metadata),
-            ),
-        )
-        .await
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        let kind = metadata.inbound_type;
+        async move {
+            self.forward_inbound(
+                kind,
+                self.trace_flow(
+                    "tcp",
+                    self.handle_tcp_inner(InboundStream::Tcp(inbound), &mut metadata),
+                ),
+            )
+            .await
+        }
     }
 
     async fn handle_tcp_inner(
@@ -315,7 +327,7 @@ impl Tunnel {
                 }
             };
             let ctx = self.dial_context();
-            let hosts_target = self.hosts_dial_target(metadata);
+            let hosts_target = self.hosts_dial_target(metadata).map(Box::new);
             let mut initial_upload = 0;
             let mut retry = DialRetry::new();
             let mut attempt_num = 0u32;
@@ -325,7 +337,7 @@ impl Tunnel {
                 let establish = async {
                     let connect = matched
                         .adapter
-                        .dial_tracked(hosts_target.as_ref().unwrap_or(metadata), &ctx);
+                        .dial_tracked(hosts_target.as_deref().unwrap_or(metadata), &ctx);
                     let mut dial = prefetch_during(&mut read, &mut prefix, connect).await?;
                     if dial.stream.as_ref().needs_handshake() {
                         let payload = match prefix.as_deref() {
@@ -469,7 +481,7 @@ impl Tunnel {
             let result = mahoro_net::splice::splice_bidirectional_with_download_prelude(
                 in_tcp,
                 out_tcp,
-                &relay_prefix,
+                relay_prefix,
                 // Keep one prelude buffer across the splice select/join layers.
                 std::pin::pin!(async {
                     if strip_header {

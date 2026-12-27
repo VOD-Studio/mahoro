@@ -166,16 +166,17 @@ fn shutdown_write(stream: &TcpStream) {
 async fn splice_one_way<F>(
     src: &TcpStream,
     dst: &TcpStream,
-    prefix: &[u8],
+    prefix: impl AsRef<[u8]>,
     download: bool,
     mut on_bytes: F,
 ) -> io::Result<()>
 where
     F: FnMut(usize),
 {
+    let bytes = prefix.as_ref();
     let mut written = 0usize;
-    while written < prefix.len() {
-        match dst.try_write(&prefix[written..]) {
+    while written < bytes.len() {
+        match dst.try_write(&bytes[written..]) {
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
@@ -192,6 +193,10 @@ where
             Err(e) => return Err(e),
         }
     }
+
+    // An owned sniff/prefetch buffer is no longer needed once its last
+    // byte has been accepted. Do not pin it until a long-lived stream ends.
+    drop(prefix);
 
     // Each socket has a single reader and a single writer. Use Tokio's
     // per-direction waker instead of queueing a new waiter on each stall.
@@ -321,7 +326,7 @@ where
 pub async fn splice_bidirectional_with_download_prelude<FU, FD, P>(
     a: &TcpStream,
     b: &TcpStream,
-    prefix: &[u8],
+    prefix: impl AsRef<[u8]>,
     download_prelude: P,
     on_upload: FU,
     on_download: FD,
@@ -332,14 +337,16 @@ where
     FD: FnMut(usize),
     P: std::future::Future<Output = io::Result<()>>,
 {
-    let up = splice_one_way(a, b, prefix, false, on_upload);
-    let down = async {
-        download_prelude.await?;
-        splice_one_way(b, a, &[], true, on_download).await
-    };
+    // Construct both directions inside the join, not in the captures of
+    // another async block that lives as long as the relay.
     tokio::select! {
         _ = cancel.notified() => Ok(()),
-        res = async { tokio::try_join!(up, down) } => res.map(|_| ()),
+        res = async {
+            tokio::try_join!(splice_one_way(a, b, prefix, false, on_upload), async {
+                download_prelude.await?;
+                splice_one_way(b, a, [], true, on_download).await
+            })
+        } => res.map(|_| ()),
     }
 }
 
@@ -472,11 +479,13 @@ mod tests {
         let down_c = Arc::clone(&down_bytes);
         let cancel = Notify::new();
 
+        let prefix = Arc::<[u8]>::from(&b"pi"[..]);
+        let retained = Arc::downgrade(&prefix);
         let relay = tokio::spawn(async move {
             super::splice_bidirectional_with_download_prelude(
                 &relay_in,
                 &relay_out,
-                &[],
+                prefix,
                 async {
                     let mut hdr = [0u8; 5];
                     let mut got = 0;
@@ -511,11 +520,12 @@ mod tests {
             let mut req = [0u8; 4];
             server.read_exact(&mut req).await.unwrap();
             assert_eq!(&req, b"ping");
+            assert!(retained.upgrade().is_none());
             server.write_all(&frame).await.unwrap();
             server.shutdown().await.unwrap();
         });
 
-        client.write_all(b"ping").await.unwrap();
+        client.write_all(b"ng").await.unwrap();
         client.shutdown().await.unwrap();
         let mut got = Vec::new();
         client.read_to_end(&mut got).await.unwrap();

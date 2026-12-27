@@ -350,10 +350,11 @@ impl Interception {
                 Either::Right(PrefixedStream::new(prefix, stream))
             };
             match &self {
-                // Only intercepted TLS connections need a handshake and raw
-                // fallback state machine. Don't size every TCP task for it.
+                // Neither interception state machine belongs in ordinary TCP tasks.
                 Self::Tls(runtime) => Either::Left(Box::pin(runtime.engine.handle_tls(io, ctx))),
-                Self::Http(runtime) => Either::Right(runtime.http_engine.serve_http1(io, ctx)),
+                Self::Http(runtime) => {
+                    Either::Right(Box::pin(runtime.http_engine.serve_http1(io, ctx)))
+                }
             }
         };
         let result = match inbound {
