@@ -320,20 +320,38 @@ http-response "^https://api\.example\.com/feed" "ads":true "ads":false
 [Map Local]
 "^https://api\.example\.com/splash" data-type=text data="{}" status-code=200
 "#;
-    let compiled = compile_module("fallback", Some("quoted.sgmodule"), sgmodule, None, &BTreeMap::new())
-        .expect("compile quoted sgmodule");
+    let compiled = compile_module(
+        "fallback",
+        Some("quoted.sgmodule"),
+        sgmodule,
+        None,
+        &BTreeMap::new(),
+    )
+    .expect("compile quoted sgmodule");
     assert_eq!(compiled.rewrites.len(), 4);
     assert_eq!(compiled.rewrites[0].pattern, r"(?i)\b\/ad\/");
-    assert_eq!(compiled.rewrites[1].pattern, r"^https://old\.example\.com/(.*)");
+    assert_eq!(
+        compiled.rewrites[1].pattern,
+        r"^https://old\.example\.com/(.*)"
+    );
     assert_eq!(
         compiled.rewrites[1].target.as_deref(),
         Some("https://new.example.com/$1")
     );
-    assert_eq!(compiled.rewrites[2].pattern, r"^https://api\.example\.com/v1");
+    assert_eq!(
+        compiled.rewrites[2].pattern,
+        r"^https://api\.example\.com/v1"
+    );
     assert_eq!(compiled.rewrites[2].header.as_deref(), Some("X-Ad-Track"));
-    assert_eq!(compiled.rewrites[3].pattern, r"^https://api\.example\.com/feed");
+    assert_eq!(
+        compiled.rewrites[3].pattern,
+        r"^https://api\.example\.com/feed"
+    );
     assert_eq!(compiled.map_locals.len(), 1);
-    assert_eq!(compiled.map_locals[0].pattern, r"^https://api\.example\.com/splash");
+    assert_eq!(
+        compiled.map_locals[0].pattern,
+        r"^https://api\.example\.com/splash"
+    );
 
     let plugin = r#"
 #!name=Quoted Loon
@@ -344,11 +362,23 @@ http-response "^https://api\.example\.com/feed" "ads":true "ads":false
 [Script]
 http-response "^https://api\.example\.com/item" script-path=https://scripts.example.com/ad.js, tag=StripAd
 "#;
-    let compiled_loon = compile_module("fallback", Some("quoted.plugin"), plugin, None, &BTreeMap::new())
-        .expect("compile quoted loon plugin");
+    let compiled_loon = compile_module(
+        "fallback",
+        Some("quoted.plugin"),
+        plugin,
+        None,
+        &BTreeMap::new(),
+    )
+    .expect("compile quoted loon plugin");
     assert_eq!(compiled_loon.rewrites.len(), 2);
     assert_eq!(compiled_loon.rewrites[0].pattern, r"(?i)\b\/ad\/");
-    assert_eq!(compiled_loon.rewrites[1].pattern, r"^https://api\.example\.com/item");
+    assert_eq!(
+        compiled_loon.rewrites[1].pattern,
+        r"^https://api\.example\.com/item"
+    );
     assert_eq!(compiled_loon.scripts.len(), 1);
-    assert_eq!(compiled_loon.scripts[0].url_match, r"^https://api\.example\.com/item");
+    assert_eq!(
+        compiled_loon.scripts[0].url_match,
+        r"^https://api\.example\.com/item"
+    );
 }
