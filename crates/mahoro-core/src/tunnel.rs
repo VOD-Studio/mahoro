@@ -66,7 +66,7 @@ use crate::rule_provider::RuleProviders;
 use crate::sniffer::Sniffer;
 use crate::stats::{ConnectionManager, NewTrackerParams};
 use crate::udp::UdpPacket;
-use crate::udp_dispatch::UdpDispatcher;
+use crate::udp_dispatch::{PacketSource, UdpDispatcher};
 
 fn rule_time(timestamp: u64) -> OffsetDateTime {
     let time =
@@ -301,7 +301,7 @@ impl Tunnel {
         &self,
         metadata: &mut Metadata,
         payload: &[u8],
-        packets: &mut mpsc::Receiver<UdpPacket<R>>,
+        packets: &mut impl PacketSource<UdpPacket<R>>,
     ) -> Vec<UdpPacket<R>> {
         if self.sniffer_enabled.load(Ordering::Acquire) {
             self.sniffer

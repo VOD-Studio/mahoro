@@ -16,13 +16,13 @@ use mahoro_rules::mrs::RuleBehavior;
 use mahoro_rules::rule::RuleMatchHelper;
 use mahoro_rules::trie::{DomainSet, DomainSetBuilder};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout_at};
 
 use crate::config::RawSniffer;
 use crate::geo_runtime::GeoRuntime;
 use crate::rule_provider::{RuleProvider, RuleProviders};
 use crate::udp::{UDP_QUEUE_CAPACITY, UdpPacket};
+use crate::udp_dispatch::PacketSource;
 
 const READ_WINDOW: Duration = Duration::from_secs(1);
 const QUIC_READ_WINDOW: Duration = Duration::from_secs(3);
@@ -228,7 +228,7 @@ impl Sniffer {
         &self,
         metadata: &mut Metadata,
         first: &[u8],
-        packets: &mut mpsc::Receiver<UdpPacket<R>>,
+        packets: &mut impl PacketSource<UdpPacket<R>>,
         geo: Option<&GeoRuntime>,
     ) -> Vec<UdpPacket<R>> {
         let Some(protocol) = self.protocols.iter().find(|protocol| {

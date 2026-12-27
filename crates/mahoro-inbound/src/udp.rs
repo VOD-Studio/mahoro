@@ -11,8 +11,8 @@ use dashmap::{DashMap, mapref::entry::Entry, try_result::TryResult};
 use mahoro_common::buffer_pool::{PooledBuffer, UDP_RECEIVE_BUFFER_SIZE};
 use mahoro_common::metadata::{InboundType, Metadata, Network};
 use mahoro_core::tunnel::{ForwardingGeneration, Tunnel};
-use mahoro_core::udp::{UDP_QUEUE_CAPACITY, UdpPacket, UdpSessionLifetime};
-use mahoro_core::udp_dispatch::{UdpAssociationId, UdpDispatchKey};
+use mahoro_core::udp::{UdpPacket, UdpSessionLifetime};
+use mahoro_core::udp_dispatch::{SessionInbox, SessionSender, UdpAssociationId, UdpDispatchKey};
 use mahoro_net::transparent;
 use mahoro_transport::shadowsocks::shadowstream::LegacyCipher;
 use mahoro_transport::shadowsocks::{Ss2022UdpReply, SsCipherKind, encrypt_udp_packet};
@@ -138,7 +138,7 @@ async fn recv_datagram(
 }
 
 struct PacketSender {
-    sender: Arc<mpsc::Sender<UdpPacket<Reply>>>,
+    sender: Arc<SessionSender<UdpPacket<Reply>>>,
     generation: ForwardingGeneration,
 }
 
@@ -153,7 +153,7 @@ struct SessionKey {
 struct SessionQueue {
     key: SessionKey,
     sessions: std::sync::Weak<DashMap<SessionKey, PacketSender>>,
-    packets: mpsc::Receiver<UdpPacket<Reply>>,
+    packets: SessionInbox<UdpPacket<Reply>>,
 }
 
 impl Drop for SessionQueue {
@@ -449,9 +449,9 @@ impl UdpSessions {
                 && !permit.is_cancelled()
                 && !existing.generation.is_cancelled()
                 && tunnel.accepts_udp_target(&target)
-                && let Some(slot) = offer.reserve(&existing.sender)
+                && let Some(deliver) = offer.reserve_inbox(&existing.sender)
             {
-                slot.send(UdpPacket {
+                deliver(UdpPacket {
                     target,
                     payload: incoming.payload.into_owned(),
                     resolver: tunnel.resolver().clone(),
@@ -507,14 +507,14 @@ impl UdpSessions {
             packet
         };
         let metadata = metadata(&packet.target);
-        let (sender, packets) = mpsc::channel(UDP_QUEUE_CAPACITY);
+        let (sender, packets) = SessionInbox::channel();
         let write_back = WriteBack {
-            packets: sender.downgrade(),
+            packets: Arc::downgrade(&sender),
             tunnel,
             sockets: Mutex::new(None),
         };
         drop(entry.insert(PacketSender {
-            sender: Arc::new(sender),
+            sender,
             generation: permit.clone(),
         }));
 
@@ -655,7 +655,7 @@ impl FramedIngress {
 }
 
 struct WriteBack {
-    packets: mpsc::WeakSender<UdpPacket<Reply>>,
+    packets: std::sync::Weak<SessionSender<UdpPacket<Reply>>>,
     tunnel: Arc<Tunnel>,
     sockets: Mutex<Option<TransparentSockets>>,
 }

@@ -1,5 +1,9 @@
 //! Source-affine admission to the tunnel's UDP session queues.
 
+mod inbox;
+
+pub use inbox::{PacketSource, SessionInbox, SessionSender};
+
 use mahoro_common::atomic::AtomicU64;
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, RandomState};

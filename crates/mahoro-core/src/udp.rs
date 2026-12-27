@@ -25,6 +25,7 @@ use tokio::time::{Instant, Sleep, sleep};
 use crate::dial_retry::DialRetry;
 use crate::stats::{ConnectionTracker, NewTrackerParams};
 use crate::tunnel::{MatchOutcome, Tunnel};
+use crate::udp_dispatch::PacketSource;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -222,27 +223,31 @@ impl Tunnel {
 
     /// Frame a reply directly from a socket's receive window. Only the
     /// returned future, not the borrowed packet, survives a pending write.
-    pub async fn handle_udp_borrowed<R: Clone + Send, F: Future<Output = io::Result<()>> + Send>(
+    pub fn handle_udp_borrowed<R: Clone + Send, F: Future<Output = io::Result<()>> + Send>(
         &self,
         mut metadata: Metadata,
         first: UdpPacket<R>,
-        packets: &mut mpsc::Receiver<UdpPacket<R>>,
+        packets: &mut impl PacketSource<UdpPacket<R>>,
         lifetime: UdpSessionLifetime,
         on_upload: fn(&R),
         write_back: impl Fn(R, SocketAddr, Cow<'_, [u8]>) -> F + Send,
-    ) -> io::Result<()> {
+    ) -> impl Future<Output = io::Result<()>> + Send {
         let inbound = metadata.inbound_type;
-        let relay = async {
-            self.stats()
-                .with_trace(&mut metadata, |metadata, id, guard| {
-                    self.relay_udp_traced(
-                        metadata, first, packets, lifetime, on_upload, write_back, id, guard,
-                    )
-                })
+        // Mutate the capture in place instead of retaining a second Metadata
+        // in the async fn's argument slot for the entire association.
+        async move {
+            let relay = async {
+                self.stats()
+                    .with_trace(&mut metadata, |metadata, id, guard| {
+                        self.relay_udp_traced(
+                            metadata, first, packets, lifetime, on_upload, write_back, id, guard,
+                        )
+                    })
+                    .await
+            };
+            self.forward_inbound(inbound, self.trace_flow("udp", relay))
                 .await
-        };
-        self.forward_inbound(inbound, self.trace_flow("udp", relay))
-            .await
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -250,7 +255,7 @@ impl Tunnel {
         &self,
         metadata: &mut Metadata,
         first: UdpPacket<R>,
-        packets: &mut mpsc::Receiver<UdpPacket<R>>,
+        packets: &mut impl PacketSource<UdpPacket<R>>,
         lifetime: UdpSessionLifetime,
         on_upload: fn(&R),
         write_back: impl Fn(R, SocketAddr, Cow<'_, [u8]>) -> F + Send,
