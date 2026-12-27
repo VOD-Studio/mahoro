@@ -30,7 +30,6 @@ fn restore_before_provider_initialization_does_not_probe_or_require_membership()
     let fastest = UrlTestGroup::with_members(
         "auto".into(),
         source.members(),
-        String::new(),
         0,
         DEFAULT_TEST_TIMEOUT,
         None,
@@ -73,7 +72,6 @@ async fn provider_replacement_keeps_cached_route_but_cannot_retain_a_retired_nam
     let group = UrlTestGroup::with_members(
         "auto".into(),
         source.members(),
-        String::new(),
         0,
         DEFAULT_TEST_TIMEOUT,
         Some("REJECT"),

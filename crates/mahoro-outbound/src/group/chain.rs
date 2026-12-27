@@ -466,7 +466,7 @@ impl Scheduler<'_> {
     ) -> io::Result<TrackedDatagram> {
         let ticket = self.select(group, metadata, ctx, true)?;
         self.members
-            .dial_datagram(group, || ticket.carrier, metadata, ctx)
+            .dial_datagram(group, |_| ticket.carrier, metadata, ctx)
             .await
     }
 }

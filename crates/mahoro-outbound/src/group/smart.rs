@@ -18,8 +18,8 @@ use super::balance::destination_key;
 use super::chain::{Identity, Scheduler, probing};
 use super::feedback::{self, Outcome};
 use super::{
-    BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, GroupMembers, GroupMeta,
-    ProxyAdapter, ProxyInfo, ProxySnapshot, ProxyType, TrackedDatagram, TrackedStream,
+    BoxFuture, BoxedStream, DelayStore, DialContext, GroupMembers, GroupMeta, ProxyAdapter,
+    ProxyInfo, ProxySnapshot, ProxyType, TrackedDatagram, TrackedStream, member_names,
 };
 
 const SITES: usize = if cfg!(feature = "low-memory") {
@@ -465,15 +465,9 @@ impl ProxyAdapter for SmartGroup {
                 .choose("", true, !probing())
                 .ok_or_else(Self::unavailable)?;
             self.members
-                .dial_datagram(self, || node, metadata, ctx)
+                .dial_datagram(self, |_| node, metadata, ctx)
                 .await
         })
-    }
-    fn record_delay(&self, delay: u16) {
-        self.delays.push(delay);
-    }
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
     }
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)
@@ -485,12 +479,7 @@ impl ProxyAdapter for SmartGroup {
         self.choose("", false, false).map(|n| n.name().to_owned())
     }
     fn all(&self) -> Option<Vec<String>> {
-        Some(
-            self.configured()
-                .iter()
-                .map(|p| p.name().to_owned())
-                .collect(),
-        )
+        Some(member_names(&self.configured()))
     }
     fn select(&self, name: &str) -> Result<(), String> {
         if !name.is_empty() && !self.configured().iter().any(|p| p.name() == name) {
@@ -508,23 +497,7 @@ impl ProxyAdapter for SmartGroup {
         Some(self.state.lock().unwrap().fixed.clone().unwrap_or_default())
     }
     fn info(&self) -> ProxyInfo {
-        let now = self.now();
-        ProxyInfo {
-            name: self.name.clone(),
-            proxy_type: ProxyType::Smart,
-            udp: self.support_udp(),
-            tfo: false,
-            mptcp: false,
-            xudp: false,
-            smux: false,
-            uot: false,
-            alive: now.is_some(),
-            history: self.delay_history(),
-            now,
-            all: self.all(),
-            hidden: self.meta.hidden,
-            icon: self.meta.icon.clone(),
-        }
+        self.meta.info(self)
     }
 }
 

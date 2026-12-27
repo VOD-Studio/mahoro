@@ -16,8 +16,8 @@ use mahoro_common::structure::DynValue;
 use tokio::time::Instant;
 
 use crate::adapter::{
-    BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, ProxyAdapter, ProxyInfo,
-    ProxyType, TrackedDatagram, TrackedStream, url_test_delay, url_test_delay_expected,
+    BoxFuture, BoxedStream, DelayStore, DialContext, ProxyAdapter, ProxyInfo, ProxyType,
+    TrackedDatagram, TrackedStream, url_test_delay, url_test_delay_expected,
 };
 
 use crate::provider::{NameFilters, ProviderActivity, ProxySnapshot, ProxySource};
@@ -136,12 +136,12 @@ impl GroupMembers {
     async fn dial_datagram(
         &self,
         group: &dyn ProxyAdapter,
-        select: impl FnOnce() -> Arc<dyn ProxyAdapter>,
+        select: impl FnOnce(&Metadata) -> Arc<dyn ProxyAdapter>,
         metadata: &Metadata,
         ctx: &DialContext,
     ) -> io::Result<TrackedDatagram> {
         self.touch();
-        let proxy = select();
+        let proxy = select(metadata);
         record_member(group, proxy.as_ref());
         let mut dial = proxy
             .dial_datagram(metadata, ctx)
@@ -165,12 +165,12 @@ impl GroupMembers {
     async fn dial_tcp(
         &self,
         group: &dyn ProxyAdapter,
-        select: impl FnOnce() -> Arc<dyn ProxyAdapter>,
+        select: impl FnOnce(&Metadata) -> Arc<dyn ProxyAdapter>,
         metadata: &Metadata,
         ctx: &DialContext,
     ) -> io::Result<BoxedStream> {
         self.touch();
-        let proxy = select();
+        let proxy = select(metadata);
         record_member(group, proxy.as_ref());
         let stream = proxy.dial_tcp(metadata, ctx).await.inspect_err(|error| {
             if let Some(failures) = self.dial_failures() {
@@ -183,12 +183,12 @@ impl GroupMembers {
     async fn dial_tracked(
         &self,
         group: &dyn ProxyAdapter,
-        select: impl FnOnce() -> Arc<dyn ProxyAdapter>,
+        select: impl FnOnce(&Metadata) -> Arc<dyn ProxyAdapter>,
         metadata: &Metadata,
         ctx: &DialContext,
     ) -> io::Result<TrackedStream> {
         self.touch();
-        let proxy = select();
+        let proxy = select(metadata);
         record_member(group, proxy.as_ref());
         let mut dial = proxy
             .dial_tracked(metadata, ctx)
@@ -309,6 +309,124 @@ pub struct GroupMeta {
     pub icon: String,
 }
 
+impl GroupMeta {
+    fn info(&self, group: &impl ProxyAdapter) -> ProxyInfo {
+        let proxy_type = group.proxy_type();
+        // Fallback can clear a dead pin on the first lookup. Smart derives
+        // health from that same decision, including when no member qualifies.
+        let select_first = matches!(proxy_type, ProxyType::Fallback | ProxyType::Smart);
+        let now = if select_first { group.now() } else { None };
+        ProxyInfo {
+            name: group.name().to_owned(),
+            proxy_type,
+            udp: group.support_udp(),
+            tfo: false,
+            mptcp: false,
+            xudp: false,
+            smux: false,
+            uot: false,
+            alive: if proxy_type == ProxyType::Smart {
+                now.is_some()
+            } else {
+                group.alive()
+            },
+            history: group.delay_history(),
+            now: if select_first { now } else { group.now() },
+            all: group.all(),
+            hidden: self.hidden,
+            icon: self.icon.clone(),
+        }
+    }
+}
+
+fn member_names(members: &ProxySnapshot) -> Vec<String> {
+    members.iter().map(|p| p.name().to_owned()).collect()
+}
+
+// Only the four groups with an unconditional member forward dials this way.
+// The picker receives (group, metadata, touch); GroupMembers runs it lazily,
+// after touching providers. Inspection must never advance a balancer.
+macro_rules! group_dispatch {
+    ($kind:ident, $pick:expr) => {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn proxy_type(&self) -> ProxyType {
+            ProxyType::$kind
+        }
+
+        fn members(&self) -> Option<ProxySnapshot> {
+            Some(self.proxies.members())
+        }
+
+        fn all(&self) -> Option<Vec<String>> {
+            Some(member_names(&self.proxies.members()))
+        }
+
+        fn test_url(&self) -> Option<&str> {
+            Some(&self.proxies.test_url)
+        }
+
+        fn delay_store(&self) -> Option<&DelayStore> {
+            Some(&self.delays)
+        }
+
+        fn is_l3_protocol(&self, metadata: &Metadata) -> bool {
+            ($pick)(self, metadata, false).is_l3_protocol(metadata)
+        }
+
+        fn unwrap_member(&self, metadata: &Metadata) -> Option<Arc<dyn ProxyAdapter>> {
+            Some(($pick)(self, metadata, false))
+        }
+
+        fn chain(&self, metadata: &Metadata) -> Vec<String> {
+            let mut chain = ($pick)(self, metadata, false).chain(metadata);
+            chain.push(self.name.clone());
+            chain
+        }
+
+        fn dial_datagram<'a>(
+            &'a self,
+            metadata: &'a Metadata,
+            ctx: &'a DialContext,
+        ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
+            Box::pin(self.proxies.dial_datagram(
+                self,
+                move |metadata| ($pick)(self, metadata, true),
+                metadata,
+                ctx,
+            ))
+        }
+
+        fn dial_tcp<'a>(
+            &'a self,
+            metadata: &'a Metadata,
+            ctx: &'a DialContext,
+        ) -> BoxFuture<'a, io::Result<BoxedStream>> {
+            Box::pin(self.proxies.dial_tcp(
+                self,
+                move |metadata| ($pick)(self, metadata, true),
+                metadata,
+                ctx,
+            ))
+        }
+
+        fn dial_tracked<'a>(
+            &'a self,
+            metadata: &'a Metadata,
+            ctx: &'a DialContext,
+        ) -> BoxFuture<'a, io::Result<TrackedStream>> {
+            Box::pin(self.proxies.dial_tracked(
+                self,
+                move |metadata| ($pick)(self, metadata, true),
+                metadata,
+                ctx,
+            ))
+        }
+    };
+}
+
 // =============================================================================
 // Selector (`type: select`)
 // =============================================================================
@@ -379,85 +497,16 @@ impl SelectorGroup {
 }
 
 impl ProxyAdapter for SelectorGroup {
-    fn name(&self) -> &str {
-        &self.name
-    }
-    fn proxy_type(&self) -> ProxyType {
-        ProxyType::Selector
-    }
+    group_dispatch!(Selector, |group: &Self, _, _| group.current());
+
     fn support_udp(&self) -> bool {
         !self.proxies.disable_udp && self.current().support_udp()
-    }
-    fn is_l3_protocol(&self, metadata: &Metadata) -> bool {
-        self.current().is_l3_protocol(metadata)
-    }
-    fn unwrap_member(&self, _metadata: &Metadata) -> Option<Arc<dyn ProxyAdapter>> {
-        Some(self.current())
-    }
-    fn dial_datagram<'a>(
-        &'a self,
-        metadata: &'a Metadata,
-        ctx: &'a DialContext,
-    ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
-        Box::pin(
-            self.proxies
-                .dial_datagram(self, || self.current(), metadata, ctx),
-        )
-    }
-    fn dial_tcp<'a>(
-        &'a self,
-        metadata: &'a Metadata,
-        ctx: &'a DialContext,
-    ) -> BoxFuture<'a, io::Result<BoxedStream>> {
-        Box::pin(
-            self.proxies
-                .dial_tcp(self, || self.current(), metadata, ctx),
-        )
-    }
-    fn dial_tracked<'a>(
-        &'a self,
-        metadata: &'a Metadata,
-        ctx: &'a DialContext,
-    ) -> BoxFuture<'a, io::Result<TrackedStream>> {
-        Box::pin(
-            self.proxies
-                .dial_tracked(self, || self.current(), metadata, ctx),
-        )
-    }
-    fn members(&self) -> Option<ProxySnapshot> {
-        Some(self.proxies.members())
-    }
-    fn test_url(&self) -> Option<&str> {
-        Some(&self.proxies.test_url)
-    }
-    fn chain(&self, metadata: &Metadata) -> Vec<String> {
-        let mut c = self.current().chain(metadata);
-        c.push(self.name.clone());
-        c
-    }
-    fn record_delay(&self, delay_ms: u16) {
-        self.delays.push(delay_ms);
-    }
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
-    }
-    fn delay_store(&self) -> Option<&DelayStore> {
-        Some(&self.delays)
     }
     fn alive(&self) -> bool {
         self.current().alive()
     }
     fn now(&self) -> Option<String> {
         Some(self.current().name().to_string())
-    }
-    fn all(&self) -> Option<Vec<String>> {
-        Some(
-            self.proxies
-                .members()
-                .iter()
-                .map(|p| p.name().to_string())
-                .collect(),
-        )
     }
     fn select(&self, target: &str) -> Result<(), String> {
         if !self
@@ -478,22 +527,7 @@ impl ProxyAdapter for SelectorGroup {
         self.set_name(target)
     }
     fn info(&self) -> ProxyInfo {
-        let mut info = ProxyInfo {
-            name: self.name.clone(),
-            proxy_type: ProxyType::Selector,
-            udp: self.support_udp(),
-            tfo: false,
-            mptcp: false,
-            xudp: false,
-            smux: false,
-            uot: false,
-            alive: self.alive(),
-            history: self.delay_history(),
-            now: self.now(),
-            all: self.all(),
-            hidden: self.meta.hidden,
-            icon: self.meta.icon.clone(),
-        };
+        let mut info = self.meta.info(self);
         if info.history.is_empty() {
             info.history = self.current().delay_history();
         }
@@ -509,7 +543,6 @@ impl ProxyAdapter for SelectorGroup {
 pub struct UrlTestGroup {
     name: String,
     proxies: GroupMembers,
-    test_url: String,
     tolerance: u16,
     timeout: Duration,
     selection: Mutex<UrlTestSelection>,
@@ -538,34 +571,27 @@ impl UrlTestGroup {
         if proxies.is_empty() {
             return Err(format!("url-test group `{name}` has no proxies"));
         }
+        let mut proxies = GroupMembers::fixed(proxies);
+        proxies.test_url = test_url;
         Ok(Self::with_members(
-            name,
-            GroupMembers::fixed(proxies),
-            test_url,
-            tolerance,
-            timeout,
-            None,
-            meta,
+            name, proxies, tolerance, timeout, None, meta,
         ))
     }
 
     fn with_members(
         name: String,
-        proxies: GroupMembers,
-        test_url: String,
+        mut proxies: GroupMembers,
         tolerance: u16,
         timeout: Duration,
         fixed: Option<&str>,
         meta: GroupMeta,
     ) -> Self {
+        if proxies.test_url.is_empty() {
+            proxies.test_url = DEFAULT_TEST_URL.to_owned();
+        }
         Self {
             name,
             proxies,
-            test_url: if test_url.is_empty() {
-                DEFAULT_TEST_URL.to_string()
-            } else {
-                test_url
-            },
             tolerance,
             timeout,
             selection: Mutex::new(UrlTestSelection {
@@ -583,7 +609,7 @@ impl UrlTestGroup {
     pub async fn refresh(&self, ctx: &DialContext) -> Vec<(String, Option<u16>)> {
         let members = self.proxies.members();
         let results = futures_util::future::join_all(members.iter().map(|proxy| async move {
-            let delay = url_test_delay(proxy.as_ref(), ctx, &self.test_url, self.timeout)
+            let delay = url_test_delay(proxy.as_ref(), ctx, &self.proxies.test_url, self.timeout)
                 .await
                 .ok();
             (proxy.name().to_owned(), delay)
@@ -640,11 +666,12 @@ impl UrlTestGroup {
             routes.begin_selection();
         }
         let members = self.proxies.members();
-        let alive = |proxy: &dyn ProxyAdapter| proxy.alive_for_url(&self.test_url);
+        let url = &self.proxies.test_url;
+        let alive = |proxy: &dyn ProxyAdapter| proxy.alive_for_url(url);
         let delay = |proxy: &dyn ProxyAdapter| {
             proxy
                 .delay_store()
-                .and_then(|store| store.last_delay_for_url(&self.test_url))
+                .and_then(|store| store.last_delay_for_url(url))
                 .filter(|&delay| delay > 0)
                 .unwrap_or(u16::MAX)
         };
@@ -722,88 +749,19 @@ impl ProxyAdapter for UrlTestGroup {
         }
     }
 
-    fn name(&self) -> &str {
-        &self.name
-    }
-    fn proxy_type(&self) -> ProxyType {
-        ProxyType::UrlTest
-    }
+    group_dispatch!(UrlTest, |group: &Self, _, _| group.current());
+
     fn scheduler(&self) -> Option<Scheduler<'_>> {
         self.proxies.scheduler()
     }
     fn support_udp(&self) -> bool {
         !self.proxies.disable_udp && self.current().support_udp()
     }
-    fn is_l3_protocol(&self, metadata: &Metadata) -> bool {
-        self.current().is_l3_protocol(metadata)
-    }
-    fn unwrap_member(&self, _metadata: &Metadata) -> Option<Arc<dyn ProxyAdapter>> {
-        Some(self.current())
-    }
-    fn dial_datagram<'a>(
-        &'a self,
-        metadata: &'a Metadata,
-        ctx: &'a DialContext,
-    ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
-        Box::pin(
-            self.proxies
-                .dial_datagram(self, || self.current(), metadata, ctx),
-        )
-    }
-    fn dial_tcp<'a>(
-        &'a self,
-        metadata: &'a Metadata,
-        ctx: &'a DialContext,
-    ) -> BoxFuture<'a, io::Result<BoxedStream>> {
-        Box::pin(
-            self.proxies
-                .dial_tcp(self, || self.current(), metadata, ctx),
-        )
-    }
-    fn dial_tracked<'a>(
-        &'a self,
-        metadata: &'a Metadata,
-        ctx: &'a DialContext,
-    ) -> BoxFuture<'a, io::Result<TrackedStream>> {
-        Box::pin(
-            self.proxies
-                .dial_tracked(self, || self.current(), metadata, ctx),
-        )
-    }
-    fn members(&self) -> Option<ProxySnapshot> {
-        Some(self.proxies.members())
-    }
-    fn test_url(&self) -> Option<&str> {
-        Some(&self.test_url)
-    }
-    fn chain(&self, metadata: &Metadata) -> Vec<String> {
-        let mut c = self.current().chain(metadata);
-        c.push(self.name.clone());
-        c
-    }
-    fn record_delay(&self, delay_ms: u16) {
-        self.delays.push(delay_ms);
-    }
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
-    }
-    fn delay_store(&self) -> Option<&DelayStore> {
-        Some(&self.delays)
-    }
     fn alive(&self) -> bool {
         self.proxies.members().iter().any(|p| p.alive())
     }
     fn now(&self) -> Option<String> {
         Some(self.current().name().to_string())
-    }
-    fn all(&self) -> Option<Vec<String>> {
-        Some(
-            self.proxies
-                .members()
-                .iter()
-                .map(|p| p.name().to_string())
-                .collect(),
-        )
     }
     fn select(&self, target: &str) -> Result<(), String> {
         if !target.is_empty()
@@ -834,22 +792,7 @@ impl ProxyAdapter for UrlTestGroup {
     }
 
     fn info(&self) -> ProxyInfo {
-        ProxyInfo {
-            name: self.name.clone(),
-            proxy_type: ProxyType::UrlTest,
-            udp: self.support_udp(),
-            tfo: false,
-            mptcp: false,
-            xudp: false,
-            smux: false,
-            uot: false,
-            alive: self.alive(),
-            history: self.delay_history(),
-            now: self.now(),
-            all: self.all(),
-            hidden: self.meta.hidden,
-            icon: self.meta.icon.clone(),
-        }
+        self.meta.info(self)
     }
 }
 
@@ -1011,88 +954,19 @@ impl ProxyAdapter for FallbackGroup {
         }
     }
 
-    fn name(&self) -> &str {
-        &self.name
-    }
-    fn proxy_type(&self) -> ProxyType {
-        ProxyType::Fallback
-    }
+    group_dispatch!(Fallback, |group: &Self, _, _| group.current());
+
     fn scheduler(&self) -> Option<Scheduler<'_>> {
         self.proxies.scheduler()
     }
     fn support_udp(&self) -> bool {
         !self.proxies.disable_udp && self.current().support_udp()
     }
-    fn is_l3_protocol(&self, metadata: &Metadata) -> bool {
-        self.current().is_l3_protocol(metadata)
-    }
-    fn unwrap_member(&self, _metadata: &Metadata) -> Option<Arc<dyn ProxyAdapter>> {
-        Some(self.current())
-    }
-    fn dial_datagram<'a>(
-        &'a self,
-        metadata: &'a Metadata,
-        ctx: &'a DialContext,
-    ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
-        Box::pin(
-            self.proxies
-                .dial_datagram(self, || self.current(), metadata, ctx),
-        )
-    }
-    fn dial_tcp<'a>(
-        &'a self,
-        metadata: &'a Metadata,
-        ctx: &'a DialContext,
-    ) -> BoxFuture<'a, io::Result<BoxedStream>> {
-        Box::pin(
-            self.proxies
-                .dial_tcp(self, || self.current(), metadata, ctx),
-        )
-    }
-    fn dial_tracked<'a>(
-        &'a self,
-        metadata: &'a Metadata,
-        ctx: &'a DialContext,
-    ) -> BoxFuture<'a, io::Result<TrackedStream>> {
-        Box::pin(
-            self.proxies
-                .dial_tracked(self, || self.current(), metadata, ctx),
-        )
-    }
-    fn members(&self) -> Option<ProxySnapshot> {
-        Some(self.proxies.members())
-    }
-    fn test_url(&self) -> Option<&str> {
-        Some(&self.proxies.test_url)
-    }
-    fn chain(&self, metadata: &Metadata) -> Vec<String> {
-        let mut c = self.current().chain(metadata);
-        c.push(self.name.clone());
-        c
-    }
-    fn record_delay(&self, delay_ms: u16) {
-        self.delays.push(delay_ms);
-    }
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
-    }
-    fn delay_store(&self) -> Option<&DelayStore> {
-        Some(&self.delays)
-    }
     fn alive(&self) -> bool {
         self.proxies.members().iter().any(|p| p.alive())
     }
     fn now(&self) -> Option<String> {
         Some(self.current().name().to_string())
-    }
-    fn all(&self) -> Option<Vec<String>> {
-        Some(
-            self.proxies
-                .members()
-                .iter()
-                .map(|p| p.name().to_string())
-                .collect(),
-        )
     }
     fn select(&self, target: &str) -> Result<(), String> {
         self.set_selection(target).map(|_| ())
@@ -1140,23 +1014,7 @@ impl ProxyAdapter for FallbackGroup {
     }
 
     fn info(&self) -> ProxyInfo {
-        let now = self.now();
-        ProxyInfo {
-            name: self.name.clone(),
-            proxy_type: ProxyType::Fallback,
-            udp: self.support_udp(),
-            tfo: false,
-            mptcp: false,
-            xudp: false,
-            smux: false,
-            uot: false,
-            alive: self.alive(),
-            history: self.delay_history(),
-            now,
-            all: self.all(),
-            hidden: self.meta.hidden,
-            icon: self.meta.icon.clone(),
-        }
+        self.meta.info(self)
     }
 }
 
@@ -1216,100 +1074,16 @@ impl LoadBalanceGroup {
 }
 
 impl ProxyAdapter for LoadBalanceGroup {
-    fn name(&self) -> &str {
-        &self.name
-    }
-    fn proxy_type(&self) -> ProxyType {
-        ProxyType::LoadBalance
-    }
+    group_dispatch!(LoadBalance, Self::pick);
+
     fn support_udp(&self) -> bool {
         !self.proxies.disable_udp
-    }
-    fn is_l3_protocol(&self, metadata: &Metadata) -> bool {
-        self.pick(metadata, false).is_l3_protocol(metadata)
-    }
-    fn unwrap_member(&self, metadata: &Metadata) -> Option<Arc<dyn ProxyAdapter>> {
-        Some(self.pick(metadata, false))
-    }
-    fn dial_datagram<'a>(
-        &'a self,
-        metadata: &'a Metadata,
-        ctx: &'a DialContext,
-    ) -> BoxFuture<'a, io::Result<TrackedDatagram>> {
-        Box::pin(
-            self.proxies
-                .dial_datagram(self, || self.pick(metadata, true), metadata, ctx),
-        )
-    }
-    fn dial_tcp<'a>(
-        &'a self,
-        metadata: &'a Metadata,
-        ctx: &'a DialContext,
-    ) -> BoxFuture<'a, io::Result<BoxedStream>> {
-        Box::pin(
-            self.proxies
-                .dial_tcp(self, || self.pick(metadata, true), metadata, ctx),
-        )
-    }
-    fn dial_tracked<'a>(
-        &'a self,
-        metadata: &'a Metadata,
-        ctx: &'a DialContext,
-    ) -> BoxFuture<'a, io::Result<TrackedStream>> {
-        Box::pin(
-            self.proxies
-                .dial_tracked(self, || self.pick(metadata, true), metadata, ctx),
-        )
-    }
-    fn members(&self) -> Option<ProxySnapshot> {
-        Some(self.proxies.members())
-    }
-    fn test_url(&self) -> Option<&str> {
-        Some(&self.proxies.test_url)
-    }
-    fn chain(&self, metadata: &Metadata) -> Vec<String> {
-        let mut c = self.pick(metadata, false).chain(metadata);
-        c.push(self.name.clone());
-        c
-    }
-    fn record_delay(&self, delay_ms: u16) {
-        self.delays.push(delay_ms);
-    }
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
-    }
-    fn delay_store(&self) -> Option<&DelayStore> {
-        Some(&self.delays)
     }
     fn alive(&self) -> bool {
         self.proxies.members().iter().any(|p| p.alive())
     }
-    fn all(&self) -> Option<Vec<String>> {
-        Some(
-            self.proxies
-                .members()
-                .iter()
-                .map(|p| p.name().to_string())
-                .collect(),
-        )
-    }
     fn info(&self) -> ProxyInfo {
-        ProxyInfo {
-            name: self.name.clone(),
-            proxy_type: ProxyType::LoadBalance,
-            udp: self.support_udp(),
-            tfo: false,
-            mptcp: false,
-            xudp: false,
-            smux: false,
-            uot: false,
-            alive: self.alive(),
-            history: self.delay_history(),
-            now: None,
-            all: self.all(),
-            hidden: self.meta.hidden,
-            icon: self.meta.icon.clone(),
-        }
+        self.meta.info(self)
     }
 }
 
@@ -1498,7 +1272,7 @@ impl PlannedGroup {
             exclude_types: self.exclude_types.clone(),
             disable_udp: self.disable_udp,
             fallback: Arc::from([fallback.clone()]),
-            test_url: url.clone(),
+            test_url: url,
             chain: self
                 .chain_health
                 .then(|| Box::new(chain::Chain::new(self.timeout))),
@@ -1523,7 +1297,6 @@ impl PlannedGroup {
             Kind::UrlTest(tolerance) => Arc::new(UrlTestGroup::with_members(
                 name,
                 members,
-                url,
                 *tolerance,
                 self.timeout,
                 selected,
