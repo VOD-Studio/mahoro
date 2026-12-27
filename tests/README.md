@@ -288,6 +288,16 @@ binaries. `--quick --expiry --modes headless --workloads udp` checks the actual
 enables a Controller after measurement to check totals and cancel UDP flows.
 Pooled splice pipes and allocator retention after draining are not live flows.
 
+`startup` samples the process when the listeners are ready; `fixed` samples
+it after `--idle-ms`. For a sustained test, add `--modes poll --workloads mixed
+--levels 64 256 1024 --soak-cycles 120 --rounds 1`. After the normal load
+and recovery, each cycle opens 64 flows, polls the Controller, adds and
+removes a listener across two reloads, verifies forwarding, then drains.
+`soak` records elapsed time, loaded and recovered samples in the same process.
+`soak_delta_*` is last minus first recovered sample, not a leak diagnosis.
+Peak counters are process lifetime high-water marks. Compare RSS without
+instrumentation and use a separate `--allocations` run for the glibc counters.
+
 `python3 -B tests/parity/controller-tracking.py --build "$CANDIDATE"`
 exercises both Controller transitions and rejected reloads. With no bound
 HTTP, TLS, Unix or pipe Controller and no per-flow diagnostics, logbook or

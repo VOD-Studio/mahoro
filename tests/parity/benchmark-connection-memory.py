@@ -9,6 +9,8 @@ Repeat with --allocations and a different output path for glibc ABI counters;
 these runs do not publish timings. Repeat both with --profile low-memory and
 the corresponding pair of low-memory binaries. Use --quick for small smoke
 runs. Add --expiry --workloads udp to check the real 60s UDP deadline.
+Add --soak-cycles 120 to repeat the smallest level, reload and drain in
+the same process, sampling after each recovery interval.
 """
 import argparse
 from collections import Counter
@@ -61,6 +63,7 @@ def preflight(args):
     launches = args.rounds * (1 + bool(args.baseline)) * len(args.modes) * len(args.workloads)
     # Include reopens after expiry, cancellation, churn and HTTP snapshots.
     budget = (6 if args.expiry else 4) * maximum + args.polls * (len(args.levels) + 1) + 32
+    budget += args.soak_cycles * (2 * args.levels[0] + args.polls + 12)
     if not isolated and launches * budget > 4096:
         raise ValueError("large run requires a loopback-only namespace; see --help")
     return {"nofile": limit, "ephemeral_ports": available, "loopback_only": isolated,
@@ -178,6 +181,28 @@ def summarize(row):
     return metrics
 
 
+def soak(load, process, counter, args, row):
+    # Compare identical working sets in one process, including listener count.
+    start = time.monotonic()
+    samples = row["soak"] = []
+    for _ in range(args.soak_cycles):
+        level = grow(load, process, counter, args, row, args.levels[0])
+        for load.http in (True, False):
+            load.reload(process)
+            load.refresh()
+        load.drain(process, row["mode"] == "headless")
+        time.sleep(args.recovery_ms / 1000)
+        load.verify_sockets(process)
+        samples.append({"elapsed_s": time.monotonic() - start, "loaded": level["retained"],
+                        "recovered": sample(process.pid, counter)})
+    metrics = row["metrics"]
+    last = samples[-1]["recovered"]
+    metrics["peak_rss_bytes"] = last["peak_rss_bytes"]
+    for key in ("rss_bytes", "anonymous_bytes", "live_usable_bytes", "live_blocks"):
+        if key in last:
+            metrics[f"soak_delta_{key}"] = last[key] - samples[0]["recovered"][key]
+
+
 def run(binary, library, args, row):
     with ExitStack() as stack:
         home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mahoro-live-")))
@@ -187,6 +212,7 @@ def run(binary, library, args, row):
         process, _ = stack.enter_context(daemon(binary, home, ["-f", load.path],
                                                env=counter.env if counter else None))
         load.verify_sockets(process, wait=True)
+        row["startup"] = sample(process.pid, counter)
         time.sleep(args.idle_ms / 1000)
         row["fixed"] = sample(process.pid, counter)
         row["levels"] = []
@@ -218,6 +244,8 @@ def run(binary, library, args, row):
         row["remaining"] = load.verify_sockets(process)
         row["recovered"] = sample(process.pid, counter)
         row["metrics"] = summarize(row)
+        if args.soak_cycles:
+            soak(load, process, counter, args, row)
 
 
 def main():
@@ -232,6 +260,7 @@ def main():
     parser.add_argument("--polls", type=int, default=3, help="verified /connections requests per polling level")
     parser.add_argument("--idle-ms", type=int, help="settling time per level (default 100)")
     parser.add_argument("--recovery-ms", type=int, help="settling time after drain (default 500)")
+    parser.add_argument("--soak-cycles", type=int, default=0, help="extra grow/reload/drain cycles after recovery")
     parser.add_argument("--expiry", action="store_true", help="also wait for actual 60s UDP expiry and re-open")
     parser.add_argument("--allocations", action="store_true", help="instrumented run only (glibc and cc required)")
     parser.add_argument("--quick", action="store_true", help="small smoke workload, not a performance verdict")
@@ -249,8 +278,8 @@ def main():
         parser.error("need at least two positive increasing levels")
     if "mixed" in args.workloads and any(n % 2 for n in args.levels):
         parser.error("mixed workload requires even levels (50:50 TCP:UDP)")
-    if min(args.rounds, args.polls) < 1 or min(args.idle_ms, args.recovery_ms) < 0:
-        parser.error("need positive rounds/polls and nonnegative idle and recovery times")
+    if min(args.rounds, args.polls) < 1 or min(args.idle_ms, args.recovery_ms, args.soak_cycles) < 0:
+        parser.error("need positive rounds/polls and nonnegative idle/recovery times and soak cycles")
     if args.expiry and set(args.workloads) == {"tcp"}:
         parser.error("--expiry requires a UDP or mixed workload")
     try:
