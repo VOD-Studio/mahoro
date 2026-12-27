@@ -17,8 +17,8 @@ use mahoro_common::structure::StructureDecoder;
 use mahoro_dns::resolver::{DnsResolver, IpFamily};
 
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
-    DirectIpPreference, ProxyAdapter, ProxyType, TrackedDatagram, resolve_direct_udp_target,
+    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
+    ProxyAdapter, ProxyType, TrackedDatagram, resolve_direct_udp_target,
 };
 
 use self::config::Profile;
@@ -72,14 +72,6 @@ impl ProxyAdapter for ZeroTier {
 
     fn is_l3_protocol(&self, _: &Metadata) -> bool {
         true
-    }
-
-    fn record_delay(&self, delay: u16) {
-        self.delays.push(delay);
-    }
-
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
     }
 
     fn delay_store(&self) -> Option<&DelayStore> {
@@ -136,19 +128,18 @@ impl ProxyAdapter for ZeroTier {
             let preference = self.profile.preference;
             let destination = resolve(&stack, &context.resolver, metadata, preference).await?;
             let socket = stack.device.bind_udp(destination).await?;
-            Ok(TrackedDatagram {
-                socket: Box::new(Datagram {
+            Ok(TrackedDatagram::new(
+                self,
+                Box::new(Datagram {
                     stack,
                     socket,
                     fallback: context.resolver.clone(),
                     preference,
                 }),
                 destination,
-                direct_ip_preference: None,
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                remote_destination: self.profile.network.clone(),
-            })
+                None,
+                self.profile.network.clone(),
+            ))
         })
     }
 }

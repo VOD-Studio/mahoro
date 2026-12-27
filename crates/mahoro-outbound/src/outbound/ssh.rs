@@ -20,8 +20,7 @@ use tokio::time::timeout;
 
 use super::dial_server_transport;
 use crate::adapter::{
-    BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, ProxyAdapter, ProxyType,
-    with_remote_ip,
+    BoxFuture, BoxedStream, DelayStore, DialContext, ProxyAdapter, ProxyType, with_remote_ip,
 };
 
 const MAX_OPENSSH_BCRYPT_ROUNDS: u32 = 64;
@@ -327,14 +326,6 @@ impl ProxyAdapter for Ssh {
                 .map_err(io::Error::other)?;
             Ok(with_remote_ip(Box::new(channel.into_stream()), peer))
         })
-    }
-
-    fn record_delay(&self, delay_ms: u16) {
-        self.delays.push(delay_ms);
-    }
-
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
     }
 
     fn delay_store(&self) -> Option<&DelayStore> {

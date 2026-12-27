@@ -26,9 +26,9 @@ use tokio::time::timeout;
 
 use super::{ClientKeyFiles, ech, quic_socket};
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
-    DirectIpPreference, PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram,
-    resolve_udp_target, with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
+    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target,
+    with_remote_ip,
 };
 
 pub(super) struct Tuic {
@@ -452,14 +452,6 @@ impl ProxyAdapter for Tuic {
         true
     }
 
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
-    }
-
-    fn record_delay(&self, delay: u16) {
-        self.delays.push(delay);
-    }
-
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)
     }
@@ -497,14 +489,13 @@ impl ProxyAdapter for Tuic {
                     let (association, peer) = self.associate(context).await?;
                     (Box::new(TuicDatagram { association }), peer)
                 };
-            Ok(TrackedDatagram {
+            Ok(TrackedDatagram::new(
+                self,
                 socket,
                 destination,
-                direct_ip_preference: None,
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                remote_destination: peer.to_string(),
-            })
+                None,
+                peer.to_string(),
+            ))
         })
     }
 }

@@ -14,8 +14,8 @@ use mahoro_transport::socks5::SocksAddr;
 use mahoro_transport::uot::{UotClient, UotVersion};
 
 use crate::adapter::{
-    BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, DirectIpPreference,
-    ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target, with_remote_ip,
+    BoxFuture, BoxedStream, DelayStore, DialContext, DirectIpPreference, ProxyAdapter, ProxyType,
+    TrackedDatagram, resolve_udp_target, with_remote_ip,
 };
 
 use super::{
@@ -224,23 +224,14 @@ impl ProxyAdapter for AnyTlsAdapter {
             let version = UotVersion::V2;
             let stream = self.open(&version.destination(), ctx).await?;
             let socket = UotClient::connect(stream, version, destination).await?;
-            Ok(TrackedDatagram {
-                socket: Box::new(socket),
+            Ok(TrackedDatagram::new(
+                self,
+                Box::new(socket),
                 destination,
-                direct_ip_preference: None,
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                remote_destination: self.server.clone(),
-            })
+                None,
+                self.server.clone(),
+            ))
         })
-    }
-
-    fn record_delay(&self, delay_ms: u16) {
-        self.delays.push(delay_ms);
-    }
-
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
     }
 
     fn delay_store(&self) -> Option<&DelayStore> {

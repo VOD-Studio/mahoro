@@ -13,8 +13,8 @@ use tokio::sync::Mutex;
 use super::quic::MasqueQuic;
 use super::{Route, addresses, flag};
 use crate::adapter::{
-    BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, PooledDialContext, ProxyAdapter,
-    ProxyType, TrackedDatagram, with_remote_ip,
+    BoxFuture, BoxedStream, DelayStore, DialContext, PooledDialContext, ProxyAdapter, ProxyType,
+    TrackedDatagram, with_remote_ip,
 };
 
 const L4_SNI: &str = "consumer-masque-proxy.cloudflareclient.com";
@@ -129,14 +129,6 @@ impl ProxyAdapter for MasqueL4 {
 
     fn support_udp(&self) -> bool {
         false
-    }
-
-    fn record_delay(&self, delay: u16) {
-        self.delays.push(delay);
-    }
-
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
     }
 
     fn delay_store(&self) -> Option<&DelayStore> {

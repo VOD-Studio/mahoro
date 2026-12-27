@@ -23,8 +23,8 @@ use super::{
     parse_tls_opts, stream_alpn,
 };
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext, ProxyAdapter,
-    ProxyType, TrackedDatagram, resolve_udp_target, with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, ProxyAdapter, ProxyType,
+    TrackedDatagram, resolve_udp_target, with_remote_ip,
 };
 
 #[derive(Debug)]
@@ -251,26 +251,16 @@ impl ProxyAdapter for TrojanAdapter {
             let target = metadata_to_socks_addr(metadata)?;
             let stream = self.connect_stream(ctx).await?;
             let socket = TrojanUdp::connect(stream, &self.hex_key, &target).await?;
-            Ok(TrackedDatagram {
-                socket: Box::new(socket),
+            Ok(TrackedDatagram::new(
+                self,
+                Box::new(socket),
                 destination,
-                direct_ip_preference: None,
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                remote_destination: self.server.clone(),
-            })
+                None,
+                self.server.clone(),
+            ))
         })
-    }
-    fn record_delay(&self, delay_ms: u16) {
-        self.delays.push(delay_ms);
-    }
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
     }
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)
-    }
-    fn alive(&self) -> bool {
-        self.delays.alive()
     }
 }

@@ -34,8 +34,8 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
-    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, PooledDialContext,
+    ProxyAdapter, ProxyType, TrackedDatagram, with_remote_ip,
 };
 
 use self::config::Config;
@@ -458,23 +458,14 @@ impl ProxyAdapter for EasyTier {
                 .data_plane_udp_bind(0, DEFAULT_TCP_TIMEOUT)
                 .await
                 .map_err(io::Error::other)?;
-            Ok(TrackedDatagram {
-                socket: Box::new(EasyTierDatagram { socket, overlay }),
+            Ok(TrackedDatagram::new(
+                self,
+                Box::new(EasyTierDatagram { socket, overlay }),
                 destination,
-                direct_ip_preference: None,
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(""),
-                remote_destination: String::new(),
-            })
+                None,
+                String::new(),
+            ))
         })
-    }
-
-    fn record_delay(&self, delay: u16) {
-        self.delays.push(delay);
-    }
-
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
     }
 
     fn delay_store(&self) -> Option<&DelayStore> {

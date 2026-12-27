@@ -29,8 +29,8 @@ use tokio::sync::{Mutex, OnceCell, mpsc};
 use tokio::time::Instant;
 
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
-    DirectIpPreference, ProxyAdapter, ProxyType, TrackedDatagram, resolve_direct_udp_target,
+    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
+    ProxyAdapter, ProxyType, TrackedDatagram, resolve_direct_udp_target,
 };
 
 use self::socket::{BindBackoff, Transport};
@@ -518,23 +518,16 @@ impl ProxyAdapter for WireGuard {
                 }
             };
             let socket = runtime.stack.bind_udp().await?;
-            Ok(TrackedDatagram {
-                socket: Box::new(WireGuardDatagram { socket, runtime }),
+            Ok(TrackedDatagram::new(
+                self,
+                Box::new(WireGuardDatagram { socket, runtime }),
                 destination,
-                direct_ip_preference: None,
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(""),
-                remote_destination: String::new(),
-            })
+                None,
+                String::new(),
+            ))
         })
     }
 
-    fn record_delay(&self, delay: u16) {
-        self.delays.push(delay);
-    }
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
-    }
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)
     }

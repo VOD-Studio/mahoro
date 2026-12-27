@@ -28,9 +28,9 @@ use tokio::time::timeout;
 use super::quic_socket::{ConnectedProxy, RoutedSocket, open_endpoint};
 use super::{ClientKeyFiles, ech};
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
-    DirectIpPreference, PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram,
-    resolve_udp_target, with_pending_handshake, with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
+    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target,
+    with_pending_handshake, with_remote_ip,
 };
 
 #[derive(Clone, Copy)]
@@ -461,12 +461,6 @@ impl ProxyAdapter for Hysteria {
     fn support_udp(&self) -> bool {
         true
     }
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
-    }
-    fn record_delay(&self, delay: u16) {
-        self.delays.push(delay);
-    }
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)
     }
@@ -509,17 +503,16 @@ impl ProxyAdapter for Hysteria {
             let (session, association) = self
                 .request(context, |session| async move { session.associate().await })
                 .await?;
-            Ok(TrackedDatagram {
-                socket: Box::new(HysteriaDatagram {
+            Ok(TrackedDatagram::new(
+                self,
+                Box::new(HysteriaDatagram {
                     association,
                     resolver: context.resolver.clone(),
                 }),
                 destination,
-                direct_ip_preference: None,
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                remote_destination: session.remote_addr().ip().to_string(),
-            })
+                None,
+                session.remote_addr().ip().to_string(),
+            ))
         })
     }
 }

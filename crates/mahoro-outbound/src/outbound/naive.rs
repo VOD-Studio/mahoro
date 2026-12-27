@@ -25,8 +25,8 @@ use tokio::time::timeout;
 
 use super::{ech, quic_socket, resolve_proxy_addrs, resolve_proxy_peer};
 use crate::adapter::{
-    BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, DirectIpPreference,
-    ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target, with_remote_ip,
+    BoxFuture, BoxedStream, DelayStore, DialContext, DirectIpPreference, ProxyAdapter, ProxyType,
+    TrackedDatagram, resolve_udp_target, with_remote_ip,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -422,23 +422,14 @@ impl ProxyAdapter for Naive {
             let uot_target = self.uot_version.destination().to_string();
             let stream = self.open_target(&uot_target, ctx).await?;
             let socket = UotClient::connect(stream, self.uot_version, destination).await?;
-            Ok(TrackedDatagram {
-                socket: Box::new(socket),
+            Ok(TrackedDatagram::new(
+                self,
+                Box::new(socket),
                 destination,
-                direct_ip_preference: None,
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                remote_destination: self.endpoint.server.clone(),
-            })
+                None,
+                self.endpoint.server.clone(),
+            ))
         })
-    }
-
-    fn record_delay(&self, delay_ms: u16) {
-        self.delays.push(delay_ms);
-    }
-
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
     }
 
     fn delay_store(&self) -> Option<&DelayStore> {

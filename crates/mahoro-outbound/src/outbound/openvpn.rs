@@ -21,9 +21,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
-    DirectIpPreference, PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram,
-    resolve_direct_udp_target, with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
+    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, resolve_direct_udp_target,
+    with_remote_ip,
 };
 
 use self::config::Config;
@@ -175,14 +175,6 @@ impl ProxyAdapter for OpenVpn {
         true
     }
 
-    fn record_delay(&self, delay: u16) {
-        self.delays.push(delay);
-    }
-
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
-    }
-
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)
     }
@@ -234,19 +226,18 @@ impl ProxyAdapter for OpenVpn {
             let destination =
                 udp_target(&link, &context.resolver, metadata, self.config.preference).await?;
             let socket = link.stack.bind_udp().await?;
-            Ok(TrackedDatagram {
-                socket: Box::new(StackDatagram {
+            Ok(TrackedDatagram::new(
+                self,
+                Box::new(StackDatagram {
                     socket,
                     link,
                     resolver: context.resolver.clone(),
                     preference: self.config.preference,
                 }),
                 destination,
-                direct_ip_preference: None,
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                remote_destination: self.config.server.clone(),
-            })
+                None,
+                self.config.server.clone(),
+            ))
         })
     }
 }

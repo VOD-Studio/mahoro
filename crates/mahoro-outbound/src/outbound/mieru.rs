@@ -17,9 +17,8 @@ use tokio::io::{ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
 
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
-    DirectIpPreference, DnsService, ProxyAdapter, ProxyType, TrackedDatagram,
-    with_pending_handshake, with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
+    DnsService, ProxyAdapter, ProxyType, TrackedDatagram, with_pending_handshake, with_remote_ip,
 };
 use pool::{Connection, Lease, LeasedStream, Pool};
 
@@ -377,23 +376,14 @@ impl ProxyAdapter for Mieru {
                 preference: self.preference,
                 _lease: lease,
             };
-            Ok(TrackedDatagram {
-                socket: Box::new(socket),
+            Ok(TrackedDatagram::new(
+                self,
+                Box::new(socket),
                 destination,
-                direct_ip_preference: None,
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                remote_destination: self.server.clone(),
-            })
+                None,
+                self.server.clone(),
+            ))
         })
-    }
-
-    fn record_delay(&self, delay_ms: u16) {
-        self.delays.push(delay_ms);
-    }
-
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
     }
 
     fn delay_store(&self) -> Option<&DelayStore> {

@@ -7,8 +7,8 @@ use mahoro_common::metadata::Metadata;
 use mahoro_net::dialer::DEFAULT_TCP_TIMEOUT;
 
 use crate::adapter::{
-    BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, ProxyAdapter, ProxyType,
-    TrackedDatagram, discard_datagram, terminal_stream,
+    BoxFuture, BoxedStream, DelayStore, DialContext, ProxyAdapter, ProxyType, TrackedDatagram,
+    discard_datagram, terminal_stream,
 };
 
 /// Reject outbound (`REJECT`, `REJECT-DROP`, `PASS`).
@@ -92,12 +92,6 @@ impl ProxyAdapter for RejectAdapter {
                 SocketAddr::new(ip, metadata.dst_port),
             ))
         })
-    }
-    fn record_delay(&self, delay_ms: u16) {
-        self.delays.push(delay_ms);
-    }
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
     }
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)

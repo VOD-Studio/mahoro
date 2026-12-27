@@ -15,9 +15,8 @@ use mahoro_transport::socks5::SocksAddr;
 use mahoro_transport::ws::{WsOptions, connect_ws};
 
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
-    DirectIpPreference, ProxyAdapter, ProxyType, TrackedDatagram, resolve_direct_udp_target,
-    with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
+    ProxyAdapter, ProxyType, TrackedDatagram, resolve_direct_udp_target, with_remote_ip,
 };
 
 use super::{
@@ -289,23 +288,14 @@ impl ProxyAdapter for GostRelay {
                 .connect(&SocksAddr::from_socket_addr(destination), true, ctx)
                 .await
                 .map_err(|error| self.connect_error(true, error))?;
-            Ok(TrackedDatagram {
-                socket: Box::new(Datagrams::new(stream, destination)),
+            Ok(TrackedDatagram::new(
+                self,
+                Box::new(Datagrams::new(stream, destination)),
                 destination,
-                direct_ip_preference: Some(self.preference),
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                remote_destination: self.server.clone(),
-            })
+                Some(self.preference),
+                self.server.clone(),
+            ))
         })
-    }
-
-    fn record_delay(&self, delay_ms: u16) {
-        self.delays.push(delay_ms);
-    }
-
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
     }
 
     fn delay_store(&self) -> Option<&DelayStore> {

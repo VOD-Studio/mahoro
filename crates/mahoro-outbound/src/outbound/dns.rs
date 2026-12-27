@@ -11,8 +11,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext, DnsService,
-    ProxyAdapter, ProxyType, TrackedDatagram,
+    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DnsService, ProxyAdapter,
+    ProxyType, TrackedDatagram,
 };
 
 const TCP_QUERY_LIMIT: usize = if cfg!(feature = "low-memory") {
@@ -75,27 +75,18 @@ impl ProxyAdapter for DnsAdapter {
                 )
             });
             let (replies, inbox) = mpsc::channel(1);
-            Ok(TrackedDatagram {
-                socket: Box::new(DnsDatagram {
+            Ok(TrackedDatagram::new(
+                self,
+                Box::new(DnsDatagram {
                     service: ctx.dns_service(),
                     replies,
                     inbox: Mutex::new(inbox),
                 }),
-                destination: datagram_destination(metadata),
-                direct_ip_preference: None,
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                remote_destination: String::new(),
-            })
+                datagram_destination(metadata),
+                None,
+                String::new(),
+            ))
         })
-    }
-
-    fn record_delay(&self, delay_ms: u16) {
-        self.delays.push(delay_ms);
-    }
-
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
     }
 
     fn delay_store(&self) -> Option<&DelayStore> {

@@ -1053,18 +1053,36 @@ pub struct TrackedDatagram {
     pub remote_destination: String,
 }
 
+impl TrackedDatagram {
+    pub(crate) fn new(
+        adapter: &impl ProxyAdapter,
+        socket: Box<dyn DatagramSocket>,
+        destination: SocketAddr,
+        direct_ip_preference: Option<DirectIpPreference>,
+        remote_destination: String,
+    ) -> Self {
+        Self {
+            socket,
+            destination,
+            direct_ip_preference,
+            chain: display_chain(adapter.name()),
+            provider_chain: provider_chain(adapter.provider_name()),
+            remote_destination,
+        }
+    }
+}
+
 pub(crate) fn discard_datagram(
     adapter: &impl ProxyAdapter,
     destination: SocketAddr,
 ) -> TrackedDatagram {
-    TrackedDatagram {
-        socket: Box::new(DiscardDatagram),
+    TrackedDatagram::new(
+        adapter,
+        Box::new(DiscardDatagram),
         destination,
-        direct_ip_preference: None,
-        chain: display_chain(adapter.name()),
-        provider_chain: provider_chain(adapter.provider_name()),
-        remote_destination: String::new(),
-    }
+        None,
+        String::new(),
+    )
 }
 
 struct DiscardDatagram;
@@ -1359,10 +1377,17 @@ pub trait ProxyAdapter: Send + Sync {
     }
 
     /// Records a latency measurement (`0` indicates failure).
-    fn record_delay(&self, delay_ms: u16);
+    fn record_delay(&self, delay_ms: u16) {
+        if let Some(store) = self.delay_store() {
+            store.push(delay_ms);
+        }
+    }
 
     /// Returns recent latency measurements.
-    fn delay_history(&self) -> Vec<DelayHistory>;
+    fn delay_history(&self) -> Vec<DelayHistory> {
+        self.delay_store()
+            .map_or_else(Vec::new, DelayStore::history)
+    }
 
     fn delay_store(&self) -> Option<&DelayStore> {
         None

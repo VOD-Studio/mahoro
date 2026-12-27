@@ -21,9 +21,9 @@ use super::{
     ClientKeyFiles, StreamTls, ech, metadata_to_socks_addr, resolve_proxy_addrs, wrap_server_tls,
 };
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
-    DirectIpPreference, PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram,
-    resolve_udp_target, with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
+    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target,
+    with_remote_ip,
 };
 
 pub(super) struct TrustTunnel {
@@ -300,24 +300,14 @@ impl ProxyAdapter for TrustTunnel {
                     (Box::new(socket), peer)
                 }
             };
-            Ok(TrackedDatagram {
+            Ok(TrackedDatagram::new(
+                self,
                 socket,
                 destination,
-                direct_ip_preference: None,
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                remote_destination: peer
-                    .map_or_else(|| self.endpoint.server.clone(), |ip| ip.to_string()),
-            })
+                None,
+                peer.map_or_else(|| self.endpoint.server.clone(), |ip| ip.to_string()),
+            ))
         })
-    }
-
-    fn record_delay(&self, delay_ms: u16) {
-        self.delays.push(delay_ms);
-    }
-
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
     }
 
     fn delay_store(&self) -> Option<&DelayStore> {

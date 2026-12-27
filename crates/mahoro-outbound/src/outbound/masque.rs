@@ -32,9 +32,9 @@ use self::quic::MasqueQuic;
 use super::ip_stack_config::{local_addresses, tcp_congestion};
 use super::resolve_target_addrs;
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
-    DirectIpPreference, PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram,
-    resolve_direct_udp_target, with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
+    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, resolve_direct_udp_target,
+    with_remote_ip,
 };
 
 const DEFAULT_SNI: &str = "consumer-masque.cloudflareclient.com";
@@ -364,12 +364,6 @@ impl ProxyAdapter for Masque {
     fn is_l3_protocol(&self, _: &Metadata) -> bool {
         true
     }
-    fn record_delay(&self, delay: u16) {
-        self.delays.push(delay);
-    }
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
-    }
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)
     }
@@ -421,19 +415,18 @@ impl ProxyAdapter for Masque {
             let destination =
                 resolve_datagram(&link, &context.resolver, metadata, self.route.preference).await?;
             let socket = link.stack.bind_udp().await?;
-            Ok(TrackedDatagram {
-                socket: Box::new(StackDatagram {
+            Ok(TrackedDatagram::new(
+                self,
+                Box::new(StackDatagram {
                     socket,
                     link,
                     resolver: context.resolver.clone(),
                     preference: self.route.preference,
                 }),
                 destination,
-                direct_ip_preference: None,
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                remote_destination: String::new(),
-            })
+                None,
+                String::new(),
+            ))
         })
     }
 }

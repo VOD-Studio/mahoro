@@ -235,14 +235,13 @@ impl ProxyAdapter for SingMuxAdapter {
                 .client
                 .connect_udp(destination, || self.dial_carrier(ctx))
                 .await?;
-            Ok(TrackedDatagram {
-                socket: Box::new(socket),
+            Ok(TrackedDatagram::new(
+                self,
+                Box::new(socket),
                 destination,
-                direct_ip_preference: None,
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                remote_destination: self.server.clone(),
-            })
+                None,
+                self.server.clone(),
+            ))
         })
     }
 

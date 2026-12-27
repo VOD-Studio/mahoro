@@ -24,8 +24,8 @@ use tokio::task::JoinHandle;
 use url::Url;
 
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
-    DirectIpPreference, ProxyAdapter, ProxyType, TrackedDatagram, with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
+    ProxyAdapter, ProxyType, TrackedDatagram, with_remote_ip,
 };
 
 mod doh;
@@ -949,26 +949,17 @@ impl ProxyAdapter for Tailscale {
             }
             let runtime = self.running(ctx).await?;
             let destination = runtime.target(metadata).await?;
-            Ok(TrackedDatagram {
-                socket: Box::new(TailnetDatagram {
+            Ok(TrackedDatagram::new(
+                self,
+                Box::new(TailnetDatagram {
                     transport: runtime.open_udp(destination.ip()).await?,
                     runtime: runtime.clone(),
                 }),
                 destination,
-                direct_ip_preference: None,
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                remote_destination: String::new(),
-            })
+                None,
+                String::new(),
+            ))
         })
-    }
-
-    fn record_delay(&self, delay: u16) {
-        self.delays.push(delay);
-    }
-
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
     }
 
     fn delay_store(&self) -> Option<&DelayStore> {

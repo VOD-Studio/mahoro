@@ -4,8 +4,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 use mahoro_common::metadata::Metadata;
 
 use crate::adapter::{
-    BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, ProxyAdapter, ProxyType,
-    RematchTarget, TrackedDatagram, discard_datagram, terminal_stream,
+    BoxFuture, BoxedStream, DelayStore, DialContext, ProxyAdapter, ProxyType, RematchTarget,
+    TrackedDatagram, discard_datagram, terminal_stream,
 };
 
 pub(super) struct RematchAdapter {
@@ -64,13 +64,5 @@ impl ProxyAdapter for RematchAdapter {
 
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)
-    }
-
-    fn record_delay(&self, delay_ms: u16) {
-        self.delays.push(delay_ms);
-    }
-
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
     }
 }

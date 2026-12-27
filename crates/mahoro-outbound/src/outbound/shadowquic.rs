@@ -28,9 +28,9 @@ use tokio::time::{Instant, timeout_at};
 
 use super::{metadata_to_socks_addr, quic_socket};
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
-    DirectIpPreference, PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram,
-    resolve_udp_target, with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
+    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target,
+    with_remote_ip,
 };
 
 mod resumption;
@@ -468,12 +468,6 @@ impl ProxyAdapter for ShadowQuic {
     fn support_udp(&self) -> bool {
         true
     }
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
-    }
-    fn record_delay(&self, delay: u16) {
-        self.delays.push(delay);
-    }
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)
     }
@@ -499,17 +493,16 @@ impl ProxyAdapter for ShadowQuic {
             let destination = resolve_udp_target(&context.resolver, metadata).await?;
             let client = self.client(context).await?;
             let association = client.associate(self.udp_over_stream).await?;
-            Ok(TrackedDatagram {
-                socket: Box::new(ShadowDatagram {
+            Ok(TrackedDatagram::new(
+                self,
+                Box::new(ShadowDatagram {
                     association,
                     resolver: context.resolver.clone(),
                 }),
                 destination,
-                direct_ip_preference: None,
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                remote_destination: client.peer_ip().to_string(),
-            })
+                None,
+                client.peer_ip().to_string(),
+            ))
         })
     }
 }

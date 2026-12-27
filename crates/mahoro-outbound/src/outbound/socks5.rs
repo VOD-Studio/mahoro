@@ -14,8 +14,8 @@ use tokio::sync::Mutex;
 
 use super::{DatagramRelay, StreamNetwork, StreamTls, dial_server_stream, metadata_to_socks_addr};
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext, ProxyAdapter,
-    ProxyType, TrackedDatagram, resolve_udp_target,
+    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, ProxyAdapter, ProxyType,
+    TrackedDatagram, resolve_udp_target,
 };
 
 #[derive(Debug)]
@@ -182,29 +182,19 @@ impl ProxyAdapter for Socks5Adapter {
             .await?;
             let address = self.relay_address(bind, ctx).await?;
             let relay = DatagramRelay::bind(address, ctx).await?;
-            Ok(TrackedDatagram {
-                socket: Box::new(Socks5Datagram {
+            Ok(TrackedDatagram::new(
+                self,
+                Box::new(Socks5Datagram {
                     control: Mutex::new(control),
                     relay,
                 }),
-                destination: target,
-                direct_ip_preference: None,
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                remote_destination: self.server.clone(),
-            })
+                target,
+                None,
+                self.server.clone(),
+            ))
         })
-    }
-    fn record_delay(&self, delay_ms: u16) {
-        self.delays.push(delay_ms);
-    }
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
     }
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)
-    }
-    fn alive(&self) -> bool {
-        self.delays.alive()
     }
 }

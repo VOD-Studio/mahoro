@@ -27,8 +27,8 @@ use super::{
     parse_restls_plugin, parse_shadow_tls_plugin, shadowsocks_plugin,
 };
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext, ProxyAdapter,
-    ProxyType, TrackedDatagram, resolve_udp_target, with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, ProxyAdapter, ProxyType,
+    TrackedDatagram, resolve_udp_target, with_remote_ip,
 };
 
 #[derive(Debug)]
@@ -690,26 +690,16 @@ impl ProxyAdapter for ShadowsocksAdapter {
                     })
                 }
             };
-            Ok(TrackedDatagram {
+            Ok(TrackedDatagram::new(
+                self,
                 socket,
-                destination: target,
-                direct_ip_preference: None,
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                remote_destination: self.server.clone(),
-            })
+                target,
+                None,
+                self.server.clone(),
+            ))
         })
-    }
-    fn record_delay(&self, delay_ms: u16) {
-        self.delays.push(delay_ms);
-    }
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
     }
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)
-    }
-    fn alive(&self) -> bool {
-        self.delays.alive()
     }
 }

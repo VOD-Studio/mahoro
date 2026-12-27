@@ -35,9 +35,9 @@ use super::{
     parse_restls, parse_shadow_tls, parse_v2ray_jls, parse_v2ray_tls_opts, stream_alpn, tlsmirror,
 };
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
-    DirectIpPreference, ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target,
-    with_pending_handshake, with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
+    ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target, with_pending_handshake,
+    with_remote_ip,
 };
 
 #[derive(Debug)]
@@ -466,26 +466,16 @@ impl ProxyAdapter for VmessAdapter {
                 }
                 VmessUdpMode::Xudp => Box::new(Xudp::new(stream, target, xudp_source(metadata))),
             };
-            Ok(TrackedDatagram {
+            Ok(TrackedDatagram::new(
+                self,
                 socket,
-                destination: target,
-                direct_ip_preference: None,
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                remote_destination: self.server.clone(),
-            })
+                target,
+                None,
+                self.server.clone(),
+            ))
         })
-    }
-    fn record_delay(&self, delay_ms: u16) {
-        self.delays.push(delay_ms);
-    }
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
     }
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)
-    }
-    fn alive(&self) -> bool {
-        self.delays.alive()
     }
 }

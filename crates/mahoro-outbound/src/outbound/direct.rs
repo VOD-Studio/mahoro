@@ -17,8 +17,8 @@ use tokio::net::UdpSocket;
 
 use super::resolve_target_addrs;
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
-    DirectIpPreference, OwnedDatagram, ProxyAdapter, ProxyType, RawDatagram, TrackedDatagram,
+    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
+    OwnedDatagram, ProxyAdapter, ProxyType, RawDatagram, TrackedDatagram,
     resolve_direct_udp_target, with_pending_handshake, with_remote_ip,
 };
 
@@ -453,25 +453,18 @@ impl ProxyAdapter for DirectAdapter {
                     .ok()
                     .map(|addr| detector.register_udp(addr.port()))
             });
-            Ok(TrackedDatagram {
-                socket: Box::new(DirectDatagram {
+            Ok(TrackedDatagram::new(
+                self,
+                Box::new(DirectDatagram {
                     _registration: registration,
                     socket,
                     dual_stack,
                 }),
-                destination: target,
-                direct_ip_preference: Some(self.config.ip_preference),
-                chain: crate::adapter::display_chain(self.name()),
-                provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                remote_destination: String::new(),
-            })
+                target,
+                Some(self.config.ip_preference),
+                String::new(),
+            ))
         })
-    }
-    fn record_delay(&self, delay_ms: u16) {
-        self.delays.push(delay_ms);
-    }
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
     }
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)

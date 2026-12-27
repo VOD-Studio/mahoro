@@ -13,8 +13,7 @@ use tokio::io::{AsyncWriteExt, BufReader};
 
 use super::{StreamNetwork, StreamTls, dial_server_stream};
 use crate::adapter::{
-    BoxFuture, BoxedStream, DelayHistory, DelayStore, DialContext, ProxyAdapter, ProxyType,
-    with_remote_ip,
+    BoxFuture, BoxedStream, DelayStore, DialContext, ProxyAdapter, ProxyType, with_remote_ip,
 };
 
 #[derive(Debug)]
@@ -201,16 +200,7 @@ impl ProxyAdapter for HttpAdapter {
             }
         })
     }
-    fn record_delay(&self, delay_ms: u16) {
-        self.delays.push(delay_ms);
-    }
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
-    }
     fn delay_store(&self) -> Option<&DelayStore> {
         Some(&self.delays)
-    }
-    fn alive(&self) -> bool {
-        self.delays.alive()
     }
 }

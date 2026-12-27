@@ -44,9 +44,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
 use crate::adapter::{
-    BoxFuture, BoxedStream, DatagramSocket, DelayHistory, DelayStore, DialContext,
-    DirectIpPreference, PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram,
-    resolve_udp_target, with_remote_ip,
+    BoxFuture, BoxedStream, DatagramSocket, DelayStore, DialContext, DirectIpPreference,
+    PooledDialContext, ProxyAdapter, ProxyType, TrackedDatagram, resolve_udp_target,
+    with_remote_ip,
 };
 
 use super::{quic_socket, resolve_proxy_addrs, resolve_proxy_peer};
@@ -1202,36 +1202,26 @@ impl ProxyAdapter for SudokuAdapter {
                     let Connected { mut stream, .. } =
                         endpoint.connect(context, split_pool.as_ref()).await?;
                     SessionRequest::UdpOverTcp.write(&mut stream).await?;
-                    Ok(TrackedDatagram {
-                        socket: Box::new(uot::Client::new(stream)),
+                    Ok(TrackedDatagram::new(
+                        self,
+                        Box::new(uot::Client::new(stream)),
                         destination,
-                        direct_ip_preference: None,
-                        chain: crate::adapter::display_chain(self.name()),
-                        provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                        remote_destination: endpoint.host.clone(),
-                    })
+                        None,
+                        endpoint.host.clone(),
+                    ))
                 }
                 SudokuMode::V2(v2) => {
                     let dgrams = v2.listen_datagrams(context).await?;
-                    Ok(TrackedDatagram {
-                        socket: Box::new(V2DatagramSocket(dgrams)),
+                    Ok(TrackedDatagram::new(
+                        self,
+                        Box::new(V2DatagramSocket(dgrams)),
                         destination,
-                        direct_ip_preference: None,
-                        chain: crate::adapter::display_chain(self.name()),
-                        provider_chain: crate::adapter::provider_chain(self.provider_name()),
-                        remote_destination: v2.host.clone(),
-                    })
+                        None,
+                        v2.host.clone(),
+                    ))
                 }
             }
         })
-    }
-
-    fn record_delay(&self, delay_ms: u16) {
-        self.delays.push(delay_ms);
-    }
-
-    fn delay_history(&self) -> Vec<DelayHistory> {
-        self.delays.history()
     }
 
     fn delay_store(&self) -> Option<&DelayStore> {
