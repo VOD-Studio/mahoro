@@ -118,6 +118,7 @@ pub(crate) fn socks_addr_to_metadata(
             | InboundType::AnyTls
             | InboundType::Hysteria2
             | InboundType::TrustTunnel
+            | InboundType::Naive
     );
     Metadata {
         network: Network::Tcp,

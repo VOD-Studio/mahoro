@@ -1,4 +1,4 @@
-//! Optional protobuf fields from Mieru v3.39.0 pkg/appctl/proto/base.proto.
+//! Optional protobuf fields from Mieru v3.41.0 pkg/appctl/proto/base.proto.
 //! Match the Go decoder's merging of repeated submessages and skipping of
 //! unknown fields, including known field numbers sent with another wire type.
 
@@ -15,6 +15,10 @@ pub(super) struct Fields {
     pub unlock_all: bool,
     pub fragment: Option<bool>,
     pub sleep_ms: Option<i32>,
+    pub fragment_target: Option<i32>,
+    pub fragment_min_len: Option<i32>,
+    pub fragment_max_len: Option<i32>,
+    pub fragment_max_fragments: Option<i32>,
     pub nonce: Option<i32>,
     pub apply_all: Option<bool>,
     pub min_nonce: Option<i32>,
@@ -56,6 +60,10 @@ impl Fields {
                         (0, 2) => self.unlock_all = value != 0,
                         (3, 1) => self.fragment = Some(value != 0),
                         (3, 2) => self.sleep_ms = number,
+                        (3, 3) => self.fragment_target = number,
+                        (3, 4) => self.fragment_min_len = number,
+                        (3, 5) => self.fragment_max_len = number,
+                        (3, 6) => self.fragment_max_fragments = number,
                         (4, 1) => self.nonce = number,
                         (4, 2) => self.apply_all = Some(value != 0),
                         (4, 3) => self.min_nonce = number,
@@ -88,6 +96,39 @@ impl Fields {
 
     pub fn validate(&self) -> Result<Vec<Vec<u8>>, String> {
         check_range("TCPFragment maxSleepMs", self.sleep_ms, 100)?;
+        if let Some(target) = self.fragment_target
+            && !(0..=1).contains(&target)
+        {
+            return Err(format!("TCPFragment target {target} is invalid"));
+        }
+        check_range("TCPFragment minLen", self.fragment_min_len, 1024)?;
+        check_range("TCPFragment maxLen", self.fragment_max_len, 1024)?;
+        if let (Some(min), Some(max)) = (self.fragment_min_len, self.fragment_max_len)
+            && min > 0
+            && max > 0
+            && min > max
+        {
+            return Err(format!(
+                "TCPFragment minLen {min} is greater than maxLen {max}"
+            ));
+        }
+        if let Some(max_fragments) = self.fragment_max_fragments {
+            if max_fragments < 0 {
+                return Err(format!(
+                    "TCPFragment maxFragments {max_fragments} is negative"
+                ));
+            }
+            if max_fragments == 1 {
+                return Err(format!(
+                    "TCPFragment maxFragments {max_fragments} must be 0 or at least 2"
+                ));
+            }
+            if max_fragments > 16 {
+                return Err(format!(
+                    "TCPFragment maxFragments {max_fragments} exceeds maximum value 16"
+                ));
+            }
+        }
         check_range("NoncePattern minLen", self.min_nonce, 12)?;
         check_range("NoncePattern maxLen", self.max_nonce, 12)?;
         if let (Some(min), Some(max)) = (self.min_nonce, self.max_nonce)

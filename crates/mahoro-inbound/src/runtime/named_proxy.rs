@@ -1,6 +1,7 @@
 pub(super) mod forwarding;
 mod hysteria2;
 mod kcptun;
+mod naive_quic;
 mod realm;
 mod shadowquic;
 mod tls;
@@ -20,11 +21,12 @@ use crate::anytls::AnyTlsService;
 use crate::http::handle_http_route;
 use crate::mieru::{MieruService, ServerReplay};
 use crate::mixed::{handle_mixed_route, handle_mixed_tcp_route};
+use crate::naive;
 use crate::shadow_tls::{relay_shadow_tls_v1, relay_shadow_tls_v2, relay_shadow_tls_v3};
 use crate::shadowsocks::ShadowsocksService;
 use crate::snell::SnellService;
 use crate::socks::{SocksUdpSessions, handle_socks_route, handle_socks_tcp_route};
-use crate::sudoku::SudokuService;
+use crate::sudoku::{OwnedProxyRoute as SudokuOwnedRoute, SudokuService};
 use crate::trojan::{
     TrojanHttpOptions, TrojanUsers, handle_trojan_http, handle_trojan_route_current,
 };
@@ -71,6 +73,7 @@ struct ActiveProxyListener {
     realm: Option<realm::Service>,
     shadowquic: Option<ShadowQuicOptions>,
     trusttunnel_quic: Option<Arc<trusttunnel_quic::Security>>,
+    naive_quic: Option<Arc<naive_quic::Security>>,
 }
 
 struct ListenerTask {
@@ -344,6 +347,7 @@ enum Authentication {
     Mieru(Arc<MieruService>),
     Sudoku(Arc<SudokuService>),
     TrustTunnel(Arc<AuthStore>),
+    Naive(Arc<AuthStore>),
 }
 
 impl Authentication {
@@ -379,11 +383,28 @@ impl Authentication {
             Ok(Self::Mieru(Arc::new(service)))
         } else if let Some(options) = &config.sudoku {
             Ok(Self::Sudoku(Arc::new(SudokuService::new(
-                options, config.mux,
+                options,
+                config.mux,
+                current_tunnel(),
             )?)))
         } else if config.protocol == NamedProxyProtocol::TrustTunnel {
             Ok(Self::TrustTunnel(Arc::new(AuthStore::from_credentials(
                 config.users.iter().flatten().cloned(),
+            ))))
+        } else if config.protocol == NamedProxyProtocol::Naive {
+            let users = config.users.as_deref().unwrap_or_default();
+            if users.is_empty() {
+                return Err("naive: at least one user is required".to_owned());
+            }
+            for (username, _) in users {
+                if username.is_empty() || username.contains(':') {
+                    return Err(
+                        "naive: username must be nonempty and cannot contain a colon".to_owned(),
+                    );
+                }
+            }
+            Ok(Self::Naive(Arc::new(AuthStore::from_credentials(
+                users.iter().cloned(),
             ))))
         } else if matches!(config.protocol, NamedProxyProtocol::AnyTls { .. }) {
             Ok(Self::AnyTls {
@@ -439,12 +460,17 @@ impl ActiveProxyListener {
                 }
             }
         }
-        // TrustTunnel closes HTTP/3 after the TCP service has drained.
+        // TrustTunnel and Naive close HTTP/3 after the TCP service has drained.
         if self
             .config
             .trusttunnel
             .as_ref()
             .is_some_and(|options| options.transports() == (true, true))
+            || self
+                .config
+                .naive
+                .as_ref()
+                .is_some_and(|options| options.transports() == (true, true))
         {
             let tcp = self
                 .tasks
@@ -582,6 +608,19 @@ impl ProxyListeners {
                             continue;
                         }
                     };
+                    let naive_quic = match config
+                        .naive
+                        .as_ref()
+                        .filter(|options| options.transports().1)
+                        .map(|_| naive_quic::Security::load(home, &config.tls))
+                        .transpose()
+                    {
+                        Ok(security) => security,
+                        Err(error) => {
+                            report(&config.listener.name, &error)?;
+                            continue;
+                        }
+                    };
                     let realm = match config.realm.clone().map(realm::Service::new).transpose() {
                         Ok(realm) => realm,
                         Err(error) => {
@@ -597,6 +636,7 @@ impl ProxyListeners {
                         realm,
                         shadowquic,
                         trusttunnel_quic,
+                        naive_quic,
                     })
                 }
             };
@@ -634,11 +674,35 @@ impl ProxyListeners {
                 NamedProxyProtocol::ShadowQuic
                 | NamedProxyProtocol::Hysteria2
                 | NamedProxyProtocol::Tuic => &[ListenerTransport::Udp],
+                NamedProxyProtocol::Sudoku => match active
+                    .config
+                    .sudoku
+                    .as_ref()
+                    .expect("Sudoku options")
+                    .transports()
+                {
+                    (true, true) => &[ListenerTransport::Tcp, ListenerTransport::Udp],
+                    (true, false) => &[ListenerTransport::Tcp],
+                    (false, true) => &[ListenerTransport::Udp],
+                    (false, false) => &[],
+                },
                 NamedProxyProtocol::TrustTunnel => match active
                     .config
                     .trusttunnel
                     .as_ref()
                     .expect("TrustTunnel options")
+                    .transports()
+                {
+                    (true, true) => &[ListenerTransport::Tcp, ListenerTransport::Udp],
+                    (true, false) => &[ListenerTransport::Tcp],
+                    (false, true) => &[ListenerTransport::Udp],
+                    (false, false) => &[],
+                },
+                NamedProxyProtocol::Naive => match active
+                    .config
+                    .naive
+                    .as_ref()
+                    .expect("Naive options")
                     .transports()
                 {
                     (true, true) => &[ListenerTransport::Tcp, ListenerTransport::Udp],
@@ -685,6 +749,7 @@ impl ProxyListeners {
                             || active.config.hysteria2.is_some()
                             || active.config.tuic.is_some()
                             || active.config.trusttunnel.is_some()
+                            || active.config.naive.is_some()
                             || active.realm.is_some()
                         {
                             bound.clear();
@@ -696,7 +761,9 @@ impl ProxyListeners {
                     && matches!(
                         active.config.protocol,
                         NamedProxyProtocol::Shadowsocks { .. }
+                            | NamedProxyProtocol::Sudoku
                             | NamedProxyProtocol::TrustTunnel
+                            | NamedProxyProtocol::Naive
                             | NamedProxyProtocol::Hysteria2
                             | NamedProxyProtocol::Tuic
                             | NamedProxyProtocol::ShadowQuic
@@ -747,7 +814,9 @@ impl ProxyListeners {
                     (BoundListener::Tcp(listener), _, None) => {
                         let managed = active.config.tlsmirror.is_some()
                             || active.config.mieru.is_some()
-                            || active.config.trusttunnel.is_some();
+                            || active.config.trusttunnel.is_some()
+                            || active.config.naive.is_some()
+                            || active.config.sudoku.as_ref().is_some_and(|s| s.is_v2());
                         let closing = managed.then(|| {
                             let (close, closing) = oneshot::channel();
                             stop = Some(close);
@@ -781,6 +850,28 @@ impl ProxyListeners {
                             active.tls.as_ref().map(|tls| tls.acceptor.clone()),
                             closing,
                         ))
+                    }
+                    (BoundListener::Udp(socket), None, _)
+                        if let Authentication::Sudoku(service) = &auth =>
+                    {
+                        let (close, closing) = oneshot::channel();
+                        stop = Some(close);
+                        let service = service.clone();
+                        let live = live.clone();
+                        let name = base.name.clone();
+                        let owned = SudokuOwnedRoute {
+                            name: base.name.clone(),
+                            proxy: base.proxy.clone(),
+                            rule: base.rule.clone(),
+                        };
+                        crate::listener::start_service(async move {
+                            let tunnel: CurrentTunnel = Arc::new(move || live().tunnel);
+                            if let Err(error) =
+                                service.serve_udp(socket, owned, tunnel, closing).await
+                            {
+                                daemon_error!("Listener {name} receive err: {error}");
+                            }
+                        })
                     }
                     (BoundListener::Udp(socket), None, _)
                         if let Authentication::Mieru(service) = &auth =>
@@ -846,6 +937,27 @@ impl ProxyListeners {
                             (&active.trusttunnel_quic, &auth) =>
                     {
                         match trusttunnel_quic::spawn(
+                            socket,
+                            active.config.clone(),
+                            users.clone(),
+                            live.clone(),
+                            security.clone(),
+                        ) {
+                            Ok((task, close)) => {
+                                stop = Some(close);
+                                task
+                            }
+                            Err(error) => {
+                                report(&base.name, &error)?;
+                                continue;
+                            }
+                        }
+                    }
+                    (BoundListener::Udp(socket), None, _)
+                        if let (Some(security), Authentication::Naive(users)) =
+                            (&active.naive_quic, &auth) =>
+                    {
+                        match naive_quic::spawn(
                             socket,
                             active.config.clone(),
                             users.clone(),
@@ -1015,6 +1127,13 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
             return Ok(None);
         }
     }
+    if let Some(naive) = &config.naive {
+        let (listen_tcp, listen_udp) = naive.validate_transports()?;
+        let has_cert = tls::validate_naive_tls(home, options, listen_udp)?;
+        if !listen_tcp || !has_cert {
+            return Ok(None);
+        }
+    }
     let client_auth_mode = ClientAuthMode::from_config(
         &options.client_auth_type,
         !options.client_auth_cert.is_empty(),
@@ -1085,6 +1204,7 @@ fn load_tls(home: &Path, config: &NamedProxyConfig) -> Result<Option<tls::ProxyT
             grpc: !config.grpc_service_name.is_empty(),
             mekya: config.mekya.is_some(),
             xhttp: config.xhttp.is_some(),
+            naive: config.naive.is_some(),
         },
     )?;
     let security_modes = [
@@ -1196,7 +1316,10 @@ async fn serve(
             &tls,
             Some(tls::Acceptor::Jls(_) | tls::Acceptor::Restls(_) | tls::Acceptor::Reality(_))
         ) || matches!(&config.shadow_tls, Some(ShadowTls::V3(_)))
-            || matches!(&auth, Authentication::TrustTunnel(_)))
+            || matches!(
+                &auth,
+                Authentication::TrustTunnel(_) | Authentication::Naive(_)
+            ))
         .then(|| watch::channel(()))
         .unzip();
     let managed = stop.is_some();
@@ -1224,8 +1347,10 @@ async fn serve(
                             .brutal
                             .map(|_| BrutalSocket::capture(&stream).map(Arc::new));
                         let connection = ProxyConnection::new(peer, local, socket.as_ref());
-                        let current_tunnel = || live().tunnel;
-                        let _ = service.handle_tcp(stream, connection, route(&config), current_tunnel).await;
+                        let current_tunnel = move || live().tunnel;
+                        let _ = service
+                            .handle_tcp(stream, connection, route(&config), current_tunnel)
+                            .await;
                     });
                     continue;
                 }
@@ -1247,6 +1372,10 @@ async fn serve(
                         Authentication::TrustTunnel(users) => {
                             let closing = listener_shutdown.expect("TrustTunnel shutdown");
                             serve_trusttunnel(stream, connection, &config, users, live, tls, closing).await;
+                        }
+                        Authentication::Naive(users) => {
+                            let closing = listener_shutdown.expect("Naive shutdown");
+                            serve_naive(stream, connection, &config, users, live, tls, closing).await;
                         }
                         _ if tls.is_none()
                             && config.shadow_tls.is_none()
@@ -1284,7 +1413,10 @@ async fn serve(
             _ = connections.join_next(), if !connections.is_empty() => {}
         }
     }
-    if matches!(auth, Authentication::TrustTunnel(_)) {
+    if matches!(
+        auth,
+        Authentication::TrustTunnel(_) | Authentication::Naive(_)
+    ) {
         drop(listener);
         drop(listener_lifetime);
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1328,6 +1460,45 @@ async fn serve_trusttunnel(
             }
         }
         _ => unreachable!("the TrustTunnel listener requires TLS certificates"),
+    }
+}
+
+async fn serve_naive(
+    stream: TcpStream,
+    connection: ProxyConnection,
+    config: &NamedProxyConfig,
+    users: Arc<AuthStore>,
+    live: Live,
+    tls: Option<tls::Acceptor>,
+    mut closing: watch::Receiver<()>,
+) {
+    use mahoro_transport::naive::server::serve_until;
+
+    let handler = naive::handler(
+        users,
+        move || connection.clone(),
+        route(config),
+        move || live().tunnel,
+    );
+    let shutdown = async move {
+        let _ = closing.changed().await;
+    };
+    match tls {
+        None => {
+            let _ = serve_until(stream, handler, shutdown).await;
+        }
+        Some(tls::Acceptor::Rustls(tls_config)) => {
+            let acceptor = tokio_rustls::TlsAcceptor::from(tls_config.get_inner());
+            if let Ok(stream) = acceptor.accept(stream).await {
+                let _ = serve_until(stream, handler, shutdown).await;
+            }
+        }
+        Some(tls::Acceptor::Ech(acceptor)) => {
+            if let Ok((stream, ())) = acceptor.accept(stream, ()).await {
+                let _ = serve_until(stream, handler, shutdown).await;
+            }
+        }
+        _ => unreachable!("unexpected TLS acceptor on Naive listener"),
     }
 }
 
@@ -1770,6 +1941,9 @@ async fn handle_proxy(
         Authentication::TrustTunnel(_) => {
             unreachable!("the named listener handles TrustTunnel directly")
         }
+        Authentication::Naive(_) => {
+            unreachable!("the named listener handles Naive directly")
+        }
         Authentication::Trojan {
             users,
             current_tunnel,
@@ -1885,6 +2059,7 @@ async fn handle_proxy(
         | NamedProxyProtocol::Mieru
         | NamedProxyProtocol::Sudoku
         | NamedProxyProtocol::TrustTunnel
+        | NamedProxyProtocol::Naive
         | NamedProxyProtocol::ShadowQuic
         | NamedProxyProtocol::Hysteria2
         | NamedProxyProtocol::Tuic
@@ -1929,6 +2104,60 @@ mod tests {
                 client.read_to_end(&mut output).await.unwrap();
                 assert_eq!(output, expected.unwrap());
             }
+        }
+    }
+
+    #[test]
+    fn naive_tls_and_network_validation_matches_reference_errors() {
+        let home = Path::new(".");
+        let make = |json: &str| {
+            let yaml = format!("listeners: [{json}]\n");
+            mahoro_core::config::unmarshal_raw_config(yaml.as_bytes())
+                .unwrap()
+                .parse_listeners()
+                .unwrap()
+                .named_proxy
+                .pop()
+                .unwrap()
+        };
+
+        for (json, expected) in [
+            (
+                r#"{"name":"n","type":"naive","users":[{"username":"a","password":"b"}],"network":["tcp","bad"]}"#,
+                "naive: unsupported network \"bad\"",
+            ),
+            (
+                r#"{"name":"n","type":"naive","users":[{"username":"a","password":"b"}],"network":["udp"]}"#,
+                "naive: QUIC requires a certificate and private-key",
+            ),
+            (
+                r#"{"name":"n","type":"naive","users":[{"username":"a","password":"b"}],"certificate":"cert.pem"}"#,
+                "naive: certificate and private-key must be set together",
+            ),
+            (
+                r#"{"name":"n","type":"naive","users":[{"username":"a","password":"b"}],"ech-key":"ech.pem"}"#,
+                "naive: ECH and client authentication require TLS",
+            ),
+            (
+                r#"{"name":"n","type":"naive","users":[{"username":"a","password":"b"}],"client-auth-cert":"ca.pem"}"#,
+                "naive: ECH and client authentication require TLS",
+            ),
+            (
+                r#"{"name":"n","type":"naive","users":[{"username":"a","password":"b"}],"certificate":"-----BEGIN CERTIFICATE-----\n","private-key":"-----BEGIN PRIVATE KEY-----\n","client-auth-type":"bogus"}"#,
+                "naive: invalid client-auth-type \"bogus\"",
+            ),
+            (
+                r#"{"name":"n","type":"naive","users":[{"username":"a","password":"b"}],"certificate":"-----BEGIN CERTIFICATE-----\n","private-key":"-----BEGIN PRIVATE KEY-----\n","client-auth-type":"require-and-verify"}"#,
+                "naive: client-auth-cert is required for client certificate verification",
+            ),
+            (
+                r#"{"name":"n","type":"naive","users":[{"username":"a","password":"b"}],"certificate":"-----BEGIN CERTIFICATE-----\n","private-key":"-----BEGIN PRIVATE KEY-----\n","client-auth-cert":"-----BEGIN NOT A CERT-----\n-----END NOT A CERT-----\n"}"#,
+                "naive: client-auth-cert contains no certificates",
+            ),
+        ] {
+            let config = make(json);
+            let err = load_tls(home, &config).err().expect(expected);
+            assert_eq!(err, expected);
         }
     }
 }

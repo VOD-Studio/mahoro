@@ -14,7 +14,7 @@ use crate::tcp_metadata::SessionControl;
 use crate::traffic::TrafficPattern;
 use crate::udp_header::HeaderCodec;
 
-const CLOSE_WAIT: Duration = Duration::from_secs(1);
+const CLOSE_WAIT: Duration = Duration::from_secs(3);
 
 pub(super) struct Worker<IO> {
     pub(super) socket: Arc<IO>,

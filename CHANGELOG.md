@@ -1,5 +1,14 @@
 # Changelog
 
+## [v1.19.36](docs/releases/v1.19.36.md)
+
+Sync compatibility baseline with Mihomo v1.19.36.
+
+- Implement full Sudoku v2 (`tsudoku`) transport, outbound, inbound, and `sudoku-v2-keypair` / `sudoku-v2-user` CLI generators (including `tsumux`, native UDP QUIC, and `httpht` HTTP mask), and switch Sudoku v1 from `padding-min`/`padding-max` to `padding-rate`.
+- Implement NaiveProxy (`type: naive`) inbound (HTTP/1.1, HTTP/2, HTTP/3 CONNECT, 8-frame padding negotiation, `preamble:0`, UoT v1/v2, mTLS, ECH, QUIC congestion control) and native Rust outbound (`https`, `http`, `quic`, custom PEM `ca`, ECH, `extra-headers`, `insecure-concurrency`, `idle-timeout`/`tunnel-timeout`, UoT v1/v2) gated by `proto-naive` / `no_naive`.
+- Support `keep-fixed` in `/group/{name}/delay`, reject out-of-range integer ranges, retry `AF_INET6` for Linux dual-stack IPv4 process lookup, fall back to `KERN_PROCARGS2` on macOS, default omitted Mekya polling interval to 200ms, preserve Trojan WS host and decode padded legacy SS share links, and align UoT short framed UDP reads.
+- Update Tailscale (`advertise-tags` and OAuth auth keys), SSH (`ssh-mldsa44-ed25519` composite keys), and Mieru v3.41.0 (`traffic-pattern`, mandatory user hint, UDP close). Document intentional omission of `mihomo yq` and the native Rust Naive outbound stack in ADR-017.
+
 ## [v1.19.35](docs/releases/v1.19.35.md)
 
 Sync compatibility baseline with Mihomo v1.19.35.

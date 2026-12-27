@@ -92,29 +92,69 @@ impl TrafficPattern {
         Ok((prefix, suffix))
     }
 
-    /// Only session controls go through the pinned stream fragmenter.
-    pub(crate) async fn write_control(
+    /// Writes an encrypted TCP segment with v3.41.0 TCP fragmentation when enabled.
+    pub(crate) async fn write_segment(
         &self,
         out: &mut (impl AsyncWrite + Unpin),
         mut bytes: &[u8],
+        is_session: bool,
+        first_write: bool,
     ) -> io::Result<()> {
-        if !self.fragment {
+        if !self.should_fragment_write(is_session, first_write)
+            || bytes.len() <= 1
+            || self.fragment_max_fragments == 1
+        {
             return out.write_all(bytes).await;
         }
-        let min = bytes.len().isqrt() + 1;
-        let max = min.max(bytes.len() / 2);
-        while !bytes.is_empty() {
-            let len = rand::random_range(min..=max).min(bytes.len());
+        let max_fragments = if self.fragment_max_fragments == 0 || self.fragment_max_fragments > 16
+        {
+            16
+        } else {
+            usize::from(self.fragment_max_fragments)
+        };
+        let (min_len, max_len) = tcp_fragment_bounds(
+            bytes.len(),
+            usize::from(self.fragment_min_len),
+            usize::from(self.fragment_max_len),
+        );
+        let max_sleep_ms = self.max_sleep_ms.min(100);
+        for frag_idx in 0.. {
+            if bytes.is_empty() {
+                break;
+            }
+            let len = if frag_idx + 1 >= max_fragments {
+                bytes.len()
+            } else {
+                rand::random_range(min_len..=max_len).min(bytes.len())
+            };
             out.write_all(&bytes[..len]).await?;
             bytes = &bytes[len..];
-            if self.max_sleep_ms != 0 {
-                let ms = rand::random_range(0..=self.max_sleep_ms);
-                if ms != 0 {
-                    tokio::time::sleep(Duration::from_millis(u64::from(ms))).await;
-                }
+            if !bytes.is_empty() && max_sleep_ms > 0 {
+                let ms = rand::random_range(1..=max_sleep_ms);
+                tokio::time::sleep(Duration::from_millis(u64::from(ms))).await;
             }
         }
         Ok(())
+    }
+
+    fn should_fragment_write(&self, is_session: bool, first_write: bool) -> bool {
+        if !self.fragment {
+            return false;
+        }
+        match self.fragment_target {
+            1 => first_write,
+            _ => is_session,
+        }
+    }
+}
+
+fn tcp_fragment_bounds(total_len: usize, cfg_min: usize, cfg_max: usize) -> (usize, usize) {
+    let auto_min = total_len.isqrt() + 1;
+    match (cfg_min, cfg_max) {
+        (0, 0) => (auto_min, auto_min.max(total_len / 2)),
+        (0, max) => (auto_min.min((max / 2).max(1)), max),
+        (min, 0) => (min, min.max(total_len / 2)),
+        (min, max) => (min, min.max(max)),
     }
 }
 
@@ -243,5 +283,31 @@ mod tests {
                 assert!(UDP_OVERHEAD + wire_len + a.len() + b.len() <= MTU);
             }
         }
+    }
+
+    #[test]
+    fn tcp_fragment_bounds_and_targets_match_v341_rules() {
+        assert_eq!(tcp_fragment_bounds(100, 0, 0), (11, 50));
+        assert_eq!(tcp_fragment_bounds(100, 0, 10), (5, 10));
+        assert_eq!(tcp_fragment_bounds(100, 0, 1), (1, 1));
+        assert_eq!(tcp_fragment_bounds(100, 20, 0), (20, 50));
+        assert_eq!(tcp_fragment_bounds(100, 60, 0), (60, 60));
+        assert_eq!(tcp_fragment_bounds(100, 12, 32), (12, 32));
+
+        let session_target = TrafficPattern {
+            fragment: true,
+            fragment_target: 0,
+            ..TrafficPattern::default()
+        };
+        assert!(session_target.should_fragment_write(true, false));
+        assert!(!session_target.should_fragment_write(false, true));
+
+        let first_write_target = TrafficPattern {
+            fragment: true,
+            fragment_target: 1,
+            ..TrafficPattern::default()
+        };
+        assert!(first_write_target.should_fragment_write(false, true));
+        assert!(!first_write_target.should_fragment_write(true, false));
     }
 }

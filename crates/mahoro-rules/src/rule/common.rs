@@ -65,11 +65,10 @@ impl RuleText {
     }
 }
 
-fn parse_nonempty_rule_ranges<T: Ord>(
+fn parse_nonempty_rule_ranges<T: Copy + Default + Ord + TryFrom<u64>>(
     raw: &str,
-    narrow: impl Fn(u64) -> T,
 ) -> Result<Vec<RangeInclusive<T>>, RuleError> {
-    let ranges = parse_unsigned_ranges(raw, narrow)
+    let ranges = parse_unsigned_ranges::<T>(raw)
         .map_err(|err| RuleError::InvalidRange(format!("payloadRule error, {err}")))?;
     if ranges.is_empty() {
         return Err(RuleError::InvalidRange("payloadRule error".to_owned()));
@@ -756,7 +755,7 @@ pub struct PortRule {
 
 impl PortRule {
     pub fn new(payload: &str, adapter: &str, rule_type: RuleType) -> Result<Self, RuleError> {
-        let ranges = parse_nonempty_rule_ranges(payload, |port| port as u16)?;
+        let ranges = parse_nonempty_rule_ranges::<u16>(payload)?;
         Ok(Self {
             text: RuleText::new(payload, adapter),
             ranges,
@@ -817,7 +816,7 @@ pub struct DscpRule {
 
 impl DscpRule {
     pub fn new(payload: &str, adapter: &str) -> Result<Self, RuleError> {
-        let ranges = parse_unsigned_ranges(payload, |code| code as u8)
+        let ranges = parse_unsigned_ranges::<u8>(payload)
             .map_err(|err| RuleError::InvalidRange(format!("parse DSCP rule fail: {err}")))?;
         if ranges.iter().any(|range| *range.end() > 63) {
             return Err(RuleError::InvalidRange(
@@ -1188,7 +1187,7 @@ impl UidRule {
         if !cfg!(any(target_os = "linux", target_os = "android")) {
             return Err(RuleError::UidUnsupported);
         }
-        let ranges = parse_nonempty_rule_ranges(payload, |uid| uid as u32)?;
+        let ranges = parse_nonempty_rule_ranges::<u32>(payload)?;
         Ok(Self {
             text: RuleText::new(payload, adapter),
             ranges,

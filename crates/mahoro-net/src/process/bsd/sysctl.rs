@@ -16,6 +16,28 @@ pub(super) fn read(name: &CStr) -> io::Result<Vec<u8>> {
     })
 }
 
+#[cfg(target_os = "macos")]
+#[expect(
+    unsafe_code,
+    reason = "macOS falls back to KERN_PROCARGS2 via numeric sysctl MIB"
+)]
+pub(super) fn read_mib(mib: &mut [libc::c_int]) -> io::Result<Vec<u8>> {
+    read_with(|output, len| {
+        // SAFETY: mib is a valid initialized slice of MIB components. read_with provides a valid
+        // length pointer and either a null output or writable storage of the stated length.
+        unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                output,
+                len,
+                ptr::null_mut(),
+                0,
+            )
+        }
+    })
+}
+
 #[cfg(all(target_os = "freebsd", target_arch = "x86_64"))]
 #[expect(
     unsafe_code,

@@ -231,6 +231,30 @@ fn static_proxy_udp(decoder: &StructureDecoder<'_>) -> (UdpSupport, Option<Strin
         ),
         "direct" | "reject" | "rematch" | "dns" | "hysteria" | "hysteria2" | "tuic"
         | "shadowquic" | "sudoku" | "openvpn" => (UdpSupport::Supported, None),
+        "naive" => {
+            let udp = decoder.get_bool_opt("udp").ok().flatten().unwrap_or(false);
+            let uot = decoder
+                .get_bool_opt("udp-over-tcp")
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+            if udp && uot {
+                (UdpSupport::Supported, None)
+            } else if udp {
+                (
+                    UdpSupport::Unsupported,
+                    Some(
+                        "`naive` proxy requires both `udp: true` and `udp-over-tcp: true` for UDP relay"
+                            .to_owned(),
+                    ),
+                )
+            } else {
+                (
+                    UdpSupport::Unsupported,
+                    Some("`naive` proxy has `udp` disabled (default is `false`)".to_owned()),
+                )
+            }
+        }
         "socks5" | "ss" | "ssr" | "vmess" | "vless" | "trojan" | "snell" | "anytls" | "mieru"
         | "gost-relay" | "trusttunnel" | "wireguard" | "easytier" | "masque" | "tailscale"
         | "zerotier" => {

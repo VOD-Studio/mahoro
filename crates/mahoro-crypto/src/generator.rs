@@ -8,6 +8,7 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_RAW_URL};
 use curve25519_dalek::{edwards::EdwardsPoint, scalar::Scalar};
 use ml_kem::{DecapsulationKey, KeyExport, MlKem768};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -172,11 +173,45 @@ fn gen_sudoku_keypair() -> Result<([u8; 64], [u8; 32]), GeneratorError> {
     Ok((private, public))
 }
 
+/// Generates an X25519 keypair encoded with unpadded URL-safe Base64 for Sudoku v2.
+pub fn gen_sudoku_v2_keypair() -> Result<(String, String), GeneratorError> {
+    let mut raw = [0u8; X25519_KEY_SIZE];
+    getrandom::fill(&mut raw).map_err(|e| GeneratorError::Rng(e.to_string()))?;
+    let public = PublicKey::from(&StaticSecret::from(raw));
+    Ok((
+        BASE64_RAW_URL.encode(raw),
+        BASE64_RAW_URL.encode(public.to_bytes()),
+    ))
+}
+
+/// Derives a Sudoku v2 server-side user credential (`base64url(uid || public_key)`)
+/// from the user's encoded private key.
+pub fn sudoku_v2_credential(private_key: &str) -> Result<String, GeneratorError> {
+    let raw: [u8; X25519_KEY_SIZE] = BASE64_RAW_URL
+        .decode(private_key)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| GeneratorError::InvalidArg("session: malformed key".to_owned()))?;
+    let uid = Sha256::digest(raw);
+    let public = PublicKey::from(&StaticSecret::from(raw));
+    let mut cred = [0u8; 8 + X25519_KEY_SIZE];
+    cred[..8].copy_from_slice(&uid[..8]);
+    cred[8..].copy_from_slice(public.as_bytes());
+    Ok(BASE64_RAW_URL.encode(cred))
+}
+
+/// Generates a Sudoku v2 user `(private_key, credential)` pair.
+pub fn gen_sudoku_v2_user() -> Result<(String, String), GeneratorError> {
+    let (private_key, _) = gen_sudoku_v2_keypair()?;
+    let credential = sudoku_v2_credential(&private_key)?;
+    Ok((private_key, credential))
+}
+
 /// Executes the generate CLI subcommand.
 pub fn run_cli(args: &[String]) -> Result<GenerateDispatch, GeneratorError> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(GeneratorError::InvalidArg(
-            "Using: generate uuid/ss-password/reality-keypair/wg-keypair/ech-keypair/vless-mlkem768/vless-x25519/sudoku-keypair".to_owned(),
+            "Using: generate uuid/ss-password/reality-keypair/wg-keypair/ech-keypair/vless-mlkem768/vless-x25519/sudoku-keypair/sudoku-v2-keypair/sudoku-v2-user".to_owned(),
         ));
     };
 
@@ -247,6 +282,28 @@ pub fn run_cli(args: &[String]) -> Result<GenerateDispatch, GeneratorError> {
             println!("PublicKey: {}", hex::encode(public));
             Ok(GenerateDispatch::Handled)
         }
+        "sudoku-v2-keypair" => {
+            let (private_key, public_key) = gen_sudoku_v2_keypair()?;
+            println!("PrivateKey: {private_key}");
+            println!("PublicKey: {public_key}");
+            println!("-----------------------");
+            println!("      Lazy-Config      ");
+            println!("-----------------------");
+            println!("[Server] key: \"{private_key}\"");
+            println!("[Client] server-key: \"{public_key}\"");
+            Ok(GenerateDispatch::Handled)
+        }
+        "sudoku-v2-user" => {
+            let (private_key, credential) = gen_sudoku_v2_user()?;
+            println!("PrivateKey: {private_key}");
+            println!("Credential: {credential}");
+            println!("-----------------------");
+            println!("      Lazy-Config      ");
+            println!("-----------------------");
+            println!("[Server] users: [{{key: \"{credential}\"}}]");
+            println!("[Client] key: \"{private_key}\"");
+            Ok(GenerateDispatch::Handled)
+        }
         _ => Ok(GenerateDispatch::Handled),
     }
 }
@@ -254,14 +311,16 @@ pub fn run_cli(args: &[String]) -> Result<GenerateDispatch, GeneratorError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        gen_reality_keypair, gen_shadowsocks_password, gen_sudoku_keypair, gen_uuid_v4,
-        gen_wg_keypair, gen_x25519_keypair,
+        gen_reality_keypair, gen_shadowsocks_password, gen_sudoku_keypair, gen_sudoku_v2_keypair,
+        gen_sudoku_v2_user, gen_uuid_v4, gen_wg_keypair, gen_x25519_keypair, sudoku_v2_credential,
     };
     use base64::Engine;
     use base64::engine::general_purpose::{
         STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_RAW_URL,
     };
+    use sha2::{Digest, Sha256};
     use uuid::Uuid;
+    use x25519_dalek::{PublicKey, StaticSecret};
 
     use crate::sudoku::canonical_key_seed;
 
@@ -271,6 +330,36 @@ mod tests {
         assert_eq!(
             canonical_key_seed(&hex::encode(private)),
             hex::encode(public)
+        );
+    }
+
+    #[test]
+    fn sudoku_v2_keypair_and_user_credential_match_x25519_and_uid() {
+        let (priv_key, pub_key) = gen_sudoku_v2_keypair().unwrap();
+        let raw_priv: [u8; 32] = BASE64_RAW_URL
+            .decode(&priv_key)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let raw_pub: [u8; 32] = BASE64_RAW_URL.decode(&pub_key).unwrap().try_into().unwrap();
+        assert_eq!(
+            raw_pub,
+            PublicKey::from(&StaticSecret::from(raw_priv)).to_bytes()
+        );
+
+        let (user_priv, user_cred) = gen_sudoku_v2_user().unwrap();
+        assert_eq!(sudoku_v2_credential(&user_priv).unwrap(), user_cred);
+        let raw_user_priv: [u8; 32] = BASE64_RAW_URL
+            .decode(&user_priv)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let raw_cred = BASE64_RAW_URL.decode(&user_cred).unwrap();
+        assert_eq!(raw_cred.len(), 40);
+        assert_eq!(&raw_cred[..8], &Sha256::digest(raw_user_priv)[..8]);
+        assert_eq!(
+            &raw_cred[8..],
+            PublicKey::from(&StaticSecret::from(raw_user_priv)).as_bytes()
         );
     }
 

@@ -434,7 +434,7 @@ mod tests {
         let opts = HarExportOptions {
             redact: true,
             extra_redact_headers: vec!["x-api-token".to_owned()],
-            creator_version: "1.19.35".to_owned(),
+            creator_version: "1.19.36".to_owned(),
             ..HarExportOptions::default()
         };
         let har = export_har(&[text_entry, binary_entry], &opts);
@@ -443,7 +443,7 @@ mod tests {
         // Standard HAR 1.2 envelope.
         assert_eq!(har["log"]["version"], "1.2");
         assert_eq!(har["log"]["creator"]["name"], "Mahoro");
-        assert_eq!(har["log"]["creator"]["version"], "1.19.35");
+        assert_eq!(har["log"]["creator"]["version"], "1.19.36");
 
         let e0 = &har["log"]["entries"][0];
         assert_eq!(e0["request"]["httpVersion"], "HTTP/2.0");

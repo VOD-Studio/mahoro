@@ -1002,6 +1002,78 @@ mod tests {
         }).await.unwrap();
     }
 
+    #[cfg(feature = "embed")]
+    #[tokio::test]
+    async fn group_delay_keep_fixed_preserves_selection_and_validates_before_clearing() {
+        use mahoro_core::config::parse_and_validate;
+        use mahoro_core::stats::ConnectionManager;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        let yaml = format!(
+            "proxy-groups:\n  - {{name: auto, type: url-test, proxies: [DIRECT], url: http://{addr}/probe}}\n"
+        );
+        let config = parse_and_validate(yaml.as_bytes()).unwrap();
+        let tunnel =
+            Tunnel::from_validated_config(&config, None, ConnectionManager::new()).unwrap();
+        let group = tunnel.get_proxy("auto").unwrap();
+        let router = Controller::new(Arc::new(TestRuntime(RunningConfig {
+            raw: Arc::new(config.raw),
+            tunnel: tunnel.clone(),
+        })))
+        .router();
+
+        // keep-fixed=true preserves fixed selection on non-Selector group.
+        tunnel.select_proxy("auto", "DIRECT").unwrap();
+        assert_eq!(group.fixed().as_deref(), Some("DIRECT"));
+        let req = Request::builder()
+            .uri(format!(
+                "/group/auto/delay?url=http://{addr}/probe&timeout=5000&keep-fixed=true"
+            ))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(group.fixed().as_deref(), Some("DIRECT"));
+
+        // Invalid timeout returns 400 without clearing fixed selection.
+        let req = Request::builder()
+            .uri(format!(
+                "/group/auto/delay?url=http://{addr}/probe&timeout=bad"
+            ))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(group.fixed().as_deref(), Some("DIRECT"));
+
+        // Default (without keep-fixed=true) clears fixed selection.
+        let req = Request::builder()
+            .uri(format!(
+                "/group/auto/delay?url=http://{addr}/probe&timeout=5000"
+            ))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(group.fixed().as_deref(), Some(""));
+
+        server.abort();
+    }
+
     #[tokio::test]
     async fn preflight_bypasses_bearer_auth_but_a_query_token_requires_websocket() {
         let raw = RawConfig {

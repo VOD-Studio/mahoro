@@ -1250,7 +1250,7 @@ impl NetworkIndex {
     }
 }
 
-const INBOUND_TYPE_COUNT: usize = 21;
+const INBOUND_TYPE_COUNT: usize = 22;
 
 const fn inbound_type_bucket(kind: InboundType) -> usize {
     match kind {
@@ -1273,8 +1273,9 @@ const fn inbound_type_bucket(kind: InboundType) -> usize {
         InboundType::Mieru => 16,
         InboundType::Sudoku => 17,
         InboundType::TrustTunnel => 18,
-        InboundType::ShadowQuic => 19,
-        InboundType::Inner => 20,
+        InboundType::Naive => 19,
+        InboundType::ShadowQuic => 20,
+        InboundType::Inner => 21,
     }
 }
 

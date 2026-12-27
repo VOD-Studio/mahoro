@@ -68,7 +68,7 @@ Consequences: 核心代理内核保持精简，全功能版与路由器裁剪版
 ## ADR-011: 版本号与 mihomo 基线对齐
 Status: accepted (2026-12-10)
 Context: 面板、GUI 启动器和订阅服务会读取内核版本号。Mahoro 原先使用独立的 `0.1.0`，看不出对齐的是哪个 mihomo 发行版。
-Decision: 工作区版本号取固定基线的 mihomo 发行标签去掉 `v`（当前基线 `af0c8cd6` 即 `v1.19.35`，工作区为 `1.19.35`）。运行时版本串与 mihomo 发行构建一致，带 `v` 前缀（`mahoro_common::constant::VERSION`），用于 `-v`、`--compat-version`、`/version`（保留 ADR-006 的 `mahoro-` 前缀）、默认 `global-ua`（`clash.meta/v1.19.35`）和内核升级的版本比较。参考基线只能锁定在发行标签上，升级基线时同步修改版本号，[版本契约用例](../../tests/version-contract.py)会核对两者一致。
+Decision: 工作区版本号取固定基线的 mihomo 发行标签去掉 `v`（当前基线 `d3dadabf` 即 `v1.19.36`，工作区为 `1.19.36`）。运行时版本串与 mihomo 发行构建一致，带 `v` 前缀（`mahoro_common::constant::VERSION`），用于 `-v`、`--compat-version`、`/version`（保留 ADR-006 的 `mahoro-` 前缀）、默认 `global-ua`（`clash.meta/v1.19.36`）和内核升级的版本比较。参考基线只能锁定在发行标签上，升级基线时同步修改版本号，[版本契约用例](../../tests/version-contract.py)会核对两者一致。
 Consequences: 版本号直接表明对齐的 mihomo 发行版。基线不变时，Mahoro 自身的修复不会产生新的版本号。
 
 ## ADR-012 保留四项已经确认的故障处理差异
@@ -124,3 +124,11 @@ Status: accepted (2026-12-14)
 Context: no recorded case exercises 2463 obligations: `error:reference/mihomo/adapter/inbound/listen_notwindows.go#ListenNamedPipe:func ListenNamedPipe(path string) (net.Listener, error) {`, `error:reference/mihomo/adapter/inbound/listen_windows.go#ListenNamedPipe:return nil, err`, `error:reference/mihomo/adapter/outbound/anytls.go#NewAnyTLS:return nil, err`, `error:reference/mihomo/adapter/outbound/anytls.go#NewAnyTLS:return nil, errors.New("security modes are mutually exclusiv`, `error:reference/mihomo/adapter/outbound/anytls.go#NewAnyTLS:return nil, err~2`, `error:reference/mihomo/adapter/outbound/anytls.go#NewAnyTLS:return nil, err~3`, `error:reference/mihomo/adapter/outbound/anytls.go#NewAnyTLS:return nil, err~4`, `error:reference/mihomo/adapter/outbound/easytier.go#NewEasyTier:return nil, err`, `error:reference/mihomo/adapter/outbound/easytier_stub.go#NewEasyTier:return nil, fmt.Errorf("EasyTier support is disabled by \"no`, `error:reference/mihomo/adapter/outbound/gost_relay.go#NewGostRelay:return nil, fmt.Errorf("gost-relay %s requires a valid serve` and 2453 more, listed in rust/obligations-decisions.toml
 Decision: waived, because User approved Phase 5 Option 1 after reviewing rust/OBLIGATIONS-REVIEW.md: per ADR-003, 4 pure-algorithm units pass cgo gate (683/683) and the remaining 183/187 units were rewritten natively in crates/mahoro-* and verified end-to-end against pinned Mihomo v1.19.34 across Linux, macOS ARM64, Windows x64, Android, FreeBSD, OpenBSD, and QEMU (0 Front Door fallbacks); these 2,463 Go-internal export and error-path items need no per-function cgo bridge.
 Consequences: `app lift` no longer stops on them, and nothing proves the lifted program reproduces them; delete the entry from the decisions file to make them block again
+
+## ADR-017: Mihomo v1.19.36 兼容范围：省略 yq 子命令与原生 Rust Naive 出站栈
+Status: accepted (2026-12-25)
+Context: Mihomo `v1.19.36` (`d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0`) 新增了两项会显著扩大二进制与底层协议栈复杂度的特性：内嵌 `mikefarah/yq` 的 `mihomo yq` 子命令，以及依赖 `metacubex/naiveproxy-go`（Chromium QUICHE / BoringSSL 协议栈）的 `type: naive` 出站。
+Decision: 经用户确认，对上述两项采用以下明确边界（作为 ADR-002 的限定例外）：
+1. **刻意省略 `mihomo yq` 子命令**：Mahoro 不内嵌 `yq` 子命令，保持单二进制精简与依赖面可控；YAML 合成与检查由原生 `mahoro compose`、`mahoro lint` 及外部独立 `yq` 覆盖。
+2. **Naive 协议使用 Mahoro 原生 Rust 协议栈**：完整实现 `type: naive` 入站（HTTP/1.1 + HTTP/2 + HTTP/3 `CONNECT`、首 8 帧 3 字节头填充协商、`preamble:0`、UoT v1/v2、mTLS、ECH、QUIC 拥塞控制）与 `type: naive` 出站（`https` / `http` / `quic`、Naive 填充、自定义 PEM `ca`、ECH、`extra-headers`、`insecure-concurrency` 分区、`idle-timeout`/`tunnel-timeout` 轮转、UoT v1/v2），出站受 `proto-naive` Cargo feature 控制（默认启用，关闭时在 `Use tags:` 中输出 `no_naive` 并返回 `Naive support is disabled by the no_naive build tag`）。出站复用 Mahoro 现有纯 Rust 协议栈（`shaped-rustls` Chrome TLS 整形 + `h2` + `quinn-jls` / `h3`），不引入 Chromium QUICHE / BoringSSL 栈；所有线格式与配置语义均通过与固定基线 Mihomo `v1.19.36` 的双向互通验证。
+Consequences: 保持纯 Rust 跨平台构建与精简二进制体积，同时完整兼容 Mihomo `v1.19.36` 的 Naive 代理配置与线协议；需要 `yq` 表达式命令行或原生 Chromium QUICHE 传输栈指纹的场景可使用独立 `yq` 或 `naiveproxy` 工具。

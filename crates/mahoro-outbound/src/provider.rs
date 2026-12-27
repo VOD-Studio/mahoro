@@ -173,6 +173,6 @@ impl NameFilters {
 
 /// Parses the expected HTTP status ranges used by provider checks and delay endpoints.
 pub fn parse_expected_status(value: &str) -> Result<Vec<RangeInclusive<u16>>, String> {
-    mahoro_common::integer_ranges::parse_unsigned_ranges(value, |status| status as u16)
+    mahoro_common::integer_ranges::parse_unsigned_ranges::<u16>(value)
         .map_err(|_| "invalid expected status".to_owned())
 }

@@ -61,7 +61,15 @@ impl Frame {
     }
 
     pub(super) fn unknown_reply(&self, minute: u32) -> Option<DatagramMetadata> {
-        let sequence = match self.metadata {
+        let (kind, sequence) = match self.metadata {
+            DatagramMetadata::Segment(TcpMetadata {
+                kind:
+                    SegmentKind::Session {
+                        control: SessionControl::CloseRequest,
+                        ..
+                    },
+                ..
+            }) => (SessionControl::CloseResponse, 0),
             DatagramMetadata::Segment(TcpMetadata {
                 kind:
                     SegmentKind::Data {
@@ -69,17 +77,11 @@ impl Frame {
                         ..
                     },
                 ..
-            }) => acknowledged_before,
-            DatagramMetadata::Ack(ack) => ack.acknowledged_before,
+            }) => (SessionControl::CloseRequest, acknowledged_before),
+            DatagramMetadata::Ack(ack) => (SessionControl::CloseRequest, ack.acknowledged_before),
             _ => return None,
         };
-        Some(control(
-            self.id(),
-            sequence,
-            minute,
-            SessionControl::CloseRequest,
-            0,
-        ))
+        Some(control(self.id(), sequence, minute, kind, 0))
     }
 
     fn sequence(&self) -> u32 {
@@ -118,6 +120,7 @@ pub(super) struct Flow {
     heartbeat: Duration,
     last_tx: Instant,
     last_rx: Instant,
+    remote_close: Option<(u32, Instant)>,
     pub(super) closed: Option<SessionControl>,
 }
 
@@ -192,6 +195,7 @@ impl Flow {
             heartbeat: heartbeat(),
             last_tx: now,
             last_rx: now,
+            remote_close: None,
             closed: None,
         };
         if let Some(pending) = pending {
@@ -293,8 +297,24 @@ impl Flow {
                         SessionControl::OpenRequest => {
                             self.direction == DataDirection::ServerToClient
                         }
-                        SessionControl::CloseRequest | SessionControl::CloseResponse => {
-                            self.closed = Some(control);
+                        SessionControl::CloseRequest => {
+                            if status == 0
+                                && segment.sequence.wrapping_sub(self.next_recv) as i32 > 0
+                            {
+                                // Wait briefly for missing pre-close segments before finalizing.
+                                let deadline = now + self.congestion.remote_close_grace();
+                                self.remote_close
+                                    .get_or_insert((segment.sequence, deadline));
+                                self.ack_due.get_or_insert(now + ACK_DELAY);
+                            } else {
+                                self.remote_close = None;
+                                self.closed = Some(SessionControl::CloseRequest);
+                            }
+                            return Ok(());
+                        }
+                        SessionControl::CloseResponse => {
+                            self.remote_close = None;
+                            self.closed = Some(SessionControl::CloseResponse);
                             return Ok(());
                         }
                     };
@@ -333,6 +353,12 @@ impl Flow {
         while self.received.contains_key(&self.next_recv) {
             self.next_recv = self.next_recv.wrapping_add(1);
         }
+        if let Some((target_seq, _)) = self.remote_close
+            && self.next_recv.wrapping_sub(target_seq) as i32 >= 0
+        {
+            self.remote_close = None;
+            self.closed = Some(SessionControl::CloseRequest);
+        }
         self.advance(0, now);
         Ok(())
     }
@@ -363,6 +389,9 @@ impl Flow {
         if let Some(retransmit) = self.retransmit {
             deadline = deadline.min(retransmit);
         }
+        if let Some((_, grace)) = self.remote_close {
+            deadline = deadline.min(grace);
+        }
         if !self.opening() {
             deadline = deadline.min(self.last_tx + self.heartbeat);
             if let Some(ack) = self.ack_due {
@@ -380,6 +409,13 @@ impl Flow {
     ) -> io::Result<()> {
         if now >= self.last_rx + IDLE {
             return Err(io::ErrorKind::TimedOut.into());
+        }
+        if let Some((_, grace)) = self.remote_close
+            && now >= grace
+        {
+            self.remote_close = None;
+            self.closed = Some(SessionControl::CloseRequest);
+            return Ok(());
         }
         let window = (MAX_WINDOW - self.received.len()) as u16;
         let before = self.next_recv;

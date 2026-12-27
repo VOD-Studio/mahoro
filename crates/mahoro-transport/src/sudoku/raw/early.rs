@@ -11,7 +11,6 @@ use super::{
 #[derive(Clone)]
 struct Codec {
     method: String,
-    padding_min: i32,
     padding_max: i32,
     pure_downlink: bool,
 }
@@ -20,8 +19,7 @@ impl Codec {
     fn new(options: &Options) -> Self {
         Self {
             method: options.method.clone(),
-            padding_min: options.padding_min,
-            padding_max: options.padding_max,
+            padding_max: options.padding_max(),
             pure_downlink: options.pure_downlink,
         }
     }
@@ -35,13 +33,7 @@ impl Codec {
     ) -> io::Result<RecordStream<ObfsStream<IO>>> {
         let (obfs, send, receive) = match role {
             Role::Client => (
-                ObfsStream::client(
-                    io,
-                    table.clone(),
-                    self.padding_min,
-                    self.padding_max,
-                    self.pure_downlink,
-                ),
+                ObfsStream::client(io, table.clone(), 0, self.padding_max, self.pure_downlink),
                 &keys.client_to_server,
                 &keys.server_to_client,
             ),
@@ -49,7 +41,7 @@ impl Codec {
                 ObfsStream::server(
                     io,
                     table.clone(),
-                    self.padding_min,
+                    0,
                     self.padding_max,
                     self.pure_downlink,
                     false,

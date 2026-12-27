@@ -72,6 +72,7 @@ fn parse_exit_node(raw: &str) -> Option<ExitNodeChoice> {
 struct Profile {
     hostname: Option<String>,
     auth_key: Option<String>,
+    advertise_tags: Vec<String>,
     control_url: Url,
     state_dir: String,
     ephemeral: bool,
@@ -82,6 +83,22 @@ struct Profile {
     preference: DirectIpPreference,
     interface_name: Option<String>,
     routing_mark: Option<u32>,
+}
+
+fn check_tailscale_tag(tag: &str) -> Result<(), &'static str> {
+    let Some(name) = tag.strip_prefix("tag:") else {
+        return Err("tags must start with 'tag:'");
+    };
+    let Some(&first) = name.as_bytes().first() else {
+        return Err("tag names must not be empty");
+    };
+    if !first.is_ascii_alphabetic() {
+        return Err("tag names must start with a letter, after 'tag:'");
+    }
+    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err("tag names can only contain numbers, letters, or dashes");
+    }
+    Ok(())
 }
 
 impl Profile {
@@ -129,6 +146,18 @@ impl Profile {
             let value = string("auth-key")?;
             (!value.is_empty()).then_some(value)
         };
+        let advertise_tags = decoder
+            .get_string_slice_opt("advertise-tags")
+            .map(Option::unwrap_or_default)
+            .map_err(|error| error.to_string())?;
+        for tag in &advertise_tags {
+            if let Err(reason) = check_tailscale_tag(tag) {
+                return Err(format!(
+                    "invalid advertise-tags {}: {reason}",
+                    mahoro_common::diagnostic::quote(tag)
+                ));
+            }
+        }
         let state_dir = {
             let value = string("state-dir")?;
             if value.is_empty() {
@@ -140,6 +169,7 @@ impl Profile {
         Ok(Self {
             hostname,
             auth_key,
+            advertise_tags,
             control_url,
             state_dir,
             ephemeral: flag("ephemeral")?,
@@ -425,6 +455,7 @@ impl RunningDevice {
         options.control_server_url = profile.control_url.clone();
         options.allow_http_key_fetch = profile.control_url.scheme() == "http";
         options.requested_hostname = profile.hostname.clone();
+        options.requested_tags = profile.advertise_tags.clone();
         options.ephemeral = profile.ephemeral;
         options.accept_routes = profile.accept_routes;
         options.exit_node_allow_lan_access = profile.exit_node_allow_lan_access;
@@ -1284,12 +1315,20 @@ mod tests {
         assert_eq!(defaults.state_dir, "tailscale");
         assert_eq!(defaults.hostname, None);
         assert_eq!(defaults.auth_key, None);
+        assert!(defaults.advertise_tags.is_empty());
         assert_eq!(defaults.interface_name, None);
         assert_eq!(defaults.routing_mark, None);
 
         let mut full = minimal.clone();
         full.insert("hostname".into(), DynValue::String("client".into()));
         full.insert("auth-key".into(), DynValue::String("test-key".into()));
+        full.insert(
+            "advertise-tags".into(),
+            DynValue::Seq(vec![
+                DynValue::String("tag:mihomo".into()),
+                DynValue::String("tag:edge-1".into()),
+            ]),
+        );
         full.insert(
             "control-url".into(),
             DynValue::String("http://control.tailscale.test:8080".into()),
@@ -1308,6 +1347,7 @@ mod tests {
         let parsed = Profile::parse(&full).unwrap();
         assert_eq!(parsed.hostname.as_deref(), Some("client"));
         assert_eq!(parsed.auth_key.as_deref(), Some("test-key"));
+        assert_eq!(parsed.advertise_tags, ["tag:mihomo", "tag:edge-1"]);
         assert_eq!(
             parsed.control_url.as_str(),
             "http://control.tailscale.test:8080/"
@@ -1332,6 +1372,22 @@ mod tests {
                 DynValue::String("https://bad\nhost.test".into()),
             ),
             ("routing-mark", DynValue::Int(-1)),
+            (
+                "advertise-tags",
+                DynValue::Seq(vec![DynValue::String("mihomo".into())]),
+            ),
+            (
+                "advertise-tags",
+                DynValue::Seq(vec![DynValue::String("tag:".into())]),
+            ),
+            (
+                "advertise-tags",
+                DynValue::Seq(vec![DynValue::String("tag:1bad".into())]),
+            ),
+            (
+                "advertise-tags",
+                DynValue::Seq(vec![DynValue::String("tag:bad_tag".into())]),
+            ),
         ] {
             let mut invalid = minimal.clone();
             invalid.insert(key.into(), value);

@@ -17,6 +17,8 @@ use super::easytier;
 use super::http::parse_http_connect_headers;
 #[cfg(feature = "proto-masque")]
 use super::masque;
+#[cfg(feature = "proto-naive")]
+use super::naive;
 #[cfg(feature = "proto-openvpn")]
 use super::openvpn;
 #[cfg(feature = "proto-ssh")]
@@ -246,6 +248,21 @@ pub fn validate_trusttunnel(decoder: &StructureDecoder<'_>) -> Result<(), String
     trusttunnel::parse_alpn(decoder).map(drop)
 }
 
+/// Validates NaiveProxy outbound configuration without opening a network connection.
+pub fn validate_naive(
+    server: &str,
+    port: i64,
+    decoder: &StructureDecoder<'_>,
+) -> Result<(), String> {
+    #[cfg(feature = "proto-naive")]
+    return naive::Naive::validate(server, port, decoder);
+    #[cfg(not(feature = "proto-naive"))]
+    {
+        let _ = (server, port, decoder);
+        Err("Naive support is disabled by the no_naive build tag".to_owned())
+    }
+}
+
 /// Validates the supported Mieru outbound profile without opening its carrier.
 pub fn validate_mieru(name: &str, decoder: &StructureDecoder<'_>) -> Result<(), String> {
     mieru::Config::parse(name, decoder).map(drop)
@@ -453,6 +470,10 @@ fn parse_base_proxy(
             fast_open,
         ));
     }
+    #[cfg(not(feature = "proto-naive"))]
+    if proxy_type == "naive" {
+        return Err("Naive support is disabled by the no_naive build tag".to_owned());
+    }
     if (!crate::ZEROTIER_ENABLED && proxy_type == "zerotier")
         || (!crate::SSH_ENABLED && proxy_type == "ssh")
         || (!crate::TAILSCALE_ENABLED && proxy_type == "tailscale")
@@ -512,6 +533,8 @@ fn parse_base_proxy(
         "trusttunnel" => Arc::new(trusttunnel::TrustTunnel::from_config(
             name, server, port, &decoder, home,
         )?),
+        #[cfg(feature = "proto-naive")]
+        "naive" => Arc::new(naive::Naive::from_config(name, server, port, &decoder)?),
         #[cfg(feature = "proto-masque")]
         "masque" => masque::from_config(name, server, port, &decoder)?,
         "snell" => Arc::new(snell::SnellAdapter::from_config(

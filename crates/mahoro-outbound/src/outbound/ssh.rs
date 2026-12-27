@@ -25,7 +25,8 @@ use crate::adapter::{
 };
 
 const MAX_OPENSSH_BCRYPT_ROUNDS: u32 = 64;
-const KEY_ALGORITHMS: [Algorithm; 2] = [
+const KEY_ALGORITHMS: [Algorithm; 3] = [
+    Algorithm::MlDsa44Ed25519,
     Algorithm::Ecdsa {
         curve: EcdsaCurve::NistP256,
     },
@@ -114,7 +115,7 @@ impl Profile {
             .any(|key| !KEY_ALGORITHMS.contains(&key.algorithm()))
         {
             return Err(
-                "this SSH profile supports ssh-ed25519 and ecdsa-sha2-nistp256 host keys"
+                "this SSH profile supports ssh-mldsa44-ed25519, ssh-ed25519 and ecdsa-sha2-nistp256 host keys"
                     .to_owned(),
             );
         }
@@ -132,7 +133,7 @@ impl Profile {
                         .into_iter()
                         .find(|algorithm| algorithm.as_str() == name)
                         .ok_or_else(|| {
-                            "this SSH profile supports ssh-ed25519 and ecdsa-sha2-nistp256 host-key algorithms"
+                            "this SSH profile supports ssh-mldsa44-ed25519, ssh-ed25519 and ecdsa-sha2-nistp256 host-key algorithms"
                                 .to_owned()
                         })
                 })
@@ -155,7 +156,7 @@ impl Profile {
             .map(|pem| {
                 let key = load_identity(&pem, &passphrase)?;
                 if !KEY_ALGORITHMS.contains(&key.algorithm()) {
-                    return Err("this SSH profile supports ssh-ed25519 and ecdsa-sha2-nistp256 private keys".to_owned());
+                    return Err("this SSH profile supports ssh-mldsa44-ed25519, ssh-ed25519 and ecdsa-sha2-nistp256 private keys".to_owned());
                 }
                 Ok(Arc::new(key))
             })
@@ -343,7 +344,11 @@ impl ProxyAdapter for Ssh {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_OPENSSH_BCRYPT_ROUNDS, validate_openssh_bcrypt_rounds};
+    use indexmap::IndexMap;
+    use mahoro_common::structure::{DynValue, StructureDecoder};
+    use russh::keys::{Algorithm, PrivateKey, ssh_key::LineEnding};
+
+    use super::{MAX_OPENSSH_BCRYPT_ROUNDS, Profile, validate_openssh_bcrypt_rounds};
 
     #[test]
     fn rejects_bcrypt_round_counts_outside_profile_without_deriving() {
@@ -358,5 +363,35 @@ mod tests {
                 Err("SSH encrypted private keys require 1 to 64 bcrypt rounds"),
             );
         }
+    }
+
+    #[test]
+    fn accepts_mldsa44_ed25519_host_keys_algorithms_and_private_keys() {
+        let mut rng = rand::rng();
+        let host_key = PrivateKey::random(&mut rng, Algorithm::MlDsa44Ed25519).unwrap();
+        let client_key = PrivateKey::random(&mut rng, Algorithm::MlDsa44Ed25519).unwrap();
+        let host_pub = host_key.public_key().to_openssh().unwrap();
+        let client_pem = client_key.to_openssh(LineEnding::LF).unwrap().to_string();
+
+        let map = IndexMap::from([
+            ("username".to_owned(), DynValue::String("alice".into())),
+            ("private-key".to_owned(), DynValue::String(client_pem)),
+            (
+                "host-key".to_owned(),
+                DynValue::Seq(vec![DynValue::String(host_pub)]),
+            ),
+            (
+                "host-key-algorithms".to_owned(),
+                DynValue::Seq(vec![DynValue::String("ssh-mldsa44-ed25519".into())]),
+            ),
+        ]);
+        let fields = StructureDecoder::new_proxy_or_inbound(&map);
+        let (profile, algorithms) = Profile::parse(&fields, None, None).unwrap();
+        assert_eq!(algorithms, [Algorithm::MlDsa44Ed25519]);
+        assert_eq!(profile.host_keys[0].algorithm(), Algorithm::MlDsa44Ed25519);
+        assert_eq!(
+            profile.identity.as_ref().unwrap().algorithm(),
+            Algorithm::MlDsa44Ed25519
+        );
     }
 }

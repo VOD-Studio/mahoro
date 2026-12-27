@@ -334,10 +334,19 @@ pub async fn group_delay(
     let config = state.runtime.current();
     let proxy = find(&config, &name)?;
     let members = proxy.members().ok_or_else(ApiError::not_found)?;
-    if matches!(proxy.proxy_type(), ProxyType::UrlTest | ProxyType::Fallback) {
+    let p = delay_params(&query, true)?;
+    let keep_fixed = query
+        .iter()
+        .find(|(key, _)| key == "keep-fixed")
+        .is_some_and(|(_, value)| value == "true");
+    if !keep_fixed
+        && matches!(
+            proxy.proxy_type(),
+            ProxyType::UrlTest | ProxyType::Fallback | ProxyType::Smart
+        )
+    {
         let _ = config.tunnel.select_proxy(&name, "");
     }
-    let p = delay_params(&query, true)?;
     let url = if matches!(proxy.proxy_type(), ProxyType::UrlTest | ProxyType::Smart) {
         proxy.test_url().unwrap_or(p.url)
     } else {

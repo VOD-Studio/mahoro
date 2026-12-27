@@ -182,16 +182,17 @@ def check_validation(binary):
     cases = [
         ({}, None),
         ({"http-mask": False, "http-mask-mode": "stream"}, None),
-        ({"padding-max": 3}, None),
-        ({"padding-min": 95}, None),
+        ({"padding-rate": 0.03}, None),
+        ({"padding-rate": 0.95}, None),
         ({"httpmask": {"mode": "ws", "path-root": "/ws-cover/"}}, None),
         *[({"httpmask": {"mode": mode, "path-root": "/split/"}}, None)
           for mode in ("stream", "poll", "auto")],
         ({"multiplex": "bad", "http-mask-multiplex": "bad", "httpmask": {"multiplex": "auto"}}, None),
         ({"key": ""}, "key is required"),
         ({"port": 0}, "invalid port: 0"),
-        ({"padding-min": 101}, "padding-min must be between 0 and 100"),
-        ({"padding-min": 12, "padding-max": 6}, "must be >= padding-min"),
+        ({"padding-rate": 1.5}, "padding-rate 1.5 is outside [0, 1]"),
+        ({"padding-rate": -0.1}, "padding-rate -0.1 is outside [0, 1]"),
+        ({"udp-mode": "on"}, "udp-mode and conns are for sudoku v2"),
         ({"http-mask-mode": "bad"}, "invalid http-mask-mode"),
         ({"aead-method": "bad"}, "invalid aead-method"),
         ({"table-type": "bad"}, "table-type must be"),
@@ -286,22 +287,22 @@ def exercise(client_binary, listener_binary, original, tcp_port, udp_ports, fall
     variants = [
         ("raw-packed", {
             "aead-method": "chacha20-poly1305", "table-type": "up_entropy_down_ascii",
-            "custom-tables": CUSTOM, "enable-pure-downlink": False, "padding-max": 7,
+            "custom-tables": CUSTOM, "enable-pure-downlink": False, "padding-rate": 0.07,
         }, {"http-mask": False, "ip-version": "ipv4"}, {"disable-http-mask": True}),
         ("legacy", {
             "aead-method": "aes-128-gcm", "table-type": "up_ascii_down_entropy",
-            "custom-tables": CUSTOM, "enable-pure-downlink": True, "padding-min": 5,
+            "custom-tables": CUSTOM, "enable-pure-downlink": True, "padding-rate": 0.05,
         }, {"path-root": "/cover/"}, {"path-root": "/cover/"}),
         ("legacy-mux", {
-            "aead-method": "none", "table-type": "prefer_ascii", "padding-max": 0,
+            "aead-method": "none", "table-type": "prefer_ascii", "padding-rate": 0,
         }, {"multiplex": "off", "http-mask-multiplex": "off", "httpmask": {"multiplex": "on"},
             "dialer-proxy": "hop"}, {}),
         ("ws", {
             "aead-method": "aes-128-gcm", "table-type": "up_ascii_down_entropy",
-            "custom-tables": CUSTOM, "enable-pure-downlink": False, "padding-max": 7,
+            "custom-tables": CUSTOM, "enable-pure-downlink": False, "padding-rate": 0.07,
         }, {"httpmask": {"mode": "ws", "path-root": "/ws-cover/"}},
             {"httpmask": {"mode": "ws", "path-root": "/ws-cover/"}}),
-        ("ws-mux", {"aead-method": "none", "padding-max": 0},
+        ("ws-mux", {"aead-method": "none", "padding-rate": 0},
             {"httpmask": {"mode": "ws", "path-root": "/ws-cover/", "multiplex": "on"},
              "dialer-proxy": "hop"}, {"httpmask": {"mode": "ws", "path-root": "/ws-cover/"}}),
     ]
@@ -459,7 +460,7 @@ def check_split_httpmask(binary, listener_binary, tcp_port, udp_ports, fallback_
             mask = {"mode": mode, "path-root": f"/{root}/"}
             options = {
                 "name": name, "type": "sudoku", "aead-method": "aes-128-gcm",
-                "table-type": "up_ascii_down_entropy", "custom-tables": CUSTOM, "padding-max": 7,
+                "table-type": "up_ascii_down_entropy", "custom-tables": CUSTOM, "padding-rate": 0.07,
             }
             relay = SplitHttpRelay(port, reject_stream=reject_stream)
             client_port = stack.enter_context(serving(relay))

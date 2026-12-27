@@ -211,3 +211,71 @@ fn client_packet_session_opens_when_server_data_arrives_before_open_response() {
     client.input(open_response, start).unwrap();
     assert_eq!(client.readable(), b"ok");
 }
+
+#[test]
+fn sequence_aware_remote_close_waits_for_missing_segments_and_replies_to_unknown_close() {
+    let start = Instant::now();
+    let mut client = Flow::new(7, Arc::default(), Some(Vec::new()), start);
+    let mut server = Flow::new(7, Arc::default(), None, start);
+    server
+        .input(output(&mut client, start).remove(0), start)
+        .unwrap();
+    let _ = output(&mut server, start);
+
+    // CloseRequest arrives at seq 2 before Data seq 1.
+    let close_req = Frame {
+        metadata: control(7, 2, 3, SessionControl::CloseRequest, 0),
+        payload: Vec::new(),
+        low_entropy: false,
+    };
+    assert!(matches!(
+        close_req.unknown_reply(3),
+        Some(DatagramMetadata::Segment(TcpMetadata {
+            sequence: 0,
+            kind: SegmentKind::Session {
+                control: SessionControl::CloseResponse,
+                status: 0,
+            },
+            ..
+        }))
+    ));
+    server.input(close_req, start).unwrap();
+    assert_eq!(server.closed, None);
+
+    // Delayed segment seq 1 arrives and satisfies the remote close sequence.
+    server
+        .input(data(1), start + Duration::from_millis(20))
+        .unwrap();
+    assert_eq!(server.closed, Some(SessionControl::CloseRequest));
+    assert_eq!(server.readable(), [1]);
+
+    // Nonzero status closes immediately without waiting for missing segments.
+    let mut quota_server = Flow::new(7, Arc::default(), None, start);
+    quota_server
+        .input(
+            Frame {
+                metadata: control(7, 0, 3, SessionControl::OpenRequest, 0),
+                payload: Vec::new(),
+                low_entropy: false,
+            },
+            start,
+        )
+        .unwrap();
+    let quota_close = Frame {
+        metadata: DatagramMetadata::Segment(TcpMetadata {
+            minute: 3,
+            session_id: 7,
+            sequence: 3,
+            payload_len: 0,
+            suffix_padding: 0,
+            kind: SegmentKind::Session {
+                control: SessionControl::CloseRequest,
+                status: 1,
+            },
+        }),
+        payload: Vec::new(),
+        low_entropy: false,
+    };
+    quota_server.input(quota_close, start).unwrap();
+    assert_eq!(quota_server.closed, Some(SessionControl::CloseRequest));
+}

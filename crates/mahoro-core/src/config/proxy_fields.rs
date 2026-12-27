@@ -25,7 +25,7 @@ fn required_fields(kind: &str) -> Option<&'static [&'static str]> {
         "hysteria" => &["name", "server", "up", "down"],
         "hysteria2" => &["name", "server"],
         "wireguard" => &["name", "private-key"],
-        "http" | "socks5" | "tuic" | "shadowquic" | "gost-relay" | "trusttunnel" => {
+        "http" | "socks5" | "tuic" | "shadowquic" | "gost-relay" | "trusttunnel" | "naive" => {
             &["name", "server", "port"]
         }
         "ssh" => &["name", "server", "port", "username"],

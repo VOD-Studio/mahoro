@@ -15,6 +15,10 @@ use sha2::{Digest, Sha256};
 pub struct TrafficPattern {
     pub(crate) fragment: bool,
     pub(crate) max_sleep_ms: u8,
+    pub(crate) fragment_target: u8,
+    pub(crate) fragment_min_len: u16,
+    pub(crate) fragment_max_len: u16,
+    pub(crate) fragment_max_fragments: u8,
     pub(crate) nonce_type: i32,
     pub(crate) apply_all_udp: bool,
     pub(crate) nonce_min: u8,
@@ -30,7 +34,7 @@ fn fixed(hint: &[u8], versioned: bool) -> u32 {
     let mut hash = Sha256::new();
     hash.update(hint);
     if versioned {
-        hash.update(b" 3.39.0");
+        hash.update(b" 3.41.0");
     }
     let bytes = hash.finalize();
     u32::from_be_bytes([bytes[0] & 0x7f, bytes[1], bytes[2], bytes[3]])
@@ -78,6 +82,36 @@ impl TrafficPattern {
         let nonce_max = fields
             .max_nonce
             .unwrap_or_else(|| nonce_min + generate("nonce.maxLen", 13 - nonce_min));
+        let fragment_min_len = fields.fragment_min_len.unwrap_or_else(|| {
+            if unlock {
+                let mut upper = 64;
+                if let Some(max) = fields.fragment_max_len
+                    && max > 0
+                    && max < upper
+                {
+                    upper = max;
+                }
+                generate("tcpFragment.minLen", upper + 1)
+            } else {
+                0
+            }
+        });
+        let fragment_max_len = fields.fragment_max_len.unwrap_or_else(|| {
+            if unlock {
+                let upper = (fragment_min_len * 2).clamp(64, 1024);
+                fragment_min_len + generate("tcpFragment.maxLen", upper - fragment_min_len + 1)
+            } else {
+                0
+            }
+        });
+        let fragment_max_fragments = fields.fragment_max_fragments.unwrap_or_else(|| {
+            if unlock {
+                let v = generate("tcpFragment.maxFragments", 8);
+                if v >= 1 { v + 1 } else { v }
+            } else {
+                0
+            }
+        });
         Self {
             fragment: fields
                 .fragment
@@ -89,6 +123,13 @@ impl TrafficPattern {
                     0
                 }
             }) as u8,
+            fragment_target: fields
+                .fragment_target
+                .unwrap_or_else(|| generate("tcpFragment.target", 2))
+                as u8,
+            fragment_min_len: fragment_min_len as u16,
+            fragment_max_len: fragment_max_len as u16,
+            fragment_max_fragments: fragment_max_fragments as u8,
             nonce_type: fields.nonce.unwrap_or_else(|| {
                 if unlock {
                     generate("nonce.type", 3)
@@ -189,5 +230,76 @@ mod tests {
                 "{input}"
             );
         }
+
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        for (wire, reason) in [
+            (&[0x1a, 2, 0x18, 2][..], "TCPFragment target 2 is invalid"),
+            (
+                &[0x1a, 3, 0x20, 0x81, 0x08][..],
+                "TCPFragment minLen 1025 exceeds maximum value 1024",
+            ),
+            (
+                &[
+                    0x1a, 11, 0x28, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+                ][..],
+                "TCPFragment maxLen -1 is negative",
+            ),
+            (
+                &[0x1a, 4, 0x20, 40, 0x28, 10][..],
+                "TCPFragment minLen 40 is greater than maxLen 10",
+            ),
+            (
+                &[0x1a, 2, 0x30, 1][..],
+                "TCPFragment maxFragments 1 must be 0 or at least 2",
+            ),
+            (
+                &[0x1a, 2, 0x30, 17][..],
+                "TCPFragment maxFragments 17 exceeds maximum value 16",
+            ),
+        ] {
+            let encoded = STANDARD.encode(wire);
+            assert!(
+                TrafficPattern::parse(&encoded)
+                    .unwrap_err()
+                    .ends_with(reason),
+                "{encoded}"
+            );
+        }
+    }
+
+    #[test]
+    fn tcp_fragment_v341_fields_decode_explicit_and_unlock_defaults() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        // TrafficPattern { seed: 42, tcpFragment: { enable: true, target: FIRST_WRITE(1),
+        //   minLen: 12, maxLen: 48, maxFragments: 4 } }
+        let wire: &[u8] = &[
+            0x08, 42, // seed = 42
+            0x1a, 10, // tcpFragment (len 10)
+            0x08, 1, // enable = true
+            0x18, 1, // target = FIRST_WRITE
+            0x20, 12, // minLen = 12
+            0x28, 48, // maxLen = 48
+            0x30, 4, // maxFragments = 4
+        ];
+        let explicit = TrafficPattern::parse(&STANDARD.encode(wire)).unwrap();
+        assert!(explicit.fragment);
+        assert_eq!(explicit.fragment_target, 1);
+        assert_eq!(explicit.fragment_min_len, 12);
+        assert_eq!(explicit.fragment_max_len, 48);
+        assert_eq!(explicit.fragment_max_fragments, 4);
+
+        // Unlocked defaults stay within v3.41.0 implicit bounds.
+        let unlocked = TrafficPattern::parse("CCoQAQ==").unwrap();
+        assert!(unlocked.fragment_target <= 1);
+        assert!(unlocked.fragment_min_len <= 64);
+        assert!(unlocked.fragment_max_len >= unlocked.fragment_min_len);
+        assert!(unlocked.fragment_max_len <= 1024);
+        assert!(
+            unlocked.fragment_max_fragments == 0
+                || (2..=8).contains(&unlocked.fragment_max_fragments)
+        );
     }
 }

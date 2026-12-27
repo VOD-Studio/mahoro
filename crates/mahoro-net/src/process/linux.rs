@@ -47,6 +47,21 @@ pub(super) fn find_process(
 }
 
 fn socket_owner(network: &str, address: IpAddr, port: u16) -> io::Result<SocketOwner> {
+    match socket_owner_by_family(network, address, port) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => match address {
+            // A dual-stack AF_INET6 socket (IPV6_V6ONLY=0) can send IPv4 packets,
+            // but INET_DIAG only dumps sockets of the requested family. Retry as
+            // AF_INET6 with the IPv4-mapped address.
+            IpAddr::V4(v4) => {
+                socket_owner_by_family(network, IpAddr::V6(v4.to_ipv6_mapped()), port)
+            }
+            IpAddr::V6(_) => Err(err),
+        },
+        result => result,
+    }
+}
+
+fn socket_owner_by_family(network: &str, address: IpAddr, port: u16) -> io::Result<SocketOwner> {
     let protocol = if network.starts_with("tcp") {
         libc::IPPROTO_TCP as u8
     } else if network.starts_with("udp") {
@@ -235,4 +250,64 @@ pub(super) fn processes() -> io::Result<Vec<fs::DirEntry>> {
     }
     processes.sort_unstable_by_key(fs::DirEntry::file_name);
     Ok(processes)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::net::{SocketAddr, SocketAddrV6, TcpListener, UdpSocket};
+
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    use super::*;
+
+    #[test]
+    fn finds_ipv4_traffic_from_dual_stack_ipv6_tcp_and_udp_sockets() -> io::Result<()> {
+        let executable = std::env::current_exe()?.canonicalize()?;
+        let expected_uid = fs::metadata("/proc/self")?.uid();
+
+        let tcp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let listener_port = tcp_listener.local_addr()?.port();
+        let dual_tcp = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+        dual_tcp.set_only_v6(false)?;
+        let mapped_target = SocketAddr::V6(SocketAddrV6::new(
+            Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
+            listener_port,
+            0,
+            0,
+        ));
+        dual_tcp.connect(&mapped_target.into())?;
+        let _accepted = tcp_listener.accept()?;
+        let tcp_port = dual_tcp
+            .local_addr()?
+            .as_socket()
+            .expect("socket address")
+            .port();
+
+        let (uid, owner) = find_process("tcp", IpAddr::V4(Ipv4Addr::LOCALHOST), tcp_port)?;
+        assert_eq!(uid, expected_uid);
+        assert_eq!(owner.canonicalize()?, executable);
+
+        let udp_peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let udp_peer_port = udp_peer.local_addr()?.port();
+        let dual_udp = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+        dual_udp.set_only_v6(false)?;
+        dual_udp.bind(&SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)).into())?;
+        let mapped_udp = SocketAddr::V6(SocketAddrV6::new(
+            Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
+            udp_peer_port,
+            0,
+            0,
+        ));
+        dual_udp.connect(&mapped_udp.into())?;
+        let udp_port = dual_udp
+            .local_addr()?
+            .as_socket()
+            .expect("socket address")
+            .port();
+
+        let (uid, owner) = find_process("udp", IpAddr::V4(Ipv4Addr::LOCALHOST), udp_port)?;
+        assert_eq!(uid, expected_uid);
+        assert_eq!(owner.canonicalize()?, executable);
+        Ok(())
+    }
 }

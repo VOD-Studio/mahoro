@@ -222,8 +222,8 @@ impl<'a> Common<'a> {
         if self.proxies.is_empty() && self.sources.is_empty() {
             return Err(format!("{name}: `use` or `proxies` missing"));
         }
-        let expected = parse_unsigned_ranges(&self.expected, |value| value as u16)
-            .map_err(|e| format!("{name}: {e}"))?;
+        let expected =
+            parse_unsigned_ranges::<u16>(&self.expected).map_err(|e| format!("{name}: {e}"))?;
         for source in &self.sources {
             if registry.compatible.contains(source.as_str()) {
                 return Err(format!(

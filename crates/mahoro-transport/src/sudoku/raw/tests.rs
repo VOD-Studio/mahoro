@@ -13,8 +13,7 @@ fn options(method: &str, mode: &str, pure_downlink: bool, rotate: bool) -> Optio
         } else {
             Vec::new()
         },
-        padding_min: 3,
-        padding_max: 7,
+        padding_rate: 0.07,
         pure_downlink,
         ..Options::default()
     }

@@ -111,6 +111,30 @@ pub fn decode_int_or(
         .map_err(|_| type_mismatch(key, "int", value))
 }
 
+pub fn decode_f64(fields: &StructureDecoder<'_>, key: &str) -> Result<f64, String> {
+    decode_f64_or(fields, key, 0.0)
+}
+
+pub fn decode_f64_or(
+    fields: &StructureDecoder<'_>,
+    key: &str,
+    default: f64,
+) -> Result<f64, String> {
+    let value = fields.get(key);
+    if let Some(DynValue::String(text)) = value {
+        return text.parse::<f64>().map_err(|_| {
+            format!(
+                "cannot parse '{key}' as int: strconv.ParseFloat: parsing {}: invalid syntax",
+                diagnostic::quote(text),
+            )
+        });
+    }
+    fields
+        .get_f64_opt(key)
+        .map(|value| value.unwrap_or(default))
+        .map_err(|_| type_mismatch(key, "float64", value))
+}
+
 /// Decode an unsigned field of width `bits`. Numeric scalars narrow at the
 /// destination width, while strings are checked against the width during parsing.
 pub fn unsigned(value: Option<&DynValue>, path: &str, bits: u32) -> Result<u64, String> {

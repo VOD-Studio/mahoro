@@ -36,8 +36,7 @@ fn pair(scenario: &Scenario) -> (Config, Config) {
         method: scenario.aead.to_owned(),
         table_type: scenario.mode.to_owned(),
         custom_tables: scenario.patterns.iter().map(|&s| s.to_owned()).collect(),
-        padding_min: 3,
-        padding_max: 7,
+        padding_rate: 0.07,
         pure_downlink: scenario.pure_downlink,
         ..Options::default()
     };

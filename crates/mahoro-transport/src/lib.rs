@@ -13,6 +13,7 @@ pub mod hysteria2;
 pub mod masque;
 pub mod mekya;
 pub mod mkcp;
+pub mod naive;
 pub mod packet_stream;
 pub mod packetaddr;
 mod quic_socket;

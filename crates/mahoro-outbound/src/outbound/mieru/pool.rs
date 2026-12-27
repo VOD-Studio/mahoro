@@ -32,7 +32,7 @@ static IDLE: LazyLock<Duration> = LazyLock::new(|| {
 fn idle_duration(hostname: &[u8]) -> Duration {
     let mut hash = Sha256::new();
     hash.update(hostname);
-    hash.update(b" 3.39.0");
+    hash.update(b" 3.41.0");
     let hash = hash.finalize();
     let sample = u32::from_be_bytes([hash[0] & 0x7f, hash[1], hash[2], hash[3]]);
     Duration::from_secs(120 + u64::from(sample % 61))
@@ -448,8 +448,8 @@ mod tests {
     fn retires_idle_or_overloaded_carriers_after_active_sessions_finish() {
         let start = Instant::now();
         let idle = Duration::from_secs(120);
-        assert_eq!(idle_duration(b"fixture-host"), Duration::from_secs(178));
-        assert_eq!(idle_duration(b""), Duration::from_secs(132));
+        assert_eq!(idle_duration(b"fixture-host"), Duration::from_secs(165));
+        assert_eq!(idle_duration(b""), Duration::from_secs(124));
         let mut schedule = Schedule {
             used: 1,
             last_scheduled: start,

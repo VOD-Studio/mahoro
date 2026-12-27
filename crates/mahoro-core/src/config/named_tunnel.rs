@@ -160,37 +160,7 @@ fn decode_routing_mark(fields: &StructureDecoder<'_>) -> Result<isize, String> {
 }
 
 fn listener_ports(raw: &str) -> Result<Vec<RangeInclusive<u16>>, String> {
-    let raw = raw.trim();
-    let list: Vec<_> = raw.split([',', '/']).collect();
-    if list.len() > 28 {
-        return Err(
-            "intRanges error, too many ranges to use, maximum support 28 ranges".to_owned(),
-        );
-    }
-    let mut ports = Vec::new();
-    if raw != "*" {
-        for range in list.into_iter().filter(|range| !range.is_empty()) {
-            let segment = range.trim();
-            let parse = |port: &str| {
-                let port = port.trim_matches(['[', ' ', ']']);
-                if port.starts_with('+') {
-                    return Err(format!("invalid range: {segment}"));
-                }
-                port.parse::<u64>()
-                    .map(|port| port as u16)
-                    .map_err(|_| format!("invalid range: {segment}"))
-            };
-            let (start, end) = if segment.is_empty() {
-                (0, 0)
-            } else if let Some((start, end)) = segment.split_once('-') {
-                (parse(start)?, parse(end)?)
-            } else {
-                let port = parse(segment)?;
-                (port, port)
-            };
-            ports.push(start.min(end)..=start.max(end));
-        }
-    }
+    let mut ports = mahoro_common::integer_ranges::parse_unsigned_ranges::<u16>(raw)?;
     if ports.is_empty() {
         ports.push(0..=0);
     }
