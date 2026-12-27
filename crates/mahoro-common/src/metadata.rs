@@ -179,12 +179,12 @@ impl Serialize for InboundType {
 }
 
 fn serialize_u16_as_string<S: Serializer>(val: &u16, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&val.to_string())
+    serializer.collect_str(val)
 }
 
 fn serialize_opt_ip<S: Serializer>(val: &Option<IpAddr>, serializer: S) -> Result<S::Ok, S::Error> {
     match val {
-        Some(ip) => serializer.serialize_str(&ip.to_string()),
+        Some(ip) => serializer.collect_str(ip),
         None => serializer.serialize_str(""),
     }
 }

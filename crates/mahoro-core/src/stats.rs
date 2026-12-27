@@ -77,6 +77,61 @@ pub struct Snapshot {
     pub memory: u64,
 }
 
+// Freeze the mutable counters during the map walk, but borrow immutable
+// metadata and chains from the tracker after releasing the shard guards.
+struct ConnectionSample {
+    tracker: Arc<ConnectionTracker>,
+    upload: i64,
+    download: i64,
+}
+
+impl Serialize for ConnectionSample {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Row<'a> {
+            id: Uuid,
+            #[serde(serialize_with = "serialize_destination")]
+            metadata: &'a Metadata,
+            upload: i64,
+            download: i64,
+            #[serde(serialize_with = "mahoro_common::local_time::serialize_local")]
+            start: OffsetDateTime,
+            chains: &'a [String],
+            provider_chains: &'a [String],
+            rule: &'a str,
+            rule_payload: &'a str,
+        }
+
+        fn serialize_destination<S: serde::Serializer>(
+            metadata: &Metadata,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            let Some(scope) = metadata.scoped_destination() else {
+                return metadata.serialize(serializer);
+            };
+            // Only the Controller adds an interface zone to a scoped address.
+            let mut value = serde_json::to_value(metadata).map_err(serde::ser::Error::custom)?;
+            value["destinationIP"] = format!("{}%{}", scope.address, scope.zone).into();
+            value.serialize(serializer)
+        }
+
+        let details = self.tracker.details.as_ref().expect("detailed sample");
+        Row {
+            id: self.tracker.id,
+            metadata: &details.metadata,
+            upload: self.upload,
+            download: self.download,
+            start: details.start,
+            chains: &details.chains,
+            provider_chains: &self.tracker.provider_chains,
+            rule: &details.rule,
+            rule_payload: &details.rule_payload,
+        }
+        .serialize(serializer)
+    }
+}
+
 /// One-second traffic sample emitted by `WS /traffic`.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub struct TrafficBlip {
@@ -694,7 +749,41 @@ impl ConnectionManager {
         self.download_blip.store(0, Ordering::Relaxed);
     }
 
-    /// Builds a point-in-time [`Snapshot`] for `GET /connections` and `WS /connections`.
+    /// Samples `/connections` for immediate serialization, without copying each tracker's data.
+    #[must_use]
+    pub fn controller_snapshot(&self) -> impl Serialize + use<> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Sample {
+            download_total: i64,
+            upload_total: i64,
+            connections: Option<Vec<ConnectionSample>>,
+            memory: u64,
+        }
+
+        let connections: Vec<_> = self
+            .connections
+            .iter()
+            .filter_map(|entry| {
+                entry.details.as_ref()?;
+                let (upload, download) = entry.transfer_totals();
+                Some(ConnectionSample {
+                    tracker: Arc::clone(entry.value()),
+                    upload,
+                    download,
+                })
+            })
+            .collect();
+        let (upload_total, download_total) = self.total();
+        Sample {
+            download_total,
+            upload_total,
+            connections: (!connections.is_empty()).then_some(connections),
+            memory: self.memory.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Builds a fully owned point-in-time [`Snapshot`] for library callers.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
         let connections = self

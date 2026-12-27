@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -9,32 +8,13 @@ use axum::http::{StatusCode, Version, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, StreamExt, stream};
 use mahoro_common::constant::LogLevel;
-use mahoro_core::stats::TrackerInfo;
 use serde_json::{Value, json};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::{ApiError, Controller, is_websocket};
 
-fn snapshot(state: &Controller) -> Result<Value, serde_json::Error> {
-    let snapshot = state.tunnel().stats().snapshot();
-    let connections = snapshot_connections(&snapshot.connections)?;
-    Ok(
-        json!({"downloadTotal": snapshot.download_total, "uploadTotal": snapshot.upload_total,
-        "connections": connections, "memory": snapshot.memory}),
-    )
-}
-
-fn snapshot_connections(connections: &[TrackerInfo]) -> Result<Value, serde_json::Error> {
-    let mut encoded = serde_json::to_value((!connections.is_empty()).then_some(connections))?;
-    if let Value::Array(rows) = &mut encoded {
-        for (connection, row) in connections.iter().zip(rows) {
-            if let Some(scope) = connection.metadata.scoped_destination() {
-                row["metadata"]["destinationIP"] =
-                    format!("{}%{}", scope.address, scope.zone).into();
-            }
-        }
-    }
-    Ok(encoded)
+fn snapshot(state: &Controller) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&state.tunnel().stats().controller_snapshot())
 }
 
 pub async fn connections(
@@ -46,7 +26,10 @@ pub async fn connections(
     let ws = match websocket_upgrade(&request, ws) {
         Some(Ok(ws)) => ws,
         Some(Err(response)) => return Ok(response),
-        None => return Ok(Json(snapshot(&state).map_err(ApiError::timestamp)?).into_response()),
+        None => {
+            let body = snapshot(&state).map_err(ApiError::timestamp)?;
+            return Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response());
+        }
     };
     let ms = param(&query, "interval")
         .filter(|s| !s.is_empty())
@@ -231,7 +214,9 @@ fn stream_response(
     samples: impl Stream<Item = Value> + Send + 'static,
 ) -> Response {
     match ws {
-        Some(Ok(ws)) => ws.on_upgrade(move |socket| send_ws(socket, samples)),
+        Some(Ok(ws)) => {
+            ws.on_upgrade(move |socket| send_ws(socket, samples.map(|s| s.to_string())))
+        }
         Some(Err(response)) => response,
         None => {
             let samples = samples.map(|sample| {
@@ -246,7 +231,7 @@ fn stream_response(
     }
 }
 
-async fn send_ws(mut socket: WebSocket, samples: impl Stream<Item = Value>) {
+async fn send_ws(mut socket: WebSocket, samples: impl Stream<Item = String>) {
     let mut samples = std::pin::pin!(samples);
     loop {
         tokio::select! {
@@ -256,8 +241,9 @@ async fn send_ws(mut socket: WebSocket, samples: impl Stream<Item = Value>) {
                 }
             }
             next = samples.next() => {
-                let Some(sample) = next else { break };
-                if socket.send(Message::Text(format!("{sample}\n").into())).await.is_err() {
+                let Some(mut sample) = next else { break };
+                sample.push('\n');
+                if socket.send(Message::Text(sample.into())).await.is_err() {
                     break;
                 }
             }
@@ -279,38 +265,46 @@ mod tests {
             zone: "scope-src".to_owned(),
         };
         let manager = ConnectionManager::new();
-        let connections = [
+        let trackers = [
             (Some(address.into()), Some(scope.clone())),
             (Some("192.0.2.42".parse().unwrap()), Some(scope)),
             (Some(address.into()), None),
             (None, None),
         ]
         .map(|(dst_ip, dst_ip_scope)| {
-            manager
-                .track(NewTrackerParams {
-                    metadata: Metadata {
-                        src_ip: Some("127.0.0.1".parse().unwrap()),
-                        dst_ip,
-                        dst_ip_scope,
-                        remote_dst: "example.test".to_owned(),
-                        ..Default::default()
-                    },
-                    chains: vec!["DIRECT".to_owned()],
-                    provider_chains: Vec::new(),
-                    rule: "Match".to_owned(),
-                    rule_payload: String::new(),
-                    initial_upload: 0,
-                    initial_download: 0,
-                    push_to_manager: true,
-                })
-                .info()
-                .unwrap()
+            manager.track(NewTrackerParams {
+                metadata: Metadata {
+                    src_ip: Some("127.0.0.1".parse().unwrap()),
+                    dst_ip,
+                    dst_ip_scope,
+                    remote_dst: "example.test".to_owned(),
+                    ..Default::default()
+                },
+                chains: vec!["DIRECT".to_owned()],
+                provider_chains: Vec::new(),
+                rule: "Match".to_owned(),
+                rule_payload: String::new(),
+                initial_upload: 0,
+                initial_download: 0,
+                push_to_manager: true,
+            })
         });
 
-        let mut expected = serde_json::to_value(&connections).unwrap();
-        expected[0]["metadata"]["destinationIP"] = "fe80::222%scope-src".into();
-        assert_eq!(snapshot_connections(&connections).unwrap(), expected);
-        assert_eq!(snapshot_connections(&[]).unwrap(), Value::Null);
-        assert_eq!(manager.close_all(), connections.len());
+        trackers[1].record_upload(42);
+        let mut expected = serde_json::to_value(manager.snapshot()).unwrap();
+        let rows = expected["connections"].as_array_mut().unwrap();
+        let scoped = rows
+            .iter_mut()
+            .find(|row| row["id"] == trackers[0].id_string())
+            .unwrap();
+        scoped["metadata"]["destinationIP"] = "fe80::222%scope-src".into();
+
+        let sample = manager.controller_snapshot();
+        trackers[1].record_download(99);
+        assert_eq!(manager.close_all(), trackers.len());
+        assert_eq!(serde_json::to_value(sample).unwrap(), expected);
+        let empty = serde_json::to_value(manager.controller_snapshot()).unwrap();
+        assert_eq!(empty["connections"], Value::Null);
+        assert_eq!(empty["downloadTotal"], 99);
     }
 }
