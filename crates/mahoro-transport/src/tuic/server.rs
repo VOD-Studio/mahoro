@@ -7,11 +7,10 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bytes::Bytes;
 use quinn_jls::congestion::ControllerSwitch;
 use quinn_jls::crypto::ServerConfig as CryptoConfig;
 use quinn_jls::{
@@ -26,7 +25,9 @@ use crate::quic_socket;
 use crate::shadowquic::{CongestionOptions, configure_receive_windows};
 use crate::socks5::SocksAddr;
 
-use super::types::{Failure, QuicStream, closed_error, send_uni_wait};
+use super::types::{
+    AssocId, Failure, QuicStream, closed_error, lock, send_datagram, send_uni_wait,
+};
 use super::{UdpRelayMode, v4, v5};
 
 /// Maximum incoming bidirectional and unidirectional streams (`listener/tuic/server.go`).
@@ -34,7 +35,7 @@ const SERVER_MAX_INCOMING_STREAMS: u32 = u32::MAX;
 /// Fallback handshake idle timeout used before starting the authentication timer.
 const HANDSHAKE_TIMEOUT_CAP: Duration = Duration::from_secs(10);
 /// Per-association incoming UDP queue depth.
-pub(crate) const UDP_ASSOCIATION_QUEUE: usize = 128;
+const UDP_ASSOCIATION_QUEUE: usize = 128;
 
 /// Computes `(max_udp_relay_packet_size, max_datagram_frame_size)` matching `listener/tuic/server.go`.
 #[must_use]
@@ -116,24 +117,33 @@ pub struct TcpRequest {
 }
 
 impl TcpRequest {
-    pub(crate) fn new(
-        peer: SocketAddr,
-        local_ip: Option<IpAddr>,
-        user: Arc<str>,
-        target: SocksAddr,
-        send: SendStream,
-        recv: RecvStream,
+    /// The dispatcher already read the version byte. v4 always reads a port and expects a reply.
+    async fn read(
+        mut send: SendStream,
+        mut recv: RecvStream,
+        connection: &Connection,
+        auth: &AuthGate,
         respond_v4: bool,
-    ) -> Self {
-        Self {
-            peer,
-            local_ip,
-            user,
-            target,
-            send,
-            recv,
-            respond_v4,
+    ) -> Option<Request> {
+        let mut kind = [0u8; 1];
+        if recv.read_exact(&mut kind).await.is_ok()
+            && kind[0] == v5::CONNECT
+            && let Ok(address) = v5::Address::read_stream(&mut recv, !respond_v4).await
+            && let Some(user) = auth.wait().await
+            && let Some(target) = address.to_socks_addr()
+        {
+            return Some(Request::Tcp(Self {
+                peer: connection.remote_address(),
+                local_ip: connection.local_ip(),
+                user,
+                target,
+                send,
+                recv,
+                respond_v4,
+            }));
         }
+        close_stream(&mut send, &mut recv);
+        None
     }
 
     /// Accepts the stream, sending a v4 `Response(SUCCEED)` frame first when required.
@@ -311,8 +321,8 @@ impl Incoming {
                     return;
                 }
                 tokio::time::sleep(auth_timeout).await;
-                let ok = v4_handler.as_ref().is_some_and(|h| h.auth_ok())
-                    || v5_handler.as_ref().is_some_and(|h| h.auth_ok());
+                let ok = v4_handler.as_ref().is_some_and(|h| h.auth.is_ok())
+                    || v5_handler.as_ref().is_some_and(|h| h.auth.is_ok());
                 if !ok {
                     if let Some(handler) = &v4_handler {
                         handler.handle_timeout(&connection);
@@ -343,22 +353,25 @@ impl Incoming {
                             close_stream(&mut send, &mut recv);
                             return;
                         }
-                        match version[0] {
-                            v4::VERSION if v4_handler.is_some() => {
-                                if let Some(handler) = v4_handler {
-                                    handler
-                                        .handle_stream(send, recv, &connection, &requests)
-                                        .await;
-                                }
-                            }
-                            v5::VERSION if v5_handler.is_some() => {
-                                if let Some(handler) = v5_handler {
-                                    handler
-                                        .handle_stream(send, recv, &connection, &requests)
-                                        .await;
-                                }
-                            }
-                            _ => close_stream(&mut send, &mut recv),
+                        let auth = match version[0] {
+                            v4::VERSION => v4_handler.as_ref().map(|h| &h.auth),
+                            v5::VERSION => v5_handler.as_ref().map(|h| &h.auth),
+                            _ => None,
+                        };
+                        let Some(auth) = auth else {
+                            close_stream(&mut send, &mut recv);
+                            return;
+                        };
+                        if let Some(request) = TcpRequest::read(
+                            send,
+                            recv,
+                            &connection,
+                            auth,
+                            version[0] == v4::VERSION,
+                        )
+                        .await
+                        {
+                            let _ = requests.send(request).await;
                         }
                     });
                 }
@@ -426,7 +439,7 @@ impl Incoming {
                                     handler.handle_datagram_fast(&message, &connection)
                                 {
                                     let _ = requests.send(request).await;
-                                } else if handler.auth_pending() {
+                                } else if handler.auth.is_pending() {
                                     let handler = handler.clone();
                                     let connection = connection.clone();
                                     let requests = requests.clone();
@@ -444,7 +457,7 @@ impl Incoming {
                                     handler.handle_datagram_fast(&message, &connection)
                                 {
                                     let _ = requests.send(request).await;
-                                } else if handler.auth_pending() {
+                                } else if handler.auth.is_pending() {
                                     let handler = handler.clone();
                                     let connection = connection.clone();
                                     let requests = requests.clone();
@@ -474,6 +487,127 @@ impl Incoming {
     }
 }
 
+/// Each protocol has its own authentication gate and UDP map, even on a mixed connection.
+pub(super) struct Handler<C, K, D> {
+    pub(super) credentials: C,
+    pub(super) auth: AuthGate,
+    max_udp_relay_packet_size: usize,
+    udp_inputs: Arc<Mutex<HashMap<K, AssocSlot<D>>>>,
+}
+
+struct AssocSlot<D> {
+    write_closed: Arc<AtomicBool>,
+    defragger: D,
+    // A v5 slot can hold fragments before the first complete packet opens the queue.
+    active: Option<ActiveAssoc>,
+}
+
+struct ActiveAssoc {
+    sender: mpsc::Sender<(SocksAddr, Vec<u8>)>,
+    mode: Arc<AtomicU8>,
+}
+
+impl<C, K: AssocId, D: Default + Send + 'static> Handler<C, K, D> {
+    fn new(credentials: C, max_udp_relay_packet_size: usize) -> Self {
+        Self {
+            credentials,
+            max_udp_relay_packet_size,
+            auth: AuthGate::new(),
+            udp_inputs: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn handle_timeout(&self, connection: &Connection) {
+        if self.auth.settle(None) {
+            connection.close(
+                VarInt::from_u32(v5::AUTHENTICATION_TIMEOUT),
+                b"AuthenticationTimeout",
+            );
+        }
+    }
+
+    fn close_all(&self) {
+        self.auth.reject_if_pending();
+        for (_, slot) in lock(&self.udp_inputs).drain() {
+            slot.write_closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(super) fn dissociate(&self, id: K) {
+        if let Some(slot) = lock(&self.udp_inputs).remove(&id) {
+            slot.write_closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Queue one whole payload. Only the first packet of a new queue produces a request.
+    pub(super) fn deliver(
+        &self,
+        id: K,
+        version: AssocVersion,
+        mode: UdpRelayMode,
+        user: Arc<str>,
+        connection: &Connection,
+        assemble: impl FnOnce(&mut D) -> Option<(SocksAddr, Vec<u8>)>,
+    ) -> Option<Request> {
+        let mut map = lock(&self.udp_inputs);
+        let slot = map.entry(id).or_insert_with(|| AssocSlot {
+            write_closed: Arc::new(AtomicBool::new(false)),
+            defragger: D::default(),
+            active: None,
+        });
+        if slot.write_closed.load(Ordering::SeqCst) {
+            return None;
+        }
+        let packet = assemble(&mut slot.defragger)?;
+        if let Some(active) = &slot.active {
+            if !active.sender.is_closed() {
+                active.mode.store(encode_mode(mode), Ordering::Relaxed);
+                let _ = active.sender.try_send(packet);
+                return None;
+            }
+            // v4 replaces a closed slot; v5 retains the slot with its partial packets.
+            if matches!(version, AssocVersion::V4(_)) {
+                slot.write_closed = Arc::new(AtomicBool::new(false));
+            }
+        }
+        let (sender, receiver) = mpsc::channel(UDP_ASSOCIATION_QUEUE);
+        let _ = sender.try_send(packet);
+        let mode = Arc::new(AtomicU8::new(encode_mode(mode)));
+        slot.active = Some(ActiveAssoc {
+            sender,
+            mode: mode.clone(),
+        });
+        let write_closed = slot.write_closed.clone();
+        drop(map);
+
+        let inputs = self.udp_inputs.clone();
+        let marker = write_closed.clone();
+        let on_drop = Box::new(move || {
+            let mut map = lock(&inputs);
+            if map
+                .get(&id)
+                .is_some_and(|slot| Arc::ptr_eq(&slot.write_closed, &marker))
+            {
+                map.remove(&id);
+            }
+        });
+        Some(Request::Udp(UdpRequest {
+            peer: connection.remote_address(),
+            local_ip: connection.local_ip(),
+            user,
+            association: ServerAssociation {
+                version,
+                connection: connection.clone(),
+                mode,
+                max_udp_relay_packet_size: self.max_udp_relay_packet_size,
+                write_closed,
+                incoming: AsyncMutex::new(receiver),
+                on_drop: Some(on_drop),
+            },
+        }))
+    }
+}
+
 /// Server-side UDP association multiplexed over a TUIC v4 or v5 QUIC connection.
 pub struct ServerAssociation {
     version: AssocVersion,
@@ -492,26 +626,6 @@ pub(crate) enum AssocVersion {
 }
 
 impl ServerAssociation {
-    pub(crate) fn new(
-        version: AssocVersion,
-        connection: Connection,
-        mode: Arc<AtomicU8>,
-        max_udp_relay_packet_size: usize,
-        write_closed: Arc<AtomicBool>,
-        incoming: mpsc::Receiver<(SocksAddr, Vec<u8>)>,
-        on_drop: Box<dyn FnOnce() + Send + Sync>,
-    ) -> Self {
-        Self {
-            version,
-            connection,
-            mode,
-            max_udp_relay_packet_size,
-            write_closed,
-            incoming: AsyncMutex::new(incoming),
-            on_drop: Some(on_drop),
-        }
-    }
-
     /// Receives the next reassembled UDP payload and target address from the client.
     pub async fn recv_from(&self) -> io::Result<(Vec<u8>, SocksAddr)> {
         let (target, payload) = self
@@ -567,26 +681,13 @@ impl ServerAssociation {
                             .map_err(Failure::into_io)?;
                     }
                     UdpRelayMode::Native => {
-                        let limit = self.max_udp_relay_packet_size;
-                        let result = if packet.data.len() > limit {
-                            send_v5_fragments(&self.connection, &packet, limit).await
-                        } else {
-                            send_datagram(&self.connection, packet.to_bytes()).await
-                        };
-                        match result {
-                            Err(Failure::TooLarge) => {
-                                let size = self.connection.max_datagram_size().unwrap_or_default();
-                                send_v5_fragments(
-                                    &self.connection,
-                                    &packet,
-                                    size.saturating_sub(v5::PACKET_OVERHEAD),
-                                )
-                                .await
-                                .map_err(Failure::into_io)?;
-                            }
-                            Err(failure) => return Err(failure.into_io()),
-                            Ok(()) => {}
-                        }
+                        v5::frag::send_native(
+                            &self.connection,
+                            &packet,
+                            self.max_udp_relay_packet_size,
+                        )
+                        .await
+                        .map_err(Failure::into_io)?;
                     }
                 }
             }
@@ -603,32 +704,12 @@ impl Drop for ServerAssociation {
     }
 }
 
-async fn send_v5_fragments(
-    connection: &Connection,
-    packet: &v5::Packet,
-    frag_size: usize,
-) -> Result<(), Failure> {
-    let datagrams = v5::frag::fragments(packet, frag_size)
-        .ok_or_else(|| Failure::Other(io::Error::other("TUIC fragment size must be positive")))?;
-    for datagram in datagrams {
-        send_datagram(connection, datagram).await?;
-    }
-    Ok(())
-}
-
-async fn send_datagram(connection: &Connection, datagram: Vec<u8>) -> Result<(), Failure> {
-    connection
-        .send_datagram_wait(Bytes::from(datagram))
-        .await
-        .map_err(Failure::datagram)
-}
-
-pub(crate) fn close_stream(send: &mut SendStream, recv: &mut RecvStream) {
+fn close_stream(send: &mut SendStream, recv: &mut RecvStream) {
     let _ = send.finish();
     let _ = recv.stop(VarInt::from_u32(0));
 }
 
-pub(crate) const fn encode_mode(mode: UdpRelayMode) -> u8 {
+const fn encode_mode(mode: UdpRelayMode) -> u8 {
     match mode {
         UdpRelayMode::Quic => 0,
         UdpRelayMode::Native => 1,
@@ -692,7 +773,17 @@ impl AuthGate {
         true
     }
 
-    pub(crate) fn reject_if_pending(&self) {
+    pub(super) fn authenticate(&self, user: Option<Arc<str>>, connection: &Connection) {
+        let failed = user.is_none();
+        if self.settle(user) && failed {
+            connection.close(
+                VarInt::from_u32(v5::AUTHENTICATION_FAILED),
+                b"AuthenticationFailed",
+            );
+        }
+    }
+
+    fn reject_if_pending(&self) {
         self.settle(None);
     }
 

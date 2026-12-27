@@ -18,13 +18,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use futures_util::FutureExt;
 use quinn_jls::{
-    Connection, ConnectionError, Endpoint, RecvStream, SendDatagramError, SendStream, VarInt,
-    WriteError,
+    Connection, ConnectionError, Endpoint, ReadError, RecvStream, SendDatagramError, SendStream,
+    VarInt, WriteError,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
+
+use super::{v4, v5};
 
 /// Streams and associations stop counting this long after they close (`C.DefaultTCPTimeout`).
 const RELEASE_DELAY: Duration = Duration::from_secs(5);
@@ -111,6 +114,16 @@ fn open_uni_now(connection: &Connection) -> Result<SendStream, Failure> {
     }
 }
 
+pub(super) async fn send_datagram(
+    connection: &Connection,
+    datagram: Vec<u8>,
+) -> Result<(), Failure> {
+    connection
+        .send_datagram_wait(Bytes::from(datagram))
+        .await
+        .map_err(Failure::datagram)
+}
+
 /// Sends one command on its own unidirectional stream, waiting for peer stream credits.
 pub(crate) async fn send_uni_wait(connection: &Connection, payload: &[u8]) -> Result<(), Failure> {
     let mut stream = connection.open_uni().await.map_err(Failure::Connection)?;
@@ -141,10 +154,21 @@ pub(crate) fn closed_error() -> io::Error {
 }
 
 /// An association ID: `u16` in v5, `u32` in v4.
-pub(crate) trait AssocId: Copy + Eq + Hash + Send + Sync + 'static {}
+pub(crate) trait AssocId: Copy + Eq + Hash + Send + Sync + 'static {
+    fn dissociate(self) -> Vec<u8>;
+}
 
-impl AssocId for u16 {}
-impl AssocId for u32 {}
+impl AssocId for u16 {
+    fn dissociate(self) -> Vec<u8> {
+        v5::dissociate(self)
+    }
+}
+
+impl AssocId for u32 {
+    fn dissociate(self) -> Vec<u8> {
+        v4::dissociate(self)
+    }
+}
 
 /// One client's connection state (`clientImpl`): the QUIC connection, the count of open streams
 /// and associations, and each association's input by ID.
@@ -295,21 +319,243 @@ impl<K: AssocId> Session<K> {
         }
     }
 
+    pub(super) fn authenticate(
+        self: &Arc<Self>,
+        conn: &Arc<Conn>,
+        command: impl FnOnce(&Connection) -> Result<Vec<u8>, Failure> + Send + 'static,
+    ) {
+        let session = self.clone();
+        let conn = conn.clone();
+        tokio::spawn(async move {
+            let result = match command(&conn.connection) {
+                Ok(bytes) => send_uni(&conn.connection, &bytes).await,
+                Err(failure) => Err(failure),
+            };
+            if let Err(failure) = result {
+                session.settle(&conn, failure).await;
+            }
+        });
+    }
+
+    async fn dissociate(self: Arc<Self>, conn: Arc<Conn>, id: K) {
+        self.unregister(id);
+        if let Err(failure) = send_uni(&conn.connection, &id.dissociate()).await {
+            self.settle(&conn, failure).await;
+        }
+        self.release(conn);
+    }
+
+    /// Native relay forwards the whole datagram, including bytes after the first packet.
+    pub(super) async fn datagrams(
+        self: Arc<Self>,
+        conn: Arc<Conn>,
+        destination: impl Fn(&[u8]) -> Option<K>,
+    ) {
+        loop {
+            match conn.connection.read_datagram().await {
+                Ok(message) => {
+                    if let Some(id) = destination(&message) {
+                        self.deliver(id, message.to_vec());
+                    }
+                }
+                Err(error) => {
+                    self.settle(&conn, Failure::Connection(error)).await;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// QUIC relay re-encodes exactly one packet per stream, discarding trailing bytes.
+    pub(super) async fn uni_streams(
+        self: Arc<Self>,
+        conn: Arc<Conn>,
+        decode: impl Fn(&[u8]) -> Frame<K> + Copy + Send + 'static,
+    ) {
+        loop {
+            let mut stream = match conn.connection.accept_uni().await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    self.settle(&conn, Failure::Connection(error)).await;
+                    return;
+                }
+            };
+            let session = self.clone();
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                let mut buffer = Vec::new();
+                loop {
+                    match decode(&buffer) {
+                        Frame::Packet(id, bytes) => {
+                            session.deliver(id, bytes);
+                            break;
+                        }
+                        Frame::Invalid => break,
+                        Frame::Incomplete => match stream.read_chunk(usize::MAX, true).await {
+                            Ok(Some(chunk)) => buffer.extend_from_slice(&chunk.bytes),
+                            Err(ReadError::ConnectionLost(error)) => {
+                                session.settle(&conn, Failure::Connection(error)).await;
+                                break;
+                            }
+                            Ok(None) | Err(_) => break,
+                        },
+                    }
+                }
+                let _ = stream.stop(VarInt::from_u32(0));
+            });
+        }
+    }
+
     #[cfg(test)]
     pub(crate) async fn connected(&self) -> bool {
         self.conn.lock().await.is_some()
     }
 }
 
+pub(super) enum Frame<K> {
+    Packet(K, Vec<u8>),
+    Incomplete,
+    Invalid,
+}
+
 /// Keeps a client alive. Dropping the last handle closes its connection, as the reference
 /// finalizer does; open streams and associations hold one.
 pub(crate) struct Handle<K: AssocId>(pub(crate) Arc<Session<K>>);
+
+impl<K: AssocId> Handle<K> {
+    pub(super) fn new(max_open_streams: i64) -> Arc<Self> {
+        Arc::new(Self(Arc::new(Session::new(max_open_streams))))
+    }
+
+    pub(super) async fn open_tcp(
+        self: &Arc<Self>,
+        conn: &Arc<Conn>,
+        connect: impl FnOnce() -> Vec<u8>,
+    ) -> io::Result<QuicStream> {
+        let session = &self.0;
+        session.reserve()?;
+        let (send, recv) = match open_bi_now(&conn.connection) {
+            Ok(pair) => pair,
+            Err(failure) => {
+                session.unreserve();
+                return Err(session.settle(conn, failure).await);
+            }
+        };
+        let mut stream = QuicStream::new(send, recv, conn, self);
+        if let Err(error) = stream.send.write_all(&connect()).await {
+            drop(stream);
+            return Err(session.settle(conn, Failure::write(error)).await);
+        }
+        Ok(stream)
+    }
+}
 
 impl<K: AssocId> Drop for Handle<K> {
     fn drop(&mut self) {
         let session = self.0.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move { session.force_close(None, CLIENT_CLOSED).await });
+        }
+    }
+}
+
+/// An association keeps the client alive, but its background cleanup must not.
+pub(super) struct UdpAssociation<K: AssocId, D = ()> {
+    client: Arc<Handle<K>>,
+    pub(super) conn: Arc<Conn>,
+    pub(super) id: K,
+    pub(super) input: AsyncMutex<Input<D>>,
+    closed: AtomicBool,
+}
+
+pub(super) struct Input<D> {
+    receiver: mpsc::UnboundedReceiver<Vec<u8>>,
+    buffer: Vec<u8>,
+    pub(super) defragger: D,
+}
+
+impl<D> Input<D> {
+    /// The reference pipe is a byte stream; partial packets span deliveries.
+    pub(super) async fn read<P, E>(
+        &mut self,
+        decode: impl Fn(&[u8]) -> Result<(P, usize), E>,
+        incomplete: impl Fn(E) -> bool,
+    ) -> io::Result<P>
+    where
+        E: Copy + std::error::Error + Send + Sync + 'static,
+    {
+        loop {
+            match decode(&self.buffer) {
+                Ok((packet, used)) => {
+                    self.buffer.drain(..used);
+                    return Ok(packet);
+                }
+                Err(error) if incomplete(error) => {
+                    let chunk = self.receiver.recv().await.ok_or_else(closed_error)?;
+                    self.buffer.extend_from_slice(&chunk);
+                }
+                Err(error) => {
+                    // The command head was consumed before the type check failed.
+                    self.buffer.drain(..2);
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+                }
+            }
+        }
+    }
+}
+
+impl<K: AssocId, D> UdpAssociation<K, D> {
+    pub(super) fn new(
+        client: &Arc<Handle<K>>,
+        conn: Arc<Conn>,
+        random: impl Fn() -> K,
+    ) -> io::Result<Self>
+    where
+        D: Default,
+    {
+        client.0.reserve()?;
+        let (id, receiver) = client.0.register(random);
+        Ok(Self {
+            client: client.clone(),
+            conn,
+            id,
+            input: AsyncMutex::new(Input {
+                receiver,
+                buffer: Vec::new(),
+                defragger: D::default(),
+            }),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    pub(super) fn connection(&self) -> io::Result<&Connection> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(closed_error());
+        }
+        Ok(&self.conn.connection)
+    }
+
+    pub(super) async fn settle(&self, failure: Failure) -> io::Error {
+        self.client.0.settle(&self.conn, failure).await
+    }
+
+    pub(super) async fn close(&self) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            self.client
+                .0
+                .clone()
+                .dissociate(self.conn.clone(), self.id)
+                .await;
+        }
+    }
+}
+
+impl<K: AssocId, D> Drop for UdpAssociation<K, D> {
+    fn drop(&mut self) {
+        if !self.closed.swap(true, Ordering::SeqCst)
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(self.client.0.clone().dissociate(self.conn.clone(), self.id));
         }
     }
 }

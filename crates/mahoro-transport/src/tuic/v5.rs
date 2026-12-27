@@ -65,7 +65,7 @@ impl fmt::Display for DecodeError {
         match self {
             Self::Eof => f.write_str("EOF"),
             Self::UnexpectedEof => f.write_str("unexpected EOF"),
-            Self::CommandType(kind) => write!(f, "error command type: {}", command_name(*kind)),
+            Self::CommandType(kind) => super::command_error(f, *kind),
         }
     }
 }
@@ -78,17 +78,6 @@ impl From<Short> for DecodeError {
             Short::Eof => Self::Eof,
             Short::UnexpectedEof => Self::UnexpectedEof,
         }
-    }
-}
-
-fn command_name(kind: u8) -> String {
-    match kind {
-        AUTHENTICATE => "Authenticate".to_owned(),
-        CONNECT => "Connect".to_owned(),
-        PACKET => "Packet".to_owned(),
-        DISSOCIATE => "Dissociate".to_owned(),
-        HEARTBEAT => "Heartbeat".to_owned(),
-        _ => format!("UnknowCommand: {kind:#x}"),
     }
 }
 
@@ -235,29 +224,11 @@ impl Address {
     }
 
     pub fn encode(&self, out: &mut Vec<u8>) {
-        out.push(self.kind);
         if self.kind == ATYP_NONE {
-            return;
+            out.push(self.kind);
+        } else {
+            super::encode_address(self, out);
         }
-        out.extend_from_slice(&self.addr);
-        out.extend_from_slice(&self.port.to_be_bytes());
-    }
-
-    fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        let kind = reader.byte()?;
-        let addr = match kind {
-            ATYP_IPV4 => reader.exact(4)?.to_vec(),
-            ATYP_IPV6 => reader.exact(16)?.to_vec(),
-            ATYP_DOMAIN => {
-                let len = reader.byte()?;
-                let mut addr = vec![len];
-                addr.extend_from_slice(reader.exact(usize::from(len))?);
-                addr
-            }
-            _ => Vec::new(),
-        };
-        let port = if kind == ATYP_NONE { 0 } else { reader.u16()? };
-        Ok(Self { kind, addr, port })
     }
 }
 
@@ -356,7 +327,7 @@ impl Packet {
         let frag_total = reader.exact(1)?[0];
         let frag_id = reader.exact(1)?[0];
         let size = reader.u16()?;
-        let address = Address::decode(&mut reader)?;
+        let address = reader.address(true)?;
         let data = reader.exact(usize::from(size))?.to_vec();
         let packet = Self {
             version,

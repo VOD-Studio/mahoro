@@ -11,20 +11,22 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
-use quinn_jls::{ReadError, RecvStream, VarInt};
+#[cfg(test)]
+use quinn_jls::{ReadError, VarInt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::time::Sleep;
 
-use super::{Address, Packet, RESPONSE_FAILED, authenticate, connect, decode_response, dissociate};
+use super::{
+    Address, DecodeError, Packet, RESPONSE_FAILED, authenticate, connect, decode_response,
+};
 use crate::tuic::UdpRelayMode;
 use crate::tuic::types::{
-    Conn, Dialed, Failure, Handle, QuicStream, Session, closed_error, open_bi_now, send_uni,
+    Conn, Dialed, Frame, Handle, QuicStream, UdpAssociation, send_datagram, send_uni,
 };
 
 #[derive(Clone, Debug)]
@@ -40,47 +42,37 @@ pub struct ClientOptions {
     pub max_open_streams: i64,
 }
 
-#[derive(Clone)]
-struct Inner {
-    options: Arc<ClientOptions>,
-    udp: bool,
-    session: Arc<Session<u32>>,
-}
-
 /// One TUIC v4 client (`v4.Client`). Dropping the last clone closes its connection, as the
 /// reference finalizer does; open streams and associations keep it alive.
 #[derive(Clone)]
 pub struct Client {
-    inner: Inner,
+    options: Arc<ClientOptions>,
+    udp: bool,
     handle: Arc<Handle<u32>>,
 }
 
 impl Client {
     #[must_use]
     pub fn new(options: Arc<ClientOptions>, udp: bool) -> Self {
-        let session = Arc::new(Session::new(options.max_open_streams));
         Self {
-            handle: Arc::new(Handle(session.clone())),
-            inner: Inner {
-                options,
-                udp,
-                session,
-            },
+            handle: Handle::new(options.max_open_streams),
+            options,
+            udp,
         }
     }
 
     #[must_use]
     pub fn open_streams(&self) -> i64 {
-        self.inner.session.open_streams()
+        self.handle.0.open_streams()
     }
 
     #[must_use]
     pub fn last_visited(&self) -> Instant {
-        self.inner.session.last_visited()
+        self.handle.0.last_visited()
     }
 
     pub fn set_last_visited(&self, at: Instant) {
-        self.inner.session.set_last_visited(at);
+        self.handle.0.set_last_visited(at);
     }
 
     #[must_use]
@@ -90,7 +82,7 @@ impl Client {
 
     /// `Close`: closes now when idle, otherwise after the last stream is released.
     pub async fn close(&self) {
-        self.inner.session.close().await;
+        self.handle.0.close().await;
     }
 
     /// Opens a stream, writes the `Connect` command and waits for the server's `Response`, unless
@@ -100,31 +92,18 @@ impl Client {
         D: Fn() -> F,
         F: Future<Output = io::Result<Dialed>>,
     {
-        let session = &self.inner.session;
-        let conn = self.inner.connection(dial).await?;
-        session.reserve()?;
-        let (send, recv) = match open_bi_now(&conn.connection) {
-            Ok(pair) => pair,
-            Err(failure) => {
-                session.unreserve();
-                return Err(session.settle(&conn, failure).await);
-            }
-        };
-        let mut stream = QuicStream::new(send, recv, &conn, &self.handle);
-        if let Err(error) = stream.send.write_all(&connect(target)).await {
-            drop(stream);
-            return Err(session.settle(&conn, Failure::write(error)).await);
-        }
+        let conn = self.connection(dial).await?;
+        let stream = self.handle.open_tcp(&conn, || connect(target)).await?;
         let mut stream = TcpStream {
             stream,
             response: Response::Pending {
-                timeout: self.inner.options.request_timeout,
+                timeout: self.options.request_timeout,
                 deadline: None,
                 head: [0; 3],
                 read: 0,
             },
         };
-        if !self.inner.options.fast_open {
+        if !self.options.fast_open {
             std::future::poll_fn(|cx| stream.poll_response(cx)).await?;
         }
         Ok(stream)
@@ -136,41 +115,38 @@ impl Client {
         D: Fn() -> F,
         F: Future<Output = io::Result<Dialed>>,
     {
-        let conn = self.inner.connection(dial).await?;
-        self.inner.session.reserve()?;
-        let (assoc_id, receiver) = self.inner.session.register(rand::random::<u32>);
+        let conn = self.connection(dial).await?;
         Ok(Association {
-            inner: self.inner.clone(),
-            _client: self.handle.clone(),
-            conn,
-            assoc_id,
-            input: AsyncMutex::new(Input {
-                receiver,
-                buffer: Vec::new(),
-            }),
-            closed: AtomicBool::new(false),
+            state: UdpAssociation::new(&self.handle, conn, rand::random::<u32>)?,
+            options: self.options.clone(),
         })
     }
 
     #[cfg(test)]
     async fn connected(&self) -> bool {
-        self.inner.session.connected().await
+        self.handle.0.connected().await
     }
-}
 
-impl Inner {
     async fn connection<D, F>(&self, dial: &D) -> io::Result<Arc<Conn>>
     where
         D: Fn() -> F,
         F: Future<Output = io::Result<Dialed>>,
     {
-        self.session
+        let session = &self.handle.0;
+        session
             .connection(dial, |conn| {
-                tokio::spawn(authenticate_task(self.clone(), conn.clone()));
+                let token = self.options.token;
+                session.authenticate(conn, move |_| Ok(authenticate(token)));
                 if self.udp {
                     match self.options.udp_relay_mode {
-                        UdpRelayMode::Quic => tokio::spawn(uni_streams(self.clone(), conn.clone())),
-                        UdpRelayMode::Native => tokio::spawn(datagrams(self.clone(), conn.clone())),
+                        UdpRelayMode::Quic => {
+                            tokio::spawn(session.clone().uni_streams(conn.clone(), decode_frame))
+                        }
+                        UdpRelayMode::Native => {
+                            tokio::spawn(session.clone().datagrams(conn.clone(), |message| {
+                                Some(Packet::decode(message).ok()?.0.assoc_id)
+                            }))
+                        }
                     };
                 }
             })
@@ -178,76 +154,12 @@ impl Inner {
     }
 }
 
-async fn authenticate_task(inner: Inner, conn: Arc<Conn>) {
-    if let Err(failure) = send_uni(&conn.connection, &authenticate(inner.options.token)).await {
-        inner.session.settle(&conn, failure).await;
+fn decode_frame(buffer: &[u8]) -> Frame<u32> {
+    match Packet::decode(buffer) {
+        Ok((packet, _)) => Frame::Packet(packet.assoc_id, packet.to_bytes()),
+        Err(error) if error.is_incomplete() => Frame::Incomplete,
+        Err(_) => Frame::Invalid,
     }
-}
-
-/// Native relay: each packet datagram goes whole to its association, trailing bytes included.
-async fn datagrams(inner: Inner, conn: Arc<Conn>) {
-    loop {
-        let message = match conn.connection.read_datagram().await {
-            Ok(message) => message,
-            Err(error) => {
-                inner
-                    .session
-                    .settle(&conn, Failure::Connection(error))
-                    .await;
-                return;
-            }
-        };
-        if let Ok((packet, _)) = Packet::decode(&message) {
-            inner.session.deliver(packet.assoc_id, message.to_vec());
-        }
-    }
-}
-
-async fn uni_streams(inner: Inner, conn: Arc<Conn>) {
-    loop {
-        match conn.connection.accept_uni().await {
-            Ok(stream) => {
-                tokio::spawn(read_uni(inner.clone(), conn.clone(), stream));
-            }
-            Err(error) => {
-                inner
-                    .session
-                    .settle(&conn, Failure::Connection(error))
-                    .await;
-                return;
-            }
-        }
-    }
-}
-
-/// QUIC relay: reads one packet command from a unidirectional stream, forwards it re-encoded and
-/// stops the stream.
-async fn read_uni(inner: Inner, conn: Arc<Conn>, mut stream: RecvStream) {
-    let mut buffer = Vec::new();
-    loop {
-        match Packet::decode(&buffer) {
-            Ok((packet, _)) => {
-                inner.session.deliver(packet.assoc_id, packet.to_bytes());
-                break;
-            }
-            Err(error) if error.is_incomplete() => {
-                match stream.read_chunk(usize::MAX, true).await {
-                    Ok(Some(chunk)) => buffer.extend_from_slice(&chunk.bytes),
-                    Ok(None) => break,
-                    Err(ReadError::ConnectionLost(error)) => {
-                        inner
-                            .session
-                            .settle(&conn, Failure::Connection(error))
-                            .await;
-                        break;
-                    }
-                    Err(_) => break,
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    let _ = stream.stop(VarInt::from_u32(0));
 }
 
 /// The `Response` a stream still has to read, or why reading it failed.
@@ -378,34 +290,25 @@ impl AsyncWrite for TcpStream {
 /// A UDP association (`quicStreamPacketConn`). Received packets travel through a byte stream, as
 /// the reference pipe does, before they are decoded.
 pub struct Association {
-    inner: Inner,
-    _client: Arc<Handle<u32>>,
-    conn: Arc<Conn>,
-    assoc_id: u32,
-    input: AsyncMutex<Input>,
-    closed: AtomicBool,
-}
-
-struct Input {
-    receiver: mpsc::UnboundedReceiver<Vec<u8>>,
-    buffer: Vec<u8>,
+    options: Arc<ClientOptions>,
+    state: UdpAssociation<u32>,
 }
 
 impl Association {
     #[must_use]
     pub fn id(&self) -> u32 {
-        self.assoc_id
+        self.state.id
     }
 
     /// The server's UDP address.
     #[must_use]
     pub fn remote_address(&self) -> SocketAddr {
-        self.conn.connection.remote_address()
+        self.state.conn.connection.remote_address()
     }
 
     /// Sends one packet. v4 does not fragment, so native packets above the limit are refused.
     pub async fn send_to(&self, payload: &[u8], target: SocketAddr) -> io::Result<usize> {
-        let options = &self.inner.options;
+        let options = &self.options;
         if options.udp_relay_mode != UdpRelayMode::Quic
             && payload.len() as i64 > options.max_udp_relay_packet_size
         {
@@ -414,81 +317,39 @@ impl Association {
                 options.max_udp_relay_packet_size
             )));
         }
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(closed_error());
-        }
+        let connection = self.state.connection()?;
         let packet = Packet::new(
-            self.assoc_id,
+            self.state.id,
             Address::from_socket_addr(target),
             payload.to_vec(),
         )
         .to_bytes();
         let result = match options.udp_relay_mode {
-            UdpRelayMode::Quic => send_uni(&self.conn.connection, &packet).await,
-            UdpRelayMode::Native => self
-                .conn
-                .connection
-                .send_datagram_wait(Bytes::from(packet))
-                .await
-                .map_err(Failure::datagram),
+            UdpRelayMode::Quic => send_uni(connection, &packet).await,
+            UdpRelayMode::Native => send_datagram(connection, packet).await,
         };
         match result {
             Ok(()) => Ok(payload.len()),
-            Err(failure) => Err(self.inner.session.settle(&self.conn, failure).await),
+            Err(failure) => Err(self.state.settle(failure).await),
         }
     }
 
     /// Returns the next packet's payload and source address.
     pub async fn recv_from(&self) -> io::Result<(Vec<u8>, Address)> {
-        let mut input = self.input.lock().await;
-        let input = &mut *input;
-        loop {
-            match Packet::decode(&input.buffer) {
-                Ok((packet, used)) => {
-                    input.buffer.drain(..used);
-                    return Ok((packet.data, packet.address));
-                }
-                Err(error) if error.is_incomplete() => {
-                    let chunk = input.receiver.recv().await.ok_or_else(closed_error)?;
-                    input.buffer.extend_from_slice(&chunk);
-                }
-                Err(error) => {
-                    // The command head was consumed before the type check failed.
-                    input.buffer.drain(..2);
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, error));
-                }
-            }
-        }
+        let packet = self
+            .state
+            .input
+            .lock()
+            .await
+            .read(Packet::decode, DecodeError::is_incomplete)
+            .await?;
+        Ok((packet.data, packet.address))
     }
 
     /// Sends `Dissociate` once; the association stops counting five seconds later.
     pub async fn close(&self) {
-        if !self.closed.swap(true, Ordering::SeqCst) {
-            dissociate_task(self.inner.clone(), self.conn.clone(), self.assoc_id).await;
-        }
+        self.state.close().await;
     }
-}
-
-impl Drop for Association {
-    fn drop(&mut self) {
-        if !self.closed.swap(true, Ordering::SeqCst)
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            runtime.spawn(dissociate_task(
-                self.inner.clone(),
-                self.conn.clone(),
-                self.assoc_id,
-            ));
-        }
-    }
-}
-
-async fn dissociate_task(inner: Inner, conn: Arc<Conn>, assoc_id: u32) {
-    inner.session.unregister(assoc_id);
-    if let Err(failure) = send_uni(&conn.connection, &dissociate(assoc_id)).await {
-        inner.session.settle(&conn, failure).await;
-    }
-    inner.session.release(conn);
 }
 
 #[cfg(test)]

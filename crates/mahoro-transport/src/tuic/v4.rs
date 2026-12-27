@@ -11,7 +11,7 @@ pub use super::v5::{
     ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6, AUTHENTICATION_FAILED, AUTHENTICATION_TIMEOUT, Address,
     BAD_COMMAND, PROTOCOL_ERROR,
 };
-use super::{Reader, Short};
+use super::{Reader, Short, encode_address};
 
 pub mod client;
 pub mod server;
@@ -54,7 +54,8 @@ impl fmt::Display for DecodeError {
         match self {
             Self::Eof => f.write_str("EOF"),
             Self::UnexpectedEof => f.write_str("unexpected EOF"),
-            Self::CommandType(kind) => write!(f, "error command type: {}", command_name(*kind)),
+            Self::CommandType(RESPONSE) => f.write_str("error command type: Response"),
+            Self::CommandType(kind) => super::command_error(f, *kind),
         }
     }
 }
@@ -70,45 +71,10 @@ impl From<Short> for DecodeError {
     }
 }
 
-fn command_name(kind: u8) -> String {
-    match kind {
-        AUTHENTICATE => "Authenticate".to_owned(),
-        CONNECT => "Connect".to_owned(),
-        PACKET => "Packet".to_owned(),
-        DISSOCIATE => "Dissociate".to_owned(),
-        HEARTBEAT => "Heartbeat".to_owned(),
-        RESPONSE => "Response".to_owned(),
-        _ => format!("UnknowCommand: {kind:#x}"),
-    }
-}
-
 /// `GenTKN`: the BLAKE3 hash of the configured token.
 #[must_use]
 pub fn token(token: &str) -> [u8; 32] {
     *blake3::hash(token.as_bytes()).as_bytes()
-}
-
-fn encode_address(address: &Address, out: &mut Vec<u8>) {
-    out.push(address.kind);
-    out.extend_from_slice(&address.addr);
-    out.extend_from_slice(&address.port.to_be_bytes());
-}
-
-fn decode_address(reader: &mut Reader<'_>) -> Result<Address, DecodeError> {
-    let kind = reader.byte()?;
-    let addr = match kind {
-        ATYP_IPV4 => reader.exact(4)?.to_vec(),
-        ATYP_IPV6 => reader.exact(16)?.to_vec(),
-        ATYP_DOMAIN => {
-            let len = reader.byte()?;
-            let mut addr = vec![len];
-            addr.extend_from_slice(reader.exact(usize::from(len))?);
-            addr
-        }
-        _ => Vec::new(),
-    };
-    let port = reader.u16()?;
-    Ok(Address { kind, addr, port })
 }
 
 /// `Authenticate`: the token's hash from [`token`].
@@ -208,7 +174,7 @@ impl Packet {
         }
         let assoc_id = reader.u32()?;
         let len = reader.u16()?;
-        let address = decode_address(&mut reader)?;
+        let address = reader.address(false)?;
         let data = reader.exact(usize::from(len))?.to_vec();
         let packet = Self {
             version,

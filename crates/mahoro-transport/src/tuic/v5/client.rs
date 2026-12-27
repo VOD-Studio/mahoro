@@ -7,22 +7,18 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use bytes::Bytes;
-use quinn_jls::{ReadError, RecvStream, VarInt};
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+#[cfg(test)]
+use quinn_jls::{ReadError, VarInt};
 
-use super::frag::{Defragger, fragments};
-use super::{
-    Address, PACKET, PACKET_OVERHEAD, Packet, authenticate, command_head, connect, dissociate,
-};
+use super::frag::{Defragger, send_native};
+use super::{Address, DecodeError, Packet, authenticate, connect};
 use crate::tuic::UdpRelayMode;
 pub use crate::tuic::types::QuicStream as TcpStream;
-use crate::tuic::types::{
-    Conn, Dialed, Failure, Handle, QuicStream, Session, closed_error, open_bi_now, send_uni,
-};
+use crate::tuic::types::{Conn, Dialed, Failure, Frame, Handle, UdpAssociation, send_uni};
 
 #[derive(Clone, Debug)]
 pub struct ClientOptions {
@@ -33,47 +29,37 @@ pub struct ClientOptions {
     pub max_open_streams: i64,
 }
 
-#[derive(Clone)]
-struct Inner {
-    options: Arc<ClientOptions>,
-    udp: bool,
-    session: Arc<Session<u16>>,
-}
-
 /// One TUIC v5 client (`v5.Client`). Dropping the last clone closes its connection, as the
 /// reference finalizer does; open streams and associations keep it alive.
 #[derive(Clone)]
 pub struct Client {
-    inner: Inner,
+    options: Arc<ClientOptions>,
+    udp: bool,
     handle: Arc<Handle<u16>>,
 }
 
 impl Client {
     #[must_use]
     pub fn new(options: Arc<ClientOptions>, udp: bool) -> Self {
-        let session = Arc::new(Session::new(options.max_open_streams));
         Self {
-            handle: Arc::new(Handle(session.clone())),
-            inner: Inner {
-                options,
-                udp,
-                session,
-            },
+            handle: Handle::new(options.max_open_streams),
+            options,
+            udp,
         }
     }
 
     #[must_use]
     pub fn open_streams(&self) -> i64 {
-        self.inner.session.open_streams()
+        self.handle.0.open_streams()
     }
 
     #[must_use]
     pub fn last_visited(&self) -> Instant {
-        self.inner.session.last_visited()
+        self.handle.0.last_visited()
     }
 
     pub fn set_last_visited(&self, at: Instant) {
-        self.inner.session.set_last_visited(at);
+        self.handle.0.set_last_visited(at);
     }
 
     #[must_use]
@@ -83,7 +69,7 @@ impl Client {
 
     /// `Close`: closes now when idle, otherwise after the last stream is released.
     pub async fn close(&self) {
-        self.inner.session.close().await;
+        self.handle.0.close().await;
     }
 
     /// Opens a stream and writes the `Connect` command. The server sends no reply.
@@ -92,22 +78,8 @@ impl Client {
         D: Fn() -> F,
         F: Future<Output = io::Result<Dialed>>,
     {
-        let session = &self.inner.session;
-        let conn = self.inner.connection(dial).await?;
-        session.reserve()?;
-        let (send, recv) = match open_bi_now(&conn.connection) {
-            Ok(pair) => pair,
-            Err(failure) => {
-                session.unreserve();
-                return Err(session.settle(&conn, failure).await);
-            }
-        };
-        let mut stream = QuicStream::new(send, recv, &conn, &self.handle);
-        if let Err(error) = stream.send.write_all(&connect(target)).await {
-            drop(stream);
-            return Err(session.settle(&conn, Failure::write(error)).await);
-        }
-        Ok(stream)
+        let conn = self.connection(dial).await?;
+        self.handle.open_tcp(&conn, || connect(target)).await
     }
 
     /// Starts a UDP association with an unused random ID.
@@ -116,164 +88,79 @@ impl Client {
         D: Fn() -> F,
         F: Future<Output = io::Result<Dialed>>,
     {
-        let conn = self.inner.connection(dial).await?;
-        self.inner.session.reserve()?;
-        let (assoc_id, receiver) = self
-            .inner
-            .session
-            .register(|| rand::random_range(0..0xffff_u16));
+        let conn = self.connection(dial).await?;
         Ok(Association {
-            inner: self.inner.clone(),
-            _client: self.handle.clone(),
-            conn,
-            assoc_id,
-            input: AsyncMutex::new(Input {
-                receiver,
-                buffer: Vec::new(),
-                defragger: Defragger::default(),
-            }),
-            closed: AtomicBool::new(false),
+            state: UdpAssociation::new(&self.handle, conn, || rand::random_range(0..0xffff_u16))?,
+            options: self.options.clone(),
         })
     }
 
     #[cfg(test)]
     async fn connected(&self) -> bool {
-        self.inner.session.connected().await
+        self.handle.0.connected().await
     }
-}
 
-impl Inner {
     async fn connection<D, F>(&self, dial: &D) -> io::Result<Arc<Conn>>
     where
         D: Fn() -> F,
         F: Future<Output = io::Result<Dialed>>,
     {
-        self.session
+        let session = &self.handle.0;
+        session
             .connection(dial, |conn| {
-                tokio::spawn(authenticate_task(self.clone(), conn.clone()));
+                let options = self.options.clone();
+                session.authenticate(conn, move |connection| {
+                    let mut token = [0; 32];
+                    connection
+                        .export_keying_material(
+                            &mut token,
+                            &options.uuid,
+                            options.password.as_bytes(),
+                        )
+                        .map_err(|_| Failure::Other(io::Error::other("export keying material")))?;
+                    Ok(authenticate(options.uuid, token))
+                });
                 if self.udp && self.options.udp_relay_mode == UdpRelayMode::Quic {
-                    tokio::spawn(uni_streams(self.clone(), conn.clone()));
+                    tokio::spawn(session.clone().uni_streams(conn.clone(), decode_frame));
                 }
-                // Datagrams are always read: TUIC v5 servers may send heartbeats there.
-                tokio::spawn(datagrams(self.clone(), conn.clone()));
+                // Always drain datagrams, even for TCP: v5 servers may send heartbeats.
+                let native = self.udp && self.options.udp_relay_mode == UdpRelayMode::Native;
+                tokio::spawn(session.clone().datagrams(conn.clone(), move |message| {
+                    if !native {
+                        return None;
+                    }
+                    Some(Packet::decode(message).ok()?.0.assoc_id)
+                }));
             })
             .await
     }
 }
 
-async fn authenticate_task(inner: Inner, conn: Arc<Conn>) {
-    let mut token = [0; 32];
-    let result = match conn.connection.export_keying_material(
-        &mut token,
-        &inner.options.uuid,
-        inner.options.password.as_bytes(),
-    ) {
-        Ok(()) => send_uni(&conn.connection, &authenticate(inner.options.uuid, token)).await,
-        Err(_) => Err(Failure::Other(io::Error::other("export keying material"))),
-    };
-    if let Err(failure) = result {
-        inner.session.settle(&conn, failure).await;
+fn decode_frame(buffer: &[u8]) -> Frame<u16> {
+    match Packet::decode(buffer) {
+        Ok((packet, _)) => Frame::Packet(packet.assoc_id, packet.to_bytes()),
+        Err(error) if error.is_incomplete() => Frame::Incomplete,
+        Err(_) => Frame::Invalid,
     }
-}
-
-async fn datagrams(inner: Inner, conn: Arc<Conn>) {
-    loop {
-        let message = match conn.connection.read_datagram().await {
-            Ok(message) => message,
-            Err(error) => {
-                inner
-                    .session
-                    .settle(&conn, Failure::Connection(error))
-                    .await;
-                return;
-            }
-        };
-        if !matches!(command_head(&message), Ok((_, PACKET))) {
-            continue;
-        }
-        if let Ok((packet, _)) = Packet::decode(&message)
-            && inner.udp
-            && inner.options.udp_relay_mode == UdpRelayMode::Native
-        {
-            // The whole datagram goes to the association's byte stream, trailing bytes included.
-            inner.session.deliver(packet.assoc_id, message.to_vec());
-        }
-    }
-}
-
-async fn uni_streams(inner: Inner, conn: Arc<Conn>) {
-    loop {
-        match conn.connection.accept_uni().await {
-            Ok(stream) => {
-                tokio::spawn(read_uni(inner.clone(), conn.clone(), stream));
-            }
-            Err(error) => {
-                inner
-                    .session
-                    .settle(&conn, Failure::Connection(error))
-                    .await;
-                return;
-            }
-        }
-    }
-}
-
-/// Reads one packet command from a unidirectional stream, then stops it.
-async fn read_uni(inner: Inner, conn: Arc<Conn>, mut stream: RecvStream) {
-    let mut buffer = Vec::new();
-    loop {
-        match Packet::decode(&buffer) {
-            Ok((packet, _)) => {
-                inner.session.deliver(packet.assoc_id, packet.to_bytes());
-                break;
-            }
-            Err(error) if error.is_incomplete() => {
-                match stream.read_chunk(usize::MAX, true).await {
-                    Ok(Some(chunk)) => buffer.extend_from_slice(&chunk.bytes),
-                    Ok(None) => break,
-                    Err(ReadError::ConnectionLost(error)) => {
-                        inner
-                            .session
-                            .settle(&conn, Failure::Connection(error))
-                            .await;
-                        break;
-                    }
-                    Err(_) => break,
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    let _ = stream.stop(VarInt::from_u32(0));
 }
 
 /// A UDP association (`quicStreamPacketConn`). Received packets travel through a byte stream, as
 /// the reference pipe does, before they are decoded and reassembled.
 pub struct Association {
-    inner: Inner,
-    _client: Arc<Handle<u16>>,
-    conn: Arc<Conn>,
-    assoc_id: u16,
-    input: AsyncMutex<Input>,
-    closed: AtomicBool,
-}
-
-struct Input {
-    receiver: mpsc::UnboundedReceiver<Vec<u8>>,
-    buffer: Vec<u8>,
-    defragger: Defragger,
+    options: Arc<ClientOptions>,
+    state: UdpAssociation<u16, Defragger>,
 }
 
 impl Association {
     #[must_use]
     pub fn id(&self) -> u16 {
-        self.assoc_id
+        self.state.id
     }
 
     /// The server's UDP address.
     #[must_use]
     pub fn remote_address(&self) -> SocketAddr {
-        self.conn.connection.remote_address()
+        self.state.conn.connection.remote_address()
     }
 
     pub async fn send_to(&self, payload: &[u8], target: SocketAddr) -> io::Result<usize> {
@@ -283,113 +170,42 @@ impl Association {
                 0xffff
             )));
         }
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(closed_error());
-        }
+        let connection = self.state.connection()?;
         let packet = Packet::new(
-            self.assoc_id,
+            self.state.id,
             rand::random::<u32>() as u16,
             Address::from_socket_addr(target),
             payload.to_vec(),
         );
-        let result = match self.inner.options.udp_relay_mode {
-            UdpRelayMode::Quic => send_uni(&self.conn.connection, &packet.to_bytes()).await,
-            UdpRelayMode::Native => self.send_native(&packet).await,
+        let result = match self.options.udp_relay_mode {
+            UdpRelayMode::Quic => send_uni(connection, &packet.to_bytes()).await,
+            UdpRelayMode::Native => {
+                send_native(connection, &packet, self.options.max_udp_relay_packet_size).await
+            }
         };
         match result {
             Ok(()) => Ok(payload.len()),
-            Err(failure) => Err(self.inner.session.settle(&self.conn, failure).await),
+            Err(failure) => Err(self.state.settle(failure).await),
         }
-    }
-
-    async fn send_native(&self, packet: &Packet) -> Result<(), Failure> {
-        let limit = self.inner.options.max_udp_relay_packet_size;
-        let result = if packet.data.len() > limit {
-            self.send_fragments(packet, limit).await
-        } else {
-            self.send_datagram(packet.to_bytes()).await
-        };
-        match result {
-            Err(Failure::TooLarge) => {
-                let size = self.conn.connection.max_datagram_size().unwrap_or_default();
-                self.send_fragments(packet, size.saturating_sub(PACKET_OVERHEAD))
-                    .await
-            }
-            result => result,
-        }
-    }
-
-    async fn send_fragments(&self, packet: &Packet, frag_size: usize) -> Result<(), Failure> {
-        let datagrams = fragments(packet, frag_size).ok_or_else(|| {
-            Failure::Other(io::Error::other("TUIC fragment size must be positive"))
-        })?;
-        for datagram in datagrams {
-            self.send_datagram(datagram).await?;
-        }
-        Ok(())
-    }
-
-    async fn send_datagram(&self, datagram: Vec<u8>) -> Result<(), Failure> {
-        self.conn
-            .connection
-            .send_datagram_wait(Bytes::from(datagram))
-            .await
-            .map_err(Failure::datagram)
     }
 
     /// Returns the next whole packet's payload and source address.
     pub async fn recv_from(&self) -> io::Result<(Vec<u8>, Address)> {
-        let mut input = self.input.lock().await;
-        let input = &mut *input;
+        let mut input = self.state.input.lock().await;
         loop {
-            match Packet::decode(&input.buffer) {
-                Ok((packet, used)) => {
-                    input.buffer.drain(..used);
-                    if let Some(whole) = input.defragger.feed(packet) {
-                        return Ok((whole.data, whole.address));
-                    }
-                }
-                Err(error) if error.is_incomplete() => {
-                    let chunk = input.receiver.recv().await.ok_or_else(closed_error)?;
-                    input.buffer.extend_from_slice(&chunk);
-                }
-                Err(error) => {
-                    // The command head was consumed before the type check failed.
-                    input.buffer.drain(..2);
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, error));
-                }
+            let packet = input
+                .read(Packet::decode, DecodeError::is_incomplete)
+                .await?;
+            if let Some(whole) = input.defragger.feed(packet) {
+                return Ok((whole.data, whole.address));
             }
         }
     }
 
     /// Sends `Dissociate` once; the association stops counting five seconds later.
     pub async fn close(&self) {
-        if !self.closed.swap(true, Ordering::SeqCst) {
-            dissociate_task(self.inner.clone(), self.conn.clone(), self.assoc_id).await;
-        }
+        self.state.close().await;
     }
-}
-
-impl Drop for Association {
-    fn drop(&mut self) {
-        if !self.closed.swap(true, Ordering::SeqCst)
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            runtime.spawn(dissociate_task(
-                self.inner.clone(),
-                self.conn.clone(),
-                self.assoc_id,
-            ));
-        }
-    }
-}
-
-async fn dissociate_task(inner: Inner, conn: Arc<Conn>, assoc_id: u16) {
-    inner.session.unregister(assoc_id);
-    if let Err(failure) = send_uni(&conn.connection, &dissociate(assoc_id)).await {
-        inner.session.settle(&conn, failure).await;
-    }
-    inner.session.release(conn);
 }
 
 #[cfg(test)]

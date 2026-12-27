@@ -1,8 +1,12 @@
 //! UDP fragmentation for native relay mode (`transport/tuic/v5/frag.go`).
 
-use mahoro_common::lru::ExpiringLru;
+use std::io;
 
-use super::{ATYP_NONE, Packet};
+use mahoro_common::lru::ExpiringLru;
+use quinn_jls::Connection;
+
+use super::{ATYP_NONE, PACKET_OVERHEAD, Packet};
+use crate::tuic::types::{Failure, send_datagram};
 
 /// How long a partial packet waits for its next fragment (the reference's LRU age).
 const FRAGMENT_AGE_SECONDS: i64 = 10;
@@ -29,6 +33,39 @@ pub fn fragments(packet: &Packet, frag_size: usize) -> Option<Vec<Vec<u8>>> {
         fragment.address.kind = ATYP_NONE;
     }
     Some(datagrams)
+}
+
+/// Both peers retry a rejected datagram using the QUIC path's current payload limit.
+pub(in crate::tuic) async fn send_native(
+    connection: &Connection,
+    packet: &Packet,
+    limit: usize,
+) -> Result<(), Failure> {
+    let result = if packet.data.len() > limit {
+        send_fragments(connection, packet, limit).await
+    } else {
+        send_datagram(connection, packet.to_bytes()).await
+    };
+    match result {
+        Err(Failure::TooLarge) => {
+            let size = connection.max_datagram_size().unwrap_or_default();
+            send_fragments(connection, packet, size.saturating_sub(PACKET_OVERHEAD)).await
+        }
+        result => result,
+    }
+}
+
+async fn send_fragments(
+    connection: &Connection,
+    packet: &Packet,
+    frag_size: usize,
+) -> Result<(), Failure> {
+    let datagrams = fragments(packet, frag_size)
+        .ok_or_else(|| Failure::Other(io::Error::other("TUIC fragment size must be positive")))?;
+    for datagram in datagrams {
+        send_datagram(connection, datagram).await?;
+    }
+    Ok(())
 }
 
 /// Reassembles fragments by packet ID (`deFragger`).

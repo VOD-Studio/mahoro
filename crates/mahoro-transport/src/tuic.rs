@@ -3,6 +3,8 @@
 //! Congestion controllers are shared with ShadowQUIC, which reuses the reference's
 //! `tuic/common.SetCongestionController`; see [`crate::shadowquic::CongestionOptions`].
 
+use std::fmt;
+
 #[cfg(test)]
 mod go_peer;
 pub mod pool;
@@ -24,6 +26,24 @@ pub enum UdpRelayMode {
 pub const DEFAULT_STREAM_RECEIVE_WINDOW: u64 = 15_728_640;
 /// Connection receive window used when `recv-window` is unset.
 pub const DEFAULT_CONNECTION_RECEIVE_WINDOW: u64 = 67_108_864;
+
+fn command_error(f: &mut fmt::Formatter<'_>, kind: u8) -> fmt::Result {
+    f.write_str("error command type: ")?;
+    match kind {
+        v5::AUTHENTICATE => f.write_str("Authenticate"),
+        v5::CONNECT => f.write_str("Connect"),
+        v5::PACKET => f.write_str("Packet"),
+        v5::DISSOCIATE => f.write_str("Dissociate"),
+        v5::HEARTBEAT => f.write_str("Heartbeat"),
+        _ => write!(f, "UnknowCommand: {kind:#x}"),
+    }
+}
+
+fn encode_address(address: &v5::Address, out: &mut Vec<u8>) {
+    out.push(address.kind);
+    out.extend_from_slice(&address.addr);
+    out.extend_from_slice(&address.port.to_be_bytes());
+}
 
 /// A field Go's `io.ReadFull` could not fill: it had no bytes at all (`EOF`) or only some
 /// (`unexpected EOF`).
@@ -56,6 +76,28 @@ impl<'a> Reader<'a> {
     pub(crate) fn u32(&mut self) -> Result<u32, Short> {
         let bytes = self.exact(4)?;
         Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// Only v5 omits the port on `ATYP_NONE`. Unknown kinds still carry a port.
+    fn address(&mut self, allow_none: bool) -> Result<v5::Address, Short> {
+        let kind = self.byte()?;
+        let addr = match kind {
+            v5::ATYP_IPV4 => self.exact(4)?.to_vec(),
+            v5::ATYP_IPV6 => self.exact(16)?.to_vec(),
+            v5::ATYP_DOMAIN => {
+                let start = self.position;
+                let len = self.byte()?;
+                self.exact(usize::from(len))?;
+                self.data[start..self.position].to_vec()
+            }
+            _ => Vec::new(),
+        };
+        let port = if allow_none && kind == v5::ATYP_NONE {
+            0
+        } else {
+            self.u16()?
+        };
+        Ok(v5::Address { kind, addr, port })
     }
 
     pub(crate) fn exact(&mut self, len: usize) -> Result<&'a [u8], Short> {
