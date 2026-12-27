@@ -1,10 +1,10 @@
 //! Datagram routing and lifetime management for accepted UDP sessions.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::{Future, pending};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -68,8 +68,42 @@ pub struct UdpPacket<R> {
 struct UdpDestinations {
     hosts: HashMap<String, IpAddr>,
     first_ip: Option<(IpAddr, IpAddr)>,
-    addresses: HashMap<IpAddr, IpAddr>,
+    others: Option<Box<AdditionalIps>>,
+}
+
+// Most associations use just one IP. For fan-out, an untranslated address
+// needs only a membership bit keyed by its native address, not two pairs.
+#[derive(Default)]
+struct AdditionalIps {
+    direct_v4: HashSet<Ipv4Addr>,
+    direct_v6: HashSet<Ipv6Addr>,
+    translated: HashMap<IpAddr, IpAddr>,
     originals: HashMap<IpAddr, IpAddr>,
+}
+
+impl AdditionalIps {
+    fn direct(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => self.direct_v4.contains(&v4),
+            IpAddr::V6(v6) => self.direct_v6.contains(&v6),
+        }
+    }
+
+    fn remember(&mut self, origin: IpAddr, destination: IpAddr, first_reverse: IpAddr) {
+        if origin == destination {
+            match origin {
+                IpAddr::V4(v4) => self.direct_v4.insert(v4),
+                IpAddr::V6(v6) => self.direct_v6.insert(v6),
+            };
+        } else {
+            self.translated.insert(origin, destination);
+            // A direct visit also pins the reverse address. Conversely a
+            // later direct visit must not displace an earlier FakeIP lease.
+            if destination != first_reverse && !self.direct(destination) {
+                self.originals.entry(destination).or_insert(origin);
+            }
+        }
+    }
 }
 
 impl UdpDestinations {
@@ -91,13 +125,13 @@ impl UdpDestinations {
                     .expect("IP target")
                     .ip()
                     .to_canonical();
-                // A single IP (on any number of ports) needs neither hash table.
-                let (first, reverse) = *self.first_ip.get_or_insert((origin, destination));
-                if origin != first {
-                    self.addresses.entry(origin).or_insert(destination);
-                }
-                if destination != reverse {
-                    self.originals.entry(destination).or_insert(origin);
+                // The caller resolves only previously unseen targets.
+                if let Some((_, reverse)) = self.first_ip {
+                    self.others
+                        .get_or_insert_default()
+                        .remember(origin, destination, reverse);
+                } else {
+                    self.first_ip = Some((origin, destination));
                 }
             }
         }
@@ -105,23 +139,35 @@ impl UdpDestinations {
 
     fn destination(&self, target: &SocksAddr) -> Option<SocketAddr> {
         let ip = match target {
-            SocksAddr::Domain(host, _) => self.hosts.get(host),
+            SocksAddr::Domain(host, _) => *self.hosts.get(host)?,
             _ => {
                 let ip = target.to_socket_addr()?.ip().to_canonical();
-                match &self.first_ip {
-                    Some((origin, destination)) if ip == *origin => Some(destination),
-                    _ => self.addresses.get(&ip),
+                let (first, destination) = self.first_ip?;
+                if ip == first {
+                    destination
+                } else {
+                    let others = self.others.as_ref()?;
+                    if others.direct(ip) {
+                        ip
+                    } else {
+                        *others.translated.get(&ip)?
+                    }
                 }
             }
-        }?;
-        Some(SocketAddr::new(*ip, target.port()))
+        };
+        Some(SocketAddr::new(ip, target.port()))
     }
 
     fn restore(&self, source: SocketAddr) -> SocketAddr {
         let ip = source.ip().to_canonical();
         let original = match self.first_ip {
             Some((origin, destination)) if ip == destination => origin,
-            _ => self.originals.get(&ip).copied().unwrap_or(ip),
+            _ => self
+                .others
+                .as_ref()
+                .and_then(|others| others.originals.get(&ip))
+                .copied()
+                .unwrap_or(ip),
         };
         SocketAddr::new(original, source.port())
     }
@@ -633,6 +679,33 @@ mod tests {
             map.restore("[::ffff:127.0.0.2]:7000".parse().unwrap()),
             "127.0.0.2:7000".parse().unwrap()
         );
+    }
+
+    #[test]
+    fn direct_and_translated_destinations_keep_the_first_reply_address() {
+        let initial = "127.0.0.1:80".parse().unwrap();
+        for (real, alias) in [
+            ("192.0.2.5:443", "198.18.0.2:443"),
+            ("[2001:db8::5]:443", "[fd00::2]:443"),
+        ] {
+            let real: SocketAddr = real.parse().unwrap();
+            let alias: SocketAddr = alias.parse().unwrap();
+            for (first, second) in [(real, alias), (alias, real)] {
+                let mut map = UdpDestinations::new(&SocksAddr::from_socket_addr(initial), initial);
+                for source in [first, second] {
+                    map.remember(&SocksAddr::from_socket_addr(source), real);
+                }
+                for source in [real, alias] {
+                    let target = SocksAddr::from_socket_addr(SocketAddr::new(source.ip(), 53));
+                    assert_eq!(
+                        map.destination(&target),
+                        Some(SocketAddr::new(real.ip(), 53))
+                    );
+                }
+                assert_eq!(map.restore(real), first);
+                assert_eq!(map.restore(initial), initial);
+            }
+        }
     }
 
     #[tokio::test]
