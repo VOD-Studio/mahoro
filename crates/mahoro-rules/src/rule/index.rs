@@ -245,12 +245,63 @@ impl DomainIndex {
     }
 }
 
+type PatternDuplicates = HashMap<u32, Vec<u32>, FastRandomState>;
+
+/// Matchers see each pattern once. Duplicates are keyed by the first rule
+/// position, not a matcher-local ID that changes when a set is split.
+struct UniquePatterns<'a> {
+    patterns: Vec<&'a str>,
+    slots: Vec<u32>,
+    overflow: PatternDuplicates,
+}
+
+impl<'a> UniquePatterns<'a> {
+    fn new(items: &[(u32, &'a str)]) -> Self {
+        let mut patterns = Vec::with_capacity(items.len());
+        let mut slots = Vec::with_capacity(items.len());
+        let mut overflow = PatternDuplicates::default();
+        let mut seen = HashMap::with_capacity_and_hasher(items.len(), FastRandomState::default());
+        for &(idx, pattern) in items {
+            match seen.entry(pattern) {
+                hashbrown::hash_map::Entry::Occupied(entry) => {
+                    overflow.entry(*entry.get()).or_default().push(idx);
+                }
+                hashbrown::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(idx);
+                    patterns.push(pattern);
+                    slots.push(idx);
+                }
+            }
+        }
+        Self {
+            patterns,
+            slots,
+            overflow,
+        }
+    }
+}
+
+#[inline]
+fn first_enabled_pattern<D: DisableCheck>(
+    first: u32,
+    overflow: &PatternDuplicates,
+    min_idx: usize,
+    disabled: &D,
+) -> Option<usize> {
+    let duplicates = if overflow.is_empty() {
+        None
+    } else {
+        overflow.get(&first).map(Vec::as_slice)
+    };
+    first_enabled_slot(first, duplicates, min_idx, disabled)
+}
+
 /// Multi-pattern Aho-Corasick index for `DOMAIN-KEYWORD` rules.
 #[derive(Debug)]
 struct KeywordIndex {
     ac: Option<AhoCorasick>,
     slots: Box<[u32]>,
-    overflow: HashMap<u32, Vec<u32>, FastRandomState>,
+    overflow: PatternDuplicates,
     min_rule: usize,
     max_rule: usize,
 }
@@ -272,28 +323,14 @@ impl KeywordIndex {
         if items.is_empty() {
             return Self::default();
         }
-        let mut unique: Vec<&str> = Vec::with_capacity(items.len());
-        let mut slots: Vec<u32> = Vec::with_capacity(items.len());
-        let mut seen: HashMap<&str, u32, FastRandomState> =
-            HashMap::with_capacity_and_hasher(items.len(), FastRandomState::default());
-        let mut overflow: HashMap<u32, Vec<u32>, FastRandomState> =
-            HashMap::with_hasher(FastRandomState::default());
-        let mut min_rule = usize::MAX;
-        let mut max_rule = 0usize;
-
-        for &(idx, pat) in items {
-            let iu = idx as usize;
-            min_rule = min_rule.min(iu);
-            max_rule = max_rule.max(iu);
-            if let Some(&pat_id) = seen.get(pat) {
-                overflow.entry(pat_id).or_default().push(idx);
-            } else {
-                let pat_id = unique.len() as u32;
-                seen.insert(pat, pat_id);
-                unique.push(pat);
-                slots.push(idx);
-            }
-        }
+        let UniquePatterns {
+            patterns: unique,
+            slots,
+            overflow,
+        } = UniquePatterns::new(items);
+        // RuleIndex::build visits rules in source order, including duplicates.
+        let min_rule = items[0].0 as usize;
+        let max_rule = items[items.len() - 1].0 as usize;
 
         let total_bytes: usize = unique.iter().map(|s| s.len()).sum();
         match build_fast_aho_corasick(unique.iter().copied(), total_bytes) {
@@ -327,14 +364,8 @@ impl KeywordIndex {
             return;
         }
         for mat in ac.find_overlapping_iter(lower) {
-            let pat_id = mat.pattern().as_usize();
-            let first = self.slots[pat_id];
-            let overflow = if self.overflow.is_empty() {
-                None
-            } else {
-                self.overflow.get(&(pat_id as u32)).map(Vec::as_slice)
-            };
-            if let Some(idx) = first_enabled_slot(first, overflow, min_idx, disabled) {
+            let first = self.slots[mat.pattern().as_usize()];
+            if let Some(idx) = first_enabled_pattern(first, &self.overflow, min_idx, disabled) {
                 update_best(best, idx);
                 if *best == Some(min_idx) {
                     return;
@@ -344,10 +375,10 @@ impl KeywordIndex {
     }
 }
 
-/// Compiled chunk of RE2-compatible `DOMAIN-REGEX` rules.
+/// A compiled set and its original rule slots, for either text or byte matching.
 #[derive(Debug)]
-struct RegexChunk {
-    set: RegexSet,
+struct RegexChunk<S> {
+    set: S,
     slots: Box<[u32]>,
     min_rule: usize,
     max_rule: usize,
@@ -356,8 +387,8 @@ struct RegexChunk {
 /// Shared `RegexSet` index for RE2-compatible `DOMAIN-REGEX` rules.
 #[derive(Debug)]
 struct RegexIndex {
-    chunks: Box<[RegexChunk]>,
-    overflow: HashMap<u32, Vec<u32>, FastRandomState>,
+    chunks: Box<[RegexChunk<RegexSet>]>,
+    overflow: PatternDuplicates,
     matches_empty: bool,
     min_rule: usize,
     max_rule: usize,
@@ -380,25 +411,24 @@ impl RegexIndex {
         if items.is_empty() {
             return Self::default();
         }
-        let mut unique: Vec<&str> = Vec::with_capacity(items.len());
-        let mut first_slots: Vec<u32> = Vec::with_capacity(items.len());
-        let mut seen: HashMap<&str, u32, FastRandomState> =
-            HashMap::with_capacity_and_hasher(items.len(), FastRandomState::default());
-        let mut overflow: HashMap<u32, Vec<u32>, FastRandomState> =
-            HashMap::with_hasher(FastRandomState::default());
-
-        for &(idx, pat) in items {
-            if let Some(&first_rule) = seen.get(pat) {
-                overflow.entry(first_rule).or_default().push(idx);
-            } else {
-                seen.insert(pat, idx);
-                unique.push(pat);
-                first_slots.push(idx);
-            }
-        }
-
+        let UniquePatterns {
+            patterns,
+            slots,
+            overflow,
+        } = UniquePatterns::new(items);
         let mut chunks = Vec::new();
-        compile_str_regex_chunks(&unique, &first_slots, &overflow, &mut chunks, fallback);
+        compile_regex_chunks(
+            &patterns,
+            &slots,
+            &overflow,
+            &mut chunks,
+            fallback,
+            |patterns| {
+                RegexSetBuilder::new(patterns)
+                    .case_insensitive(true)
+                    .build()
+            },
+        );
         let mut min_rule = usize::MAX;
         let mut max_rule = 0usize;
         let mut matches_empty = false;
@@ -431,58 +461,58 @@ impl RegexIndex {
         {
             return;
         }
-        for chunk in &self.chunks {
-            if should_skip_index(chunk.min_rule, chunk.max_rule, min_idx, *best) {
-                continue;
-            }
-            if !chunk.set.is_match(lower) {
-                continue;
-            }
-            for pat_idx in chunk.set.matches(lower) {
-                let first = chunk.slots[pat_idx];
-                let overflow = if self.overflow.is_empty() {
-                    None
-                } else {
-                    self.overflow.get(&first).map(Vec::as_slice)
-                };
-                if let Some(idx) = first_enabled_slot(first, overflow, min_idx, disabled) {
-                    update_best(best, idx);
-                    if *best == Some(min_idx) {
-                        return;
-                    }
-                }
-            }
-        }
+        match_regex_chunks(
+            &self.chunks,
+            &self.overflow,
+            min_idx,
+            best,
+            disabled,
+            |set| set.is_match(lower).then(|| set.matches(lower)),
+        );
     }
 }
 
-fn compile_str_regex_chunks(
-    patterns: &[&str],
+// Split sets that exceed the regex compiler's limits. Only an individually
+// unbuildable pattern (and all of its duplicates) needs linear evaluation.
+fn compile_regex_chunks<P, S>(
+    patterns: &[P],
     slots: &[u32],
-    overflow: &HashMap<u32, Vec<u32>, FastRandomState>,
-    out: &mut Vec<RegexChunk>,
+    overflow: &PatternDuplicates,
+    out: &mut Vec<RegexChunk<S>>,
     fallback: &mut Vec<usize>,
+    build: impl Fn(&[P]) -> Result<S, regex::Error> + Copy,
 ) {
     if patterns.is_empty() {
         return;
     }
-    match RegexSetBuilder::new(patterns)
-        .case_insensitive(true)
-        .build()
-    {
+    match build(patterns) {
         Ok(set) => {
             let (min_rule, max_rule) = slot_bounds(slots, overflow);
             out.push(RegexChunk {
                 set,
-                slots: slots.to_vec().into_boxed_slice(),
+                slots: slots.into(),
                 min_rule,
                 max_rule,
             });
         }
         Err(_) if patterns.len() > 1 => {
             let mid = patterns.len() / 2;
-            compile_str_regex_chunks(&patterns[..mid], &slots[..mid], overflow, out, fallback);
-            compile_str_regex_chunks(&patterns[mid..], &slots[mid..], overflow, out, fallback);
+            compile_regex_chunks(
+                &patterns[..mid],
+                &slots[..mid],
+                overflow,
+                out,
+                fallback,
+                build,
+            );
+            compile_regex_chunks(
+                &patterns[mid..],
+                &slots[mid..],
+                overflow,
+                out,
+                fallback,
+                build,
+            );
         }
         Err(_) => {
             let first = slots[0];
@@ -494,13 +524,31 @@ fn compile_str_regex_chunks(
     }
 }
 
-/// Compiled chunk of byte-level `DOMAIN-WILDCARD` rules.
-#[derive(Debug)]
-struct ByteRegexChunk {
-    set: regex::bytes::RegexSet,
-    slots: Box<[u32]>,
-    min_rule: usize,
-    max_rule: usize,
+fn match_regex_chunks<S, M: IntoIterator<Item = usize>, D: DisableCheck>(
+    chunks: &[RegexChunk<S>],
+    overflow: &PatternDuplicates,
+    min_idx: usize,
+    best: &mut Option<usize>,
+    disabled: &D,
+    matches: impl Fn(&S) -> Option<M>,
+) {
+    for chunk in chunks {
+        if should_skip_index(chunk.min_rule, chunk.max_rule, min_idx, *best) {
+            continue;
+        }
+        let Some(hits) = matches(&chunk.set) else {
+            continue;
+        };
+        for hit in hits {
+            let first = chunk.slots[hit];
+            if let Some(idx) = first_enabled_pattern(first, overflow, min_idx, disabled) {
+                update_best(best, idx);
+                if *best == Some(min_idx) {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// Candidate byte-wildcard verified when its required literal segment matches.
@@ -517,8 +565,8 @@ struct WildcardCandidate {
 struct WildcardIndex {
     literal_ac: Option<AhoCorasick>,
     literal_buckets: Box<[Box<[WildcardCandidate]>]>,
-    chunks: Box<[ByteRegexChunk]>,
-    overflow: HashMap<u32, Vec<u32>, FastRandomState>,
+    chunks: Box<[RegexChunk<regex::bytes::RegexSet>]>,
+    overflow: PatternDuplicates,
     matches_empty: bool,
     min_rule: usize,
     max_rule: usize,
@@ -598,22 +646,11 @@ impl WildcardIndex {
         if items.is_empty() {
             return Self::default();
         }
-        let mut unique_pats: Vec<&str> = Vec::with_capacity(items.len());
-        let mut first_slots: Vec<u32> = Vec::with_capacity(items.len());
-        let mut seen: HashMap<&str, u32, FastRandomState> =
-            HashMap::with_capacity_and_hasher(items.len(), FastRandomState::default());
-        let mut overflow: HashMap<u32, Vec<u32>, FastRandomState> =
-            HashMap::with_hasher(FastRandomState::default());
-
-        for &(idx, pat) in items {
-            if let Some(&first_rule) = seen.get(pat) {
-                overflow.entry(first_rule).or_default().push(idx);
-            } else {
-                seen.insert(pat, idx);
-                unique_pats.push(pat);
-                first_slots.push(idx);
-            }
-        }
+        let UniquePatterns {
+            patterns: unique_pats,
+            slots: first_slots,
+            overflow,
+        } = UniquePatterns::new(items);
 
         // Count literal segment frequency across all patterns so each wildcard picks
         // its rarest (and longest) required literal for the DFA prefilter.
@@ -680,9 +717,20 @@ impl WildcardIndex {
             }
         }
 
-        let refs: Vec<&str> = regex_pats.iter().map(String::as_str).collect();
         let mut chunks = Vec::new();
-        compile_byte_regex_chunks(&refs, &regex_slots, &overflow, &mut chunks, fallback);
+        compile_regex_chunks(
+            &regex_pats,
+            &regex_slots,
+            &overflow,
+            &mut chunks,
+            fallback,
+            |patterns| {
+                regex::bytes::RegexSetBuilder::new(patterns)
+                    .unicode(false)
+                    .dot_matches_new_line(true)
+                    .build()
+            },
+        );
 
         let mut min_rule = usize::MAX;
         let mut max_rule = 0usize;
@@ -742,12 +790,8 @@ impl WildcardIndex {
                     {
                         break;
                     }
-                    let overflow = if self.overflow.is_empty() {
-                        None
-                    } else {
-                        self.overflow.get(&first).map(Vec::as_slice)
-                    };
-                    let Some(idx) = first_enabled_slot(first, overflow, min_idx, disabled) else {
+                    let Some(idx) = first_enabled_pattern(first, &self.overflow, min_idx, disabled)
+                    else {
                         continue;
                     };
                     if let Some(b) = *best
@@ -764,74 +808,18 @@ impl WildcardIndex {
                 }
             }
         }
-        for chunk in &self.chunks {
-            if should_skip_index(chunk.min_rule, chunk.max_rule, min_idx, *best) {
-                continue;
-            }
-            if !chunk.set.is_match(lower) {
-                continue;
-            }
-            for pat_idx in chunk.set.matches(lower) {
-                let first = chunk.slots[pat_idx];
-                let overflow = if self.overflow.is_empty() {
-                    None
-                } else {
-                    self.overflow.get(&first).map(Vec::as_slice)
-                };
-                if let Some(idx) = first_enabled_slot(first, overflow, min_idx, disabled) {
-                    update_best(best, idx);
-                    if *best == Some(min_idx) {
-                        return;
-                    }
-                }
-            }
-        }
+        match_regex_chunks(
+            &self.chunks,
+            &self.overflow,
+            min_idx,
+            best,
+            disabled,
+            |set| set.is_match(lower).then(|| set.matches(lower)),
+        );
     }
 }
 
-fn compile_byte_regex_chunks(
-    patterns: &[&str],
-    slots: &[u32],
-    overflow: &HashMap<u32, Vec<u32>, FastRandomState>,
-    out: &mut Vec<ByteRegexChunk>,
-    fallback: &mut Vec<usize>,
-) {
-    if patterns.is_empty() {
-        return;
-    }
-    match regex::bytes::RegexSetBuilder::new(patterns)
-        .unicode(false)
-        .dot_matches_new_line(true)
-        .build()
-    {
-        Ok(set) => {
-            let (min_rule, max_rule) = slot_bounds(slots, overflow);
-            out.push(ByteRegexChunk {
-                set,
-                slots: slots.to_vec().into_boxed_slice(),
-                min_rule,
-                max_rule,
-            });
-        }
-        Err(_) if patterns.len() > 1 => {
-            let mid = patterns.len() / 2;
-            compile_byte_regex_chunks(&patterns[..mid], &slots[..mid], overflow, out, fallback);
-            compile_byte_regex_chunks(&patterns[mid..], &slots[mid..], overflow, out, fallback);
-        }
-        Err(_) => {
-            let first = slots[0];
-            fallback.push(first as usize);
-            if let Some(dups) = overflow.get(&first) {
-                fallback.extend(dups.iter().map(|&idx| idx as usize));
-            }
-        }
-    }
-}
-
-fn slot_bounds(
-    slots: &[u32],
-    overflow: &HashMap<u32, Vec<u32>, FastRandomState>,
-) -> (usize, usize) {
+fn slot_bounds(slots: &[u32], overflow: &PatternDuplicates) -> (usize, usize) {
     let mut min_rule = usize::MAX;
     let mut max_rule = 0usize;
     for &first in slots {
@@ -1252,7 +1240,7 @@ impl NetworkIndex {
 
 const INBOUND_TYPE_COUNT: usize = 22;
 
-const fn inbound_type_bucket(kind: InboundType) -> usize {
+const fn inbound_type_bucket(kind: InboundType) -> u8 {
     match kind {
         InboundType::Http => 0,
         InboundType::Https => 1,
@@ -1279,18 +1267,19 @@ const fn inbound_type_bucket(kind: InboundType) -> usize {
     }
 }
 
+/// Small fixed key spaces share direct lookup and sparse duplicate lists.
 #[derive(Debug)]
-struct InboundTypeIndex {
-    slots: [u32; INBOUND_TYPE_COUNT],
+struct BucketIndex<const N: usize> {
+    slots: [u32; N],
     overflow: HashMap<u8, Vec<u32>, FastRandomState>,
     min_rule: usize,
     max_rule: usize,
 }
 
-impl Default for InboundTypeIndex {
+impl<const N: usize> Default for BucketIndex<N> {
     fn default() -> Self {
         Self {
-            slots: [NONE_IDX; INBOUND_TYPE_COUNT],
+            slots: [NONE_IDX; N],
             overflow: HashMap::with_hasher(FastRandomState::default()),
             min_rule: usize::MAX,
             max_rule: 0,
@@ -1298,17 +1287,18 @@ impl Default for InboundTypeIndex {
     }
 }
 
-impl InboundTypeIndex {
-    fn insert(&mut self, types: &[InboundType], idx: u32) {
-        let iu = idx as usize;
-        self.min_rule = self.min_rule.min(iu);
-        self.max_rule = self.max_rule.max(iu);
-        for &kind in types {
-            let bucket = inbound_type_bucket(kind);
-            if self.slots[bucket] == NONE_IDX {
-                self.slots[bucket] = idx;
-            } else if self.slots[bucket] != idx {
-                let list = self.overflow.entry(bucket as u8).or_default();
+impl<const N: usize> BucketIndex<N> {
+    fn insert(&mut self, buckets: impl IntoIterator<Item = u8>, idx: u32) {
+        self.min_rule = self.min_rule.min(idx as usize);
+        self.max_rule = self.max_rule.max(idx as usize);
+        for bucket in buckets {
+            let Some(first) = self.slots.get_mut(usize::from(bucket)) else {
+                continue;
+            };
+            if *first == NONE_IDX {
+                *first = idx;
+            } else if *first != idx {
+                let list = self.overflow.entry(bucket).or_default();
                 if list.last().copied() != Some(idx) {
                     list.push(idx);
                 }
@@ -1318,7 +1308,7 @@ impl InboundTypeIndex {
 
     fn first_match<D: DisableCheck>(
         &self,
-        kind: InboundType,
+        bucket: u8,
         min_idx: usize,
         best: &mut Option<usize>,
         disabled: &D,
@@ -1326,86 +1316,15 @@ impl InboundTypeIndex {
         if should_skip_index(self.min_rule, self.max_rule, min_idx, *best) {
             return;
         }
-        let bucket = inbound_type_bucket(kind);
-        let overflow = if self.overflow.is_empty() {
-            None
-        } else {
-            self.overflow.get(&(bucket as u8)).map(Vec::as_slice)
-        };
-        if let Some(idx) = first_enabled_slot(self.slots[bucket], overflow, min_idx, disabled) {
-            update_best(best, idx);
-        }
-    }
-}
-
-#[derive(Debug)]
-struct DscpIndex {
-    slots: [u32; 64],
-    overflow: HashMap<u8, Vec<u32>, FastRandomState>,
-    min_rule: usize,
-    max_rule: usize,
-}
-
-impl Default for DscpIndex {
-    fn default() -> Self {
-        Self {
-            slots: [NONE_IDX; 64],
-            overflow: HashMap::with_hasher(FastRandomState::default()),
-            min_rule: usize::MAX,
-            max_rule: 0,
-        }
-    }
-}
-
-impl DscpIndex {
-    fn insert(&mut self, ranges: &[RangeInclusive<u8>], idx: u32) {
-        let iu = idx as usize;
-        self.min_rule = self.min_rule.min(iu);
-        self.max_rule = self.max_rule.max(iu);
-        let mut push_code = |code: u8| {
-            let b = usize::from(code);
-            if b >= 64 {
-                return;
-            }
-            if self.slots[b] == NONE_IDX {
-                self.slots[b] = idx;
-            } else if self.slots[b] != idx {
-                let list = self.overflow.entry(code).or_default();
-                if list.last().copied() != Some(idx) {
-                    list.push(idx);
-                }
-            }
-        };
-        if ranges.is_empty() {
-            for code in 0..64u8 {
-                push_code(code);
-            }
-        } else {
-            for range in ranges {
-                for code in *range.start()..=*range.end() {
-                    push_code(code);
-                }
-            }
-        }
-    }
-
-    fn first_match<D: DisableCheck>(
-        &self,
-        dscp: u8,
-        min_idx: usize,
-        best: &mut Option<usize>,
-        disabled: &D,
-    ) {
-        if should_skip_index(self.min_rule, self.max_rule, min_idx, *best) || dscp >= 64 {
+        let Some(&first) = self.slots.get(usize::from(bucket)) else {
             return;
-        }
-        let b = usize::from(dscp);
+        };
         let overflow = if self.overflow.is_empty() {
             None
         } else {
-            self.overflow.get(&dscp).map(Vec::as_slice)
+            self.overflow.get(&bucket).map(Vec::as_slice)
         };
-        if let Some(idx) = first_enabled_slot(self.slots[b], overflow, min_idx, disabled) {
+        if let Some(idx) = first_enabled_slot(first, overflow, min_idx, disabled) {
             update_best(best, idx);
         }
     }
@@ -1428,8 +1347,8 @@ pub(crate) struct RuleIndex {
     src_ports: PortIndex,
     in_ports: PortIndex,
     networks: NetworkIndex,
-    in_types: InboundTypeIndex,
-    dscp: DscpIndex,
+    in_types: BucketIndex<INBOUND_TYPE_COUNT>,
+    dscp: BucketIndex<64>,
     has_host_indexes: bool,
 }
 
@@ -1472,8 +1391,8 @@ impl RuleIndex {
         let mut src_ports = PortIndex::default();
         let mut in_ports = PortIndex::default();
         let mut networks = NetworkIndex::default();
-        let mut in_types = InboundTypeIndex::default();
-        let mut dscp = DscpIndex::default();
+        let mut in_types = BucketIndex::default();
+        let mut dscp = BucketIndex::default();
         let mut fallback = Vec::with_capacity(len - indexable_count);
 
         for (idx, &rule) in rules.iter().enumerate() {
@@ -1504,8 +1423,13 @@ impl RuleIndex {
                     PortRuleKind::In => in_ports.insert(ranges, idx32),
                 },
                 Some(RuleIndexKind::Network(net)) => networks.insert(net, idx32),
-                Some(RuleIndexKind::InboundTypes(types)) => in_types.insert(types, idx32),
-                Some(RuleIndexKind::Dscp(ranges)) => dscp.insert(ranges, idx32),
+                Some(RuleIndexKind::InboundTypes(types)) => {
+                    in_types.insert(types.iter().copied().map(inbound_type_bucket), idx32);
+                }
+                Some(RuleIndexKind::Dscp([])) => dscp.insert(0..64, idx32),
+                Some(RuleIndexKind::Dscp(ranges)) => {
+                    dscp.insert(ranges.iter().flat_map(|r| *r.start()..=*r.end()), idx32);
+                }
                 None => fallback.push(idx),
             }
         }
@@ -1579,8 +1503,12 @@ impl RuleIndex {
         // 1. Cheapest O(1) metadata attribute checks first to establish a tight `best` bound.
         self.networks
             .first_match(metadata.network, min_idx, &mut best, disabled);
-        self.in_types
-            .first_match(metadata.inbound_type, min_idx, &mut best, disabled);
+        self.in_types.first_match(
+            inbound_type_bucket(metadata.inbound_type),
+            min_idx,
+            &mut best,
+            disabled,
+        );
         self.dscp
             .first_match(metadata.dscp, min_idx, &mut best, disabled);
         self.dst_ports
@@ -2104,6 +2032,46 @@ mod tests {
             .map(|line| Arc::new(RuleWrapper::new(parse_rule_line(line, None).unwrap())))
             .collect();
         CompiledRuleTable::new(wrapped)
+    }
+
+    #[test]
+    fn duplicate_patterns_and_buckets_survive_restart_and_disable() {
+        let lines = [
+            "DOMAIN,other.test,OTHER",
+            "DOMAIN-KEYWORD,track,KEYWORD",
+            "DOMAIN-REGEX,^cdn[0-9]+$,REGEX",
+            "DOMAIN-WILDCARD,????,WILDCARD",
+            "IN-TYPE,HTTP/SOCKS5,INBOUND",
+            "DSCP,45-47/46,DSCP",
+            "DOMAIN-KEYWORD,track,KEYWORD-2",
+            "DOMAIN-REGEX,^cdn[0-9]+$,REGEX-2",
+            "DOMAIN-WILDCARD,????,WILDCARD-2",
+            "IN-TYPE,HTTP/HTTP,INBOUND-2",
+            "DSCP,46/46,DSCP-2",
+        ];
+        let table = build_table(&lines);
+        let cases = [
+            ("tracker", InboundType::Tun, 0),
+            ("cdn12", InboundType::Tun, 0),
+            ("abcd", InboundType::Tun, 0),
+            ("", InboundType::Http, 0),
+            ("", InboundType::Tun, 46),
+        ];
+        for (i, (host, inbound_type, dscp)) in cases.into_iter().enumerate() {
+            let meta = Metadata {
+                host: host.to_owned(),
+                inbound_type,
+                dscp,
+                ..Metadata::default()
+            };
+            let first = i + 1;
+            let second = first + cases.len();
+            assert_eq!(table.first_indexed_match(&meta, 0), Some(first));
+            assert_eq!(table.first_indexed_match(&meta, first + 1), Some(second));
+            table.set_rules_disabled(&HashMap::from([(first, true)]));
+            assert_eq!(table.first_indexed_match(&meta, 0), Some(second));
+            assert_eq!(table.first_indexed_match(&meta, second + 1), None);
+        }
     }
 
     #[test]
