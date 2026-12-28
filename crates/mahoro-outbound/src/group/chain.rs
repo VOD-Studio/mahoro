@@ -89,14 +89,28 @@ impl Landing {
         self.samples.iter().find(|e| e.node.matches(node))
     }
 
-    fn record(&mut self, node: &Member, started: Instant, now: Instant, outcome: Outcome) {
-        let existing = self.samples.iter().position(|e| e.node.matches(node));
-        if let Some(i) = existing
-            && self.samples[i].updated > started
-            && self.samples[i].outcome.success() != outcome.success()
-        {
-            // An old concurrent result must not overturn a newer recovery/ejection.
+    fn record(
+        &mut self,
+        node: &Member,
+        started: Instant,
+        now: Instant,
+        outcome: Outcome,
+        lease: Option<Arc<()>>,
+    ) {
+        // Release our lease under the landing lock. Any remaining live trial
+        // belongs to another ticket and only that ticket may resolve it.
+        drop(lease);
+        if self.outage.is_some() && self.trial.strong_count() != 0 {
             return;
+        }
+        let existing = self.samples.iter().position(|e| e.node.matches(node));
+        if let Some(i) = existing {
+            let latest = &self.samples[i];
+            if latest.trial.strong_count() != 0
+                || (latest.updated > started && latest.outcome.success() != outcome.success())
+            {
+                return;
+            }
         }
         let old = existing.map(|i| self.samples.remove(i));
         let mut e = Evidence {
@@ -110,7 +124,8 @@ impl Landing {
         };
         if outcome.success() {
             if self.outage.take().is_some() {
-                self.samples.clear();
+                // A pair trial may already have been running when the outage began.
+                self.samples.retain(|s| s.trial.strong_count() != 0);
             }
         } else {
             e.failures = old
@@ -143,7 +158,14 @@ impl Landing {
             }
         }
         if self.samples.len() == CARRIERS {
-            self.samples.remove(0);
+            let Some(oldest) = self
+                .samples
+                .iter()
+                .position(|s| s.trial.strong_count() == 0)
+            else {
+                return;
+            };
+            self.samples.remove(oldest);
         }
         self.samples.push(e);
     }
@@ -228,7 +250,7 @@ struct Ticket {
     state: Arc<Mutex<Landing>>,
     carrier: Member,
     started: Instant,
-    _lease: Option<Arc<()>>,
+    lease: Option<Arc<()>>,
 }
 
 impl Ticket {
@@ -237,7 +259,7 @@ impl Ticket {
         self.state
             .lock()
             .unwrap()
-            .record(&self.carrier, self.started, now, outcome);
+            .record(&self.carrier, self.started, now, outcome, self.lease);
         notes::mark("chain", outcome.reason());
     }
 }
@@ -414,7 +436,7 @@ impl Scheduler<'_> {
             state,
             carrier,
             started,
-            _lease: lease,
+            lease,
         })
     }
 
@@ -481,7 +503,7 @@ mod tests {
     }
 
     fn fail(landing: &mut Landing, node: &Member, now: Instant) {
-        landing.record(node, now, now, Outcome::NoReply);
+        landing.record(node, now, now, Outcome::NoReply, None);
     }
 
     #[test]
@@ -521,12 +543,59 @@ mod tests {
         fail(&mut landing, &nodes[0], now);
         let trial = landing.choose(&nodes, now, true, false).unwrap();
         assert!(Arc::ptr_eq(&trial.0, &nodes[0]));
-        landing.record(&nodes[0], now, now, Outcome::ProbePassed);
+        landing.record(&nodes[0], now, now, Outcome::ProbePassed, trial.1);
         assert_eq!(
             landing.choose(&nodes, now, false, false).unwrap().2,
             "preferred"
         );
         assert_eq!(landing.evidence(&nodes[0]).unwrap().failures, 0);
+    }
+
+    #[test]
+    fn late_failure_cannot_reopen_probation_or_mask_the_trial_reply() {
+        let nodes = [member()];
+        let mut landing = Landing::default();
+        let started = Instant::now();
+        fail(&mut landing, &nodes[0], started);
+        fail(&mut landing, &nodes[0], started);
+
+        let retry = started + Duration::from_secs(1);
+        let trial = landing.choose(&nodes, retry, false, false).unwrap();
+        let late = retry + Duration::from_secs(1);
+        landing.record(&nodes[0], started, late, Outcome::Timeout, None);
+        let later = late + Duration::from_secs(2);
+        assert!(landing.choose(&nodes, later, false, false).is_none());
+        assert!(landing.choose(&nodes, later, true, false).is_none());
+
+        landing.record(&trial.0, retry, later, Outcome::Reply(None), trial.1);
+        assert_eq!(
+            landing.choose(&nodes, later, false, false).unwrap().2,
+            "preferred"
+        );
+    }
+
+    #[test]
+    fn other_carriers_cannot_discard_an_in_flight_pair_trial() {
+        let nodes: [Member; CARRIERS + 1] = std::array::from_fn(|_| member());
+        let mut landing = Landing::default();
+        let now = Instant::now();
+        fail(&mut landing, &nodes[0], now);
+        fail(&mut landing, &nodes[0], now);
+        let retry = now + Duration::from_secs(1);
+        let trial = landing.choose(&nodes, retry, false, false).unwrap();
+
+        // Other in-flight results trigger and clear an outage, then fill the cache.
+        landing.record(&nodes[1], now, retry, Outcome::ProbeFailed, None);
+        landing.record(&nodes[2], now, retry, Outcome::Reply(None), None);
+        for node in &nodes[1..] {
+            landing.record(node, now, retry, Outcome::Reply(None), None);
+        }
+        assert!(landing.choose(&nodes[..1], retry, true, false).is_none());
+        drop(trial);
+        assert_eq!(
+            landing.choose(&nodes[..1], retry, false, false).unwrap().2,
+            "probation"
+        );
     }
 
     #[test]
@@ -547,7 +616,10 @@ mod tests {
         let later = now + Duration::from_secs(2);
         let trial = landing.choose(&nodes, later, false, false).unwrap();
         assert!(landing.choose(&nodes, later, false, false).is_none());
-        landing.record(&trial.0, later, later, Outcome::Reply(None));
+        // A reply from a different carrier predating the outage is not the trial.
+        landing.record(&nodes[2], now, later, Outcome::Reply(None), None);
+        assert!(landing.choose(&nodes, later, true, false).is_none());
+        landing.record(&trial.0, later, later, Outcome::Reply(None), trial.1);
         assert_eq!(
             landing.choose(&nodes, later, false, false).unwrap().2,
             "preferred"
