@@ -602,6 +602,14 @@ impl Tunnel {
             .with_proxy_dialer(self.proxy_dialer.clone())
     }
 
+    pub(crate) fn log_udp_memory_error(&self) {
+        runtime_log!(
+            self.proxy_dialer,
+            LogLevel::Warning,
+            "[UDP] closing association: out of memory"
+        );
+    }
+
     pub(crate) fn log_dial_error(
         &self,
         route: &MatchOutcome,

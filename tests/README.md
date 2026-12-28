@@ -338,6 +338,17 @@ unshare --user --map-root-user --net sh -ec 'ip link set lo up; exec "$@"' sh \
   python3 -B tests/parity/udp-stalled-reader.py --build "$CAND"
 ```
 
+To deny one large allocation while an established UDP association visits new
+domains or IPv4 addresses, use Linux/glibc and a C compiler. This checks the
+failed connection trace, continued service on a second association and recovery
+on the original client socket. The optional `--baseline` also records an abort
+on an unpatched binary. It does not simulate a system-wide OOM kill.
+
+```sh
+unshare -Urn sh -ec 'ip link set lo up; exec "$@"' sh \
+  python3 -B tests/parity/udp-destination-pressure.py --build "$CAND"
+```
+
 The Linux TPROXY check needs `ip`, `nft`, glibc and a C compiler. It uses
 one UDP association and 256 origin ports, including empty packets. Each
 established endpoint must survive listener replacement without retaining

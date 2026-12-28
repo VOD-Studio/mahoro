@@ -95,7 +95,9 @@ pub struct UdpPacket<R> {
 /// destination across the whole association. The port belongs to each packet.
 #[derive(Default)]
 struct UdpDestinations {
-    hosts: HashMap<String, IpAddr>,
+    // Domain keys never grow. IPv4-mapped addresses let both families share
+    // a 16-byte slot without a discriminant; lookup restores the canonical IP.
+    hosts: HashMap<Box<str>, Ipv6Addr>,
     first_ip: Option<(IpAddr, IpAddr)>,
     others: Option<Box<AdditionalIps>>,
 }
@@ -118,35 +120,57 @@ impl AdditionalIps {
         }
     }
 
-    fn remember(&mut self, origin: IpAddr, destination: IpAddr, first_reverse: IpAddr) {
+    fn remember(
+        &mut self,
+        origin: IpAddr,
+        destination: IpAddr,
+        first_reverse: IpAddr,
+    ) -> io::Result<()> {
         if origin == destination {
             match origin {
-                IpAddr::V4(v4) => self.direct_v4.insert(v4),
-                IpAddr::V6(v6) => self.direct_v6.insert(v6),
-            };
+                IpAddr::V4(v4) => {
+                    self.direct_v4.try_reserve(1).map_err(table_full)?;
+                    self.direct_v4.insert(v4);
+                }
+                IpAddr::V6(v6) => {
+                    self.direct_v6.try_reserve(1).map_err(table_full)?;
+                    self.direct_v6.insert(v6);
+                }
+            }
         } else {
-            self.translated.insert(origin, destination);
+            self.translated.try_reserve(1).map_err(table_full)?;
             // A direct visit also pins the reverse address. Conversely a
             // later direct visit must not displace an earlier FakeIP lease.
-            if destination != first_reverse && !self.direct(destination) {
-                self.originals.entry(destination).or_insert(origin);
+            if destination != first_reverse
+                && !self.direct(destination)
+                && !self.originals.contains_key(&destination)
+            {
+                self.originals.try_reserve(1).map_err(table_full)?;
+                self.originals.insert(destination, origin);
             }
+            self.translated.insert(origin, destination);
         }
+        Ok(())
     }
 }
 
-impl UdpDestinations {
-    fn new(original: &SocksAddr, destination: SocketAddr) -> Self {
-        let mut mappings = Self::default();
-        mappings.remember(original, destination);
-        mappings
-    }
+// Reserve before mutating either direction or forwarding the datagram.
+// A failed table growth must retire the association, not abort the daemon.
+fn table_full(_: std::collections::TryReserveError) -> io::Error {
+    io::ErrorKind::OutOfMemory.into()
+}
 
-    fn remember(&mut self, original: &SocksAddr, destination: SocketAddr) {
+impl UdpDestinations {
+    fn remember(&mut self, original: SocksAddr, destination: SocketAddr) -> io::Result<()> {
         let destination = destination.ip().to_canonical();
         match original {
             SocksAddr::Domain(host, _) => {
-                self.hosts.entry(host.clone()).or_insert(destination);
+                self.hosts.try_reserve(1).map_err(table_full)?;
+                let ip = match destination {
+                    IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+                    IpAddr::V6(v6) => v6,
+                };
+                self.hosts.entry(host.into_boxed_str()).or_insert(ip);
             }
             _ => {
                 let origin = original
@@ -158,17 +182,18 @@ impl UdpDestinations {
                 if let Some((_, reverse)) = self.first_ip {
                     self.others
                         .get_or_insert_default()
-                        .remember(origin, destination, reverse);
+                        .remember(origin, destination, reverse)?;
                 } else {
                     self.first_ip = Some((origin, destination));
                 }
             }
         }
+        Ok(())
     }
 
     fn destination(&self, target: &SocksAddr) -> Option<SocketAddr> {
         let ip = match target {
-            SocksAddr::Domain(host, _) => *self.hosts.get(host)?,
+            SocksAddr::Domain(host, _) => self.hosts.get(host.as_str())?.to_canonical(),
             _ => {
                 let ip = target.to_socket_addr()?.ip().to_canonical();
                 let (first, destination) = self.first_ip?;
@@ -438,56 +463,63 @@ impl Tunnel {
         }
 
         let socket = outbound.socket;
-        let route = Mutex::new((
-            UdpDestinations::new(&first.target, destination),
-            first.reply.clone(),
-        ));
+        let mut destinations = UdpDestinations::default();
+        let initial = destinations.remember(first.target, destination);
+        drop(first.resolver);
+        let route = Mutex::new((destinations, first.reply.clone()));
         let activity = Mutex::new(Instant::now());
         let raw = socket.raw_datagram();
         let trace_ref = trace_guard.as_ref().map(FlowTraceGuard::trace);
         let upload = async {
-            let mut buffered = std::iter::once(first).chain(buffered);
+            initial?;
+            let mut ready = Some((first.payload, first.reply, destination));
+            let mut buffered = buffered.into_iter();
             loop {
-                let Some(packet) = (match buffered.next() {
-                    Some(packet) => Some(packet),
-                    None => packets.recv().await,
-                }) else {
-                    break;
-                };
-                // A reused session sends replies through the last processed ingress.
-                let cached = {
-                    let mut route = route.lock().expect("UDP route");
-                    route.1 = packet.reply.clone();
-                    route.0.destination(&packet.target)
-                };
-                let addr = if let Some(cached) = cached {
-                    cached
+                let (payload, reply, addr) = if let Some(first) = ready.take() {
+                    first
                 } else {
-                    // Only a new destination needs resolver state. Don't keep
-                    // space for it throughout each 60-second idle interval.
-                    let Ok(addr) = Box::pin(Self::resolve_udp_packet(
-                        &packet.resolver,
-                        &packet.target,
-                        socket.as_ref(),
-                        direct_ip_preference,
-                    ))
-                    .await
-                    else {
-                        continue;
+                    let Some(packet) = (match buffered.next() {
+                        Some(packet) => Some(packet),
+                        None => packets.recv().await,
+                    }) else {
+                        break;
                     };
-                    route
-                        .lock()
-                        .expect("UDP route")
-                        .0
-                        .remember(&packet.target, addr);
-                    addr
+                    // A reused session sends replies through the last processed ingress.
+                    let cached = {
+                        let mut route = route.lock().expect("UDP route");
+                        route.1 = packet.reply.clone();
+                        route.0.destination(&packet.target)
+                    };
+                    let addr = if let Some(cached) = cached {
+                        cached
+                    } else {
+                        // Only a new destination needs resolver state. Don't keep
+                        // space for it throughout each 60-second idle interval.
+                        let Ok(addr) = Box::pin(Self::resolve_udp_packet(
+                            &packet.resolver,
+                            &packet.target,
+                            socket.as_ref(),
+                            direct_ip_preference,
+                        ))
+                        .await
+                        else {
+                            continue;
+                        };
+                        route
+                            .lock()
+                            .expect("UDP route")
+                            .0
+                            .remember(packet.target, addr)?;
+                        addr
+                    };
+                    (packet.payload, packet.reply, addr)
                 };
                 let sent = match raw {
-                    Some(raw) => raw.send_to(&packet.payload, addr).await,
-                    None => socket.send_to(&packet.payload, addr).await,
+                    Some(raw) => raw.send_to(&payload, addr).await,
+                    None => socket.send_to(&payload, addr).await,
                 };
                 if let Ok(size) = sent {
-                    on_upload(&packet.reply);
+                    on_upload(&reply);
                     tracker.0.record_upload(size as i64);
                     *activity.lock().expect("UDP activity") = Instant::now();
                 }
@@ -558,6 +590,13 @@ impl Tunnel {
             result = download => result,
             result = upload => result,
         };
+        // Release the destination tables before allocating any diagnostics.
+        drop(route);
+        if let Err(error) = &result
+            && error.kind() == io::ErrorKind::OutOfMemory
+        {
+            self.log_udp_memory_error();
+        }
         if let Some(guard) = trace_guard {
             let (up, down) = tracker.0.transfer_totals();
             if tracker.0.is_closed() {
@@ -688,9 +727,14 @@ mod tests {
     fn udp_mapping_preserves_each_port_and_the_first_reverse_lease() {
         let mut map = UdpDestinations::default();
         let resolved = SocketAddr::from(([127, 0, 0, 1], 4000));
-        map.remember(&SocksAddr::parse_host_port("peer.test", 4000), resolved);
-        map.remember(&SocksAddr::parse_host_port("198.18.0.12", 4001), resolved);
-        map.remember(&SocksAddr::parse_host_port("198.18.0.13", 4002), resolved);
+        for (host, port) in [
+            ("peer.test", 4000),
+            ("198.18.0.12", 4001),
+            ("198.18.0.13", 4002),
+        ] {
+            map.remember(SocksAddr::parse_host_port(host, port), resolved)
+                .unwrap();
+        }
         for name in ["peer.test", "198.18.0.12", "::ffff:198.18.0.13"] {
             assert_eq!(
                 map.destination(&SocksAddr::parse_host_port(name, 5000)),
@@ -708,6 +752,28 @@ mod tests {
     }
 
     #[test]
+    fn domain_leases_survive_growth_without_changing_the_address_family() {
+        let mut map = UdpDestinations::default();
+        let addresses = ["::1", "::ffff:192.0.2.4", "192.0.2.5", "2001:db8::6"];
+        for i in 0..8192 {
+            let ip = addresses[i % addresses.len()].parse().unwrap();
+            map.remember(
+                SocksAddr::Domain(format!("{i}.test"), 53),
+                SocketAddr::new(ip, 53),
+            )
+            .unwrap();
+        }
+        for i in (0..8192).rev() {
+            let original: IpAddr = addresses[i % addresses.len()].parse().unwrap();
+            let target = SocksAddr::Domain(format!("{i}.test"), 443);
+            assert_eq!(
+                map.destination(&target),
+                Some(SocketAddr::new(original.to_canonical(), 443))
+            );
+        }
+    }
+
+    #[test]
     fn direct_and_translated_destinations_keep_the_first_reply_address() {
         let initial = "127.0.0.1:80".parse().unwrap();
         for (real, alias) in [
@@ -717,9 +783,12 @@ mod tests {
             let real: SocketAddr = real.parse().unwrap();
             let alias: SocketAddr = alias.parse().unwrap();
             for (first, second) in [(real, alias), (alias, real)] {
-                let mut map = UdpDestinations::new(&SocksAddr::from_socket_addr(initial), initial);
+                let mut map = UdpDestinations::default();
+                map.remember(SocksAddr::from_socket_addr(initial), initial)
+                    .unwrap();
                 for source in [first, second] {
-                    map.remember(&SocksAddr::from_socket_addr(source), real);
+                    map.remember(SocksAddr::from_socket_addr(source), real)
+                        .unwrap();
                 }
                 for source in [real, alias] {
                     let target = SocksAddr::from_socket_addr(SocketAddr::new(source.ip(), 53));
