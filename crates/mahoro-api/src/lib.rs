@@ -22,8 +22,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::rejection::BytesRejection;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -38,7 +37,7 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Semaphore, mpsc};
 use tower_http::services::ServeDir;
 
 pub use configs::{ConfigChange, ConfigPatch, TuicServerPatch};
@@ -176,10 +175,16 @@ pub trait ConfigRuntime: Send + Sync {
 pub struct Controller {
     runtime: Arc<dyn ConfigRuntime>,
     logs: Arc<Observable<LogEvent>>,
+    storage: Arc<StorageLimits>,
     local_socket: bool,
     trace_auth_configured: bool,
     embed_mode: bool,
     restart: Option<Arc<Restart>>,
+}
+
+struct StorageLimits {
+    requests: Semaphore,
+    workers: Arc<Semaphore>,
 }
 
 struct Restart {
@@ -208,6 +213,10 @@ impl Controller {
         Self {
             runtime,
             logs: Arc::new(Observable::new(1024)),
+            storage: Arc::new(StorageLimits {
+                requests: Semaphore::new(64),
+                workers: Arc::new(Semaphore::new(8)),
+            }),
             local_socket: false,
             trace_auth_configured: false,
             embed_mode: cfg!(any(
@@ -365,7 +374,14 @@ impl Controller {
             .route("/upgrade/ui", post(update_ui))
             .route(
                 "/storage/{key}",
-                get(get_storage).put(put_storage).delete(delete_storage),
+                get(get_storage)
+                    .put(put_storage)
+                    .delete(delete_storage)
+                    .layer(DefaultBodyLimit::max(STORAGE_SIZE_LIMIT))
+                    .layer(middleware::from_fn_with_state(
+                        self.storage.clone(),
+                        admit_storage,
+                    )),
             )
             .route(
                 "/mahoro/traces/state",
@@ -839,19 +855,37 @@ async fn disable_rules(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn storage_busy() -> ApiError {
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "storage busy")
+}
+
+// Bound buffered requests before extraction, separately from the smaller pool
+// of disk workers. A slow upload must never hold a blocking thread.
+async fn admit_storage(
+    State(limits): State<Arc<StorageLimits>>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let _request = limits.requests.try_acquire().map_err(|_| storage_busy())?;
+    Ok(next.run(request).await)
+}
+
 async fn storage<T: Send + 'static>(
     state: &Controller,
     operation: impl FnOnce(&CacheStore) -> Result<T, CacheError> + Send + 'static,
 ) -> Result<T, ApiError> {
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
     let cache = state
         .tunnel()
         .cache()
         .cloned()
         .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "storage unavailable"))?;
-    let slot = SLOTS
-        .try_acquire()
-        .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "storage busy"))?;
+    let slot = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        state.storage.workers.clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| storage_busy())?
+    .map_err(|_| storage_busy())?;
     // redb can wait for its writer or disk. A cancelled request must not free
     // admission while its blocking worker still owns the transaction.
     tokio::task::spawn_blocking(move || {
@@ -886,20 +920,22 @@ async fn get_storage(
 async fn put_storage(
     State(state): State<Controller>,
     Path(key): Path<String>,
-    body: Result<Bytes, BytesRejection>,
+    request: Request,
 ) -> Result<StatusCode, ApiError> {
-    let too_large = || ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "payload exceeds 1MB limit");
-    let body = body.map_err(|error| {
+    let body = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        Bytes::from_request(request, &state),
+    )
+    .await
+    .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "storage upload timed out"))?
+    .map_err(|error| {
         if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            too_large()
+            ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "payload exceeds 1MB limit")
         } else {
             ApiError::bad_request()
         }
     })?;
     decode::<IgnoredAny>(&body)?;
-    if body.len() > STORAGE_SIZE_LIMIT {
-        return Err(too_large());
-    }
     if key.len() > STORAGE_KEY_SIZE_LIMIT {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,

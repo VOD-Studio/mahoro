@@ -22,6 +22,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -273,6 +274,27 @@ def exercise_dns(process, port, clients, rounds):
             'last_quarter_ms': statistics.median(times[-window:]), 'samples': samples}
 
 
+def storage_burst(ctl):
+    size = 64
+    gate = threading.Barrier(size, timeout=5)
+
+    def put(index):
+        gate.wait()
+        result = request(ctl, 'PUT', f'/storage/burst-{index}', {'n': index, 'data': 'x' * 4096})
+        assert result[0] in (204, 503), result
+        return result[0]
+
+    start = time.monotonic()
+    with ThreadPoolExecutor(max_workers=size) as pool:
+        codes = list(pool.map(put, range(size)))
+    duration = elapsed(start)
+    for index, code in enumerate(codes):
+        status, _, value = request(ctl, 'GET', f'/storage/burst-{index}')
+        assert status == 200
+        assert value == ({'n': index, 'data': 'x' * 4096} if code == 204 else None)
+    return {'accepted': codes.count(204), 'busy': codes.count(503), 'elapsed_ms': duration}
+
+
 def contention(binary, home, ctl, process):
     path = home / 'mahoro-cache.redb'
     inode = path.stat().st_ino
@@ -326,6 +348,7 @@ rules: ['MATCH,DIRECT']
                 info['faults'] = provider_faults(ctl, origin, volume / 'feed', process,
                                                 ('reset', 'offline', 'disk'))
                 info['clock'] = clock_jump(ctl, clock)
+                info['burst'] = storage_burst(ctl)
                 info['dns'] = exercise_dns(process, listen, clients, rounds)
                 info['emfile'] = no_descriptors(process, listen)
                 info['after'] = sample(process)
@@ -385,6 +408,7 @@ def inside():
     assert (disk['full_status'], disk['restored_status']) == (503, 204), disk
     assert disk['recovered_ms'] is not None, disk
     assert candidate['clock']['newest_retained'], candidate['clock']
+    assert candidate['burst']['busy'] == 0, candidate['burst']
     assert candidate['emfile']['recovered_ms'] is not None, candidate['emfile']
 
 
