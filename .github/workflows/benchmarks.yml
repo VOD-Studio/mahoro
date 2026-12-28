@@ -59,7 +59,7 @@ jobs:
           ref: af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0
           path: reference/mihomo
           persist-credentials: false
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.27.5'
           cache-dependency-path: reference/mihomo/go.sum
