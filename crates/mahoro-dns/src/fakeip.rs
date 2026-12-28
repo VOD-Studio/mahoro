@@ -269,7 +269,7 @@ fn next_hit_stamp(miss_epoch: &AtomicU64) -> u64 {
     let (epoch, seq) = LOCAL_HIT_SEQ.with(|cell| {
         let next = cell.get().wrapping_add(1);
         if next == 0 {
-            let bumped = miss_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            let bumped = miss_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
             cell.set(1);
             (bumped, 1)
         } else {
@@ -278,6 +278,12 @@ fn next_hit_stamp(miss_epoch: &AtomicU64) -> u64 {
         }
     });
     (epoch << 32) | u64::from(seq)
+}
+
+// A packed stamp only retains the low 32 bits of the epoch. Compare elapsed
+// ticks from the end of the current epoch, not raw stamps on either side of zero.
+fn lease_age(epoch: u64, stamp: u64) -> u64 {
+    ((epoch << 32) | u64::from(u32::MAX)).wrapping_sub(stamp)
 }
 
 #[inline]
@@ -400,20 +406,14 @@ impl PoolState {
         removed
     }
 
-    fn evict_lru(&mut self) {
-        if self.leases.is_empty() {
-            return;
+    fn evict_lru(&mut self, epoch: u64) {
+        if let Some((pos, _)) =
+            self.leases.iter().enumerate().max_by_key(|(_, lease)| {
+                lease_age(epoch, lease.touched_seq.load(Ordering::Acquire))
+            })
+        {
+            self.remove_at(pos);
         }
-        let mut min_pos = 0usize;
-        let mut min_stamp = self.leases[0].touched_seq.load(Ordering::Acquire);
-        for (pos, lease) in self.leases.iter().enumerate().skip(1) {
-            let stamp = lease.touched_seq.load(Ordering::Acquire);
-            if stamp < min_stamp {
-                min_stamp = stamp;
-                min_pos = pos;
-            }
-        }
-        self.remove_at(min_pos);
     }
 
     fn maybe_publish_snapshot(&mut self, mem: &MemoryPool, force: bool) {
@@ -576,10 +576,13 @@ impl FakeIpPool {
         }
         // Evict least-recently-used entry if at capacity.
         while state.leases.len() >= state.cap {
-            state.evict_lru();
+            state.evict_lru(mem.miss_epoch.load(Ordering::Acquire));
         }
 
-        let epoch = mem.miss_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let epoch = mem
+            .miss_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         let host_arc: Arc<str> = Arc::from(key.as_ref());
         let lease = Arc::new(LeaseEntry::new(Arc::clone(&host_arc), ip, epoch << 32));
         let pos = state.leases.len();
@@ -691,7 +694,7 @@ impl FakeIpPool {
         let mut items = prev_leases;
         if items.len() > state.cap {
             // Keep the most recently touched entries up to `state.cap`.
-            items.sort_unstable_by_key(|&(_, _, stamp)| std::cmp::Reverse(stamp));
+            items.sort_unstable_by_key(|&(_, _, stamp)| lease_age(prev_epoch, stamp));
             items.truncate(state.cap);
         }
         for (host, ip, stamp) in items {
@@ -706,7 +709,8 @@ impl FakeIpPool {
             state.offset = prev_offset;
             state.cycle = prev_cycle;
         }
-        mem.miss_epoch.fetch_max(prev_epoch, Ordering::AcqRel);
+        // All old entries were retired; use the inherited stamps' clock, even after wrap.
+        mem.miss_epoch.store(prev_epoch, Ordering::Release);
         state.unindexed_changes = state.leases.len().max(1);
         state.maybe_publish_snapshot(mem, true);
     }
@@ -742,6 +746,32 @@ mod tests {
         DEFAULT_FAKEIP_RANGE_V4, DEFAULT_FAKEIP_RANGE_V6, FakeIpFilter, FakeIpFilterMode,
         FakeIpPool,
     };
+
+    #[test]
+    fn eviction_and_shrinking_reload_keep_recent_leases_across_epoch_wrap() {
+        for last in [u64::from(u32::MAX), u64::MAX] {
+            let pool = FakeIpPool::new(DEFAULT_FAKEIP_RANGE_V4, 2).unwrap();
+            let super::LeaseStorage::Memory(mem) = &pool.storage else {
+                unreachable!()
+            };
+            mem.miss_epoch.store(last - 1, super::Ordering::Release);
+            let old = pool.lookup("old.test").unwrap();
+            let new = pool.lookup("new.test").unwrap();
+
+            let smaller = FakeIpPool::new(DEFAULT_FAKEIP_RANGE_V4, 1).unwrap();
+            smaller.inherit_leases(&pool);
+            assert_eq!(smaller.look_back(new).as_deref(), Some("new.test"));
+            assert!(!smaller.exist(old));
+
+            let latest = pool.lookup("latest.test").unwrap();
+            assert!(!pool.exist(old));
+            assert!(pool.exist(new) && pool.exist(latest));
+            assert_eq!(pool.lookup("new.test").unwrap(), new);
+            pool.lookup("next.test").unwrap();
+            assert!(pool.exist(new));
+            assert!(!pool.exist(latest));
+        }
+    }
 
     #[test]
     fn ipv4_and_ipv6_pool_allocation_wrapping_and_eviction() {
