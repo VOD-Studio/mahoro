@@ -2063,6 +2063,21 @@ mod tests {
     }
 
     #[test]
+    fn invalid_dscp_metadata_does_not_alias_a_valid_bucket() {
+        let table = build_table(&["DSCP,0-63,DIRECT"; 20]);
+        for dscp in 0..=u8::MAX {
+            let meta = Metadata {
+                dscp,
+                ..Default::default()
+            };
+            assert_eq!(
+                table.first_indexed_match(&meta, 0),
+                (dscp <= 63).then_some(0)
+            );
+        }
+    }
+
+    #[test]
     fn indexed_lookup_matches_linear_priority_and_respects_disabled_flags() {
         let mut lines: Vec<String> = (0..20)
             .map(|i| format!("DOMAIN-SUFFIX,s{i}.example.test,PROXY-{i}"))

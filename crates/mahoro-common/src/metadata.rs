@@ -266,7 +266,8 @@ pub struct Metadata {
     /// Resolved remote destination string.
     #[serde(rename = "remoteDestination")]
     pub remote_dst: String,
-    /// IP DSCP value (0..=63).
+    /// IP DSCP supplied by the inbound. Callers must extract the six DSCP bits
+    /// (0..=63); this field is not the full traffic-class byte.
     pub dscp: u8,
     /// Protocol-sniffed host (takes precedence in domain rules when non-empty).
     pub sniff_host: String,
