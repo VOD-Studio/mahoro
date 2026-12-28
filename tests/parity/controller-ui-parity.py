@@ -50,7 +50,7 @@ def archive(files, format):
     return result.getvalue()
 
 
-def verify(binary, upstream):
+def verify(binary, upstream, *, reference):
     port, mixed = controller["free_ports"](2)
     config = f"""mixed-port: {mixed}
 log-level: warning
@@ -94,6 +94,13 @@ external-ui-url: http://{LOOPBACK}:{upstream.server_port}/redirect
 
         upstream.archive = archive({"index.html": "another panel", "build.txt": "new"}, "zip")
         upstream.archive_status = 503
+        # Mihomo installs even a 503 body. Mahoro must not replace a working UI
+        # with an upstream error document that happens to be a valid archive.
+        if not reference:
+            status, _, error = request(port, "POST", "/upgrade/ui")
+            assert status == 500 and "503" in error["message"], (status, error)
+            assert request(port, "GET", url, auth=None)[::2] == (200, "updated panel")
+            upstream.archive_status = 200
         new_config = config.replace("example", "second")
         assert request(port, "PUT", "/configs", {"payload": new_config})[0] == 204
         assert request(port, "GET", "/ui/second/", auth=None)[::2] == (200, "another panel")
@@ -117,8 +124,8 @@ def main():
     args = parser.parse_args()
     server = http.server.ThreadingHTTPServer((LOOPBACK, 0), ArchiveServer)
     with controller["serving"](server):
-        for binary in (args.original, args.build):
-            verify(binary, server)
+        verify(args.original, server, reference=True)
+        verify(args.build, server, reference=False)
     return 0
 
 

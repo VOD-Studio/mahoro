@@ -29,7 +29,7 @@ use time::{OffsetDateTime, Timestamp};
 use tokio::sync::mpsc;
 use url::{Origin, Url};
 
-use super::ResourceFile;
+use super::{MAX_RESOURCE_BYTES, PROVIDER_LOAD_CONCURRENCY, ResourceFile};
 use crate::cache::EtagWithHash;
 use crate::config::RawConfig;
 use crate::inner;
@@ -39,6 +39,11 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const GEODATA_TIMEOUT: Duration = Duration::from_secs(90);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REDIRECT_BODY: usize = 2 * 1024;
+const MAX_PROVIDER_HEADERS: usize = 1024;
+// Shared by startup, scheduled and controller-initiated downloads. Waiting for
+// admission is included in the request timeout, including through redirects.
+static DOWNLOADS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(PROVIDER_LOAD_CONCURRENCY);
 
 #[derive(Default)]
 pub(crate) struct HttpSettings {
@@ -78,7 +83,6 @@ struct HttpRequest {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RequestKind {
     Resource,
-    Archive,
     GeoUpdate,
     CoreUpdate,
 }
@@ -230,6 +234,10 @@ impl HttpResource {
                         .map_err(|error| error.to_string())?
                         .unwrap_or_default();
                     for value in values {
+                        // Leave room for Host, authentication and redirect headers.
+                        if result.len() >= MAX_PROVIDER_HEADERS {
+                            return Err(format!("provider exceeds {MAX_PROVIDER_HEADERS} headers"));
+                        }
                         result.append(
                             code.clone(),
                             HeaderValue::from_str(&value).map_err(|error| error.to_string())?,
@@ -375,13 +383,9 @@ impl HttpResource {
         validate: impl FnOnce(&[u8]) -> Result<T, String> + Send + 'static,
     ) -> Result<Option<T>, String> {
         let file = self.file.clone();
-        let hash = tokio::task::spawn_blocking(move || {
-            file.read()
-                .ok()
-                .map(|(bytes, _)| Sha256::digest(&bytes).into())
-        })
-        .await
-        .map_err(|error| error.to_string())?;
+        let hash = tokio::task::spawn_blocking(move || file.digest())
+            .await
+            .map_err(|error| error.to_string())??;
         self.refresh_file(Some(tunnel), settings, hash, validate, |_| {})
             .await
             .and_then(|updated| {
@@ -415,14 +419,29 @@ impl HttpResource {
         let key = cache.map(|_| self.source_key(settings));
         #[cfg(not(feature = "embed"))]
         let key = cache.map(|_| self.source_url.clone());
-        let stored = cache
-            .zip(key.as_deref())
-            .and_then(|(cache, key)| cache.get_etag_with_hash(key).ok().flatten());
-        let etag = stored
+        let stored = cache.zip(key.as_deref()).and_then(|(cache, key)| {
+            cache.get_etag_with_hash(key).unwrap_or_else(|error| {
+                eprintln!("read provider validator: {error}");
+                None
+            })
+        });
+        let geo_update = self.request.kind == RequestKind::GeoUpdate;
+        let mut etag = stored
             .as_ref()
             .filter(|stored| Some(stored.hash) == hash && !stored.etag.is_empty())
             .map(|stored| stored.etag.as_str());
-        let geo_update = self.request.kind == RequestKind::GeoUpdate;
+        // A live snapshot alone is not a usable on-disk cache after restart.
+        // Never ask for a 304 if the corresponding bytes are no longer there.
+        if etag.is_some() && !geo_update {
+            let file = self.file.clone();
+            let disk = tokio::task::spawn_blocking(move || file.digest())
+                .await
+                .map_err(|error| RefreshError::Save(error.to_string()))?
+                .map_err(RefreshError::Save)?;
+            if disk != hash {
+                etag = None;
+            }
+        }
         let timeout = if tunnel.is_some() && !geo_update {
             HTTP_TIMEOUT
         } else {
@@ -446,12 +465,13 @@ impl HttpResource {
             if !geo_update {
                 tokio::task::spawn_blocking(move || file.touch())
                     .await
-                    .map_err(|error| RefreshError::Save(error.to_string()))?;
+                    .map_err(|error| RefreshError::Save(error.to_string()))?
+                    .map_err(RefreshError::Save)?;
             }
             return Ok(None);
         };
         let cache = cache.cloned().zip(key);
-        tokio::task::spawn_blocking(move || {
+        let (update, repair) = tokio::task::spawn_blocking(move || {
             let new_hash = Sha256::digest(&bytes).into();
             if geo_update && bytes.is_empty() {
                 return Err(RefreshError::Download("no data".to_owned()));
@@ -473,14 +493,22 @@ impl HttpResource {
             }
             if Some(new_hash) == hash {
                 if !geo_update {
-                    file.touch();
+                    if file.digest().map_err(RefreshError::Save)? != hash {
+                        return Ok((None, Some(file.stage(&bytes).map_err(RefreshError::Save)?)));
+                    }
+                    file.touch().map_err(RefreshError::Save)?;
                 }
-                return Ok(None);
+                return Ok((None, None));
             }
-            Prepared::stage(&file, &bytes, new_hash, parse).map(Some)
+            Ok((Some(Prepared::stage(&file, &bytes, new_hash, parse)?), None))
         })
         .await
-        .map_err(|error| RefreshError::Save(error.to_string()))?
+        .map_err(|error| RefreshError::Save(error.to_string()))??;
+        // A cancelled generation may finish staging, but must never publish.
+        if let Some(repair) = repair {
+            repair.commit().map_err(RefreshError::Save)?;
+        }
+        Ok(update)
     }
 }
 
@@ -506,7 +534,7 @@ pub(crate) async fn download_for_updater(
         proxy: String::new(),
         headers: HeaderMap::new(),
         limit: None,
-        kind: RequestKind::Archive,
+        kind: RequestKind::Resource,
     };
     let result = tokio::time::timeout(
         GEODATA_TIMEOUT,
@@ -620,19 +648,32 @@ pub(crate) async fn fetch_cached_mitm_asset(
             let actual = hex::encode(hash);
             // Verify integrity pin BEFORE touching the cache file on disk.
             verify_sha256(source_url, &actual, expected_sha256)?;
-            atomic_write_file(cache_path, &bytes)?;
+            let path = cache_path.to_owned();
+            let (temporary, bytes) = tokio::task::spawn_blocking(move || {
+                stage_asset(&path, &bytes).map(|temporary| (temporary, bytes))
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+            temporary
+                .persist(cache_path)
+                .map_err(|error| format!("persist {}: {error}", cache_path.display()))?;
             if let Some(c) = cache
                 && !new_etag.is_empty()
             {
                 let now = u64::try_from(Timestamp::now().as_seconds()).unwrap_or(0);
-                let _ = c.set_etag_with_hash(
+                if let Err(error) = c.set_etag_with_hash(
                     source_url,
                     &EtagWithHash {
                         etag: new_etag,
                         hash,
                         updated_unix_secs: now,
                     },
-                );
+                ) {
+                    eprintln!(
+                        "cache asset validator for {}: {error}",
+                        cache_path.display()
+                    );
+                }
             }
             Ok((bytes, actual))
         }
@@ -646,6 +687,7 @@ pub(crate) async fn fetch_cached_mitm_asset(
             if let Some((bytes, hash)) = fallback {
                 let actual = hex::encode(hash);
                 if verify_sha256(source_url, &actual, expected_sha256).is_ok() {
+                    eprintln!("asset fetch failed; using cached {}", cache_path.display());
                     return Ok((bytes, actual));
                 }
             }
@@ -667,29 +709,21 @@ fn verify_sha256(source_url: &str, actual: &str, expected: Option<&str>) -> Resu
 }
 
 #[cfg(feature = "mitm-script")]
-fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create cache dir {}: {e}", parent.display()))?;
-    }
-    let file_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("asset");
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let tmp = dest.with_file_name(format!(".{file_name}.{pid}.{nanos}.tmp"));
-    std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if let Err(err) = std::fs::rename(&tmp, dest) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!(
-            "rename {} -> {}: {err}",
-            tmp.display(),
-            dest.display()
-        ));
-    }
-    Ok(())
+fn stage_asset(dest: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
+    use std::io::Write;
+
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("create cache dir {}: {error}", parent.display()))?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| format!("stage {}: {error}", dest.display()))?;
+    file.write_all(bytes)
+        .and_then(|()| file.as_file().sync_all())
+        .map_err(|error| format!("write {}: {error}", dest.display()))?;
+    Ok(file)
 }
 
 pub(crate) async fn download_core_release_file(
@@ -730,6 +764,10 @@ impl HttpRequest {
         etag: Option<&str>,
         on_response: &(impl Fn(&HeaderMap) + Sync),
     ) -> Result<Fetch, String> {
+        let _permit = DOWNLOADS
+            .acquire()
+            .await
+            .map_err(|error| error.to_string())?;
         let mut url = self.url.clone();
         let mut headers = self.headers.clone();
         let user_agent = headers.remove(header::USER_AGENT);
@@ -828,7 +866,7 @@ impl HttpRequest {
             if status == StatusCode::NOT_MODIFIED && conditional.is_some() {
                 return Ok(Fetch::Unchanged);
             }
-            if self.kind != RequestKind::Archive && !status.is_success() {
+            if !status.is_success() {
                 let reason = response.extensions().get::<ReasonPhrase>().map_or_else(
                     || status.canonical_reason().unwrap_or_default().into(),
                     |reason| String::from_utf8_lossy(reason.as_bytes()),
@@ -846,35 +884,14 @@ impl HttpRequest {
                     .headers()
                     .get(header::CONTENT_ENCODING)
                     .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"));
-            let core_update = self.kind == RequestKind::CoreUpdate;
-            if gzip
-                && !core_update
-                && let Some(limit) = self.limit
-            {
-                let bytes = read_gzip_body(response.into_body(), limit).await?;
-                return Ok(Fetch::Content { bytes, etag });
-            }
-            let mut bytes = read_body(response.into_body(), self.limit).await?;
-            drop(connection);
-            if core_update {
-                ensure_download_limit(&bytes, self.limit)?;
-            }
-            if gzip {
-                let bound = self.limit.unwrap_or(u64::MAX);
-                bytes = tokio::task::spawn_blocking(move || {
-                    let mut decoded = Vec::new();
-                    flate2::read::MultiGzDecoder::new(&bytes[..])
-                        .take(bound)
-                        .read_to_end(&mut decoded)?;
-                    Ok::<_, std::io::Error>(decoded)
-                })
-                .await
-                .map_err(|error| error.to_string())?
-                .map_err(|error| error.to_string())?;
-            }
-            if gzip && core_update {
-                ensure_download_limit(&bytes, self.limit)?;
-            }
+            let bytes = download_body(
+                response.into_body(),
+                gzip,
+                self.limit,
+                self.kind == RequestKind::CoreUpdate,
+                MAX_RESOURCE_BYTES,
+            )
+            .await?;
             return Ok(Fetch::Content { bytes, etag });
         }
         Err("stopped after 10 redirects".to_owned())
@@ -1068,8 +1085,45 @@ fn supported(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https") && url.has_host()
 }
 
-async fn read_body(mut body: hyper::body::Incoming, limit: Option<u64>) -> Result<Vec<u8>, String> {
-    let mut remaining = limit.unwrap_or(u64::MAX);
+// Explicit provider size-limit clips the decoded body for Mihomo compatibility.
+// The independent safety ceiling rejects overflow; never publish a valid prefix.
+async fn download_body(
+    body: Incoming,
+    gzip: bool,
+    limit: Option<u64>,
+    core_update: bool,
+    ceiling: u64,
+) -> Result<Vec<u8>, String> {
+    let wire_limit = if core_update {
+        limit
+            .and_then(|n| n.checked_sub(1))
+            .ok_or("invalid core download limit")?
+            .min(ceiling)
+    } else {
+        ceiling
+    };
+    let read_limit = limit.unwrap_or(ceiling + 1).min(ceiling + 1);
+    if (gzip || core_update || read_limit > ceiling) && body.size_hint().lower() > wire_limit {
+        if core_update {
+            return Err(format!("attempted to read more than {read_limit} bytes"));
+        }
+        return Err(format!("download exceeds {wire_limit} bytes"));
+    }
+    let bytes = if gzip {
+        read_gzip_body(body, read_limit, wire_limit).await?
+    } else {
+        read_body(body, read_limit).await?
+    };
+    if bytes.len() as u64 > ceiling {
+        return Err(format!("resource exceeds {ceiling} bytes"));
+    }
+    if core_update {
+        ensure_download_limit(&bytes, limit)?;
+    }
+    Ok(bytes)
+}
+
+async fn read_body(mut body: Incoming, mut remaining: u64) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     while remaining > 0 {
         let Some(frame) = body.frame().await else {
@@ -1078,6 +1132,9 @@ async fn read_body(mut body: hyper::body::Incoming, limit: Option<u64>) -> Resul
         let frame = frame.map_err(|error| error.to_string())?;
         if let Ok(data) = frame.into_data() {
             let len = (data.len() as u64).min(remaining);
+            bytes
+                .try_reserve(len as usize)
+                .map_err(|error| error.to_string())?;
             bytes.extend_from_slice(&data[..len as usize]);
             remaining -= len;
         }
@@ -1107,7 +1164,11 @@ impl Read for GzipInput {
     }
 }
 
-async fn read_gzip_body(mut body: Incoming, limit: u64) -> Result<Vec<u8>, String> {
+async fn read_gzip_body(
+    mut body: Incoming,
+    limit: u64,
+    mut wire_limit: u64,
+) -> Result<Vec<u8>, String> {
     let (sender, frames) = mpsc::channel(4);
     let mut decoded = tokio::task::spawn_blocking(move || {
         let input = GzipInput {
@@ -1127,7 +1188,15 @@ async fn read_gzip_body(mut body: Incoming, limit: u64) -> Result<Vec<u8>, Strin
                     let Ok(data) = frame.into_data() else {
                         continue;
                     };
-                    Ok(data)
+                    if let Some(left) = wire_limit.checked_sub(data.len() as u64) {
+                        wire_limit = left;
+                        Ok(data)
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "compressed download exceeds size limit",
+                        ))
+                    }
                 }
                 Err(error) => Err(io::Error::other(error)),
             };
@@ -1154,6 +1223,137 @@ struct HttpConnection {
 impl Drop for HttpConnection {
     fn drop(&mut self) {
         self.driver.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn body(data: &[u8], chunked: bool) -> Incoming {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let (mut tx, driver) = http1::handshake(TokioIo::new(client)).await.unwrap();
+        tokio::spawn(driver);
+        let send = async {
+            let mut request = [0; 1024];
+            assert_ne!(server.read(&mut request).await.unwrap(), 0);
+            let head = if chunked {
+                format!("Transfer-Encoding: chunked\r\n\r\n{:x}\r\n", data.len())
+            } else {
+                format!("Content-Length: {}\r\n\r\n", data.len())
+            };
+            server
+                .write_all(format!("HTTP/1.1 200 OK\r\n{head}").as_bytes())
+                .await
+                .unwrap();
+            server.write_all(data).await.unwrap();
+            if chunked {
+                server.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+            }
+        };
+        let (_, response) =
+            tokio::join!(send, tx.send_request(Request::new(Empty::<Bytes>::new())));
+        response.unwrap().into_body()
+    }
+
+    #[tokio::test]
+    async fn hard_limits_reject_instead_of_installing_a_prefix() {
+        for chunked in [false, true] {
+            for gzip in [false, true] {
+                for size in [63, 64, 65, 1024] {
+                    let payload = vec![b'x'; size];
+                    let wire = if gzip {
+                        let mut encoder =
+                            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                        encoder.write_all(&payload).unwrap();
+                        encoder.finish().unwrap()
+                    } else {
+                        payload.clone()
+                    };
+                    let result =
+                        download_body(body(&wire, chunked).await, gzip, None, false, 64).await;
+                    if size <= 64 {
+                        assert_eq!(result.unwrap(), payload);
+                    } else {
+                        assert!(result.unwrap_err().contains("exceeds"));
+                    }
+                }
+            }
+            let clipped =
+                download_body(body(b"abcdef", chunked).await, false, Some(3), false, 4).await;
+            assert_eq!(clipped.unwrap(), b"abc");
+            let invalid =
+                download_body(body(b"bad gzip", chunked).await, true, None, false, 64).await;
+            assert!(invalid.is_err());
+        }
+    }
+
+    #[test]
+    fn large_header_lists_are_configuration_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let fields = serde_json::from_value(serde_json::json!({
+            "url": "http://localhost/",
+            "header": {"X-List": vec!["x"; MAX_PROVIDER_HEADERS + 1]}
+        }))
+        .unwrap();
+        let result = HttpResource::from_config(
+            &StructureDecoder::new_weak(&fields),
+            dir.path(),
+            "rules",
+            "test",
+        );
+        assert!(matches!(result, Err(error) if error.contains("headers")));
+    }
+
+    #[tokio::test]
+    async fn unchanged_remote_bytes_repair_missing_and_damaged_disk_cache() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(crate::cache::CacheStore::open(dir.path().join("cache.db")).unwrap());
+        let raw = RawConfig {
+            etag_support: true,
+            ..Default::default()
+        };
+        let tunnel = Tunnel::from_raw_config(&raw, Some(cache)).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let file = ResourceFile::new(dir.path(), "feed".as_ref()).unwrap();
+        let url = format!("http://{}/feed", listener.local_addr().unwrap());
+        let resource = HttpResource::for_geodata(&url, file.clone()).unwrap();
+        let settings = HttpSettings::from(&raw);
+        let fetch = |hash| resource.refresh(Some(&tunnel), &settings, hash, |_| Ok(()), |_| {});
+        let server = tokio::spawn(async move {
+            for conditional in [false, false, false, true] {
+                let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert_ne!(socket.read_line(&mut headers).await.unwrap(), 0);
+                }
+                assert_eq!(
+                    headers.to_lowercase().contains("if-none-match: \"v1\""),
+                    conditional
+                );
+                let response = if conditional {
+                    "HTTP/1.1 304 Not Modified\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 4\r\n\r\ngood"
+                };
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let update = fetch(None).await.unwrap().unwrap();
+        update.file.commit().unwrap();
+        for contents in [None, Some(b"evil"), Some(b"good")] {
+            if let Some(data) = contents {
+                std::fs::write(file.path(), data).unwrap();
+            } else {
+                std::fs::remove_file(file.path()).unwrap();
+            }
+            assert!(fetch(Some(update.hash)).await.unwrap().is_none());
+            assert_eq!(file.read().unwrap().0, b"good");
+        }
+        server.await.unwrap();
     }
 }
 

@@ -11,12 +11,6 @@ use crate::proxy_provider::{ProxyProvider, ProxyProviders};
 use crate::resource::{PROVIDER_LOAD_CONCURRENCY, load_providers, report_update};
 use crate::rule_provider::{RuleProvider, RuleProviders};
 
-const REMOTE_LIMIT: usize = if cfg!(feature = "embed") && PROVIDER_LOAD_CONCURRENCY > 8 {
-    8
-} else {
-    PROVIDER_LOAD_CONCURRENCY
-};
-
 // Serialize local disk provider loads under embed so large rule sets compile on
 // a single allocator arena without overlapping transient build spikes.
 const LOCAL_LOAD_CONCURRENCY: usize = if cfg!(feature = "embed") {
@@ -229,7 +223,7 @@ impl Tunnel {
                 tunnel.schedule_proxy(&provider);
             }
         });
-        load_providers("HTTP proxy", REMOTE_LIMIT, jobs).await;
+        load_providers("HTTP proxy", PROVIDER_LOAD_CONCURRENCY, jobs).await;
     }
 
     async fn load_remote_rules(self: &Arc<Self>, indices: Vec<usize>) {
@@ -243,7 +237,7 @@ impl Tunnel {
                 tunnel.schedule_rule(name, provider);
             }
         });
-        load_providers("HTTP rule", REMOTE_LIMIT, jobs).await;
+        load_providers("HTTP rule", PROVIDER_LOAD_CONCURRENCY, jobs).await;
     }
 
     fn schedule_proxy(self: &Arc<Self>, provider: &Arc<ProxyProvider>) {

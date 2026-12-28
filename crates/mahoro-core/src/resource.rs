@@ -11,7 +11,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::fs::{DirBuilder, OpenOptions};
 use std::future::Future;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -23,17 +23,28 @@ use tokio_util::task::TaskTracker;
 
 use crate::dial_proxy::{RuntimeProxyDialer, runtime_log};
 
-pub(crate) const PROVIDER_LOAD_CONCURRENCY: usize = if cfg!(any(
-    target_arch = "x86",
-    target_arch = "x86_64",
-    target_arch = "aarch64"
-)) {
-    usize::MAX
-} else if cfg!(target_arch = "mips") {
+pub(crate) const PROVIDER_LOAD_CONCURRENCY: usize = if cfg!(target_arch = "mips") {
     1
+} else if cfg!(feature = "low-memory") {
+    4
+} else if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+    8
 } else {
     5
 };
+
+const MAX_RESOURCE_BYTES: u64 = if cfg!(feature = "low-memory") {
+    64 * 1024 * 1024
+} else {
+    128 * 1024 * 1024
+};
+
+fn check_size(size: u64) -> Result<(), String> {
+    if size > MAX_RESOURCE_BYTES {
+        return Err(format!("resource exceeds {MAX_RESOURCE_BYTES} bytes"));
+    }
+    Ok(())
+}
 
 /// Waits for every provider in a loading phase and bounds the number of active jobs.
 pub(crate) async fn load_providers(
@@ -181,20 +192,65 @@ impl ResourceFile {
         self.path.path()
     }
 
-    pub(crate) fn read(&self) -> Result<(Vec<u8>, Option<SystemTime>), String> {
+    fn open(&self) -> Result<Option<std::fs::File>, String> {
         let path = self.checked_path()?;
-        let mut file = std::fs::File::open(&path)
-            .map_err(|error| format!("open {}: {}", self.path().display(), file_error(&error)))?;
-        let modified = file
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .ok();
+        let open_error = |error| format!("open {}: {}", self.path().display(), file_error(&error));
+        // Opening a pipe can itself block the worker indefinitely.
+        match path.metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(open_error(error)),
+            Ok(meta) if !meta.is_file() => {
+                return Err(format!("not a regular file: {}", path.display()));
+            }
+            Ok(_) => {}
+        }
+        std::fs::File::open(path).map(Some).map_err(open_error)
+    }
+
+    fn existing(&self) -> Result<std::fs::File, String> {
+        self.open()?
+            .ok_or_else(|| format!("open {}: no such file or directory", self.path().display()))
+    }
+
+    fn digest(&self) -> Result<Option<[u8; 32]>, String> {
+        use sha2::{Digest, Sha256};
+
+        let Some(file) = self.open()? else {
+            return Ok(None);
+        };
+        let mut input = file.take(MAX_RESOURCE_BYTES + 1);
+        let mut buffer = [0; 16 * 1024];
+        let mut hash = Sha256::new();
+        loop {
+            let count = input
+                .read(&mut buffer)
+                .map_err(|error| file_error(&error))?;
+            if count == 0 {
+                return Ok(Some(hash.finalize().into()));
+            }
+            check_size(MAX_RESOURCE_BYTES + 1 - input.limit())?;
+            hash.update(&buffer[..count]);
+        }
+    }
+
+    pub(crate) fn read(&self) -> Result<(Vec<u8>, Option<SystemTime>), String> {
+        let file = self.existing()?;
+        let metadata = file.metadata().map_err(|error| file_error(&error))?;
+        check_size(metadata.len())?;
+        let modified = metadata.modified().ok();
         let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|error| file_error(&error))?;
+        bytes
+            .try_reserve_exact(metadata.len() as usize)
+            .map_err(|error| error.to_string())?;
+        file.take(MAX_RESOURCE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| file_error(&error))?;
+        check_size(bytes.len() as u64)?;
         Ok((bytes, modified))
     }
 
     pub(crate) fn stage(&self, bytes: &[u8]) -> Result<StagedFile, String> {
+        check_size(bytes.len() as u64)?;
         let path = self.checked_path()?;
         let parent = path
             .parent()
@@ -206,6 +262,9 @@ impl ResourceFile {
         directories
             .create(parent)
             .map_err(|error| error.to_string())?;
+        if path.metadata().is_ok_and(|meta| !meta.is_file()) {
+            return Err(format!("not a regular file: {}", path.display()));
+        }
         let permissions = match OpenOptions::new().write(true).open(&path) {
             Ok(file) => Some(
                 file.metadata()
@@ -241,12 +300,10 @@ impl ResourceFile {
         })
     }
 
-    pub(crate) fn touch(&self) {
-        if let Ok(path) = self.checked_path()
-            && let Ok(file) = std::fs::File::open(path)
-        {
-            let _ = file.set_modified(std::time::SystemTime::now());
-        }
+    pub(crate) fn touch(&self) -> Result<(), String> {
+        self.existing()?
+            .set_modified(SystemTime::now())
+            .map_err(|error| format!("touch {}: {error}", self.path().display()))
     }
 
     pub(crate) fn checked_path(&self) -> Result<PathBuf, String> {
@@ -370,18 +427,55 @@ mod provider_loading_tests {
 
     use tokio::sync::{Semaphore, mpsc};
 
-    use super::load_providers;
+    use super::{MAX_RESOURCE_BYTES, PROVIDER_LOAD_CONCURRENCY, ResourceFile, load_providers};
+
+    #[test]
+    fn oversized_file_is_rejected_before_read_and_can_be_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = ResourceFile::new(dir.path(), "provider".as_ref()).unwrap();
+        std::fs::File::create(file.path())
+            .unwrap()
+            .set_len(MAX_RESOURCE_BYTES + 1)
+            .unwrap();
+        assert!(file.read().unwrap_err().contains("exceeds"));
+        file.stage(b"recovered").unwrap().commit().unwrap();
+        assert_eq!(file.read().unwrap().0, b"recovered");
+    }
+
+    #[tokio::test]
+    async fn panicking_provider_releases_its_slot_for_the_next_job() {
+        let mut completed = Vec::new();
+        let (tx, mut rx) = mpsc::channel(2);
+        load_providers(
+            "test",
+            1,
+            (0..3).map(move |index| {
+                let tx = tx.clone();
+                async move {
+                    if index == 1 {
+                        panic!("failed provider");
+                    }
+                    tx.send(index).await.unwrap();
+                }
+            }),
+        )
+        .await;
+        while let Some(index) = rx.recv().await {
+            completed.push(index);
+        }
+        assert_eq!(completed, [0, 2]);
+    }
 
     #[tokio::test]
     async fn provider_slots_refill_without_waiting_for_the_rest_of_the_phase() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            for limit in [1, 5, usize::MAX] {
+            for limit in [1, 5, PROVIDER_LOAD_CONCURRENCY] {
                 let (started, mut arrivals) = mpsc::unbounded_channel();
                 let release = Arc::new(Semaphore::new(0));
                 let loading = tokio::spawn(load_providers(
                     "test",
                     limit,
-                    (0..8).map({
+                    (0..16).map({
                         let release = release.clone();
                         move |index| {
                             let started = started.clone();
@@ -393,12 +487,12 @@ mod provider_loading_tests {
                         }
                     }),
                 ));
-                let initial = limit.min(8);
+                let initial = limit.min(16);
                 let mut seen = Vec::new();
                 for _ in 0..initial {
                     seen.push(arrivals.recv().await.unwrap());
                 }
-                for _ in initial..8 {
+                for _ in initial..16 {
                     tokio::task::yield_now().await;
                     assert!(
                         arrivals.try_recv().is_err(),
@@ -411,7 +505,7 @@ mod provider_loading_tests {
                 release.add_permits(initial);
                 loading.await.unwrap();
                 seen.sort_unstable();
-                assert_eq!(seen, (0..8).collect::<Vec<_>>());
+                assert_eq!(seen, (0..16).collect::<Vec<_>>());
             }
         })
         .await

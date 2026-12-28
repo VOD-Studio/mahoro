@@ -44,6 +44,7 @@ impl BundleEntry {
             .iter()
             .find(|entry| entry.name() == self.name && !entry.is_directory())
             .ok_or_else(|| format!("{} is missing from {BUNDLE_NAME}", self.name))?;
+        super::check_size(entry.size)?;
         let modified = entry
             .has_last_modified_date
             .then(|| entry.last_modified_date().into());
