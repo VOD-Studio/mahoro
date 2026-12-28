@@ -213,6 +213,62 @@ fn client_packet_session_opens_when_server_data_arrives_before_open_response() {
 }
 
 #[test]
+fn packet_data_and_cumulative_acks_cross_sequence_zero_after_open() {
+    let mut now = Instant::now();
+    let mut client = Flow::new(7, Arc::default(), Some(Vec::new()), now);
+    let mut server = Flow::new(7, Arc::default(), None, now);
+    assert!(server.input(data(0), now).is_err());
+
+    let open = output(&mut client, now).remove(0);
+    let duplicate = Frame {
+        metadata: open.metadata,
+        payload: Vec::new(),
+        low_entropy: false,
+    };
+    server.input(open, now).unwrap();
+    client
+        .input(output(&mut server, now).remove(0), now)
+        .unwrap();
+    now += ACK_DELAY;
+    client
+        .input(output(&mut server, now).remove(0), now)
+        .unwrap();
+    server
+        .input(output(&mut client, now).remove(0), now)
+        .unwrap();
+    assert!(client.drained() && server.drained());
+
+    // Skip the already delivered and acknowledged middle of the sequence space.
+    client.next_send = u32::MAX;
+    server.next_recv = u32::MAX;
+    server.next_read = u32::MAX;
+    for (sequence, payload) in [(u32::MAX, b"last".as_slice()), (0, b"zero"), (1, b"one")] {
+        client.queue_data(payload);
+        let frame = output(&mut client, now).remove(0);
+        assert_eq!(frame.sequence(), sequence);
+        server.input(frame, now).unwrap();
+        assert_eq!(server.readable(), payload);
+        server.advance(payload.len(), now);
+        now += ACK_DELAY;
+        let ack = output(&mut server, now).remove(0);
+        assert!(matches!(
+            ack.metadata,
+            DatagramMetadata::Ack(AckMetadata { acknowledged_before, .. })
+                if acknowledged_before == sequence.wrapping_add(1)
+        ));
+        client.input(ack, now).unwrap();
+        assert!(client.drained());
+    }
+
+    // A late duplicate OPEN is not a second sequence-zero payload.
+    server.next_recv = 0;
+    server.next_read = 0;
+    server.input(duplicate, now).unwrap();
+    assert_eq!(server.next_recv, 0);
+    assert!(server.readable().is_empty());
+}
+
+#[test]
 fn sequence_aware_remote_close_waits_for_missing_segments_and_replies_to_unknown_close() {
     let start = Instant::now();
     let mut client = Flow::new(7, Arc::default(), Some(Vec::new()), start);

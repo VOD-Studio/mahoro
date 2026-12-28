@@ -104,6 +104,8 @@ pub(super) struct Flow {
     id: u32,
     direction: DataDirection,
     established: bool,
+    // Reordered data may establish a client before the peer's OPEN arrives.
+    received_open: bool,
     profile: Arc<TrafficPattern>,
     low_entropy: bool,
     next_send: u32,
@@ -175,6 +177,7 @@ impl Flow {
                 DataDirection::ServerToClient
             },
             established: !client,
+            received_open: false,
             profile,
             low_entropy,
             next_send: 1,
@@ -321,9 +324,13 @@ impl Flow {
                     if !valid_open || segment.sequence != 0 || status != 0 {
                         return Err(invalid_session());
                     }
-                    if control == SessionControl::OpenResponse {
-                        self.established = true;
+                    if self.received_open {
+                        // A retransmitted OPEN must not occupy a wrapped data slot.
+                        self.ack_due.get_or_insert(now + ACK_DELAY);
+                        return Ok(());
                     }
+                    self.received_open = true;
+                    self.established = true;
                 }
                 SegmentKind::Data {
                     direction,
@@ -331,7 +338,7 @@ impl Flow {
                     receive_window,
                     ..
                 } => {
-                    if direction == self.direction || segment.sequence == 0 && self.next_recv == 0 {
+                    if direction == self.direction || segment.sequence == 0 && !self.received_open {
                         return Err(invalid_session());
                     }
                     if self.direction == DataDirection::ClientToServer {
