@@ -44,7 +44,13 @@ class Releases(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # A declared oversize package can be rejected at the headers.
+            if len(body) != LIMIT:
+                raise
+            print("oversize package: client stopped the transfer early", flush=True)
 
     def log_message(self, *_):
         pass
